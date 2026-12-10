@@ -58,6 +58,7 @@ pub fn decode(
         "rest/products" | "rest/product" => decode_products(channel, &val),
         "rest/fills" => decode_fills(channel, account, &val),
         "rest/transactions" => decode_transactions(channel, account, &val),
+        "rest/transaction_summary" => decode_transaction_summary(channel, account, &val),
         "rest/fcm_balance" | "rest/balance_summary" => decode_fcm_balance(channel, account, &val),
         "ws/market" | "ws/advanced" => decode_ws_market(channel, stream_id, &val),
         other => Err(DecodeError::new(
@@ -170,6 +171,40 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
                 asset: asset(quote),
             },
         });
+    }
+    for (json_key, param_code) in [
+        ("price_increment", b"price_tick".as_slice()),
+        ("base_increment", b"least_fill".as_slice()),
+        ("quote_increment", b"quote_increment".as_slice()),
+    ] {
+        if let Some(v) = p.get(json_key).filter(|v| !v.is_null()) {
+            let empty_str = matches!(v, Value::String(s) if s.is_empty());
+            if !empty_str {
+                let q = parse_q_value(ORIGIN, channel, json_key, v)?;
+                if q.is_positive() {
+                    params.push(Param {
+                        quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                        value: ParamValue::Scalar { value: q },
+                    });
+                }
+            }
+        }
+    }
+    if let Some(cs) = p
+        .get("future_product_details")
+        .and_then(|f| f.get("contract_size"))
+        .filter(|v| !v.is_null())
+    {
+        let empty_str = matches!(cs, Value::String(s) if s.is_empty());
+        if !empty_str {
+            let q = parse_q_value(ORIGIN, channel, "contract_size", cs)?;
+            if q.is_positive() {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"contract_size")),
+                    value: ParamValue::Scalar { value: q },
+                });
+            }
+        }
     }
     events.push(Event::ListingDeclared {
         listing: listing(pid),
@@ -310,6 +345,37 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         });
     }
     Ok(events)
+}
+
+fn decode_transaction_summary(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let Some(tier) = val.get("fee_tier") else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "transaction_summary missing fee_tier",
+        ));
+    };
+    let mut params = Vec::new();
+    for (json_key, param_code) in [
+        ("taker_fee_rate", b"taker_fee_rate".as_slice()),
+        ("maker_fee_rate", b"maker_fee_rate".as_slice()),
+    ] {
+        if let Some(v) = tier.get(json_key).filter(|v| !v.is_null()) {
+            let q = parse_q_value(ORIGIN, channel, json_key, v)?;
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                value: ParamValue::Scalar { value: q },
+            });
+        }
+    }
+    Ok(vec![Event::AgreementTerms {
+        agreement: Agreement::of(Scoped::of(b"coinbase account", account.as_bytes())),
+        params,
+    }])
 }
 
 fn decode_transactions(

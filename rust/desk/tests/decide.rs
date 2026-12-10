@@ -113,6 +113,9 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
                     ),
                     term_param(b"mutually_exclusive", ParamValue::Flag { value: true }),
                     term_param(b"notional value", ParamValue::Scalar { value: Q::one() }),
+                    term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
+                    term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
+                    term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
                 ],
                 legs: Vec::new(),
             },
@@ -161,6 +164,9 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
                     ),
                     term_param(b"mutually_exclusive", ParamValue::Flag { value: true }),
                     term_param(b"notional value", ParamValue::Scalar { value: Q::one() }),
+                    term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
+                    term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
+                    term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
                 ],
                 legs: Vec::new(),
             },
@@ -304,6 +310,9 @@ fn compiled_shared_value_ladder_certifies_inversion_and_maintenance_excludes_ven
                         },
                     ),
                     term_param(b"notional value", ParamValue::Scalar { value: Q::one() }),
+                    term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
+                    term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
+                    term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
                     term_param(
                         b"primary rules",
                         ParamValue::Inline {
@@ -387,6 +396,36 @@ fn cross_venue_semantic_clauses_certify_equivalence_and_monotone_void_kills_phan
     );
     let k_mkt = kalshi_market("KXBTC-15M");
     let p_mkt = pmus_market("pmus-btc-15m");
+    let k_src = Source::of(Scoped::of(b"kalshi", b"rulebook"));
+    let p_src = Source::of(Scoped::of(b"polymarket-us", b"rulebook"));
+    view.apply(
+        8,
+        stamp(8),
+        &Event::ListingDeclared {
+            listing: k_mkt.clone(),
+            constituting_source: k_src,
+            params: vec![
+                term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
+                term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
+                term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
+            ],
+            legs: Vec::new(),
+        },
+    );
+    view.apply(
+        9,
+        stamp(9),
+        &Event::ListingDeclared {
+            listing: p_mkt.clone(),
+            constituting_source: p_src,
+            params: vec![
+                term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
+                term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
+                term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
+            ],
+            legs: Vec::new(),
+        },
+    );
     view.apply(
         10,
         stamp(10),
@@ -498,6 +537,17 @@ fn decimal_ceil_formatting_and_tape_backed_crossed_book_work() {
             payload: br#"{"balance":10000,"balance_dollars":"100.0000"}"#.to_vec(),
         })
         .expect("bal");
+    writer
+        .append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/markets".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: br#"{"markets":[{"ticker":"KXCROSS-1","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#.to_vec(),
+        })
+        .expect("mkt");
     writer
         .append(Record::Frame {
             stream_id: 2,

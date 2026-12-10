@@ -384,6 +384,9 @@ fn schedule_atomic_debit(
                 }
             }
         }
+        FeeSchedule::QuadraticCumulative { .. } | FeeSchedule::QuadraticAccumulator { .. } => {
+            Opt::None
+        }
         FeeSchedule::CarryFinancing {
             rate_per_period,
             periods,
@@ -464,7 +467,9 @@ fn spot_schedule_fee(
                 value: Rounding::Up.apply(quantum, &rate.mul(qty).mul(&fee_price)),
             }
         }
-        FeeSchedule::Quadratic { .. } => Opt::None,
+        FeeSchedule::Quadratic { .. }
+        | FeeSchedule::QuadraticCumulative { .. }
+        | FeeSchedule::QuadraticAccumulator { .. } => Opt::None,
         FeeSchedule::FlatTicket { fee } => {
             if fee.is_negative() {
                 return Opt::None;
@@ -632,6 +637,107 @@ pub fn quote_buy_order_bounds(
     )
 }
 
+fn half_quantum(quantum: &PosQ) -> Q {
+    let two = Q::from_u64(2);
+    match two {
+        Q::Zero => Q::zero(),
+        Q::Of { sign: _, size } => quantum.to_q().over(Sign::Pos, &size),
+    }
+}
+
+fn cumulative_rounding_slack(rounding: Rounding, quantum: &PosQ) -> Q {
+    match rounding {
+        Rounding::HalfEven | Rounding::HalfUp => half_quantum(quantum),
+        Rounding::Up => quantum.to_q(),
+        Rounding::Down => Q::zero(),
+    }
+}
+
+fn accumulator_slack(
+    step_on_prec: bool,
+    n_fills: &Q,
+    trade_quantum: &PosQ,
+    balance_precision: &PosQ,
+) -> Q {
+    if step_on_prec {
+        n_fills
+            .mul(&trade_quantum.to_q())
+            .add(&balance_precision.to_q())
+    } else {
+        n_fills.mul(&trade_quantum.to_q().add(&balance_precision.to_q()))
+    }
+}
+
+/// Exact worst-case order debit for ONE `FeeSchedule`:
+/// - For order-level cumulative/accumulator schedules (`QuadraticCumulative`,
+///   `QuadraticAccumulator`), computes the tight order-level upper bound directly across ALL
+///   fill partitions and ALL price improvements (with zero `on_fee_grid` or `whole_contracts`
+///   narrowing and zero `N_fills * 1c` blowup).
+/// - For per-fill schedules, multiplies one `least_fill` atomic debit by `n_fills`.
+fn schedule_order_debit(
+    schedule: &FeeSchedule,
+    order: &OrderSpec,
+    n_fills: &Q,
+    unit_outlay: &Q,
+    full_payout: &Q,
+    grid: &PosQ,
+) -> Opt<Q> {
+    match schedule {
+        FeeSchedule::QuadraticCumulative {
+            rate,
+            rounding,
+            quantum,
+            rebate_rate,
+        } => {
+            if rebate_rate.is_negative() || !le_q(rebate_rate, &Q::one()) {
+                return Opt::None;
+            }
+            match raw_quadratic_fee(rate, &order.quantity, &order.limit, full_payout) {
+                Opt::None => Opt::None,
+                Opt::Some { value: raw } => {
+                    let principal = order.quantity.mul(unit_outlay);
+                    let slack = cumulative_rounding_slack(*rounding, quantum);
+                    Opt::Some {
+                        value: Rounding::Up.apply(grid, &principal.add(&raw).add(&slack)),
+                    }
+                }
+            }
+        }
+        FeeSchedule::QuadraticAccumulator {
+            rate,
+            trade_quantum,
+            balance_precision,
+        } => match raw_quadratic_fee(rate, &order.quantity, &order.limit, full_payout) {
+            Opt::None => Opt::None,
+            Opt::Some { value: raw } => {
+                let principal = order.quantity.mul(unit_outlay);
+                let step = order.least_fill.to_q().mul(&order.price_tick.to_q());
+                let step_on_prec = on_whole(
+                    step.over(Sign::Pos, balance_precision).floored().part,
+                );
+                let slack = accumulator_slack(step_on_prec, n_fills, trade_quantum, balance_precision);
+                Opt::Some {
+                    value: Rounding::Up.apply(grid, &principal.add(&raw).add(&slack)),
+                }
+            }
+        },
+        FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::Quadratic { .. }
+        | FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. } => {
+            match schedule_atomic_debit(schedule, order, unit_outlay, full_payout, grid) {
+                Opt::None => Opt::None,
+                Opt::Some { value: one } => worst_debit(&order.quantity, &order.least_fill, &one),
+            }
+        }
+    }
+}
+
 /// Worst-case total debit of a binary-contract order across all partitions into `least_fill`
 /// increments, all price-improving fills, and all admissible fee roles, aligned up to the keeper's
 /// balance `grid`. Returns `Opt::None` if `schedules` is empty or any precondition fails.
@@ -644,21 +750,29 @@ pub fn binary_order_debit(
     if schedules.is_empty() {
         return Opt::None;
     }
+    let n_fills = match least_fills(&order.quantity, &order.least_fill) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
     let unit_outlay = match binary_unit_outlay(order.side, &order.limit, full_payout) {
         Opt::None => return Opt::None,
         Opt::Some { value } => value,
     };
-    let mut worst_one = Opt::Some { value: Q::zero() };
+    let mut worst_total = Opt::Some { value: Q::zero() };
     let mut i: usize = 0;
     while i < schedules.len() {
-        let item = schedule_atomic_debit(&schedules[i], order, &unit_outlay, full_payout, grid);
-        worst_one = merge_debit(worst_one, item, i == 0);
+        let item = schedule_order_debit(
+            &schedules[i],
+            order,
+            &n_fills,
+            &unit_outlay,
+            full_payout,
+            grid,
+        );
+        worst_total = merge_debit(worst_total, item, i == 0);
         i += 1;
     }
-    match worst_one {
-        Opt::None => Opt::None,
-        Opt::Some { value } => worst_debit(&order.quantity, &order.least_fill, &value),
-    }
+    worst_total
 }
 
 /// The reserves summed so far, and any positive invalid reason if a reserve was missing/negative.

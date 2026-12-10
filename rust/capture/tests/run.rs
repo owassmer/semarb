@@ -181,6 +181,16 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             detail: "prior timeout".to_owned(),
         })
         .expect("seed outcome");
+        w.append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/markets".to_owned(),
+            account: String::new(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: br#"{"markets":[{"ticker":"KXTEST","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#.to_vec(),
+        })
+        .expect("seed KXTEST market terms");
         w.close("prior stop").expect("seed close");
     }
 
@@ -458,7 +468,6 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
 #[test]
 fn loopback_order_boundary_fault_injection_drill() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tape::record::Direction;
 
     let dir = scratch("loopback-drill");
     fs::create_dir_all(&dir).expect("mkdir");
@@ -477,7 +486,8 @@ fn loopback_order_boundary_fault_injection_drill() {
     )
     .expect("write word");
 
-    // Pre-seed tape with attested $50.00 Kalshi balance so funding admission passes.
+    // Pre-seed tape with attested $50.00 Kalshi balance AND real `KXDRILL` market terms so
+    // funding admission and zero-fallback listing lookup pass cleanly.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
         w.append(Record::Frame {
@@ -485,11 +495,21 @@ fn loopback_order_boundary_fault_injection_drill() {
             origin: "kalshi".to_owned(),
             channel: "rest/balance".to_owned(),
             account: "drill-key".to_owned(),
-            direction: Direction::In,
+            direction: tape::record::Direction::In,
             kind: 200,
             payload: br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec(),
         })
         .expect("seed balance");
+        w.append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/markets".to_owned(),
+            account: String::new(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: br#"{"markets":[{"ticker":"KXDRILL","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#.to_vec(),
+        })
+        .expect("seed market terms");
         w.close("seed").expect("seed close");
     }
 
@@ -838,7 +858,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             origin: "kalshi".to_owned(),
             channel: "rest/order".to_owned(),
             account: "drill-key".to_owned(),
-            direction: Direction::In,
+            direction: tape::record::Direction::In,
             kind: 200,
             payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#.to_vec(),
         })
@@ -848,7 +868,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             origin: "kalshi".to_owned(),
             channel: "rest/order".to_owned(),
             account: "drill-key".to_owned(),
-            direction: Direction::In,
+            direction: tape::record::Direction::In,
             kind: 200,
             payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"0.00","status":"canceled"}}"#.to_vec(),
         })
@@ -928,20 +948,103 @@ fn loopback_order_boundary_fault_injection_drill() {
 
 #[test]
 fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venues() {
-    use capture::orders::{recompute_wire_order_bounds, recompute_wire_order_bounds_with_view};
+    use capture::orders::recompute_wire_order_bounds_with_view;
     use exact::decimal::{read as read_decimal, Exponents};
     use exact::num::Cmp;
 
     let q_dec = |s: &str| read_decimal(s.as_bytes(), Exponents::None).expect("dec");
 
-    // 1. REAL RECORDED PMUS `ORDER_INTENT_BUY_SHORT` fill directly from disk:
-    //    `portfolio_activities_p001.json` trade `E44C11W0H68A` (`order.id = E44C11VG15PA`):
-    //    `ORDER_INTENT_BUY_SHORT`, LONG `price = 0.64`, `quantity = 3`, actual cash outlay = $1.13!
+    // 1. REAL RECORDED PMUS `ORDER_INTENT_BUY_SHORT` fill directly from disk folded through
+    //    `codec::pmus` -> `View` (populating real `orderPriceMinTickSize` and `minimumTradeQty`
+    //    directly from the venue payload, zero hardcoded fallback defaults!):
     let pmus_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../rows/evidence/captures/20261205T073848Z/pmus/portfolio_activities_p001.json");
-    let pmus_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&pmus_path).expect("read real PMUS activities"))
-            .expect("parse json");
+    let pmus_bytes = fs::read(&pmus_path).expect("read real PMUS activities");
+    let pmus_json: serde_json::Value = serde_json::from_slice(&pmus_bytes).expect("parse json");
+    let mut view = view::View::new();
+    let mut cut: u64 = 1;
+    let mk_stamp = |c: u64| view::Stamp {
+        wall_ns: 1_796_860_000_000_000_000 + c * 1_000_000,
+        monotonic_ns: 1_000_000 + c * 1_000_000,
+    };
+    for ev in codec::pmus::decode("rest/activities", "pmus-acct", 1, &pmus_bytes)
+        .expect("decode PMUS activities")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+    for ev in codec::pmus::decode(
+        "rest/markets",
+        "",
+        1,
+        br#"{"markets":[{"slug":"test-slug","orderPriceMinTickSize":0.01,"minimumTradeQty":0.01,"feeCoefficient":0.11}]}"#,
+    )
+    .expect("decode pmus market")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+    for ev in codec::kalshi::decode(
+        "rest/markets",
+        "",
+        1,
+        br#"{"markets":[{"ticker":"KXTEN","notional_value_dollars":"10.0000","fractional_trading_enabled":false,"price_ranges":[{"start":"0.0000","end":"10.0000","step":"0.0100"}]}]}"#,
+    )
+    .expect("decode kalshi market")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+    for ev in codec::coinbase::decode(
+        "rest/products",
+        "",
+        1,
+        br#"{"products":[{"product_id":"BTC-USD","product_type":"SPOT","quote_currency_id":"USD","price_increment":"0.01","base_increment":"0.00000001","quote_increment":"0.01"}]}"#,
+    )
+    .expect("decode coinbase product")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+    let cde_fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/evidence/fixtures/coinbase/rest_product_cde_future.json"),
+        )
+        .expect("read BIP-20DEC30-CDE fixture"),
+    )
+    .expect("parse CDE fixture");
+    for ev in codec::coinbase::decode(
+        "rest/product",
+        "",
+        1,
+        &serde_json::to_vec(&cde_fixture["payload"]).expect("cde payload"),
+    )
+    .expect("decode CDE product")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+    let tx_summary_fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/evidence/fixtures/coinbase/account/rest_transaction_summary.json"),
+        )
+        .expect("read Coinbase transaction_summary fixture"),
+    )
+    .expect("parse tx summary");
+    for ev in codec::coinbase::decode(
+        "rest/transaction_summary",
+        "cb-acct",
+        1,
+        &serde_json::to_vec(&tx_summary_fixture["payload"]).expect("tx summary payload"),
+    )
+    .expect("decode Coinbase fee_tier")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+
     let real_order = pmus_json["activities"]
         .as_array()
         .expect("activities")
@@ -955,11 +1058,15 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             }
         })
         .expect("real recorded BUY_SHORT order E44C11VG15PA must exist");
-    let (real_debit, real_loss) =
-        recompute_wire_order_bounds("polymarket-us", "POST", "/v1/orders", Some(&real_order))
-            .expect("real PMUS BUY_SHORT bounds");
-    // Actual cash outlay was 3 * (1 - 0.64) + $0.05 = $1.13; exact kernel bound must be >= $1.13
-    // and strictly smaller than the wrong Side::Buy outlay (3 * 0.64 = $1.92)!
+    let (real_debit, real_loss) = recompute_wire_order_bounds_with_view(
+        Some(&view),
+        "polymarket-us",
+        "pmus-acct",
+        "POST",
+        "/v1/orders",
+        Some(&real_order),
+    )
+    .expect("real PMUS BUY_SHORT bounds");
     assert!(
         !matches!(real_debit.compare(&q_dec("1.13")), Cmp::Less),
         "BUY_SHORT bound must cover actual recorded $1.13 outlay"
@@ -970,8 +1077,27 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     );
     assert!(real_debit == real_loss);
 
-    // 1b. Verifier Counterexample #1: PMUS `ORDER_INTENT_BUY_SHORT` at `price = 0.10, qty = 10`
-    //     actually risks `10 * (1 - 0.10) + fee >= $9.07` (NOT `10 * 0.10 + fee = $1.20`!).
+    // 1b. Zero fallback defaults: missing listing in View MUST be refused as acquisition gap!
+    assert!(matches!(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
+            "polymarket-us",
+            "pmus-acct",
+            "POST",
+            "/v1/orders",
+            Some(&json!({
+                "marketSlug": "unseen-market-not-in-view",
+                "intent": "ORDER_INTENT_BUY_LONG",
+                "type": "ORDER_TYPE_LIMIT",
+                "quantity": "10",
+                "price": { "value": "0.50", "currency": "USD" }
+            })),
+        ),
+        Err("missing_listing_terms")
+    ));
+
+    // 1c. Verifier Counterexample #1: PMUS `ORDER_INTENT_BUY_SHORT` at `price = 0.10, qty = 10`
+    //     actually risks `10 * (1 - 0.10) + fee >= $9.06` (NOT `10 * 0.10 + fee = $1.20`!).
     let short_low_px = json!({
         "marketSlug": "test-slug",
         "intent": "ORDER_INTENT_BUY_SHORT",
@@ -979,12 +1105,18 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         "quantity": "10",
         "price": { "value": "0.10", "currency": "USD" }
     });
-    let (short_debit, _) =
-        recompute_wire_order_bounds("polymarket-us", "POST", "/v1/orders", Some(&short_low_px))
-            .expect("BUY_SHORT low price");
+    let (short_debit, _) = recompute_wire_order_bounds_with_view(
+        Some(&view),
+        "polymarket-us",
+        "pmus-acct",
+        "POST",
+        "/v1/orders",
+        Some(&short_low_px),
+    )
+    .expect("BUY_SHORT low price");
     assert!(
-        !matches!(short_debit.compare(&q_dec("9.07")), Cmp::Less),
-        "BUY_SHORT at price=0.10, qty=10 must reserve >= $9.07"
+        !matches!(short_debit.compare(&q_dec("9.06")), Cmp::Less),
+        "BUY_SHORT at price=0.10, qty=10 must reserve >= $9.06"
     );
     // PMUS market order MUST be rejected!
     let pmus_mkt = json!({
@@ -995,18 +1127,27 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         "price": { "value": "0.50", "currency": "USD" }
     });
     assert!(matches!(
-        recompute_wire_order_bounds("polymarket-us", "POST", "/v1/orders", Some(&pmus_mkt)),
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
+            "polymarket-us",
+            "pmus-acct",
+            "POST",
+            "/v1/orders",
+            Some(&pmus_mkt),
+        ),
         Err("market_order_unbounded")
     ));
 
-    // 2. Kalshi holes closed: market order, conflicting `count` vs `count_fp`, conflicting yes+no,
-    //    and non-$1 (`$10`) `full_payout`!
+    // 2. Kalshi holes closed: market order, conflicting `count` vs `count_fp`, and View-derived `$10`!
     assert!(matches!(
-        recompute_wire_order_bounds(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
             "kalshi",
+            "k-acct",
             "POST",
             "/trade-api/v2/portfolio/orders",
             Some(&json!({
+                "ticker": "KXTEN",
                 "action": "buy",
                 "side": "yes",
                 "type": "market",
@@ -1017,11 +1158,14 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         Err("market_order_unbounded")
     ));
     assert!(matches!(
-        recompute_wire_order_bounds(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
             "kalshi",
+            "k-acct",
             "POST",
             "/trade-api/v2/portfolio/orders",
             Some(&json!({
+                "ticker": "KXTEN",
                 "action": "buy",
                 "side": "yes",
                 "count": 5,
@@ -1032,32 +1176,32 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         Err("conflicting_order_qty")
     ));
     let (ten_dollar_debit, _) = recompute_wire_order_bounds_with_view(
-        None,
+        Some(&view),
         "kalshi",
+        "k-acct",
         "POST",
         "/trade-api/v2/portfolio/orders",
         Some(&json!({
+            "ticker": "KXTEN",
             "action": "sell",
             "side": "yes",
             "count": 1,
             "yes_price_dollars": "4.00"
         })),
-        Some(&json!({ "full_payout": "10.00" })),
     )
-    .expect("$10 Kalshi contract");
+    .expect("$10 Kalshi contract from View");
     assert!(
         !matches!(ten_dollar_debit.compare(&q_dec("6.00")), Cmp::Less),
         "selling $10 binary at $4 must reserve >= $6"
     );
 
-    // 3. Coinbase routed 100% through `#![no_std]` `exact::funding` at 120 bps ceiling:
-    //    - Rejects unbounded `base_size` market order;
-    //    - Rejects `SELL` without `max_fill_price`;
-    //    - Rejects short `-CDE` derivative without `declared_hard_loss_cap`;
-    //    - Admits `BUY` limit at 120 bps (`1000 * 1.012 = $1012`).
+    // 3. Coinbase routed 100% through `#![no_std]` `exact::funding` using real `View` product +
+    //    live `rest_transaction_summary.json` Intro fee_tier (0.009 taker):
     assert!(matches!(
-        recompute_wire_order_bounds(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
             "coinbase",
+            "cb-acct",
             "POST",
             "/api/v3/brokerage/orders",
             Some(&json!({
@@ -1070,8 +1214,10 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         ),
         Err("market_order_unbounded")
     ));
-    assert!(recompute_wire_order_bounds(
+    assert!(recompute_wire_order_bounds_with_view(
+        Some(&view),
         "coinbase",
+        "cb-acct",
         "POST",
         "/api/v3/brokerage/orders",
         Some(&json!({
@@ -1083,22 +1229,49 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         })),
     )
     .is_err());
-    assert!(recompute_wire_order_bounds(
+    // Real Coinbase CDE perpetual short MUST be refused (no caller `declared_hard_loss_cap` bypass)!
+    assert!(matches!(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&json!({
+                "product_id": "BIP-20DEC30-CDE",
+                "side": "SELL",
+                "max_fill_price": "120000",
+                "declared_hard_loss_cap": "0.01",
+                "order_configuration": {
+                    "limit_limit_gtc": { "base_size": "1", "limit_price": "100000" }
+                }
+            })),
+        ),
+        Err("unbounded_short_derivative")
+    ));
+    // Real Coinbase `BIP-20DEC30-CDE` BUY respects `contract_size = 0.01`: 100 * 0.01 * $50,000 * 1.009 = $50,450!
+    let (cde_buy, _) = recompute_wire_order_bounds_with_view(
+        Some(&view),
         "coinbase",
+        "cb-acct",
         "POST",
         "/api/v3/brokerage/orders",
         Some(&json!({
             "product_id": "BIP-20DEC30-CDE",
-            "side": "SELL",
-            "max_fill_price": "120000",
+            "side": "BUY",
             "order_configuration": {
-                "limit_limit_gtc": { "base_size": "1", "limit_price": "100000" }
+                "limit_limit_gtc": { "base_size": "100", "limit_price": "50000" }
             }
         })),
     )
-    .is_err());
-    let (cb_buy, _) = recompute_wire_order_bounds(
+    .expect("BIP-20DEC30-CDE buy with real contract_size=0.01");
+    assert!(cde_buy == q_dec("50450"));
+
+    // Coinbase spot BUY uses live `fee_tier.taker_fee_rate = 0.009` (`1000 * 1.009 = $1009`):
+    let (cb_buy, _) = recompute_wire_order_bounds_with_view(
+        Some(&view),
         "coinbase",
+        "cb-acct",
         "POST",
         "/api/v3/brokerage/orders",
         Some(&json!({
@@ -1110,32 +1283,18 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         })),
     )
     .expect("coinbase buy");
-    assert!(cb_buy == q_dec("1012"));
+    assert!(cb_buy == q_dec("1009"));
 
-    // 4. Open-universe declarative order bounds for IBKR / newly onboarded venue (zero closed enum!):
-    let (ibkr_debit, _) = recompute_wire_order_bounds_with_view(
-        None,
-        "ibkr",
-        "POST",
-        "/v1/orders",
-        Some(&json!({ "symbol": "EC-SPX", "qty": "5" })),
-        Some(&json!({
-            "payoff_kind": "binary",
-            "side": "buy",
-            "quantity": "5",
-            "limit": "0.40",
-            "full_payout": "1.00",
-            "least_fill": "1",
-            "price_tick": "0.01",
-            "fee_schedules": [{
-                "kind": "per_contract",
-                "rate": "0.02",
-                "rounding": "up",
-                "quantum": "0.0001"
-            }]
-        })),
-    )
-    .expect("declarative IBKR CME Event Contract bounds");
-    // 5 * (0.40 + 0.02) = $2.10!
-    assert!(ibkr_debit == q_dec("2.10"));
+    // 4. Unlisted venue whose wire format isn't declared MUST be refused (zero caller-trusted bypass):
+    assert!(matches!(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
+            "ibkr",
+            "ibkr-acct",
+            "POST",
+            "/v1/orders",
+            Some(&json!({ "symbol": "EC-SPX", "qty": "5" })),
+        ),
+        Err("unsupported_order_origin")
+    ));
 }

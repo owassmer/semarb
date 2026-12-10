@@ -7,9 +7,7 @@ use std::path::PathBuf;
 
 use exact::amount::Rounding;
 use exact::certificate::{
-    CertClearingRule, CertCollateralAsset, CertConditioningWitness, CertMultiNumerairePool,
-    CertPathStep, CertPathTrajectory, CertPoolEntry, RejectReason, Verdict, WitnessKind,
-    WitnessLoc,
+    CertClearingRule, CertConditioningWitness, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::fees::{fill_fee, FeeSchedule};
@@ -22,8 +20,8 @@ use proposer::{
     optimal_fragility_order, propose, propose_credal_transport, propose_desk_work_voi,
     propose_treasury_transfer, q_from_i64, q_from_u64, q_ratio_u64, shrunk_lr_evalue,
     solve_tier1_bracket, solve_topk_cvar_subbasket, stated_worlds, verify_clearing_margin,
-    verify_fills_fee_schedules, verify_lp_solution, verify_multi_numeraire_funding,
-    verify_partial_fill_exposure, verify_pathwise_solvency, verify_tier1_bracket, AffinePiece,
+    verify_fills_fee_schedules, verify_lp_solution, verify_partial_fill_exposure,
+    verify_tier1_bracket, AffinePiece,
     BookLevel, Budget, CandidateMove, CanonicalLegFill, CommonShockSpec, ConstraintAuthority,
     CredalTransportRequest, DeskWorkVoiRequest, DiscreteLaw, EscrowStatus, FactorClique,
     FactorGraph, FundedTicketLedger, FundingSpec, FundingWitness, InstrumentBook, LpSolution,
@@ -452,7 +450,7 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
     assert!(es.upper_bound == q_from_u64(20));
 
     // 12. Direct proposer delegates for clearing margin, pathwise solvency, partial-fill exposure,
-    //     GROW e-process, multi-numeraire, VoI, post-grid scan, and Tier-2 credal:
+    //     GROW e-process, VoI, post-grid scan, and Tier-2 credal:
     assert!(
         verify_clearing_margin(&CertClearingRule::DeclaredWorstScenario {
             positions: vec![q_from_i64(-12)],
@@ -460,24 +458,6 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
         })
         .expect("clearing")
             == q_from_u64(12)
-    );
-    assert!(
-        verify_pathwise_solvency(
-            &q_from_u64(50),
-            &[Q::one()],
-            &[q_from_u64(100)],
-            &[CertPathTrajectory {
-                steps: vec![CertPathStep {
-                    mark_prices: vec![q_from_u64(90)],
-                    cumulative_funding_and_carry: Q::zero(),
-                    variation_margin_call: Q::zero(),
-                    maintenance_margin_req: q_from_u64(20),
-                    liquidation_buffer: q_from_u64(5),
-                }],
-            }],
-        )
-        .expect("pathwise")
-            == q_from_u64(15)
     );
     assert!(
         verify_partial_fill_exposure(
@@ -501,28 +481,6 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
         .settle_ticket_verified(1, &[p_null], &e_vals, &Q::zero(), 0)
         .expect("settle verified");
     assert!(credited == q_from_u64(6));
-    assert!(
-        verify_multi_numeraire_funding(
-            &[CertMultiNumerairePool {
-                pool_id: 1,
-                assets: vec![CertCollateralAsset {
-                    asset_id: 1,
-                    balance: q_from_u64(100),
-                    haircut: qu(1, 10),
-                    fx_lo: Q::one(),
-                    fx_hi: Q::one(),
-                }],
-                existing_encumbrance: q_from_u64(30),
-            }],
-            &[CertPoolEntry {
-                pool_id: 1,
-                amount: q_from_u64(60),
-            }],
-            &[],
-        )
-        .expect("mn")
-        .is_zero()
-    );
     assert!(propose_desk_work_voi(
         &pools_enc,
         DeskWorkVoiRequest {

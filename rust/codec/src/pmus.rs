@@ -189,6 +189,11 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         ))
                     }
                 };
+                if let Some(mkt) = tr.get("market").filter(|m| m.is_object()) {
+                    if mkt.get("slug").and_then(Value::as_str).is_some() {
+                        push_pmus_market(channel, &mut events, mkt)?;
+                    }
+                }
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -386,6 +391,31 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
             });
         }
     }
+    if let Some(tick) = m.get("orderPriceMinTickSize").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "orderPriceMinTickSize", tick)?;
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"price_tick")),
+            value: ParamValue::Scalar { value: q },
+        });
+    }
+    if let Some(min_qty) = m.get("minimumTradeQty").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "minimumTradeQty", min_qty)?;
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"least_fill")),
+            value: ParamValue::Scalar { value: q },
+        });
+    }
+    if let Some(fc) = m.get("feeCoefficient").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "feeCoefficient", fc)?;
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"fee_coefficient")),
+            value: ParamValue::Scalar { value: q },
+        });
+    }
+    params.push(Param {
+        quantity: Quantity::of(Scoped::of(b"term", b"full_payout")),
+        value: ParamValue::Scalar { value: Q::one() },
+    });
     events.push(Event::ListingDeclared {
         listing: listing(slug),
         constituting_source: source("pmus_rulebook"),

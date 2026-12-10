@@ -9,6 +9,14 @@ use crate::amount::Rounding;
 use crate::num::{Cmp, PosQ, Sign, Q};
 use crate::opt::Opt;
 
+/// One executed fill term for exact multi-fill venue fee settlement evaluation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FillTerm {
+    pub qty: Q,
+    pub yes_price: Q,
+    pub outlay_price: Q,
+}
+
 /// One progressive notional volume tier in [`FeeSchedule::TieredNotional`].
 /// `upper_notional = Opt::None` denotes the open-ended top tier.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,12 +45,31 @@ pub enum FeeSchedule {
         quantum: PosQ,
     },
     /// Quadratic binary-contract fee `rate * qty * price * (full_payout - price) / full_payout`,
-    /// rounded by `rounding` to `quantum` (e.g. Kalshi taker 0.07 or maker 0.0175 to $0.000001;
-    /// PMUS 0.0695 to $0.01). Reduces to `rate * qty * price * (1 - price)` when `full_payout == 1`.
+    /// rounded per fill by `rounding` to `quantum`.
     Quadratic {
         rate: Q,
         rounding: Rounding,
         quantum: PosQ,
+    },
+    /// Order-level cumulative quadratic fee law (Polymarket US straight schedule):
+    /// `raw = rate * qty * price * (full_payout - price) / full_payout`, rounded via `rounding`
+    /// (`HalfEven` to `$0.01`) with cumulative order cap `<= rounding(quantum, sum raw_i)` and
+    /// optional arrears `rebate_rate` (e.g. `7/10` daily API taker rebate; gross is reserved at
+    /// execution, net is `gross * (1 - rebate_rate)`).
+    QuadraticCumulative {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+        rebate_rate: Q,
+    },
+    /// Order-level fee-accumulator quadratic law (Kalshi schedule):
+    /// `trade_fee = ceil(trade_quantum, raw)` (`$0.000001`), cash change aligned to
+    /// `balance_precision` (`$0.0001` direct member or `$0.01` FCM), with per-order rounding-fee
+    /// accumulator rebating whole `balance_precision` increments across fills.
+    QuadraticAccumulator {
+        rate: Q,
+        trade_quantum: PosQ,
+        balance_precision: PosQ,
     },
     /// Fixed non-convex per-order ticket, gas, or settlement-rail fee (charged whenever `qty > 0`).
     FlatTicket { fee: Q },
@@ -252,6 +279,35 @@ pub fn fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q) -> 
                 value: rounding.apply(quantum, &raw),
             },
         },
+        FeeSchedule::QuadraticCumulative {
+            rate,
+            rounding,
+            quantum,
+            rebate_rate,
+        } => {
+            if rebate_rate.is_negative() || !le_q(rebate_rate, &Q::one()) {
+                return Opt::None;
+            }
+            match raw_quadratic_fee(rate, qty, price, full_payout) {
+                Opt::None => Opt::None,
+                Opt::Some { value: raw } => Opt::Some {
+                    value: rounding.apply(quantum, &raw),
+                },
+            }
+        }
+        FeeSchedule::QuadraticAccumulator {
+            rate,
+            trade_quantum,
+            balance_precision,
+        } => match raw_quadratic_fee(rate, qty, price, full_payout) {
+            Opt::None => Opt::None,
+            Opt::Some { value: raw } => {
+                let trade_fee = Rounding::Up.apply(trade_quantum, &raw);
+                Opt::Some {
+                    value: Rounding::Up.apply(balance_precision, &trade_fee),
+                }
+            }
+        },
         FeeSchedule::FlatTicket { fee } => {
             if fee.is_negative() {
                 return Opt::None;
@@ -327,6 +383,212 @@ pub fn fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q) -> 
             }
         }
     }
+}
+
+/// Net economic fee on a single fill after any published arrears rebate (e.g. Polymarket US
+/// 70% daily API taker rebate). Pre-trade cash reserves still use gross [`fill_fee`] /
+/// `binary_order_debit` because arrears rebates settle the next day.
+pub fn net_fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q> {
+    match fill_fee(schedule, qty, price, full_payout) {
+        Opt::None => Opt::None,
+        Opt::Some { value: gross } => match schedule {
+            FeeSchedule::QuadraticCumulative { rebate_rate, .. } => {
+                let keep = Q::one().sub(rebate_rate);
+                Opt::Some {
+                    value: gross.mul(&keep),
+                }
+            }
+            FeeSchedule::Zero
+            | FeeSchedule::PerContract { .. }
+            | FeeSchedule::Notional { .. }
+            | FeeSchedule::Quadratic { .. }
+            | FeeSchedule::QuadraticAccumulator { .. }
+            | FeeSchedule::FlatTicket { .. }
+            | FeeSchedule::MinTicketPerContract { .. }
+            | FeeSchedule::MinTicketNotional { .. }
+            | FeeSchedule::TieredNotional { .. }
+            | FeeSchedule::CarryFinancing { .. } => Opt::Some { value: gross },
+        },
+    }
+}
+
+/// Exact arrears rebate posting: `rounding(quantum, gross_fees * rebate_rate)` (e.g. Polymarket US
+/// 70% daily API taker rebate, rounded `HalfEven` to `$0.01`).
+pub fn eval_rebate(
+    gross_fees: &Q,
+    rebate_rate: &Q,
+    rounding: Rounding,
+    quantum: &PosQ,
+) -> Opt<Q> {
+    if gross_fees.is_negative() || rebate_rate.is_negative() || !le_q(rebate_rate, &Q::one()) {
+        return Opt::None;
+    }
+    Opt::Some {
+        value: rounding.apply(quantum, &gross_fees.mul(rebate_rate)),
+    }
+}
+
+struct PriceLevelAccum {
+    price: Q,
+    cum_raw: Q,
+    prev_rounded: Q,
+}
+
+fn find_price_accum(levels: &[PriceLevelAccum], price: &Q) -> Opt<usize> {
+    let mut i: usize = 0;
+    while i < levels.len() {
+        if levels[i].price.sub(price).is_zero() {
+            return Opt::Some { value: i };
+        }
+        i += 1;
+    }
+    Opt::None
+}
+
+fn step_price_accum(
+    levels: &mut Vec<PriceLevelAccum>,
+    price: &Q,
+    raw: Q,
+    quantum: &PosQ,
+) -> Q {
+    match find_price_accum(levels, price) {
+        Opt::Some { value: idx } => {
+            let next_raw = levels[idx].cum_raw.add(&raw);
+            let now_rounded = Rounding::HalfEven.apply(quantum, &next_raw);
+            let delta = now_rounded.sub(&levels[idx].prev_rounded);
+            levels[idx].cum_raw = next_raw;
+            levels[idx].prev_rounded = now_rounded;
+            delta
+        }
+        Opt::None => {
+            let now_rounded = Rounding::HalfEven.apply(quantum, &raw);
+            levels.push(PriceLevelAccum {
+                price: price.clone(),
+                cum_raw: raw,
+                prev_rounded: now_rounded.clone(),
+            });
+            now_rounded
+        }
+    }
+}
+
+fn eval_pmus_buy_order_fees(
+    rate: &Q,
+    quantum: &PosQ,
+    fills: &[FillTerm],
+    full_payout: &Q,
+) -> Opt<Vec<Q>> {
+    let mut out: Vec<Q> = Vec::new();
+    let mut levels: Vec<PriceLevelAccum> = Vec::new();
+    let mut i: usize = 0;
+    while i < fills.len() {
+        let f = &fills[i];
+        let raw = match raw_quadratic_fee(rate, &f.qty, &f.yes_price, full_payout) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+        let delta = step_price_accum(&mut levels, &f.yes_price, raw, quantum);
+        out.push(delta);
+        i += 1;
+    }
+    Opt::Some { value: out }
+}
+
+fn eval_pmus_sell_order_fees(
+    rate: &Q,
+    quantum: &PosQ,
+    fills: &[FillTerm],
+    full_payout: &Q,
+) -> Opt<Vec<Q>> {
+    let mut out: Vec<Q> = Vec::new();
+    let mut cum_raw = Q::zero();
+    let mut cum_collected = Q::zero();
+    let mut i: usize = 0;
+    while i < fills.len() {
+        let f = &fills[i];
+        let raw = match raw_quadratic_fee(rate, &f.qty, &f.yes_price, full_payout) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+        let next_cum = cum_raw.add(&raw);
+        let per_fill = Rounding::HalfEven.apply(quantum, &raw);
+        let cap_total = Rounding::HalfEven.apply(quantum, &next_cum);
+        let room = Q::zero().max(&cap_total.sub(&cum_collected));
+        let posted = per_fill.min(&room);
+        cum_raw = next_cum;
+        cum_collected = cum_collected.add(&posted);
+        out.push(posted);
+        i += 1;
+    }
+    Opt::Some { value: out }
+}
+
+/// Exact per-fill taker fee evaluation under Polymarket US's published cumulative `HalfEven`
+/// `$0.01` order fee law (`rows/evidence/sources/22d3a860...md`):
+/// - Opening buy multi-fills accumulate `raw = rate * q * p * (F - p) / F` per price level and
+///   post `HalfEven(cum_raw) - prev_rounded`.
+/// - Closing sell multi-fills post `min(HalfEven(raw_i), max(0, HalfEven(cum_raw) - cum_collected))`.
+pub fn eval_pmus_order_fees(
+    rate: &Q,
+    quantum: &PosQ,
+    is_buy_opening: bool,
+    fills: &[FillTerm],
+    full_payout: &Q,
+) -> Opt<Vec<Q>> {
+    if rate.is_negative() || !le_q(rate, &Q::one()) || !full_payout.is_positive() {
+        return Opt::None;
+    }
+    if is_buy_opening {
+        eval_pmus_buy_order_fees(rate, quantum, fills, full_payout)
+    } else {
+        eval_pmus_sell_order_fees(rate, quantum, fills, full_payout)
+    }
+}
+
+/// Exact per-fill fee evaluation under Kalshi's published 5-step fee accumulator
+/// (`rows/evidence/sources/de3dc045...md`):
+/// 1. `trade_fee = ceil(trade_quantum, raw)` (`$0.000001`),
+/// 2. `aligned_outlay = ceil(balance_precision, qty * outlay_price + trade_fee)`,
+/// 3. `rounding_fee = aligned_outlay - (qty * outlay_price + trade_fee)`,
+/// 4. `accum += rounding_fee`,
+/// 5. `rebate = min(floor_precision(accum), floor_precision(trade_fee + rounding_fee))`,
+///    `accum -= rebate`, `net_fee = trade_fee + rounding_fee - rebate`.
+pub fn eval_kalshi_order_fees(
+    rate: &Q,
+    trade_quantum: &PosQ,
+    balance_precision: &PosQ,
+    fills: &[FillTerm],
+    full_payout: &Q,
+) -> Opt<Vec<Q>> {
+    if rate.is_negative() || !le_q(rate, &Q::one()) || !full_payout.is_positive() {
+        return Opt::None;
+    }
+    let mut out: Vec<Q> = Vec::new();
+    let mut accum = Q::zero();
+    let mut i: usize = 0;
+    while i < fills.len() {
+        let f = &fills[i];
+        if f.outlay_price.is_negative() {
+            return Opt::None;
+        }
+        let raw = match raw_quadratic_fee(rate, &f.qty, &f.yes_price, full_payout) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+        let trade_fee = Rounding::Up.apply(trade_quantum, &raw);
+        let gross_outlay = f.qty.mul(&f.outlay_price).add(&trade_fee);
+        let aligned_outlay = Rounding::Up.apply(balance_precision, &gross_outlay);
+        let rounding_fee = aligned_outlay.sub(&gross_outlay);
+        let next_accum = accum.add(&rounding_fee);
+        let gross_fee = trade_fee.add(&rounding_fee);
+        let avail_rebate = Rounding::Down.apply(balance_precision, &next_accum);
+        let max_rebate = Rounding::Down.apply(balance_precision, &gross_fee);
+        let rebate = avail_rebate.min(&max_rebate);
+        accum = next_accum.sub(&rebate);
+        out.push(gross_fee.sub(&rebate));
+        i += 1;
+    }
+    Opt::Some { value: out }
 }
 
 /// Exact charge for a sequence of fills under an order-level cumulative accumulator:

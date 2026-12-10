@@ -22,11 +22,10 @@ use std::collections::BTreeMap;
 use exact::amount::Rounding;
 use exact::certificate::{
     check_cancel_relief, check_clearing_margin, check_disjoint_rfq_exit,
-    check_multi_numeraire_pool_funding, check_partial_fill_exposure, check_pathwise_solvency,
-    check_phase2_prefix_release, check_pool_funding, check_sequential_prefix_exposure,
-    check_treasury_transition, directional_ladder_margin as cert_directional_ladder_margin,
-    mutually_exclusive_margin, CertClearingRule, CertEscrowStatus, CertMultiNumerairePool,
-    CertPathTrajectory, CertPoolBalance, CertPoolEntry, CertTreasuryOp,
+    check_partial_fill_exposure, check_phase2_prefix_release, check_pool_funding,
+    check_sequential_prefix_exposure, check_treasury_transition,
+    directional_ladder_margin as cert_directional_ladder_margin, mutually_exclusive_margin,
+    CertClearingRule, CertEscrowStatus, CertPoolBalance, CertPoolEntry, CertTreasuryOp,
 };
 use exact::fees::FeeSchedule;
 use exact::funding::linear_order_bounds;
@@ -871,36 +870,6 @@ pub fn build_and_verify_funding_witness(
 /// `exact::certificate::check_clearing_margin`.
 pub fn verify_clearing_margin(rule: &CertClearingRule) -> Result<Q, ProposerError> {
     verdict_to_result(check_clearing_margin(rule))
-}
-
-/// Delegate path-wise intermediate MTM/funding/VM/liquidation solvency directly to `#![no_std]`
-/// `exact::certificate::check_pathwise_solvency` (MTM computed strictly inside `exact`).
-pub fn verify_pathwise_solvency(
-    initial_equity: &Q,
-    positions: &[Q],
-    entry_prices: &[Q],
-    trajectories: &[CertPathTrajectory],
-) -> Result<Q, ProposerError> {
-    verdict_to_result(check_pathwise_solvency(
-        initial_equity,
-        positions,
-        entry_prices,
-        trajectories,
-    ))
-}
-
-/// Delegate multi-numeraire segregated collateral funding (haircuts + FX bounds) directly to
-/// `#![no_std]` `exact::certificate::check_multi_numeraire_pool_funding`.
-pub fn verify_multi_numeraire_funding(
-    pools: &[CertMultiNumerairePool],
-    additional_reserves: &[CertPoolEntry],
-    post_cancel_floors: &[CertPoolEntry],
-) -> Result<Q, ProposerError> {
-    verdict_to_result(check_multi_numeraire_pool_funding(
-        pools,
-        additional_reserves,
-        post_cancel_floors,
-    ))
 }
 
 pub fn verify_funding_witness(

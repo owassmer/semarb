@@ -3781,14 +3781,14 @@ impl_def certificate.WitnessKind.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::RejectReason}::clone]:
-    Source: 'exact/src/certificate.rs', lines 61:9-61:14
+    Source: 'exact/src/certificate.rs', lines 60:9-60:14
     Visibility: public -/
 def certificate.RejectReason.Insts.CoreCloneClone.clone
   (self : certificate.RejectReason) : Result certificate.RejectReason := do
   ok self
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::RejectReason}]
-    Source: 'exact/src/certificate.rs', lines 61:9-61:14 -/
+    Source: 'exact/src/certificate.rs', lines 60:9-60:14 -/
 @[reducible]
 def certificate.RejectReason.Insts.CoreCloneClone : core.clone.Clone
   certificate.RejectReason := {
@@ -3796,7 +3796,7 @@ def certificate.RejectReason.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::Copy for exact::certificate::RejectReason}]
-    Source: 'exact/src/certificate.rs', lines 61:16-61:20 -/
+    Source: 'exact/src/certificate.rs', lines 60:16-60:20 -/
 @[reducible]
 def certificate.RejectReason.Insts.CoreMarkerCopy : core.marker.Copy
   certificate.RejectReason := {
@@ -3804,7 +3804,7 @@ def certificate.RejectReason.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::RejectReason> for exact::certificate::RejectReason}::eq]:
-    Source: 'exact/src/certificate.rs', lines 61:22-61:31
+    Source: 'exact/src/certificate.rs', lines 60:22-60:31
     Visibility: public -/
 def certificate.RejectReason.Insts.CoreCmpPartialEqRejectReason.eq
   (self : certificate.RejectReason) (other : certificate.RejectReason) :
@@ -3815,7 +3815,7 @@ def certificate.RejectReason.Insts.CoreCmpPartialEqRejectReason.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::RejectReason> for exact::certificate::RejectReason}]
-    Source: 'exact/src/certificate.rs', lines 61:22-61:31 -/
+    Source: 'exact/src/certificate.rs', lines 60:22-60:31 -/
 @[reducible]
 def certificate.RejectReason.Insts.CoreCmpPartialEqRejectReason :
   core.cmp.PartialEq certificate.RejectReason certificate.RejectReason := {
@@ -3823,14 +3823,14 @@ def certificate.RejectReason.Insts.CoreCmpPartialEqRejectReason :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::RejectReason}]
-    Source: 'exact/src/certificate.rs', lines 61:22-61:31 -/
+    Source: 'exact/src/certificate.rs', lines 60:22-60:31 -/
 @[reducible]
 def certificate.RejectReason.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.RejectReason := {
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::RejectReason}]
-    Source: 'exact/src/certificate.rs', lines 61:33-61:35 -/
+    Source: 'exact/src/certificate.rs', lines 60:33-60:35 -/
 @[reducible]
 impl_def certificate.RejectReason.Insts.CoreCmpEq : core.cmp.Eq
   certificate.RejectReason := {
@@ -3840,7 +3840,7 @@ impl_def certificate.RejectReason.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::Verdict<T>}::clone]:
-    Source: 'exact/src/certificate.rs', lines 111:9-111:14
+    Source: 'exact/src/certificate.rs', lines 107:9-107:14
     Visibility: public -/
 def certificate.Verdict.Insts.CoreCloneClone.clone
   {T : Type _} (corecloneCloneInst : core.clone.Clone T)
@@ -3861,7 +3861,7 @@ def certificate.Verdict.Insts.CoreCloneClone.clone
     ok (certificate.Verdict.Rejected rr)
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::Verdict<T>}]
-    Source: 'exact/src/certificate.rs', lines 111:9-111:14 -/
+    Source: 'exact/src/certificate.rs', lines 107:9-107:14 -/
 @[reducible]
 def certificate.Verdict.Insts.CoreCloneClone {T : Type _} (corecloneCloneInst :
   core.clone.Clone T) : core.clone.Clone (certificate.Verdict T) := {
@@ -3869,7 +3869,7 @@ def certificate.Verdict.Insts.CoreCloneClone {T : Type _} (corecloneCloneInst :
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::Verdict<T>> for exact::certificate::Verdict<T>}::eq]:
-    Source: 'exact/src/certificate.rs', lines 111:16-111:25
+    Source: 'exact/src/certificate.rs', lines 107:16-107:25
     Visibility: public -/
 def certificate.Verdict.Insts.CoreCmpPartialEqVerdict.eq
   {T : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
@@ -3915,7 +3915,7 @@ def certificate.Verdict.Insts.CoreCmpPartialEqVerdict.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::Verdict<T>> for exact::certificate::Verdict<T>}]
-    Source: 'exact/src/certificate.rs', lines 111:16-111:25 -/
+    Source: 'exact/src/certificate.rs', lines 107:16-107:25 -/
 @[reducible]
 def certificate.Verdict.Insts.CoreCmpPartialEqVerdict {T : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq T T) : core.cmp.PartialEq
@@ -3925,7 +3925,7 @@ def certificate.Verdict.Insts.CoreCmpPartialEqVerdict {T : Type _}
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::Verdict<T>}]
-    Source: 'exact/src/certificate.rs', lines 111:16-111:25 -/
+    Source: 'exact/src/certificate.rs', lines 107:16-107:25 -/
 @[reducible]
 def certificate.Verdict.Insts.CoreMarkerStructuralPartialEq {T : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq T T) :
@@ -3933,7 +3933,7 @@ def certificate.Verdict.Insts.CoreMarkerStructuralPartialEq {T : Type _}
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::Verdict<T>}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 111:27-111:29
+    Source: 'exact/src/certificate.rs', lines 107:27-107:29
     Visibility: public -/
 def certificate.Verdict.Insts.CoreCmpEq.assert_fields_are_eq
   {T : Type _} (corecmpEqInst : core.cmp.Eq T) (self : certificate.Verdict T) :
@@ -3942,7 +3942,7 @@ def certificate.Verdict.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::Verdict<T>}]
-    Source: 'exact/src/certificate.rs', lines 111:27-111:29 -/
+    Source: 'exact/src/certificate.rs', lines 107:27-107:29 -/
 @[reducible]
 def certificate.Verdict.Insts.CoreCmpEq {T : Type _} (corecmpEqInst :
   core.cmp.Eq T) : core.cmp.Eq (certificate.Verdict T) := {
@@ -3953,7 +3953,7 @@ def certificate.Verdict.Insts.CoreCmpEq {T : Type _} (corecmpEqInst :
 }
 
 /-- [exact::certificate::eq_q]:
-    Source: 'exact/src/certificate.rs', lines 131:0-136:1 -/
+    Source: 'exact/src/certificate.rs', lines 127:0-132:1 -/
 def certificate.eq_q (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -3962,7 +3962,7 @@ def certificate.eq_q (a : num.Q) (b : num.Q) : Result Bool := do
   | num.Cmp.Greater => ok false
 
 /-- [exact::certificate::lt_q]:
-    Source: 'exact/src/certificate.rs', lines 138:0-143:1 -/
+    Source: 'exact/src/certificate.rs', lines 134:0-139:1 -/
 def certificate.lt_q (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -3971,7 +3971,7 @@ def certificate.lt_q (a : num.Q) (b : num.Q) : Result Bool := do
   | num.Cmp.Greater => ok false
 
 /-- [exact::certificate::le_q]:
-    Source: 'exact/src/certificate.rs', lines 145:0-150:1 -/
+    Source: 'exact/src/certificate.rs', lines 141:0-146:1 -/
 def certificate.le_q (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -3980,7 +3980,7 @@ def certificate.le_q (a : num.Q) (b : num.Q) : Result Bool := do
   | num.Cmp.Greater => ok false
 
 /-- [exact::certificate::gt_q]:
-    Source: 'exact/src/certificate.rs', lines 152:0-157:1 -/
+    Source: 'exact/src/certificate.rs', lines 148:0-153:1 -/
 def certificate.gt_q (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -4000,13 +4000,13 @@ def num.Q.is_negative (self : num.Q) : Result Bool := do
     | num.Sign.Neg => ok true
 
 /-- [exact::certificate::is_nonneg]:
-    Source: 'exact/src/certificate.rs', lines 159:0-161:1 -/
+    Source: 'exact/src/certificate.rs', lines 155:0-157:1 -/
 def certificate.is_nonneg (x : num.Q) : Result Bool := do
   let b ← num.Q.is_negative x
   ok (¬ b)
 
 /-- [exact::certificate::on_whole]:
-    Source: 'exact/src/certificate.rs', lines 163:0-168:1 -/
+    Source: 'exact/src/certificate.rs', lines 159:0-164:1 -/
 def certificate.on_whole (part : num.Part) : Result Bool := do
   match part with
   | num.Part.Whole => ok true
@@ -4021,7 +4021,7 @@ def num.Q.zero : Result num.Q := do
   ok num.Q.Zero
 
 /-- [exact::certificate::zero_vec]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 173:4-176:5 -/
+    Source: 'exact/src/certificate.rs', lines 169:4-172:5 -/
 @[rust_loop_body]
 def certificate.zero_vec_loop.body
   (n : Std.Usize) (out : alloc.vec.Vec num.Q) (i : Std.Usize) :
@@ -4037,7 +4037,7 @@ def certificate.zero_vec_loop.body
   else ok (done out)
 
 /-- [exact::certificate::zero_vec]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 173:4-176:5 -/
+    Source: 'exact/src/certificate.rs', lines 169:4-172:5 -/
 @[rust_loop]
 def certificate.zero_vec_loop
   (n : Std.Usize) (out : alloc.vec.Vec num.Q) (i : Std.Usize) :
@@ -4048,13 +4048,13 @@ def certificate.zero_vec_loop
     (out, i)
 
 /-- [exact::certificate::zero_vec]:
-    Source: 'exact/src/certificate.rs', lines 170:0-178:1 -/
+    Source: 'exact/src/certificate.rs', lines 166:0-174:1 -/
 @[reducible]
 def certificate.zero_vec (n : Std.Usize) : Result (alloc.vec.Vec num.Q) := do
   certificate.zero_vec_loop n (alloc.vec.Vec.new num.Q) 0#usize
 
 /-- [exact::certificate::zero_flags]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 183:4-186:5 -/
+    Source: 'exact/src/certificate.rs', lines 179:4-182:5 -/
 @[rust_loop_body]
 def certificate.zero_flags_loop.body
   (n : Std.Usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
@@ -4069,7 +4069,7 @@ def certificate.zero_flags_loop.body
   else ok (done out)
 
 /-- [exact::certificate::zero_flags]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 183:4-186:5 -/
+    Source: 'exact/src/certificate.rs', lines 179:4-182:5 -/
 @[rust_loop]
 def certificate.zero_flags_loop
   (n : Std.Usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
@@ -4080,14 +4080,14 @@ def certificate.zero_flags_loop
     (out, i)
 
 /-- [exact::certificate::zero_flags]:
-    Source: 'exact/src/certificate.rs', lines 180:0-188:1 -/
+    Source: 'exact/src/certificate.rs', lines 176:0-184:1 -/
 @[reducible]
 def certificate.zero_flags
   (n : Std.Usize) : Result (alloc.vec.Vec Std.U8) := do
   certificate.zero_flags_loop n (alloc.vec.Vec.new Std.U8) 0#usize
 
 /-- [exact::certificate::dot_q]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 196:4-199:5 -/
+    Source: 'exact/src/certificate.rs', lines 192:4-195:5 -/
 @[rust_loop_body]
 def certificate.dot_q_loop.body
   (a : Slice num.Q) (b : Slice num.Q) (acc : num.Q) (i : Std.Usize) :
@@ -4105,7 +4105,7 @@ def certificate.dot_q_loop.body
   else ok (done acc)
 
 /-- [exact::certificate::dot_q]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 196:4-199:5 -/
+    Source: 'exact/src/certificate.rs', lines 192:4-195:5 -/
 @[rust_loop]
 def certificate.dot_q_loop
   (a : Slice num.Q) (b : Slice num.Q) (acc : num.Q) (i : Std.Usize) :
@@ -4116,7 +4116,7 @@ def certificate.dot_q_loop
     (acc, i)
 
 /-- [exact::certificate::dot_q]:
-    Source: 'exact/src/certificate.rs', lines 190:0-201:1 -/
+    Source: 'exact/src/certificate.rs', lines 186:0-197:1 -/
 def certificate.dot_q
   (a : Slice num.Q) (b : Slice num.Q) : Result (opt.Opt num.Q) := do
   let i := Slice.len a
@@ -4129,7 +4129,7 @@ def certificate.dot_q
     ok (opt.Opt.Some acc1)
 
 /-- [exact::certificate::eq_q_slice]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 208:4-215:1 -/
+    Source: 'exact/src/certificate.rs', lines 204:4-211:1 -/
 @[rust_loop_body]
 def certificate.eq_q_slice_loop.body
   (a : Slice num.Q) (b : Slice num.Q) (i : Std.Usize) :
@@ -4148,7 +4148,7 @@ def certificate.eq_q_slice_loop.body
   else ok (done true)
 
 /-- [exact::certificate::eq_q_slice]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 208:4-215:1 -/
+    Source: 'exact/src/certificate.rs', lines 204:4-211:1 -/
 @[rust_loop]
 def certificate.eq_q_slice_loop
   (a : Slice num.Q) (b : Slice num.Q) (i : Std.Usize) : Result Bool := do
@@ -4157,7 +4157,7 @@ def certificate.eq_q_slice_loop
     i
 
 /-- [exact::certificate::eq_q_slice]:
-    Source: 'exact/src/certificate.rs', lines 203:0-215:1 -/
+    Source: 'exact/src/certificate.rs', lines 199:0-211:1 -/
 def certificate.eq_q_slice
   (a : Slice num.Q) (b : Slice num.Q) : Result Bool := do
   let i := Slice.len a
@@ -4178,7 +4178,7 @@ def num.Q.is_positive (self : num.Q) : Result Bool := do
     | num.Sign.Neg => ok false
 
 /-- [exact::certificate::flag_if_positive]:
-    Source: 'exact/src/certificate.rs', lines 217:0-223:1 -/
+    Source: 'exact/src/certificate.rs', lines 213:0-219:1 -/
 def certificate.flag_if_positive
   (flag : Std.U8) (qty : num.Q) : Result Std.U8 := do
   let b ← num.Q.is_positive qty
@@ -4187,7 +4187,7 @@ def certificate.flag_if_positive
   else ok flag
 
 /-- [exact::certificate::min_opt_q]:
-    Source: 'exact/src/certificate.rs', lines 225:0-232:1 -/
+    Source: 'exact/src/certificate.rs', lines 221:0-228:1 -/
 def certificate.min_opt_q
   (cur : opt.Opt num.Q) (next : num.Q) : Result (opt.Opt num.Q) := do
   match cur with
@@ -4196,20 +4196,20 @@ def certificate.min_opt_q
                           ok (opt.Opt.Some q)
 
 /-- [exact::certificate::unwrap_opt_q_or_zero]:
-    Source: 'exact/src/certificate.rs', lines 234:0-239:1 -/
+    Source: 'exact/src/certificate.rs', lines 230:0-235:1 -/
 def certificate.unwrap_opt_q_or_zero (v : opt.Opt num.Q) : Result num.Q := do
   match v with
   | opt.Opt.None => num.Q.zero
   | opt.Opt.Some value => ok value
 
 /-- [exact::certificate::idx_loc]:
-    Source: 'exact/src/certificate.rs', lines 241:0-243:1 -/
+    Source: 'exact/src/certificate.rs', lines 237:0-239:1 -/
 def certificate.idx_loc
   (index : Std.Usize) : Result certificate.WitnessLoc := do
   ok (certificate.WitnessLoc.Index index)
 
 /-- [exact::certificate::pair_loc]:
-    Source: 'exact/src/certificate.rs', lines 245:0-247:1 -/
+    Source: 'exact/src/certificate.rs', lines 241:0-243:1 -/
 def certificate.pair_loc
   (primary : Std.Usize) (secondary : Std.Usize) :
   Result certificate.WitnessLoc
@@ -4217,13 +4217,13 @@ def certificate.pair_loc
   ok (certificate.WitnessLoc.Pair primary secondary)
 
 /-- [exact::certificate::pool_loc]:
-    Source: 'exact/src/certificate.rs', lines 249:0-251:1 -/
+    Source: 'exact/src/certificate.rs', lines 245:0-247:1 -/
 def certificate.pool_loc
   (pool_id : Std.U64) : Result certificate.WitnessLoc := do
   ok (certificate.WitnessLoc.Pool pool_id)
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertBookLevel}::clone]:
-    Source: 'exact/src/certificate.rs', lines 258:9-258:14
+    Source: 'exact/src/certificate.rs', lines 254:9-254:14
     Visibility: public -/
 def certificate.CertBookLevel.Insts.CoreCloneClone.clone
   (self : certificate.CertBookLevel) : Result certificate.CertBookLevel := do
@@ -4233,7 +4233,7 @@ def certificate.CertBookLevel.Insts.CoreCloneClone.clone
   ok { price := q, qty := q1, max_fee_per_ct := q2 }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertBookLevel}]
-    Source: 'exact/src/certificate.rs', lines 258:9-258:14 -/
+    Source: 'exact/src/certificate.rs', lines 254:9-254:14 -/
 @[reducible]
 def certificate.CertBookLevel.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertBookLevel := {
@@ -4241,7 +4241,7 @@ def certificate.CertBookLevel.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertBookLevel> for exact::certificate::CertBookLevel}::eq]:
-    Source: 'exact/src/certificate.rs', lines 258:16-258:25
+    Source: 'exact/src/certificate.rs', lines 254:16-254:25
     Visibility: public -/
 def certificate.CertBookLevel.Insts.CoreCmpPartialEqCertBookLevel.eq
   (self : certificate.CertBookLevel) (other : certificate.CertBookLevel) :
@@ -4258,7 +4258,7 @@ def certificate.CertBookLevel.Insts.CoreCmpPartialEqCertBookLevel.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertBookLevel> for exact::certificate::CertBookLevel}]
-    Source: 'exact/src/certificate.rs', lines 258:16-258:25 -/
+    Source: 'exact/src/certificate.rs', lines 254:16-254:25 -/
 @[reducible]
 def certificate.CertBookLevel.Insts.CoreCmpPartialEqCertBookLevel :
   core.cmp.PartialEq certificate.CertBookLevel certificate.CertBookLevel := {
@@ -4266,21 +4266,21 @@ def certificate.CertBookLevel.Insts.CoreCmpPartialEqCertBookLevel :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertBookLevel}]
-    Source: 'exact/src/certificate.rs', lines 258:16-258:25 -/
+    Source: 'exact/src/certificate.rs', lines 254:16-254:25 -/
 @[reducible]
 def certificate.CertBookLevel.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertBookLevel := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertBookLevel}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 258:27-258:29
+    Source: 'exact/src/certificate.rs', lines 254:27-254:29
     Visibility: public -/
 def certificate.CertBookLevel.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertBookLevel) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertBookLevel}]
-    Source: 'exact/src/certificate.rs', lines 258:27-258:29 -/
+    Source: 'exact/src/certificate.rs', lines 254:27-254:29 -/
 @[reducible]
 def certificate.CertBookLevel.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertBookLevel := {
@@ -4291,7 +4291,7 @@ def certificate.CertBookLevel.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{exact::certificate::CertBookLevel}::effective_buy_cost]:
-    Source: 'exact/src/certificate.rs', lines 266:4-268:5
+    Source: 'exact/src/certificate.rs', lines 262:4-264:5
     Visibility: public -/
 def certificate.CertBookLevel.effective_buy_cost
   (self : certificate.CertBookLevel) : Result num.Q := do
@@ -4305,14 +4305,14 @@ def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
   num.Q.add self q
 
 /-- [exact::certificate::{exact::certificate::CertBookLevel}::effective_sell_receipt]:
-    Source: 'exact/src/certificate.rs', lines 270:4-272:5
+    Source: 'exact/src/certificate.rs', lines 266:4-268:5
     Visibility: public -/
 def certificate.CertBookLevel.effective_sell_receipt
   (self : certificate.CertBookLevel) : Result num.Q := do
   num.Q.sub self.price self.max_fee_per_ct
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertInstrumentBook}::clone]:
-    Source: 'exact/src/certificate.rs', lines 276:9-276:14
+    Source: 'exact/src/certificate.rs', lines 272:9-272:14
     Visibility: public -/
 def certificate.CertInstrumentBook.Insts.CoreCloneClone.clone
   (self : certificate.CertInstrumentBook) :
@@ -4328,7 +4328,7 @@ def certificate.CertInstrumentBook.Insts.CoreCloneClone.clone
   ok { asks := v, bids := v1, flat_ticket_fee := q }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertInstrumentBook}]
-    Source: 'exact/src/certificate.rs', lines 276:9-276:14 -/
+    Source: 'exact/src/certificate.rs', lines 272:9-272:14 -/
 @[reducible]
 def certificate.CertInstrumentBook.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertInstrumentBook := {
@@ -4336,7 +4336,7 @@ def certificate.CertInstrumentBook.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertInstrumentBook> for exact::certificate::CertInstrumentBook}::eq]:
-    Source: 'exact/src/certificate.rs', lines 276:16-276:25
+    Source: 'exact/src/certificate.rs', lines 272:16-272:25
     Visibility: public -/
 def certificate.CertInstrumentBook.Insts.CoreCmpPartialEqCertInstrumentBook.eq
   (self : certificate.CertInstrumentBook)
@@ -4361,7 +4361,7 @@ def certificate.CertInstrumentBook.Insts.CoreCmpPartialEqCertInstrumentBook.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertInstrumentBook> for exact::certificate::CertInstrumentBook}]
-    Source: 'exact/src/certificate.rs', lines 276:16-276:25 -/
+    Source: 'exact/src/certificate.rs', lines 272:16-272:25 -/
 @[reducible]
 def certificate.CertInstrumentBook.Insts.CoreCmpPartialEqCertInstrumentBook :
   core.cmp.PartialEq certificate.CertInstrumentBook
@@ -4371,21 +4371,21 @@ def certificate.CertInstrumentBook.Insts.CoreCmpPartialEqCertInstrumentBook :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertInstrumentBook}]
-    Source: 'exact/src/certificate.rs', lines 276:16-276:25 -/
+    Source: 'exact/src/certificate.rs', lines 272:16-272:25 -/
 @[reducible]
 def certificate.CertInstrumentBook.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertInstrumentBook := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertInstrumentBook}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 276:27-276:29
+    Source: 'exact/src/certificate.rs', lines 272:27-272:29
     Visibility: public -/
 def certificate.CertInstrumentBook.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertInstrumentBook) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertInstrumentBook}]
-    Source: 'exact/src/certificate.rs', lines 276:27-276:29 -/
+    Source: 'exact/src/certificate.rs', lines 272:27-272:29 -/
 @[reducible]
 def certificate.CertInstrumentBook.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertInstrumentBook := {
@@ -4396,7 +4396,7 @@ def certificate.CertInstrumentBook.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::buy_unit_risk]:
-    Source: 'exact/src/certificate.rs', lines 283:0-286:1 -/
+    Source: 'exact/src/certificate.rs', lines 279:0-282:1 -/
 def certificate.buy_unit_risk
   (level : certificate.CertBookLevel) (floor : num.Q) : Result num.Q := do
   let q ← certificate.CertBookLevel.effective_buy_cost level
@@ -4405,7 +4405,7 @@ def certificate.buy_unit_risk
   num.Q.max q1 raw
 
 /-- [exact::certificate::sell_unit_risk]:
-    Source: 'exact/src/certificate.rs', lines 288:0-291:1 -/
+    Source: 'exact/src/certificate.rs', lines 284:0-287:1 -/
 def certificate.sell_unit_risk
   (level : certificate.CertBookLevel) (cap : num.Q) : Result num.Q := do
   let q ← certificate.CertBookLevel.effective_sell_receipt level
@@ -4414,7 +4414,7 @@ def certificate.sell_unit_risk
   num.Q.max q1 raw
 
 /-- [exact::certificate::sum_ask_conjugate]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 296:4-304:5 -/
+    Source: 'exact/src/certificate.rs', lines 292:4-300:5 -/
 @[rust_loop_body]
 def certificate.sum_ask_conjugate_loop.body
   (asks : Slice certificate.CertBookLevel) (p : num.Q) (lambda : num.Q)
@@ -4442,7 +4442,7 @@ def certificate.sum_ask_conjugate_loop.body
   else ok (done acc)
 
 /-- [exact::certificate::sum_ask_conjugate]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 296:4-304:5 -/
+    Source: 'exact/src/certificate.rs', lines 292:4-300:5 -/
 @[rust_loop]
 def certificate.sum_ask_conjugate_loop
   (asks : Slice certificate.CertBookLevel) (p : num.Q) (lambda : num.Q)
@@ -4455,7 +4455,7 @@ def certificate.sum_ask_conjugate_loop
     (acc, i)
 
 /-- [exact::certificate::sum_ask_conjugate]:
-    Source: 'exact/src/certificate.rs', lines 293:0-306:1 -/
+    Source: 'exact/src/certificate.rs', lines 289:0-302:1 -/
 def certificate.sum_ask_conjugate
   (asks : Slice certificate.CertBookLevel) (p : num.Q) (lambda : num.Q)
   (floor : num.Q) :
@@ -4465,7 +4465,7 @@ def certificate.sum_ask_conjugate
   certificate.sum_ask_conjugate_loop asks p lambda floor acc 0#usize
 
 /-- [exact::certificate::sum_bid_conjugate]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 311:4-319:5 -/
+    Source: 'exact/src/certificate.rs', lines 307:4-315:5 -/
 @[rust_loop_body]
 def certificate.sum_bid_conjugate_loop.body
   (bids : Slice certificate.CertBookLevel) (p : num.Q) (lambda : num.Q)
@@ -4493,7 +4493,7 @@ def certificate.sum_bid_conjugate_loop.body
   else ok (done acc)
 
 /-- [exact::certificate::sum_bid_conjugate]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 311:4-319:5 -/
+    Source: 'exact/src/certificate.rs', lines 307:4-315:5 -/
 @[rust_loop]
 def certificate.sum_bid_conjugate_loop
   (bids : Slice certificate.CertBookLevel) (p : num.Q) (lambda : num.Q)
@@ -4506,7 +4506,7 @@ def certificate.sum_bid_conjugate_loop
     (acc, j)
 
 /-- [exact::certificate::sum_bid_conjugate]:
-    Source: 'exact/src/certificate.rs', lines 308:0-321:1 -/
+    Source: 'exact/src/certificate.rs', lines 304:0-317:1 -/
 def certificate.sum_bid_conjugate
   (bids : Slice certificate.CertBookLevel) (p : num.Q) (lambda : num.Q)
   (cap : num.Q) :
@@ -4530,7 +4530,7 @@ def num.Q.one : Result num.Q := do
   ok (num.Q.Of num.Sign.Pos pq)
 
 /-- [exact::certificate::{exact::certificate::CertInstrumentBook}::conjugate_at_bounds]:
-    Source: 'exact/src/certificate.rs', lines 328:4-335:5
+    Source: 'exact/src/certificate.rs', lines 324:4-331:5
     Visibility: public -/
 def certificate.CertInstrumentBook.conjugate_at_bounds
   (self : certificate.CertInstrumentBook) (p : num.Q) (lambda : num.Q)
@@ -4552,7 +4552,7 @@ def certificate.CertInstrumentBook.conjugate_at_bounds
   num.Q.add buy_part sell_part
 
 /-- [exact::certificate::{exact::certificate::CertInstrumentBook}::conjugate_at]:
-    Source: 'exact/src/certificate.rs', lines 338:4-340:5
+    Source: 'exact/src/certificate.rs', lines 334:4-336:5
     Visibility: public -/
 def certificate.CertInstrumentBook.conjugate_at
   (self : certificate.CertInstrumentBook) (p : num.Q) (lambda : num.Q)
@@ -4563,7 +4563,7 @@ def certificate.CertInstrumentBook.conjugate_at
   certificate.CertInstrumentBook.conjugate_at_bounds self p lambda q cap
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertFill}::clone]:
-    Source: 'exact/src/certificate.rs', lines 344:9-344:14
+    Source: 'exact/src/certificate.rs', lines 340:9-340:14
     Visibility: public -/
 def certificate.CertFill.Insts.CoreCloneClone.clone
   (self : certificate.CertFill) : Result certificate.CertFill := do
@@ -4574,7 +4574,7 @@ def certificate.CertFill.Insts.CoreCloneClone.clone
   ok { instrument := i, is_buy := b, level_index := i1, qty := q }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertFill}]
-    Source: 'exact/src/certificate.rs', lines 344:9-344:14 -/
+    Source: 'exact/src/certificate.rs', lines 340:9-340:14 -/
 @[reducible]
 def certificate.CertFill.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertFill := {
@@ -4582,7 +4582,7 @@ def certificate.CertFill.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertFill> for exact::certificate::CertFill}::eq]:
-    Source: 'exact/src/certificate.rs', lines 344:16-344:25
+    Source: 'exact/src/certificate.rs', lines 340:16-340:25
     Visibility: public -/
 def certificate.CertFill.Insts.CoreCmpPartialEqCertFill.eq
   (self : certificate.CertFill) (other : certificate.CertFill) :
@@ -4599,7 +4599,7 @@ def certificate.CertFill.Insts.CoreCmpPartialEqCertFill.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertFill> for exact::certificate::CertFill}]
-    Source: 'exact/src/certificate.rs', lines 344:16-344:25 -/
+    Source: 'exact/src/certificate.rs', lines 340:16-340:25 -/
 @[reducible]
 def certificate.CertFill.Insts.CoreCmpPartialEqCertFill : core.cmp.PartialEq
   certificate.CertFill certificate.CertFill := {
@@ -4607,21 +4607,21 @@ def certificate.CertFill.Insts.CoreCmpPartialEqCertFill : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertFill}]
-    Source: 'exact/src/certificate.rs', lines 344:16-344:25 -/
+    Source: 'exact/src/certificate.rs', lines 340:16-340:25 -/
 @[reducible]
 def certificate.CertFill.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertFill := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertFill}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 344:27-344:29
+    Source: 'exact/src/certificate.rs', lines 340:27-340:29
     Visibility: public -/
 def certificate.CertFill.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertFill) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertFill}]
-    Source: 'exact/src/certificate.rs', lines 344:27-344:29 -/
+    Source: 'exact/src/certificate.rs', lines 340:27-340:29 -/
 @[reducible]
 def certificate.CertFill.Insts.CoreCmpEq : core.cmp.Eq certificate.CertFill
   := {
@@ -4638,7 +4638,7 @@ def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertBudget}::clone]:
-    Source: 'exact/src/certificate.rs', lines 354:9-354:14
+    Source: 'exact/src/certificate.rs', lines 350:9-350:14
     Visibility: public -/
 def certificate.CertBudget.Insts.CoreCloneClone.clone
   (self : certificate.CertBudget) : Result certificate.CertBudget := do
@@ -4650,7 +4650,7 @@ def certificate.CertBudget.Insts.CoreCloneClone.clone
   ok { loss := q, payout_floors := v, payout_caps := v1 }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertBudget}]
-    Source: 'exact/src/certificate.rs', lines 354:9-354:14 -/
+    Source: 'exact/src/certificate.rs', lines 350:9-350:14 -/
 @[reducible]
 def certificate.CertBudget.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertBudget := {
@@ -4658,7 +4658,7 @@ def certificate.CertBudget.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertBudget> for exact::certificate::CertBudget}::eq]:
-    Source: 'exact/src/certificate.rs', lines 354:16-354:25
+    Source: 'exact/src/certificate.rs', lines 350:16-350:25
     Visibility: public -/
 def certificate.CertBudget.Insts.CoreCmpPartialEqCertBudget.eq
   (self : certificate.CertBudget) (other : certificate.CertBudget) :
@@ -4678,7 +4678,7 @@ def certificate.CertBudget.Insts.CoreCmpPartialEqCertBudget.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertBudget> for exact::certificate::CertBudget}]
-    Source: 'exact/src/certificate.rs', lines 354:16-354:25 -/
+    Source: 'exact/src/certificate.rs', lines 350:16-350:25 -/
 @[reducible]
 def certificate.CertBudget.Insts.CoreCmpPartialEqCertBudget :
   core.cmp.PartialEq certificate.CertBudget certificate.CertBudget := {
@@ -4686,21 +4686,21 @@ def certificate.CertBudget.Insts.CoreCmpPartialEqCertBudget :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertBudget}]
-    Source: 'exact/src/certificate.rs', lines 354:16-354:25 -/
+    Source: 'exact/src/certificate.rs', lines 350:16-350:25 -/
 @[reducible]
 def certificate.CertBudget.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertBudget := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertBudget}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 354:27-354:29
+    Source: 'exact/src/certificate.rs', lines 350:27-350:29
     Visibility: public -/
 def certificate.CertBudget.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertBudget) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertBudget}]
-    Source: 'exact/src/certificate.rs', lines 354:27-354:29 -/
+    Source: 'exact/src/certificate.rs', lines 350:27-350:29 -/
 @[reducible]
 def certificate.CertBudget.Insts.CoreCmpEq : core.cmp.Eq certificate.CertBudget
   := {
@@ -4710,7 +4710,7 @@ def certificate.CertBudget.Insts.CoreCmpEq : core.cmp.Eq certificate.CertBudget
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPrimal}::clone]:
-    Source: 'exact/src/certificate.rs', lines 362:9-362:14
+    Source: 'exact/src/certificate.rs', lines 358:9-358:14
     Visibility: public -/
 def certificate.CertPrimal.Insts.CoreCloneClone.clone
   (self : certificate.CertPrimal) : Result certificate.CertPrimal := do
@@ -4731,7 +4731,7 @@ def certificate.CertPrimal.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPrimal}]
-    Source: 'exact/src/certificate.rs', lines 362:9-362:14 -/
+    Source: 'exact/src/certificate.rs', lines 358:9-358:14 -/
 @[reducible]
 def certificate.CertPrimal.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertPrimal := {
@@ -4739,7 +4739,7 @@ def certificate.CertPrimal.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPrimal> for exact::certificate::CertPrimal}::eq]:
-    Source: 'exact/src/certificate.rs', lines 362:16-362:25
+    Source: 'exact/src/certificate.rs', lines 358:16-358:25
     Visibility: public -/
 def certificate.CertPrimal.Insts.CoreCmpPartialEqCertPrimal.eq
   (self : certificate.CertPrimal) (other : certificate.CertPrimal) :
@@ -4773,7 +4773,7 @@ def certificate.CertPrimal.Insts.CoreCmpPartialEqCertPrimal.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPrimal> for exact::certificate::CertPrimal}]
-    Source: 'exact/src/certificate.rs', lines 362:16-362:25 -/
+    Source: 'exact/src/certificate.rs', lines 358:16-358:25 -/
 @[reducible]
 def certificate.CertPrimal.Insts.CoreCmpPartialEqCertPrimal :
   core.cmp.PartialEq certificate.CertPrimal certificate.CertPrimal := {
@@ -4781,21 +4781,21 @@ def certificate.CertPrimal.Insts.CoreCmpPartialEqCertPrimal :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertPrimal}]
-    Source: 'exact/src/certificate.rs', lines 362:16-362:25 -/
+    Source: 'exact/src/certificate.rs', lines 358:16-358:25 -/
 @[reducible]
 def certificate.CertPrimal.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertPrimal := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPrimal}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 362:27-362:29
+    Source: 'exact/src/certificate.rs', lines 358:27-358:29
     Visibility: public -/
 def certificate.CertPrimal.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertPrimal) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPrimal}]
-    Source: 'exact/src/certificate.rs', lines 362:27-362:29 -/
+    Source: 'exact/src/certificate.rs', lines 358:27-358:29 -/
 @[reducible]
 def certificate.CertPrimal.Insts.CoreCmpEq : core.cmp.Eq certificate.CertPrimal
   := {
@@ -4805,7 +4805,7 @@ def certificate.CertPrimal.Insts.CoreCmpEq : core.cmp.Eq certificate.CertPrimal
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertDualEntry}::clone]:
-    Source: 'exact/src/certificate.rs', lines 372:9-372:14
+    Source: 'exact/src/certificate.rs', lines 368:9-368:14
     Visibility: public -/
 def certificate.CertDualEntry.Insts.CoreCloneClone.clone
   (self : certificate.CertDualEntry) : Result certificate.CertDualEntry := do
@@ -4814,7 +4814,7 @@ def certificate.CertDualEntry.Insts.CoreCloneClone.clone
   ok { index := i, weight := q }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertDualEntry}]
-    Source: 'exact/src/certificate.rs', lines 372:9-372:14 -/
+    Source: 'exact/src/certificate.rs', lines 368:9-368:14 -/
 @[reducible]
 def certificate.CertDualEntry.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertDualEntry := {
@@ -4822,7 +4822,7 @@ def certificate.CertDualEntry.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertDualEntry> for exact::certificate::CertDualEntry}::eq]:
-    Source: 'exact/src/certificate.rs', lines 372:16-372:25
+    Source: 'exact/src/certificate.rs', lines 368:16-368:25
     Visibility: public -/
 def certificate.CertDualEntry.Insts.CoreCmpPartialEqCertDualEntry.eq
   (self : certificate.CertDualEntry) (other : certificate.CertDualEntry) :
@@ -4833,7 +4833,7 @@ def certificate.CertDualEntry.Insts.CoreCmpPartialEqCertDualEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertDualEntry> for exact::certificate::CertDualEntry}]
-    Source: 'exact/src/certificate.rs', lines 372:16-372:25 -/
+    Source: 'exact/src/certificate.rs', lines 368:16-368:25 -/
 @[reducible]
 def certificate.CertDualEntry.Insts.CoreCmpPartialEqCertDualEntry :
   core.cmp.PartialEq certificate.CertDualEntry certificate.CertDualEntry := {
@@ -4841,21 +4841,21 @@ def certificate.CertDualEntry.Insts.CoreCmpPartialEqCertDualEntry :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertDualEntry}]
-    Source: 'exact/src/certificate.rs', lines 372:16-372:25 -/
+    Source: 'exact/src/certificate.rs', lines 368:16-368:25 -/
 @[reducible]
 def certificate.CertDualEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertDualEntry := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertDualEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 372:27-372:29
+    Source: 'exact/src/certificate.rs', lines 368:27-368:29
     Visibility: public -/
 def certificate.CertDualEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertDualEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertDualEntry}]
-    Source: 'exact/src/certificate.rs', lines 372:27-372:29 -/
+    Source: 'exact/src/certificate.rs', lines 368:27-368:29 -/
 @[reducible]
 def certificate.CertDualEntry.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertDualEntry := {
@@ -4866,7 +4866,7 @@ def certificate.CertDualEntry.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertDual}::clone]:
-    Source: 'exact/src/certificate.rs', lines 379:9-379:14
+    Source: 'exact/src/certificate.rs', lines 375:9-375:14
     Visibility: public -/
 def certificate.CertDual.Insts.CoreCloneClone.clone
   (self : certificate.CertDual) : Result certificate.CertDual := do
@@ -4890,7 +4890,7 @@ def certificate.CertDual.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertDual}]
-    Source: 'exact/src/certificate.rs', lines 379:9-379:14 -/
+    Source: 'exact/src/certificate.rs', lines 375:9-375:14 -/
 @[reducible]
 def certificate.CertDual.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertDual := {
@@ -4898,7 +4898,7 @@ def certificate.CertDual.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertDual> for exact::certificate::CertDual}::eq]:
-    Source: 'exact/src/certificate.rs', lines 379:16-379:25
+    Source: 'exact/src/certificate.rs', lines 375:16-375:25
     Visibility: public -/
 def certificate.CertDual.Insts.CoreCmpPartialEqCertDual.eq
   (self : certificate.CertDual) (other : certificate.CertDual) :
@@ -4933,7 +4933,7 @@ def certificate.CertDual.Insts.CoreCmpPartialEqCertDual.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertDual> for exact::certificate::CertDual}]
-    Source: 'exact/src/certificate.rs', lines 379:16-379:25 -/
+    Source: 'exact/src/certificate.rs', lines 375:16-375:25 -/
 @[reducible]
 def certificate.CertDual.Insts.CoreCmpPartialEqCertDual : core.cmp.PartialEq
   certificate.CertDual certificate.CertDual := {
@@ -4941,21 +4941,21 @@ def certificate.CertDual.Insts.CoreCmpPartialEqCertDual : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertDual}]
-    Source: 'exact/src/certificate.rs', lines 379:16-379:25 -/
+    Source: 'exact/src/certificate.rs', lines 375:16-375:25 -/
 @[reducible]
 def certificate.CertDual.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertDual := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertDual}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 379:27-379:29
+    Source: 'exact/src/certificate.rs', lines 375:27-375:29
     Visibility: public -/
 def certificate.CertDual.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertDual) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertDual}]
-    Source: 'exact/src/certificate.rs', lines 379:27-379:29 -/
+    Source: 'exact/src/certificate.rs', lines 375:27-375:29 -/
 @[reducible]
 def certificate.CertDual.Insts.CoreCmpEq : core.cmp.Eq certificate.CertDual
   := {
@@ -4965,7 +4965,7 @@ def certificate.CertDual.Insts.CoreCmpEq : core.cmp.Eq certificate.CertDual
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertTier1Bracket}::clone]:
-    Source: 'exact/src/certificate.rs', lines 389:9-389:14
+    Source: 'exact/src/certificate.rs', lines 385:9-385:14
     Visibility: public -/
 def certificate.CertTier1Bracket.Insts.CoreCloneClone.clone
   (self : certificate.CertTier1Bracket) :
@@ -4976,7 +4976,7 @@ def certificate.CertTier1Bracket.Insts.CoreCloneClone.clone
   ok { primal := cp, dual := cd }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertTier1Bracket}]
-    Source: 'exact/src/certificate.rs', lines 389:9-389:14 -/
+    Source: 'exact/src/certificate.rs', lines 385:9-385:14 -/
 @[reducible]
 def certificate.CertTier1Bracket.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertTier1Bracket := {
@@ -4984,7 +4984,7 @@ def certificate.CertTier1Bracket.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertTier1Bracket> for exact::certificate::CertTier1Bracket}::eq]:
-    Source: 'exact/src/certificate.rs', lines 389:16-389:25
+    Source: 'exact/src/certificate.rs', lines 385:16-385:25
     Visibility: public -/
 def certificate.CertTier1Bracket.Insts.CoreCmpPartialEqCertTier1Bracket.eq
   (self : certificate.CertTier1Bracket) (other : certificate.CertTier1Bracket)
@@ -5000,7 +5000,7 @@ def certificate.CertTier1Bracket.Insts.CoreCmpPartialEqCertTier1Bracket.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertTier1Bracket> for exact::certificate::CertTier1Bracket}]
-    Source: 'exact/src/certificate.rs', lines 389:16-389:25 -/
+    Source: 'exact/src/certificate.rs', lines 385:16-385:25 -/
 @[reducible]
 def certificate.CertTier1Bracket.Insts.CoreCmpPartialEqCertTier1Bracket :
   core.cmp.PartialEq certificate.CertTier1Bracket certificate.CertTier1Bracket
@@ -5009,21 +5009,21 @@ def certificate.CertTier1Bracket.Insts.CoreCmpPartialEqCertTier1Bracket :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertTier1Bracket}]
-    Source: 'exact/src/certificate.rs', lines 389:16-389:25 -/
+    Source: 'exact/src/certificate.rs', lines 385:16-385:25 -/
 @[reducible]
 def certificate.CertTier1Bracket.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertTier1Bracket := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertTier1Bracket}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 389:27-389:29
+    Source: 'exact/src/certificate.rs', lines 385:27-385:29
     Visibility: public -/
 def certificate.CertTier1Bracket.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertTier1Bracket) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertTier1Bracket}]
-    Source: 'exact/src/certificate.rs', lines 389:27-389:29 -/
+    Source: 'exact/src/certificate.rs', lines 385:27-385:29 -/
 @[reducible]
 def certificate.CertTier1Bracket.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertTier1Bracket := {
@@ -5034,7 +5034,7 @@ def certificate.CertTier1Bracket.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedBracket}::clone]:
-    Source: 'exact/src/certificate.rs', lines 396:9-396:14
+    Source: 'exact/src/certificate.rs', lines 392:9-392:14
     Visibility: public -/
 def certificate.CheckedBracket.Insts.CoreCloneClone.clone
   (self : certificate.CheckedBracket) : Result certificate.CheckedBracket := do
@@ -5055,7 +5055,7 @@ def certificate.CheckedBracket.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedBracket}]
-    Source: 'exact/src/certificate.rs', lines 396:9-396:14 -/
+    Source: 'exact/src/certificate.rs', lines 392:9-392:14 -/
 @[reducible]
 def certificate.CheckedBracket.Insts.CoreCloneClone : core.clone.Clone
   certificate.CheckedBracket := {
@@ -5063,7 +5063,7 @@ def certificate.CheckedBracket.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedBracket> for exact::certificate::CheckedBracket}::eq]:
-    Source: 'exact/src/certificate.rs', lines 396:16-396:25
+    Source: 'exact/src/certificate.rs', lines 392:16-392:25
     Visibility: public -/
 def certificate.CheckedBracket.Insts.CoreCmpPartialEqCheckedBracket.eq
   (self : certificate.CheckedBracket) (other : certificate.CheckedBracket) :
@@ -5095,7 +5095,7 @@ def certificate.CheckedBracket.Insts.CoreCmpPartialEqCheckedBracket.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedBracket> for exact::certificate::CheckedBracket}]
-    Source: 'exact/src/certificate.rs', lines 396:16-396:25 -/
+    Source: 'exact/src/certificate.rs', lines 392:16-392:25 -/
 @[reducible]
 def certificate.CheckedBracket.Insts.CoreCmpPartialEqCheckedBracket :
   core.cmp.PartialEq certificate.CheckedBracket certificate.CheckedBracket := {
@@ -5103,21 +5103,21 @@ def certificate.CheckedBracket.Insts.CoreCmpPartialEqCheckedBracket :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CheckedBracket}]
-    Source: 'exact/src/certificate.rs', lines 396:16-396:25 -/
+    Source: 'exact/src/certificate.rs', lines 392:16-392:25 -/
 @[reducible]
 def certificate.CheckedBracket.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CheckedBracket := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedBracket}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 396:27-396:29
+    Source: 'exact/src/certificate.rs', lines 392:27-392:29
     Visibility: public -/
 def certificate.CheckedBracket.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CheckedBracket) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedBracket}]
-    Source: 'exact/src/certificate.rs', lines 396:27-396:29 -/
+    Source: 'exact/src/certificate.rs', lines 392:27-392:29 -/
 @[reducible]
 def certificate.CheckedBracket.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CheckedBracket := {
@@ -5128,7 +5128,7 @@ def certificate.CheckedBracket.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::validate_levels]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 408:4-415:1 -/
+    Source: 'exact/src/certificate.rs', lines 404:4-411:1 -/
 @[rust_loop_body]
 def certificate.validate_levels_loop.body
   (levels : Slice certificate.CertBookLevel) (i : Std.Usize) :
@@ -5150,7 +5150,7 @@ def certificate.validate_levels_loop.body
   else ok (done true)
 
 /-- [exact::certificate::validate_levels]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 408:4-415:1 -/
+    Source: 'exact/src/certificate.rs', lines 404:4-411:1 -/
 @[rust_loop]
 def certificate.validate_levels_loop
   (levels : Slice certificate.CertBookLevel) (i : Std.Usize) :
@@ -5161,14 +5161,14 @@ def certificate.validate_levels_loop
     i
 
 /-- [exact::certificate::validate_levels]:
-    Source: 'exact/src/certificate.rs', lines 406:0-415:1 -/
+    Source: 'exact/src/certificate.rs', lines 402:0-411:1 -/
 @[reducible]
 def certificate.validate_levels
   (levels : Slice certificate.CertBookLevel) : Result Bool := do
   certificate.validate_levels_loop levels 0#usize
 
 /-- [exact::certificate::validate_books]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 419:4-429:1 -/
+    Source: 'exact/src/certificate.rs', lines 415:4-425:1 -/
 @[rust_loop_body]
 def certificate.validate_books_loop.body
   (books : Slice certificate.CertInstrumentBook) (k : Std.Usize) :
@@ -5196,7 +5196,7 @@ def certificate.validate_books_loop.body
   else ok (done true)
 
 /-- [exact::certificate::validate_books]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 419:4-429:1 -/
+    Source: 'exact/src/certificate.rs', lines 415:4-425:1 -/
 @[rust_loop]
 def certificate.validate_books_loop
   (books : Slice certificate.CertInstrumentBook) (k : Std.Usize) :
@@ -5207,14 +5207,14 @@ def certificate.validate_books_loop
     k
 
 /-- [exact::certificate::validate_books]:
-    Source: 'exact/src/certificate.rs', lines 417:0-429:1 -/
+    Source: 'exact/src/certificate.rs', lines 413:0-425:1 -/
 @[reducible]
 def certificate.validate_books
   (books : Slice certificate.CertInstrumentBook) : Result Bool := do
   certificate.validate_books_loop books 0#usize
 
 /-- [exact::certificate::add_scaled_row]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 434:4-438:5 -/
+    Source: 'exact/src/certificate.rs', lines 430:4-434:5 -/
 @[rust_loop_body]
 def certificate.add_scaled_row_loop.body
   (weight : num.Q) (row : Slice num.Q) (acc : alloc.vec.Vec num.Q)
@@ -5239,7 +5239,7 @@ def certificate.add_scaled_row_loop.body
   else ok (done acc)
 
 /-- [exact::certificate::add_scaled_row]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 434:4-438:5 -/
+    Source: 'exact/src/certificate.rs', lines 430:4-434:5 -/
 @[rust_loop]
 def certificate.add_scaled_row_loop
   (acc : alloc.vec.Vec num.Q) (weight : num.Q) (row : Slice num.Q)
@@ -5251,7 +5251,7 @@ def certificate.add_scaled_row_loop
     (acc, c)
 
 /-- [exact::certificate::add_scaled_row]:
-    Source: 'exact/src/certificate.rs', lines 432:0-439:1 -/
+    Source: 'exact/src/certificate.rs', lines 428:0-435:1 -/
 @[reducible]
 def certificate.add_scaled_row
   (acc : alloc.vec.Vec num.Q) (weight : num.Q) (row : Slice num.Q) :
@@ -5260,7 +5260,7 @@ def certificate.add_scaled_row
   certificate.add_scaled_row_loop acc weight row 0#usize
 
 /-- [exact::certificate::init_used_asks]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 444:4-447:5 -/
+    Source: 'exact/src/certificate.rs', lines 440:4-443:5 -/
 @[rust_loop_body]
 def certificate.init_used_asks_loop.body
   (books : Slice certificate.CertInstrumentBook)
@@ -5280,7 +5280,7 @@ def certificate.init_used_asks_loop.body
   else ok (done out)
 
 /-- [exact::certificate::init_used_asks]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 444:4-447:5 -/
+    Source: 'exact/src/certificate.rs', lines 440:4-443:5 -/
 @[rust_loop]
 def certificate.init_used_asks_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -5292,7 +5292,7 @@ def certificate.init_used_asks_loop
     (out, k)
 
 /-- [exact::certificate::init_used_asks]:
-    Source: 'exact/src/certificate.rs', lines 441:0-449:1 -/
+    Source: 'exact/src/certificate.rs', lines 437:0-445:1 -/
 @[reducible]
 def certificate.init_used_asks
   (books : Slice certificate.CertInstrumentBook) :
@@ -5302,7 +5302,7 @@ def certificate.init_used_asks
     num.Q)) 0#usize
 
 /-- [exact::certificate::init_used_bids]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 454:4-457:5 -/
+    Source: 'exact/src/certificate.rs', lines 450:4-453:5 -/
 @[rust_loop_body]
 def certificate.init_used_bids_loop.body
   (books : Slice certificate.CertInstrumentBook)
@@ -5322,7 +5322,7 @@ def certificate.init_used_bids_loop.body
   else ok (done out)
 
 /-- [exact::certificate::init_used_bids]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 454:4-457:5 -/
+    Source: 'exact/src/certificate.rs', lines 450:4-453:5 -/
 @[rust_loop]
 def certificate.init_used_bids_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -5334,7 +5334,7 @@ def certificate.init_used_bids_loop
     (out, k)
 
 /-- [exact::certificate::init_used_bids]:
-    Source: 'exact/src/certificate.rs', lines 451:0-459:1 -/
+    Source: 'exact/src/certificate.rs', lines 447:0-455:1 -/
 @[reducible]
 def certificate.init_used_bids
   (books : Slice certificate.CertInstrumentBook) :
@@ -5344,7 +5344,7 @@ def certificate.init_used_bids
     num.Q)) 0#usize
 
 /-- [exact::certificate::accumulate_fills]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 478:4-536:1 -/
+    Source: 'exact/src/certificate.rs', lines 474:4-532:1 -/
 @[rust_loop_body]
 def certificate.accumulate_fills_loop.body
   (books : Slice certificate.CertInstrumentBook)
@@ -5494,7 +5494,7 @@ def certificate.accumulate_fills_loop.body
       { net_weights, touched_buy, touched_sell, cost_before_tickets }))
 
 /-- [exact::certificate::accumulate_fills]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 478:4-536:1 -/
+    Source: 'exact/src/certificate.rs', lines 474:4-532:1 -/
 @[rust_loop]
 def certificate.accumulate_fills_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -5514,7 +5514,7 @@ def certificate.accumulate_fills_loop
       used_bid, fi)
 
 /-- [exact::certificate::accumulate_fills]:
-    Source: 'exact/src/certificate.rs', lines 468:0-536:1 -/
+    Source: 'exact/src/certificate.rs', lines 464:0-532:1 -/
 def certificate.accumulate_fills
   (books : Slice certificate.CertInstrumentBook)
   (fills : Slice certificate.CertFill) :
@@ -5530,7 +5530,7 @@ def certificate.accumulate_fills
     touched_buy cost_before_tickets used_ask used_bid 0#usize
 
 /-- [exact::certificate::sum_order_side_ticket_fees]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 545:4-553:5 -/
+    Source: 'exact/src/certificate.rs', lines 541:4-549:5 -/
 @[rust_loop_body]
 def certificate.sum_order_side_ticket_fees_loop.body
   (books : Slice certificate.CertInstrumentBook) (touched_buy : Slice Std.U8)
@@ -5561,7 +5561,7 @@ def certificate.sum_order_side_ticket_fees_loop.body
   else ok (done fees)
 
 /-- [exact::certificate::sum_order_side_ticket_fees]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 545:4-553:5 -/
+    Source: 'exact/src/certificate.rs', lines 541:4-549:5 -/
 @[rust_loop]
 def certificate.sum_order_side_ticket_fees_loop
   (books : Slice certificate.CertInstrumentBook) (touched_buy : Slice Std.U8)
@@ -5574,7 +5574,7 @@ def certificate.sum_order_side_ticket_fees_loop
     (fees, k)
 
 /-- [exact::certificate::sum_order_side_ticket_fees]:
-    Source: 'exact/src/certificate.rs', lines 538:0-555:1 -/
+    Source: 'exact/src/certificate.rs', lines 534:0-551:1 -/
 def certificate.sum_order_side_ticket_fees
   (books : Slice certificate.CertInstrumentBook) (touched_buy : Slice Std.U8)
   (touched_sell : Slice Std.U8) :
@@ -5585,7 +5585,7 @@ def certificate.sum_order_side_ticket_fees
     fees 0#usize
 
 /-- [exact::certificate::fill_unit_risk]:
-    Source: 'exact/src/certificate.rs', lines 557:0-569:1 -/
+    Source: 'exact/src/certificate.rs', lines 553:0-565:1 -/
 def certificate.fill_unit_risk
   (book : certificate.CertInstrumentBook) (floor : num.Q) (cap : num.Q)
   (is_buy : Bool) (level_index : Std.Usize) :
@@ -5604,7 +5604,7 @@ def certificate.fill_unit_risk
     certificate.sell_unit_risk cbl cap
 
 /-- [exact::certificate::budget_risk_of_bounds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 583:4-599:5
+    Source: 'exact/src/certificate.rs', lines 579:4-595:5
     Visibility: public -/
 @[rust_loop_body]
 def certificate.budget_risk_of_bounds_loop.body
@@ -5655,7 +5655,7 @@ def certificate.budget_risk_of_bounds_loop.body
   else ok (done (risk, touched_buy, touched_sell))
 
 /-- [exact::certificate::budget_risk_of_bounds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 583:4-599:5
+    Source: 'exact/src/certificate.rs', lines 579:4-595:5
     Visibility: public -/
 @[rust_loop]
 def certificate.budget_risk_of_bounds_loop
@@ -5672,7 +5672,7 @@ def certificate.budget_risk_of_bounds_loop
     (risk, touched_buy, touched_sell, i)
 
 /-- [exact::certificate::budget_risk_of_bounds]:
-    Source: 'exact/src/certificate.rs', lines 573:0-601:1
+    Source: 'exact/src/certificate.rs', lines 569:0-597:1
     Visibility: public -/
 def certificate.budget_risk_of_bounds
   (books : Slice certificate.CertInstrumentBook) (payout_floors : Slice num.Q)
@@ -5693,7 +5693,7 @@ def certificate.budget_risk_of_bounds
   num.Q.add risk1 q
 
 /-- [exact::certificate::budget_risk_of]:
-    Source: 'exact/src/certificate.rs', lines 604:0-607:1
+    Source: 'exact/src/certificate.rs', lines 600:0-603:1
     Visibility: public -/
 def certificate.budget_risk_of
   (books : Slice certificate.CertInstrumentBook) (payout_caps : Slice num.Q)
@@ -5706,7 +5706,7 @@ def certificate.budget_risk_of
   certificate.budget_risk_of_bounds books s payout_caps fills
 
 /-- [exact::certificate::check_world_payoffs]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 615:4-634:1 -/
+    Source: 'exact/src/certificate.rs', lines 611:4-630:1 -/
 @[rust_loop_body]
 def certificate.check_world_payoffs_loop.body
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
@@ -5736,7 +5736,7 @@ def certificate.check_world_payoffs_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_world_payoffs]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 615:4-634:1 -/
+    Source: 'exact/src/certificate.rs', lines 611:4-630:1 -/
 @[rust_loop]
 def certificate.check_world_payoffs_loop
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
@@ -5749,7 +5749,7 @@ def certificate.check_world_payoffs_loop
     wi
 
 /-- [exact::certificate::check_world_payoffs]:
-    Source: 'exact/src/certificate.rs', lines 609:0-634:1 -/
+    Source: 'exact/src/certificate.rs', lines 605:0-630:1 -/
 @[reducible]
 def certificate.check_world_payoffs
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
@@ -5760,7 +5760,7 @@ def certificate.check_world_payoffs
     0#usize
 
 /-- [exact::certificate::check_tail_slopes]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 638:4-657:1 -/
+    Source: 'exact/src/certificate.rs', lines 634:4-653:1 -/
 @[rust_loop_body]
 def certificate.check_tail_slopes_loop.body
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -5790,7 +5790,7 @@ def certificate.check_tail_slopes_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_tail_slopes]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 638:4-657:1 -/
+    Source: 'exact/src/certificate.rs', lines 634:4-653:1 -/
 @[rust_loop]
 def certificate.check_tail_slopes_loop
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -5803,7 +5803,7 @@ def certificate.check_tail_slopes_loop
     ti
 
 /-- [exact::certificate::check_tail_slopes]:
-    Source: 'exact/src/certificate.rs', lines 636:0-657:1 -/
+    Source: 'exact/src/certificate.rs', lines 632:0-653:1 -/
 @[reducible]
 def certificate.check_tail_slopes
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -5813,7 +5813,7 @@ def certificate.check_tail_slopes
   certificate.check_tail_slopes_loop tail_slope_constraints weights 0#usize
 
 /-- [exact::certificate::build_dual_world_shadow]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 667:4-694:1 -/
+    Source: 'exact/src/certificate.rs', lines 663:4-690:1 -/
 @[rust_loop_body]
 def certificate.build_dual_world_shadow_loop.body
   (n : Std.Usize) (world_payoffs : Slice (alloc.vec.Vec num.Q))
@@ -5859,7 +5859,7 @@ def certificate.build_dual_world_shadow_loop.body
         certificate.RejectReason.DualWeightSumInvalid))
 
 /-- [exact::certificate::build_dual_world_shadow]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 667:4-694:1 -/
+    Source: 'exact/src/certificate.rs', lines 663:4-690:1 -/
 @[rust_loop]
 def certificate.build_dual_world_shadow_loop
   (n : Std.Usize) (world_payoffs : Slice (alloc.vec.Vec num.Q))
@@ -5874,7 +5874,7 @@ def certificate.build_dual_world_shadow_loop
     (prob_sum, shadow, si)
 
 /-- [exact::certificate::build_dual_world_shadow]:
-    Source: 'exact/src/certificate.rs', lines 659:0-694:1 -/
+    Source: 'exact/src/certificate.rs', lines 655:0-690:1 -/
 def certificate.build_dual_world_shadow
   (n : Std.Usize) (world_payoffs : Slice (alloc.vec.Vec num.Q))
   (support : Slice certificate.CertDualEntry) :
@@ -5886,7 +5886,7 @@ def certificate.build_dual_world_shadow
     shadow 0#usize
 
 /-- [exact::certificate::add_dual_tail_shadow]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 703:4-728:1 -/
+    Source: 'exact/src/certificate.rs', lines 699:4-724:1 -/
 @[rust_loop_body]
 def certificate.add_dual_tail_shadow_loop.body
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -5924,7 +5924,7 @@ def certificate.add_dual_tail_shadow_loop.body
   else ok (done (certificate.Check.Ok shadow))
 
 /-- [exact::certificate::add_dual_tail_shadow]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 703:4-728:1 -/
+    Source: 'exact/src/certificate.rs', lines 699:4-724:1 -/
 @[rust_loop]
 def certificate.add_dual_tail_shadow_loop
   (shadow : alloc.vec.Vec num.Q)
@@ -5939,7 +5939,7 @@ def certificate.add_dual_tail_shadow_loop
     (shadow, eti)
 
 /-- [exact::certificate::add_dual_tail_shadow]:
-    Source: 'exact/src/certificate.rs', lines 696:0-728:1 -/
+    Source: 'exact/src/certificate.rs', lines 692:0-724:1 -/
 def certificate.add_dual_tail_shadow
   (shadow : alloc.vec.Vec num.Q)
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -5951,7 +5951,7 @@ def certificate.add_dual_tail_shadow
     tail_multipliers n 0#usize
 
 /-- [exact::certificate::check_budget_floor_le_cap]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 732:4-743:1 -/
+    Source: 'exact/src/certificate.rs', lines 728:4-739:1 -/
 @[rust_loop_body]
 def certificate.check_budget_floor_le_cap_loop.body
   (payout_floors : Slice num.Q) (payout_caps : Slice num.Q) (k : Std.Usize) :
@@ -5974,7 +5974,7 @@ def certificate.check_budget_floor_le_cap_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_budget_floor_le_cap]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 732:4-743:1 -/
+    Source: 'exact/src/certificate.rs', lines 728:4-739:1 -/
 @[rust_loop]
 def certificate.check_budget_floor_le_cap_loop
   (payout_floors : Slice num.Q) (payout_caps : Slice num.Q) (k : Std.Usize) :
@@ -5986,7 +5986,7 @@ def certificate.check_budget_floor_le_cap_loop
     k
 
 /-- [exact::certificate::check_budget_floor_le_cap]:
-    Source: 'exact/src/certificate.rs', lines 730:0-743:1 -/
+    Source: 'exact/src/certificate.rs', lines 726:0-739:1 -/
 @[reducible]
 def certificate.check_budget_floor_le_cap
   (payout_floors : Slice num.Q) (payout_caps : Slice num.Q) :
@@ -5995,7 +5995,7 @@ def certificate.check_budget_floor_le_cap
   certificate.check_budget_floor_le_cap_loop payout_floors payout_caps 0#usize
 
 /-- [exact::certificate::check_world_row_bounds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 757:4-775:1 -/
+    Source: 'exact/src/certificate.rs', lines 753:4-771:1 -/
 @[rust_loop_body]
 def certificate.check_world_row_bounds_loop.body
   (wi : Std.Usize) (row : Slice num.Q) (payout_floors : Slice num.Q)
@@ -6028,7 +6028,7 @@ def certificate.check_world_row_bounds_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_world_row_bounds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 757:4-775:1 -/
+    Source: 'exact/src/certificate.rs', lines 753:4-771:1 -/
 @[rust_loop]
 def certificate.check_world_row_bounds_loop
   (wi : Std.Usize) (row : Slice num.Q) (payout_floors : Slice num.Q)
@@ -6041,7 +6041,7 @@ def certificate.check_world_row_bounds_loop
     c
 
 /-- [exact::certificate::check_world_row_bounds]:
-    Source: 'exact/src/certificate.rs', lines 745:0-775:1 -/
+    Source: 'exact/src/certificate.rs', lines 741:0-771:1 -/
 def certificate.check_world_row_bounds
   (wi : Std.Usize) (row : Slice num.Q) (payout_floors : Slice num.Q)
   (payout_caps : Slice num.Q) :
@@ -6058,7 +6058,7 @@ def certificate.check_world_row_bounds
       0#usize
 
 /-- [exact::certificate::check_worlds_within_bounds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 783:4-804:1 -/
+    Source: 'exact/src/certificate.rs', lines 779:4-800:1 -/
 @[rust_loop_body]
 def certificate.check_worlds_within_bounds_loop.body
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (payout_floors : Slice num.Q)
@@ -6081,7 +6081,7 @@ def certificate.check_worlds_within_bounds_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_worlds_within_bounds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 783:4-804:1 -/
+    Source: 'exact/src/certificate.rs', lines 779:4-800:1 -/
 @[rust_loop]
 def certificate.check_worlds_within_bounds_loop
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (payout_floors : Slice num.Q)
@@ -6094,7 +6094,7 @@ def certificate.check_worlds_within_bounds_loop
     wi
 
 /-- [exact::certificate::check_worlds_within_bounds]:
-    Source: 'exact/src/certificate.rs', lines 777:0-804:1 -/
+    Source: 'exact/src/certificate.rs', lines 773:0-800:1 -/
 @[reducible]
 def certificate.check_worlds_within_bounds
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (payout_floors : Slice num.Q)
@@ -6105,7 +6105,7 @@ def certificate.check_worlds_within_bounds
     payout_caps 0#usize
 
 /-- [exact::certificate::check_tail_ray_budget_row]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 818:4-838:1 -/
+    Source: 'exact/src/certificate.rs', lines 814:4-834:1 -/
 @[rust_loop_body]
 def certificate.check_tail_ray_budget_row_loop.body
   (ri : Std.Usize) (ray : Slice num.Q) (touched_buy : Slice Std.U8)
@@ -6159,7 +6159,7 @@ def certificate.check_tail_ray_budget_row_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_tail_ray_budget_row]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 818:4-838:1 -/
+    Source: 'exact/src/certificate.rs', lines 814:4-834:1 -/
 @[rust_loop]
 def certificate.check_tail_ray_budget_row_loop
   (ri : Std.Usize) (ray : Slice num.Q) (touched_buy : Slice Std.U8)
@@ -6172,7 +6172,7 @@ def certificate.check_tail_ray_budget_row_loop
     c
 
 /-- [exact::certificate::check_tail_ray_budget_row]:
-    Source: 'exact/src/certificate.rs', lines 806:0-838:1 -/
+    Source: 'exact/src/certificate.rs', lines 802:0-834:1 -/
 def certificate.check_tail_ray_budget_row
   (ri : Std.Usize) (ray : Slice num.Q) (touched_buy : Slice Std.U8)
   (touched_sell : Slice Std.U8) :
@@ -6189,7 +6189,7 @@ def certificate.check_tail_ray_budget_row
       0#usize
 
 /-- [exact::certificate::check_tail_rays_against_budget]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 846:4-872:1 -/
+    Source: 'exact/src/certificate.rs', lines 842:4-868:1 -/
 @[rust_loop_body]
 def certificate.check_tail_rays_against_budget_loop.body
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -6212,7 +6212,7 @@ def certificate.check_tail_rays_against_budget_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_tail_rays_against_budget]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 846:4-872:1 -/
+    Source: 'exact/src/certificate.rs', lines 842:4-868:1 -/
 @[rust_loop]
 def certificate.check_tail_rays_against_budget_loop
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -6225,7 +6225,7 @@ def certificate.check_tail_rays_against_budget_loop
     ri
 
 /-- [exact::certificate::check_tail_rays_against_budget]:
-    Source: 'exact/src/certificate.rs', lines 840:0-872:1 -/
+    Source: 'exact/src/certificate.rs', lines 836:0-868:1 -/
 @[reducible]
 def certificate.check_tail_rays_against_budget
   (tail_slope_constraints : Slice (alloc.vec.Vec num.Q))
@@ -6236,7 +6236,7 @@ def certificate.check_tail_rays_against_budget
     touched_buy touched_sell 0#usize
 
 /-- [exact::certificate::validate_budget_bounds_and_risk]:
-    Source: 'exact/src/certificate.rs', lines 875:0-957:1 -/
+    Source: 'exact/src/certificate.rs', lines 871:0-953:1 -/
 def certificate.validate_budget_bounds_and_risk
   (books : Slice certificate.CertInstrumentBook)
   (world_payoffs : Slice (alloc.vec.Vec num.Q))
@@ -6314,7 +6314,7 @@ def certificate.validate_budget_bounds_and_risk
             ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::sum_book_conjugates]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 967:4-979:5 -/
+    Source: 'exact/src/certificate.rs', lines 963:4-975:5 -/
 @[rust_loop_body]
 def certificate.sum_book_conjugates_loop.body
   (acc : num.Q) (books : Slice certificate.CertInstrumentBook)
@@ -6356,7 +6356,7 @@ def certificate.sum_book_conjugates_loop.body
   else ok (done acc1)
 
 /-- [exact::certificate::sum_book_conjugates]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 967:4-979:5 -/
+    Source: 'exact/src/certificate.rs', lines 963:4-975:5 -/
 @[rust_loop]
 def certificate.sum_book_conjugates_loop
   (acc : num.Q) (books : Slice certificate.CertInstrumentBook)
@@ -6370,7 +6370,7 @@ def certificate.sum_book_conjugates_loop
     (budget, acc1, bk)
 
 /-- [exact::certificate::sum_book_conjugates]:
-    Source: 'exact/src/certificate.rs', lines 959:0-981:1 -/
+    Source: 'exact/src/certificate.rs', lines 955:0-977:1 -/
 def certificate.sum_book_conjugates
   (books : Slice certificate.CertInstrumentBook) (shadow_prices : Slice num.Q)
   (lambda : num.Q) (budget : opt.Opt certificate.CertBudget) :
@@ -6389,7 +6389,7 @@ def num.Q.is_zero (self : num.Q) : Result Bool := do
   | num.Q.Of _ _ => ok false
 
 /-- [exact::certificate::check_tier1_bracket]:
-    Source: 'exact/src/certificate.rs', lines 984:0-1156:1
+    Source: 'exact/src/certificate.rs', lines 980:0-1152:1
     Visibility: public -/
 def certificate.check_tier1_bracket
   (books : Slice certificate.CertInstrumentBook)
@@ -6632,7 +6632,7 @@ def certificate.check_tier1_bracket
         certificate.RejectReason.NegativeQuantity)
 
 /-- [exact::certificate::fill_level_price]:
-    Source: 'exact/src/certificate.rs', lines 1158:0-1177:1 -/
+    Source: 'exact/src/certificate.rs', lines 1154:0-1173:1 -/
 def certificate.fill_level_price
   (books : Slice certificate.CertInstrumentBook) (f : certificate.CertFill) :
   Result (opt.Opt num.Q)
@@ -6666,7 +6666,7 @@ def certificate.fill_level_price
         ok (opt.Opt.Some q)
 
 /-- [exact::certificate::fill_level_fee_per_ct]:
-    Source: 'exact/src/certificate.rs', lines 1179:0-1202:1 -/
+    Source: 'exact/src/certificate.rs', lines 1175:0-1198:1 -/
 def certificate.fill_level_fee_per_ct
   (books : Slice certificate.CertInstrumentBook) (f : certificate.CertFill) :
   Result (opt.Opt num.Q)
@@ -6707,7 +6707,7 @@ def num.PosQ.to_q (self : num.PosQ) : Result num.Q := do
   ok (num.Q.Of num.Sign.Pos pq)
 
 /-- [exact::certificate::check_one_fill_grid]:
-    Source: 'exact/src/certificate.rs', lines 1204:0-1254:1 -/
+    Source: 'exact/src/certificate.rs', lines 1200:0-1250:1 -/
 def certificate.check_one_fill_grid
   (books : Slice certificate.CertInstrumentBook) (f : certificate.CertFill)
   (fi : Std.Usize) (least_fills : Slice num.PosQ)
@@ -6759,7 +6759,7 @@ def certificate.check_one_fill_grid
         ok (certificate.Verdict.Refuted certificate.WitnessKind.GridQty wl rem)
 
 /-- [exact::certificate::check_fills_grid_loop]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1263:4-1284:1 -/
+    Source: 'exact/src/certificate.rs', lines 1259:4-1280:1 -/
 @[rust_loop_body]
 def certificate.check_fills_grid_loop_loop.body
   (books : Slice certificate.CertInstrumentBook)
@@ -6782,7 +6782,7 @@ def certificate.check_fills_grid_loop_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_fills_grid_loop]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1263:4-1284:1 -/
+    Source: 'exact/src/certificate.rs', lines 1259:4-1280:1 -/
 @[rust_loop]
 def certificate.check_fills_grid_loop_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -6796,7 +6796,7 @@ def certificate.check_fills_grid_loop_loop
     fi
 
 /-- [exact::certificate::check_fills_grid_loop]:
-    Source: 'exact/src/certificate.rs', lines 1256:0-1284:1 -/
+    Source: 'exact/src/certificate.rs', lines 1252:0-1280:1 -/
 @[reducible]
 def certificate.check_fills_grid_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -6808,7 +6808,7 @@ def certificate.check_fills_grid_loop
     0#usize
 
 /-- [exact::certificate::check_executable_grid]:
-    Source: 'exact/src/certificate.rs', lines 1289:0-1302:1
+    Source: 'exact/src/certificate.rs', lines 1285:0-1298:1
     Visibility: public -/
 def certificate.check_executable_grid
   (books : Slice certificate.CertInstrumentBook)
@@ -6831,7 +6831,7 @@ def certificate.check_executable_grid
     else certificate.check_fills_grid_loop books fills least_fills price_ticks
 
 /-- [exact::fees::merge_worst]:
-    Source: 'exact/src/fees.rs', lines 403:0-419:1 -/
+    Source: 'exact/src/fees.rs', lines 665:0-681:1 -/
 def fees.merge_worst
   (acc : opt.Opt num.Q) (next : opt.Opt num.Q) (first : Bool) :
   Result (opt.Opt num.Q)
@@ -6848,14 +6848,14 @@ def fees.merge_worst
                             ok (opt.Opt.Some q)
 
 /-- [exact::fees::next_upper]:
-    Source: 'exact/src/fees.rs', lines 137:0-142:1 -/
+    Source: 'exact/src/fees.rs', lines 164:0-169:1 -/
 def fees.next_upper (prev : num.Q) (upper : opt.Opt num.Q) : Result num.Q := do
   match upper with
   | opt.Opt.None => ok prev
   | opt.Opt.Some value => num.Q.Insts.CoreCloneClone.clone value
 
 /-- [exact::fees::pick_first_rate]:
-    Source: 'exact/src/fees.rs', lines 122:0-135:1 -/
+    Source: 'exact/src/fees.rs', lines 149:0-162:1 -/
 def fees.pick_first_rate
   (cur : opt.Opt num.Q) (cond : Bool) (rate : num.Q) :
   Result (opt.Opt num.Q)
@@ -6869,7 +6869,7 @@ def fees.pick_first_rate
   | opt.Opt.Some _ => ok cur
 
 /-- [exact::fees::le_q]:
-    Source: 'exact/src/fees.rs', lines 81:0-86:1 -/
+    Source: 'exact/src/fees.rs', lines 108:0-113:1 -/
 def fees.le_q (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -6878,7 +6878,7 @@ def fees.le_q (a : num.Q) (b : num.Q) : Result Bool := do
   | num.Cmp.Greater => ok false
 
 /-- [exact::fees::tiered_rate_for_notional]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 151:4-174:1 -/
+    Source: 'exact/src/fees.rs', lines 178:4-201:1 -/
 @[rust_loop_body]
 def fees.tiered_rate_for_notional_loop.body
   (tiers : Slice fees.FeeTier) (notional : num.Q) (prev_upper : num.Q)
@@ -6920,7 +6920,7 @@ def fees.tiered_rate_for_notional_loop.body
   else ok (done selected)
 
 /-- [exact::fees::tiered_rate_for_notional]: loop 0:
-    Source: 'exact/src/fees.rs', lines 151:4-174:1 -/
+    Source: 'exact/src/fees.rs', lines 178:4-201:1 -/
 @[rust_loop]
 def fees.tiered_rate_for_notional_loop
   (tiers : Slice fees.FeeTier) (notional : num.Q) (prev_upper : num.Q)
@@ -6934,7 +6934,7 @@ def fees.tiered_rate_for_notional_loop
     (prev_upper, selected, i)
 
 /-- [exact::fees::tiered_rate_for_notional]:
-    Source: 'exact/src/fees.rs', lines 144:0-174:1 -/
+    Source: 'exact/src/fees.rs', lines 171:0-201:1 -/
 def fees.tiered_rate_for_notional
   (tiers : Slice fees.FeeTier) (notional : num.Q) :
   Result (opt.Opt num.Q)
@@ -6948,7 +6948,7 @@ def fees.tiered_rate_for_notional
       0#usize
 
 /-- [exact::fees::positive_size]:
-    Source: 'exact/src/fees.rs', lines 88:0-98:1 -/
+    Source: 'exact/src/fees.rs', lines 115:0-125:1 -/
 def fees.positive_size (q : num.Q) : Result (opt.Opt num.PosQ) := do
   match q with
   | num.Q.Zero => ok opt.Opt.None
@@ -6960,7 +6960,7 @@ def fees.positive_size (q : num.Q) : Result (opt.Opt num.PosQ) := do
     | num.Sign.Neg => ok opt.Opt.None
 
 /-- [exact::fees::raw_quadratic_fee]:
-    Source: 'exact/src/fees.rs', lines 103:0-120:1
+    Source: 'exact/src/fees.rs', lines 130:0-147:1
     Visibility: public -/
 def fees.raw_quadratic_fee
   (rate : num.Q) (qty : num.Q) (price : num.Q) (full_payout : num.Q) :
@@ -6999,7 +6999,7 @@ def fees.raw_quadratic_fee
     else ok opt.Opt.None
 
 /-- [exact::fees::fill_fee]:
-    Source: 'exact/src/fees.rs', lines 213:0-330:1
+    Source: 'exact/src/fees.rs', lines 240:0-386:1
     Visibility: public -/
 def fees.fill_fee
   (schedule : fees.FeeSchedule) (qty : num.Q) (price : num.Q)
@@ -7043,6 +7043,35 @@ def fees.fill_fee
         | opt.Opt.None => ok opt.Opt.None
         | opt.Opt.Some raw =>
           let q ← amount.Rounding.apply rounding quantum raw
+          ok (opt.Opt.Some q)
+      | fees.FeeSchedule.QuadraticCumulative rate rounding quantum rebate_rate
+        =>
+        let b2 ← num.Q.is_negative rebate_rate
+        if b2
+        then ok opt.Opt.None
+        else
+          let q ← num.Q.one
+          let b3 ← fees.le_q rebate_rate q
+          if b3
+          then
+            let o ← fees.raw_quadratic_fee rate qty price full_payout
+            match o with
+            | opt.Opt.None => ok opt.Opt.None
+            | opt.Opt.Some raw =>
+              let q1 ← amount.Rounding.apply rounding quantum raw
+              ok (opt.Opt.Some q1)
+          else ok opt.Opt.None
+      | fees.FeeSchedule.QuadraticAccumulator rate trade_quantum
+        balance_precision =>
+        let o ← fees.raw_quadratic_fee rate qty price full_payout
+        match o with
+        | opt.Opt.None => ok opt.Opt.None
+        | opt.Opt.Some raw =>
+          let trade_fee ←
+            amount.Rounding.apply amount.Rounding.Up trade_quantum raw
+          let q ←
+            amount.Rounding.apply amount.Rounding.Up balance_precision
+              trade_fee
           ok (opt.Opt.Some q)
       | fees.FeeSchedule.FlatTicket fee =>
         let b2 ← num.Q.is_negative fee
@@ -7133,7 +7162,7 @@ def fees.fill_fee
     else ok opt.Opt.None
 
 /-- [exact::fees::worst_fill_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 435:4-439:5
+    Source: 'exact/src/fees.rs', lines 697:4-701:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.worst_fill_fee_loop.body
@@ -7152,7 +7181,7 @@ def fees.worst_fill_fee_loop.body
   else ok (done worst)
 
 /-- [exact::fees::worst_fill_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 435:4-439:5
+    Source: 'exact/src/fees.rs', lines 697:4-701:5
     Visibility: public -/
 @[rust_loop]
 def fees.worst_fill_fee_loop
@@ -7166,7 +7195,7 @@ def fees.worst_fill_fee_loop
     (worst, i)
 
 /-- [exact::fees::worst_fill_fee]:
-    Source: 'exact/src/fees.rs', lines 424:0-441:1
+    Source: 'exact/src/fees.rs', lines 686:0-703:1
     Visibility: public -/
 def fees.worst_fill_fee
   (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q)
@@ -7182,7 +7211,7 @@ def fees.worst_fill_fee
       0#usize
 
 /-- [exact::certificate::check_one_fill_fee]:
-    Source: 'exact/src/certificate.rs', lines 1304:0-1365:1 -/
+    Source: 'exact/src/certificate.rs', lines 1300:0-1361:1 -/
 def certificate.check_one_fill_fee
   (books : Slice certificate.CertInstrumentBook) (f : certificate.CertFill)
   (fi : Std.Usize) (full_payouts : Slice num.Q)
@@ -7237,7 +7266,7 @@ def certificate.check_one_fill_fee
       else ok (certificate.Verdict.Established true)
 
 /-- [exact::certificate::check_fills_fee_loop]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1374:4-1395:1 -/
+    Source: 'exact/src/certificate.rs', lines 1370:4-1391:1 -/
 @[rust_loop_body]
 def certificate.check_fills_fee_loop_loop.body
   (books : Slice certificate.CertInstrumentBook)
@@ -7259,7 +7288,7 @@ def certificate.check_fills_fee_loop_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_fills_fee_loop]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1374:4-1395:1 -/
+    Source: 'exact/src/certificate.rs', lines 1370:4-1391:1 -/
 @[rust_loop]
 def certificate.check_fills_fee_loop_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -7273,7 +7302,7 @@ def certificate.check_fills_fee_loop_loop
     fi
 
 /-- [exact::certificate::check_fills_fee_loop]:
-    Source: 'exact/src/certificate.rs', lines 1367:0-1395:1 -/
+    Source: 'exact/src/certificate.rs', lines 1363:0-1391:1 -/
 @[reducible]
 def certificate.check_fills_fee_loop
   (books : Slice certificate.CertInstrumentBook)
@@ -7285,7 +7314,7 @@ def certificate.check_fills_fee_loop
     0#usize
 
 /-- [exact::certificate::check_fills_against_fee_schedules]:
-    Source: 'exact/src/certificate.rs', lines 1399:0-1412:1
+    Source: 'exact/src/certificate.rs', lines 1395:0-1408:1
     Visibility: public -/
 def certificate.check_fills_against_fee_schedules
   (books : Slice certificate.CertInstrumentBook)
@@ -7308,7 +7337,7 @@ def certificate.check_fills_against_fee_schedules
     else certificate.check_fills_fee_loop books fills full_payouts schedules
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::UnderlyingDomain}::clone]:
-    Source: 'exact/src/certificate.rs', lines 1419:9-1419:14
+    Source: 'exact/src/certificate.rs', lines 1415:9-1415:14
     Visibility: public -/
 def certificate.UnderlyingDomain.Insts.CoreCloneClone.clone
   (self : certificate.UnderlyingDomain) :
@@ -7317,7 +7346,7 @@ def certificate.UnderlyingDomain.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::UnderlyingDomain}]
-    Source: 'exact/src/certificate.rs', lines 1419:9-1419:14 -/
+    Source: 'exact/src/certificate.rs', lines 1415:9-1415:14 -/
 @[reducible]
 def certificate.UnderlyingDomain.Insts.CoreCloneClone : core.clone.Clone
   certificate.UnderlyingDomain := {
@@ -7325,7 +7354,7 @@ def certificate.UnderlyingDomain.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::Copy for exact::certificate::UnderlyingDomain}]
-    Source: 'exact/src/certificate.rs', lines 1419:16-1419:20 -/
+    Source: 'exact/src/certificate.rs', lines 1415:16-1415:20 -/
 @[reducible]
 def certificate.UnderlyingDomain.Insts.CoreMarkerCopy : core.marker.Copy
   certificate.UnderlyingDomain := {
@@ -7333,7 +7362,7 @@ def certificate.UnderlyingDomain.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::UnderlyingDomain> for exact::certificate::UnderlyingDomain}::eq]:
-    Source: 'exact/src/certificate.rs', lines 1419:22-1419:31
+    Source: 'exact/src/certificate.rs', lines 1415:22-1415:31
     Visibility: public -/
 def certificate.UnderlyingDomain.Insts.CoreCmpPartialEqUnderlyingDomain.eq
   (self : certificate.UnderlyingDomain) (other : certificate.UnderlyingDomain)
@@ -7345,7 +7374,7 @@ def certificate.UnderlyingDomain.Insts.CoreCmpPartialEqUnderlyingDomain.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::UnderlyingDomain> for exact::certificate::UnderlyingDomain}]
-    Source: 'exact/src/certificate.rs', lines 1419:22-1419:31 -/
+    Source: 'exact/src/certificate.rs', lines 1415:22-1415:31 -/
 @[reducible]
 def certificate.UnderlyingDomain.Insts.CoreCmpPartialEqUnderlyingDomain :
   core.cmp.PartialEq certificate.UnderlyingDomain certificate.UnderlyingDomain
@@ -7354,14 +7383,14 @@ def certificate.UnderlyingDomain.Insts.CoreCmpPartialEqUnderlyingDomain :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::UnderlyingDomain}]
-    Source: 'exact/src/certificate.rs', lines 1419:22-1419:31 -/
+    Source: 'exact/src/certificate.rs', lines 1415:22-1415:31 -/
 @[reducible]
 def certificate.UnderlyingDomain.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.UnderlyingDomain := {
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::UnderlyingDomain}]
-    Source: 'exact/src/certificate.rs', lines 1419:33-1419:35 -/
+    Source: 'exact/src/certificate.rs', lines 1415:33-1415:35 -/
 @[reducible]
 impl_def certificate.UnderlyingDomain.Insts.CoreCmpEq : core.cmp.Eq
   certificate.UnderlyingDomain := {
@@ -7372,7 +7401,7 @@ impl_def certificate.UnderlyingDomain.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertAffinePiece}::clone]:
-    Source: 'exact/src/certificate.rs', lines 1428:9-1428:14
+    Source: 'exact/src/certificate.rs', lines 1424:9-1424:14
     Visibility: public -/
 def certificate.CertAffinePiece.Insts.CoreCloneClone.clone
   (self : certificate.CertAffinePiece) :
@@ -7385,7 +7414,7 @@ def certificate.CertAffinePiece.Insts.CoreCloneClone.clone
   ok { start_knot := q, at_knot := q1, right_limit := q2, slope := q3 }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertAffinePiece}]
-    Source: 'exact/src/certificate.rs', lines 1428:9-1428:14 -/
+    Source: 'exact/src/certificate.rs', lines 1424:9-1424:14 -/
 @[reducible]
 def certificate.CertAffinePiece.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertAffinePiece := {
@@ -7393,7 +7422,7 @@ def certificate.CertAffinePiece.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertAffinePiece> for exact::certificate::CertAffinePiece}::eq]:
-    Source: 'exact/src/certificate.rs', lines 1428:16-1428:25
+    Source: 'exact/src/certificate.rs', lines 1424:16-1424:25
     Visibility: public -/
 def certificate.CertAffinePiece.Insts.CoreCmpPartialEqCertAffinePiece.eq
   (self : certificate.CertAffinePiece) (other : certificate.CertAffinePiece) :
@@ -7414,7 +7443,7 @@ def certificate.CertAffinePiece.Insts.CoreCmpPartialEqCertAffinePiece.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertAffinePiece> for exact::certificate::CertAffinePiece}]
-    Source: 'exact/src/certificate.rs', lines 1428:16-1428:25 -/
+    Source: 'exact/src/certificate.rs', lines 1424:16-1424:25 -/
 @[reducible]
 def certificate.CertAffinePiece.Insts.CoreCmpPartialEqCertAffinePiece :
   core.cmp.PartialEq certificate.CertAffinePiece certificate.CertAffinePiece
@@ -7423,21 +7452,21 @@ def certificate.CertAffinePiece.Insts.CoreCmpPartialEqCertAffinePiece :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertAffinePiece}]
-    Source: 'exact/src/certificate.rs', lines 1428:16-1428:25 -/
+    Source: 'exact/src/certificate.rs', lines 1424:16-1424:25 -/
 @[reducible]
 def certificate.CertAffinePiece.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertAffinePiece := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertAffinePiece}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 1428:27-1428:29
+    Source: 'exact/src/certificate.rs', lines 1424:27-1424:29
     Visibility: public -/
 def certificate.CertAffinePiece.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertAffinePiece) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertAffinePiece}]
-    Source: 'exact/src/certificate.rs', lines 1428:27-1428:29 -/
+    Source: 'exact/src/certificate.rs', lines 1424:27-1424:29 -/
 @[reducible]
 def certificate.CertAffinePiece.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertAffinePiece := {
@@ -7461,7 +7490,7 @@ def opt.Opt.Insts.CoreCloneClone.clone
     ok (opt.Opt.Some t)
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPayoffBasis}::clone]:
-    Source: 'exact/src/certificate.rs', lines 1438:9-1438:14
+    Source: 'exact/src/certificate.rs', lines 1434:9-1434:14
     Visibility: public -/
 def certificate.CertPayoffBasis.Insts.CoreCloneClone.clone
   (self : certificate.CertPayoffBasis) :
@@ -7483,28 +7512,12 @@ def certificate.CertPayoffBasis.Insts.CoreCloneClone.clone
       alloc.vec.CloneVec.clone certificate.CertAffinePiece.Insts.CoreCloneClone
         __self_3
     ok (certificate.CertPayoffBasis.Piecewise ud o o1 v)
-  | certificate.CertPayoffBasis.BarrierPiecewise __self_0 __self_1 __self_2
-    __self_3 __self_4 __self_5 __self_6 =>
-    let o ←
-      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone __self_0
-    let o1 ←
-      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone __self_1
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_2
-    let ud ← certificate.UnderlyingDomain.Insts.CoreCloneClone.clone __self_3
-    let o2 ←
-      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone __self_4
-    let o3 ←
-      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone __self_5
-    let v ←
-      alloc.vec.CloneVec.clone certificate.CertAffinePiece.Insts.CoreCloneClone
-        __self_6
-    ok (certificate.CertPayoffBasis.BarrierPiecewise o o1 q ud o2 o3 v)
   | certificate.CertPayoffBasis.DiscreteWorlds __self_0 =>
     let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone __self_0
     ok (certificate.CertPayoffBasis.DiscreteWorlds v)
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPayoffBasis}]
-    Source: 'exact/src/certificate.rs', lines 1438:9-1438:14 -/
+    Source: 'exact/src/certificate.rs', lines 1434:9-1434:14 -/
 @[reducible]
 def certificate.CertPayoffBasis.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertPayoffBasis := {
@@ -7542,7 +7555,7 @@ def opt.Opt.Insts.CoreCmpPartialEqOpt {T : Type _} (corecmpPartialEqInst :
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPayoffBasis> for exact::certificate::CertPayoffBasis}::eq]:
-    Source: 'exact/src/certificate.rs', lines 1438:16-1438:25
+    Source: 'exact/src/certificate.rs', lines 1434:16-1434:25
     Visibility: public -/
 def certificate.CertPayoffBasis.Insts.CoreCmpPartialEqCertPayoffBasis.eq
   (self : certificate.CertPayoffBasis) (other : certificate.CertPayoffBasis) :
@@ -7561,8 +7574,6 @@ def certificate.CertPayoffBasis.Insts.CoreCmpPartialEqCertPayoffBasis.eq
         then num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
         else ok false
       | certificate.CertPayoffBasis.Piecewise _ _ _ _ => fail panic
-      | certificate.CertPayoffBasis.BarrierPiecewise _ _ _ _ _ _ _ =>
-        fail panic
       | certificate.CertPayoffBasis.DiscreteWorlds _ => fail panic
     | certificate.CertPayoffBasis.Piecewise __self_0 __self_1 __self_2 __self_3
       =>
@@ -7591,67 +7602,18 @@ def certificate.CertPayoffBasis.Insts.CoreCmpPartialEqCertPayoffBasis.eq
             else ok false
           else ok false
         else ok false
-      | certificate.CertPayoffBasis.BarrierPiecewise _ _ _ _ _ _ _ =>
-        fail panic
-      | certificate.CertPayoffBasis.DiscreteWorlds _ => fail panic
-    | certificate.CertPayoffBasis.BarrierPiecewise __self_0 __self_1 __self_2
-      __self_3 __self_4 __self_5 __self_6 =>
-      match other with
-      | certificate.CertPayoffBasis.Interval _ _ => fail panic
-      | certificate.CertPayoffBasis.Piecewise _ _ _ _ => fail panic
-      | certificate.CertPayoffBasis.BarrierPiecewise __arg1_0 __arg1_1 __arg1_2
-        __arg1_3 __arg1_4 __arg1_5 __arg1_6 =>
-        let b ←
-          opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Q.Insts.CoreCmpPartialEqQ
-            __self_0 __arg1_0
-        if b
-        then
-          let b1 ←
-            opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Q.Insts.CoreCmpPartialEqQ
-              __self_1 __arg1_1
-          if b1
-          then
-            let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
-            if b2
-            then
-              let b3 ←
-                certificate.UnderlyingDomain.Insts.CoreCmpPartialEqUnderlyingDomain.eq
-                  __self_3 __arg1_3
-              if b3
-              then
-                let b4 ←
-                  opt.Opt.Insts.CoreCmpPartialEqOpt.eq
-                    num.Q.Insts.CoreCmpPartialEqQ __self_4 __arg1_4
-                if b4
-                then
-                  let b5 ←
-                    opt.Opt.Insts.CoreCmpPartialEqOpt.eq
-                      num.Q.Insts.CoreCmpPartialEqQ __self_5 __arg1_5
-                  if b5
-                  then
-                    alloc.vec.partial_eq.PartialEqVec.eq
-                      certificate.CertAffinePiece.Insts.CoreCmpPartialEqCertAffinePiece
-                      __self_6 __arg1_6
-                  else ok false
-                else ok false
-              else ok false
-            else ok false
-          else ok false
-        else ok false
       | certificate.CertPayoffBasis.DiscreteWorlds _ => fail panic
     | certificate.CertPayoffBasis.DiscreteWorlds __self_0 =>
       match other with
       | certificate.CertPayoffBasis.Interval _ _ => fail panic
       | certificate.CertPayoffBasis.Piecewise _ _ _ _ => fail panic
-      | certificate.CertPayoffBasis.BarrierPiecewise _ _ _ _ _ _ _ =>
-        fail panic
       | certificate.CertPayoffBasis.DiscreteWorlds __arg1_0 =>
         alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
           __self_0 __arg1_0
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPayoffBasis> for exact::certificate::CertPayoffBasis}]
-    Source: 'exact/src/certificate.rs', lines 1438:16-1438:25 -/
+    Source: 'exact/src/certificate.rs', lines 1434:16-1434:25 -/
 @[reducible]
 def certificate.CertPayoffBasis.Insts.CoreCmpPartialEqCertPayoffBasis :
   core.cmp.PartialEq certificate.CertPayoffBasis certificate.CertPayoffBasis
@@ -7660,21 +7622,21 @@ def certificate.CertPayoffBasis.Insts.CoreCmpPartialEqCertPayoffBasis :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertPayoffBasis}]
-    Source: 'exact/src/certificate.rs', lines 1438:16-1438:25 -/
+    Source: 'exact/src/certificate.rs', lines 1434:16-1434:25 -/
 @[reducible]
 def certificate.CertPayoffBasis.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertPayoffBasis := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPayoffBasis}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 1438:27-1438:29
+    Source: 'exact/src/certificate.rs', lines 1434:27-1434:29
     Visibility: public -/
 def certificate.CertPayoffBasis.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertPayoffBasis) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPayoffBasis}]
-    Source: 'exact/src/certificate.rs', lines 1438:27-1438:29 -/
+    Source: 'exact/src/certificate.rs', lines 1434:27-1434:29 -/
 @[reducible]
 def certificate.CertPayoffBasis.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertPayoffBasis := {
@@ -7685,7 +7647,7 @@ def certificate.CertPayoffBasis.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::knots_strictly_increasing]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1466:4-1473:1 -/
+    Source: 'exact/src/certificate.rs', lines 1451:4-1458:1 -/
 @[rust_loop_body]
 def certificate.knots_strictly_increasing_loop.body
   (pieces : Slice certificate.CertAffinePiece) (i : Std.Usize) :
@@ -7705,7 +7667,7 @@ def certificate.knots_strictly_increasing_loop.body
   else ok (done true)
 
 /-- [exact::certificate::knots_strictly_increasing]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1466:4-1473:1 -/
+    Source: 'exact/src/certificate.rs', lines 1451:4-1458:1 -/
 @[rust_loop]
 def certificate.knots_strictly_increasing_loop
   (pieces : Slice certificate.CertAffinePiece) (i : Std.Usize) :
@@ -7716,14 +7678,14 @@ def certificate.knots_strictly_increasing_loop
     i
 
 /-- [exact::certificate::knots_strictly_increasing]:
-    Source: 'exact/src/certificate.rs', lines 1464:0-1473:1 -/
+    Source: 'exact/src/certificate.rs', lines 1449:0-1458:1 -/
 @[reducible]
 def certificate.knots_strictly_increasing
   (pieces : Slice certificate.CertAffinePiece) : Result Bool := do
   certificate.knots_strictly_increasing_loop pieces 1#usize
 
 /-- [exact::certificate::min_over_knots]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1478:4-1485:5 -/
+    Source: 'exact/src/certificate.rs', lines 1463:4-1470:5 -/
 @[rust_loop_body]
 def certificate.min_over_knots_loop.body
   (pieces : Slice certificate.CertAffinePiece) (best : num.Q) (k : Std.Usize) :
@@ -7746,7 +7708,7 @@ def certificate.min_over_knots_loop.body
   else ok (done best)
 
 /-- [exact::certificate::min_over_knots]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1478:4-1485:5 -/
+    Source: 'exact/src/certificate.rs', lines 1463:4-1470:5 -/
 @[rust_loop]
 def certificate.min_over_knots_loop
   (pieces : Slice certificate.CertAffinePiece) (best : num.Q) (k : Std.Usize) :
@@ -7757,7 +7719,7 @@ def certificate.min_over_knots_loop
     (best, k)
 
 /-- [exact::certificate::min_over_knots]:
-    Source: 'exact/src/certificate.rs', lines 1475:0-1487:1 -/
+    Source: 'exact/src/certificate.rs', lines 1460:0-1472:1 -/
 def certificate.min_over_knots
   (pieces : Slice certificate.CertAffinePiece) : Result num.Q := do
   let cap ← Slice.index_usize pieces 0#usize
@@ -7765,7 +7727,7 @@ def certificate.min_over_knots
   certificate.min_over_knots_loop pieces best 1#usize
 
 /-- [exact::certificate::check_piecewise_infimum_on_domain]:
-    Source: 'exact/src/certificate.rs', lines 1496:0-1557:1
+    Source: 'exact/src/certificate.rs', lines 1481:0-1542:1
     Visibility: public -/
 def certificate.check_piecewise_infimum_on_domain
   (domain : certificate.UnderlyingDomain) (left_tail_slope : opt.Opt num.Q)
@@ -7837,7 +7799,7 @@ def certificate.check_piecewise_infimum_on_domain
         certificate.RejectReason.KnotsNotOrdered)
 
 /-- [exact::certificate::check_piecewise_infimum]:
-    Source: 'exact/src/certificate.rs', lines 1490:0-1492:1
+    Source: 'exact/src/certificate.rs', lines 1475:0-1477:1
     Visibility: public -/
 def certificate.check_piecewise_infimum
   (pieces : Slice certificate.CertAffinePiece) :
@@ -7846,460 +7808,8 @@ def certificate.check_piecewise_infimum
   certificate.check_piecewise_infimum_on_domain
     certificate.UnderlyingDomain.NonNegative opt.Opt.None opt.Opt.None pieces
 
-/-- [exact::certificate::pick_usize]:
-    Source: 'exact/src/certificate.rs', lines 1559:0-1565:1 -/
-def certificate.pick_usize
-  (cond : Bool) (if_true : Std.Usize) (if_false : Std.Usize) :
-  Result Std.Usize
-  := do
-  if cond
-  then ok if_true
-  else ok if_false
-
-/-- [exact::certificate::choose_piece_index]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1570:4-1573:5 -/
-@[rust_loop_body]
-def certificate.choose_piece_index_loop.body
-  (pieces : Slice certificate.CertAffinePiece) (s : num.Q) (idx : Std.Usize)
-  (k : Std.Usize) :
-  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
-  := do
-  let i := Slice.len pieces
-  if k < i
-  then
-    let cap ← Slice.index_usize pieces k
-    let b ← certificate.le_q cap.start_knot s
-    let idx1 ← certificate.pick_usize b k idx
-    let k1 ← k + 1#usize
-    ok (cont (idx1, k1))
-  else ok (done idx)
-
-/-- [exact::certificate::choose_piece_index]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1570:4-1573:5 -/
-@[rust_loop]
-def certificate.choose_piece_index_loop
-  (pieces : Slice certificate.CertAffinePiece) (s : num.Q) (idx : Std.Usize)
-  (k : Std.Usize) :
-  Result Std.Usize
-  := do
-  loop
-    (fun (idx1, k1) => certificate.choose_piece_index_loop.body pieces s idx1
-      k1)
-    (idx, k)
-
-/-- [exact::certificate::choose_piece_index]:
-    Source: 'exact/src/certificate.rs', lines 1567:0-1575:1 -/
-@[reducible]
-def certificate.choose_piece_index
-  (pieces : Slice certificate.CertAffinePiece) (s : num.Q) :
-  Result Std.Usize
-  := do
-  certificate.choose_piece_index_loop pieces s 0#usize 1#usize
-
-/-- [exact::certificate::eval_piecewise_at]:
-    Source: 'exact/src/certificate.rs', lines 1577:0-1607:1 -/
-def certificate.eval_piecewise_at
-  (pieces : Slice certificate.CertAffinePiece)
-  (left_tail_slope : opt.Opt num.Q) (left_limit_at_first_knot : opt.Opt num.Q)
-  (s : num.Q) :
-  Result (opt.Opt num.Q)
-  := do
-  let cap ← Slice.index_usize pieces 0#usize
-  let b ← certificate.lt_q s cap.start_knot
-  if b
-  then
-    match left_tail_slope with
-    | opt.Opt.None => ok opt.Opt.None
-    | opt.Opt.Some ls =>
-      match left_limit_at_first_knot with
-      | opt.Opt.None => ok opt.Opt.None
-      | opt.Opt.Some ll0 =>
-        let dx ← num.Q.sub s cap.start_knot
-        let q ← num.Q.mul ls dx
-        let q1 ← num.Q.add ll0 q
-        ok (opt.Opt.Some q1)
-  else
-    let idx ← certificate.choose_piece_index pieces s
-    let p ← Slice.index_usize pieces idx
-    let b1 ← certificate.eq_q s p.start_knot
-    if b1
-    then
-      let q ← num.Q.Insts.CoreCloneClone.clone p.at_knot
-      ok (opt.Opt.Some q)
-    else
-      let dx ← num.Q.sub s p.start_knot
-      let q ← num.Q.mul p.slope dx
-      let q1 ← num.Q.add p.right_limit q
-      ok (opt.Opt.Some q1)
-
-/-- [exact::certificate::opt_le_left]:
-    Source: 'exact/src/certificate.rs', lines 1609:0-1614:1 -/
-def certificate.opt_le_left
-  (lo : opt.Opt num.Q) (x : num.Q) : Result Bool := do
-  match lo with
-  | opt.Opt.None => ok true
-  | opt.Opt.Some value => certificate.le_q value x
-
-/-- [exact::certificate::opt_le_right]:
-    Source: 'exact/src/certificate.rs', lines 1616:0-1621:1 -/
-def certificate.opt_le_right
-  (x : num.Q) (hi : opt.Opt num.Q) : Result Bool := do
-  match hi with
-  | opt.Opt.None => ok true
-  | opt.Opt.Some value => certificate.le_q x value
-
-/-- [exact::certificate::opt_lt_right]:
-    Source: 'exact/src/certificate.rs', lines 1623:0-1628:1 -/
-def certificate.opt_lt_right
-  (x : num.Q) (hi : opt.Opt num.Q) : Result Bool := do
-  match hi with
-  | opt.Opt.None => ok true
-  | opt.Opt.Some value => certificate.lt_q x value
-
-/-- [exact::certificate::opt_gt_left]:
-    Source: 'exact/src/certificate.rs', lines 1630:0-1635:1 -/
-def certificate.opt_gt_left
-  (x : num.Q) (lo : opt.Opt num.Q) : Result Bool := do
-  match lo with
-  | opt.Opt.None => ok true
-  | opt.Opt.Some value => certificate.gt_q x value
-
-/-- [exact::certificate::maybe_min_opt]:
-    Source: 'exact/src/certificate.rs', lines 1637:0-1643:1 -/
-def certificate.maybe_min_opt
-  (cur : opt.Opt num.Q) (take : Bool) (val : num.Q) :
-  Result (opt.Opt num.Q)
-  := do
-  if take
-  then
-    let q ← num.Q.Insts.CoreCloneClone.clone val
-    certificate.min_opt_q cur q
-  else ok cur
-
-/-- [exact::certificate::knot_band_contribution]:
-    Source: 'exact/src/certificate.rs', lines 1645:0-1666:1 -/
-def certificate.knot_band_contribution
-  (cur : opt.Opt num.Q) (pieces : Slice certificate.CertAffinePiece)
-  (k : Std.Usize) (lo : opt.Opt num.Q) (hi : opt.Opt num.Q) :
-  Result (opt.Opt num.Q)
-  := do
-  let cap ← Slice.index_usize pieces k
-  let b ← certificate.opt_le_left lo cap.start_knot
-  if b
-  then
-    let b1 ← certificate.opt_le_right cap.start_knot hi
-    if b1
-    then
-      let q ← num.Q.Insts.CoreCloneClone.clone cap.at_knot
-      let b11 ← certificate.min_opt_q cur q
-      let b2 ← certificate.opt_lt_right cap.start_knot hi
-      let b21 ← certificate.maybe_min_opt b11 b2 cap.right_limit
-      if k > 0#usize
-      then
-        let b3 ← certificate.opt_gt_left cap.start_knot lo
-        if b3
-        then
-          let i ← k - 1#usize
-          let prev ← Slice.index_usize pieces i
-          let dx ← num.Q.sub cap.start_knot prev.start_knot
-          let q1 ← num.Q.mul prev.slope dx
-          let left_lim ← num.Q.add prev.right_limit q1
-          certificate.min_opt_q b21 left_lim
-        else ok b21
-      else ok b21
-    else ok cur
-  else ok cur
-
-/-- [exact::certificate::min_interior_knots_in_band]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1671:4-1674:5 -/
-@[rust_loop_body]
-def certificate.min_interior_knots_in_band_loop.body
-  (pieces : Slice certificate.CertAffinePiece) (lo : opt.Opt num.Q)
-  (hi : opt.Opt num.Q) (best : opt.Opt num.Q) (k : Std.Usize) :
-  Result (ControlFlow ((opt.Opt num.Q) × Std.Usize) (opt.Opt num.Q))
-  := do
-  let i := Slice.len pieces
-  if k < i
-  then
-    let best1 ← certificate.knot_band_contribution best pieces k lo hi
-    let k1 ← k + 1#usize
-    ok (cont (best1, k1))
-  else ok (done best)
-
-/-- [exact::certificate::min_interior_knots_in_band]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1671:4-1674:5 -/
-@[rust_loop]
-def certificate.min_interior_knots_in_band_loop
-  (pieces : Slice certificate.CertAffinePiece) (lo : opt.Opt num.Q)
-  (hi : opt.Opt num.Q) (best : opt.Opt num.Q) (k : Std.Usize) :
-  Result (opt.Opt num.Q)
-  := do
-  loop
-    (fun (best1, k1) => certificate.min_interior_knots_in_band_loop.body pieces
-      lo hi best1 k1)
-    (best, k)
-
-/-- [exact::certificate::min_interior_knots_in_band]:
-    Source: 'exact/src/certificate.rs', lines 1668:0-1676:1 -/
-@[reducible]
-def certificate.min_interior_knots_in_band
-  (pieces : Slice certificate.CertAffinePiece) (lo : opt.Opt num.Q)
-  (hi : opt.Opt num.Q) :
-  Result (opt.Opt num.Q)
-  := do
-  certificate.min_interior_knots_in_band_loop pieces lo hi opt.Opt.None 0#usize
-
-/-- [exact::certificate::min_q_with_opt]:
-    Source: 'exact/src/certificate.rs', lines 1678:0-1683:1 -/
-def certificate.min_q_with_opt
-  (base : num.Q) (maybe : opt.Opt num.Q) : Result num.Q := do
-  match maybe with
-  | opt.Opt.None => ok base
-  | opt.Opt.Some value => num.Q.min base value
-
-/-- [exact::certificate::check_barrier_lo_bound]:
-    Source: 'exact/src/certificate.rs', lines 1685:0-1731:1 -/
-def certificate.check_barrier_lo_bound
-  (best0 : num.Q) (active_lo : opt.Opt num.Q)
-  (domain : certificate.UnderlyingDomain) (left_tail_slope : opt.Opt num.Q)
-  (left_limit_at_first_knot : opt.Opt num.Q)
-  (pieces : Slice certificate.CertAffinePiece) :
-  Result (certificate.Verdict num.Q)
-  := do
-  match active_lo with
-  | opt.Opt.None =>
-    match domain with
-    | certificate.UnderlyingDomain.NonNegative =>
-      ok (certificate.Verdict.Established best0)
-    | certificate.UnderlyingDomain.FullLine =>
-      match left_tail_slope with
-      | opt.Opt.None =>
-        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
-      | opt.Opt.Some ls =>
-        match left_limit_at_first_knot with
-        | opt.Opt.None =>
-          ok (certificate.Verdict.Rejected
-            certificate.RejectReason.InvalidBasis)
-        | opt.Opt.Some ll0 =>
-          let b ← num.Q.is_positive ls
-          if b
-          then
-            let wl ← certificate.idx_loc 0#usize
-            let q ← num.Q.Insts.CoreCloneClone.clone ls
-            ok (certificate.Verdict.Refuted certificate.WitnessKind.LeftTailRay
-              wl q)
-          else
-            let q ← num.Q.min best0 ll0
-            ok (certificate.Verdict.Established q)
-  | opt.Opt.Some lo =>
-    let b ←
-      match domain with
-      | certificate.UnderlyingDomain.NonNegative => ok true
-      | certificate.UnderlyingDomain.FullLine => ok false
-    if b
-    then
-      let b1 ← num.Q.is_negative lo
-      if b1
-      then
-        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
-      else
-        let o ←
-          certificate.eval_piecewise_at pieces left_tail_slope
-            left_limit_at_first_knot lo
-        match o with
-        | opt.Opt.None =>
-          ok (certificate.Verdict.Rejected
-            certificate.RejectReason.InvalidBasis)
-        | opt.Opt.Some v =>
-          let q ← num.Q.min best0 v
-          ok (certificate.Verdict.Established q)
-    else
-      let o ←
-        certificate.eval_piecewise_at pieces left_tail_slope
-          left_limit_at_first_knot lo
-      match o with
-      | opt.Opt.None =>
-        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
-      | opt.Opt.Some v =>
-        let q ← num.Q.min best0 v
-        ok (certificate.Verdict.Established q)
-
-/-- [exact::certificate::check_barrier_hi_bound]:
-    Source: 'exact/src/certificate.rs', lines 1733:0-1764:1 -/
-def certificate.check_barrier_hi_bound
-  (best1 : num.Q) (active_hi : opt.Opt num.Q) (left_tail_slope : opt.Opt num.Q)
-  (left_limit_at_first_knot : opt.Opt num.Q)
-  (pieces : Slice certificate.CertAffinePiece) :
-  Result (certificate.Verdict num.Q)
-  := do
-  match active_hi with
-  | opt.Opt.None =>
-    let i := Slice.len pieces
-    let last_idx ← i - 1#usize
-    let cap ← Slice.index_usize pieces last_idx
-    let b ← num.Q.is_negative cap.slope
-    if b
-    then
-      let wl ← certificate.idx_loc last_idx
-      let q ← num.Q.neg cap.slope
-      ok (certificate.Verdict.Refuted certificate.WitnessKind.RightTailRay wl
-        q)
-    else ok (certificate.Verdict.Established best1)
-  | opt.Opt.Some hi =>
-    let o ←
-      certificate.eval_piecewise_at pieces left_tail_slope
-        left_limit_at_first_knot hi
-    match o with
-    | opt.Opt.None =>
-      ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
-    | opt.Opt.Some v =>
-      let q ← num.Q.min best1 v
-      ok (certificate.Verdict.Established q)
-
-/-- [exact::certificate::check_barrier_piecewise_infimum]:
-    Source: 'exact/src/certificate.rs', lines 1766:0-1830:1 -/
-def certificate.check_barrier_piecewise_infimum
-  (active_lo : opt.Opt num.Q) (active_hi : opt.Opt num.Q)
-  (triggered_payoff : num.Q) (domain : certificate.UnderlyingDomain)
-  (left_tail_slope : opt.Opt num.Q) (left_limit_at_first_knot : opt.Opt num.Q)
-  (pieces : Slice certificate.CertAffinePiece) :
-  Result (certificate.Verdict num.Q)
-  := do
-  let b ← core.slice.Slice.is_empty pieces
-  if b
-  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyInput)
-  else
-    let b1 ← certificate.knots_strictly_increasing pieces
-    if b1
-    then
-      let b2 ←
-        match domain with
-        | certificate.UnderlyingDomain.NonNegative => ok true
-        | certificate.UnderlyingDomain.FullLine => ok false
-      if b2
-      then
-        let cap ← Slice.index_usize pieces 0#usize
-        let b3 ← num.Q.is_zero cap.start_knot
-        if b3
-        then
-          match active_lo with
-          | opt.Opt.None =>
-            let q ← num.Q.Insts.CoreCloneClone.clone triggered_payoff
-            let o ←
-              certificate.min_interior_knots_in_band pieces opt.Opt.None
-                active_hi
-            let best0 ← certificate.min_q_with_opt q o
-            let v ←
-              certificate.check_barrier_lo_bound best0 opt.Opt.None domain
-                left_tail_slope left_limit_at_first_knot pieces
-            match v with
-            | certificate.Verdict.Established checked =>
-              certificate.check_barrier_hi_bound checked active_hi
-                left_tail_slope left_limit_at_first_knot pieces
-            | certificate.Verdict.Refuted _ _ _ => ok v
-            | certificate.Verdict.Rejected _ => ok v
-          | opt.Opt.Some lo =>
-            match active_hi with
-            | opt.Opt.None =>
-              let q ← num.Q.Insts.CoreCloneClone.clone triggered_payoff
-              let o ←
-                certificate.min_interior_knots_in_band pieces active_lo
-                  opt.Opt.None
-              let best0 ← certificate.min_q_with_opt q o
-              let v ←
-                certificate.check_barrier_lo_bound best0 active_lo domain
-                  left_tail_slope left_limit_at_first_knot pieces
-              match v with
-              | certificate.Verdict.Established checked =>
-                certificate.check_barrier_hi_bound checked opt.Opt.None
-                  left_tail_slope left_limit_at_first_knot pieces
-              | certificate.Verdict.Refuted _ _ _ => ok v
-              | certificate.Verdict.Rejected _ => ok v
-            | opt.Opt.Some hi =>
-              let b4 ← certificate.gt_q lo hi
-              if b4
-              then
-                ok (certificate.Verdict.Rejected
-                  certificate.RejectReason.InvalidBasis)
-              else
-                let q ← num.Q.Insts.CoreCloneClone.clone triggered_payoff
-                let o ←
-                  certificate.min_interior_knots_in_band pieces active_lo
-                    active_hi
-                let best0 ← certificate.min_q_with_opt q o
-                let v ←
-                  certificate.check_barrier_lo_bound best0 active_lo domain
-                    left_tail_slope left_limit_at_first_knot pieces
-                match v with
-                | certificate.Verdict.Established checked =>
-                  certificate.check_barrier_hi_bound checked active_hi
-                    left_tail_slope left_limit_at_first_knot pieces
-                | certificate.Verdict.Refuted _ _ _ => ok v
-                | certificate.Verdict.Rejected _ => ok v
-        else
-          ok (certificate.Verdict.Rejected
-            certificate.RejectReason.KnotsNotOrdered)
-      else
-        match active_lo with
-        | opt.Opt.None =>
-          let q ← num.Q.Insts.CoreCloneClone.clone triggered_payoff
-          let o ←
-            certificate.min_interior_knots_in_band pieces opt.Opt.None
-              active_hi
-          let best0 ← certificate.min_q_with_opt q o
-          let v ←
-            certificate.check_barrier_lo_bound best0 opt.Opt.None domain
-              left_tail_slope left_limit_at_first_knot pieces
-          match v with
-          | certificate.Verdict.Established checked =>
-            certificate.check_barrier_hi_bound checked active_hi
-              left_tail_slope left_limit_at_first_knot pieces
-          | certificate.Verdict.Refuted _ _ _ => ok v
-          | certificate.Verdict.Rejected _ => ok v
-        | opt.Opt.Some lo =>
-          match active_hi with
-          | opt.Opt.None =>
-            let q ← num.Q.Insts.CoreCloneClone.clone triggered_payoff
-            let o ←
-              certificate.min_interior_knots_in_band pieces active_lo
-                opt.Opt.None
-            let best0 ← certificate.min_q_with_opt q o
-            let v ←
-              certificate.check_barrier_lo_bound best0 active_lo domain
-                left_tail_slope left_limit_at_first_knot pieces
-            match v with
-            | certificate.Verdict.Established checked =>
-              certificate.check_barrier_hi_bound checked opt.Opt.None
-                left_tail_slope left_limit_at_first_knot pieces
-            | certificate.Verdict.Refuted _ _ _ => ok v
-            | certificate.Verdict.Rejected _ => ok v
-          | opt.Opt.Some hi =>
-            let b3 ← certificate.gt_q lo hi
-            if b3
-            then
-              ok (certificate.Verdict.Rejected
-                certificate.RejectReason.InvalidBasis)
-            else
-              let q ← num.Q.Insts.CoreCloneClone.clone triggered_payoff
-              let o ←
-                certificate.min_interior_knots_in_band pieces active_lo
-                  active_hi
-              let best0 ← certificate.min_q_with_opt q o
-              let v ←
-                certificate.check_barrier_lo_bound best0 active_lo domain
-                  left_tail_slope left_limit_at_first_knot pieces
-              match v with
-              | certificate.Verdict.Established checked =>
-                certificate.check_barrier_hi_bound checked active_hi
-                  left_tail_slope left_limit_at_first_knot pieces
-              | certificate.Verdict.Refuted _ _ _ => ok v
-              | certificate.Verdict.Rejected _ => ok v
-    else
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.KnotsNotOrdered)
-
 /-- [exact::certificate::check_discrete_worlds_infimum]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1840:4-1843:5 -/
+    Source: 'exact/src/certificate.rs', lines 1552:4-1555:5 -/
 @[rust_loop_body]
 def certificate.check_discrete_worlds_infimum_loop.body
   (payoffs : Slice num.Q) (best : num.Q) (i : Std.Usize) :
@@ -8315,7 +7825,7 @@ def certificate.check_discrete_worlds_infimum_loop.body
   else ok (done best)
 
 /-- [exact::certificate::check_discrete_worlds_infimum]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1840:4-1843:5 -/
+    Source: 'exact/src/certificate.rs', lines 1552:4-1555:5 -/
 @[rust_loop]
 def certificate.check_discrete_worlds_infimum_loop
   (payoffs : Slice num.Q) (best : num.Q) (i : Std.Usize) : Result num.Q := do
@@ -8325,7 +7835,7 @@ def certificate.check_discrete_worlds_infimum_loop
     (best, i)
 
 /-- [exact::certificate::check_discrete_worlds_infimum]:
-    Source: 'exact/src/certificate.rs', lines 1832:0-1845:1 -/
+    Source: 'exact/src/certificate.rs', lines 1544:0-1557:1 -/
 def certificate.check_discrete_worlds_infimum
   (payoffs : Slice num.Q) : Result (certificate.Verdict num.Q) := do
   let b ← core.slice.Slice.is_empty payoffs
@@ -8339,7 +7849,7 @@ def certificate.check_discrete_worlds_infimum
     ok (certificate.Verdict.Established best1)
 
 /-- [exact::certificate::unwrap_witness_index]:
-    Source: 'exact/src/certificate.rs', lines 1847:0-1853:1 -/
+    Source: 'exact/src/certificate.rs', lines 1559:0-1565:1 -/
 def certificate.unwrap_witness_index
   (loc : certificate.WitnessLoc) : Result Std.Usize := do
   match loc with
@@ -8348,7 +7858,7 @@ def certificate.unwrap_witness_index
   | certificate.WitnessLoc.Pool _ => ok 0#usize
 
 /-- [exact::certificate::eval_single_basis]:
-    Source: 'exact/src/certificate.rs', lines 1855:0-1897:1 -/
+    Source: 'exact/src/certificate.rs', lines 1567:0-1592:1 -/
 def certificate.eval_single_basis
   (basis : certificate.CertPayoffBasis) :
   Result (certificate.Verdict num.Q)
@@ -8367,17 +7877,12 @@ def certificate.eval_single_basis
     let s := alloc.vec.Vec.deref pieces
     certificate.check_piecewise_infimum_on_domain domain left_tail_slope
       left_limit_at_first_knot s
-  | certificate.CertPayoffBasis.BarrierPiecewise active_lo active_hi
-    triggered_payoff domain left_tail_slope left_limit_at_first_knot pieces =>
-    let s := alloc.vec.Vec.deref pieces
-    certificate.check_barrier_piecewise_infimum active_lo active_hi
-      triggered_payoff domain left_tail_slope left_limit_at_first_knot s
   | certificate.CertPayoffBasis.DiscreteWorlds payoffs =>
     let s := alloc.vec.Vec.deref payoffs
     certificate.check_discrete_worlds_infimum s
 
 /-- [exact::certificate::check_multi_basis_payoff_infimum]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1910:4-1932:1
+    Source: 'exact/src/certificate.rs', lines 1605:4-1627:1
     Visibility: public -/
 @[rust_loop_body]
 def certificate.check_multi_basis_payoff_infimum_loop.body
@@ -8406,7 +7911,7 @@ def certificate.check_multi_basis_payoff_infimum_loop.body
     ok (done (certificate.Verdict.Established q))
 
 /-- [exact::certificate::check_multi_basis_payoff_infimum]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1910:4-1932:1
+    Source: 'exact/src/certificate.rs', lines 1605:4-1627:1
     Visibility: public -/
 @[rust_loop]
 def certificate.check_multi_basis_payoff_infimum_loop
@@ -8420,7 +7925,7 @@ def certificate.check_multi_basis_payoff_infimum_loop
     (best, bi)
 
 /-- [exact::certificate::check_multi_basis_payoff_infimum]:
-    Source: 'exact/src/certificate.rs', lines 1902:0-1932:1
+    Source: 'exact/src/certificate.rs', lines 1597:0-1627:1
     Visibility: public -/
 def certificate.check_multi_basis_payoff_infimum
   (bases : Slice certificate.CertPayoffBasis) :
@@ -8434,7 +7939,7 @@ def certificate.check_multi_basis_payoff_infimum
       0#usize
 
 /-- [exact::certificate::check_multi_underlying_additive_infimum]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 1944:4-1964:1
+    Source: 'exact/src/certificate.rs', lines 1639:4-1659:1
     Visibility: public -/
 @[rust_loop_body]
 def certificate.check_multi_underlying_additive_infimum_loop.body
@@ -8461,7 +7966,7 @@ def certificate.check_multi_underlying_additive_infimum_loop.body
   else ok (done (certificate.Verdict.Established total))
 
 /-- [exact::certificate::check_multi_underlying_additive_infimum]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 1944:4-1964:1
+    Source: 'exact/src/certificate.rs', lines 1639:4-1659:1
     Visibility: public -/
 @[rust_loop]
 def certificate.check_multi_underlying_additive_infimum_loop
@@ -8476,7 +7981,7 @@ def certificate.check_multi_underlying_additive_infimum_loop
     (total, ci)
 
 /-- [exact::certificate::check_multi_underlying_additive_infimum]:
-    Source: 'exact/src/certificate.rs', lines 1936:0-1964:1
+    Source: 'exact/src/certificate.rs', lines 1631:0-1659:1
     Visibility: public -/
 def certificate.check_multi_underlying_additive_infimum
   (components : Slice (alloc.vec.Vec certificate.CertPayoffBasis)) :
@@ -8491,7 +7996,7 @@ def certificate.check_multi_underlying_additive_infimum
       0#usize
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertConditioningWitness}::clone]:
-    Source: 'exact/src/certificate.rs', lines 1975:9-1975:14
+    Source: 'exact/src/certificate.rs', lines 1670:9-1670:14
     Visibility: public -/
 def certificate.CertConditioningWitness.Insts.CoreCloneClone.clone
   (self : certificate.CertConditioningWitness) :
@@ -8516,7 +8021,7 @@ def certificate.CertConditioningWitness.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertConditioningWitness}]
-    Source: 'exact/src/certificate.rs', lines 1975:9-1975:14 -/
+    Source: 'exact/src/certificate.rs', lines 1670:9-1670:14 -/
 @[reducible]
 def certificate.CertConditioningWitness.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertConditioningWitness := {
@@ -8524,7 +8029,7 @@ def certificate.CertConditioningWitness.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertConditioningWitness> for exact::certificate::CertConditioningWitness}::eq]:
-    Source: 'exact/src/certificate.rs', lines 1975:16-1975:25
+    Source: 'exact/src/certificate.rs', lines 1670:16-1670:25
     Visibility: public -/
 def
   certificate.CertConditioningWitness.Insts.CoreCmpPartialEqCertConditioningWitness.eq
@@ -8554,7 +8059,7 @@ def
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertConditioningWitness> for exact::certificate::CertConditioningWitness}]
-    Source: 'exact/src/certificate.rs', lines 1975:16-1975:25 -/
+    Source: 'exact/src/certificate.rs', lines 1670:16-1670:25 -/
 @[reducible]
 def
   certificate.CertConditioningWitness.Insts.CoreCmpPartialEqCertConditioningWitness
@@ -8565,21 +8070,21 @@ def
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertConditioningWitness}]
-    Source: 'exact/src/certificate.rs', lines 1975:16-1975:25 -/
+    Source: 'exact/src/certificate.rs', lines 1670:16-1670:25 -/
 @[reducible]
 def certificate.CertConditioningWitness.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertConditioningWitness := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertConditioningWitness}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 1975:27-1975:29
+    Source: 'exact/src/certificate.rs', lines 1670:27-1670:29
     Visibility: public -/
 def certificate.CertConditioningWitness.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertConditioningWitness) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertConditioningWitness}]
-    Source: 'exact/src/certificate.rs', lines 1975:27-1975:29 -/
+    Source: 'exact/src/certificate.rs', lines 1670:27-1670:29 -/
 @[reducible]
 def certificate.CertConditioningWitness.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertConditioningWitness := {
@@ -8590,7 +8095,7 @@ def certificate.CertConditioningWitness.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertTier2Credal}::clone]:
-    Source: 'exact/src/certificate.rs', lines 1985:9-1985:14
+    Source: 'exact/src/certificate.rs', lines 1680:9-1680:14
     Visibility: public -/
 def certificate.CertTier2Credal.Insts.CoreCloneClone.clone
   (self : certificate.CertTier2Credal) :
@@ -8635,7 +8140,7 @@ def certificate.CertTier2Credal.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertTier2Credal}]
-    Source: 'exact/src/certificate.rs', lines 1985:9-1985:14 -/
+    Source: 'exact/src/certificate.rs', lines 1680:9-1680:14 -/
 @[reducible]
 def certificate.CertTier2Credal.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertTier2Credal := {
@@ -8643,7 +8148,7 @@ def certificate.CertTier2Credal.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertTier2Credal> for exact::certificate::CertTier2Credal}::eq]:
-    Source: 'exact/src/certificate.rs', lines 1985:16-1985:25
+    Source: 'exact/src/certificate.rs', lines 1680:16-1680:25
     Visibility: public -/
 def certificate.CertTier2Credal.Insts.CoreCmpPartialEqCertTier2Credal.eq
   (self : certificate.CertTier2Credal) (other : certificate.CertTier2Credal) :
@@ -8728,7 +8233,7 @@ def certificate.CertTier2Credal.Insts.CoreCmpPartialEqCertTier2Credal.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertTier2Credal> for exact::certificate::CertTier2Credal}]
-    Source: 'exact/src/certificate.rs', lines 1985:16-1985:25 -/
+    Source: 'exact/src/certificate.rs', lines 1680:16-1680:25 -/
 @[reducible]
 def certificate.CertTier2Credal.Insts.CoreCmpPartialEqCertTier2Credal :
   core.cmp.PartialEq certificate.CertTier2Credal certificate.CertTier2Credal
@@ -8737,21 +8242,21 @@ def certificate.CertTier2Credal.Insts.CoreCmpPartialEqCertTier2Credal :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertTier2Credal}]
-    Source: 'exact/src/certificate.rs', lines 1985:16-1985:25 -/
+    Source: 'exact/src/certificate.rs', lines 1680:16-1680:25 -/
 @[reducible]
 def certificate.CertTier2Credal.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertTier2Credal := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertTier2Credal}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 1985:27-1985:29
+    Source: 'exact/src/certificate.rs', lines 1680:27-1680:29
     Visibility: public -/
 def certificate.CertTier2Credal.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertTier2Credal) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertTier2Credal}]
-    Source: 'exact/src/certificate.rs', lines 1985:27-1985:29 -/
+    Source: 'exact/src/certificate.rs', lines 1680:27-1680:29 -/
 @[reducible]
 def certificate.CertTier2Credal.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertTier2Credal := {
@@ -8762,7 +8267,7 @@ def certificate.CertTier2Credal.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedCredal}::clone]:
-    Source: 'exact/src/certificate.rs', lines 2004:9-2004:14
+    Source: 'exact/src/certificate.rs', lines 1699:9-1699:14
     Visibility: public -/
 def certificate.CheckedCredal.Insts.CoreCloneClone.clone
   (self : certificate.CheckedCredal) : Result certificate.CheckedCredal := do
@@ -8777,7 +8282,7 @@ def certificate.CheckedCredal.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedCredal}]
-    Source: 'exact/src/certificate.rs', lines 2004:9-2004:14 -/
+    Source: 'exact/src/certificate.rs', lines 1699:9-1699:14 -/
 @[reducible]
 def certificate.CheckedCredal.Insts.CoreCloneClone : core.clone.Clone
   certificate.CheckedCredal := {
@@ -8785,7 +8290,7 @@ def certificate.CheckedCredal.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedCredal> for exact::certificate::CheckedCredal}::eq]:
-    Source: 'exact/src/certificate.rs', lines 2004:16-2004:25
+    Source: 'exact/src/certificate.rs', lines 1699:16-1699:25
     Visibility: public -/
 def certificate.CheckedCredal.Insts.CoreCmpPartialEqCheckedCredal.eq
   (self : certificate.CheckedCredal) (other : certificate.CheckedCredal) :
@@ -8807,7 +8312,7 @@ def certificate.CheckedCredal.Insts.CoreCmpPartialEqCheckedCredal.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedCredal> for exact::certificate::CheckedCredal}]
-    Source: 'exact/src/certificate.rs', lines 2004:16-2004:25 -/
+    Source: 'exact/src/certificate.rs', lines 1699:16-1699:25 -/
 @[reducible]
 def certificate.CheckedCredal.Insts.CoreCmpPartialEqCheckedCredal :
   core.cmp.PartialEq certificate.CheckedCredal certificate.CheckedCredal := {
@@ -8815,21 +8320,21 @@ def certificate.CheckedCredal.Insts.CoreCmpPartialEqCheckedCredal :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CheckedCredal}]
-    Source: 'exact/src/certificate.rs', lines 2004:16-2004:25 -/
+    Source: 'exact/src/certificate.rs', lines 1699:16-1699:25 -/
 @[reducible]
 def certificate.CheckedCredal.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CheckedCredal := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedCredal}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 2004:27-2004:29
+    Source: 'exact/src/certificate.rs', lines 1699:27-1699:29
     Visibility: public -/
 def certificate.CheckedCredal.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CheckedCredal) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedCredal}]
-    Source: 'exact/src/certificate.rs', lines 2004:27-2004:29 -/
+    Source: 'exact/src/certificate.rs', lines 1699:27-1699:29 -/
 @[reducible]
 def certificate.CheckedCredal.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CheckedCredal := {
@@ -8840,7 +8345,7 @@ def certificate.CheckedCredal.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedGrowStep}::clone]:
-    Source: 'exact/src/certificate.rs', lines 2012:9-2012:14
+    Source: 'exact/src/certificate.rs', lines 1707:9-1707:14
     Visibility: public -/
 def certificate.CheckedGrowStep.Insts.CoreCloneClone.clone
   (self : certificate.CheckedGrowStep) :
@@ -8852,7 +8357,7 @@ def certificate.CheckedGrowStep.Insts.CoreCloneClone.clone
   ok { realized_evalue := q, next_wealth := q1, max_null_expectation := q2 }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedGrowStep}]
-    Source: 'exact/src/certificate.rs', lines 2012:9-2012:14 -/
+    Source: 'exact/src/certificate.rs', lines 1707:9-1707:14 -/
 @[reducible]
 def certificate.CheckedGrowStep.Insts.CoreCloneClone : core.clone.Clone
   certificate.CheckedGrowStep := {
@@ -8860,7 +8365,7 @@ def certificate.CheckedGrowStep.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedGrowStep> for exact::certificate::CheckedGrowStep}::eq]:
-    Source: 'exact/src/certificate.rs', lines 2012:16-2012:25
+    Source: 'exact/src/certificate.rs', lines 1707:16-1707:25
     Visibility: public -/
 def certificate.CheckedGrowStep.Insts.CoreCmpPartialEqCheckedGrowStep.eq
   (self : certificate.CheckedGrowStep) (other : certificate.CheckedGrowStep) :
@@ -8880,7 +8385,7 @@ def certificate.CheckedGrowStep.Insts.CoreCmpPartialEqCheckedGrowStep.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedGrowStep> for exact::certificate::CheckedGrowStep}]
-    Source: 'exact/src/certificate.rs', lines 2012:16-2012:25 -/
+    Source: 'exact/src/certificate.rs', lines 1707:16-1707:25 -/
 @[reducible]
 def certificate.CheckedGrowStep.Insts.CoreCmpPartialEqCheckedGrowStep :
   core.cmp.PartialEq certificate.CheckedGrowStep certificate.CheckedGrowStep
@@ -8889,21 +8394,21 @@ def certificate.CheckedGrowStep.Insts.CoreCmpPartialEqCheckedGrowStep :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CheckedGrowStep}]
-    Source: 'exact/src/certificate.rs', lines 2012:16-2012:25 -/
+    Source: 'exact/src/certificate.rs', lines 1707:16-1707:25 -/
 @[reducible]
 def certificate.CheckedGrowStep.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CheckedGrowStep := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedGrowStep}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 2012:27-2012:29
+    Source: 'exact/src/certificate.rs', lines 1707:27-1707:29
     Visibility: public -/
 def certificate.CheckedGrowStep.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CheckedGrowStep) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedGrowStep}]
-    Source: 'exact/src/certificate.rs', lines 2012:27-2012:29 -/
+    Source: 'exact/src/certificate.rs', lines 1707:27-1707:29 -/
 @[reducible]
 def certificate.CheckedGrowStep.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CheckedGrowStep := {
@@ -8914,7 +8419,7 @@ def certificate.CheckedGrowStep.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::check_probability_law]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2025:4-2033:1 -/
+    Source: 'exact/src/certificate.rs', lines 1720:4-1728:1 -/
 @[rust_loop_body]
 def certificate.check_probability_law_loop.body
   (probs : Slice num.Q) (sum : num.Q) (i : Std.Usize) :
@@ -8936,7 +8441,7 @@ def certificate.check_probability_law_loop.body
        ok (done b)
 
 /-- [exact::certificate::check_probability_law]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2025:4-2033:1 -/
+    Source: 'exact/src/certificate.rs', lines 1720:4-1728:1 -/
 @[rust_loop]
 def certificate.check_probability_law_loop
   (probs : Slice num.Q) (sum : num.Q) (i : Std.Usize) : Result Bool := do
@@ -8946,7 +8451,7 @@ def certificate.check_probability_law_loop
     (sum, i)
 
 /-- [exact::certificate::check_probability_law]:
-    Source: 'exact/src/certificate.rs', lines 2019:0-2033:1 -/
+    Source: 'exact/src/certificate.rs', lines 1714:0-1728:1 -/
 def certificate.check_probability_law
   (probs : Slice num.Q) (expected_len : Std.Usize) : Result Bool := do
   let i := Slice.len probs
@@ -8960,7 +8465,7 @@ def certificate.check_probability_law
       certificate.check_probability_law_loop probs sum 0#usize
 
 /-- [exact::certificate::has_usize_from]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2037:4-2044:1 -/
+    Source: 'exact/src/certificate.rs', lines 1732:4-1739:1 -/
 @[rust_loop_body]
 def certificate.has_usize_from_loop.body
   (items : Slice Std.Usize) (target : Std.Usize) (j : Std.Usize) :
@@ -8977,7 +8482,7 @@ def certificate.has_usize_from_loop.body
   else ok (done false)
 
 /-- [exact::certificate::has_usize_from]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2037:4-2044:1 -/
+    Source: 'exact/src/certificate.rs', lines 1732:4-1739:1 -/
 @[rust_loop]
 def certificate.has_usize_from_loop
   (items : Slice Std.Usize) (target : Std.Usize) (j : Std.Usize) :
@@ -8988,7 +8493,7 @@ def certificate.has_usize_from_loop
     j
 
 /-- [exact::certificate::has_usize_from]:
-    Source: 'exact/src/certificate.rs', lines 2035:0-2044:1 -/
+    Source: 'exact/src/certificate.rs', lines 1730:0-1739:1 -/
 @[reducible]
 def certificate.has_usize_from
   (items : Slice Std.Usize) (start : Std.Usize) (target : Std.Usize) :
@@ -8997,7 +8502,7 @@ def certificate.has_usize_from
   certificate.has_usize_from_loop items target start
 
 /-- [exact::certificate::validate_conditioning_event_indices]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2053:4-2067:1 -/
+    Source: 'exact/src/certificate.rs', lines 1748:4-1762:1 -/
 @[rust_loop_body]
 def certificate.validate_conditioning_event_indices_loop.body
   (indices : Slice Std.Usize) (num_worlds : Std.Usize) (i : Std.Usize) :
@@ -9021,7 +8526,7 @@ def certificate.validate_conditioning_event_indices_loop.body
   else ok (done (certificate.Check.Ok true))
 
 /-- [exact::certificate::validate_conditioning_event_indices]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2053:4-2067:1 -/
+    Source: 'exact/src/certificate.rs', lines 1748:4-1762:1 -/
 @[rust_loop]
 def certificate.validate_conditioning_event_indices_loop
   (indices : Slice Std.Usize) (num_worlds : Std.Usize) (i : Std.Usize) :
@@ -9033,7 +8538,7 @@ def certificate.validate_conditioning_event_indices_loop
     i
 
 /-- [exact::certificate::validate_conditioning_event_indices]:
-    Source: 'exact/src/certificate.rs', lines 2046:0-2067:1 -/
+    Source: 'exact/src/certificate.rs', lines 1741:0-1762:1 -/
 def certificate.validate_conditioning_event_indices
   (indices : Slice Std.Usize) (num_worlds : Std.Usize) :
   Result (certificate.Check Bool)
@@ -9047,7 +8552,7 @@ def certificate.validate_conditioning_event_indices
       0#usize
 
 /-- [exact::certificate::check_conditioning_witness_static]:
-    Source: 'exact/src/certificate.rs', lines 2069:0-2088:1 -/
+    Source: 'exact/src/certificate.rs', lines 1764:0-1783:1 -/
 def certificate.check_conditioning_witness_static
   (w : certificate.CertConditioningWitness) (num_worlds : Std.Usize) :
   Result (certificate.Check Bool)
@@ -9076,7 +8581,7 @@ def certificate.check_conditioning_witness_static
     ok (certificate.Check.Err certificate.RejectReason.ConditioningUncovered)
 
 /-- [exact::certificate::anchor_conditioning_mass]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2093:4-2096:5 -/
+    Source: 'exact/src/certificate.rs', lines 1788:4-1791:5 -/
 @[rust_loop_body]
 def certificate.anchor_conditioning_mass_loop.body
   (anchor : Slice num.Q) (event_worlds : Slice Std.Usize) (mass : num.Q)
@@ -9094,7 +8599,7 @@ def certificate.anchor_conditioning_mass_loop.body
   else ok (done mass)
 
 /-- [exact::certificate::anchor_conditioning_mass]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2093:4-2096:5 -/
+    Source: 'exact/src/certificate.rs', lines 1788:4-1791:5 -/
 @[rust_loop]
 def certificate.anchor_conditioning_mass_loop
   (anchor : Slice num.Q) (event_worlds : Slice Std.Usize) (mass : num.Q)
@@ -9107,14 +8612,14 @@ def certificate.anchor_conditioning_mass_loop
     (mass, i)
 
 /-- [exact::certificate::anchor_conditioning_mass]:
-    Source: 'exact/src/certificate.rs', lines 2090:0-2098:1 -/
+    Source: 'exact/src/certificate.rs', lines 1785:0-1793:1 -/
 def certificate.anchor_conditioning_mass
   (anchor : Slice num.Q) (event_worlds : Slice Std.Usize) : Result num.Q := do
   let mass ← num.Q.zero
   certificate.anchor_conditioning_mass_loop anchor event_worlds mass 0#usize
 
 /-- [exact::certificate::check_credal_worlds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2114:4-2149:1 -/
+    Source: 'exact/src/certificate.rs', lines 1809:4-1844:1 -/
 @[rust_loop_body]
 def certificate.check_credal_worlds_loop.body
   (worst_down : num.Q) (v : alloc.vec.Vec num.Q) (v1 : alloc.vec.Vec num.Q)
@@ -9177,7 +8682,7 @@ def certificate.check_credal_worlds_loop.body
   else ok (done (certificate.Verdict.Established worst_down1))
 
 /-- [exact::certificate::check_credal_worlds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2114:4-2149:1 -/
+    Source: 'exact/src/certificate.rs', lines 1809:4-1844:1 -/
 @[rust_loop]
 def certificate.check_credal_worlds_loop
   (worst_down : num.Q) (v : alloc.vec.Vec num.Q) (v1 : alloc.vec.Vec num.Q)
@@ -9192,7 +8697,7 @@ def certificate.check_credal_worlds_loop
     (worst_down1, i)
 
 /-- [exact::certificate::check_credal_worlds]:
-    Source: 'exact/src/certificate.rs', lines 2100:0-2149:1 -/
+    Source: 'exact/src/certificate.rs', lines 1795:0-1844:1 -/
 def certificate.check_credal_worlds
   (cert : certificate.CertTier2Credal) (hard_solvency_cap : num.Q) :
   Result (certificate.Verdict num.Q)
@@ -9222,7 +8727,7 @@ def certificate.check_credal_worlds
           hard_solvency_cap n worst_down 0#usize
 
 /-- [exact::certificate::check_credal_anchors]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2154:4-2202:1 -/
+    Source: 'exact/src/certificate.rs', lines 1849:4-1897:1 -/
 @[rust_loop_body]
 def certificate.check_credal_anchors_loop.body
   (v : alloc.vec.Vec (alloc.vec.Vec num.Q)) (v1 : alloc.vec.Vec num.Q)
@@ -9291,7 +8796,7 @@ def certificate.check_credal_anchors_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_credal_anchors]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2154:4-2202:1 -/
+    Source: 'exact/src/certificate.rs', lines 1849:4-1897:1 -/
 @[rust_loop]
 def certificate.check_credal_anchors_loop
   (v : alloc.vec.Vec (alloc.vec.Vec num.Q)) (v1 : alloc.vec.Vec num.Q)
@@ -9306,7 +8811,7 @@ def certificate.check_credal_anchors_loop
     ai
 
 /-- [exact::certificate::check_credal_anchors]:
-    Source: 'exact/src/certificate.rs', lines 2151:0-2202:1 -/
+    Source: 'exact/src/certificate.rs', lines 1846:0-1897:1 -/
 def certificate.check_credal_anchors
   (cert : certificate.CertTier2Credal) :
   Result (certificate.Verdict Bool)
@@ -9331,7 +8836,7 @@ def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
   num.Int.to_q i
 
 /-- [exact::certificate::check_tier2_credal]:
-    Source: 'exact/src/certificate.rs', lines 2207:0-2311:1
+    Source: 'exact/src/certificate.rs', lines 1902:0-2006:1
     Visibility: public -/
 def certificate.check_tier2_credal
   (cert : certificate.CertTier2Credal) (min_expected : num.Q)
@@ -9461,7 +8966,7 @@ def certificate.check_tier2_credal
         ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_payoff_vec_matches_worlds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2330:4-2348:1 -/
+    Source: 'exact/src/certificate.rs', lines 2025:4-2043:1 -/
 @[rust_loop_body]
 def certificate.check_payoff_vec_matches_worlds_loop.body
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
@@ -9491,7 +8996,7 @@ def certificate.check_payoff_vec_matches_worlds_loop.body
   else ok (done (certificate.Check.Ok true))
 
 /-- [exact::certificate::check_payoff_vec_matches_worlds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2330:4-2348:1 -/
+    Source: 'exact/src/certificate.rs', lines 2025:4-2043:1 -/
 @[rust_loop]
 def certificate.check_payoff_vec_matches_worlds_loop
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
@@ -9504,7 +9009,7 @@ def certificate.check_payoff_vec_matches_worlds_loop
     wi
 
 /-- [exact::certificate::check_payoff_vec_matches_worlds]:
-    Source: 'exact/src/certificate.rs', lines 2313:0-2348:1 -/
+    Source: 'exact/src/certificate.rs', lines 2008:0-2043:1 -/
 def certificate.check_payoff_vec_matches_worlds
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
   (execution_cost : num.Q) (claimed_payoffs : Slice num.Q) :
@@ -9523,7 +9028,7 @@ def certificate.check_payoff_vec_matches_worlds
         execution_cost claimed_payoffs 0#usize
 
 /-- [exact::certificate::check_tier2_credal_on_worlds]:
-    Source: 'exact/src/certificate.rs', lines 2353:0-2368:1
+    Source: 'exact/src/certificate.rs', lines 2048:0-2063:1
     Visibility: public -/
 def certificate.check_tier2_credal_on_worlds
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (weights : Slice num.Q)
@@ -9542,7 +9047,7 @@ def certificate.check_tier2_credal_on_worlds
   | certificate.Check.Err reason => ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_evalues_nonneg]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2372:4-2383:1 -/
+    Source: 'exact/src/certificate.rs', lines 2067:4-2078:1 -/
 @[rust_loop_body]
 def certificate.check_evalues_nonneg_loop.body
   (evalues : Slice num.Q) (i : Std.Usize) :
@@ -9564,7 +9069,7 @@ def certificate.check_evalues_nonneg_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_evalues_nonneg]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2372:4-2383:1 -/
+    Source: 'exact/src/certificate.rs', lines 2067:4-2078:1 -/
 @[rust_loop]
 def certificate.check_evalues_nonneg_loop
   (evalues : Slice num.Q) (i : Std.Usize) :
@@ -9575,14 +9080,14 @@ def certificate.check_evalues_nonneg_loop
     i
 
 /-- [exact::certificate::check_evalues_nonneg]:
-    Source: 'exact/src/certificate.rs', lines 2370:0-2383:1 -/
+    Source: 'exact/src/certificate.rs', lines 2065:0-2078:1 -/
 @[reducible]
 def certificate.check_evalues_nonneg
   (evalues : Slice num.Q) : Result (certificate.Verdict Bool) := do
   certificate.check_evalues_nonneg_loop evalues 0#usize
 
 /-- [exact::certificate::check_grow_null_anchors]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2389:4-2414:1 -/
+    Source: 'exact/src/certificate.rs', lines 2084:4-2109:1 -/
 @[rust_loop_body]
 def certificate.check_grow_null_anchors_loop.body
   (null_anchors : Slice (alloc.vec.Vec num.Q)) (evalues : Slice num.Q)
@@ -9622,7 +9127,7 @@ def certificate.check_grow_null_anchors_loop.body
   else ok (done (certificate.Verdict.Established max_exp))
 
 /-- [exact::certificate::check_grow_null_anchors]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2389:4-2414:1 -/
+    Source: 'exact/src/certificate.rs', lines 2084:4-2109:1 -/
 @[rust_loop]
 def certificate.check_grow_null_anchors_loop
   (null_anchors : Slice (alloc.vec.Vec num.Q)) (evalues : Slice num.Q)
@@ -9635,7 +9140,7 @@ def certificate.check_grow_null_anchors_loop
     (max_exp, ai)
 
 /-- [exact::certificate::check_grow_null_anchors]:
-    Source: 'exact/src/certificate.rs', lines 2385:0-2414:1 -/
+    Source: 'exact/src/certificate.rs', lines 2080:0-2109:1 -/
 def certificate.check_grow_null_anchors
   (null_anchors : Slice (alloc.vec.Vec num.Q)) (evalues : Slice num.Q) :
   Result (certificate.Verdict num.Q)
@@ -9646,7 +9151,7 @@ def certificate.check_grow_null_anchors
     0#usize
 
 /-- [exact::certificate::check_grow_step]:
-    Source: 'exact/src/certificate.rs', lines 2420:0-2493:1
+    Source: 'exact/src/certificate.rs', lines 2115:0-2188:1
     Visibility: public -/
 def certificate.check_grow_step
   (null_anchors : Slice (alloc.vec.Vec num.Q)) (evalues : Slice num.Q)
@@ -9719,386 +9224,8 @@ def certificate.check_grow_step
               ok (certificate.Verdict.Rejected
                 certificate.RejectReason.NegativeQuantity)
 
-/-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPathStep}::clone]:
-    Source: 'exact/src/certificate.rs', lines 2501:9-2501:14
-    Visibility: public -/
-def certificate.CertPathStep.Insts.CoreCloneClone.clone
-  (self : certificate.CertPathStep) : Result certificate.CertPathStep := do
-  let v ←
-    alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.mark_prices
-  let q ← num.Q.Insts.CoreCloneClone.clone self.cumulative_funding_and_carry
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.variation_margin_call
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.maintenance_margin_req
-  let q3 ← num.Q.Insts.CoreCloneClone.clone self.liquidation_buffer
-  ok
-    {
-      mark_prices := v,
-      cumulative_funding_and_carry := q,
-      variation_margin_call := q1,
-      maintenance_margin_req := q2,
-      liquidation_buffer := q3
-    }
-
-/-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPathStep}]
-    Source: 'exact/src/certificate.rs', lines 2501:9-2501:14 -/
-@[reducible]
-def certificate.CertPathStep.Insts.CoreCloneClone : core.clone.Clone
-  certificate.CertPathStep := {
-  clone := certificate.CertPathStep.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPathStep> for exact::certificate::CertPathStep}::eq]:
-    Source: 'exact/src/certificate.rs', lines 2501:16-2501:25
-    Visibility: public -/
-def certificate.CertPathStep.Insts.CoreCmpPartialEqCertPathStep.eq
-  (self : certificate.CertPathStep) (other : certificate.CertPathStep) :
-  Result Bool
-  := do
-  let b ←
-    alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-      self.mark_prices other.mark_prices
-  if b
-  then
-    let b1 ←
-      num.Q.Insts.CoreCmpPartialEqQ.eq self.cumulative_funding_and_carry
-        other.cumulative_funding_and_carry
-    if b1
-    then
-      let b2 ←
-        num.Q.Insts.CoreCmpPartialEqQ.eq self.variation_margin_call
-          other.variation_margin_call
-      if b2
-      then
-        let b3 ←
-          num.Q.Insts.CoreCmpPartialEqQ.eq self.maintenance_margin_req
-            other.maintenance_margin_req
-        if b3
-        then
-          num.Q.Insts.CoreCmpPartialEqQ.eq self.liquidation_buffer
-            other.liquidation_buffer
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPathStep> for exact::certificate::CertPathStep}]
-    Source: 'exact/src/certificate.rs', lines 2501:16-2501:25 -/
-@[reducible]
-def certificate.CertPathStep.Insts.CoreCmpPartialEqCertPathStep :
-  core.cmp.PartialEq certificate.CertPathStep certificate.CertPathStep := {
-  eq := certificate.CertPathStep.Insts.CoreCmpPartialEqCertPathStep.eq
-}
-
-/-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertPathStep}]
-    Source: 'exact/src/certificate.rs', lines 2501:16-2501:25 -/
-@[reducible]
-def certificate.CertPathStep.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq certificate.CertPathStep := {
-}
-
-/-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPathStep}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 2501:27-2501:29
-    Visibility: public -/
-def certificate.CertPathStep.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : certificate.CertPathStep) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPathStep}]
-    Source: 'exact/src/certificate.rs', lines 2501:27-2501:29 -/
-@[reducible]
-def certificate.CertPathStep.Insts.CoreCmpEq : core.cmp.Eq
-  certificate.CertPathStep := {
-  partialEqInst := certificate.CertPathStep.Insts.CoreCmpPartialEqCertPathStep
-  assert_fields_are_eq :=
-    certificate.CertPathStep.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPathTrajectory}::clone]:
-    Source: 'exact/src/certificate.rs', lines 2511:9-2511:14
-    Visibility: public -/
-def certificate.CertPathTrajectory.Insts.CoreCloneClone.clone
-  (self : certificate.CertPathTrajectory) :
-  Result certificate.CertPathTrajectory
-  := do
-  let v ←
-    alloc.vec.CloneVec.clone certificate.CertPathStep.Insts.CoreCloneClone
-      self.steps
-  ok { steps := v }
-
-/-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPathTrajectory}]
-    Source: 'exact/src/certificate.rs', lines 2511:9-2511:14 -/
-@[reducible]
-def certificate.CertPathTrajectory.Insts.CoreCloneClone : core.clone.Clone
-  certificate.CertPathTrajectory := {
-  clone := certificate.CertPathTrajectory.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPathTrajectory> for exact::certificate::CertPathTrajectory}::eq]:
-    Source: 'exact/src/certificate.rs', lines 2511:16-2511:25
-    Visibility: public -/
-def certificate.CertPathTrajectory.Insts.CoreCmpPartialEqCertPathTrajectory.eq
-  (self : certificate.CertPathTrajectory)
-  (other : certificate.CertPathTrajectory) :
-  Result Bool
-  := do
-  alloc.vec.partial_eq.PartialEqVec.eq
-    certificate.CertPathStep.Insts.CoreCmpPartialEqCertPathStep self.steps
-    other.steps
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPathTrajectory> for exact::certificate::CertPathTrajectory}]
-    Source: 'exact/src/certificate.rs', lines 2511:16-2511:25 -/
-@[reducible]
-def certificate.CertPathTrajectory.Insts.CoreCmpPartialEqCertPathTrajectory :
-  core.cmp.PartialEq certificate.CertPathTrajectory
-  certificate.CertPathTrajectory := {
-  eq :=
-    certificate.CertPathTrajectory.Insts.CoreCmpPartialEqCertPathTrajectory.eq
-}
-
-/-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertPathTrajectory}]
-    Source: 'exact/src/certificate.rs', lines 2511:16-2511:25 -/
-@[reducible]
-def certificate.CertPathTrajectory.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq certificate.CertPathTrajectory := {
-}
-
-/-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPathTrajectory}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 2511:27-2511:29
-    Visibility: public -/
-def certificate.CertPathTrajectory.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : certificate.CertPathTrajectory) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPathTrajectory}]
-    Source: 'exact/src/certificate.rs', lines 2511:27-2511:29 -/
-@[reducible]
-def certificate.CertPathTrajectory.Insts.CoreCmpEq : core.cmp.Eq
-  certificate.CertPathTrajectory := {
-  partialEqInst :=
-    certificate.CertPathTrajectory.Insts.CoreCmpPartialEqCertPathTrajectory
-  assert_fields_are_eq :=
-    certificate.CertPathTrajectory.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::certificate::compute_step_mtm]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2524:4-2528:5 -/
-@[rust_loop_body]
-def certificate.compute_step_mtm_loop.body
-  (positions : Slice num.Q) (entry_prices : Slice num.Q)
-  (mark_prices : Slice num.Q) (acc : num.Q) (i : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
-  := do
-  let i1 := Slice.len positions
-  if i < i1
-  then
-    let q ← Slice.index_usize mark_prices i
-    let q1 ← Slice.index_usize entry_prices i
-    let dp ← num.Q.sub q q1
-    let q2 ← Slice.index_usize positions i
-    let q3 ← num.Q.mul q2 dp
-    let acc1 ← num.Q.add acc q3
-    let i2 ← i + 1#usize
-    ok (cont (acc1, i2))
-  else ok (done acc)
-
-/-- [exact::certificate::compute_step_mtm]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2524:4-2528:5 -/
-@[rust_loop]
-def certificate.compute_step_mtm_loop
-  (positions : Slice num.Q) (entry_prices : Slice num.Q)
-  (mark_prices : Slice num.Q) (acc : num.Q) (i : Std.Usize) :
-  Result num.Q
-  := do
-  loop
-    (fun (acc1, i1) => certificate.compute_step_mtm_loop.body positions
-      entry_prices mark_prices acc1 i1)
-    (acc, i)
-
-/-- [exact::certificate::compute_step_mtm]:
-    Source: 'exact/src/certificate.rs', lines 2516:0-2530:1 -/
-def certificate.compute_step_mtm
-  (positions : Slice num.Q) (entry_prices : Slice num.Q)
-  (mark_prices : Slice num.Q) :
-  Result (certificate.Check num.Q)
-  := do
-  let i := Slice.len mark_prices
-  let i1 := Slice.len positions
-  if i != i1
-  then ok (certificate.Check.Err certificate.RejectReason.DimensionMismatch)
-  else
-    let acc ← num.Q.zero
-    let acc1 ←
-      certificate.compute_step_mtm_loop positions entry_prices mark_prices acc
-        0#usize
-    ok (certificate.Check.Ok acc1)
-
-/-- [exact::certificate::check_trajectory_solvency]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2546:4-2579:1 -/
-@[rust_loop_body]
-def certificate.check_trajectory_solvency_loop.body
-  (initial_equity : num.Q) (positions : Slice num.Q)
-  (entry_prices : Slice num.Q) (steps : Slice certificate.CertPathStep)
-  (traj_idx : Std.Usize) (min_headroom : opt.Opt num.Q) (si : Std.Usize) :
-  Result (ControlFlow ((opt.Opt num.Q) × Std.Usize) (certificate.Verdict
-    num.Q))
-  := do
-  let i := Slice.len steps
-  if si < i
-  then
-    let st ← Slice.index_usize steps si
-    let b ← num.Q.is_negative st.variation_margin_call
-    if b
-    then
-      ok (done (certificate.Verdict.Rejected
-        certificate.RejectReason.NegativeQuantity))
-    else
-      let b1 ← num.Q.is_negative st.maintenance_margin_req
-      if b1
-      then
-        ok (done (certificate.Verdict.Rejected
-          certificate.RejectReason.NegativeQuantity))
-      else
-        let b2 ← num.Q.is_negative st.liquidation_buffer
-        if b2
-        then
-          ok (done (certificate.Verdict.Rejected
-            certificate.RejectReason.NegativeQuantity))
-        else
-          let s := alloc.vec.Vec.deref st.mark_prices
-          let c ← certificate.compute_step_mtm positions entry_prices s
-          match c with
-          | certificate.Check.Ok value =>
-            let q ← num.Q.add initial_equity value
-            let q1 ← num.Q.add q st.cumulative_funding_and_carry
-            let step_equity ← num.Q.sub q1 st.variation_margin_call
-            let req_floor ←
-              num.Q.add st.maintenance_margin_req st.liquidation_buffer
-            let b3 ← certificate.lt_q step_equity req_floor
-            if b3
-            then
-              let wl ← certificate.pair_loc traj_idx si
-              let q2 ← num.Q.sub req_floor step_equity
-              ok (done (certificate.Verdict.Refuted
-                certificate.WitnessKind.PathStep wl q2))
-            else
-              let headroom ← num.Q.sub step_equity req_floor
-              let min_headroom1 ← certificate.min_opt_q min_headroom headroom
-              let si1 ← si + 1#usize
-              ok (cont (min_headroom1, si1))
-          | certificate.Check.Err reason =>
-            ok (done (certificate.Verdict.Rejected reason))
-  else
-    let q ← certificate.unwrap_opt_q_or_zero min_headroom
-    ok (done (certificate.Verdict.Established q))
-
-/-- [exact::certificate::check_trajectory_solvency]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2546:4-2579:1 -/
-@[rust_loop]
-def certificate.check_trajectory_solvency_loop
-  (initial_equity : num.Q) (positions : Slice num.Q)
-  (entry_prices : Slice num.Q) (steps : Slice certificate.CertPathStep)
-  (traj_idx : Std.Usize) (min_headroom : opt.Opt num.Q) (si : Std.Usize) :
-  Result (certificate.Verdict num.Q)
-  := do
-  loop
-    (fun (min_headroom1, si1) =>
-      certificate.check_trajectory_solvency_loop.body initial_equity positions
-      entry_prices steps traj_idx min_headroom1 si1)
-    (min_headroom, si)
-
-/-- [exact::certificate::check_trajectory_solvency]:
-    Source: 'exact/src/certificate.rs', lines 2532:0-2579:1 -/
-def certificate.check_trajectory_solvency
-  (initial_equity : num.Q) (positions : Slice num.Q)
-  (entry_prices : Slice num.Q) (steps : Slice certificate.CertPathStep)
-  (traj_idx : Std.Usize) :
-  Result (certificate.Verdict num.Q)
-  := do
-  let b ← core.slice.Slice.is_empty steps
-  if b
-  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyInput)
-  else
-    certificate.check_trajectory_solvency_loop initial_equity positions
-      entry_prices steps traj_idx opt.Opt.None 0#usize
-
-/-- [exact::certificate::check_pathwise_solvency]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2607:4-2632:1
-    Visibility: public -/
-@[rust_loop_body]
-def certificate.check_pathwise_solvency_loop.body
-  (initial_equity : num.Q) (positions : Slice num.Q)
-  (entry_prices : Slice num.Q)
-  (trajectories : Slice certificate.CertPathTrajectory)
-  (min_headroom : opt.Opt num.Q) (ti : Std.Usize) :
-  Result (ControlFlow ((opt.Opt num.Q) × Std.Usize) (certificate.Verdict
-    num.Q))
-  := do
-  let i := Slice.len trajectories
-  if ti < i
-  then
-    let traj ← Slice.index_usize trajectories ti
-    let s := alloc.vec.Vec.deref traj.steps
-    let v ←
-      certificate.check_trajectory_solvency initial_equity positions
-        entry_prices s ti
-    match v with
-    | certificate.Verdict.Established checked =>
-      let min_headroom1 ← certificate.min_opt_q min_headroom checked
-      let ti1 ← ti + 1#usize
-      ok (cont (min_headroom1, ti1))
-    | certificate.Verdict.Refuted _ _ _ => ok (done v)
-    | certificate.Verdict.Rejected _ => ok (done v)
-  else
-    let q ← certificate.unwrap_opt_q_or_zero min_headroom
-    ok (done (certificate.Verdict.Established q))
-
-/-- [exact::certificate::check_pathwise_solvency]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2607:4-2632:1
-    Visibility: public -/
-@[rust_loop]
-def certificate.check_pathwise_solvency_loop
-  (initial_equity : num.Q) (positions : Slice num.Q)
-  (entry_prices : Slice num.Q)
-  (trajectories : Slice certificate.CertPathTrajectory)
-  (min_headroom : opt.Opt num.Q) (ti : Std.Usize) :
-  Result (certificate.Verdict num.Q)
-  := do
-  loop
-    (fun (min_headroom1, ti1) => certificate.check_pathwise_solvency_loop.body
-      initial_equity positions entry_prices trajectories min_headroom1 ti1)
-    (min_headroom, ti)
-
-/-- [exact::certificate::check_pathwise_solvency]:
-    Source: 'exact/src/certificate.rs', lines 2584:0-2632:1
-    Visibility: public -/
-def certificate.check_pathwise_solvency
-  (initial_equity : num.Q) (positions : Slice num.Q)
-  (entry_prices : Slice num.Q)
-  (trajectories : Slice certificate.CertPathTrajectory) :
-  Result (certificate.Verdict num.Q)
-  := do
-  let b ← core.slice.Slice.is_empty trajectories
-  if b
-  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyWorldSet)
-  else
-    let i := Slice.len positions
-    let i1 := Slice.len entry_prices
-    if i != i1
-    then
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.DimensionMismatch)
-    else
-      let b1 ← num.Q.is_negative initial_equity
-      if b1
-      then
-        ok (certificate.Verdict.Rejected
-          certificate.RejectReason.NegativeQuantity)
-      else
-        certificate.check_pathwise_solvency_loop initial_equity positions
-          entry_prices trajectories opt.Opt.None 0#usize
-
 /-- [exact::certificate::mutually_exclusive_margin]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2643:4-2655:1
+    Source: 'exact/src/certificate.rs', lines 2199:4-2211:1
     Visibility: public -/
 @[rust_loop_body]
 def certificate.mutually_exclusive_margin_loop.body
@@ -10124,7 +9251,7 @@ def certificate.mutually_exclusive_margin_loop.body
   else ok (done (certificate.Verdict.Established m))
 
 /-- [exact::certificate::mutually_exclusive_margin]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2643:4-2655:1
+    Source: 'exact/src/certificate.rs', lines 2199:4-2211:1
     Visibility: public -/
 @[rust_loop]
 def certificate.mutually_exclusive_margin_loop
@@ -10137,7 +9264,7 @@ def certificate.mutually_exclusive_margin_loop
     (m, i)
 
 /-- [exact::certificate::mutually_exclusive_margin]:
-    Source: 'exact/src/certificate.rs', lines 2640:0-2655:1
+    Source: 'exact/src/certificate.rs', lines 2196:0-2211:1
     Visibility: public -/
 def certificate.mutually_exclusive_margin
   (short_sizes : Slice num.Q) : Result (certificate.Verdict num.Q) := do
@@ -10145,7 +9272,7 @@ def certificate.mutually_exclusive_margin
   certificate.mutually_exclusive_margin_loop short_sizes m 0#usize
 
 /-- [exact::certificate::directional_ladder_margin]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2662:4-2669:5
+    Source: 'exact/src/certificate.rs', lines 2218:4-2225:5
     Visibility: public -/
 @[rust_loop_body]
 def certificate.directional_ladder_margin_loop.body
@@ -10168,7 +9295,7 @@ def certificate.directional_ladder_margin_loop.body
   else ok (done worst)
 
 /-- [exact::certificate::directional_ladder_margin]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2662:4-2669:5
+    Source: 'exact/src/certificate.rs', lines 2218:4-2225:5
     Visibility: public -/
 @[rust_loop]
 def certificate.directional_ladder_margin_loop
@@ -10183,7 +9310,7 @@ def certificate.directional_ladder_margin_loop
     («prefix», worst, i)
 
 /-- [exact::certificate::directional_ladder_margin]:
-    Source: 'exact/src/certificate.rs', lines 2658:0-2671:1
+    Source: 'exact/src/certificate.rs', lines 2214:0-2227:1
     Visibility: public -/
 def certificate.directional_ladder_margin
   (signed_positions : Slice num.Q) : Result num.Q := do
@@ -10192,7 +9319,7 @@ def certificate.directional_ladder_margin
     «prefix» 0#usize
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertClearingRule}::clone]:
-    Source: 'exact/src/certificate.rs', lines 2675:9-2675:14
+    Source: 'exact/src/certificate.rs', lines 2231:9-2231:14
     Visibility: public -/
 def certificate.CertClearingRule.Insts.CoreCloneClone.clone
   (self : certificate.CertClearingRule) :
@@ -10233,7 +9360,7 @@ def certificate.CertClearingRule.Insts.CoreCloneClone.clone
     ok (certificate.CertClearingRule.DeclaredWorstScenario v v1)
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertClearingRule}]
-    Source: 'exact/src/certificate.rs', lines 2675:9-2675:14 -/
+    Source: 'exact/src/certificate.rs', lines 2231:9-2231:14 -/
 @[reducible]
 def certificate.CertClearingRule.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertClearingRule := {
@@ -10241,7 +9368,7 @@ def certificate.CertClearingRule.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertClearingRule> for exact::certificate::CertClearingRule}::eq]:
-    Source: 'exact/src/certificate.rs', lines 2675:16-2675:25
+    Source: 'exact/src/certificate.rs', lines 2231:16-2231:25
     Visibility: public -/
 def certificate.CertClearingRule.Insts.CoreCmpPartialEqCertClearingRule.eq
   (self : certificate.CertClearingRule) (other : certificate.CertClearingRule)
@@ -10354,7 +9481,7 @@ def certificate.CertClearingRule.Insts.CoreCmpPartialEqCertClearingRule.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertClearingRule> for exact::certificate::CertClearingRule}]
-    Source: 'exact/src/certificate.rs', lines 2675:16-2675:25 -/
+    Source: 'exact/src/certificate.rs', lines 2231:16-2231:25 -/
 @[reducible]
 def certificate.CertClearingRule.Insts.CoreCmpPartialEqCertClearingRule :
   core.cmp.PartialEq certificate.CertClearingRule certificate.CertClearingRule
@@ -10363,21 +9490,21 @@ def certificate.CertClearingRule.Insts.CoreCmpPartialEqCertClearingRule :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertClearingRule}]
-    Source: 'exact/src/certificate.rs', lines 2675:16-2675:25 -/
+    Source: 'exact/src/certificate.rs', lines 2231:16-2231:25 -/
 @[reducible]
 def certificate.CertClearingRule.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertClearingRule := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertClearingRule}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 2675:27-2675:29
+    Source: 'exact/src/certificate.rs', lines 2231:27-2231:29
     Visibility: public -/
 def certificate.CertClearingRule.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertClearingRule) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertClearingRule}]
-    Source: 'exact/src/certificate.rs', lines 2675:27-2675:29 -/
+    Source: 'exact/src/certificate.rs', lines 2231:27-2231:29 -/
 @[reducible]
 def certificate.CertClearingRule.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertClearingRule := {
@@ -10388,7 +9515,7 @@ def certificate.CertClearingRule.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::worst_scenario_liability]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2717:4-2731:1 -/
+    Source: 'exact/src/certificate.rs', lines 2273:4-2287:1 -/
 @[rust_loop_body]
 def certificate.worst_scenario_liability_loop.body
   (positions : Slice num.Q) (world_payoffs : Slice (alloc.vec.Vec num.Q))
@@ -10413,7 +9540,7 @@ def certificate.worst_scenario_liability_loop.body
   else ok (done (certificate.Check.Ok worst))
 
 /-- [exact::certificate::worst_scenario_liability]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2717:4-2731:1 -/
+    Source: 'exact/src/certificate.rs', lines 2273:4-2287:1 -/
 @[rust_loop]
 def certificate.worst_scenario_liability_loop
   (positions : Slice num.Q) (world_payoffs : Slice (alloc.vec.Vec num.Q))
@@ -10426,7 +9553,7 @@ def certificate.worst_scenario_liability_loop
     (worst, wi)
 
 /-- [exact::certificate::worst_scenario_liability]:
-    Source: 'exact/src/certificate.rs', lines 2709:0-2731:1 -/
+    Source: 'exact/src/certificate.rs', lines 2265:0-2287:1 -/
 def certificate.worst_scenario_liability
   (positions : Slice num.Q) (world_payoffs : Slice (alloc.vec.Vec num.Q)) :
   Result (certificate.Check num.Q)
@@ -10440,7 +9567,7 @@ def certificate.worst_scenario_liability
       0#usize
 
 /-- [exact::certificate::sum_originating_returns]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2740:4-2761:1 -/
+    Source: 'exact/src/certificate.rs', lines 2296:4-2317:1 -/
 @[rust_loop_body]
 def certificate.sum_originating_returns_loop.body
   (event_positions : Slice (alloc.vec.Vec num.Q))
@@ -10478,7 +9605,7 @@ def certificate.sum_originating_returns_loop.body
   else ok (done (certificate.Check.Ok total_returned))
 
 /-- [exact::certificate::sum_originating_returns]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2740:4-2761:1 -/
+    Source: 'exact/src/certificate.rs', lines 2296:4-2317:1 -/
 @[rust_loop]
 def certificate.sum_originating_returns_loop
   (event_positions : Slice (alloc.vec.Vec num.Q))
@@ -10492,7 +9619,7 @@ def certificate.sum_originating_returns_loop
     (total_returned, i)
 
 /-- [exact::certificate::sum_originating_returns]:
-    Source: 'exact/src/certificate.rs', lines 2733:0-2761:1 -/
+    Source: 'exact/src/certificate.rs', lines 2289:0-2317:1 -/
 def certificate.sum_originating_returns
   (event_positions : Slice (alloc.vec.Vec num.Q))
   (event_world_payoffs : Slice (alloc.vec.Vec (alloc.vec.Vec num.Q)))
@@ -10504,7 +9631,7 @@ def certificate.sum_originating_returns
     returned_by_event total_returned 0#usize
 
 /-- [exact::certificate::check_originating_event_return]:
-    Source: 'exact/src/certificate.rs', lines 2763:0-2794:1 -/
+    Source: 'exact/src/certificate.rs', lines 2319:0-2350:1 -/
 def certificate.check_originating_event_return
   (event_positions : Slice (alloc.vec.Vec num.Q))
   (event_world_payoffs : Slice (alloc.vec.Vec (alloc.vec.Vec num.Q)))
@@ -10558,7 +9685,7 @@ def num.Q.abs (self : num.Q) : Result num.Q := do
     ok (num.Q.Of num.Sign.Pos pq)
 
 /-- [exact::certificate::check_clearing_margin]:
-    Source: 'exact/src/certificate.rs', lines 2797:0-2852:1
+    Source: 'exact/src/certificate.rs', lines 2353:0-2408:1
     Visibility: public -/
 def certificate.check_clearing_margin
   (rule : certificate.CertClearingRule) :
@@ -10618,7 +9745,7 @@ def certificate.check_clearing_margin
     | certificate.Check.Err reason => ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::validate_nonneg_slice]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2856:4-2863:1 -/
+    Source: 'exact/src/certificate.rs', lines 2412:4-2419:1 -/
 @[rust_loop_body]
 def certificate.validate_nonneg_slice_loop.body
   (xs : Slice num.Q) (i : Std.Usize) :
@@ -10636,7 +9763,7 @@ def certificate.validate_nonneg_slice_loop.body
   else ok (done true)
 
 /-- [exact::certificate::validate_nonneg_slice]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2856:4-2863:1 -/
+    Source: 'exact/src/certificate.rs', lines 2412:4-2419:1 -/
 @[rust_loop]
 def certificate.validate_nonneg_slice_loop
   (xs : Slice num.Q) (i : Std.Usize) : Result Bool := do
@@ -10645,13 +9772,13 @@ def certificate.validate_nonneg_slice_loop
     i
 
 /-- [exact::certificate::validate_nonneg_slice]:
-    Source: 'exact/src/certificate.rs', lines 2854:0-2863:1 -/
+    Source: 'exact/src/certificate.rs', lines 2410:0-2419:1 -/
 @[reducible]
 def certificate.validate_nonneg_slice (xs : Slice num.Q) : Result Bool := do
   certificate.validate_nonneg_slice_loop xs 0#usize
 
 /-- [exact::certificate::pick_worst_leg]:
-    Source: 'exact/src/certificate.rs', lines 2870:0-2879:1 -/
+    Source: 'exact/src/certificate.rs', lines 2426:0-2435:1 -/
 def certificate.pick_worst_leg
   (cur : certificate.WorstLeg) (cand_pnl : num.Q) (cand_leg : Std.Usize) :
   Result certificate.WorstLeg
@@ -10662,7 +9789,7 @@ def certificate.pick_worst_leg
   else ok cur
 
 /-- [exact::certificate::pick_worst_exposure]:
-    Source: 'exact/src/certificate.rs', lines 2887:0-2902:1 -/
+    Source: 'exact/src/certificate.rs', lines 2443:0-2458:1 -/
 def certificate.pick_worst_exposure
   (cur : certificate.WorstExposure) (cand_pnl : num.Q) (cand_world : Std.Usize)
   (cand_leg : Std.Usize) :
@@ -10674,7 +9801,7 @@ def certificate.pick_worst_exposure
   else ok cur
 
 /-- [exact::certificate::world_fractional_partial_fill_min]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2919:4-2926:5 -/
+    Source: 'exact/src/certificate.rs', lines 2475:4-2482:5 -/
 @[rust_loop_body]
 def certificate.world_fractional_partial_fill_min_loop.body
   (sum : num.Q) (world_row : Slice num.Q) (signed_qtys : Slice num.Q)
@@ -10702,7 +9829,7 @@ def certificate.world_fractional_partial_fill_min_loop.body
   else ok (done (sum1, worst))
 
 /-- [exact::certificate::world_fractional_partial_fill_min]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2919:4-2926:5 -/
+    Source: 'exact/src/certificate.rs', lines 2475:4-2482:5 -/
 @[rust_loop]
 def certificate.world_fractional_partial_fill_min_loop
   (sum : num.Q) (world_row : Slice num.Q) (signed_qtys : Slice num.Q)
@@ -10717,7 +9844,7 @@ def certificate.world_fractional_partial_fill_min_loop
     (sum1, worst, i)
 
 /-- [exact::certificate::world_fractional_partial_fill_min]:
-    Source: 'exact/src/certificate.rs', lines 2907:0-2931:1 -/
+    Source: 'exact/src/certificate.rs', lines 2463:0-2487:1 -/
 def certificate.world_fractional_partial_fill_min
   (world_row : Slice num.Q) (signed_qtys : Slice num.Q)
   (leg_costs : Slice num.Q) (leg_flat_fees : Slice num.Q) :
@@ -10731,7 +9858,7 @@ def certificate.world_fractional_partial_fill_min
   ok { worst with pnl := sum1 }
 
 /-- [exact::certificate::scan_partial_fill_worlds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 2946:4-2962:1 -/
+    Source: 'exact/src/certificate.rs', lines 2502:4-2518:1 -/
 @[rust_loop_body]
 def certificate.scan_partial_fill_worlds_loop.body
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
@@ -10761,7 +9888,7 @@ def certificate.scan_partial_fill_worlds_loop.body
   else ok (done (certificate.Check.Ok worst))
 
 /-- [exact::certificate::scan_partial_fill_worlds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 2946:4-2962:1 -/
+    Source: 'exact/src/certificate.rs', lines 2502:4-2518:1 -/
 @[rust_loop]
 def certificate.scan_partial_fill_worlds_loop
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
@@ -10775,7 +9902,7 @@ def certificate.scan_partial_fill_worlds_loop
     (worst, wi)
 
 /-- [exact::certificate::scan_partial_fill_worlds]:
-    Source: 'exact/src/certificate.rs', lines 2933:0-2962:1 -/
+    Source: 'exact/src/certificate.rs', lines 2489:0-2518:1 -/
 def certificate.scan_partial_fill_worlds
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
   (leg_costs : Slice num.Q) (leg_flat_fees : Slice num.Q) :
@@ -10787,7 +9914,7 @@ def certificate.scan_partial_fill_worlds
     leg_flat_fees m { pnl := q, world := 0#usize, leg := 0#usize } 0#usize
 
 /-- [exact::certificate::check_partial_fill_exposure]:
-    Source: 'exact/src/certificate.rs', lines 2967:0-3013:1
+    Source: 'exact/src/certificate.rs', lines 2523:0-2569:1
     Visibility: public -/
 def certificate.check_partial_fill_exposure
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
@@ -10860,7 +9987,7 @@ def certificate.check_partial_fill_exposure
               certificate.RejectReason.NegativeQuantity)
 
 /-- [exact::certificate::world_sequential_prefix_min]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3027:4-3035:5 -/
+    Source: 'exact/src/certificate.rs', lines 2583:4-2591:5 -/
 @[rust_loop_body]
 def certificate.world_sequential_prefix_min_loop.body
   (world_row : Slice num.Q) (signed_qtys : Slice num.Q)
@@ -10889,7 +10016,7 @@ def certificate.world_sequential_prefix_min_loop.body
   else ok (done worst)
 
 /-- [exact::certificate::world_sequential_prefix_min]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3027:4-3035:5 -/
+    Source: 'exact/src/certificate.rs', lines 2583:4-2591:5 -/
 @[rust_loop]
 def certificate.world_sequential_prefix_min_loop
   (world_row : Slice num.Q) (signed_qtys : Slice num.Q)
@@ -10904,7 +10031,7 @@ def certificate.world_sequential_prefix_min_loop
     («prefix», worst, k)
 
 /-- [exact::certificate::world_sequential_prefix_min]:
-    Source: 'exact/src/certificate.rs', lines 3015:0-3037:1 -/
+    Source: 'exact/src/certificate.rs', lines 2571:0-2593:1 -/
 def certificate.world_sequential_prefix_min
   (world_row : Slice num.Q) (signed_qtys : Slice num.Q)
   (leg_costs : Slice num.Q) (leg_flat_fees : Slice num.Q) :
@@ -10915,7 +10042,7 @@ def certificate.world_sequential_prefix_min
     leg_flat_fees «prefix» { pnl := «prefix», leg := 0#usize } 0#usize
 
 /-- [exact::certificate::scan_sequential_prefix_worlds]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3052:4-3064:1 -/
+    Source: 'exact/src/certificate.rs', lines 2608:4-2620:1 -/
 @[rust_loop_body]
 def certificate.scan_sequential_prefix_worlds_loop.body
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
@@ -10945,7 +10072,7 @@ def certificate.scan_sequential_prefix_worlds_loop.body
   else ok (done (certificate.Check.Ok worst))
 
 /-- [exact::certificate::scan_sequential_prefix_worlds]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3052:4-3064:1 -/
+    Source: 'exact/src/certificate.rs', lines 2608:4-2620:1 -/
 @[rust_loop]
 def certificate.scan_sequential_prefix_worlds_loop
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
@@ -10959,7 +10086,7 @@ def certificate.scan_sequential_prefix_worlds_loop
     (worst, wi)
 
 /-- [exact::certificate::scan_sequential_prefix_worlds]:
-    Source: 'exact/src/certificate.rs', lines 3039:0-3064:1 -/
+    Source: 'exact/src/certificate.rs', lines 2595:0-2620:1 -/
 def certificate.scan_sequential_prefix_worlds
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
   (leg_costs : Slice num.Q) (leg_flat_fees : Slice num.Q) :
@@ -10972,7 +10099,7 @@ def certificate.scan_sequential_prefix_worlds
     0#usize
 
 /-- [exact::certificate::check_sequential_prefix_exposure]:
-    Source: 'exact/src/certificate.rs', lines 3068:0-3114:1
+    Source: 'exact/src/certificate.rs', lines 2624:0-2670:1
     Visibility: public -/
 def certificate.check_sequential_prefix_exposure
   (world_payoffs : Slice (alloc.vec.Vec num.Q)) (signed_qtys : Slice num.Q)
@@ -11045,7 +10172,7 @@ def certificate.check_sequential_prefix_exposure
               certificate.RejectReason.NegativeQuantity)
 
 /-- [exact::certificate::check_phase2_prefix_release]:
-    Source: 'exact/src/certificate.rs', lines 3117:0-3141:1
+    Source: 'exact/src/certificate.rs', lines 2673:0-2697:1
     Visibility: public -/
 def certificate.check_phase2_prefix_release
   (initial_free_bp : num.Q) (confirmed_phase1_release : num.Q)
@@ -11082,7 +10209,7 @@ def certificate.check_phase2_prefix_release
     ok (certificate.Verdict.Rejected certificate.RejectReason.NegativeQuantity)
 
 /-- [exact::certificate::check_disjoint_rfq_exit]:
-    Source: 'exact/src/certificate.rs', lines 3144:0-3163:1
+    Source: 'exact/src/certificate.rs', lines 2700:0-2719:1
     Visibility: public -/
 def certificate.check_disjoint_rfq_exit
   (owned_parent_qty : num.Q) (q_rfq_cover : num.Q) (q_passive_exit : num.Q) :
@@ -11116,7 +10243,7 @@ def certificate.check_disjoint_rfq_exit
     ok (certificate.Verdict.Rejected certificate.RejectReason.NegativeQuantity)
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPoolBalance}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3166:9-3166:14
+    Source: 'exact/src/certificate.rs', lines 2722:9-2722:14
     Visibility: public -/
 def certificate.CertPoolBalance.Insts.CoreCloneClone.clone
   (self : certificate.CertPoolBalance) :
@@ -11128,7 +10255,7 @@ def certificate.CertPoolBalance.Insts.CoreCloneClone.clone
   ok { pool_id := i, cash := q, existing_encumbrance := q1 }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPoolBalance}]
-    Source: 'exact/src/certificate.rs', lines 3166:9-3166:14 -/
+    Source: 'exact/src/certificate.rs', lines 2722:9-2722:14 -/
 @[reducible]
 def certificate.CertPoolBalance.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertPoolBalance := {
@@ -11136,7 +10263,7 @@ def certificate.CertPoolBalance.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPoolBalance> for exact::certificate::CertPoolBalance}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3166:16-3166:25
+    Source: 'exact/src/certificate.rs', lines 2722:16-2722:25
     Visibility: public -/
 def certificate.CertPoolBalance.Insts.CoreCmpPartialEqCertPoolBalance.eq
   (self : certificate.CertPoolBalance) (other : certificate.CertPoolBalance) :
@@ -11153,7 +10280,7 @@ def certificate.CertPoolBalance.Insts.CoreCmpPartialEqCertPoolBalance.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPoolBalance> for exact::certificate::CertPoolBalance}]
-    Source: 'exact/src/certificate.rs', lines 3166:16-3166:25 -/
+    Source: 'exact/src/certificate.rs', lines 2722:16-2722:25 -/
 @[reducible]
 def certificate.CertPoolBalance.Insts.CoreCmpPartialEqCertPoolBalance :
   core.cmp.PartialEq certificate.CertPoolBalance certificate.CertPoolBalance
@@ -11162,21 +10289,21 @@ def certificate.CertPoolBalance.Insts.CoreCmpPartialEqCertPoolBalance :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertPoolBalance}]
-    Source: 'exact/src/certificate.rs', lines 3166:16-3166:25 -/
+    Source: 'exact/src/certificate.rs', lines 2722:16-2722:25 -/
 @[reducible]
 def certificate.CertPoolBalance.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertPoolBalance := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPoolBalance}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 3166:27-3166:29
+    Source: 'exact/src/certificate.rs', lines 2722:27-2722:29
     Visibility: public -/
 def certificate.CertPoolBalance.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertPoolBalance) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPoolBalance}]
-    Source: 'exact/src/certificate.rs', lines 3166:27-3166:29 -/
+    Source: 'exact/src/certificate.rs', lines 2722:27-2722:29 -/
 @[reducible]
 def certificate.CertPoolBalance.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertPoolBalance := {
@@ -11187,7 +10314,7 @@ def certificate.CertPoolBalance.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPoolEntry}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3174:9-3174:14
+    Source: 'exact/src/certificate.rs', lines 2730:9-2730:14
     Visibility: public -/
 def certificate.CertPoolEntry.Insts.CoreCloneClone.clone
   (self : certificate.CertPoolEntry) : Result certificate.CertPoolEntry := do
@@ -11196,7 +10323,7 @@ def certificate.CertPoolEntry.Insts.CoreCloneClone.clone
   ok { pool_id := i, amount := q }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPoolEntry}]
-    Source: 'exact/src/certificate.rs', lines 3174:9-3174:14 -/
+    Source: 'exact/src/certificate.rs', lines 2730:9-2730:14 -/
 @[reducible]
 def certificate.CertPoolEntry.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertPoolEntry := {
@@ -11204,7 +10331,7 @@ def certificate.CertPoolEntry.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPoolEntry> for exact::certificate::CertPoolEntry}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3174:16-3174:25
+    Source: 'exact/src/certificate.rs', lines 2730:16-2730:25
     Visibility: public -/
 def certificate.CertPoolEntry.Insts.CoreCmpPartialEqCertPoolEntry.eq
   (self : certificate.CertPoolEntry) (other : certificate.CertPoolEntry) :
@@ -11215,7 +10342,7 @@ def certificate.CertPoolEntry.Insts.CoreCmpPartialEqCertPoolEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertPoolEntry> for exact::certificate::CertPoolEntry}]
-    Source: 'exact/src/certificate.rs', lines 3174:16-3174:25 -/
+    Source: 'exact/src/certificate.rs', lines 2730:16-2730:25 -/
 @[reducible]
 def certificate.CertPoolEntry.Insts.CoreCmpPartialEqCertPoolEntry :
   core.cmp.PartialEq certificate.CertPoolEntry certificate.CertPoolEntry := {
@@ -11223,21 +10350,21 @@ def certificate.CertPoolEntry.Insts.CoreCmpPartialEqCertPoolEntry :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertPoolEntry}]
-    Source: 'exact/src/certificate.rs', lines 3174:16-3174:25 -/
+    Source: 'exact/src/certificate.rs', lines 2730:16-2730:25 -/
 @[reducible]
 def certificate.CertPoolEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertPoolEntry := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPoolEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 3174:27-3174:29
+    Source: 'exact/src/certificate.rs', lines 2730:27-2730:29
     Visibility: public -/
 def certificate.CertPoolEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertPoolEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertPoolEntry}]
-    Source: 'exact/src/certificate.rs', lines 3174:27-3174:29 -/
+    Source: 'exact/src/certificate.rs', lines 2730:27-2730:29 -/
 @[reducible]
 def certificate.CertPoolEntry.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertPoolEntry := {
@@ -11247,183 +10374,8 @@ def certificate.CertPoolEntry.Insts.CoreCmpEq : core.cmp.Eq
     certificate.CertPoolEntry.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertCollateralAsset}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3182:9-3182:14
-    Visibility: public -/
-def certificate.CertCollateralAsset.Insts.CoreCloneClone.clone
-  (self : certificate.CertCollateralAsset) :
-  Result certificate.CertCollateralAsset
-  := do
-  let i ← lift (core.clone.impls.CloneU64.clone self.asset_id)
-  let q ← num.Q.Insts.CoreCloneClone.clone self.balance
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.haircut
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.fx_lo
-  let q3 ← num.Q.Insts.CoreCloneClone.clone self.fx_hi
-  ok { asset_id := i, balance := q, haircut := q1, fx_lo := q2, fx_hi := q3 }
-
-/-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertCollateralAsset}]
-    Source: 'exact/src/certificate.rs', lines 3182:9-3182:14 -/
-@[reducible]
-def certificate.CertCollateralAsset.Insts.CoreCloneClone : core.clone.Clone
-  certificate.CertCollateralAsset := {
-  clone := certificate.CertCollateralAsset.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertCollateralAsset> for exact::certificate::CertCollateralAsset}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3182:16-3182:25
-    Visibility: public -/
-def
-  certificate.CertCollateralAsset.Insts.CoreCmpPartialEqCertCollateralAsset.eq
-  (self : certificate.CertCollateralAsset)
-  (other : certificate.CertCollateralAsset) :
-  Result Bool
-  := do
-  if self.asset_id = other.asset_id
-  then
-    let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.balance other.balance
-    if b
-    then
-      let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.haircut other.haircut
-      if b1
-      then
-        let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.fx_lo other.fx_lo
-        if b2
-        then num.Q.Insts.CoreCmpPartialEqQ.eq self.fx_hi other.fx_hi
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertCollateralAsset> for exact::certificate::CertCollateralAsset}]
-    Source: 'exact/src/certificate.rs', lines 3182:16-3182:25 -/
-@[reducible]
-def certificate.CertCollateralAsset.Insts.CoreCmpPartialEqCertCollateralAsset :
-  core.cmp.PartialEq certificate.CertCollateralAsset
-  certificate.CertCollateralAsset := {
-  eq :=
-    certificate.CertCollateralAsset.Insts.CoreCmpPartialEqCertCollateralAsset.eq
-}
-
-/-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertCollateralAsset}]
-    Source: 'exact/src/certificate.rs', lines 3182:16-3182:25 -/
-@[reducible]
-def certificate.CertCollateralAsset.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq certificate.CertCollateralAsset := {
-}
-
-/-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertCollateralAsset}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 3182:27-3182:29
-    Visibility: public -/
-def certificate.CertCollateralAsset.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : certificate.CertCollateralAsset) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertCollateralAsset}]
-    Source: 'exact/src/certificate.rs', lines 3182:27-3182:29 -/
-@[reducible]
-def certificate.CertCollateralAsset.Insts.CoreCmpEq : core.cmp.Eq
-  certificate.CertCollateralAsset := {
-  partialEqInst :=
-    certificate.CertCollateralAsset.Insts.CoreCmpPartialEqCertCollateralAsset
-  assert_fields_are_eq :=
-    certificate.CertCollateralAsset.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertMultiNumerairePool}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3193:9-3193:14
-    Visibility: public -/
-def certificate.CertMultiNumerairePool.Insts.CoreCloneClone.clone
-  (self : certificate.CertMultiNumerairePool) :
-  Result certificate.CertMultiNumerairePool
-  := do
-  let i ← lift (core.clone.impls.CloneU64.clone self.pool_id)
-  let v ←
-    alloc.vec.CloneVec.clone
-      certificate.CertCollateralAsset.Insts.CoreCloneClone self.assets
-  let q ← num.Q.Insts.CoreCloneClone.clone self.existing_encumbrance
-  ok { pool_id := i, assets := v, existing_encumbrance := q }
-
-/-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertMultiNumerairePool}]
-    Source: 'exact/src/certificate.rs', lines 3193:9-3193:14 -/
-@[reducible]
-def certificate.CertMultiNumerairePool.Insts.CoreCloneClone : core.clone.Clone
-  certificate.CertMultiNumerairePool := {
-  clone := certificate.CertMultiNumerairePool.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertMultiNumerairePool> for exact::certificate::CertMultiNumerairePool}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3193:16-3193:25
-    Visibility: public -/
-def
-  certificate.CertMultiNumerairePool.Insts.CoreCmpPartialEqCertMultiNumerairePool.eq
-  (self : certificate.CertMultiNumerairePool)
-  (other : certificate.CertMultiNumerairePool) :
-  Result Bool
-  := do
-  if self.pool_id = other.pool_id
-  then
-    let b ←
-      alloc.vec.partial_eq.PartialEqVec.eq
-        certificate.CertCollateralAsset.Insts.CoreCmpPartialEqCertCollateralAsset
-        self.assets other.assets
-    if b
-    then
-      num.Q.Insts.CoreCmpPartialEqQ.eq self.existing_encumbrance
-        other.existing_encumbrance
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertMultiNumerairePool> for exact::certificate::CertMultiNumerairePool}]
-    Source: 'exact/src/certificate.rs', lines 3193:16-3193:25 -/
-@[reducible]
-def
-  certificate.CertMultiNumerairePool.Insts.CoreCmpPartialEqCertMultiNumerairePool
-  : core.cmp.PartialEq certificate.CertMultiNumerairePool
-  certificate.CertMultiNumerairePool := {
-  eq :=
-    certificate.CertMultiNumerairePool.Insts.CoreCmpPartialEqCertMultiNumerairePool.eq
-}
-
-/-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertMultiNumerairePool}]
-    Source: 'exact/src/certificate.rs', lines 3193:16-3193:25 -/
-@[reducible]
-def certificate.CertMultiNumerairePool.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq certificate.CertMultiNumerairePool := {
-}
-
-/-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertMultiNumerairePool}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 3193:27-3193:29
-    Visibility: public -/
-def certificate.CertMultiNumerairePool.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : certificate.CertMultiNumerairePool) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertMultiNumerairePool}]
-    Source: 'exact/src/certificate.rs', lines 3193:27-3193:29 -/
-@[reducible]
-def certificate.CertMultiNumerairePool.Insts.CoreCmpEq : core.cmp.Eq
-  certificate.CertMultiNumerairePool := {
-  partialEqInst :=
-    certificate.CertMultiNumerairePool.Insts.CoreCmpPartialEqCertMultiNumerairePool
-  assert_fields_are_eq :=
-    certificate.CertMultiNumerairePool.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::certificate::asset_contribution]:
-    Source: 'exact/src/certificate.rs', lines 3200:0-3207:1 -/
-def certificate.asset_contribution
-  (a : certificate.CertCollateralAsset) : Result num.Q := do
-  let b ← num.Q.is_negative a.balance
-  if b
-  then num.Q.mul a.balance a.fx_hi
-  else
-    let q ← num.Q.one
-    let keep ← num.Q.sub q a.haircut
-    let q1 ← num.Q.mul a.balance keep
-    num.Q.mul q1 a.fx_lo
-
 /-- [exact::certificate::find_pool_index]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3211:4-3218:1 -/
+    Source: 'exact/src/certificate.rs', lines 2738:4-2745:1 -/
 @[rust_loop_body]
 def certificate.find_pool_index_loop.body
   (pools : Slice certificate.CertPoolBalance) (pool_id : Std.U64)
@@ -11441,7 +10393,7 @@ def certificate.find_pool_index_loop.body
   else ok (done opt.Opt.None)
 
 /-- [exact::certificate::find_pool_index]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3211:4-3218:1 -/
+    Source: 'exact/src/certificate.rs', lines 2738:4-2745:1 -/
 @[rust_loop]
 def certificate.find_pool_index_loop
   (pools : Slice certificate.CertPoolBalance) (pool_id : Std.U64)
@@ -11453,7 +10405,7 @@ def certificate.find_pool_index_loop
     i
 
 /-- [exact::certificate::find_pool_index]:
-    Source: 'exact/src/certificate.rs', lines 3209:0-3218:1 -/
+    Source: 'exact/src/certificate.rs', lines 2736:0-2745:1 -/
 @[reducible]
 def certificate.find_pool_index
   (pools : Slice certificate.CertPoolBalance) (pool_id : Std.U64) :
@@ -11462,7 +10414,7 @@ def certificate.find_pool_index
   certificate.find_pool_index_loop pools pool_id 0#usize
 
 /-- [exact::certificate::has_pool_id_from]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3222:4-3229:1 -/
+    Source: 'exact/src/certificate.rs', lines 2749:4-2756:1 -/
 @[rust_loop_body]
 def certificate.has_pool_id_from_loop.body
   (pools : Slice certificate.CertPoolBalance) (target_id : Std.U64)
@@ -11480,7 +10432,7 @@ def certificate.has_pool_id_from_loop.body
   else ok (done false)
 
 /-- [exact::certificate::has_pool_id_from]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3222:4-3229:1 -/
+    Source: 'exact/src/certificate.rs', lines 2749:4-2756:1 -/
 @[rust_loop]
 def certificate.has_pool_id_from_loop
   (pools : Slice certificate.CertPoolBalance) (target_id : Std.U64)
@@ -11492,7 +10444,7 @@ def certificate.has_pool_id_from_loop
     j
 
 /-- [exact::certificate::has_pool_id_from]:
-    Source: 'exact/src/certificate.rs', lines 3220:0-3229:1 -/
+    Source: 'exact/src/certificate.rs', lines 2747:0-2756:1 -/
 @[reducible]
 def certificate.has_pool_id_from
   (pools : Slice certificate.CertPoolBalance) (start : Std.Usize)
@@ -11502,7 +10454,7 @@ def certificate.has_pool_id_from
   certificate.has_pool_id_from_loop pools target_id start
 
 /-- [exact::certificate::check_pools_unique_and_solvent]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3233:4-3254:1 -/
+    Source: 'exact/src/certificate.rs', lines 2760:4-2781:1 -/
 @[rust_loop_body]
 def certificate.check_pools_unique_and_solvent_loop.body
   (pools : Slice certificate.CertPoolBalance) (i : Std.Usize) :
@@ -11536,7 +10488,7 @@ def certificate.check_pools_unique_and_solvent_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_pools_unique_and_solvent]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3233:4-3254:1 -/
+    Source: 'exact/src/certificate.rs', lines 2760:4-2781:1 -/
 @[rust_loop]
 def certificate.check_pools_unique_and_solvent_loop
   (pools : Slice certificate.CertPoolBalance) (i : Std.Usize) :
@@ -11547,7 +10499,7 @@ def certificate.check_pools_unique_and_solvent_loop
     i
 
 /-- [exact::certificate::check_pools_unique_and_solvent]:
-    Source: 'exact/src/certificate.rs', lines 3231:0-3254:1 -/
+    Source: 'exact/src/certificate.rs', lines 2758:0-2781:1 -/
 @[reducible]
 def certificate.check_pools_unique_and_solvent
   (pools : Slice certificate.CertPoolBalance) :
@@ -11556,7 +10508,7 @@ def certificate.check_pools_unique_and_solvent
   certificate.check_pools_unique_and_solvent_loop pools 0#usize
 
 /-- [exact::certificate::accumulate_pool_reserves]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3262:4-3281:1 -/
+    Source: 'exact/src/certificate.rs', lines 2789:4-2808:1 -/
 @[rust_loop_body]
 def certificate.accumulate_pool_reserves_loop.body
   (pools : Slice certificate.CertPoolBalance)
@@ -11593,7 +10545,7 @@ def certificate.accumulate_pool_reserves_loop.body
   else ok (done (certificate.Check.Ok added))
 
 /-- [exact::certificate::accumulate_pool_reserves]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3262:4-3281:1 -/
+    Source: 'exact/src/certificate.rs', lines 2789:4-2808:1 -/
 @[rust_loop]
 def certificate.accumulate_pool_reserves_loop
   (pools : Slice certificate.CertPoolBalance)
@@ -11607,7 +10559,7 @@ def certificate.accumulate_pool_reserves_loop
     (added, ri)
 
 /-- [exact::certificate::accumulate_pool_reserves]:
-    Source: 'exact/src/certificate.rs', lines 3256:0-3281:1 -/
+    Source: 'exact/src/certificate.rs', lines 2783:0-2808:1 -/
 def certificate.accumulate_pool_reserves
   (pools : Slice certificate.CertPoolBalance)
   (additional_reserves : Slice certificate.CertPoolEntry) :
@@ -11619,7 +10571,7 @@ def certificate.accumulate_pool_reserves
     0#usize
 
 /-- [exact::certificate::max_post_cancel_by_pool]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3289:4-3308:1 -/
+    Source: 'exact/src/certificate.rs', lines 2816:4-2835:1 -/
 @[rust_loop_body]
 def certificate.max_post_cancel_by_pool_loop.body
   (pools : Slice certificate.CertPoolBalance)
@@ -11656,7 +10608,7 @@ def certificate.max_post_cancel_by_pool_loop.body
   else ok (done (certificate.Check.Ok floors))
 
 /-- [exact::certificate::max_post_cancel_by_pool]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3289:4-3308:1 -/
+    Source: 'exact/src/certificate.rs', lines 2816:4-2835:1 -/
 @[rust_loop]
 def certificate.max_post_cancel_by_pool_loop
   (pools : Slice certificate.CertPoolBalance)
@@ -11670,7 +10622,7 @@ def certificate.max_post_cancel_by_pool_loop
     (floors, ci)
 
 /-- [exact::certificate::max_post_cancel_by_pool]:
-    Source: 'exact/src/certificate.rs', lines 3283:0-3308:1 -/
+    Source: 'exact/src/certificate.rs', lines 2810:0-2835:1 -/
 def certificate.max_post_cancel_by_pool
   (pools : Slice certificate.CertPoolBalance)
   (post_cancel_floors : Slice certificate.CertPoolEntry) :
@@ -11682,7 +10634,7 @@ def certificate.max_post_cancel_by_pool
     0#usize
 
 /-- [exact::certificate::check_coupled_pool_headroom]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3317:4-3333:1 -/
+    Source: 'exact/src/certificate.rs', lines 2844:4-2860:1 -/
 @[rust_loop_body]
 def certificate.check_coupled_pool_headroom_loop.body
   (pools : Slice certificate.CertPoolBalance) (added : Slice num.Q)
@@ -11712,7 +10664,7 @@ def certificate.check_coupled_pool_headroom_loop.body
   else ok (done (certificate.Verdict.Established total_headroom))
 
 /-- [exact::certificate::check_coupled_pool_headroom]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3317:4-3333:1 -/
+    Source: 'exact/src/certificate.rs', lines 2844:4-2860:1 -/
 @[rust_loop]
 def certificate.check_coupled_pool_headroom_loop
   (pools : Slice certificate.CertPoolBalance) (added : Slice num.Q)
@@ -11726,7 +10678,7 @@ def certificate.check_coupled_pool_headroom_loop
     (total_headroom, pi)
 
 /-- [exact::certificate::check_coupled_pool_headroom]:
-    Source: 'exact/src/certificate.rs', lines 3310:0-3333:1 -/
+    Source: 'exact/src/certificate.rs', lines 2837:0-2860:1 -/
 def certificate.check_coupled_pool_headroom
   (pools : Slice certificate.CertPoolBalance) (added : Slice num.Q)
   (floors : Slice num.Q) :
@@ -11737,7 +10689,7 @@ def certificate.check_coupled_pool_headroom
     total_headroom 0#usize
 
 /-- [exact::certificate::check_pool_funding]:
-    Source: 'exact/src/certificate.rs', lines 3337:0-3366:1
+    Source: 'exact/src/certificate.rs', lines 2864:0-2893:1
     Visibility: public -/
 def certificate.check_pool_funding
   (pools : Slice certificate.CertPoolBalance)
@@ -11766,7 +10718,7 @@ def certificate.check_pool_funding
     ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_cancel_relief]:
-    Source: 'exact/src/certificate.rs', lines 3371:0-3395:1
+    Source: 'exact/src/certificate.rs', lines 2898:0-2922:1
     Visibility: public -/
 def certificate.check_cancel_relief
   (pool_cash : num.Q) (existing_encumbrance : num.Q)
@@ -11801,185 +10753,8 @@ def certificate.check_cancel_relief
           ok (certificate.Verdict.Rejected
             certificate.RejectReason.CancelIncreasesExposure)
 
-/-- [exact::certificate::has_asset_id_from]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3399:4-3406:1 -/
-@[rust_loop_body]
-def certificate.has_asset_id_from_loop.body
-  (assets : Slice certificate.CertCollateralAsset) (target_id : Std.U64)
-  (j : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i := Slice.len assets
-  if j < i
-  then
-    let cca ← Slice.index_usize assets j
-    if cca.asset_id = target_id
-    then ok (done true)
-    else let j1 ← j + 1#usize
-         ok (cont j1)
-  else ok (done false)
-
-/-- [exact::certificate::has_asset_id_from]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3399:4-3406:1 -/
-@[rust_loop]
-def certificate.has_asset_id_from_loop
-  (assets : Slice certificate.CertCollateralAsset) (target_id : Std.U64)
-  (j : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun j1 => certificate.has_asset_id_from_loop.body assets target_id j1)
-    j
-
-/-- [exact::certificate::has_asset_id_from]:
-    Source: 'exact/src/certificate.rs', lines 3397:0-3406:1 -/
-@[reducible]
-def certificate.has_asset_id_from
-  (assets : Slice certificate.CertCollateralAsset) (start : Std.Usize)
-  (target_id : Std.U64) :
-  Result Bool
-  := do
-  certificate.has_asset_id_from_loop assets target_id start
-
-/-- [exact::certificate::conservative_pool_collateral]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3411:4-3433:1 -/
-@[rust_loop_body]
-def certificate.conservative_pool_collateral_loop.body
-  (assets : Slice certificate.CertCollateralAsset) (total : num.Q)
-  (i : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) (certificate.Check num.Q))
-  := do
-  let i1 := Slice.len assets
-  if i < i1
-  then
-    let a ← Slice.index_usize assets i
-    let i2 ← i + 1#usize
-    let b ← certificate.has_asset_id_from assets i2 a.asset_id
-    if b
-    then
-      ok (done (certificate.Check.Err certificate.RejectReason.DuplicateAsset))
-    else
-      let b1 ← num.Q.is_negative a.haircut
-      if b1
-      then
-        ok (done (certificate.Check.Err
-          certificate.RejectReason.InvalidHaircut))
-      else
-        let q ← num.Q.one
-        let b2 ← certificate.gt_q a.haircut q
-        if b2
-        then
-          ok (done (certificate.Check.Err
-            certificate.RejectReason.InvalidHaircut))
-        else
-          let b3 ← num.Q.is_positive a.fx_lo
-          if b3
-          then
-            let b4 ← certificate.gt_q a.fx_lo a.fx_hi
-            if b4
-            then
-              ok (done (certificate.Check.Err
-                certificate.RejectReason.InvalidFxBounds))
-            else
-              let contribution ← certificate.asset_contribution a
-              let total1 ← num.Q.add total contribution
-              ok (cont (total1, i2))
-          else
-            ok (done (certificate.Check.Err
-              certificate.RejectReason.InvalidFxBounds))
-  else ok (done (certificate.Check.Ok total))
-
-/-- [exact::certificate::conservative_pool_collateral]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3411:4-3433:1 -/
-@[rust_loop]
-def certificate.conservative_pool_collateral_loop
-  (assets : Slice certificate.CertCollateralAsset) (total : num.Q)
-  (i : Std.Usize) :
-  Result (certificate.Check num.Q)
-  := do
-  loop
-    (fun (total1, i1) => certificate.conservative_pool_collateral_loop.body
-      assets total1 i1)
-    (total, i)
-
-/-- [exact::certificate::conservative_pool_collateral]:
-    Source: 'exact/src/certificate.rs', lines 3408:0-3433:1 -/
-def certificate.conservative_pool_collateral
-  (assets : Slice certificate.CertCollateralAsset) :
-  Result (certificate.Check num.Q)
-  := do
-  let total ← num.Q.zero
-  certificate.conservative_pool_collateral_loop assets total 0#usize
-
-/-- [exact::certificate::build_multi_numeraire_base_pools]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3440:4-3454:1 -/
-@[rust_loop_body]
-def certificate.build_multi_numeraire_base_pools_loop.body
-  (pools : Slice certificate.CertMultiNumerairePool)
-  (base_pools : alloc.vec.Vec certificate.CertPoolBalance) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec certificate.CertPoolBalance) ×
-    Std.Usize) (certificate.Check (alloc.vec.Vec certificate.CertPoolBalance)))
-  := do
-  let i1 := Slice.len pools
-  if i < i1
-  then
-    let p ← Slice.index_usize pools i
-    let s := alloc.vec.Vec.deref p.assets
-    let c ← certificate.conservative_pool_collateral s
-    match c with
-    | certificate.Check.Ok value =>
-      let q ← num.Q.Insts.CoreCloneClone.clone p.existing_encumbrance
-      let base_pools1 ←
-        alloc.vec.Vec.push base_pools
-          ({ pool_id := p.pool_id, cash := value, existing_encumbrance := q } :
-          certificate.CertPoolBalance)
-      let i2 ← i + 1#usize
-      ok (cont (base_pools1, i2))
-    | certificate.Check.Err reason => ok (done (certificate.Check.Err reason))
-  else ok (done (certificate.Check.Ok base_pools))
-
-/-- [exact::certificate::build_multi_numeraire_base_pools]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3440:4-3454:1 -/
-@[rust_loop]
-def certificate.build_multi_numeraire_base_pools_loop
-  (pools : Slice certificate.CertMultiNumerairePool)
-  (base_pools : alloc.vec.Vec certificate.CertPoolBalance) (i : Std.Usize) :
-  Result (certificate.Check (alloc.vec.Vec certificate.CertPoolBalance))
-  := do
-  loop
-    (fun (base_pools1, i1) =>
-      certificate.build_multi_numeraire_base_pools_loop.body pools base_pools1
-      i1)
-    (base_pools, i)
-
-/-- [exact::certificate::build_multi_numeraire_base_pools]:
-    Source: 'exact/src/certificate.rs', lines 3435:0-3454:1 -/
-@[reducible]
-def certificate.build_multi_numeraire_base_pools
-  (pools : Slice certificate.CertMultiNumerairePool) :
-  Result (certificate.Check (alloc.vec.Vec certificate.CertPoolBalance))
-  := do
-  certificate.build_multi_numeraire_base_pools_loop pools (alloc.vec.Vec.new
-    certificate.CertPoolBalance) 0#usize
-
-/-- [exact::certificate::check_multi_numeraire_pool_funding]:
-    Source: 'exact/src/certificate.rs', lines 3457:0-3467:1
-    Visibility: public -/
-def certificate.check_multi_numeraire_pool_funding
-  (pools : Slice certificate.CertMultiNumerairePool)
-  (additional_reserves : Slice certificate.CertPoolEntry)
-  (post_cancel_floors : Slice certificate.CertPoolEntry) :
-  Result (certificate.Verdict num.Q)
-  := do
-  let c ← certificate.build_multi_numeraire_base_pools pools
-  match c with
-  | certificate.Check.Ok value =>
-    let s := alloc.vec.Vec.deref value
-    certificate.check_pool_funding s additional_reserves post_cancel_floors
-  | certificate.Check.Err reason => ok (certificate.Verdict.Rejected reason)
-
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertEscrowStatus}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3470:9-3470:14
+    Source: 'exact/src/certificate.rs', lines 2925:9-2925:14
     Visibility: public -/
 def certificate.CertEscrowStatus.Insts.CoreCloneClone.clone
   (self : certificate.CertEscrowStatus) :
@@ -11988,7 +10763,7 @@ def certificate.CertEscrowStatus.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertEscrowStatus}]
-    Source: 'exact/src/certificate.rs', lines 3470:9-3470:14 -/
+    Source: 'exact/src/certificate.rs', lines 2925:9-2925:14 -/
 @[reducible]
 def certificate.CertEscrowStatus.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertEscrowStatus := {
@@ -11996,7 +10771,7 @@ def certificate.CertEscrowStatus.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::Copy for exact::certificate::CertEscrowStatus}]
-    Source: 'exact/src/certificate.rs', lines 3470:16-3470:20 -/
+    Source: 'exact/src/certificate.rs', lines 2925:16-2925:20 -/
 @[reducible]
 def certificate.CertEscrowStatus.Insts.CoreMarkerCopy : core.marker.Copy
   certificate.CertEscrowStatus := {
@@ -12004,7 +10779,7 @@ def certificate.CertEscrowStatus.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertEscrowStatus> for exact::certificate::CertEscrowStatus}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3470:22-3470:31
+    Source: 'exact/src/certificate.rs', lines 2925:22-2925:31
     Visibility: public -/
 def certificate.CertEscrowStatus.Insts.CoreCmpPartialEqCertEscrowStatus.eq
   (self : certificate.CertEscrowStatus) (other : certificate.CertEscrowStatus)
@@ -12016,7 +10791,7 @@ def certificate.CertEscrowStatus.Insts.CoreCmpPartialEqCertEscrowStatus.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertEscrowStatus> for exact::certificate::CertEscrowStatus}]
-    Source: 'exact/src/certificate.rs', lines 3470:22-3470:31 -/
+    Source: 'exact/src/certificate.rs', lines 2925:22-2925:31 -/
 @[reducible]
 def certificate.CertEscrowStatus.Insts.CoreCmpPartialEqCertEscrowStatus :
   core.cmp.PartialEq certificate.CertEscrowStatus certificate.CertEscrowStatus
@@ -12025,14 +10800,14 @@ def certificate.CertEscrowStatus.Insts.CoreCmpPartialEqCertEscrowStatus :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertEscrowStatus}]
-    Source: 'exact/src/certificate.rs', lines 3470:22-3470:31 -/
+    Source: 'exact/src/certificate.rs', lines 2925:22-2925:31 -/
 @[reducible]
 def certificate.CertEscrowStatus.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertEscrowStatus := {
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertEscrowStatus}]
-    Source: 'exact/src/certificate.rs', lines 3470:33-3470:35 -/
+    Source: 'exact/src/certificate.rs', lines 2925:33-2925:35 -/
 @[reducible]
 impl_def certificate.CertEscrowStatus.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertEscrowStatus := {
@@ -12043,14 +10818,14 @@ impl_def certificate.CertEscrowStatus.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertTreasuryOp}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3479:9-3479:14
+    Source: 'exact/src/certificate.rs', lines 2934:9-2934:14
     Visibility: public -/
 def certificate.CertTreasuryOp.Insts.CoreCloneClone.clone
   (self : certificate.CertTreasuryOp) : Result certificate.CertTreasuryOp := do
   ok self
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertTreasuryOp}]
-    Source: 'exact/src/certificate.rs', lines 3479:9-3479:14 -/
+    Source: 'exact/src/certificate.rs', lines 2934:9-2934:14 -/
 @[reducible]
 def certificate.CertTreasuryOp.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertTreasuryOp := {
@@ -12058,7 +10833,7 @@ def certificate.CertTreasuryOp.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::Copy for exact::certificate::CertTreasuryOp}]
-    Source: 'exact/src/certificate.rs', lines 3479:16-3479:20 -/
+    Source: 'exact/src/certificate.rs', lines 2934:16-2934:20 -/
 @[reducible]
 def certificate.CertTreasuryOp.Insts.CoreMarkerCopy : core.marker.Copy
   certificate.CertTreasuryOp := {
@@ -12066,7 +10841,7 @@ def certificate.CertTreasuryOp.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertTreasuryOp> for exact::certificate::CertTreasuryOp}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3479:22-3479:31
+    Source: 'exact/src/certificate.rs', lines 2934:22-2934:31
     Visibility: public -/
 def certificate.CertTreasuryOp.Insts.CoreCmpPartialEqCertTreasuryOp.eq
   (self : certificate.CertTreasuryOp) (other : certificate.CertTreasuryOp) :
@@ -12077,7 +10852,7 @@ def certificate.CertTreasuryOp.Insts.CoreCmpPartialEqCertTreasuryOp.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertTreasuryOp> for exact::certificate::CertTreasuryOp}]
-    Source: 'exact/src/certificate.rs', lines 3479:22-3479:31 -/
+    Source: 'exact/src/certificate.rs', lines 2934:22-2934:31 -/
 @[reducible]
 def certificate.CertTreasuryOp.Insts.CoreCmpPartialEqCertTreasuryOp :
   core.cmp.PartialEq certificate.CertTreasuryOp certificate.CertTreasuryOp := {
@@ -12085,14 +10860,14 @@ def certificate.CertTreasuryOp.Insts.CoreCmpPartialEqCertTreasuryOp :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertTreasuryOp}]
-    Source: 'exact/src/certificate.rs', lines 3479:22-3479:31 -/
+    Source: 'exact/src/certificate.rs', lines 2934:22-2934:31 -/
 @[reducible]
 def certificate.CertTreasuryOp.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertTreasuryOp := {
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertTreasuryOp}]
-    Source: 'exact/src/certificate.rs', lines 3479:33-3479:35 -/
+    Source: 'exact/src/certificate.rs', lines 2934:33-2934:35 -/
 @[reducible]
 impl_def certificate.CertTreasuryOp.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertTreasuryOp := {
@@ -12103,7 +10878,7 @@ impl_def certificate.CertTreasuryOp.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedTreasuryTransition}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3487:9-3487:14
+    Source: 'exact/src/certificate.rs', lines 2942:9-2942:14
     Visibility: public -/
 def certificate.CheckedTreasuryTransition.Insts.CoreCloneClone.clone
   (self : certificate.CheckedTreasuryTransition) :
@@ -12125,7 +10900,7 @@ def certificate.CheckedTreasuryTransition.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckedTreasuryTransition}]
-    Source: 'exact/src/certificate.rs', lines 3487:9-3487:14 -/
+    Source: 'exact/src/certificate.rs', lines 2942:9-2942:14 -/
 @[reducible]
 def certificate.CheckedTreasuryTransition.Insts.CoreCloneClone :
   core.clone.Clone certificate.CheckedTreasuryTransition := {
@@ -12133,7 +10908,7 @@ def certificate.CheckedTreasuryTransition.Insts.CoreCloneClone :
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedTreasuryTransition> for exact::certificate::CheckedTreasuryTransition}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3487:16-3487:25
+    Source: 'exact/src/certificate.rs', lines 2942:16-2942:25
     Visibility: public -/
 def
   certificate.CheckedTreasuryTransition.Insts.CoreCmpPartialEqCheckedTreasuryTransition.eq
@@ -12166,7 +10941,7 @@ def
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckedTreasuryTransition> for exact::certificate::CheckedTreasuryTransition}]
-    Source: 'exact/src/certificate.rs', lines 3487:16-3487:25 -/
+    Source: 'exact/src/certificate.rs', lines 2942:16-2942:25 -/
 @[reducible]
 def
   certificate.CheckedTreasuryTransition.Insts.CoreCmpPartialEqCheckedTreasuryTransition
@@ -12177,21 +10952,21 @@ def
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CheckedTreasuryTransition}]
-    Source: 'exact/src/certificate.rs', lines 3487:16-3487:25 -/
+    Source: 'exact/src/certificate.rs', lines 2942:16-2942:25 -/
 @[reducible]
 def certificate.CheckedTreasuryTransition.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CheckedTreasuryTransition := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedTreasuryTransition}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 3487:27-3487:29
+    Source: 'exact/src/certificate.rs', lines 2942:27-2942:29
     Visibility: public -/
 def certificate.CheckedTreasuryTransition.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CheckedTreasuryTransition) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckedTreasuryTransition}]
-    Source: 'exact/src/certificate.rs', lines 3487:27-3487:29 -/
+    Source: 'exact/src/certificate.rs', lines 2942:27-2942:29 -/
 @[reducible]
 def certificate.CheckedTreasuryTransition.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CheckedTreasuryTransition := {
@@ -12202,7 +10977,7 @@ def certificate.CheckedTreasuryTransition.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::check_treasury_transition]:
-    Source: 'exact/src/certificate.rs', lines 3505:0-3620:1
+    Source: 'exact/src/certificate.rs', lines 2960:0-3075:1
     Visibility: public -/
 def certificate.check_treasury_transition
   (op : certificate.CertTreasuryOp)
@@ -12358,7 +11133,7 @@ def certificate.check_treasury_transition
         certificate.RejectReason.NonPositiveTransfer)
 
 /-- [exact::certificate::check_treasury_transfer]:
-    Source: 'exact/src/certificate.rs', lines 3624:0-3664:1
+    Source: 'exact/src/certificate.rs', lines 3079:0-3119:1
     Visibility: public -/
 def certificate.check_treasury_transfer
   (from_pool_id : Std.U64) (to_pool_id : Std.U64) (from_cash : num.Q)
@@ -12381,7 +11156,7 @@ def certificate.check_treasury_transfer
     ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_voi_claim]:
-    Source: 'exact/src/certificate.rs', lines 3669:0-3709:1
+    Source: 'exact/src/certificate.rs', lines 3124:0-3164:1
     Visibility: public -/
 def certificate.check_voi_claim
   (lower_bound : num.Q) (upper_bound : num.Q) (claimed_voi : num.Q)
@@ -12440,7 +11215,7 @@ def certificate.check_voi_claim
       certificate.RejectReason.WeakDualityViolated)
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertLpWitness}::clone]:
-    Source: 'exact/src/certificate.rs', lines 3716:9-3716:14
+    Source: 'exact/src/certificate.rs', lines 3171:9-3171:14
     Visibility: public -/
 def certificate.CertLpWitness.Insts.CoreCloneClone.clone
   (self : certificate.CertLpWitness) : Result certificate.CertLpWitness := do
@@ -12459,7 +11234,7 @@ def certificate.CertLpWitness.Insts.CoreCloneClone.clone
     ok (certificate.CertLpWitness.Unbounded v v1)
 
 /-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CertLpWitness}]
-    Source: 'exact/src/certificate.rs', lines 3716:9-3716:14 -/
+    Source: 'exact/src/certificate.rs', lines 3171:9-3171:14 -/
 @[reducible]
 def certificate.CertLpWitness.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertLpWitness := {
@@ -12467,7 +11242,7 @@ def certificate.CertLpWitness.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertLpWitness> for exact::certificate::CertLpWitness}::eq]:
-    Source: 'exact/src/certificate.rs', lines 3716:16-3716:25
+    Source: 'exact/src/certificate.rs', lines 3171:16-3171:25
     Visibility: public -/
 def certificate.CertLpWitness.Insts.CoreCmpPartialEqCertLpWitness.eq
   (self : certificate.CertLpWitness) (other : certificate.CertLpWitness) :
@@ -12518,7 +11293,7 @@ def certificate.CertLpWitness.Insts.CoreCmpPartialEqCertLpWitness.eq
   else ok false
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CertLpWitness> for exact::certificate::CertLpWitness}]
-    Source: 'exact/src/certificate.rs', lines 3716:16-3716:25 -/
+    Source: 'exact/src/certificate.rs', lines 3171:16-3171:25 -/
 @[reducible]
 def certificate.CertLpWitness.Insts.CoreCmpPartialEqCertLpWitness :
   core.cmp.PartialEq certificate.CertLpWitness certificate.CertLpWitness := {
@@ -12526,21 +11301,21 @@ def certificate.CertLpWitness.Insts.CoreCmpPartialEqCertLpWitness :
 }
 
 /-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CertLpWitness}]
-    Source: 'exact/src/certificate.rs', lines 3716:16-3716:25 -/
+    Source: 'exact/src/certificate.rs', lines 3171:16-3171:25 -/
 @[reducible]
 def certificate.CertLpWitness.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq certificate.CertLpWitness := {
 }
 
 /-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertLpWitness}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 3716:27-3716:29
+    Source: 'exact/src/certificate.rs', lines 3171:27-3171:29
     Visibility: public -/
 def certificate.CertLpWitness.Insts.CoreCmpEq.assert_fields_are_eq
   (self : certificate.CertLpWitness) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CertLpWitness}]
-    Source: 'exact/src/certificate.rs', lines 3716:27-3716:29 -/
+    Source: 'exact/src/certificate.rs', lines 3171:27-3171:29 -/
 @[reducible]
 def certificate.CertLpWitness.Insts.CoreCmpEq : core.cmp.Eq
   certificate.CertLpWitness := {
@@ -12551,7 +11326,7 @@ def certificate.CertLpWitness.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::certificate::validate_lp_dims]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3741:4-3750:1 -/
+    Source: 'exact/src/certificate.rs', lines 3196:4-3205:1 -/
 @[rust_loop_body]
 def certificate.validate_lp_dims_loop.body
   (a : Slice (alloc.vec.Vec num.Q)) (m : Std.Usize) (n : Std.Usize)
@@ -12571,7 +11346,7 @@ def certificate.validate_lp_dims_loop.body
   else ok (done (certificate.Check.Ok true))
 
 /-- [exact::certificate::validate_lp_dims]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3741:4-3750:1 -/
+    Source: 'exact/src/certificate.rs', lines 3196:4-3205:1 -/
 @[rust_loop]
 def certificate.validate_lp_dims_loop
   (a : Slice (alloc.vec.Vec num.Q)) (m : Std.Usize) (n : Std.Usize)
@@ -12583,7 +11358,7 @@ def certificate.validate_lp_dims_loop
     r
 
 /-- [exact::certificate::validate_lp_dims]:
-    Source: 'exact/src/certificate.rs', lines 3732:0-3750:1 -/
+    Source: 'exact/src/certificate.rs', lines 3187:0-3205:1 -/
 def certificate.validate_lp_dims
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (c : Slice num.Q) :
   Result (certificate.Check Bool)
@@ -12596,7 +11371,7 @@ def certificate.validate_lp_dims
   else certificate.validate_lp_dims_loop a m n 0#usize
 
 /-- [exact::certificate::col_dot_dual]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3755:4-3758:5 -/
+    Source: 'exact/src/certificate.rs', lines 3210:4-3213:5 -/
 @[rust_loop_body]
 def certificate.col_dot_dual_loop.body
   (a : Slice (alloc.vec.Vec num.Q)) (col : Std.Usize) (y : Slice num.Q)
@@ -12617,7 +11392,7 @@ def certificate.col_dot_dual_loop.body
   else ok (done acc)
 
 /-- [exact::certificate::col_dot_dual]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3755:4-3758:5 -/
+    Source: 'exact/src/certificate.rs', lines 3210:4-3213:5 -/
 @[rust_loop]
 def certificate.col_dot_dual_loop
   (a : Slice (alloc.vec.Vec num.Q)) (col : Std.Usize) (y : Slice num.Q)
@@ -12629,7 +11404,7 @@ def certificate.col_dot_dual_loop
     (acc, r)
 
 /-- [exact::certificate::col_dot_dual]:
-    Source: 'exact/src/certificate.rs', lines 3752:0-3760:1 -/
+    Source: 'exact/src/certificate.rs', lines 3207:0-3215:1 -/
 def certificate.col_dot_dual
   (a : Slice (alloc.vec.Vec num.Q)) (col : Std.Usize) (y : Slice num.Q) :
   Result num.Q
@@ -12638,7 +11413,7 @@ def certificate.col_dot_dual
   certificate.col_dot_dual_loop a col y acc 0#usize
 
 /-- [exact::certificate::check_lp_primal_nonneg]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3764:4-3775:1 -/
+    Source: 'exact/src/certificate.rs', lines 3219:4-3230:1 -/
 @[rust_loop_body]
 def certificate.check_lp_primal_nonneg_loop.body
   (primal : Slice num.Q) (j : Std.Usize) :
@@ -12660,7 +11435,7 @@ def certificate.check_lp_primal_nonneg_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_lp_primal_nonneg]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3764:4-3775:1 -/
+    Source: 'exact/src/certificate.rs', lines 3219:4-3230:1 -/
 @[rust_loop]
 def certificate.check_lp_primal_nonneg_loop
   (primal : Slice num.Q) (j : Std.Usize) :
@@ -12671,14 +11446,14 @@ def certificate.check_lp_primal_nonneg_loop
     j
 
 /-- [exact::certificate::check_lp_primal_nonneg]:
-    Source: 'exact/src/certificate.rs', lines 3762:0-3775:1 -/
+    Source: 'exact/src/certificate.rs', lines 3217:0-3230:1 -/
 @[reducible]
 def certificate.check_lp_primal_nonneg
   (primal : Slice num.Q) : Result (certificate.Verdict Bool) := do
   certificate.check_lp_primal_nonneg_loop primal 0#usize
 
 /-- [exact::certificate::check_lp_primal_eq]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3779:4-3799:1 -/
+    Source: 'exact/src/certificate.rs', lines 3234:4-3254:1 -/
 @[rust_loop_body]
 def certificate.check_lp_primal_eq_loop.body
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (primal : Slice num.Q)
@@ -12710,7 +11485,7 @@ def certificate.check_lp_primal_eq_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_lp_primal_eq]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3779:4-3799:1 -/
+    Source: 'exact/src/certificate.rs', lines 3234:4-3254:1 -/
 @[rust_loop]
 def certificate.check_lp_primal_eq_loop
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (primal : Slice num.Q)
@@ -12722,7 +11497,7 @@ def certificate.check_lp_primal_eq_loop
     r
 
 /-- [exact::certificate::check_lp_primal_eq]:
-    Source: 'exact/src/certificate.rs', lines 3777:0-3799:1 -/
+    Source: 'exact/src/certificate.rs', lines 3232:0-3254:1 -/
 @[reducible]
 def certificate.check_lp_primal_eq
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (primal : Slice num.Q) :
@@ -12731,7 +11506,7 @@ def certificate.check_lp_primal_eq
   certificate.check_lp_primal_eq_loop a b primal 0#usize
 
 /-- [exact::certificate::check_lp_dual_feasible]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3803:4-3815:1 -/
+    Source: 'exact/src/certificate.rs', lines 3258:4-3270:1 -/
 @[rust_loop_body]
 def certificate.check_lp_dual_feasible_loop.body
   (a : Slice (alloc.vec.Vec num.Q)) (c : Slice num.Q) (dual : Slice num.Q)
@@ -12755,7 +11530,7 @@ def certificate.check_lp_dual_feasible_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_lp_dual_feasible]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3803:4-3815:1 -/
+    Source: 'exact/src/certificate.rs', lines 3258:4-3270:1 -/
 @[rust_loop]
 def certificate.check_lp_dual_feasible_loop
   (a : Slice (alloc.vec.Vec num.Q)) (c : Slice num.Q) (dual : Slice num.Q)
@@ -12767,7 +11542,7 @@ def certificate.check_lp_dual_feasible_loop
     col
 
 /-- [exact::certificate::check_lp_dual_feasible]:
-    Source: 'exact/src/certificate.rs', lines 3801:0-3815:1 -/
+    Source: 'exact/src/certificate.rs', lines 3256:0-3270:1 -/
 @[reducible]
 def certificate.check_lp_dual_feasible
   (a : Slice (alloc.vec.Vec num.Q)) (c : Slice num.Q) (dual : Slice num.Q) :
@@ -12776,7 +11551,7 @@ def certificate.check_lp_dual_feasible
   certificate.check_lp_dual_feasible_loop a c dual 0#usize
 
 /-- [exact::certificate::check_lp_optimal]:
-    Source: 'exact/src/certificate.rs', lines 3817:0-3912:1 -/
+    Source: 'exact/src/certificate.rs', lines 3272:0-3367:1 -/
 def certificate.check_lp_optimal
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (c : Slice num.Q)
   (primal : Slice num.Q) (dual : Slice num.Q) (objective : num.Q) :
@@ -12851,7 +11626,7 @@ def certificate.check_lp_optimal
         ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_lp_farkas_cols]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3916:4-3928:1 -/
+    Source: 'exact/src/certificate.rs', lines 3371:4-3383:1 -/
 @[rust_loop_body]
 def certificate.check_lp_farkas_cols_loop.body
   (a : Slice (alloc.vec.Vec num.Q)) (n : Std.Usize) (farkas_ray : Slice num.Q)
@@ -12873,7 +11648,7 @@ def certificate.check_lp_farkas_cols_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_lp_farkas_cols]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3916:4-3928:1 -/
+    Source: 'exact/src/certificate.rs', lines 3371:4-3383:1 -/
 @[rust_loop]
 def certificate.check_lp_farkas_cols_loop
   (a : Slice (alloc.vec.Vec num.Q)) (n : Std.Usize) (farkas_ray : Slice num.Q)
@@ -12886,7 +11661,7 @@ def certificate.check_lp_farkas_cols_loop
     col
 
 /-- [exact::certificate::check_lp_farkas_cols]:
-    Source: 'exact/src/certificate.rs', lines 3914:0-3928:1 -/
+    Source: 'exact/src/certificate.rs', lines 3369:0-3383:1 -/
 @[reducible]
 def certificate.check_lp_farkas_cols
   (a : Slice (alloc.vec.Vec num.Q)) (n : Std.Usize) (farkas_ray : Slice num.Q)
@@ -12896,7 +11671,7 @@ def certificate.check_lp_farkas_cols
   certificate.check_lp_farkas_cols_loop a n farkas_ray 0#usize
 
 /-- [exact::certificate::check_lp_infeasible]:
-    Source: 'exact/src/certificate.rs', lines 3930:0-3969:1 -/
+    Source: 'exact/src/certificate.rs', lines 3385:0-3424:1 -/
 def certificate.check_lp_infeasible
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (c : Slice num.Q)
   (farkas_ray : Slice num.Q) :
@@ -12934,7 +11709,7 @@ def certificate.check_lp_infeasible
       ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_lp_point_ray_nonneg]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3973:4-3991:1 -/
+    Source: 'exact/src/certificate.rs', lines 3428:4-3446:1 -/
 @[rust_loop_body]
 def certificate.check_lp_point_ray_nonneg_loop.body
   (point : Slice num.Q) (ray : Slice num.Q) (j : Std.Usize) :
@@ -12965,7 +11740,7 @@ def certificate.check_lp_point_ray_nonneg_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_lp_point_ray_nonneg]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3973:4-3991:1 -/
+    Source: 'exact/src/certificate.rs', lines 3428:4-3446:1 -/
 @[rust_loop]
 def certificate.check_lp_point_ray_nonneg_loop
   (point : Slice num.Q) (ray : Slice num.Q) (j : Std.Usize) :
@@ -12976,7 +11751,7 @@ def certificate.check_lp_point_ray_nonneg_loop
     j
 
 /-- [exact::certificate::check_lp_point_ray_nonneg]:
-    Source: 'exact/src/certificate.rs', lines 3971:0-3991:1 -/
+    Source: 'exact/src/certificate.rs', lines 3426:0-3446:1 -/
 @[reducible]
 def certificate.check_lp_point_ray_nonneg
   (point : Slice num.Q) (ray : Slice num.Q) :
@@ -12985,7 +11760,7 @@ def certificate.check_lp_point_ray_nonneg
   certificate.check_lp_point_ray_nonneg_loop point ray 0#usize
 
 /-- [exact::certificate::check_lp_point_ray_eq]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 3995:4-4030:1 -/
+    Source: 'exact/src/certificate.rs', lines 3450:4-3485:1 -/
 @[rust_loop_body]
 def certificate.check_lp_point_ray_eq_loop.body
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (point : Slice num.Q)
@@ -13032,7 +11807,7 @@ def certificate.check_lp_point_ray_eq_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::certificate::check_lp_point_ray_eq]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 3995:4-4030:1 -/
+    Source: 'exact/src/certificate.rs', lines 3450:4-3485:1 -/
 @[rust_loop]
 def certificate.check_lp_point_ray_eq_loop
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (point : Slice num.Q)
@@ -13044,7 +11819,7 @@ def certificate.check_lp_point_ray_eq_loop
     r
 
 /-- [exact::certificate::check_lp_point_ray_eq]:
-    Source: 'exact/src/certificate.rs', lines 3993:0-4030:1 -/
+    Source: 'exact/src/certificate.rs', lines 3448:0-3485:1 -/
 @[reducible]
 def certificate.check_lp_point_ray_eq
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (point : Slice num.Q)
@@ -13054,7 +11829,7 @@ def certificate.check_lp_point_ray_eq
   certificate.check_lp_point_ray_eq_loop a b point ray 0#usize
 
 /-- [exact::certificate::check_lp_unbounded]:
-    Source: 'exact/src/certificate.rs', lines 4032:0-4085:1 -/
+    Source: 'exact/src/certificate.rs', lines 3487:0-3540:1 -/
 def certificate.check_lp_unbounded
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (c : Slice num.Q)
   (point : Slice num.Q) (ray : Slice num.Q) :
@@ -13104,7 +11879,7 @@ def certificate.check_lp_unbounded
         ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::certificate::check_lp_solution]:
-    Source: 'exact/src/certificate.rs', lines 4089:0-4103:1
+    Source: 'exact/src/certificate.rs', lines 3544:0-3558:1
     Visibility: public -/
 def certificate.check_lp_solution
   (a : Slice (alloc.vec.Vec num.Q)) (b : Slice num.Q) (c : Slice num.Q)
@@ -13804,8 +12579,69 @@ def decimal.read
         let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
         ok (some q)
 
+/-- [exact::fees::{impl core::clone::Clone for exact::fees::FillTerm}::clone]:
+    Source: 'exact/src/fees.rs', lines 13:9-13:14
+    Visibility: public -/
+def fees.FillTerm.Insts.CoreCloneClone.clone
+  (self : fees.FillTerm) : Result fees.FillTerm := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.qty
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.yes_price
+  let q2 ← num.Q.Insts.CoreCloneClone.clone self.outlay_price
+  ok { qty := q, yes_price := q1, outlay_price := q2 }
+
+/-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::FillTerm}]
+    Source: 'exact/src/fees.rs', lines 13:9-13:14 -/
+@[reducible]
+def fees.FillTerm.Insts.CoreCloneClone : core.clone.Clone fees.FillTerm := {
+  clone := fees.FillTerm.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillTerm> for exact::fees::FillTerm}::eq]:
+    Source: 'exact/src/fees.rs', lines 13:16-13:25
+    Visibility: public -/
+def fees.FillTerm.Insts.CoreCmpPartialEqFillTerm.eq
+  (self : fees.FillTerm) (other : fees.FillTerm) : Result Bool := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.qty other.qty
+  if b
+  then
+    let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.yes_price other.yes_price
+    if b1
+    then num.Q.Insts.CoreCmpPartialEqQ.eq self.outlay_price other.outlay_price
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillTerm> for exact::fees::FillTerm}]
+    Source: 'exact/src/fees.rs', lines 13:16-13:25 -/
+@[reducible]
+def fees.FillTerm.Insts.CoreCmpPartialEqFillTerm : core.cmp.PartialEq
+  fees.FillTerm fees.FillTerm := {
+  eq := fees.FillTerm.Insts.CoreCmpPartialEqFillTerm.eq
+}
+
+/-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::FillTerm}]
+    Source: 'exact/src/fees.rs', lines 13:16-13:25 -/
+@[reducible]
+def fees.FillTerm.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq fees.FillTerm := {
+}
+
+/-- [exact::fees::{impl core::cmp::Eq for exact::fees::FillTerm}::assert_fields_are_eq]:
+    Source: 'exact/src/fees.rs', lines 13:27-13:29
+    Visibility: public -/
+def fees.FillTerm.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : fees.FillTerm) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::FillTerm}]
+    Source: 'exact/src/fees.rs', lines 13:27-13:29 -/
+@[reducible]
+def fees.FillTerm.Insts.CoreCmpEq : core.cmp.Eq fees.FillTerm := {
+  partialEqInst := fees.FillTerm.Insts.CoreCmpPartialEqFillTerm
+  assert_fields_are_eq := fees.FillTerm.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::FeeTier}::clone]:
-    Source: 'exact/src/fees.rs', lines 14:9-14:14
+    Source: 'exact/src/fees.rs', lines 22:9-22:14
     Visibility: public -/
 def fees.FeeTier.Insts.CoreCloneClone.clone
   (self : fees.FeeTier) : Result fees.FeeTier := do
@@ -13816,14 +12652,14 @@ def fees.FeeTier.Insts.CoreCloneClone.clone
   ok { upper_notional := o, rate := q }
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::FeeTier}]
-    Source: 'exact/src/fees.rs', lines 14:9-14:14 -/
+    Source: 'exact/src/fees.rs', lines 22:9-22:14 -/
 @[reducible]
 def fees.FeeTier.Insts.CoreCloneClone : core.clone.Clone fees.FeeTier := {
   clone := fees.FeeTier.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FeeTier> for exact::fees::FeeTier}::eq]:
-    Source: 'exact/src/fees.rs', lines 14:16-14:25
+    Source: 'exact/src/fees.rs', lines 22:16-22:25
     Visibility: public -/
 def fees.FeeTier.Insts.CoreCmpPartialEqFeeTier.eq
   (self : fees.FeeTier) (other : fees.FeeTier) : Result Bool := do
@@ -13835,7 +12671,7 @@ def fees.FeeTier.Insts.CoreCmpPartialEqFeeTier.eq
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::FeeTier> for exact::fees::FeeTier}]
-    Source: 'exact/src/fees.rs', lines 14:16-14:25 -/
+    Source: 'exact/src/fees.rs', lines 22:16-22:25 -/
 @[reducible]
 def fees.FeeTier.Insts.CoreCmpPartialEqFeeTier : core.cmp.PartialEq
   fees.FeeTier fees.FeeTier := {
@@ -13843,21 +12679,21 @@ def fees.FeeTier.Insts.CoreCmpPartialEqFeeTier : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::FeeTier}]
-    Source: 'exact/src/fees.rs', lines 14:16-14:25 -/
+    Source: 'exact/src/fees.rs', lines 22:16-22:25 -/
 @[reducible]
 def fees.FeeTier.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.FeeTier := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::FeeTier}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 14:27-14:29
+    Source: 'exact/src/fees.rs', lines 22:27-22:29
     Visibility: public -/
 def fees.FeeTier.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.FeeTier) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::FeeTier}]
-    Source: 'exact/src/fees.rs', lines 14:27-14:29 -/
+    Source: 'exact/src/fees.rs', lines 22:27-22:29 -/
 @[reducible]
 def fees.FeeTier.Insts.CoreCmpEq : core.cmp.Eq fees.FeeTier := {
   partialEqInst := fees.FeeTier.Insts.CoreCmpPartialEqFeeTier
@@ -13865,7 +12701,7 @@ def fees.FeeTier.Insts.CoreCmpEq : core.cmp.Eq fees.FeeTier := {
 }
 
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::FeeSchedule}::clone]:
-    Source: 'exact/src/fees.rs', lines 21:9-21:14
+    Source: 'exact/src/fees.rs', lines 29:9-29:14
     Visibility: public -/
 def fees.FeeSchedule.Insts.CoreCloneClone.clone
   (self : fees.FeeSchedule) : Result fees.FeeSchedule := do
@@ -13886,6 +12722,17 @@ def fees.FeeSchedule.Insts.CoreCloneClone.clone
     let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
     let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_2
     ok (fees.FeeSchedule.Quadratic q r pq)
+  | fees.FeeSchedule.QuadraticCumulative __self_0 __self_1 __self_2 __self_3 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_2
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_3
+    ok (fees.FeeSchedule.QuadraticCumulative q r pq q1)
+  | fees.FeeSchedule.QuadraticAccumulator __self_0 __self_1 __self_2 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
+    let pq1 ← num.PosQ.Insts.CoreCloneClone.clone __self_2
+    ok (fees.FeeSchedule.QuadraticAccumulator q pq pq1)
   | fees.FeeSchedule.FlatTicket __self_0 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
     ok (fees.FeeSchedule.FlatTicket q)
@@ -13916,7 +12763,7 @@ def fees.FeeSchedule.Insts.CoreCloneClone.clone
     ok (fees.FeeSchedule.CarryFinancing q q1 r pq)
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 21:9-21:14 -/
+    Source: 'exact/src/fees.rs', lines 29:9-29:14 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone fees.FeeSchedule
   := {
@@ -13924,7 +12771,7 @@ def fees.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone fees.FeeSchedule
 }
 
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FeeSchedule> for exact::fees::FeeSchedule}::eq]:
-    Source: 'exact/src/fees.rs', lines 21:16-21:25
+    Source: 'exact/src/fees.rs', lines 29:16-29:25
     Visibility: public -/
 def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   (self : fees.FeeSchedule) (other : fees.FeeSchedule) : Result Bool := do
@@ -13949,6 +12796,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
         else ok false
       | fees.FeeSchedule.Notional _ _ _ => ok true
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
       | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
@@ -13969,6 +12818,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
           else ok false
         else ok false
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
       | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
@@ -13989,6 +12840,57 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
           then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_2 __arg1_2
           else ok false
         else ok false
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
+      | fees.FeeSchedule.FlatTicket _ => ok true
+      | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
+      | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
+      | fees.FeeSchedule.TieredNotional _ _ _ => ok true
+      | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok true
+    | fees.FeeSchedule.QuadraticCumulative __self_0 __self_1 __self_2 __self_3
+      =>
+      match other with
+      | fees.FeeSchedule.Zero => ok true
+      | fees.FeeSchedule.PerContract _ _ _ => ok true
+      | fees.FeeSchedule.Notional _ _ _ => ok true
+      | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative __arg1_0 __arg1_1 __arg1_2
+        __arg1_3 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ← num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_2 __arg1_2
+            if b2
+            then num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+            else ok false
+          else ok false
+        else ok false
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
+      | fees.FeeSchedule.FlatTicket _ => ok true
+      | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
+      | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
+      | fees.FeeSchedule.TieredNotional _ _ _ => ok true
+      | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok true
+    | fees.FeeSchedule.QuadraticAccumulator __self_0 __self_1 __self_2 =>
+      match other with
+      | fees.FeeSchedule.Zero => ok true
+      | fees.FeeSchedule.PerContract _ _ _ => ok true
+      | fees.FeeSchedule.Notional _ _ _ => ok true
+      | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
+          if b1
+          then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_2 __arg1_2
+          else ok false
+        else ok false
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
       | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
@@ -14000,6 +12902,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
       | fees.FeeSchedule.PerContract _ _ _ => ok true
       | fees.FeeSchedule.Notional _ _ _ => ok true
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket __arg1_0 =>
         num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
@@ -14013,6 +12917,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
       | fees.FeeSchedule.PerContract _ _ _ => ok true
       | fees.FeeSchedule.Notional _ _ _ => ok true
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract __arg1_0 __arg1_1 __arg1_2
         __arg1_3 =>
@@ -14039,6 +12945,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
       | fees.FeeSchedule.PerContract _ _ _ => ok true
       | fees.FeeSchedule.Notional _ _ _ => ok true
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
       | fees.FeeSchedule.MinTicketNotional __arg1_0 __arg1_1 __arg1_2 __arg1_3
@@ -14065,6 +12973,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
       | fees.FeeSchedule.PerContract _ _ _ => ok true
       | fees.FeeSchedule.Notional _ _ _ => ok true
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
       | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
@@ -14087,6 +12997,8 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
       | fees.FeeSchedule.PerContract _ _ _ => ok true
       | fees.FeeSchedule.Notional _ _ _ => ok true
       | fees.FeeSchedule.Quadratic _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok true
+      | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok true
       | fees.FeeSchedule.FlatTicket _ => ok true
       | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok true
       | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok true
@@ -14109,7 +13021,7 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::FeeSchedule> for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/fees.rs', lines 29:16-29:25 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
   fees.FeeSchedule fees.FeeSchedule := {
@@ -14117,21 +13029,21 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/fees.rs', lines 29:16-29:25 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.FeeSchedule := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::FeeSchedule}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 21:27-21:29
+    Source: 'exact/src/fees.rs', lines 29:27-29:29
     Visibility: public -/
 def fees.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.FeeSchedule) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 21:27-21:29 -/
+    Source: 'exact/src/fees.rs', lines 29:27-29:29 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq fees.FeeSchedule := {
   partialEqInst := fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule
@@ -14139,7 +13051,7 @@ def fees.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq fees.FeeSchedule := {
 }
 
 /-- [exact::fees::max_tiered_rate]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 185:4-207:1
+    Source: 'exact/src/fees.rs', lines 212:4-234:1
     Visibility: public -/
 @[rust_loop_body]
 def fees.max_tiered_rate_loop.body
@@ -14181,7 +13093,7 @@ def fees.max_tiered_rate_loop.body
   else ok (done (opt.Opt.Some best))
 
 /-- [exact::fees::max_tiered_rate]: loop 0:
-    Source: 'exact/src/fees.rs', lines 185:4-207:1
+    Source: 'exact/src/fees.rs', lines 212:4-234:1
     Visibility: public -/
 @[rust_loop]
 def fees.max_tiered_rate_loop
@@ -14195,7 +13107,7 @@ def fees.max_tiered_rate_loop
     (prev_upper, best, i)
 
 /-- [exact::fees::max_tiered_rate]:
-    Source: 'exact/src/fees.rs', lines 178:0-207:1
+    Source: 'exact/src/fees.rs', lines 205:0-234:1
     Visibility: public -/
 def fees.max_tiered_rate
   (tiers : Slice fees.FeeTier) : Result (opt.Opt num.Q) := do
@@ -14206,8 +13118,361 @@ def fees.max_tiered_rate
     let prev_upper ← num.Q.zero
     fees.max_tiered_rate_loop tiers prev_upper prev_upper 0#usize
 
+/-- [exact::fees::net_fill_fee]:
+    Source: 'exact/src/fees.rs', lines 391:0-413:1
+    Visibility: public -/
+def fees.net_fill_fee
+  (schedule : fees.FeeSchedule) (qty : num.Q) (price : num.Q)
+  (full_payout : num.Q) :
+  Result (opt.Opt num.Q)
+  := do
+  let o ← fees.fill_fee schedule qty price full_payout
+  match o with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some gross =>
+    match schedule with
+    | fees.FeeSchedule.Zero => ok o
+    | fees.FeeSchedule.PerContract _ _ _ => ok o
+    | fees.FeeSchedule.Notional _ _ _ => ok o
+    | fees.FeeSchedule.Quadratic _ _ _ => ok o
+    | fees.FeeSchedule.QuadraticCumulative _ _ _ rebate_rate =>
+      let q ← num.Q.one
+      let keep ← num.Q.sub q rebate_rate
+      let q1 ← num.Q.mul gross keep
+      ok (opt.Opt.Some q1)
+    | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok o
+    | fees.FeeSchedule.FlatTicket _ => ok o
+    | fees.FeeSchedule.MinTicketPerContract _ _ _ _ => ok o
+    | fees.FeeSchedule.MinTicketNotional _ _ _ _ => ok o
+    | fees.FeeSchedule.TieredNotional _ _ _ => ok o
+    | fees.FeeSchedule.CarryFinancing _ _ _ _ => ok o
+
+/-- [exact::fees::eval_rebate]:
+    Source: 'exact/src/fees.rs', lines 417:0-429:1
+    Visibility: public -/
+def fees.eval_rebate
+  (gross_fees : num.Q) (rebate_rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) :
+  Result (opt.Opt num.Q)
+  := do
+  let b ← num.Q.is_negative gross_fees
+  if b
+  then ok opt.Opt.None
+  else
+    let b1 ← num.Q.is_negative rebate_rate
+    if b1
+    then ok opt.Opt.None
+    else
+      let q ← num.Q.one
+      let b2 ← fees.le_q rebate_rate q
+      if b2
+      then
+        let q1 ← num.Q.mul gross_fees rebate_rate
+        let q2 ← amount.Rounding.apply rounding quantum q1
+        ok (opt.Opt.Some q2)
+      else ok opt.Opt.None
+
+/-- [exact::fees::find_price_accum]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
+@[rust_loop_body]
+def fees.find_price_accum_loop.body
+  (levels : Slice fees.PriceLevelAccum) (price : num.Q) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (opt.Opt Std.Usize))
+  := do
+  let i1 := Slice.len levels
+  if i < i1
+  then
+    let pla ← Slice.index_usize levels i
+    let q ← num.Q.sub pla.price price
+    let b ← num.Q.is_zero q
+    if b
+    then ok (done (opt.Opt.Some i))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done opt.Opt.None)
+
+/-- [exact::fees::find_price_accum]: loop 0:
+    Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
+@[rust_loop]
+def fees.find_price_accum_loop
+  (levels : Slice fees.PriceLevelAccum) (price : num.Q) (i : Std.Usize) :
+  Result (opt.Opt Std.Usize)
+  := do
+  loop
+    (fun i1 => fees.find_price_accum_loop.body levels price i1)
+    i
+
+/-- [exact::fees::find_price_accum]:
+    Source: 'exact/src/fees.rs', lines 437:0-446:1 -/
+@[reducible]
+def fees.find_price_accum
+  (levels : Slice fees.PriceLevelAccum) (price : num.Q) :
+  Result (opt.Opt Std.Usize)
+  := do
+  fees.find_price_accum_loop levels price 0#usize
+
+/-- [exact::fees::step_price_accum]:
+    Source: 'exact/src/fees.rs', lines 448:0-473:1 -/
+def fees.step_price_accum
+  (levels : alloc.vec.Vec fees.PriceLevelAccum) (price : num.Q) (raw : num.Q)
+  (quantum : num.PosQ) :
+  Result (num.Q × (alloc.vec.Vec fees.PriceLevelAccum))
+  := do
+  let s := alloc.vec.Vec.deref levels
+  let o ← fees.find_price_accum s price
+  match o with
+  | opt.Opt.None =>
+    let now_rounded ←
+      amount.Rounding.apply amount.Rounding.HalfEven quantum raw
+    let q ← num.Q.Insts.CoreCloneClone.clone price
+    let q1 ← num.Q.Insts.CoreCloneClone.clone now_rounded
+    let levels1 ←
+      alloc.vec.Vec.push levels
+        ({ price := q, cum_raw := raw, prev_rounded := q1 } :
+        fees.PriceLevelAccum)
+    ok (now_rounded, levels1)
+  | opt.Opt.Some idx =>
+    let pla ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        fees.PriceLevelAccum) levels idx
+    let next_raw ← num.Q.add pla.cum_raw raw
+    let now_rounded ←
+      amount.Rounding.apply amount.Rounding.HalfEven quantum next_raw
+    let delta ← num.Q.sub now_rounded pla.prev_rounded
+    let (pla1, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        fees.PriceLevelAccum) levels idx
+    let levels1 := index_mut_back { pla1 with cum_raw := next_raw }
+    let (pla2, index_mut_back1) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        fees.PriceLevelAccum) levels1 idx
+    let levels2 := index_mut_back1 { pla2 with prev_rounded := now_rounded }
+    ok (delta, levels2)
+
+/-- [exact::fees::eval_pmus_buy_order_fees]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 484:4-495:1 -/
+@[rust_loop_body]
+def fees.eval_pmus_buy_order_fees_loop.body
+  (rate : num.Q) (quantum : num.PosQ) (fills : Slice fees.FillTerm)
+  (full_payout : num.Q) (out : alloc.vec.Vec num.Q)
+  (levels : alloc.vec.Vec fees.PriceLevelAccum) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × (alloc.vec.Vec
+    fees.PriceLevelAccum) × Std.Usize) (opt.Opt (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len fills
+  if i < i1
+  then
+    let f ← Slice.index_usize fills i
+    let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
+    match o with
+    | opt.Opt.None => ok (done opt.Opt.None)
+    | opt.Opt.Some value =>
+      let (delta, levels1) ←
+        fees.step_price_accum levels f.yes_price value quantum
+      let out1 ← alloc.vec.Vec.push out delta
+      let i2 ← i + 1#usize
+      ok (cont (out1, levels1, i2))
+  else ok (done (opt.Opt.Some out))
+
+/-- [exact::fees::eval_pmus_buy_order_fees]: loop 0:
+    Source: 'exact/src/fees.rs', lines 484:4-495:1 -/
+@[rust_loop]
+def fees.eval_pmus_buy_order_fees_loop
+  (rate : num.Q) (quantum : num.PosQ) (fills : Slice fees.FillTerm)
+  (full_payout : num.Q) (out : alloc.vec.Vec num.Q)
+  (levels : alloc.vec.Vec fees.PriceLevelAccum) (i : Std.Usize) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (out1, levels1, i1) => fees.eval_pmus_buy_order_fees_loop.body rate
+      quantum fills full_payout out1 levels1 i1)
+    (out, levels, i)
+
+/-- [exact::fees::eval_pmus_buy_order_fees]:
+    Source: 'exact/src/fees.rs', lines 475:0-495:1 -/
+@[reducible]
+def fees.eval_pmus_buy_order_fees
+  (rate : num.Q) (quantum : num.PosQ) (fills : Slice fees.FillTerm)
+  (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  fees.eval_pmus_buy_order_fees_loop rate quantum fills full_payout
+    (alloc.vec.Vec.new num.Q) (alloc.vec.Vec.new fees.PriceLevelAccum) 0#usize
+
+/-- [exact::fees::eval_pmus_sell_order_fees]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 507:4-524:1 -/
+@[rust_loop_body]
+def fees.eval_pmus_sell_order_fees_loop.body
+  (cum_raw : num.Q) (rate : num.Q) (quantum : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × num.Q × Std.Usize)
+    (opt.Opt (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len fills
+  if i < i1
+  then
+    let f ← Slice.index_usize fills i
+    let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
+    match o with
+    | opt.Opt.None => ok (done opt.Opt.None)
+    | opt.Opt.Some value =>
+      let next_cum ← num.Q.add cum_raw1 value
+      let per_fill ←
+        amount.Rounding.apply amount.Rounding.HalfEven quantum value
+      let cap_total ←
+        amount.Rounding.apply amount.Rounding.HalfEven quantum next_cum
+      let q ← num.Q.sub cap_total cum_collected
+      let room ← num.Q.max cum_raw q
+      let posted ← num.Q.min per_fill room
+      let cum_collected1 ← num.Q.add cum_collected posted
+      let out1 ← alloc.vec.Vec.push out posted
+      let i2 ← i + 1#usize
+      ok (cont (out1, next_cum, cum_collected1, i2))
+  else ok (done (opt.Opt.Some out))
+
+/-- [exact::fees::eval_pmus_sell_order_fees]: loop 0:
+    Source: 'exact/src/fees.rs', lines 507:4-524:1 -/
+@[rust_loop]
+def fees.eval_pmus_sell_order_fees_loop
+  (cum_raw : num.Q) (rate : num.Q) (quantum : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
+  (i : Std.Usize) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (out1, cum_raw2, cum_collected1, i1) =>
+      fees.eval_pmus_sell_order_fees_loop.body cum_raw rate quantum fills
+      full_payout out1 cum_raw2 cum_collected1 i1)
+    (out, cum_raw1, cum_collected, i)
+
+/-- [exact::fees::eval_pmus_sell_order_fees]:
+    Source: 'exact/src/fees.rs', lines 497:0-524:1 -/
+def fees.eval_pmus_sell_order_fees
+  (rate : num.Q) (quantum : num.PosQ) (fills : Slice fees.FillTerm)
+  (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let cum_raw ← num.Q.zero
+  fees.eval_pmus_sell_order_fees_loop cum_raw rate quantum fills full_payout
+    (alloc.vec.Vec.new num.Q) cum_raw cum_raw 0#usize
+
+/-- [exact::fees::eval_pmus_order_fees]:
+    Source: 'exact/src/fees.rs', lines 531:0-546:1
+    Visibility: public -/
+def fees.eval_pmus_order_fees
+  (rate : num.Q) (quantum : num.PosQ) (is_buy_opening : Bool)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let b ← num.Q.is_negative rate
+  if b
+  then ok opt.Opt.None
+  else
+    let q ← num.Q.one
+    let b1 ← fees.le_q rate q
+    if b1
+    then
+      let b2 ← num.Q.is_positive full_payout
+      if b2
+      then
+        if is_buy_opening
+        then fees.eval_pmus_buy_order_fees rate quantum fills full_payout
+        else fees.eval_pmus_sell_order_fees rate quantum fills full_payout
+      else ok opt.Opt.None
+    else ok opt.Opt.None
+
+/-- [exact::fees::eval_kalshi_order_fees]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 569:4-592:1
+    Visibility: public -/
+@[rust_loop_body]
+def fees.eval_kalshi_order_fees_loop.body
+  (rate : num.Q) (trade_quantum : num.PosQ) (balance_precision : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (accum : num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × Std.Usize) (opt.Opt
+    (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len fills
+  if i < i1
+  then
+    let f ← Slice.index_usize fills i
+    let b ← num.Q.is_negative f.outlay_price
+    if b
+    then ok (done opt.Opt.None)
+    else
+      let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
+      match o with
+      | opt.Opt.None => ok (done opt.Opt.None)
+      | opt.Opt.Some value =>
+        let trade_fee ←
+          amount.Rounding.apply amount.Rounding.Up trade_quantum value
+        let q ← num.Q.mul f.qty f.outlay_price
+        let gross_outlay ← num.Q.add q trade_fee
+        let aligned_outlay ←
+          amount.Rounding.apply amount.Rounding.Up balance_precision
+            gross_outlay
+        let rounding_fee ← num.Q.sub aligned_outlay gross_outlay
+        let next_accum ← num.Q.add accum rounding_fee
+        let gross_fee ← num.Q.add trade_fee rounding_fee
+        let avail_rebate ←
+          amount.Rounding.apply amount.Rounding.Down balance_precision
+            next_accum
+        let max_rebate ←
+          amount.Rounding.apply amount.Rounding.Down balance_precision
+            gross_fee
+        let rebate ← num.Q.min avail_rebate max_rebate
+        let accum1 ← num.Q.sub next_accum rebate
+        let q1 ← num.Q.sub gross_fee rebate
+        let out1 ← alloc.vec.Vec.push out q1
+        let i2 ← i + 1#usize
+        ok (cont (out1, accum1, i2))
+  else ok (done (opt.Opt.Some out))
+
+/-- [exact::fees::eval_kalshi_order_fees]: loop 0:
+    Source: 'exact/src/fees.rs', lines 569:4-592:1
+    Visibility: public -/
+@[rust_loop]
+def fees.eval_kalshi_order_fees_loop
+  (rate : num.Q) (trade_quantum : num.PosQ) (balance_precision : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (accum : num.Q) (i : Std.Usize) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (out1, accum1, i1) => fees.eval_kalshi_order_fees_loop.body rate
+      trade_quantum balance_precision fills full_payout out1 accum1 i1)
+    (out, accum, i)
+
+/-- [exact::fees::eval_kalshi_order_fees]:
+    Source: 'exact/src/fees.rs', lines 556:0-592:1
+    Visibility: public -/
+def fees.eval_kalshi_order_fees
+  (rate : num.Q) (trade_quantum : num.PosQ) (balance_precision : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let b ← num.Q.is_negative rate
+  if b
+  then ok opt.Opt.None
+  else
+    let q ← num.Q.one
+    let b1 ← fees.le_q rate q
+    if b1
+    then
+      let b2 ← num.Q.is_positive full_payout
+      if b2
+      then
+        let accum ← num.Q.zero
+        fees.eval_kalshi_order_fees_loop rate trade_quantum balance_precision
+          fills full_payout (alloc.vec.Vec.new num.Q) accum 0#usize
+      else ok opt.Opt.None
+    else ok opt.Opt.None
+
 /-- [exact::fees::accumulated_order_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 338:4-341:5
+    Source: 'exact/src/fees.rs', lines 600:4-603:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.accumulated_order_fee_loop.body
@@ -14224,7 +13489,7 @@ def fees.accumulated_order_fee_loop.body
   else ok (done running_raw)
 
 /-- [exact::fees::accumulated_order_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 338:4-341:5
+    Source: 'exact/src/fees.rs', lines 600:4-603:5
     Visibility: public -/
 @[rust_loop]
 def fees.accumulated_order_fee_loop
@@ -14237,7 +13502,7 @@ def fees.accumulated_order_fee_loop
     (running_raw, i)
 
 /-- [exact::fees::accumulated_order_fee]:
-    Source: 'exact/src/fees.rs', lines 335:0-343:1
+    Source: 'exact/src/fees.rs', lines 597:0-605:1
     Visibility: public -/
 def fees.accumulated_order_fee
   (raw_charges : Slice num.Q) (quantum : num.PosQ) : Result num.Q := do
@@ -14247,7 +13512,7 @@ def fees.accumulated_order_fee
   amount.Rounding.apply amount.Rounding.Up quantum running_raw1
 
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}::clone]:
-    Source: 'exact/src/fees.rs', lines 347:9-347:14
+    Source: 'exact/src/fees.rs', lines 609:9-609:14
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCloneClone.clone
   (self : fees.CashCheck) : Result fees.CashCheck := do
@@ -14269,14 +13534,14 @@ def fees.CashCheck.Insts.CoreCloneClone.clone
     ok (fees.CashCheck.Residual q q1 q2 i)
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 347:9-347:14 -/
+    Source: 'exact/src/fees.rs', lines 609:9-609:14 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCloneClone : core.clone.Clone fees.CashCheck := {
   clone := fees.CashCheck.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}::eq]:
-    Source: 'exact/src/fees.rs', lines 347:16-347:25
+    Source: 'exact/src/fees.rs', lines 609:16-609:25
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   (self : fees.CashCheck) (other : fees.CashCheck) : Result Bool := do
@@ -14325,7 +13590,7 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 347:16-347:25 -/
+    Source: 'exact/src/fees.rs', lines 609:16-609:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
   fees.CashCheck fees.CashCheck := {
@@ -14333,21 +13598,21 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 347:16-347:25 -/
+    Source: 'exact/src/fees.rs', lines 609:16-609:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.CashCheck := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 347:27-347:29
+    Source: 'exact/src/fees.rs', lines 609:27-609:29
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.CashCheck) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 347:27-347:29 -/
+    Source: 'exact/src/fees.rs', lines 609:27-609:29 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
   partialEqInst := fees.CashCheck.Insts.CoreCmpPartialEqCashCheck
@@ -14355,7 +13620,7 @@ def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
 }
 
 /-- [exact::fees::reconcile_cash]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 380:16-383:17
+    Source: 'exact/src/fees.rs', lines 642:16-645:17
     Visibility: public -/
 @[rust_loop_body]
 def fees.reconcile_cash_loop.body
@@ -14372,7 +13637,7 @@ def fees.reconcile_cash_loop.body
   else ok (done computed)
 
 /-- [exact::fees::reconcile_cash]: loop 0:
-    Source: 'exact/src/fees.rs', lines 380:16-383:17
+    Source: 'exact/src/fees.rs', lines 642:16-645:17
     Visibility: public -/
 @[rust_loop]
 def fees.reconcile_cash_loop
@@ -14385,7 +13650,7 @@ def fees.reconcile_cash_loop
     (computed, i)
 
 /-- [exact::fees::reconcile_cash]:
-    Source: 'exact/src/fees.rs', lines 366:0-401:1
+    Source: 'exact/src/fees.rs', lines 628:0-663:1
     Visibility: public -/
 def fees.reconcile_cash
   (opening : opt.Opt num.Q) (postings : Slice num.Q) (attested : opt.Opt num.Q)
@@ -15033,7 +14298,7 @@ def funding.merge_debit
                             ok (opt.Opt.Some q)
 
 /-- [exact::funding::schedule_atomic_debit]:
-    Source: 'exact/src/funding.rs', lines 221:0-418:1 -/
+    Source: 'exact/src/funding.rs', lines 221:0-421:1 -/
 def funding.schedule_atomic_debit
   (schedule : fees.FeeSchedule) (order : funding.OrderSpec)
   (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
@@ -15099,6 +14364,8 @@ def funding.schedule_atomic_debit
         let q ← funding.least_fill_debit drawn charge grid
         ok (opt.Opt.Some q)
     else ok opt.Opt.None
+  | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok opt.Opt.None
+  | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok opt.Opt.None
   | fees.FeeSchedule.FlatTicket fee =>
     let b ← num.Q.is_negative fee
     if b
@@ -15219,7 +14486,7 @@ def funding.schedule_atomic_debit
         else ok opt.Opt.None
 
 /-- [exact::funding::spot_schedule_fee]:
-    Source: 'exact/src/funding.rs', lines 422:0-534:1 -/
+    Source: 'exact/src/funding.rs', lines 425:0-539:1 -/
 def funding.spot_schedule_fee
   (schedule : fees.FeeSchedule) (side : schema.Side) (qty : num.Q)
   (limit : num.Q) (max_fill_price : opt.Opt num.Q) :
@@ -15257,6 +14524,8 @@ def funding.spot_schedule_fee
           ok (opt.Opt.Some q2)
         else ok opt.Opt.None
     | fees.FeeSchedule.Quadratic _ _ _ => ok opt.Opt.None
+    | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok opt.Opt.None
+    | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok opt.Opt.None
     | fees.FeeSchedule.FlatTicket fee =>
       let b ← num.Q.is_negative fee
       if b
@@ -15368,6 +14637,8 @@ def funding.spot_schedule_fee
               ok (opt.Opt.Some q2)
             else ok opt.Opt.None
         | fees.FeeSchedule.Quadratic _ _ _ => ok opt.Opt.None
+        | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok opt.Opt.None
+        | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok opt.Opt.None
         | fees.FeeSchedule.FlatTicket fee =>
           let b1 ← num.Q.is_negative fee
           if b1
@@ -15447,7 +14718,7 @@ def funding.spot_schedule_fee
       else ok opt.Opt.None
 
 /-- [exact::funding::linear_order_bounds]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 559:4-563:5
+    Source: 'exact/src/funding.rs', lines 564:4-568:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.linear_order_bounds_loop.body
@@ -15467,7 +14738,7 @@ def funding.linear_order_bounds_loop.body
   else ok (done worst_fee)
 
 /-- [exact::funding::linear_order_bounds]: loop 0:
-    Source: 'exact/src/funding.rs', lines 559:4-563:5
+    Source: 'exact/src/funding.rs', lines 564:4-568:5
     Visibility: public -/
 @[rust_loop]
 def funding.linear_order_bounds_loop
@@ -15482,7 +14753,7 @@ def funding.linear_order_bounds_loop
     (worst_fee, i)
 
 /-- [exact::funding::linear_order_bounds]:
-    Source: 'exact/src/funding.rs', lines 544:0-609:1
+    Source: 'exact/src/funding.rs', lines 549:0-614:1
     Visibility: public -/
 def funding.linear_order_bounds
   (side : schema.Side) (qty : num.Q) (limit : num.Q)
@@ -15539,7 +14810,7 @@ def funding.linear_order_bounds
   else ok opt.Opt.None
 
 /-- [exact::funding::quote_buy_order_bounds]:
-    Source: 'exact/src/funding.rs', lines 613:0-633:1
+    Source: 'exact/src/funding.rs', lines 618:0-638:1
     Visibility: public -/
 def funding.quote_buy_order_bounds
   (quote_size : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) :
@@ -15558,14 +14829,169 @@ def funding.quote_buy_order_bounds
         q1) false opt.Opt.None schedules grid
   else ok opt.Opt.None
 
+/-- [exact::funding::half_quantum]:
+    Source: 'exact/src/funding.rs', lines 640:0-646:1 -/
+def funding.half_quantum (quantum : num.PosQ) : Result num.Q := do
+  let two ← num.Q.from_u64 2#u64
+  match two with
+  | num.Q.Zero => num.Q.zero
+  | num.Q.Of _ size =>
+    let q ← num.PosQ.to_q quantum
+    num.Q.over q num.Sign.Pos size
+
+/-- [exact::funding::cumulative_rounding_slack]:
+    Source: 'exact/src/funding.rs', lines 648:0-654:1 -/
+def funding.cumulative_rounding_slack
+  (rounding : amount.Rounding) (quantum : num.PosQ) : Result num.Q := do
+  match rounding with
+  | amount.Rounding.Down => num.Q.zero
+  | amount.Rounding.Up => num.PosQ.to_q quantum
+  | amount.Rounding.HalfUp => funding.half_quantum quantum
+  | amount.Rounding.HalfEven => funding.half_quantum quantum
+
+/-- [exact::funding::accumulator_slack]:
+    Source: 'exact/src/funding.rs', lines 656:0-669:1 -/
+def funding.accumulator_slack
+  (step_on_prec : Bool) (n_fills : num.Q) (trade_quantum : num.PosQ)
+  (balance_precision : num.PosQ) :
+  Result num.Q
+  := do
+  if step_on_prec
+  then
+    let q ← num.PosQ.to_q trade_quantum
+    let q1 ← num.Q.mul n_fills q
+    let q2 ← num.PosQ.to_q balance_precision
+    num.Q.add q1 q2
+  else
+    let q ← num.PosQ.to_q trade_quantum
+    let q1 ← num.PosQ.to_q balance_precision
+    let q2 ← num.Q.add q q1
+    num.Q.mul n_fills q2
+
+/-- [exact::funding::schedule_order_debit]:
+    Source: 'exact/src/funding.rs', lines 677:0-739:1 -/
+def funding.schedule_order_debit
+  (schedule : fees.FeeSchedule) (order : funding.OrderSpec) (n_fills : num.Q)
+  (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
+  Result (opt.Opt num.Q)
+  := do
+  match schedule with
+  | fees.FeeSchedule.Zero =>
+    let o ←
+      funding.schedule_atomic_debit fees.FeeSchedule.Zero order unit_outlay
+        full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.PerContract _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.Notional _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.Quadratic _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.QuadraticCumulative rate rounding quantum rebate_rate =>
+    let b ← num.Q.is_negative rebate_rate
+    if b
+    then ok opt.Opt.None
+    else
+      let q ← num.Q.one
+      let b1 ← funding.le_q rebate_rate q
+      if b1
+      then
+        let o ←
+          fees.raw_quadratic_fee rate order.quantity order.limit full_payout
+        match o with
+        | opt.Opt.None => ok opt.Opt.None
+        | opt.Opt.Some raw =>
+          let principal ← num.Q.mul order.quantity unit_outlay
+          let slack ← funding.cumulative_rounding_slack rounding quantum
+          let q1 ← num.Q.add principal raw
+          let q2 ← num.Q.add q1 slack
+          let q3 ← amount.Rounding.apply amount.Rounding.Up grid q2
+          ok (opt.Opt.Some q3)
+      else ok opt.Opt.None
+  | fees.FeeSchedule.QuadraticAccumulator rate trade_quantum balance_precision
+    =>
+    let o ←
+      fees.raw_quadratic_fee rate order.quantity order.limit full_payout
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some raw =>
+      let principal ← num.Q.mul order.quantity unit_outlay
+      let q ← num.PosQ.to_q order.least_fill
+      let q1 ← num.PosQ.to_q order.price_tick
+      let step ← num.Q.mul q q1
+      let q2 ← num.Q.over step num.Sign.Pos balance_precision
+      let f ← num.Q.floored q2
+      let step_on_prec ← funding.on_whole f.part
+      let slack ←
+        funding.accumulator_slack step_on_prec n_fills trade_quantum
+          balance_precision
+      let q3 ← num.Q.add principal raw
+      let q4 ← num.Q.add q3 slack
+      let q5 ← amount.Rounding.apply amount.Rounding.Up grid q4
+      ok (opt.Opt.Some q5)
+  | fees.FeeSchedule.FlatTicket _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.MinTicketPerContract _ _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.MinTicketNotional _ _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.TieredNotional _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.CarryFinancing _ _ _ _ =>
+    let o ←
+      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some one =>
+      funding.worst_debit order.quantity order.least_fill one
+
 /-- [exact::funding::binary_order_debit]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 653:4-657:5
+    Source: 'exact/src/funding.rs', lines 763:4-774:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.binary_order_debit_loop.body
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
   (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
-  (unit_outlay : num.Q) (worst_one : opt.Opt num.Q) (i : Std.Usize) :
+  (n_fills : num.Q) (unit_outlay : num.Q) (worst_total : opt.Opt num.Q)
+  (i : Std.Usize) :
   Result (ControlFlow ((opt.Opt num.Q) × Std.Usize) (opt.Opt num.Q))
   := do
   let i1 := Slice.len schedules
@@ -15573,36 +14999,37 @@ def funding.binary_order_debit_loop.body
   then
     let fs ← Slice.index_usize schedules i
     let item ←
-      funding.schedule_atomic_debit fs
+      funding.schedule_order_debit fs
         {
           side := s,
           quantity := q,
           limit := q1,
           least_fill := pq,
           price_tick := pq1
-        } unit_outlay full_payout grid
-    let worst_one1 ← funding.merge_debit worst_one item (i = 0#usize)
+        } n_fills unit_outlay full_payout grid
+    let worst_total1 ← funding.merge_debit worst_total item (i = 0#usize)
     let i2 ← i + 1#usize
-    ok (cont (worst_one1, i2))
-  else ok (done worst_one)
+    ok (cont (worst_total1, i2))
+  else ok (done worst_total)
 
 /-- [exact::funding::binary_order_debit]: loop 0:
-    Source: 'exact/src/funding.rs', lines 653:4-657:5
+    Source: 'exact/src/funding.rs', lines 763:4-774:5
     Visibility: public -/
 @[rust_loop]
 def funding.binary_order_debit_loop
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
   (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
-  (unit_outlay : num.Q) (worst_one : opt.Opt num.Q) (i : Std.Usize) :
+  (n_fills : num.Q) (unit_outlay : num.Q) (worst_total : opt.Opt num.Q)
+  (i : Std.Usize) :
   Result (opt.Opt num.Q)
   := do
   loop
-    (fun (worst_one1, i1) => funding.binary_order_debit_loop.body s q q1 pq pq1
-      full_payout schedules grid unit_outlay worst_one1 i1)
-    (worst_one, i)
+    (fun (worst_total1, i1) => funding.binary_order_debit_loop.body s q q1 pq
+      pq1 full_payout schedules grid n_fills unit_outlay worst_total1 i1)
+    (worst_total, i)
 
 /-- [exact::funding::binary_order_debit]:
-    Source: 'exact/src/funding.rs', lines 638:0-662:1
+    Source: 'exact/src/funding.rs', lines 744:0-776:1
     Visibility: public -/
 def funding.binary_order_debit
   (order : funding.OrderSpec) (full_payout : num.Q)
@@ -15613,22 +15040,21 @@ def funding.binary_order_debit
   if b
   then ok opt.Opt.None
   else
-    let o ← funding.binary_unit_outlay order.side order.limit full_payout
+    let o ← funding.least_fills order.quantity order.least_fill
     match o with
     | opt.Opt.None => ok opt.Opt.None
     | opt.Opt.Some value =>
-      let q ← num.Q.zero
-      let worst_one ←
-        funding.binary_order_debit_loop order.side order.quantity order.limit
-          order.least_fill order.price_tick full_payout schedules grid value
-          (opt.Opt.Some q) 0#usize
-      match worst_one with
+      let o1 ← funding.binary_unit_outlay order.side order.limit full_payout
+      match o1 with
       | opt.Opt.None => ok opt.Opt.None
       | opt.Opt.Some value1 =>
-        funding.worst_debit order.quantity order.least_fill value1
+        let q ← num.Q.zero
+        funding.binary_order_debit_loop order.side order.quantity order.limit
+          order.least_fill order.price_tick full_payout schedules grid value
+          value1 (opt.Opt.Some q) 0#usize
 
 /-- [exact::funding::with_reserve]:
-    Source: 'exact/src/funding.rs', lines 670:0-700:1 -/
+    Source: 'exact/src/funding.rs', lines 784:0-814:1 -/
 def funding.with_reserve
   (so_far : funding.Summed) (reserve : opt.Opt num.Q) :
   Result funding.Summed
@@ -15659,7 +15085,7 @@ def funding.with_reserve
   | opt.Opt.Some _ => ok so_far
 
 /-- [exact::funding::summed]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 708:4-711:5 -/
+    Source: 'exact/src/funding.rs', lines 822:4-825:5 -/
 @[rust_loop_body]
 def funding.summed_loop.body
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -15676,7 +15102,7 @@ def funding.summed_loop.body
   else ok (done so_far)
 
 /-- [exact::funding::summed]: loop 0:
-    Source: 'exact/src/funding.rs', lines 708:4-711:5 -/
+    Source: 'exact/src/funding.rs', lines 822:4-825:5 -/
 @[rust_loop]
 def funding.summed_loop
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -15688,14 +15114,14 @@ def funding.summed_loop
     (so_far, i)
 
 /-- [exact::funding::summed]:
-    Source: 'exact/src/funding.rs', lines 702:0-713:1 -/
+    Source: 'exact/src/funding.rs', lines 816:0-827:1 -/
 def funding.summed
   (reserves : Slice (opt.Opt num.Q)) : Result funding.Summed := do
   let q ← num.Q.zero
   funding.summed_loop reserves { total := q, invalid := opt.Opt.None } 0#usize
 
 /-- [exact::funding::left_over]:
-    Source: 'exact/src/funding.rs', lines 716:0-724:1 -/
+    Source: 'exact/src/funding.rs', lines 830:0-838:1 -/
 def funding.left_over
   (balance : num.Q) (covered : num.Q) : Result funding.Funded := do
   let left ← num.Q.sub balance covered
@@ -15706,7 +15132,7 @@ def funding.left_over
   else ok (funding.Funded.Admits left)
 
 /-- [exact::funding::funded]:
-    Source: 'exact/src/funding.rs', lines 728:0-752:1
+    Source: 'exact/src/funding.rs', lines 842:0-866:1
     Visibility: public -/
 def funding.funded
   (attested : opt.Opt num.Q) (reserves : Slice (opt.Opt num.Q))
@@ -15733,7 +15159,7 @@ def funding.funded
         | opt.Opt.Some reason => ok (funding.Funded.Invalid reason)
 
 /-- [exact::funding::tighten_loss_bound]:
-    Source: 'exact/src/funding.rs', lines 757:0-764:1
+    Source: 'exact/src/funding.rs', lines 871:0-878:1
     Visibility: public -/
 def funding.tighten_loss_bound
   (existing_bound : num.Q) (requested_bound : num.Q) :
@@ -15750,7 +15176,7 @@ def funding.tighten_loss_bound
   else ok opt.Opt.None
 
 /-- [exact::funding::check_loss_room]:
-    Source: 'exact/src/funding.rs', lines 803:0-832:1
+    Source: 'exact/src/funding.rs', lines 917:0-946:1
     Visibility: public -/
 def funding.check_loss_room
   (authorized_bound : num.Q) (committed_worst_loss : num.Q)
@@ -15778,7 +15204,7 @@ def funding.check_loss_room
         else ok (funding.LossRoom.Within remaining)
 
 /-- [exact::funding::check_cumulative_loss_admission]:
-    Source: 'exact/src/funding.rs', lines 768:0-800:1
+    Source: 'exact/src/funding.rs', lines 882:0-914:1
     Visibility: public -/
 def funding.check_cumulative_loss_admission
   (authorized_bound : num.Q) (open_order_worst_loss : num.Q)

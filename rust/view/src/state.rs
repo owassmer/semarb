@@ -1589,24 +1589,90 @@ impl View {
         Some(Q::zero().max(&existing_enc.sub(&target_res.worst_debit)))
     }
 
-    /// Look up a listing's declared `full_payout` / `payout_scale` parameter if present in `View`.
-    pub fn listing_full_payout(&self, origin: &str, ticker_or_code: &str) -> Option<Q> {
+    /// Resolve a listing by `(origin, ticker_or_code)` with full `market -> event -> series`
+    /// parent-agreement term inheritance.
+    pub fn resolved_listing_by_code(&self, origin: &str, ticker_or_code: &str) -> Option<Listing> {
         let code_bytes = ticker_or_code.as_bytes();
         let origin_bytes = origin.as_bytes();
         for listing in self.listings.values() {
             let reg = listing.agreement.id().registry();
             let code = listing.agreement.id().code();
             if code == code_bytes
-                && (reg == origin_bytes || reg.split(|&b| b == b'/').next() == Some(origin_bytes))
+                && (reg == origin_bytes
+                    || reg.split(|&b| b == b'/' || b == b' ').next() == Some(origin_bytes))
             {
-                for p in &listing.params {
-                    let qcode = p.quantity.id().code();
-                    if qcode == b"full_payout" || qcode == b"payout_scale" {
-                        if let ParamValue::Scalar { value } = &p.value {
-                            if value.is_positive() {
-                                return Some(value.clone());
-                            }
-                        }
+                return Some(self.resolved_listing(listing));
+            }
+        }
+        None
+    }
+
+    /// Look up an inherited scalar listing parameter (`price_tick`, `least_fill`, `full_payout`,
+    /// `fee_multiplier`, `fee_coefficient`, `contract_size`, `quote_increment`, etc.) from `View`.
+    pub fn listing_param_scalar(
+        &self,
+        origin: &str,
+        ticker_or_code: &str,
+        param_code: &[u8],
+    ) -> Option<Q> {
+        let resolved = self.resolved_listing_by_code(origin, ticker_or_code)?;
+        for p in &resolved.params {
+            if p.quantity.id().code() == param_code {
+                if let ParamValue::Scalar { value } = &p.value {
+                    return Some(value.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up an inherited symbolic quantity parameter (`fee_type`, `product_type`, etc.) from `View`.
+    pub fn listing_param_quantity(
+        &self,
+        origin: &str,
+        ticker_or_code: &str,
+        param_code: &[u8],
+    ) -> Option<Vec<u8>> {
+        let resolved = self.resolved_listing_by_code(origin, ticker_or_code)?;
+        for p in &resolved.params {
+            if p.quantity.id().code() == param_code {
+                if let ParamValue::Quantity { quantity } = &p.value {
+                    return Some(quantity.id().code().to_vec());
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up a scalar parameter on an account/venue/series `Agreement` (e.g. Coinbase
+    /// `("coinbase account", account, b"taker_fee_rate")`).
+    pub fn agreement_param_scalar(
+        &self,
+        registry: &str,
+        code: &str,
+        param_code: &[u8],
+    ) -> Option<Q> {
+        let key = (registry.as_bytes().to_vec(), code.as_bytes().to_vec());
+        let entry = self.agreements.get(&key)?;
+        for p in &entry.params {
+            if p.quantity.id().code() == param_code {
+                if let ParamValue::Scalar { value } = &p.value {
+                    return Some(value.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up a listing's declared `full_payout` / `notional value` parameter if present in `View`.
+    pub fn listing_full_payout(&self, origin: &str, ticker_or_code: &str) -> Option<Q> {
+        let resolved = self.resolved_listing_by_code(origin, ticker_or_code)?;
+        for p in &resolved.params {
+            let qcode = p.quantity.id().code();
+            if qcode == b"full_payout" || qcode == b"notional value" || qcode == b"payout_scale" {
+                if let ParamValue::Scalar { value } = &p.value {
+                    if value.is_positive() {
+                        return Some(value.clone());
                     }
                 }
             }

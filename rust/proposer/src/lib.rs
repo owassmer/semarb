@@ -62,9 +62,8 @@ pub use execution::{
     adaptive_recourse_value, build_and_verify_funding_witness, directional_ladder_margin,
     joint_cash_inventory_min_pnl, mutually_exclusive_short_margin, optimal_fragility_order,
     plan_originating_event_capacity, plan_self_financing_tranches, verify_clearing_margin,
-    verify_disjoint_rfq_exit_partition, verify_funding_witness, verify_multi_numeraire_funding,
-    verify_partial_fill_exposure, verify_pathwise_solvency, verify_phase2_prefix_release,
-    verify_sequential_prefix_exposure, AsyncLegFundingSpec, EscrowStatus, EscrowTransfer,
+    verify_disjoint_rfq_exit_partition, verify_funding_witness, verify_partial_fill_exposure,
+    verify_phase2_prefix_release, verify_sequential_prefix_exposure, AsyncLegFundingSpec, EscrowStatus, EscrowTransfer,
     FundingSpec, FundingWitness, OriginatingEventCapacityPlan, OriginatingEventSpec,
     PendingOrderInterval, PoolBalance, PoolKey, SequentialLegSpec, TreasuryState,
 };

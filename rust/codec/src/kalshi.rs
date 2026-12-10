@@ -514,9 +514,9 @@ fn term_param(field: &[u8], value: ParamValue) -> Param {
     }
 }
 
-fn push_event_terms(events: &mut Vec<Event>, ev: &Value) {
+fn push_event_terms(channel: &str, events: &mut Vec<Event>, ev: &Value) -> Result<(), DecodeError> {
     let Some(ev_ticker) = ev.get("event_ticker").and_then(Value::as_str) else {
-        return;
+        return Ok(());
     };
     let mut params = Vec::new();
     if let Some(series_ticker) = ev.get("series_ticker").and_then(Value::as_str) {
@@ -545,10 +545,25 @@ fn push_event_terms(events: &mut Vec<Event>, ev: &Value) {
             ));
         }
     }
+    if let Some(ft) = ev.get("fee_type_override").and_then(Value::as_str) {
+        if !ft.is_empty() {
+            params.push(term_param(
+                b"fee_type",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi fee_type", ft.as_bytes())),
+                },
+            ));
+        }
+    }
+    if let Some(fm) = ev.get("fee_multiplier_override").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "fee_multiplier_override", fm)?;
+        params.push(term_param(b"fee_multiplier", ParamValue::Scalar { value: q }));
+    }
     events.push(Event::AgreementTerms {
         agreement: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
         params,
     });
+    Ok(())
 }
 
 fn push_market(
@@ -618,8 +633,57 @@ fn push_market(
             let q = parse_q_value(ORIGIN, channel, "notional_value_dollars", notional)?;
             params.push(term_param(
                 b"notional value",
-                ParamValue::Scalar { value: q },
+                ParamValue::Scalar { value: q.clone() },
             ));
+            params.push(term_param(b"full_payout", ParamValue::Scalar { value: q }));
+        }
+    }
+    if let Some(ranges) = m.get("price_ranges").and_then(Value::as_array) {
+        let mut min_step: Option<Q> = None;
+        for r in ranges {
+            if let Some(step_val) = r.get("step").filter(|v| !v.is_null()) {
+                let s = parse_q_value(ORIGIN, channel, "price_ranges.step", step_val)?;
+                if s.is_positive() {
+                    min_step = Some(match min_step {
+                        Some(cur) => cur.min(&s),
+                        None => s,
+                    });
+                }
+            }
+        }
+        if let Some(tick) = min_step {
+            params.push(term_param(b"price_tick", ParamValue::Scalar { value: tick }));
+        }
+    }
+    match m.get("fractional_trading_enabled").and_then(Value::as_bool) {
+        Some(true) => {
+            params.push(term_param(
+                b"least_fill",
+                ParamValue::Scalar {
+                    value: cents_to_q(1),
+                },
+            ));
+        }
+        Some(false) => {
+            params.push(term_param(
+                b"least_fill",
+                ParamValue::Scalar { value: Q::one() },
+            ));
+        }
+        None => {
+            // Kalshi v2 `_fp` markets without an explicit `fractional_trading_enabled: false`
+            // support 0.01-contract minimum granularity per Kalshi OpenAPI (`c0d6c41f...yaml`).
+            if m.get("open_interest_fp").is_some()
+                || m.get("volume_fp").is_some()
+                || m.get("yes_bid_size_fp").is_some()
+            {
+                params.push(term_param(
+                    b"least_fill",
+                    ParamValue::Scalar {
+                        value: cents_to_q(1),
+                    },
+                ));
+            }
         }
     }
     if let Some(close_time) = m.get("close_time").and_then(Value::as_str) {
@@ -694,7 +758,7 @@ fn decode_markets_or_events(channel: &str, val: &Value) -> Result<Vec<Event>, De
     if let Some(ev_list) = val.get("events").and_then(Value::as_array) {
         recognized = true;
         for ev in ev_list {
-            push_event_terms(&mut events, ev);
+            push_event_terms(channel, &mut events, ev)?;
             let ev_ticker = ev.get("event_ticker").and_then(Value::as_str);
             let me = ev.get("mutually_exclusive").and_then(Value::as_bool);
             if let Some(markets) = ev.get("markets").and_then(Value::as_array) {
@@ -706,7 +770,7 @@ fn decode_markets_or_events(channel: &str, val: &Value) -> Result<Vec<Event>, De
     }
     if let Some(ev) = val.get("event") {
         recognized = true;
-        push_event_terms(&mut events, ev);
+        push_event_terms(channel, &mut events, ev)?;
         let ev_ticker = ev.get("event_ticker").and_then(Value::as_str);
         let me = ev.get("mutually_exclusive").and_then(Value::as_bool);
         if let Some(markets) = ev.get("markets").and_then(Value::as_array) {
@@ -754,6 +818,20 @@ fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), 
                 },
             });
         }
+    }
+    if let Some(ft) = s.get("fee_type").and_then(Value::as_str) {
+        if !ft.is_empty() {
+            params.push(term_param(
+                b"fee_type",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi fee_type", ft.as_bytes())),
+                },
+            ));
+        }
+    }
+    if let Some(fm) = s.get("fee_multiplier").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "fee_multiplier", fm)?;
+        params.push(term_param(b"fee_multiplier", ParamValue::Scalar { value: q }));
     }
     events.push(Event::AgreementTerms {
         agreement: Agreement::of(Scoped::of(b"kalshi series", ticker.as_bytes())),
@@ -1225,7 +1303,7 @@ fn decode_ws(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, D
         "event_lifecycle" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
             let mut events = Vec::new();
-            push_event_terms(&mut events, m);
+            push_event_terms(channel, &mut events, m)?;
             if events.is_empty() {
                 return Err(DecodeError::new(
                     ORIGIN,

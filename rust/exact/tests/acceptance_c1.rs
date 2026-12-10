@@ -10,17 +10,16 @@ use exact::amount::Rounding;
 use exact::certificate::{
     budget_risk_of_bounds, check_cancel_relief, check_clearing_margin, check_disjoint_rfq_exit,
     check_executable_grid, check_fills_against_fee_schedules, check_grow_step, check_lp_solution,
-    check_multi_basis_payoff_infimum, check_multi_numeraire_pool_funding,
-    check_multi_underlying_additive_infimum, check_partial_fill_exposure, check_pathwise_solvency,
-    check_phase2_prefix_release, check_piecewise_infimum, check_piecewise_infimum_on_domain,
-    check_pool_funding, check_sequential_prefix_exposure, check_tier1_bracket, check_tier2_credal,
-    check_tier2_credal_on_worlds, check_treasury_transfer, check_treasury_transition,
-    check_voi_claim, directional_ladder_margin, mutually_exclusive_margin, CertAffinePiece,
-    CertBookLevel, CertBudget, CertClearingRule, CertCollateralAsset, CertConditioningWitness,
-    CertDual, CertDualEntry, CertEscrowStatus, CertFill, CertInstrumentBook, CertLpWitness,
-    CertMultiNumerairePool, CertPathStep, CertPathTrajectory, CertPayoffBasis, CertPoolBalance,
-    CertPoolEntry, CertPrimal, CertTier1Bracket, CertTier2Credal, CertTreasuryOp, RejectReason,
-    UnderlyingDomain, Verdict, WitnessKind, WitnessLoc,
+    check_multi_basis_payoff_infimum, check_multi_underlying_additive_infimum,
+    check_partial_fill_exposure, check_phase2_prefix_release, check_piecewise_infimum,
+    check_piecewise_infimum_on_domain, check_pool_funding, check_sequential_prefix_exposure,
+    check_tier1_bracket, check_tier2_credal, check_tier2_credal_on_worlds,
+    check_treasury_transfer, check_treasury_transition, check_voi_claim, directional_ladder_margin,
+    mutually_exclusive_margin, CertAffinePiece, CertBookLevel, CertBudget, CertClearingRule,
+    CertConditioningWitness, CertDual, CertDualEntry, CertEscrowStatus, CertFill,
+    CertInstrumentBook, CertLpWitness, CertPayoffBasis, CertPoolBalance, CertPoolEntry, CertPrimal,
+    CertTier1Bracket, CertTier2Credal, CertTreasuryOp, RejectReason, UnderlyingDomain, Verdict,
+    WitnessKind, WitnessLoc,
 };
 use exact::fees::{fill_fee, FeeSchedule, FeeTier};
 use exact::funding::{
@@ -485,29 +484,13 @@ fn c1_global_payoff_infima_full_line_and_multi_basis_controls() {
         Verdict::Established { checked } if checked == q_neg(3, 1)
     ));
 
-    // 2b. Barrier / path-dependent knock-out payoff + multi-underlying additive combination +
-    //     non-colliding `WitnessLoc::Pair { primary: basis, secondary: piece }`!
-    let barrier_basis = CertPayoffBasis::BarrierPiecewise {
-        active_lo: Opt::Some {
-            value: Q::from_u64(90),
-        },
-        active_hi: Opt::Some {
-            value: Q::from_u64(120),
-        },
-        triggered_payoff: q_neg(2, 1),
-        domain: UnderlyingDomain::NonNegative,
-        left_tail_slope: Opt::None,
-        left_limit_at_first_knot: Opt::None,
-        pieces: call_vert.clone(),
-    };
-    assert!(matches!(
-        check_multi_basis_payoff_infimum(core::slice::from_ref(&barrier_basis)),
-        Verdict::Established { checked } if checked == q_neg(2, 1)
-    ));
-    // Multi-underlying additive infimum: barrier (-2) + discrete worlds (-3) = -5!
+    // 2b. Multi-underlying additive combination + non-colliding `WitnessLoc::Pair`!
     assert!(matches!(
         check_multi_underlying_additive_infimum(&[
-            vec![barrier_basis],
+            vec![CertPayoffBasis::Interval {
+                low: q_neg(2, 1),
+                high: Q::from_u64(5),
+            }],
             vec![CertPayoffBasis::DiscreteWorlds {
                 payoffs: vec![Q::one(), q_neg(3, 1), Q::zero()],
             }],
@@ -733,55 +716,8 @@ fn c1_tier2_credal_causal_coupling_and_hard_solvency_controls() {
 }
 
 #[test]
-fn c1_pathwise_solvency_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
-    // 1. Path-wise intermediate solvency (MTM computed strictly from positions & mark_prices inside
-    //    `exact`, returning non-colliding `WitnessLoc::Pair { primary: traj, secondary: step }`):
-    //    Long 10 @ entry $100 -> drops to $93 at step 1 (mtm = -70) + -10 funding + 5 VM call
-    //    against $100 equity & $20 maint+buffer -> eq = 15 < 20 -> REFUTED at Pair(0, 1)!
-    let positions = vec![Q::from_u64(10)];
-    let entry_prices = vec![Q::from_u64(100)];
-    let trajectories = vec![CertPathTrajectory {
-        steps: vec![
-            CertPathStep {
-                mark_prices: vec![Q::from_u64(99)],
-                cumulative_funding_and_carry: Q::zero(),
-                variation_margin_call: Q::zero(),
-                maintenance_margin_req: Q::from_u64(15),
-                liquidation_buffer: Q::from_u64(5),
-            },
-            CertPathStep {
-                mark_prices: vec![Q::from_u64(93)],
-                cumulative_funding_and_carry: q_neg(10, 1),
-                variation_margin_call: Q::from_u64(5),
-                maintenance_margin_req: Q::from_u64(15),
-                liquidation_buffer: Q::from_u64(5),
-            },
-            CertPathStep {
-                mark_prices: vec![Q::from_u64(105)],
-                cumulative_funding_and_carry: q_neg(10, 1),
-                variation_margin_call: Q::zero(),
-                maintenance_margin_req: Q::zero(),
-                liquidation_buffer: Q::zero(),
-            },
-        ],
-    }];
-    assert!(matches!(
-        check_pathwise_solvency(&Q::from_u64(100), &positions, &entry_prices, &trajectories),
-        Verdict::Refuted {
-            kind: WitnessKind::PathStep,
-            loc: WitnessLoc::Pair {
-                primary: 0,
-                secondary: 1,
-            },
-            violation,
-        } if violation == Q::from_u64(5)
-    ));
-    assert!(matches!(
-        check_pathwise_solvency(&Q::from_u64(110), &positions, &entry_prices, &trajectories),
-        Verdict::Established { checked } if checked == Q::from_u64(5)
-    ));
-
-    // 2. Generalized declarative clearing portfolio-margin rules (bound to positions & strikes inside `exact`):
+fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
+    // 1. Generalized declarative clearing portfolio-margin rules (bound to positions & strikes inside `exact`):
     assert!(matches!(
         check_clearing_margin(&CertClearingRule::MutuallyExclusiveShorts {
             short_sizes: vec![Q::from_u64(3), Q::from_u64(9), Q::from_u64(5)],
@@ -951,39 +887,6 @@ fn c1_pathwise_solvency_clearing_partial_fill_pools_cancel_transfer_voi_and_lp()
         Verdict::Rejected {
             reason: RejectReason::CancelIncreasesExposure
         }
-    ));
-    // Multi-numeraire: 100 EUR (haircut 10%, fx_lo=1.05, fx_hi=1.10 -> 94.50 USD) - 20 GBP
-    // (short valued at fx_hi=1.30 -> -26.00 USD) = 68.50 USD collateral.
-    let mn_pools = vec![CertMultiNumerairePool {
-        pool_id: 1,
-        assets: vec![
-            CertCollateralAsset {
-                asset_id: 1,
-                balance: Q::from_u64(100),
-                haircut: q_pos(1, 10),
-                fx_lo: q_pos(105, 100),
-                fx_hi: q_pos(110, 100),
-            },
-            CertCollateralAsset {
-                asset_id: 2,
-                balance: q_neg(20, 1),
-                haircut: Q::zero(),
-                fx_lo: q_pos(125, 100),
-                fx_hi: q_pos(130, 100),
-            },
-        ],
-        existing_encumbrance: Q::from_u64(20),
-    }];
-    assert!(matches!(
-        check_multi_numeraire_pool_funding(
-            &mn_pools,
-            &[CertPoolEntry {
-                pool_id: 1,
-                amount: q_pos(97, 2), // 48.50 -> exact 68.50!
-            }],
-            &[],
-        ),
-        Verdict::Established { checked } if checked.is_zero()
     ));
 
     // 5. Phase-2 prefix release, disjoint RFQ/exit, in-kernel treasury tombstones & destination
