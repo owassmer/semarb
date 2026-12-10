@@ -542,9 +542,14 @@ fn spot_schedule_fee(
 }
 
 /// Exact worst-case cash debit and worst-case loss for a non-binary spot or capped-linear order
-/// computed strictly inside `#![no_std]` `exact::funding`.
+/// across ALL multi-fill partitions on `least_fill` (`qty = n_fills * least_fill`), computed
+/// strictly inside `#![no_std]` `exact::funding`.
 ///
-/// - On `Side::Buy`: worst cash debit and worst loss are `ceil_grid(qty * limit + worst_fee)`.
+/// - Verifies `qty` is a positive whole multiple `n_fills` of `least_fill` and sums worst-case
+///   per-fill fees across `n_fills` atomic fills (`n_fills * spot_schedule_fee(least_fill)`),
+///   strictly covering per-fill rounding and per-fill `MinTicket*`/`FlatTicket` floors under any
+///   venue split.
+/// - On `Side::Buy`: worst cash debit and worst loss are `ceil_grid(qty * limit + worst_total_fee)`.
 /// - On `Side::Sell`: requires an explicit `max_fill_price >= limit` (for price-improvement fee
 ///   growth) AND for short/margin sales (`is_short_liability == true`) requires an explicit
 ///   `declared_hard_loss_cap >= 0` (never silently capping unbounded short derivatives at `qty * limit`).
@@ -552,6 +557,7 @@ fn spot_schedule_fee(
 pub fn linear_order_bounds(
     side: Side,
     qty: &Q,
+    least_fill: &PosQ,
     limit: &Q,
     max_fill_price: &Opt<Q>,
     is_short_liability: bool,
@@ -562,17 +568,23 @@ pub fn linear_order_bounds(
     if !qty.is_positive() || !limit.is_positive() || schedules.is_empty() {
         return Opt::None;
     }
-    let mut worst_fee = Opt::Some { value: Q::zero() };
-    let mut i: usize = 0;
-    while i < schedules.len() {
-        let f = spot_schedule_fee(&schedules[i], side, qty, limit, max_fill_price);
-        worst_fee = merge_debit(worst_fee, f, i == 0);
-        i += 1;
-    }
-    let fee = match worst_fee {
+    let n_fills = match least_fills(qty, least_fill) {
         Opt::None => return Opt::None,
         Opt::Some { value } => value,
     };
+    let atomic_qty = least_fill.to_q();
+    let mut worst_fee_one = Opt::Some { value: Q::zero() };
+    let mut i: usize = 0;
+    while i < schedules.len() {
+        let f = spot_schedule_fee(&schedules[i], side, &atomic_qty, limit, max_fill_price);
+        worst_fee_one = merge_debit(worst_fee_one, f, i == 0);
+        i += 1;
+    }
+    let fee_one = match worst_fee_one {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let fee = n_fills.mul(&fee_one);
     let notional = qty.mul(limit);
     match side {
         Side::Buy => {
@@ -617,27 +629,44 @@ pub fn linear_order_bounds(
 }
 
 /// Exact worst-case cash debit and worst-case loss for a quote-denominated spot buy order
-/// (`quote_size > 0`) strictly inside `#![no_std]` `exact::funding`.
+/// (`quote_size > 0`) across ALL multi-fill partitions on `least_quote_fill`, strictly inside
+/// `#![no_std]` `exact::funding`.
 pub fn quote_buy_order_bounds(
     quote_size: &Q,
+    least_quote_fill: &PosQ,
     schedules: &[FeeSchedule],
     grid: &PosQ,
 ) -> Opt<OrderBounds> {
     if !quote_size.is_positive() || schedules.is_empty() {
         return Opt::None;
     }
-    linear_order_bounds(
-        Side::Buy,
-        &Q::one(),
-        quote_size,
-        &Opt::Some {
-            value: quote_size.clone(),
+    let n_fills = match least_fills(quote_size, least_quote_fill) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let one_quote = least_quote_fill.to_q();
+    let max_px = Opt::Some {
+        value: one_quote.clone(),
+    };
+    let mut worst_fee_one = Opt::Some { value: Q::zero() };
+    let mut i: usize = 0;
+    while i < schedules.len() {
+        let f = spot_schedule_fee(&schedules[i], Side::Buy, &Q::one(), &one_quote, &max_px);
+        worst_fee_one = merge_debit(worst_fee_one, f, i == 0);
+        i += 1;
+    }
+    let fee_one = match worst_fee_one {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let total_fee = n_fills.mul(&fee_one);
+    let debit = Rounding::Up.apply(grid, &quote_size.add(&total_fee));
+    Opt::Some {
+        value: OrderBounds {
+            worst_debit: debit.clone(),
+            worst_loss: debit,
         },
-        false,
-        &Opt::None,
-        schedules,
-        grid,
-    )
+    }
 }
 
 fn half_quantum(quantum: &PosQ) -> Q {
@@ -656,13 +685,28 @@ fn cumulative_rounding_slack(rounding: Rounding, quantum: &PosQ) -> Q {
     }
 }
 
+fn cumulative_order_slack(
+    all_on_grid: bool,
+    n_fills: &Q,
+    rounding: Rounding,
+    quantum: &PosQ,
+    grid: &PosQ,
+) -> Q {
+    let base = cumulative_rounding_slack(rounding, quantum);
+    if all_on_grid {
+        base
+    } else {
+        base.add(&n_fills.mul(&grid.to_q()))
+    }
+}
+
 fn accumulator_slack(
-    step_on_prec: bool,
+    step_and_payout_on_prec: bool,
     n_fills: &Q,
     trade_quantum: &PosQ,
     balance_precision: &PosQ,
 ) -> Q {
-    if step_on_prec {
+    if step_and_payout_on_prec {
         n_fills
             .mul(&trade_quantum.to_q())
             .add(&balance_precision.to_q())
@@ -699,7 +743,19 @@ fn schedule_order_debit(
                 Opt::None => Opt::None,
                 Opt::Some { value: raw } => {
                     let principal = order.quantity.mul(unit_outlay);
-                    let slack = cumulative_rounding_slack(*rounding, quantum);
+                    let step = order.least_fill.to_q().mul(&order.price_tick.to_q());
+                    let step_on_grid = on_whole(step.over(Sign::Pos, grid).floored().part);
+                    let payout_step = order.least_fill.to_q().mul(full_payout);
+                    let payout_on_grid = on_whole(payout_step.over(Sign::Pos, grid).floored().part);
+                    let quantum_on_grid =
+                        on_whole(quantum.to_q().over(Sign::Pos, grid).floored().part);
+                    let slack = cumulative_order_slack(
+                        both(both(step_on_grid, payout_on_grid), quantum_on_grid),
+                        n_fills,
+                        *rounding,
+                        quantum,
+                        grid,
+                    );
                     Opt::Some {
                         value: Rounding::Up.apply(grid, &principal.add(&raw).add(&slack)),
                     }
@@ -718,7 +774,16 @@ fn schedule_order_debit(
                 let step_on_prec = on_whole(
                     step.over(Sign::Pos, balance_precision).floored().part,
                 );
-                let slack = accumulator_slack(step_on_prec, n_fills, trade_quantum, balance_precision);
+                let payout_step = order.least_fill.to_q().mul(full_payout);
+                let payout_on_prec = on_whole(
+                    payout_step.over(Sign::Pos, balance_precision).floored().part,
+                );
+                let slack = accumulator_slack(
+                    both(step_on_prec, payout_on_prec),
+                    n_fills,
+                    trade_quantum,
+                    balance_precision,
+                );
                 Opt::Some {
                     value: Rounding::Up.apply(grid, &principal.add(&raw).add(&slack)),
                 }

@@ -684,9 +684,21 @@ pub fn build_and_verify_funding_witness(
                     rounding: Rounding::Up,
                     quantum: fine_grid.clone(),
                 };
+                let qty_pos = match qty {
+                    Q::Of {
+                        sign: Sign::Pos,
+                        size,
+                    } => size.clone(),
+                    Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                        return Err(ProposerError::Rejected(
+                            exact::certificate::RejectReason::NegativeQuantity,
+                        ));
+                    }
+                };
                 match linear_order_bounds(
                     Side::Buy,
                     qty,
+                    &qty_pos,
                     limit_px,
                     &Opt::None,
                     false,

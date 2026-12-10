@@ -12,15 +12,18 @@
 use crate::num::Q;
 use crate::opt::Opt;
 
-/// What an interest's fills say of the venue's statement of its filled quantity.
+/// Positive MECE verdict comparing an interest's recorded fills against the venue's statement of
+/// its cumulative filled quantity (zero pipeline-ignorance `Unshown` resting state).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Cumulative {
-    /// The quantity the venue states filled is the sum of the interest's fills.
+    /// Terminal order whose venue-stated filled quantity equals the exact sum of its fills.
     Agrees { filled: Q, fills: usize },
-    /// It is not: the venue states `stated`, and the interest's fills sum to `summed`.
+    /// Terminal order whose venue-stated filled quantity disagrees with the sum of its fills.
     Differs { stated: Q, summed: Q, fills: usize },
-    /// The law shows nothing: the state is not terminal, or it states no filled quantity.
-    Unshown,
+    /// Genuine world state: order is still open (non-terminal), so additional fills may arrive.
+    OrderOpen { summed: Q, fills: usize },
+    /// Acquisition/protocol defect: terminal order omitted its venue-stated filled quantity.
+    MissingStatedFilled { summed: Q, fills: usize },
 }
 
 /// The sum of quantities.
@@ -32,15 +35,6 @@ fn summed(quantities: &[Q]) -> Q {
         i += 1;
     }
     total
-}
-
-/// The verdict where the state is terminal, and nothing shown where it is not.
-fn when_terminal(terminal: bool, verdict: Cumulative) -> Cumulative {
-    if terminal {
-        verdict
-    } else {
-        Cumulative::Unshown
-    }
 }
 
 /// A stated filled quantity against the sum of the fills.
@@ -66,9 +60,18 @@ fn compared(stated: &Q, total: Q, fills: usize) -> Cumulative {
 pub fn cumulative(stated: &Opt<Q>, terminal: bool, fills: &[Q]) -> Cumulative {
     let total = summed(fills);
     let count = fills.len();
+    if !terminal {
+        return Cumulative::OrderOpen {
+            summed: total,
+            fills: count,
+        };
+    }
     match stated {
-        Opt::None => Cumulative::Unshown,
-        Opt::Some { value } => when_terminal(terminal, compared(value, total, count)),
+        Opt::None => Cumulative::MissingStatedFilled {
+            summed: total,
+            fills: count,
+        },
+        Opt::Some { value } => compared(value, total, count),
     }
 }
 
@@ -117,23 +120,32 @@ mod tests {
         );
     }
 
-    /// A resting order: fills may follow the statement, so nothing is shown.
+    /// A resting order: genuine world state `OrderOpen` (fills may still arrive).
     #[test]
-    fn a_state_not_terminal_shows_nothing() {
+    fn a_state_not_terminal_reports_order_open() {
         let fills = vec![Q::from_u64(10)];
         let got = cumulative(&some(hundredths(1037)), false, &fills);
         assert!(
-            got == Cumulative::Unshown,
-            "a resting order's fills may follow"
+            got == Cumulative::OrderOpen {
+                summed: Q::from_u64(10),
+                fills: 1
+            },
+            "a resting order is an explicit OrderOpen world state"
         );
     }
 
-    /// A statement that says no filled quantity: nothing to compare.
+    /// A terminal statement omitting filled quantity is an explicit missing-data defect.
     #[test]
-    fn a_state_stating_no_filled_quantity_shows_nothing() {
+    fn a_terminal_state_stating_no_filled_quantity_reports_missing_stated_filled() {
         let fills = vec![Q::from_u64(10)];
         let got = cumulative(&Opt::None, true, &fills);
-        assert!(got == Cumulative::Unshown, "unsaid is not zero");
+        assert!(
+            got == Cumulative::MissingStatedFilled {
+                summed: Q::from_u64(10),
+                fills: 1
+            },
+            "unsaid on terminal order is MissingStatedFilled, never zero or Unshown"
+        );
     }
 
     /// An order canceled with nothing filled: zero stated, no fills.

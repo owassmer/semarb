@@ -745,10 +745,22 @@ fn evaluate_scope(
                     } else {
                         Opt::None
                     };
+                    let cs_pos = match &leg.terms.contract_size {
+                        Q::Of {
+                            sign: Sign::Pos,
+                            size,
+                        } => size,
+                        Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                            grid_ok = false;
+                            break;
+                        }
+                    };
                     let effective_qty = qty.mul(&leg.terms.contract_size);
+                    let effective_least_fill = leg.terms.least_fill.times(cs_pos);
                     match linear_order_bounds(
                         side,
                         &effective_qty,
+                        &effective_least_fill,
                         &worst_px,
                         &max_fill_px,
                         false,

@@ -2224,6 +2224,15 @@ fn cmd_gate_inner(
     })?;
 
     verify_checked_acceptance_targets_ran(&roadmap_lock_json, &workspace_test_stdout)?;
+    if !workspace_test_stdout
+        .lines()
+        .any(|line| line.trim() == "test live_vs_replay_equivalence_on_real_four_venue_tapes ... ok")
+    {
+        return Err(
+            "Foundation 0/A gate failed: `live_vs_replay_equivalence_on_real_four_venue_tapes` did not pass in workspace test run"
+                .to_owned(),
+        );
+    }
 
     // If `F1` is checked in ROADMAP.md, execute AcceptanceF1.lean explicitly.
     if let Some(ids) = roadmap_lock_json["checked_ids"].as_array() {
@@ -2279,6 +2288,7 @@ fn cmd_gate_inner(
         "no_os_build": no_os_json,
         "crate_graph": crate_graph_json,
         "controls": controls_json,
+        "live_vs_replay_equivalence": "verified (kalshi, polymarket-us, coinbase, ibkr)",
         "release_binaries": {
             "capture_sha256": capture_sha256,
             "desk_sha256": desk_sha256

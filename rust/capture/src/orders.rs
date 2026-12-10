@@ -32,7 +32,7 @@ use exact::funding::{
 };
 use exact::instant::UtcInstant;
 use exact::name::{Asset, Scoped};
-use exact::num::{Cmp, Q};
+use exact::num::{Cmp, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::Side;
 use intake::Fold;
@@ -190,7 +190,12 @@ pub fn recompute_wire_order_bounds_at(
             if !matches!(wire.side, Side::Buy) {
                 return Err("invalid_order_body_bounds");
             }
-            match quote_buy_order_bounds(&quote_size, &[terms.taker_fee], &terms.balance_grid) {
+            match quote_buy_order_bounds(
+                &quote_size,
+                &terms.balance_grid,
+                &[terms.taker_fee],
+                &terms.balance_grid,
+            ) {
                 Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
                 Opt::None => Err("invalid_order_body_bounds"),
             }
@@ -221,7 +226,17 @@ pub fn recompute_wire_order_bounds_at(
                 if terms.short_unbounded && matches!(wire.side, Side::Sell) {
                     return Err("unbounded_short_derivative");
                 }
+                let cs_pos = match &terms.contract_size {
+                    Q::Of {
+                        sign: Sign::Pos,
+                        size,
+                    } => size,
+                    Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                        return Err("invalid_order_body_bounds");
+                    }
+                };
                 let effective_qty = qty.mul(&terms.contract_size);
+                let effective_least_fill = terms.least_fill.times(cs_pos);
                 let max_px = match max_fill_price {
                     Some(value) => Opt::Some { value },
                     None => Opt::None,
@@ -229,6 +244,7 @@ pub fn recompute_wire_order_bounds_at(
                 match linear_order_bounds(
                     wire.side,
                     &effective_qty,
+                    &effective_least_fill,
                     &limit_price,
                     &max_px,
                     false,

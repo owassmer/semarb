@@ -10,7 +10,8 @@
 
 use alloc::vec::Vec;
 
-use crate::fees::{worst_fill_fee, FeeSchedule};
+use crate::amount::Rounding;
+use crate::fees::{fill_fee, raw_quadratic_fee, FeeSchedule};
 use crate::num::{Cmp, Part, PosQ, Sign, Q};
 use crate::opt::Opt;
 
@@ -1297,13 +1298,294 @@ pub fn check_executable_grid(
     check_fills_grid_loop(books, fills, least_fills, price_ticks)
 }
 
-fn check_one_fill_fee(
+fn cert_half_quantum(quantum: &PosQ) -> Q {
+    let two = Q::from_u64(2);
+    match two {
+        Q::Zero => Q::zero(),
+        Q::Of { sign: _, size } => quantum.to_q().over(Sign::Pos, &size),
+    }
+}
+
+fn cert_cumulative_slack(rounding: Rounding, quantum: &PosQ) -> Q {
+    match rounding {
+        Rounding::HalfEven | Rounding::HalfUp => cert_half_quantum(quantum),
+        Rounding::Up => quantum.to_q(),
+        Rounding::Down => Q::zero(),
+    }
+}
+
+fn add_opt_q(acc: Opt<Q>, delta: Opt<Q>) -> Opt<Q> {
+    match acc {
+        Opt::None => Opt::None,
+        Opt::Some { value: cur } => match delta {
+            Opt::None => Opt::None,
+            Opt::Some { value: d } => Opt::Some { value: cur.add(&d) },
+        },
+    }
+}
+
+fn max_opt_q(acc: Opt<Q>, next: Opt<Q>, first: bool) -> Opt<Q> {
+    match next {
+        Opt::None => Opt::None,
+        Opt::Some { value: v } => {
+            if first {
+                Opt::Some { value: v }
+            } else {
+                match acc {
+                    Opt::None => Opt::None,
+                    Opt::Some { value: cur } => {
+                        if lt_q(&cur, &v) {
+                            Opt::Some { value: v }
+                        } else {
+                            Opt::Some { value: cur }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fill_raw_quad_scaled(
+    books: &[CertInstrumentBook],
+    f: &CertFill,
+    rate: &Q,
+    keep: &Q,
+    full_payout: &Q,
+) -> Opt<Q> {
+    match fill_level_price(books, f) {
+        Opt::None => Opt::None,
+        Opt::Some { value: px } => match raw_quadratic_fee(rate, &f.qty, &px, full_payout) {
+            Opt::None => Opt::None,
+            Opt::Some { value: raw } => Opt::Some {
+                value: raw.mul(keep),
+            },
+        },
+    }
+}
+
+fn fill_per_fill_fee_opt(
+    books: &[CertInstrumentBook],
+    f: &CertFill,
+    sched: &FeeSchedule,
+    full_payout: &Q,
+) -> Opt<Q> {
+    match fill_level_price(books, f) {
+        Opt::None => Opt::None,
+        Opt::Some { value: px } => fill_fee(sched, &f.qty, &px, full_payout),
+    }
+}
+
+fn fill_matches_side(f: &CertFill, inst_idx: usize, is_buy: bool) -> bool {
+    if f.instrument == inst_idx && f.is_buy == is_buy {
+        f.qty.is_positive()
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_quad_raw(
+    acc: Opt<Q>,
+    books: &[CertInstrumentBook],
+    f: &CertFill,
+    inst_idx: usize,
+    is_buy: bool,
+    rate: &Q,
+    keep: &Q,
+    full_payout: &Q,
+) -> Opt<Q> {
+    if fill_matches_side(f, inst_idx, is_buy) {
+        let term = fill_raw_quad_scaled(books, f, rate, keep, full_payout);
+        add_opt_q(acc, term)
+    } else {
+        acc
+    }
+}
+
+fn step_per_fill_req(
+    acc: Opt<Q>,
+    books: &[CertInstrumentBook],
+    f: &CertFill,
+    inst_idx: usize,
+    is_buy: bool,
+    sched: &FeeSchedule,
+    full_payout: &Q,
+) -> Opt<Q> {
+    if fill_matches_side(f, inst_idx, is_buy) {
+        let req = fill_per_fill_fee_opt(books, f, sched, full_payout);
+        add_opt_q(acc, req)
+    } else {
+        acc
+    }
+}
+
+struct QuadAcc {
+    raw_sum: Opt<Q>,
+    count: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_quad_acc(
+    acc: QuadAcc,
+    books: &[CertInstrumentBook],
+    f: &CertFill,
+    inst_idx: usize,
+    is_buy: bool,
+    rate: &Q,
+    keep: &Q,
+    full_payout: &Q,
+) -> QuadAcc {
+    if fill_matches_side(f, inst_idx, is_buy) {
+        let term = fill_raw_quad_scaled(books, f, rate, keep, full_payout);
+        QuadAcc {
+            raw_sum: add_opt_q(acc.raw_sum, term),
+            count: acc.count + 1,
+        }
+    } else {
+        acc
+    }
+}
+
+struct BookedAcc {
+    has_fill: bool,
+    first_fi: usize,
+    booked_var: Opt<Q>,
+}
+
+fn step_booked_acc(
+    acc: BookedAcc,
     books: &[CertInstrumentBook],
     f: &CertFill,
     fi: usize,
-    full_payouts: &[Q],
-    schedules: &[Vec<FeeSchedule>],
-) -> Verdict<bool> {
+    inst_idx: usize,
+    is_buy: bool,
+) -> BookedAcc {
+    if fill_matches_side(f, inst_idx, is_buy) {
+        let term = match fill_level_fee_per_ct(books, f) {
+            Opt::Some { value: per_ct } => Opt::Some {
+                value: f.qty.mul(&per_ct),
+            },
+            Opt::None => Opt::None,
+        };
+        let next_first = if acc.has_fill { acc.first_fi } else { fi };
+        BookedAcc {
+            has_fill: true,
+            first_fi: next_first,
+            booked_var: add_opt_q(acc.booked_var, term),
+        }
+    } else {
+        acc
+    }
+}
+
+/// Required total fee across all positive fills on `(inst_idx, is_buy)` under one `FeeSchedule`:
+/// - Per-order schedules (`FlatTicket`, `QuadraticCumulative`, `QuadraticAccumulator`) apply their
+///   order-level ticket/rounding slack ONCE across the order-side's fills (with per-fill
+///   `trade_quantum` summed across fills on `QuadraticAccumulator`).
+/// - Per-fill schedules (`PerContract`, `Notional`, `Quadratic`, `MinTicket*`, `TieredNotional`,
+///   `CarryFinancing`) sum `fill_fee` across every positive fill on `(inst_idx, is_buy)`.
+fn required_instrument_side_fee_for_schedule(
+    books: &[CertInstrumentBook],
+    fills: &[CertFill],
+    inst_idx: usize,
+    is_buy: bool,
+    full_payout: &Q,
+    sched: &FeeSchedule,
+) -> Opt<Q> {
+    match sched {
+        FeeSchedule::FlatTicket { fee } => {
+            if fee.is_negative() {
+                Opt::None
+            } else {
+                Opt::Some { value: fee.clone() }
+            }
+        }
+        FeeSchedule::QuadraticCumulative {
+            rate,
+            rounding,
+            quantum,
+            rebate_rate,
+        } => {
+            if rebate_rate.is_negative() || !le_q(rebate_rate, &Q::one()) {
+                return Opt::None;
+            }
+            let keep = Q::one().sub(rebate_rate);
+            let mut raw_sum = Opt::Some { value: Q::zero() };
+            let mut fi: usize = 0;
+            while fi < fills.len() {
+                raw_sum = step_quad_raw(
+                    raw_sum,
+                    books,
+                    &fills[fi],
+                    inst_idx,
+                    is_buy,
+                    rate,
+                    &keep,
+                    full_payout,
+                );
+                fi += 1;
+            }
+            let slack = cert_cumulative_slack(*rounding, quantum);
+            add_opt_q(raw_sum, Opt::Some { value: slack })
+        }
+        FeeSchedule::QuadraticAccumulator {
+            rate,
+            trade_quantum,
+            balance_precision,
+        } => {
+            let one = Q::one();
+            let mut acc = QuadAcc {
+                raw_sum: Opt::Some { value: Q::zero() },
+                count: 0,
+            };
+            let mut fi: usize = 0;
+            while fi < fills.len() {
+                acc = step_quad_acc(
+                    acc,
+                    books,
+                    &fills[fi],
+                    inst_idx,
+                    is_buy,
+                    rate,
+                    &one,
+                    full_payout,
+                );
+                fi += 1;
+            }
+            let extra = Q::from_u64(acc.count)
+                .mul(&trade_quantum.to_q())
+                .add(&balance_precision.to_q());
+            add_opt_q(acc.raw_sum, Opt::Some { value: extra })
+        }
+        FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::Quadratic { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. } => {
+            let mut sum_req = Opt::Some { value: Q::zero() };
+            let mut fi: usize = 0;
+            while fi < fills.len() {
+                sum_req = step_per_fill_req(
+                    sum_req,
+                    books,
+                    &fills[fi],
+                    inst_idx,
+                    is_buy,
+                    sched,
+                    full_payout,
+                );
+                fi += 1;
+            }
+            sum_req
+        }
+    }
+}
+
+fn check_one_fill_valid_for_fees(books: &[CertInstrumentBook], f: &CertFill) -> Verdict<bool> {
     if f.instrument >= books.len() {
         return Verdict::Rejected {
             reason: RejectReason::InvalidIndex,
@@ -1314,62 +1596,31 @@ fn check_one_fill_fee(
             reason: RejectReason::NegativeQuantity,
         };
     }
-    if !f.qty.is_positive() {
-        return Verdict::Established { checked: true };
-    }
-    let px = match fill_level_price(books, f) {
-        Opt::Some { value } => value,
-        Opt::None => {
-            return Verdict::Rejected {
-                reason: RejectReason::InvalidIndex,
-            };
+    if f.qty.is_positive() {
+        match fill_level_price(books, f) {
+            Opt::Some { .. } => {}
+            Opt::None => {
+                return Verdict::Rejected {
+                    reason: RejectReason::InvalidIndex,
+                };
+            }
         }
-    };
-    let per_ct = match fill_level_fee_per_ct(books, f) {
-        Opt::Some { value } => value,
-        Opt::None => {
-            return Verdict::Rejected {
-                reason: RejectReason::InvalidIndex,
-            };
+        match fill_level_fee_per_ct(books, f) {
+            Opt::Some { .. } => {}
+            Opt::None => {
+                return Verdict::Rejected {
+                    reason: RejectReason::InvalidIndex,
+                };
+            }
         }
-    };
-    let req = match worst_fill_fee(
-        &schedules[f.instrument],
-        &f.qty,
-        &px,
-        &full_payouts[f.instrument],
-    ) {
-        Opt::Some { value } => value,
-        Opt::None => {
-            return Verdict::Rejected {
-                reason: RejectReason::InvalidFeeSchedule,
-            };
-        }
-    };
-    let booked = f
-        .qty
-        .mul(&per_ct)
-        .add(&books[f.instrument].flat_ticket_fee);
-    if lt_q(&booked, &req) {
-        return Verdict::Refuted {
-            kind: WitnessKind::FeeUnderstated,
-            loc: idx_loc(fi),
-            violation: req.sub(&booked),
-        };
     }
     Verdict::Established { checked: true }
 }
 
-fn check_fills_fee_loop(
-    books: &[CertInstrumentBook],
-    fills: &[CertFill],
-    full_payouts: &[Q],
-    schedules: &[Vec<FeeSchedule>],
-) -> Verdict<bool> {
+fn validate_fills_for_fees(books: &[CertInstrumentBook], fills: &[CertFill]) -> Verdict<bool> {
     let mut fi: usize = 0;
     while fi < fills.len() {
-        let v = check_one_fill_fee(books, &fills[fi], fi, full_payouts, schedules);
-        match v {
+        match check_one_fill_valid_for_fees(books, &fills[fi]) {
             Verdict::Established { .. } => {
                 fi += 1;
             }
@@ -1390,8 +1641,151 @@ fn check_fills_fee_loop(
     Verdict::Established { checked: true }
 }
 
-/// Independently verify every fill's booked fee (`qty * max_fee_per_ct + flat_ticket_fee`)
-/// directly against declarative `#![no_std]` `FeeSchedule`s (`exact::fees::worst_fill_fee`).
+fn check_one_instrument_side_fees(
+    books: &[CertInstrumentBook],
+    fills: &[CertFill],
+    inst_idx: usize,
+    is_buy: bool,
+    full_payout: &Q,
+    inst_schedules: &[FeeSchedule],
+) -> Verdict<bool> {
+    if books[inst_idx].flat_ticket_fee.is_negative() {
+        return Verdict::Rejected {
+            reason: RejectReason::NegativeQuantity,
+        };
+    }
+    let mut acc = BookedAcc {
+        has_fill: false,
+        first_fi: 0,
+        booked_var: Opt::Some { value: Q::zero() },
+    };
+    let mut fi: usize = 0;
+    while fi < fills.len() {
+        acc = step_booked_acc(acc, books, &fills[fi], fi, inst_idx, is_buy);
+        fi += 1;
+    }
+    if !acc.has_fill {
+        return Verdict::Established { checked: true };
+    }
+    if inst_schedules.is_empty() {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidFeeSchedule,
+        };
+    }
+    let booked_v = match acc.booked_var {
+        Opt::Some { value } => value,
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::InvalidIndex,
+            };
+        }
+    };
+    let first_fi = acc.first_fi;
+    // `books[inst_idx].flat_ticket_fee` is charged AT MOST ONCE per active `(instrument, is_buy)`
+    // across all fills on that side (matching `check_tier1_bracket`'s exact execution cost; never
+    // reused across multiple fills on the same side!).
+    let total_booked = booked_v.add(&books[inst_idx].flat_ticket_fee);
+    let mut worst_req_opt = Opt::Some { value: Q::zero() };
+    let mut si: usize = 0;
+    while si < inst_schedules.len() {
+        let req = required_instrument_side_fee_for_schedule(
+            books,
+            fills,
+            inst_idx,
+            is_buy,
+            full_payout,
+            &inst_schedules[si],
+        );
+        worst_req_opt = max_opt_q(worst_req_opt, req, si == 0);
+        si += 1;
+    }
+    let worst_req = match worst_req_opt {
+        Opt::Some { value } => value,
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::InvalidFeeSchedule,
+            };
+        }
+    };
+    if lt_q(&total_booked, &worst_req) {
+        return Verdict::Refuted {
+            kind: WitnessKind::FeeUnderstated,
+            loc: idx_loc(first_fi),
+            violation: worst_req.sub(&total_booked),
+        };
+    }
+    Verdict::Established { checked: true }
+}
+
+fn check_one_instrument_fees(
+    books: &[CertInstrumentBook],
+    fills: &[CertFill],
+    inst_idx: usize,
+    full_payout: &Q,
+    inst_schedules: &[FeeSchedule],
+) -> Verdict<bool> {
+    match check_one_instrument_side_fees(books, fills, inst_idx, true, full_payout, inst_schedules)
+    {
+        Verdict::Established { .. } => check_one_instrument_side_fees(
+            books,
+            fills,
+            inst_idx,
+            false,
+            full_payout,
+            inst_schedules,
+        ),
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        },
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+    }
+}
+
+fn check_instruments_fee_loop(
+    books: &[CertInstrumentBook],
+    fills: &[CertFill],
+    full_payouts: &[Q],
+    schedules: &[Vec<FeeSchedule>],
+) -> Verdict<bool> {
+    let mut inst_idx: usize = 0;
+    while inst_idx < books.len() {
+        match check_one_instrument_fees(
+            books,
+            fills,
+            inst_idx,
+            &full_payouts[inst_idx],
+            &schedules[inst_idx],
+        ) {
+            Verdict::Established { .. } => {
+                inst_idx += 1;
+            }
+            Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            } => {
+                return Verdict::Refuted {
+                    kind,
+                    loc,
+                    violation,
+                };
+            }
+            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        }
+    }
+    Verdict::Established { checked: true }
+}
+
+/// Independently verify booked fees per active `(instrument, side)` (`sum_{fills on (k, side)}
+/// qty * fee_per_ct + flat_ticket_fee`, crediting `flat_ticket_fee` AT MOST ONCE per active
+/// `(instrument, side)` matching `check_tier1_bracket`) directly against declarative `#![no_std]`
+/// `FeeSchedule`s across both per-fill and order-level laws.
 pub fn check_fills_against_fee_schedules(
     books: &[CertInstrumentBook],
     fills: &[CertFill],
@@ -1404,7 +1798,21 @@ pub fn check_fills_against_fee_schedules(
             reason: RejectReason::DimensionMismatch,
         };
     }
-    check_fills_fee_loop(books, fills, full_payouts, schedules)
+    match validate_fills_for_fees(books, fills) {
+        Verdict::Established { .. } => {
+            check_instruments_fee_loop(books, fills, full_payouts, schedules)
+        }
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        },
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+    }
 }
 
 // =================================================================================================

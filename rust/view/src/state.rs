@@ -357,10 +357,9 @@ impl AccountLedger {
     }
 
     /// Exact cumulative fill-quantity consistency check for one order via `exact::cumulative`.
-    pub fn check_order_cumulative(&self, order_id: &str) -> Cumulative {
-        let Some(order) = self.orders.get(order_id) else {
-            return Cumulative::Unshown;
-        };
+    /// Returns `None` when `order_id` is absent from this account's order table.
+    pub fn check_order_cumulative(&self, order_id: &str) -> Option<Cumulative> {
+        let order = self.orders.get(order_id)?;
         let fill_qtys: Vec<Q> = self
             .fills
             .values()
@@ -371,7 +370,7 @@ impl AccountLedger {
             Some(q) => Opt::Some { value: q.clone() },
             None => Opt::None,
         };
-        cumulative(&stated_filled, order.terminal, &fill_qtys)
+        Some(cumulative(&stated_filled, order.terminal, &fill_qtys))
     }
 }
 
@@ -1096,11 +1095,18 @@ impl View {
                             },
                         );
                         // Protect against terminal-before-fills out-of-order venue streams (e.g.
-                        // Kalshi): if a positive exchange fill arrives for an order whose reserve
-                        // was already released on a `terminal=true, filled=0` status, immediately
-                        // restore its `worst_loss` into `committed_filled_loss`.
+                        // Kalshi) WITHOUT prematurely releasing buying-power reserves on a
+                        // non-terminal partial fill!
+                        // - If the reserve was already released on a `terminal=true, filled=0`
+                        //   status, restore `worst_loss` immediately into `committed_filled_loss`.
+                        // - If the reserve is still open, stamp `terminal_filled_cut` ONLY if the
+                        //   order has ALREADY reached `terminal == true` (zero open quantity left).
                         if qty.is_positive() {
                             let okey = (origin.clone(), account.clone(), order_id.clone());
+                            let order_is_terminal = ledger
+                                .orders
+                                .get(order_id)
+                                .is_some_and(|o| o.terminal);
                             let cid = self.order_id_to_client.get(&okey).cloned().or_else(|| {
                                 ledger
                                     .orders
@@ -1111,7 +1117,7 @@ impl View {
                             if let Some(client_id) = cid {
                                 let rkey = (origin.clone(), account.clone(), client_id);
                                 if let Some(res) = self.open_reserves.get_mut(&rkey) {
-                                    if res.terminal_filled_cut.is_none() {
+                                    if order_is_terminal && res.terminal_filled_cut.is_none() {
                                         res.terminal_filled_cut = Some(cut);
                                     }
                                 } else if let Some(saved) =
@@ -3390,5 +3396,134 @@ mod tests {
             view.check_loss_room("kalshi", &usd(), &Q::from_u64(7))
                 == Some(LossRoom::Exceeded { over: Q::one() })
         );
+    }
+
+    #[test]
+    fn non_terminal_partial_fill_never_releases_buying_power_reserve_on_balance_read() {
+        let mut view = View::new();
+        let st = |c: u64| Stamp {
+            wall_ns: 1_796_880_000_000_000_000 + c * 1_000_000,
+            monotonic_ns: c * 1_000_000,
+        };
+        view.apply(
+            1,
+            st(1),
+            &Event::BalanceAttested {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(100)),
+                available: Some(Q::from_u64(100)),
+                hold: None,
+                net_liquidation: None,
+            },
+        );
+        // Submit 100-contract order reserving $50.
+        view.apply(
+            2,
+            st(2),
+            &Event::OrderSubmitted {
+                client_order_id: "cid-100".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(50),
+                worst_loss: Q::from_u64(50),
+            },
+        );
+        view.apply(
+            3,
+            st(3),
+            &Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX-PART"),
+                order_id: "ex-100".to_owned(),
+                client_order_id: "cid-100".to_owned(),
+                side: Side::Buy,
+                limit: Q::from_u64(1),
+                qty: Q::from_u64(100),
+                filled: Some(Q::zero()),
+                terminal: false,
+                status: "resting".to_owned(),
+            },
+        );
+        // 1 of 100 contracts fills while 99 remain resting!
+        view.apply(
+            4,
+            st(4),
+            &Event::Fill {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX-PART"),
+                order_id: "ex-100".to_owned(),
+                trade_id: "tr-1".to_owned(),
+                side: Side::Buy,
+                price: Q::from_u64(1),
+                qty: Q::from_u64(1),
+                fee: Q::zero(),
+            },
+        );
+        // Fresh balance read arrives AFTER the partial fill while order is still non-terminal:
+        // buying-power reserve MUST stay intact (99 contracts still open!).
+        view.apply(
+            5,
+            st(5),
+            &Event::BalanceAttested {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(99)),
+                available: Some(Q::from_u64(99)),
+                hold: None,
+                net_liquidation: None,
+            },
+        );
+        assert_eq!(
+            view.open_reserves().len(),
+            1,
+            "partial fill + balance read must NOT drop reserve while order is non-terminal"
+        );
+        assert!(
+            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(50))
+                == Funded::Short { by: Q::one() }
+        );
+        // Once the order reaches terminal=true AND a fresher BalanceAttested follows, the buying-
+        // power reserve exits `open_reserves` while worst_loss stays in `committed_filled_loss`.
+        view.apply(
+            6,
+            st(6),
+            &Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX-PART"),
+                order_id: "ex-100".to_owned(),
+                client_order_id: "cid-100".to_owned(),
+                side: Side::Buy,
+                limit: Q::from_u64(1),
+                qty: Q::from_u64(100),
+                filled: Some(Q::from_u64(1)),
+                terminal: true,
+                status: "canceled".to_owned(),
+            },
+        );
+        assert_eq!(view.open_reserves().len(), 1);
+        view.apply(
+            7,
+            st(7),
+            &Event::BalanceAttested {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(99)),
+                available: Some(Q::from_u64(99)),
+                hold: None,
+                net_liquidation: None,
+            },
+        );
+        assert_eq!(view.open_reserves().len(), 0);
     }
 }

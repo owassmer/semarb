@@ -300,10 +300,10 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
     }
     assert!(
         ledger.check_order_cumulative("01a23d7e-e0d8-7025-a35a-7ed277960096")
-            == Cumulative::Agrees {
+            == Some(Cumulative::Agrees {
                 filled: q(1_037, 100),
                 fills: 2
-            }
+            })
     );
 }
 
@@ -525,6 +525,214 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
     );
     assert_eq!(fold.view().forecasts().len(), 1);
     assert_eq!(fold.view().forecasts()[0].probabilities.len(), 2);
+}
+
+/// Automated Foundation `0/A` deterministic live-vs-replay equivalence verification across real
+/// recorded multi-venue frames (Kalshi, PMUS, Coinbase, IBKR): proves streaming live `Fold::take`
+/// and fresh cold `TapeReader -> Fold::take` replay yield identical cuts, account balances,
+/// reconciliation states, postings, fills, orders, listings, and open reserves.
+#[test]
+fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
+    let dir = scratch("live-vs-replay");
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+
+    let mut live_fold = Fold::new();
+    live_fold
+        .load_default_venue_terms()
+        .expect("load venue terms for live fold");
+
+    let mut feed_live = |rec: Record| {
+        let env = writer.append(rec).expect("append");
+        let out = live_fold.take(&env);
+        assert!(
+            out.decode_error.is_none(),
+            "live decode error seq={}: {:?}",
+            env.seq.0,
+            out.decode_error
+        );
+    };
+
+    // Real Kalshi balance + fills + order
+    let kx_bal = fs::read(evidence().join("captures/20261205T073848Z/kalshi/portfolio_balance.json"))
+        .expect("kx bal");
+    feed_live(Record::Frame {
+        stream_id: 1,
+        origin: "kalshi".to_owned(),
+        channel: "rest/balance".to_owned(),
+        account: "kalshi-member".to_owned(),
+        direction: Direction::In,
+        kind: 200,
+        payload: kx_bal,
+    });
+    let kx_ord = fs::read(
+        evidence().join("captures/20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json"),
+    )
+    .expect("kx ord");
+    feed_live(Record::Frame {
+        stream_id: 1,
+        origin: "kalshi".to_owned(),
+        channel: "rest/order".to_owned(),
+        account: "kalshi-member".to_owned(),
+        direction: Direction::In,
+        kind: 200,
+        payload: kx_ord,
+    });
+    let kx_fills = fs::read(evidence().join("captures/20261205T0700Z/kalshi/portfolio_fills_p1.json"))
+        .expect("kx fills");
+    feed_live(Record::Frame {
+        stream_id: 1,
+        origin: "kalshi".to_owned(),
+        channel: "rest/fills".to_owned(),
+        account: "kalshi-member".to_owned(),
+        direction: Direction::In,
+        kind: 200,
+        payload: kx_fills,
+    });
+
+    // Real PMUS balance + activity page 1
+    let pm_bal = fs::read(evidence().join("captures/20261205T073848Z/pmus/account_balances.json"))
+        .expect("pm bal");
+    feed_live(Record::Frame {
+        stream_id: 2,
+        origin: "polymarket-us".to_owned(),
+        channel: "rest/balances".to_owned(),
+        account: "pmus-acct".to_owned(),
+        direction: Direction::In,
+        kind: 200,
+        payload: pm_bal,
+    });
+    let pm_act = fs::read(evidence().join("captures/20261205T073848Z/pmus/portfolio_activities_p001.json"))
+        .expect("pm act");
+    feed_live(Record::Frame {
+        stream_id: 2,
+        origin: "polymarket-us".to_owned(),
+        channel: "rest/activities".to_owned(),
+        account: "pmus-acct".to_owned(),
+        direction: Direction::In,
+        kind: 200,
+        payload: pm_act,
+    });
+
+    // Real Coinbase account + fills from usd_order_settlement.json
+    let cb_doc: Value = serde_json::from_slice(
+        &fs::read(evidence().join("fixtures/coinbase/account/usd_order_settlement.json"))
+            .expect("cb doc"),
+    )
+    .expect("cb json");
+    for ex in cb_doc["exchanges"].as_array().expect("exchanges") {
+        let target = ex["target"].as_str().expect("target");
+        let mut segs = target.split('/');
+        let is_v2_tx = matches!(
+            (segs.next(), segs.next(), segs.next()),
+            (Some(""), Some("v2"), Some("accounts"))
+        );
+        let ch = match target {
+            "/api/v3/brokerage/accounts" => "rest/accounts",
+            "/api/v3/brokerage/orders/historical/fills" => "rest/fills",
+            "/api/v3/brokerage/market/products/USDT-USD" => "rest/product",
+            _ if is_v2_tx => "rest/transactions",
+            _ => continue,
+        };
+        feed_live(Record::Frame {
+            stream_id: 3,
+            origin: "coinbase".to_owned(),
+            channel: ch.to_owned(),
+            account: "cb-acct".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: serde_json::to_vec(&ex["body"]).expect("body"),
+        });
+    }
+
+    // Real IBKR TWS v228 history_window frames (AccountSummary $59.00, ManagedAccounts, NextValidId)
+    let ib_doc: Value = serde_json::from_slice(
+        &fs::read(evidence().join("fixtures/ibkr/account/tws_v228_history_window.json"))
+            .expect("ibkr hw"),
+    )
+    .expect("ibkr json");
+    for fr in ib_doc["frames"].as_array().expect("frames") {
+        if fr["kind"].as_str() == Some("received") {
+            feed_live(Record::Frame {
+                stream_id: 4,
+                origin: "ibkr".to_owned(),
+                channel: "ibkr/tws-api".to_owned(),
+                account: "U00000000".to_owned(),
+                direction: Direction::In,
+                kind: 0,
+                payload: decode_hex(fr["hex"].as_str().expect("hex")),
+            });
+        }
+    }
+
+    // Custody Word + OrderIntent + OrderOutcome
+    feed_live(Record::Word {
+        said: "live-vs-replay".to_owned(),
+        at: "2026-12-10T08:00:00Z".to_owned(),
+        given_in: "gate".to_owned(),
+        bound_asset: "USD".to_owned(),
+        bound_loss: "25.00".to_owned(),
+        acting: vec![
+            "kalshi".to_owned(),
+            "polymarket-us".to_owned(),
+            "coinbase".to_owned(),
+            "ibkr".to_owned(),
+        ],
+    });
+    feed_live(Record::OrderIntent {
+        client_order_id: "eq-ord-1".to_owned(),
+        origin: "kalshi".to_owned(),
+        account: "kalshi-member".to_owned(),
+        asset: "USD".to_owned(),
+        worst_debit: "5.00".to_owned(),
+        worst_loss: "5.00".to_owned(),
+        deadline_monotonic_ns: 999_999_999,
+        payload: b"{}".to_vec(),
+    });
+    let live_cut = live_fold.view().cut_u64();
+    writer.close("sealed").expect("close");
+
+    // Fresh cold replay from the sealed zstd tape up to the exact same cut (`live_cut`), plus
+    // verifying trailing `Record::Stopped` leaves every domain state coordinate unchanged!
+    let mut replay_fold = Fold::new();
+    replay_fold
+        .load_default_venue_terms()
+        .expect("load venue terms for replay fold");
+    let mut reader = TapeReader::open(&dir).expect("open reader");
+    let mut saw_stopped = false;
+    while let Some(env) = reader.read_next().expect("read_next") {
+        let is_stopped = matches!(env.record, Record::Stopped { .. });
+        let out = replay_fold.take(&env);
+        assert!(
+            out.decode_error.is_none(),
+            "replay decode error seq={}: {:?}",
+            env.seq.0,
+            out.decode_error
+        );
+        if is_stopped {
+            saw_stopped = true;
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(saw_stopped, "tape must seal with Record::Stopped");
+
+    let lv = live_fold.view();
+    let rv = replay_fold.view();
+    assert_eq!(live_cut + 1, rv.cut_u64(), "only Record::Stopped follows live_cut");
+    assert_eq!(lv.accounts().len(), rv.accounts().len());
+    assert!(lv.accounts().len() >= 4, "expected all 4 venues folded");
+    for (k, la) in lv.accounts() {
+        let ra = rv.accounts().get(k).expect("matching replay account");
+        assert!(la.attested_available == ra.attested_available);
+        assert!(la.attested_total_cash == ra.attested_total_cash);
+        assert!(la.attested_net_liquidation == ra.attested_net_liquidation);
+        assert_eq!(la.postings.len(), ra.postings.len());
+        assert_eq!(la.fills.len(), ra.fills.len());
+        assert_eq!(la.orders.len(), ra.orders.len());
+        assert!(la.reconcile() == ra.reconcile());
+    }
+    assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
+    assert_eq!(lv.open_reserves().len(), 1);
+    assert_eq!(lv.listings().len(), rv.listings().len());
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

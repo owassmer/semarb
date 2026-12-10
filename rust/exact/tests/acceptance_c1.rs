@@ -1181,6 +1181,7 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
         linear_order_bounds(
             Side::Sell,
             &Q::one(),
+            &PosQ::one(),
             &Q::from_u64(50_000),
             &Opt::Some { value: Q::from_u64(60_000) },
             true,
@@ -1189,14 +1190,82 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
             &grid,
         ) == Opt::None
     );
-    // Quote buy order bounds strictly inside `exact::funding::quote_buy_order_bounds`!
+    // Multi-fill partition soundness on `linear_order_bounds`: 10 shares with least_fill=1 under
+    // $0.005/sh (min $1.00/fill) reserves $10.00 of fees (10 separate 1-share fills), not $1.00!
+    let min_tkt = FeeSchedule::MinTicketPerContract {
+        rate: q_pos(5, 1_000),
+        min_fee: Q::one(),
+        rounding: Rounding::Up,
+        quantum: unit_q(100),
+    };
     assert!(matches!(
-        quote_buy_order_bounds(&Q::from_u64(100), &[FeeSchedule::Notional {
+        linear_order_bounds(
+            Side::Buy,
+            &Q::from_u64(10),
+            &PosQ::one(),
+            &Q::from_u64(100),
+            &Opt::None,
+            false,
+            &Opt::None,
+            std::slice::from_ref(&min_tkt),
+            &grid,
+        ),
+        Opt::Some { value } if value.worst_debit == Q::from_u64(1_010)
+    ));
+    // Quote buy order bounds strictly inside `exact::funding::quote_buy_order_bounds` covering
+    // multi-fill partitions on `least_quote_fill`!
+    assert!(matches!(
+        quote_buy_order_bounds(&Q::from_u64(100), &PosQ::one(), &[FeeSchedule::Notional {
             rate: q_pos(12, 1_000),
             rounding: Rounding::Up,
             quantum: unit_q(100),
         }], &grid),
-        Opt::Some { value } if value.worst_debit == q_pos(1012, 10)
+        Opt::Some { value } if value.worst_debit == Q::from_u64(102)
+    ));
+    // Adversarial control on `check_fills_against_fee_schedules`: 2 fills on the same instrument
+    // under per-fill $1.00 MinTicketPerContract MUST NOT reuse a single $1.00 `flat_ticket_fee`!
+    let two_lvl_book = CertInstrumentBook {
+        asks: vec![
+            CertBookLevel {
+                price: Q::from_u64(10),
+                qty: Q::from_u64(5),
+                max_fee_per_ct: Q::zero(),
+            },
+            CertBookLevel {
+                price: Q::from_u64(11),
+                qty: Q::from_u64(5),
+                max_fee_per_ct: Q::zero(),
+            },
+        ],
+        bids: vec![],
+        flat_ticket_fee: Q::one(),
+    };
+    let two_fills = vec![
+        CertFill {
+            instrument: 0,
+            is_buy: true,
+            level_index: 0,
+            qty: Q::one(),
+        },
+        CertFill {
+            instrument: 0,
+            is_buy: true,
+            level_index: 1,
+            qty: Q::one(),
+        },
+    ];
+    assert!(matches!(
+        check_fills_against_fee_schedules(
+            &[two_lvl_book],
+            &two_fills,
+            &[Q::from_u64(100)],
+            &[vec![min_tkt]],
+        ),
+        Verdict::Refuted {
+            kind: WitnessKind::FeeUnderstated,
+            violation,
+            ..
+        } if violation == Q::one()
     ));
     // Positive `Funded::Invalid` and `LossRoom::Invalid` (zero `Unshown`!):
     assert!(
