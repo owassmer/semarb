@@ -143,12 +143,21 @@ mod tests {
         let evs = decode_frame("kalshi", "ws/v2", "", 1, ev_frame).expect("event_lifecycle");
         assert!(matches!(evs.as_slice(), [Event::AgreementTerms { .. }]));
 
-        // milestone_updated decodes microsecond timestamp + category
-        let ms_frame = br#"{"type":"milestone_updated","sid":5,"seq":11,"msg":{"milestone_id":"m-1","last_updated_ts_us":1796140552100001,"milestone":{"category":"Sports"}}}"#;
+        // milestone_updated with real measured score emits StreamTick with true score (never ts!),
+        // and pure status milestone emits LifecycleSignal.
+        let ms_score_frame = br#"{"type":"milestone_updated","sid":5,"seq":11,"msg":{"milestone_id":"m-1","last_updated_ts_us":1796140552100001,"milestone":{"category":"Sports","details":{"home_score":24}}}}"#;
+        let ms_score =
+            decode_frame("kalshi", "ws/v2", "", 1, ms_score_frame).expect("milestone score");
+        assert!(matches!(
+            ms_score.as_slice(),
+            [Event::StreamTick { stream_label, value, valid_at: Some(_), .. }]
+            if stream_label == "Sports" && *value == q("24")
+        ));
+        let ms_frame = br#"{"type":"milestone_updated","sid":5,"seq":12,"msg":{"milestone_id":"m-2","last_updated_ts_us":1796140552100001,"milestone":{"category":"Sports"}}}"#;
         let ms = decode_frame("kalshi", "ws/v2", "", 1, ms_frame).expect("milestone_updated");
         assert!(matches!(
             ms.as_slice(),
-            [Event::Report { period, valid_at: Some(_), .. }] if period == "Sports"
+            [Event::LifecycleSignal { detail, effective_at: Some(_), .. }] if detail == "Sports"
         ));
 
         // market_lifecycle_v2 determined -> preliminary Determination using settlement_value
@@ -167,12 +176,12 @@ mod tests {
             [Event::SettlementFinalized { .. }]
         ));
 
-        // cfbenchmarks_value uses value_usd and source_ts_ms
+        // cfbenchmarks_value uses value_usd and source_ts_ms -> orthogonal StreamTick
         let cfb_frame = br#"{"type":"cfbenchmarks_value","msg":{"index_id":"BRTI","value_usd":"94123.45","source_ts_ms":1796155200500}}"#;
         let cfb = decode_frame("kalshi", "ws/v2", "", 1, cfb_frame).expect("cfb");
         assert!(matches!(
             cfb.as_slice(),
-            [Event::Report { value, valid_at: Some(_), .. }] if *value == q("94123.45")
+            [Event::StreamTick { value, valid_at: Some(_), .. }] if *value == q("94123.45")
         ));
 
         // WS error frame must fail explicitly rather than silently dropping
@@ -292,7 +301,7 @@ mod tests {
         bad_ntp[40..44].copy_from_slice(&secs.to_be_bytes());
         bad_ntp[44..48].copy_from_slice(&0x8000_0000u32.to_be_bytes()); // +0.5s
         let ntp = decode_frame("cloudflare_ntp", "udp/123", "", 0, &bad_ntp).expect("valid ntp");
-        assert!(matches!(ntp.as_slice(), [Event::Report { valid_at: Some(_), .. }]));
+        assert!(matches!(ntp.as_slice(), [Event::ClockReading { .. }]));
 
         // Live PMUS WS trade frame carries `quantity` as a `{value, currency}` object and `taker.side`
         let pmus_tr = br#"{"requestId":"tr-sub-1","subscriptionType":"SUBSCRIPTION_TYPE_TRADE","trade":{"marketSlug":"tec-mls-winner-2026-11-07-stl","price":{"value":"0.1000","currency":"USD"},"quantity":{"value":"5.0000","currency":"USD"},"tradeTime":"2026-12-10T01:06:44.450587083Z","maker":{"side":"ORDER_SIDE_BUY"},"taker":{"side":"ORDER_SIDE_SELL"},"id":"E7S9RMRG7688","state":"TRADE_STATE_NEW"}}"#;

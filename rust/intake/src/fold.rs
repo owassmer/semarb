@@ -207,11 +207,15 @@ impl Fold {
                                                     | Event::TradePrint { .. }
                                                     | Event::Determination { .. }
                                                     | Event::SettlementFinalized { .. }
-                                                    | Event::Report { .. }
+                                                    | Event::StreamTick { .. }
+                                                    | Event::OfficialRelease { .. }
+                                                    | Event::LifecycleSignal { .. }
+                                                    | Event::ClockReading { .. }
                                                     | Event::BalanceAttested { .. }
                                                     | Event::HistoryWindow { .. }
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }
+                                                    | Event::SourceUnavailable { .. }
                                                     | Event::Maintenance { .. }
                                                     | Event::WordStated { .. }
                                                     | Event::OrderSubmitted { .. }

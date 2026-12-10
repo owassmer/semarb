@@ -5,7 +5,7 @@ use exact::name::{Agreement, Source};
 use exact::num::Mag;
 use exact::payout::{self, Cell, Position, ProductWritten, World, Worlds};
 use exact::schema::{Passage, SourceVersion};
-use view::{View, Wanted};
+use view::{ObligationKind, View};
 
 use crate::corpus::{Corpus, DocumentError, Rulebook, SourceEvidence};
 use crate::relation::{self, Projection, Support};
@@ -13,7 +13,7 @@ use crate::relation::{self, Projection, Support};
 pub struct ListingEvidence {
     pub listing: Agreement,
     pub records: Vec<Mag>,
-    pub owed: Vec<Wanted>,
+    pub obligations: Vec<ObligationKind>,
 }
 
 /// One of the programs the governing passages admit. `positions` are in scope order, using
@@ -125,7 +125,7 @@ impl JointSettlement {
                 .map(|book| ListingEvidence {
                     listing: book.listing.agreement,
                     records: book.listing.records,
-                    owed: book.listing.owed,
+                    obligations: book.listing.obligations,
                 })
                 .collect(),
             interpretations,

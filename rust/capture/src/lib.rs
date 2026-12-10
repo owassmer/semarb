@@ -19,6 +19,8 @@
 //!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
 
 pub mod feeds;
+pub mod governing;
+pub mod governor;
 pub mod orders;
 
 use std::collections::BTreeMap;
@@ -295,6 +297,44 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let stream_alloc = Arc::new(AtomicU64::new(1));
+    let rate_governor = Arc::new(governor::RateGovernor::new());
+
+    // Dedicated immediate governing-artifact acquisition worker (isolated from L2/order hot paths).
+    let (gov_poll, gov_wake) = match WakeablePoll::new() {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                &writer,
+                format!("governing wake pipe: {err}"),
+            ))
+        }
+    };
+    let governing_queue = Arc::new(governing::GoverningQueue::new(gov_wake.clone()));
+    if config.enable_feeds {
+        let gov_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+        let q = Arc::clone(&governing_queue);
+        let w = Arc::clone(&writer);
+        let g = Arc::clone(&rate_governor);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        match thread::Builder::new()
+            .name("governing-fetcher".to_owned())
+            .spawn(move || {
+                governing::run_governing_fetcher(gov_stream, q, w, g, t, gov_poll, gov_wake, s);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn governing-fetcher: {err}"),
+                ))
+            }
+        }
+    }
 
     // Optional money-moving `--word` order boundary (strictly disabled when word_path is None).
     if let Some(word_path) = &config.word_path {
@@ -330,6 +370,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 .or_insert_with(|| tws.addr.clone());
         }
         let tws_cfg = config.tws.clone();
+        let gov = Arc::clone(&rate_governor);
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
@@ -340,6 +381,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     t,
                     host_overrides,
                     tws_cfg,
+                    gov,
                     s,
                 );
             }) {
@@ -399,9 +441,13 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let host = config.kalshi_rest_host.clone();
         let tk = Arc::clone(&tickers);
         let rest_wakes = ws_wakes.clone();
+        let gov = Arc::clone(&rate_governor);
+        let gq = Arc::clone(&governing_queue);
         match thread::Builder::new()
             .name("kalshi-rest".to_owned())
-            .spawn(move || feeds::run_kalshi_rest(rest_stream, host, w, c, t, tk, rest_wakes, s))
+            .spawn(move || {
+                feeds::run_kalshi_rest(rest_stream, host, w, c, t, tk, rest_wakes, gov, gq, s)
+            })
         {
             Ok(h) => handles.push(h),
             Err(err) => {
@@ -460,9 +506,11 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let s = stop.clone();
         let sl = Arc::clone(&slugs);
         let rest_wake = pmus_wake.clone();
+        let gov = Arc::clone(&rate_governor);
+        let gq = Arc::clone(&governing_queue);
         match thread::Builder::new()
             .name("pmus-rest".to_owned())
-            .spawn(move || feeds::run_pmus_rest(rest_stream, w, c, t, sl, rest_wake, s))
+            .spawn(move || feeds::run_pmus_rest(rest_stream, w, c, t, sl, rest_wake, gov, gq, s))
         {
             Ok(h) => handles.push(h),
             Err(err) => {
@@ -525,9 +573,11 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
+        let gov = Arc::clone(&rate_governor);
+        let gq = Arc::clone(&governing_queue);
         match thread::Builder::new()
             .name("coinbase-rest".to_owned())
-            .spawn(move || feeds::run_coinbase_rest(rest_stream, w, c, t, s))
+            .spawn(move || feeds::run_coinbase_rest(rest_stream, w, c, t, gov, gq, s))
         {
             Ok(h) => handles.push(h),
             Err(err) => {

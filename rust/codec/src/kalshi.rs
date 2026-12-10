@@ -18,7 +18,7 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind};
 
 use crate::num::{
     cents_to_q, parse_q_str, parse_q_value, parse_rfc3339, pure_unit, unix_micros_instant,
@@ -1417,25 +1417,21 @@ fn decode_ws(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, D
                     }])
                 }
                 "activated" | "deactivated" => {
-                    let active = if event_type == "activated" {
-                        Q::one()
+                    let kind = if event_type == "activated" {
+                        LifecycleKind::Activated
                     } else {
-                        Q::zero()
+                        LifecycleKind::Halted
                     };
-                    let valid_at = val
+                    let effective_at = val
                         .get("sending_ts_ms")
                         .and_then(Value::as_i64)
                         .map(|ms| unix_millis_instant("kalshi", ms));
-                    Ok(vec![Event::Report {
-                        party: Party::of(Scoped::of(b"party", b"kalshi")),
-                        quantity: Quantity::of(Scoped::of(
-                            b"kalshi market_active",
-                            ticker.as_bytes(),
-                        )),
-                        period: String::new(),
-                        value: active,
-                        unit: pure_unit(),
-                        valid_at,
+                    Ok(vec![Event::LifecycleSignal {
+                        origin: ORIGIN.to_owned(),
+                        target: listing(ticker),
+                        kind,
+                        detail: event_type.to_owned(),
+                        effective_at,
                     }])
                 }
                 other => Err(DecodeError::new(
@@ -1503,16 +1499,12 @@ fn decode_ws(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, D
                 .ok_or_else(|| {
                     DecodeError::new(ORIGIN, channel, "event_finalized missing finalized_ts")
                 })?;
-            Ok(vec![Event::Report {
-                party: Party::of(Scoped::of(b"party", b"kalshi")),
-                quantity: Quantity::of(Scoped::of(
-                    b"kalshi event_finalized",
-                    ev_ticker.as_bytes(),
-                )),
-                period: String::new(),
-                value: Q::one(),
-                unit: pure_unit(),
-                valid_at: Some(unix_secs_instant("kalshi", fin_ts)),
+            Ok(vec![Event::LifecycleSignal {
+                origin: ORIGIN.to_owned(),
+                target: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
+                kind: LifecycleKind::Finalized,
+                detail: "event_finalized".to_owned(),
+                effective_at: Some(unix_secs_instant("kalshi", fin_ts)),
             }])
         }
         "milestone_updated" => {
@@ -1533,8 +1525,8 @@ fn decode_ws(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, D
                         "milestone_updated missing last_updated_ts_us",
                     )
                 })?;
-            let period = match m
-                .get("milestone")
+            let ms_obj = m.get("milestone");
+            let category = match ms_obj
                 .and_then(|ms| ms.get("category"))
                 .and_then(Value::as_str)
             {
@@ -1549,14 +1541,74 @@ fn decode_ws(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, D
                 )
             })?;
             let valid_at = Some(unix_micros_instant("kalshi", updated_i64));
-            Ok(vec![Event::Report {
-                party: Party::of(Scoped::of(b"party", b"kalshi")),
-                quantity: Quantity::of(Scoped::of(b"kalshi milestone", milestone_id.as_bytes())),
-                period,
-                value: Q::from_u64(updated_us),
-                unit: pure_unit(),
-                valid_at,
-            }])
+
+            // Extract genuine measured score/value fields (NEVER store the timestamp as a score!).
+            let mut events: Vec<Event> = Vec::new();
+            let details_obj = ms_obj
+                .and_then(|ms| ms.get("details"))
+                .or_else(|| m.get("details"))
+                .and_then(Value::as_object);
+            if let Some(details) = details_obj {
+                for (field, raw_val) in details {
+                    if raw_val.is_number() {
+                        if let Ok(q) = parse_q_value(ORIGIN, channel, field, raw_val) {
+                            events.push(Event::StreamTick {
+                                party: Party::of(Scoped::of(b"party", b"kalshi")),
+                                quantity: Quantity::of(Scoped::of(
+                                    b"kalshi milestone",
+                                    format!("{milestone_id}:{field}").as_bytes(),
+                                )),
+                                stream_label: category.clone(),
+                                value: q,
+                                unit: pure_unit(),
+                                valid_at: valid_at.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            for field in ["value", "score", "primary_event_score"] {
+                if let Some(raw_val) = m
+                    .get(field)
+                    .or_else(|| ms_obj.and_then(|ms| ms.get(field)))
+                {
+                    if raw_val.is_number() || raw_val.is_string() {
+                        if let Ok(q) = parse_q_value(ORIGIN, channel, field, raw_val) {
+                            events.push(Event::StreamTick {
+                                party: Party::of(Scoped::of(b"party", b"kalshi")),
+                                quantity: Quantity::of(Scoped::of(
+                                    b"kalshi milestone",
+                                    format!("{milestone_id}:{field}").as_bytes(),
+                                )),
+                                stream_label: category.clone(),
+                                value: q,
+                                unit: pure_unit(),
+                                valid_at: valid_at.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            if events.is_empty() {
+                // Pure milestone lifecycle/status update without a scalar measurement: emit an
+                // orthogonal LifecycleSignal carrying the category/status detail cleanly.
+                let detail = match ms_obj
+                    .and_then(|ms| ms.get("type").or_else(|| ms.get("status")))
+                    .and_then(Value::as_str)
+                {
+                    Some(st) if !category.is_empty() => format!("{category}:{st}"),
+                    Some(st) => st.to_owned(),
+                    None => category,
+                };
+                events.push(Event::LifecycleSignal {
+                    origin: ORIGIN.to_owned(),
+                    target: Agreement::of(Scoped::of(b"kalshi milestone", milestone_id.as_bytes())),
+                    kind: LifecycleKind::Activated,
+                    detail,
+                    effective_at: valid_at,
+                });
+            }
+            Ok(events)
         }
         "cfbenchmarks_value" | "cfbenchmarks_value_5hz" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
@@ -1579,10 +1631,10 @@ fn decode_ws(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, D
                         .and_then(Value::as_i64)
                         .map(|s| unix_secs_instant("cfbenchmarks", s))
                 });
-            Ok(vec![Event::Report {
+            Ok(vec![Event::StreamTick {
                 party: Party::of(Scoped::of(b"party", b"cfbenchmarks")),
                 quantity: Quantity::of(Scoped::of(b"cfbenchmarks", index.as_bytes())),
-                period: String::new(),
+                stream_label: index.to_owned(),
                 value,
                 unit: usd_unit(),
                 valid_at,

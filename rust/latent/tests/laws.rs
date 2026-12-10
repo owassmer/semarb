@@ -345,10 +345,10 @@ fn five_level_book_and_param_permutations_are_invariant_with_negative_controls()
         0,
         stamp(1000),
         "r",
-        &[Event::Report {
+        &[Event::StreamTick {
             party: p.clone(),
             quantity: qty.clone(),
-            period: String::new(),
+            stream_label: String::new(),
             value: q(50, 100),
             unit: unit_usd(),
             valid_at: None,
@@ -363,10 +363,10 @@ fn five_level_book_and_param_permutations_are_invariant_with_negative_controls()
         0,
         stamp(1000),
         "r",
-        &[Event::Report {
+        &[Event::StreamTick {
             party: p.clone(),
             quantity: qty.clone(),
-            period: String::new(),
+            stream_label: String::new(),
             value: Q::from_u64(50),
             unit: unit_cents(),
             valid_at: None,
@@ -485,10 +485,10 @@ fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_coll
         0,
         stamp(5_000),
         "cfb",
-        &[Event::Report {
+        &[Event::StreamTick {
             party: p.clone(),
             quantity: qty.clone(),
-            period: String::new(),
+            stream_label: String::new(),
             value: Q::one(),
             unit: unit_usd(),
             valid_at: None,
@@ -503,10 +503,10 @@ fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_coll
         0,
         stamp(5_000),
         "cfb",
-        &[Event::Report {
+        &[Event::StreamTick {
             party: p.clone(),
             quantity: qty.clone(),
-            period: String::new(),
+            stream_label: String::new(),
             value: Q::one(),
             unit: unit_usd(),
             valid_at: Some(UtcInstant::on(
@@ -699,10 +699,10 @@ fn payout_batch_parity_branch_exactness_cut_guards_and_fit_controls_hold() {
                 params: vec![],
                 legs: vec![],
             },
-            Event::Report {
+            Event::StreamTick {
                 party: party.clone(),
                 quantity: idx.clone(),
-                period: String::new(),
+                stream_label: String::new(),
                 value: Q::from_u64(100_000),
                 unit: unit_usd(),
                 valid_at: None,

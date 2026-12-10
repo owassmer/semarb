@@ -149,6 +149,12 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         &Event::SourceServed {
             source: pdf_source.clone(),
             digest: pdf_digest,
+            version_tag: None,
+            published_at: None,
+            effective_at: None,
+            supersedes: None,
+            content_type: Some("application/pdf".to_owned()),
+            body: None,
         },
     );
 
@@ -180,6 +186,12 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         &Event::SourceServed {
             source: amend_src.clone(),
             digest: a1_digest,
+            version_tag: None,
+            published_at: None,
+            effective_at: None,
+            supersedes: None,
+            content_type: Some("text/plain".to_owned()),
+            body: None,
         },
     );
 
@@ -210,6 +222,12 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         &Event::SourceServed {
             source: amend_src.clone(),
             digest: a2_digest,
+            version_tag: None,
+            published_at: None,
+            effective_at: None,
+            supersedes: None,
+            content_type: Some("text/plain".to_owned()),
+            body: None,
         },
     );
     let rb = Rulebook::listing(&view, &m25).expect("rulebook");

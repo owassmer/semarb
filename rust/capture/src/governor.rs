@@ -1,0 +1,586 @@
+//! Host-wide, per-origin, priority-preemptive rate-limit governor (`B3`).
+//!
+//! Coordinates every REST/HTTP request across the host — order cancels, hedges, takes, live
+//! discovery, governing-artifact acquisition, and history backfill — under one shared per-origin
+//! token bucket adapted dynamically from live venue rate-limit and `Retry-After` headers.
+//!
+//! Invariants:
+//! - Strict priority preemption: `CancelHedge > OrderSubmit > LiveDiscovery > GoverningFetch >
+//!   HistoryBackfill`.
+//! - Dedicated emergency burst reserve (`cancel_reserve`) held exclusively for `CancelHedge` and
+//!   `OrderSubmit` so background backfill and governing fetches can NEVER exhaust cancel quota.
+//! - Live header feedback (`Retry-After`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, HTTP 429)
+//!   proactively throttles lower tiers to prevent self-inflicted rate-limit breaches.
+//! - Interruptible by `StopSignal` and optional monotonic deadline so orders never stall past
+//!   expiry.
+
+use std::collections::BTreeMap;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use wire::http1::Response;
+
+use crate::StopSignal;
+
+/// Request priority tier ordered strictly from highest urgency (`CancelHedge`) to lowest
+/// background traffic (`HistoryBackfill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    CancelHedge = 0,
+    OrderSubmit = 1,
+    LiveDiscovery = 2,
+    GoverningFetch = 3,
+    HistoryBackfill = 4,
+}
+
+impl Priority {
+    fn index(self) -> usize {
+        match self {
+            Priority::CancelHedge => 0,
+            Priority::OrderSubmit => 1,
+            Priority::LiveDiscovery => 2,
+            Priority::GoverningFetch => 3,
+            Priority::HistoryBackfill => 4,
+        }
+    }
+
+    fn may_use_emergency_reserve(self) -> bool {
+        matches!(self, Priority::CancelHedge | Priority::OrderSubmit)
+    }
+}
+
+/// Declarative quota parameters for one origin/host (millitoken integer precision).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginQuota {
+    /// Sustained refill rate in requests per second (must be >= 1).
+    pub permits_per_sec: u32,
+    /// Maximum burst capacity in whole requests (must be >= 1).
+    pub burst: u32,
+    /// Tokens reserved exclusively for `CancelHedge` and `OrderSubmit` (`< burst`).
+    pub cancel_reserve: u32,
+}
+
+impl OriginQuota {
+    pub fn default_for_origin(origin: &str) -> Self {
+        match origin {
+            "kalshi" => Self {
+                permits_per_sec: 15,
+                burst: 20,
+                cancel_reserve: 6,
+            },
+            "polymarket-us" => Self {
+                permits_per_sec: 15,
+                burst: 20,
+                cancel_reserve: 6,
+            },
+            "coinbase" => Self {
+                permits_per_sec: 10,
+                burst: 15,
+                cancel_reserve: 4,
+            },
+            "issuer" => Self {
+                permits_per_sec: 8,
+                burst: 12,
+                cancel_reserve: 2,
+            },
+            _ => Self {
+                permits_per_sec: 10,
+                burst: 12,
+                cancel_reserve: 3,
+            },
+        }
+    }
+}
+
+/// Reason a quota acquire did not proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireError {
+    Stopped,
+    DeadlineExpired,
+}
+
+/// Per-origin live metrics exposed for telemetry and B3 verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginMetrics {
+    pub grants_by_priority: [u64; 5],
+    pub preemptions: u64,
+    pub rate_limit_429s: u64,
+    pub proactive_header_pauses: u64,
+    pub max_wait_ns_by_priority: [u64; 5],
+}
+
+struct Bucket {
+    quota: OriginQuota,
+    /// Current tokens scaled by 1,000 (millitokens) for exact integer refill arithmetic.
+    milli_tokens: u64,
+    last_refill: Instant,
+    /// Hard cooldown from HTTP 429 / `Retry-After`.
+    blocked_until: Option<Instant>,
+    /// Soft cooldown applied to background traffic when `X-RateLimit-Remaining == 0`.
+    soft_pause_until: Option<Instant>,
+    consecutive_429s: u32,
+    waiters_by_priority: [u32; 5],
+    metrics: OriginMetrics,
+}
+
+impl Bucket {
+    fn new(quota: OriginQuota, now: Instant) -> Self {
+        let burst = u64::from(quota.burst.max(1));
+        Self {
+            quota,
+            milli_tokens: burst * 1_000,
+            last_refill: now,
+            blocked_until: None,
+            soft_pause_until: None,
+            consecutive_429s: 0,
+            waiters_by_priority: [0; 5],
+            metrics: OriginMetrics::default(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed_ms = match now.checked_duration_since(self.last_refill) {
+            Some(d) => {
+                let raw = d.as_millis();
+                if raw > u128::from(u64::MAX) {
+                    u64::MAX
+                } else {
+                    u64::try_from(raw).expect("bounded by u64::MAX")
+                }
+            }
+            None => 0,
+        };
+        if elapsed_ms == 0 {
+            return;
+        }
+        let max_milli = u64::from(self.quota.burst.max(1)) * 1_000;
+        let rate = u64::from(self.quota.permits_per_sec.max(1));
+        // Halve refill rate temporarily while recovering from 429s.
+        let eff_rate = if self.consecutive_429s > 0 {
+            (rate / 2).max(1)
+        } else {
+            rate
+        };
+        let added = match elapsed_ms.checked_mul(eff_rate) {
+            Some(v) => v,
+            None => max_milli,
+        };
+        let next = match self.milli_tokens.checked_add(added) {
+            Some(v) => v.min(max_milli),
+            None => max_milli,
+        };
+        self.milli_tokens = next;
+        self.last_refill = now;
+    }
+
+    fn higher_priority_waiting(&self, priority: Priority) -> bool {
+        let idx = priority.index();
+        self.waiters_by_priority[..idx].iter().any(|&c| c > 0)
+    }
+
+    fn min_required_milli(&self, priority: Priority) -> u64 {
+        if priority.may_use_emergency_reserve() {
+            1_000
+        } else {
+            let max_res = if self.quota.burst > 0 {
+                self.quota.burst - 1
+            } else {
+                0
+            };
+            let reserve = u64::from(self.quota.cancel_reserve.min(max_res));
+            (reserve + 1) * 1_000
+        }
+    }
+
+    fn next_ready_wait(&self, priority: Priority, now: Instant) -> Duration {
+        let mut wait = Duration::from_millis(5);
+        if let Some(until) = self.blocked_until {
+            if let Some(rem) = until.checked_duration_since(now) {
+                if rem > wait {
+                    wait = rem;
+                }
+            }
+        }
+        if !priority.may_use_emergency_reserve() {
+            if let Some(until) = self.soft_pause_until {
+                if let Some(rem) = until.checked_duration_since(now) {
+                    if rem > wait {
+                        wait = rem;
+                    }
+                }
+            }
+        }
+        let need = self.min_required_milli(priority);
+        if self.milli_tokens < need {
+            let deficit = need - self.milli_tokens;
+            let rate = u64::from(self.quota.permits_per_sec.max(1));
+            let ms = deficit.div_ceil(rate).max(1);
+            let refill_wait = Duration::from_millis(ms);
+            if refill_wait > wait {
+                wait = refill_wait;
+            }
+        }
+        wait.min(Duration::from_millis(50))
+    }
+}
+
+/// Shared host-wide rate-limit governor coordinating every HTTP/REST worker and order boundary.
+pub struct RateGovernor {
+    state: Mutex<BTreeMap<String, Bucket>>,
+    cvar: Condvar,
+}
+
+impl Default for RateGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RateGovernor {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(BTreeMap::new()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Explicitly register or update the declarative quota for `origin`.
+    pub fn configure_origin(&self, origin: &str, quota: OriginQuota) {
+        let mut map = self.state.lock().expect("governor mutex");
+        let now = Instant::now();
+        match map.get_mut(origin) {
+            Some(b) => {
+                b.quota = quota;
+                let max_milli = u64::from(quota.burst.max(1)) * 1_000;
+                if b.milli_tokens > max_milli {
+                    b.milli_tokens = max_milli;
+                }
+            }
+            None => {
+                map.insert(origin.to_owned(), Bucket::new(quota, now));
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    /// Acquire one request permit on `origin` at `priority`, respecting strict priority
+    /// preemption, emergency cancel reserve, `Retry-After` cooldowns, `StopSignal`, and optional
+    /// monotonic `deadline`.
+    pub fn acquire(
+        &self,
+        origin: &str,
+        priority: Priority,
+        stop: &StopSignal,
+        deadline: Option<Instant>,
+    ) -> Result<(), AcquireError> {
+        let started = Instant::now();
+        let p_idx = priority.index();
+        let mut map = self.state.lock().expect("governor mutex");
+        let bucket = map
+            .entry(origin.to_owned())
+            .or_insert_with(|| Bucket::new(OriginQuota::default_for_origin(origin), started));
+        bucket.waiters_by_priority[p_idx] += 1;
+
+        let result = loop {
+            if stop.is_stopped() {
+                break Err(AcquireError::Stopped);
+            }
+            let now = Instant::now();
+            if let Some(dl) = deadline {
+                if now >= dl {
+                    break Err(AcquireError::DeadlineExpired);
+                }
+            }
+
+            let bucket = map.get_mut(origin).expect("bucket exists");
+            bucket.refill(now);
+
+            let hard_blocked = match bucket.blocked_until {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    bucket.blocked_until = None;
+                    false
+                }
+                None => false,
+            };
+            let soft_paused = if !priority.may_use_emergency_reserve() {
+                match bucket.soft_pause_until {
+                    Some(until) if now < until => true,
+                    Some(_) => {
+                        bucket.soft_pause_until = None;
+                        false
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+
+            let preempted = bucket.higher_priority_waiting(priority);
+            let need = bucket.min_required_milli(priority);
+
+            if !hard_blocked && !soft_paused && !preempted && bucket.milli_tokens >= need {
+                bucket.milli_tokens -= 1_000;
+                bucket.metrics.grants_by_priority[p_idx] += 1;
+                let raw_wait = started.elapsed().as_nanos();
+                let waited_ns = if raw_wait > u128::from(u64::MAX) {
+                    u64::MAX
+                } else {
+                    u64::try_from(raw_wait).expect("bounded by u64::MAX")
+                };
+                if waited_ns > bucket.metrics.max_wait_ns_by_priority[p_idx] {
+                    bucket.metrics.max_wait_ns_by_priority[p_idx] = waited_ns;
+                }
+                break Ok(());
+            }
+
+            if preempted {
+                bucket.metrics.preemptions += 1;
+            }
+
+            let mut sleep_for = bucket.next_ready_wait(priority, now);
+            if let Some(dl) = deadline {
+                match dl.checked_duration_since(now) {
+                    Some(rem) if rem < sleep_for => sleep_for = rem,
+                    Some(_) => {}
+                    None => break Err(AcquireError::DeadlineExpired),
+                }
+            }
+            let (guard, _) = self
+                .cvar
+                .wait_timeout(map, sleep_for)
+                .expect("governor condvar");
+            map = guard;
+        };
+
+        if let Some(bucket) = map.get_mut(origin) {
+            if bucket.waiters_by_priority[p_idx] > 0 {
+                bucket.waiters_by_priority[p_idx] -= 1;
+            }
+        }
+        self.cvar.notify_all();
+        result
+    }
+
+    /// Feed live HTTP status and rate-limit headers back into `origin`'s governor bucket.
+    pub fn observe_response(&self, origin: &str, resp: &Response) {
+        let retry_after = resp.header("Retry-After").and_then(parse_retry_after_secs);
+        let remaining = resp
+            .header("X-RateLimit-Remaining")
+            .or_else(|| resp.header("RateLimit-Remaining"))
+            .and_then(parse_u64_header);
+        let reset_secs = resp
+            .header("X-RateLimit-Reset")
+            .or_else(|| resp.header("RateLimit-Reset"))
+            .and_then(parse_u64_header);
+        self.observe_status_and_headers(origin, resp.status, retry_after, remaining, reset_secs);
+    }
+
+    /// Lower-level response feedback hook (usable by both live HTTP responses and deterministic tests).
+    pub fn observe_status_and_headers(
+        &self,
+        origin: &str,
+        status: u16,
+        retry_after_secs: Option<u64>,
+        remaining: Option<u64>,
+        reset_secs: Option<u64>,
+    ) {
+        let now = Instant::now();
+        let mut map = self.state.lock().expect("governor mutex");
+        let bucket = map
+            .entry(origin.to_owned())
+            .or_insert_with(|| Bucket::new(OriginQuota::default_for_origin(origin), now));
+
+        if status == 429 {
+            bucket.metrics.rate_limit_429s += 1;
+            if let Some(next) = bucket.consecutive_429s.checked_add(1) {
+                bucket.consecutive_429s = next;
+            }
+            let wait_secs = match retry_after_secs {
+                Some(s) => s.clamp(1, 60),
+                None => (1u64 << bucket.consecutive_429s.min(5)).min(30),
+            };
+            let until = now + Duration::from_secs(wait_secs);
+            bucket.blocked_until = Some(match bucket.blocked_until {
+                Some(prev) => prev.max(until),
+                None => until,
+            });
+            bucket.milli_tokens = 0;
+            self.cvar.notify_all();
+            return;
+        }
+
+        if (200..300).contains(&status) {
+            bucket.consecutive_429s = 0;
+        }
+
+        if remaining == Some(0) {
+            bucket.metrics.proactive_header_pauses += 1;
+            let pause_secs = match reset_secs {
+                Some(s) if s > 0 && s <= 60 => s,
+                _ => 1,
+            };
+            let until = now + Duration::from_secs(pause_secs);
+            bucket.soft_pause_until = Some(match bucket.soft_pause_until {
+                Some(prev) => prev.max(until),
+                None => until,
+            });
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Wake all blocked waiters (e.g., on `StopSignal::trigger`).
+    pub fn wake_all(&self) {
+        self.cvar.notify_all();
+    }
+
+    /// Snapshot live governor metrics for `origin`.
+    pub fn metrics(&self, origin: &str) -> OriginMetrics {
+        let map = self.state.lock().expect("governor mutex");
+        match map.get(origin) {
+            Some(b) => b.metrics.clone(),
+            None => OriginMetrics::default(),
+        }
+    }
+}
+
+fn parse_u64_header(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for b in trimmed.bytes() {
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    parse_u64_header(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn cancel_hedge_preempts_backfill_and_uses_reserved_headroom() {
+        let gov = Arc::new(RateGovernor::new());
+        // Burst 3, cancel_reserve 2 => backfill requires >= 3 tokens, cancel only requires >= 1.
+        gov.configure_origin(
+            "kalshi",
+            OriginQuota {
+                permits_per_sec: 1,
+                burst: 3,
+                cancel_reserve: 2,
+            },
+        );
+        let stop = StopSignal::new();
+
+        // First backfill consumes 1 of 3 tokens (leaving 2 == cancel_reserve).
+        gov.acquire("kalshi", Priority::HistoryBackfill, &stop, None)
+            .expect("first backfill");
+
+        // Second backfill MUST block because remaining 2 tokens are reserved for CancelHedge/OrderSubmit!
+        let dl_short = Instant::now() + Duration::from_millis(30);
+        assert_eq!(
+            gov.acquire("kalshi", Priority::HistoryBackfill, &stop, Some(dl_short)),
+            Err(AcquireError::DeadlineExpired)
+        );
+
+        // CancelHedge acquires IMMEDIATELY from reserved emergency headroom!
+        gov.acquire(
+            "kalshi",
+            Priority::CancelHedge,
+            &stop,
+            Some(Instant::now() + Duration::from_millis(50)),
+        )
+        .expect("cancel must draw from emergency reserve immediately");
+        gov.acquire(
+            "kalshi",
+            Priority::OrderSubmit,
+            &stop,
+            Some(Instant::now() + Duration::from_millis(50)),
+        )
+        .expect("order submit draws second reserved token");
+
+        let m = gov.metrics("kalshi");
+        assert_eq!(m.grants_by_priority[Priority::HistoryBackfill.index()], 1);
+        assert_eq!(m.grants_by_priority[Priority::CancelHedge.index()], 1);
+        assert_eq!(m.grants_by_priority[Priority::OrderSubmit.index()], 1);
+    }
+
+    #[test]
+    fn http_429_and_zero_remaining_headers_throttle_without_deadlocking_cancel() {
+        let gov = Arc::new(RateGovernor::new());
+        gov.configure_origin(
+            "pmus",
+            OriginQuota {
+                permits_per_sec: 100,
+                burst: 10,
+                cancel_reserve: 2,
+            },
+        );
+        let stop = StopSignal::new();
+
+        // Proactive X-RateLimit-Remaining: 0 pauses background traffic while letting cancels proceed!
+        gov.observe_status_and_headers("pmus", 200, None, Some(0), Some(2));
+        assert_eq!(
+            gov.acquire(
+                "pmus",
+                Priority::GoverningFetch,
+                &stop,
+                Some(Instant::now() + Duration::from_millis(25)),
+            ),
+            Err(AcquireError::DeadlineExpired)
+        );
+        gov.acquire(
+            "pmus",
+            Priority::CancelHedge,
+            &stop,
+            Some(Instant::now() + Duration::from_millis(50)),
+        )
+        .expect("cancel bypasses soft header pause");
+
+        // HTTP 429 hard-blocks all traffic and records 429 metric.
+        gov.observe_status_and_headers("pmus", 429, Some(2), Some(0), None);
+        assert_eq!(
+            gov.acquire(
+                "pmus",
+                Priority::OrderSubmit,
+                &stop,
+                Some(Instant::now() + Duration::from_millis(25)),
+            ),
+            Err(AcquireError::DeadlineExpired)
+        );
+        let m = gov.metrics("pmus");
+        assert_eq!(m.rate_limit_429s, 1);
+        assert_eq!(m.proactive_header_pauses, 1);
+    }
+
+    #[test]
+    fn stop_signal_aborts_blocked_waiter_promptly() {
+        let gov = Arc::new(RateGovernor::new());
+        gov.configure_origin(
+            "coinbase",
+            OriginQuota {
+                permits_per_sec: 1,
+                burst: 1,
+                cancel_reserve: 0,
+            },
+        );
+        let stop = StopSignal::new();
+        gov.observe_status_and_headers("coinbase", 429, Some(30), None, None);
+
+        let g2 = Arc::clone(&gov);
+        let s2 = stop.clone();
+        let h = thread::spawn(move || g2.acquire("coinbase", Priority::HistoryBackfill, &s2, None));
+        thread::sleep(Duration::from_millis(20));
+        stop.trigger("test_stop");
+        gov.wake_all();
+        assert_eq!(h.join().expect("join"), Err(AcquireError::Stopped));
+    }
+}

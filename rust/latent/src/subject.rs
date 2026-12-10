@@ -50,12 +50,17 @@ impl Subject {
             }
             Event::AgreementTerms { agreement, .. } => vec![Subject::Agreement(agreement.clone())],
             Event::VenueTermDeclared(_) => Vec::new(),
-            Event::Report {
+            Event::StreamTick {
+                party, quantity, ..
+            }
+            | Event::OfficialRelease {
                 party, quantity, ..
             } => vec![Subject::Reported {
                 party: party.clone(),
                 quantity: quantity.clone(),
             }],
+            Event::LifecycleSignal { target, .. } => vec![Subject::Agreement(target.clone())],
+            Event::ClockReading { .. } => vec![Subject::Desk],
             Event::BalanceAttested {
                 origin,
                 account,
@@ -99,7 +104,9 @@ impl Subject {
                 },
                 Subject::Agreement(listing.clone()),
             ],
-            Event::SourceServed { source, .. } => vec![Subject::Source(source.clone())],
+            Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
+                vec![Subject::Source(source.clone())]
+            }
             Event::Maintenance { .. } | Event::WordStated { .. } | Event::OrderDispatched { .. } => {
                 vec![Subject::Desk]
             }

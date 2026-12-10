@@ -16,11 +16,14 @@ use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
 use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
 use exact::opt::Opt;
-use exact::schema::{BookExtent, BookLevel, FixBasis, Leg, Param, ParamValue, Side, SourceVersion};
+use exact::schema::{
+    BookExtent, BookLevel, Digest, FixBasis, Leg, Param, ParamValue, Side, SourceVersion,
+};
 use exact::unit::UnitSpec;
 
 use crate::event::{
-    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp,
+    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind, ReconciliationWindow,
+    Stamp,
 };
 use crate::terms::{
     build_term_context, endpoint_rule_matches, instantiate_fee_schedule, is_term_active_at,
@@ -42,19 +45,79 @@ pub type BookKey = (String, Key);
 /// monotonically allocated connection epoch never reused across reconnects.
 pub type SocketBookKey = (String, Key, u64);
 
-/// Canonical report key `(party_key, quantity_key, period)`.
-pub type ReportKey = (Key, Key, String);
+/// Canonical continuous stream tick key `(party_key, quantity_key, stream_label)`.
+pub type StreamTickKey = (Key, Key, String);
+
+/// Canonical periodic official release key `(party_key, quantity_key, period)`.
+pub type ReleaseKey = (Key, Key, String);
 
 /// Canonical reserve key `(origin, account, client_order_id)`.
 pub type ReserveKey = (String, String, String);
 
-/// Missing obligation tracked explicitly on a listing or source (never defaulted away).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Wanted {
-    Terms,
-    SourceVersion,
-    Book,
-    Balance,
+/// Ordered key uniquely identifying one concrete acquisition obligation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObligationKey {
+    ParentAgreement(Key),
+    GoverningSource(Key),
+    GoverningBody(Key, Vec<u8>),
+    HistoryStream(String, String, Key, String),
+}
+
+/// Identified acquisition obligation naming the exact missing artifact or history stream.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ObligationKind {
+    /// Parent agreement (event/series) referenced by a listing has not been acquired yet.
+    ParentAgreementMissing { agreement: Agreement },
+    /// Governing source URL/artifact referenced by a listing or agreement has not been fetched.
+    GoverningSourceUnfetched {
+        source: Source,
+        url: Option<String>,
+    },
+    /// Governing source version/digest is known, but immutable body bytes are not yet held.
+    GoverningBodyMissing {
+        source: Source,
+        digest: Digest,
+        url: Option<String>,
+    },
+    /// Balance-affecting history stream has not completed its required inception traversal.
+    HistoryStreamIncomplete {
+        origin: String,
+        account: String,
+        asset: Asset,
+        stream: String,
+    },
+}
+
+/// Concrete identified acquisition obligation with the exact dependent listings/accounts waiting on it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcquisitionObligation {
+    pub key: ObligationKey,
+    pub kind: ObligationKind,
+    pub dependents: BTreeSet<String>,
+}
+
+/// Derived zero-count invariant summary computed strictly from identified obligations and
+/// normative conflicts (never mutated independently of identified records).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcquisitionGapSummary {
+    pub parent_agreements_missing: usize,
+    pub governing_sources_unfetched: usize,
+    pub governing_bodies_missing: usize,
+    pub history_streams_incomplete: usize,
+    pub normative_conflicts: usize,
+}
+
+impl AcquisitionGapSummary {
+    pub fn total_acquisition_gaps(&self) -> usize {
+        self.parent_agreements_missing
+            + self.governing_sources_unfetched
+            + self.governing_bodies_missing
+            + self.history_streams_incomplete
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.total_acquisition_gaps() == 0 && self.normative_conflicts == 0
+    }
 }
 
 /// One declared listing in the world view.
@@ -65,7 +128,9 @@ pub struct Listing {
     pub params: Vec<Param>,
     pub legs: Vec<Leg>,
     pub records: Vec<Mag>,
-    pub owed: Vec<Wanted>,
+    /// Identified unresolved acquisition obligations (missing parent agreements, unfetched
+    /// governing sources, or missing bodies) affecting this listing. Empty when closed.
+    pub obligations: Vec<ObligationKind>,
 }
 
 /// Stored parent agreement terms alongside the cuts that established them.
@@ -213,17 +278,68 @@ pub struct PayoutFix {
     pub stamp: Stamp,
 }
 
-/// External measurement, milestone, or index tick from a publisher, keyed by `(party, quantity,
-/// period)`. Preserves both `first_value` (`Release::First`) and latest `value`.
+/// Continuous stream tick state (index/benchmark ticks, live scores/milestones with true measured
+/// values). Orthogonal to periodic official releases and lifecycle transitions.
 #[derive(Clone)]
-pub struct ReportState {
+pub struct StreamTickState {
     pub party: Party,
     pub quantity: Quantity,
-    pub period: String,
-    pub first_value: Q,
+    pub stream_label: String,
     pub value: Q,
     pub unit: UnitSpec,
     pub valid_at: Option<UtcInstant>,
+    pub stamp: Stamp,
+    pub cut: u64,
+}
+
+/// One immutable release revision recorded for a periodic official release.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReleaseRevision {
+    pub revision_seq: u32,
+    pub value: Q,
+    pub unit: UnitSpec,
+    pub published_at: Option<UtcInstant>,
+    pub valid_at: Option<UtcInstant>,
+    pub stamp: Stamp,
+    pub cut: u64,
+}
+
+/// Authoritative periodic official release state preserving first-print (`first_print`) vs.
+/// ordered revision lineage (`revisions`, `latest_value`).
+#[derive(Clone)]
+pub struct OfficialReleaseState {
+    pub party: Party,
+    pub quantity: Quantity,
+    pub period: String,
+    pub first_print: Q,
+    pub latest_value: Q,
+    pub unit: UnitSpec,
+    pub valid_at: Option<UtcInstant>,
+    pub revisions: Vec<ReleaseRevision>,
+    pub stamp: Stamp,
+    pub cut: u64,
+}
+
+/// One recorded lifecycle transition on an agreement, market, or event.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LifecycleRecord {
+    pub origin: String,
+    pub target: Agreement,
+    pub kind: LifecycleKind,
+    pub detail: String,
+    pub effective_at: Option<UtcInstant>,
+    pub stamp: Stamp,
+    pub cut: u64,
+}
+
+/// Continuously measured wall-clock truth from a time authority carrying explicit offset and
+/// round-trip uncertainty bound (`±uncertainty_ns`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClockTruth {
+    pub authority: Party,
+    pub server_utc: UtcInstant,
+    pub offset_ns: Option<i64>,
+    pub uncertainty_ns: Option<u64>,
     pub stamp: Stamp,
     pub cut: u64,
 }
@@ -374,12 +490,215 @@ impl AccountLedger {
     }
 }
 
-/// Host-served version state of an issuer source document (for System One corpus closure).
+/// One immutable revision of an issuer governing source document.
 #[derive(Clone, PartialEq, Eq)]
-pub enum Served {
-    Known { version: SourceVersion, record: Mag },
-    Owed,
-    Disputed,
+pub struct SourceRevision {
+    pub version: SourceVersion,
+    pub version_tag: Option<String>,
+    pub published_at: Option<UtcInstant>,
+    pub effective_at: Option<UtcInstant>,
+    pub observed_at: Stamp,
+    pub observed_cut: u64,
+    pub record: Mag,
+    pub supersedes: Option<Digest>,
+    pub content_type: Option<String>,
+    pub body: Option<Vec<u8>>,
+}
+
+/// Genuine normative conflict where two or more distinct digests compete for the same source
+/// without an issuer-declared amendment order.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NormativeConflict {
+    pub source: Source,
+    pub competing: Vec<SourceRevision>,
+    pub detected_cut: u64,
+}
+
+/// Explicit external-world unavailability returned by an issuer archive (e.g. HTTP 404/410).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SourceArchiveUnavailable {
+    pub status_code: u16,
+    pub detail: String,
+    pub observed_utc: Option<UtcInstant>,
+    pub observed_cut: u64,
+}
+
+/// Ordered issuer amendment lineage (`RevisionLog`) for one governing source, separating ordered
+/// issuer amendments (by publication/effective timestamp or explicit `supersedes` link — never by
+/// fetch order) from genuine normative conflicts.
+#[derive(Clone)]
+pub struct SourceLineage {
+    pub source: Source,
+    pub revisions: Vec<SourceRevision>,
+    pub active_index: usize,
+    pub conflicts: Vec<NormativeConflict>,
+    pub unavailable: Option<SourceArchiveUnavailable>,
+}
+
+fn compare_revision_precedence(a: &SourceRevision, b: &SourceRevision) -> Option<Cmp> {
+    if b.supersedes.as_ref() == Some(&a.version.digest) {
+        return Some(Cmp::Less);
+    }
+    if a.supersedes.as_ref() == Some(&b.version.digest) {
+        return Some(Cmp::Greater);
+    }
+    if let (Some(pa), Some(pb)) = (&a.published_at, &b.published_at) {
+        let ord = pa.ticks_ns().compare(pb.ticks_ns());
+        if !matches!(ord, Cmp::Equal) {
+            return Some(ord);
+        }
+    }
+    if let (Some(ea), Some(eb)) = (&a.effective_at, &b.effective_at) {
+        let ord = ea.ticks_ns().compare(eb.ticks_ns());
+        if !matches!(ord, Cmp::Equal) {
+            return Some(ord);
+        }
+    }
+    None
+}
+
+impl SourceLineage {
+    fn new_with_revision(rev: SourceRevision) -> Self {
+        let source = rev.version.source.clone();
+        Self {
+            source,
+            revisions: vec![rev],
+            active_index: 0,
+            conflicts: Vec::new(),
+            unavailable: None,
+        }
+    }
+
+    pub fn active(&self) -> Option<&SourceRevision> {
+        self.revisions.get(self.active_index)
+    }
+
+    pub fn has_conflict(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+
+    /// Record one issuer-served revision into canonical publication/amendment order (never using
+    /// fetch arrival order to override legal precedence).
+    fn record_revision(&mut self, incoming: SourceRevision) {
+        self.unavailable = None;
+        if let Some(existing) = self
+            .revisions
+            .iter_mut()
+            .find(|r| r.version.digest == incoming.version.digest)
+        {
+            if existing.version_tag.is_none() {
+                existing.version_tag = incoming.version_tag;
+            }
+            if existing.published_at.is_none() {
+                existing.published_at = incoming.published_at;
+            }
+            if existing.effective_at.is_none() {
+                existing.effective_at = incoming.effective_at;
+            }
+            if existing.supersedes.is_none() {
+                existing.supersedes = incoming.supersedes;
+            }
+            if existing.content_type.is_none() {
+                existing.content_type = incoming.content_type;
+            }
+            if existing.body.is_none() {
+                existing.body = incoming.body;
+            }
+            return;
+        }
+
+        let Some(active) = self.revisions.get(self.active_index).cloned() else {
+            self.revisions.push(incoming);
+            self.active_index = 0;
+            return;
+        };
+
+        match compare_revision_precedence(&active, &incoming) {
+            Some(Cmp::Less) => {
+                // Incoming revision strictly supersedes / postdates active revision: advance head
+                // cleanly (clearing prior conflicts only if incoming explicitly supersedes them).
+                let supersedes_conflict = incoming.supersedes.is_some();
+                self.revisions.push(incoming);
+                self.active_index = self.revisions.len() - 1;
+                if supersedes_conflict {
+                    self.conflicts.clear();
+                }
+            }
+            Some(Cmp::Greater) => {
+                // Out-of-order fetch of an older historical revision: insert chronologically
+                // before active without downgrading the governing head!
+                let insert_pos = self.active_index;
+                self.revisions.insert(insert_pos, incoming);
+                self.active_index += 1;
+            }
+            Some(Cmp::Equal) | None => {
+                // Two distinct digests with no issuer-established amendment precedence: retain
+                // both competing interpretations explicitly as a genuine normative conflict.
+                let detected_cut = incoming.observed_cut;
+                self.revisions.push(incoming.clone());
+                if let Some(existing_conflict) = self.conflicts.last_mut() {
+                    if !existing_conflict
+                        .competing
+                        .iter()
+                        .any(|r| r.version.digest == incoming.version.digest)
+                    {
+                        existing_conflict.competing.push(incoming);
+                    }
+                } else {
+                    self.conflicts.push(NormativeConflict {
+                        source: self.source.clone(),
+                        competing: vec![active, incoming],
+                        detected_cut,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn resolution(&self) -> SourceResolution {
+        if !self.conflicts.is_empty() {
+            let competing: Vec<SourceVersion> = self
+                .conflicts
+                .iter()
+                .flat_map(|c| c.competing.iter().map(|r| r.version.clone()))
+                .collect();
+            return SourceResolution::NormativeConflict { competing };
+        }
+        if let Some(active) = self.active() {
+            return SourceResolution::Active {
+                version: active.version.clone(),
+                record: active.record.clone(),
+                has_body: active.body.is_some(),
+                revision_count: self.revisions.len(),
+            };
+        }
+        if let Some(unavail) = &self.unavailable {
+            return SourceResolution::Unavailable {
+                status_code: unavail.status_code,
+                detail: unavail.detail.clone(),
+            };
+        }
+        SourceResolution::Unacquired
+    }
+}
+
+/// Positive MECE source resolution read from [`SourceLineage`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum SourceResolution {
+    Active {
+        version: SourceVersion,
+        record: Mag,
+        has_body: bool,
+        revision_count: usize,
+    },
+    NormativeConflict {
+        competing: Vec<SourceVersion>,
+    },
+    Unavailable {
+        status_code: u16,
+        detail: String,
+    },
+    Unacquired,
 }
 
 /// Operator authorization word governing live trading exposure (monotone-tightening across
@@ -441,9 +760,12 @@ pub struct View {
     origin_epoch: BTreeMap<String, u64>,
     maintenance_active: BTreeMap<String, bool>,
     payout_fixes: BTreeMap<Key, PayoutFix>,
-    reports: BTreeMap<ReportKey, ReportState>,
+    stream_ticks: BTreeMap<StreamTickKey, StreamTickState>,
+    official_releases: BTreeMap<ReleaseKey, OfficialReleaseState>,
+    lifecycle_signals: BTreeMap<Key, Vec<LifecycleRecord>>,
+    clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
-    served: BTreeMap<Key, Served>,
+    source_lineages: BTreeMap<Key, SourceLineage>,
     word: Option<WordState>,
     open_reserves: BTreeMap<ReserveKey, Reserve>,
     /// Map `(origin, account, exchange_order_id) -> client_order_id` populated from order statuses
@@ -593,7 +915,7 @@ impl View {
                                 params: deduped,
                                 legs: legs.clone(),
                                 records: vec![rec_mag],
-                                owed: Vec::new(),
+                                obligations: Vec::new(),
                             },
                         );
                     }
@@ -831,10 +1153,10 @@ impl View {
                     existing.stamp = stamp;
                 }
             }
-            Event::Report {
+            Event::StreamTick {
                 party,
                 quantity,
-                period,
+                stream_label,
                 value,
                 unit,
                 valid_at,
@@ -842,9 +1164,9 @@ impl View {
                 let key = (
                     scoped_key(party.id()),
                     scoped_key(quantity.id()),
-                    period.clone(),
+                    stream_label.clone(),
                 );
-                match self.reports.get_mut(&key) {
+                match self.stream_ticks.get_mut(&key) {
                     Some(existing) => {
                         let older = match (&existing.valid_at, valid_at) {
                             (Some(cur_ts), Some(new_ts)) => new_ts.strictly_before(cur_ts),
@@ -859,13 +1181,12 @@ impl View {
                         }
                     }
                     None => {
-                        self.reports.insert(
+                        self.stream_ticks.insert(
                             key,
-                            ReportState {
+                            StreamTickState {
                                 party: party.clone(),
                                 quantity: quantity.clone(),
-                                period: period.clone(),
-                                first_value: value.clone(),
+                                stream_label: stream_label.clone(),
                                 value: value.clone(),
                                 unit: unit.clone(),
                                 valid_at: valid_at.clone(),
@@ -875,6 +1196,121 @@ impl View {
                         );
                     }
                 }
+            }
+            Event::OfficialRelease {
+                party,
+                quantity,
+                period,
+                value,
+                unit,
+                revision_seq,
+                published_at,
+                valid_at,
+            } => {
+                let key = (
+                    scoped_key(party.id()),
+                    scoped_key(quantity.id()),
+                    period.clone(),
+                );
+                let rev = ReleaseRevision {
+                    revision_seq: *revision_seq,
+                    value: value.clone(),
+                    unit: unit.clone(),
+                    published_at: published_at.clone(),
+                    valid_at: valid_at.clone(),
+                    stamp,
+                    cut,
+                };
+                match self.official_releases.get_mut(&key) {
+                    Some(existing) => {
+                        if !existing.revisions.iter().any(|r| {
+                            r.revision_seq == rev.revision_seq
+                                && r.value == rev.value
+                                && r.published_at == rev.published_at
+                        }) {
+                            existing.revisions.push(rev);
+                            existing.revisions.sort_by_key(|r| r.revision_seq);
+                        }
+                        if let Some(first) = existing.revisions.first() {
+                            existing.first_print = first.value.clone();
+                        }
+                        if let Some(last) = existing.revisions.last() {
+                            existing.latest_value = last.value.clone();
+                            existing.unit = last.unit.clone();
+                            existing.valid_at = last.valid_at.clone();
+                            existing.stamp = last.stamp;
+                            existing.cut = last.cut;
+                        }
+                    }
+                    None => {
+                        self.official_releases.insert(
+                            key,
+                            OfficialReleaseState {
+                                party: party.clone(),
+                                quantity: quantity.clone(),
+                                period: period.clone(),
+                                first_print: value.clone(),
+                                latest_value: value.clone(),
+                                unit: unit.clone(),
+                                valid_at: valid_at.clone(),
+                                revisions: vec![rev],
+                                stamp,
+                                cut,
+                            },
+                        );
+                    }
+                }
+            }
+            Event::LifecycleSignal {
+                origin,
+                target,
+                kind,
+                detail,
+                effective_at,
+            } => {
+                let key = scoped_key(target.id());
+                self.lifecycle_signals
+                    .entry(key.clone())
+                    .or_default()
+                    .push(LifecycleRecord {
+                        origin: origin.clone(),
+                        target: target.clone(),
+                        kind: *kind,
+                        detail: detail.clone(),
+                        effective_at: effective_at.clone(),
+                        stamp,
+                        cut,
+                    });
+                if matches!(
+                    kind,
+                    LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
+                ) {
+                    self.socket_books
+                        .retain(|(o, lk, _), _| !(o == origin && lk == &key));
+                    self.full_books
+                        .retain(|(o, lk), _| !(o == origin && lk == &key));
+                    self.top_quotes
+                        .retain(|(o, lk), _| !(o == origin && lk == &key));
+                }
+            }
+            Event::ClockReading {
+                authority,
+                server_utc,
+                offset_ns,
+                uncertainty_ns,
+            } => {
+                let key = scoped_key(authority.id());
+                self.clock_truths.insert(
+                    key,
+                    ClockTruth {
+                        authority: authority.clone(),
+                        server_utc: server_utc.clone(),
+                        offset_ns: *offset_ns,
+                        uncertainty_ns: *uncertainty_ns,
+                        stamp,
+                        cut,
+                    },
+                );
             }
             Event::BalanceAttested {
                 origin,
@@ -1280,23 +1716,68 @@ impl View {
                     }
                 }
             }
-            Event::SourceServed { source, digest } => {
+            Event::SourceServed {
+                source,
+                digest,
+                version_tag,
+                published_at,
+                effective_at,
+                supersedes,
+                content_type,
+                body,
+            } => {
                 let key = scoped_key(source.id());
-                let next_ver = SourceVersion {
-                    source: source.clone(),
-                    digest: digest.clone(),
+                let rev = SourceRevision {
+                    version: SourceVersion {
+                        source: source.clone(),
+                        digest: digest.clone(),
+                    },
+                    version_tag: version_tag.clone(),
+                    published_at: published_at.clone(),
+                    effective_at: effective_at.clone(),
+                    observed_at: stamp,
+                    observed_cut: cut,
+                    record: rec_mag,
+                    supersedes: supersedes.clone(),
+                    content_type: content_type.clone(),
+                    body: body.clone(),
                 };
-                match self.served.get(&key) {
-                    Some(Served::Known { version, .. }) if version.digest != *digest => {
-                        self.served.insert(key, Served::Disputed);
+                match self.source_lineages.get_mut(&key) {
+                    Some(lineage) => lineage.record_revision(rev),
+                    None => {
+                        self.source_lineages
+                            .insert(key, SourceLineage::new_with_revision(rev));
                     }
-                    Some(Served::Disputed) => {}
-                    Some(Served::Known { .. }) | Some(Served::Owed) | None => {
-                        self.served.insert(
+                }
+            }
+            Event::SourceUnavailable {
+                source,
+                status_code,
+                detail,
+                observed_utc,
+            } => {
+                let key = scoped_key(source.id());
+                let unavail = SourceArchiveUnavailable {
+                    status_code: *status_code,
+                    detail: detail.clone(),
+                    observed_utc: observed_utc.clone(),
+                    observed_cut: cut,
+                };
+                match self.source_lineages.get_mut(&key) {
+                    Some(lineage) => {
+                        if lineage.revisions.is_empty() {
+                            lineage.unavailable = Some(unavail);
+                        }
+                    }
+                    None => {
+                        self.source_lineages.insert(
                             key,
-                            Served::Known {
-                                version: next_ver,
-                                record: rec_mag,
+                            SourceLineage {
+                                source: source.clone(),
+                                revisions: Vec::new(),
+                                active_index: 0,
+                                conflicts: Vec::new(),
+                                unavailable: Some(unavail),
                             },
                         );
                     }
@@ -1470,10 +1951,10 @@ impl View {
 
     /// Resolve a listing by FIFO BFS over stated parent agreements (`ParamValue::Agreement`),
     /// preserving stated precedence (listing -> direct parents -> grandparents), accumulating
-    /// parent provenance records, and tracking `Wanted::Terms` and `Wanted::SourceVersion`.
+    /// parent provenance records, and recording exact identified unresolved obligations.
     fn resolved_listing(&self, raw: &Listing) -> Listing {
         let mut out = raw.clone();
-        let mut owed = Vec::new();
+        let mut obligations: Vec<ObligationKind> = Vec::new();
         let mut queue: VecDeque<Agreement> = VecDeque::new();
         for p in &raw.params {
             if let ParamValue::Agreement { agreement } = &p.value {
@@ -1511,24 +1992,183 @@ impl View {
                         out.params.push(p.clone());
                     }
                 }
-            } else if !owed.contains(&Wanted::Terms) {
-                owed.push(Wanted::Terms);
-            }
-        }
-
-        // Check whether any referenced external source document (ParamValue::Source) is unserved.
-        for p in &out.params {
-            if let ParamValue::Source { source } = &p.value {
-                if matches!(self.served(source), Served::Owed)
-                    && !owed.contains(&Wanted::SourceVersion)
-                {
-                    owed.push(Wanted::SourceVersion);
+            } else {
+                let ob = ObligationKind::ParentAgreementMissing { agreement: parent };
+                if !obligations.contains(&ob) {
+                    obligations.push(ob);
                 }
             }
         }
 
-        out.owed = owed;
+        // Identify every referenced external governing source whose version or body is missing.
+        for p in &out.params {
+            if let ParamValue::Source { source } = &p.value {
+                let url = if source.id().registry() == b"url" {
+                    Some(String::from_utf8_lossy(source.id().code()).into_owned())
+                } else {
+                    None
+                };
+                match self.source_resolution(source) {
+                    SourceResolution::Unacquired => {
+                        let ob = ObligationKind::GoverningSourceUnfetched {
+                            source: source.clone(),
+                            url,
+                        };
+                        if !obligations.contains(&ob) {
+                            obligations.push(ob);
+                        }
+                    }
+                    SourceResolution::Active {
+                        version,
+                        has_body: false,
+                        ..
+                    } => {
+                        let ob = ObligationKind::GoverningBodyMissing {
+                            source: source.clone(),
+                            digest: version.digest,
+                            url,
+                        };
+                        if !obligations.contains(&ob) {
+                            obligations.push(ob);
+                        }
+                    }
+                    SourceResolution::Active { has_body: true, .. }
+                    | SourceResolution::NormativeConflict { .. }
+                    | SourceResolution::Unavailable { .. } => {}
+                }
+            }
+        }
+
+        out.obligations = obligations;
         out
+    }
+
+    /// Return all concrete identified acquisition obligations across every declared listing and
+    /// account in `View` (preserving exact target, issuer/URL, stage, and dependent entities).
+    pub fn acquisition_obligations(&self) -> Vec<AcquisitionObligation> {
+        let mut by_key: BTreeMap<ObligationKey, AcquisitionObligation> = BTreeMap::new();
+        for raw in self.listings.values() {
+            let resolved = self.resolved_listing(raw);
+            let dep = format!(
+                "{}:{}",
+                String::from_utf8_lossy(resolved.agreement.id().registry()),
+                String::from_utf8_lossy(resolved.agreement.id().code()),
+            );
+            for ob in resolved.obligations {
+                let key = match &ob {
+                    ObligationKind::ParentAgreementMissing { agreement } => {
+                        ObligationKey::ParentAgreement(scoped_key(agreement.id()))
+                    }
+                    ObligationKind::GoverningSourceUnfetched { source, .. } => {
+                        ObligationKey::GoverningSource(scoped_key(source.id()))
+                    }
+                    ObligationKind::GoverningBodyMissing { source, digest, .. } => {
+                        ObligationKey::GoverningBody(
+                            scoped_key(source.id()),
+                            digest.bytes().to_vec(),
+                        )
+                    }
+                    ObligationKind::HistoryStreamIncomplete {
+                        origin,
+                        account,
+                        asset,
+                        stream,
+                    } => ObligationKey::HistoryStream(
+                        origin.clone(),
+                        account.clone(),
+                        scoped_key(asset.id()),
+                        stream.clone(),
+                    ),
+                };
+                let entry = by_key.entry(key.clone()).or_insert_with(|| AcquisitionObligation {
+                    key,
+                    kind: ob,
+                    dependents: BTreeSet::new(),
+                });
+                entry.dependents.insert(dep.clone());
+            }
+        }
+        for ((origin, account, asset_key), ledger) in &self.accounts {
+            let dep = format!(
+                "{origin}:{account}:{}",
+                String::from_utf8_lossy(&asset_key.1)
+            );
+            if ledger.required_streams.is_empty() {
+                if !ledger.window_complete() {
+                    let key = ObligationKey::HistoryStream(
+                        origin.clone(),
+                        account.clone(),
+                        asset_key.clone(),
+                        "*".to_owned(),
+                    );
+                    let entry = by_key.entry(key.clone()).or_insert_with(|| AcquisitionObligation {
+                        key,
+                        kind: ObligationKind::HistoryStreamIncomplete {
+                            origin: origin.clone(),
+                            account: account.clone(),
+                            asset: ledger.asset.clone(),
+                            stream: "*".to_owned(),
+                        },
+                        dependents: BTreeSet::new(),
+                    });
+                    entry.dependents.insert(dep);
+                }
+            } else {
+                for stream in &ledger.required_streams {
+                    if !ledger.completed_streams.contains(stream) {
+                        let key = ObligationKey::HistoryStream(
+                            origin.clone(),
+                            account.clone(),
+                            asset_key.clone(),
+                            stream.clone(),
+                        );
+                        let entry =
+                            by_key
+                                .entry(key.clone())
+                                .or_insert_with(|| AcquisitionObligation {
+                                    key,
+                                    kind: ObligationKind::HistoryStreamIncomplete {
+                                        origin: origin.clone(),
+                                        account: account.clone(),
+                                        asset: ledger.asset.clone(),
+                                        stream: stream.clone(),
+                                    },
+                                    dependents: BTreeSet::new(),
+                                });
+                        entry.dependents.insert(dep.clone());
+                    }
+                }
+            }
+        }
+        by_key.into_values().collect()
+    }
+
+    /// Derive the zero-count invariant summary strictly from the identified obligation table and
+    /// active normative conflicts.
+    pub fn acquisition_gap_summary(&self) -> AcquisitionGapSummary {
+        let mut summary = AcquisitionGapSummary::default();
+        for ob in self.acquisition_obligations() {
+            match ob.kind {
+                ObligationKind::ParentAgreementMissing { .. } => {
+                    summary.parent_agreements_missing += 1;
+                }
+                ObligationKind::GoverningSourceUnfetched { .. } => {
+                    summary.governing_sources_unfetched += 1;
+                }
+                ObligationKind::GoverningBodyMissing { .. } => {
+                    summary.governing_bodies_missing += 1;
+                }
+                ObligationKind::HistoryStreamIncomplete { .. } => {
+                    summary.history_streams_incomplete += 1;
+                }
+            }
+        }
+        summary.normative_conflicts = self
+            .source_lineages
+            .values()
+            .filter(|l| l.has_conflict())
+            .count();
+        summary
     }
 
     pub fn listings(&self) -> Vec<Listing> {
@@ -1570,17 +2210,46 @@ impl View {
         &self.payout_fixes
     }
 
-    pub fn reports(&self) -> &BTreeMap<ReportKey, ReportState> {
-        &self.reports
+    pub fn stream_ticks(&self) -> &BTreeMap<StreamTickKey, StreamTickState> {
+        &self.stream_ticks
     }
 
-    pub fn reports_of(&self, quantity: &Quantity) -> Vec<&ReportState> {
+    pub fn stream_ticks_of(&self, quantity: &Quantity) -> Vec<&StreamTickState> {
         let qk = scoped_key(quantity.id());
-        self.reports
+        self.stream_ticks
             .iter()
             .filter(|((_, rk, _), _)| *rk == qk)
             .map(|(_, state)| state)
             .collect()
+    }
+
+    pub fn official_releases(&self) -> &BTreeMap<ReleaseKey, OfficialReleaseState> {
+        &self.official_releases
+    }
+
+    pub fn official_releases_of(&self, quantity: &Quantity) -> Vec<&OfficialReleaseState> {
+        let qk = scoped_key(quantity.id());
+        self.official_releases
+            .iter()
+            .filter(|((_, rk, _), _)| *rk == qk)
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    pub fn lifecycle_signals(&self) -> &BTreeMap<Key, Vec<LifecycleRecord>> {
+        &self.lifecycle_signals
+    }
+
+    pub fn clock_truths(&self) -> &BTreeMap<Key, ClockTruth> {
+        &self.clock_truths
+    }
+
+    /// Tightest measured wall-clock uncertainty bound (`±ns`) across authoritative time sources.
+    pub fn clock_uncertainty_ns(&self) -> Option<u64> {
+        self.clock_truths
+            .values()
+            .filter_map(|c| c.uncertainty_ns)
+            .min()
     }
 
     pub fn accounts(&self) -> &BTreeMap<AccountKey, AccountLedger> {
@@ -1592,10 +2261,18 @@ impl View {
             .get(&(origin.to_owned(), account.to_owned(), scoped_key(asset.id())))
     }
 
-    pub fn served(&self, source: &Source) -> Served {
-        match self.served.get(&scoped_key(source.id())) {
-            Some(s) => s.clone(),
-            None => Served::Owed,
+    pub fn source_lineage(&self, source: &Source) -> Option<&SourceLineage> {
+        self.source_lineages.get(&scoped_key(source.id()))
+    }
+
+    pub fn source_lineages(&self) -> &BTreeMap<Key, SourceLineage> {
+        &self.source_lineages
+    }
+
+    pub fn source_resolution(&self, source: &Source) -> SourceResolution {
+        match self.source_lineages.get(&scoped_key(source.id())) {
+            Some(lineage) => lineage.resolution(),
+            None => SourceResolution::Unacquired,
         }
     }
 
@@ -2948,37 +3625,119 @@ mod tests {
             .find(|p| p.quantity == q_rule)
             .expect("rule");
         assert!(rule_param.value == ParamValue::Flag { value: true });
-        // Unserved PDF surfaced in owed
-        assert!(resolved.owed.contains(&Wanted::SourceVersion));
-        assert!(!resolved.owed.contains(&Wanted::Terms));
+        // Unfetched PDF surfaced as an identified GoverningSourceUnfetched obligation (zero
+        // missing parent agreements).
+        assert!(resolved.obligations.iter().any(|ob| matches!(
+            ob,
+            ObligationKind::GoverningSourceUnfetched { source, .. } if source == &pdf
+        )));
+        assert!(!resolved
+            .obligations
+            .iter()
+            .any(|ob| matches!(ob, ObligationKind::ParentAgreementMissing { .. })));
+        assert_eq!(view.acquisition_gap_summary().governing_sources_unfetched, 1);
+        assert_eq!(view.acquisition_gap_summary().parent_agreements_missing, 0);
         assert_eq!(resolved.records.len(), 3);
 
-        // Conflicting SourceServed transitions to Disputed
+        // Ordered issuer amendment advances the active head (even when an older revision arrives
+        // out of order later!), whereas un-ordered competing digests surface a NormativeConflict!
         let d1 = Digest::from_bytes(&[1u8; 32]).expect("d1");
         let d2 = Digest::from_bytes(&[2u8; 32]).expect("d2");
+        let d3 = Digest::from_bytes(&[3u8; 32]).expect("d3");
+        let t1 = utc_from_wall_ns(1_700_000_000_000_000_000);
+        let t2 = utc_from_wall_ns(1_700_000_100_000_000_000);
+        let t0 = utc_from_wall_ns(1_699_999_900_000_000_000);
+        // Digest-only observation clears Unfetched but leaves GoverningBodyMissing until bytes land!
         view.apply(
             3,
             stamp(4),
             &Event::SourceServed {
                 source: pdf.clone(),
-                digest: d1,
+                digest: d1.clone(),
+                version_tag: Some("v1".to_owned()),
+                published_at: Some(t1.clone()),
+                effective_at: None,
+                supersedes: None,
+                content_type: Some("application/pdf".to_owned()),
+                body: None,
             },
         );
-        assert!(matches!(view.served(&pdf), Served::Known { .. }));
+        assert!(matches!(
+            view.source_resolution(&pdf),
+            SourceResolution::Active { has_body: false, revision_count: 1, .. }
+        ));
+        assert_eq!(view.acquisition_gap_summary().governing_sources_unfetched, 0);
+        assert_eq!(view.acquisition_gap_summary().governing_bodies_missing, 1);
+
+        // Ordered amendment with newer published_at + body advances active head & closes body gap!
         view.apply(
             4,
             stamp(5),
             &Event::SourceServed {
                 source: pdf.clone(),
-                digest: d2,
+                digest: d2.clone(),
+                version_tag: Some("v2".to_owned()),
+                published_at: Some(t2.clone()),
+                effective_at: None,
+                supersedes: Some(d1),
+                content_type: Some("application/pdf".to_owned()),
+                body: Some(b"amended rulebook v2".to_vec()),
             },
         );
-        assert!(view.served(&pdf) == Served::Disputed);
+        assert!(matches!(
+            view.source_resolution(&pdf),
+            SourceResolution::Active { ref version, has_body: true, revision_count: 2, .. }
+            if version.digest == d2
+        ));
+        assert_eq!(view.acquisition_gap_summary().governing_bodies_missing, 0);
 
-        // Determination finality & preliminary non-overwrite + forecast causality
+        // Out-of-order fetch of older revision t0 MUST NOT downgrade active head d2!
         view.apply(
             5,
             stamp(6),
+            &Event::SourceServed {
+                source: pdf.clone(),
+                digest: d3.clone(),
+                version_tag: Some("v0".to_owned()),
+                published_at: Some(t0),
+                effective_at: None,
+                supersedes: None,
+                content_type: Some("application/pdf".to_owned()),
+                body: Some(b"historic v0".to_vec()),
+            },
+        );
+        assert!(matches!(
+            view.source_resolution(&pdf),
+            SourceResolution::Active { ref version, revision_count: 3, .. }
+            if version.digest == d2
+        ));
+
+        // Conflicting distinct digest at the SAME published_at with no supersedes -> NormativeConflict!
+        let d_conflict = Digest::from_bytes(&[4u8; 32]).expect("d_conflict");
+        view.apply(
+            6,
+            stamp(7),
+            &Event::SourceServed {
+                source: pdf.clone(),
+                digest: d_conflict,
+                version_tag: Some("v2-alt".to_owned()),
+                published_at: Some(t2),
+                effective_at: None,
+                supersedes: None,
+                content_type: Some("application/pdf".to_owned()),
+                body: Some(b"conflicting v2".to_vec()),
+            },
+        );
+        assert!(matches!(
+            view.source_resolution(&pdf),
+            SourceResolution::NormativeConflict { ref competing } if competing.len() == 2
+        ));
+        assert_eq!(view.acquisition_gap_summary().normative_conflicts, 1);
+
+        // Determination finality & preliminary non-overwrite + forecast causality
+        view.apply(
+            7,
+            stamp(8),
             &Event::Determination {
                 listing: m.clone(),
                 value: Q::one(),
@@ -2988,11 +3747,11 @@ mod tests {
                 preliminary: true,
             },
         );
-        view.apply(6, stamp(7), &Event::SettlementFinalized { listing: m.clone() });
+        view.apply(8, stamp(9), &Event::SettlementFinalized { listing: m.clone() });
         assert!(!view.payout_fix(&m).expect("fix").preliminary);
         // Late preliminary cannot overwrite final
         view.apply(
-            7,
+            9,
             stamp(8),
             &Event::Determination {
                 listing: m.clone(),
@@ -3525,5 +4284,114 @@ mod tests {
             },
         );
         assert_eq!(view.open_reserves().len(), 0);
+    }
+
+    #[test]
+    fn orthogonal_streams_official_releases_lifecycle_book_retirement_and_clock_truth() {
+        let mut view = View::new();
+        let m = mkt("KXBTC-LIVE");
+        // Seed a full L2 book on `m`.
+        view.apply(
+            0,
+            stamp(1),
+            &Event::BookSnapshot {
+                origin: "kalshi".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: Q::from_u64(45),
+                    qty: Q::from_u64(10),
+                }],
+                asks: vec![BookLevel {
+                    price: Q::from_u64(55),
+                    qty: Q::from_u64(10),
+                }],
+                sequence: Some(1),
+            },
+        );
+        assert!(view.book("kalshi", &m).is_some());
+
+        // Continuous StreamTick stays on `stream_ticks` (separate from official_releases).
+        let cfb_qty = Quantity::of(Scoped::of(b"cfbenchmarks", b"BRTI"));
+        view.apply(
+            1,
+            stamp(2),
+            &Event::StreamTick {
+                party: Party::of(Scoped::of(b"party", b"cfbenchmarks")),
+                quantity: cfb_qty.clone(),
+                stream_label: "BRTI".to_owned(),
+                value: Q::from_u64(94_500),
+                unit: usd_unit(),
+                valid_at: None,
+            },
+        );
+        assert_eq!(view.stream_ticks_of(&cfb_qty).len(), 1);
+        assert!(view.official_releases().is_empty());
+
+        // OfficialRelease preserves first_print separately from later revisions even when revision 1
+        // arrives before revision 0 (out-of-order fetch never corrupts first_print!).
+        let cpi_qty = Quantity::of(Scoped::of(b"bls", b"CPI_YOY"));
+        let bls = Party::of(Scoped::of(b"party", b"bls"));
+        view.apply(
+            2,
+            stamp(3),
+            &Event::OfficialRelease {
+                party: bls.clone(),
+                quantity: cpi_qty.clone(),
+                period: "2026-11".to_owned(),
+                value: Q::from_u64(37),
+                unit: usd_unit(),
+                revision_seq: 1,
+                published_at: None,
+                valid_at: None,
+            },
+        );
+        view.apply(
+            3,
+            stamp(4),
+            &Event::OfficialRelease {
+                party: bls,
+                quantity: cpi_qty.clone(),
+                period: "2026-11".to_owned(),
+                value: Q::from_u64(36),
+                unit: usd_unit(),
+                revision_seq: 0,
+                published_at: None,
+                valid_at: None,
+            },
+        );
+        let rel = view.official_releases_of(&cpi_qty)[0];
+        assert!(rel.first_print == Q::from_u64(36));
+        assert!(rel.latest_value == Q::from_u64(37));
+        assert_eq!(rel.revisions.len(), 2);
+
+        // LifecycleSignal::Halted immediately retires live resting L2 book on `m`.
+        view.apply(
+            4,
+            stamp(5),
+            &Event::LifecycleSignal {
+                origin: "kalshi".to_owned(),
+                target: m.clone(),
+                kind: LifecycleKind::Halted,
+                detail: "deactivated".to_owned(),
+                effective_at: None,
+            },
+        );
+        assert!(view.book("kalshi", &m).is_none());
+        assert_eq!(view.lifecycle_signals().len(), 1);
+
+        // ClockReading exposes explicit ±uncertainty_ns bound.
+        view.apply(
+            5,
+            stamp(6),
+            &Event::ClockReading {
+                authority: Party::of(Scoped::of(b"party", b"cloudflare_ntp")),
+                server_utc: utc_from_wall_ns(1_796_900_000_000_000_000),
+                offset_ns: Some(-420_000),
+                uncertainty_ns: Some(1_250_000),
+            },
+        );
+        assert_eq!(view.clock_uncertainty_ns(), Some(1_250_000));
     }
 }

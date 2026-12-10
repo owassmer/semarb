@@ -15,7 +15,7 @@ use exact::name::{Agreement, Source};
 use exact::num::{Cmp, Mag};
 use exact::schema::{ByteSpan, Citation, Digest, ParamValue, Passage, SourceVersion};
 use sha2::{Digest as _, Sha256};
-use view::{Listing, Served, View};
+use view::{Listing, SourceResolution, View};
 
 use crate::source_text::{Fault, Section, SourceText};
 
@@ -580,8 +580,10 @@ impl Corpus {
                 None => Available::Awaited { served: None },
             };
         };
-        match view.served(&name.0) {
-            Served::Known { version, record } => {
+        match view.source_resolution(&name.0) {
+            SourceResolution::Active {
+                version, record, ..
+            } => {
                 let matching = cached.filter(|document| document.version() == &version);
                 let served = Some(SourceEvidence { version, record });
                 match matching {
@@ -589,8 +591,10 @@ impl Corpus {
                     None => Available::Awaited { served },
                 }
             }
-            Served::Owed => Available::Awaited { served: None },
-            Served::Disputed => Available::Disputed,
+            SourceResolution::Unacquired | SourceResolution::Unavailable { .. } => {
+                Available::Awaited { served: None }
+            }
+            SourceResolution::NormativeConflict { .. } => Available::Disputed,
         }
     }
 

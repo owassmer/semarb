@@ -522,7 +522,13 @@ pub(crate) fn event(
             let b = Builder::new(Kind::SettlementFinalized, subject, since_ns);
             b.finish()
         }
-        Event::Report {
+        Event::StreamTick {
+            value,
+            unit,
+            valid_at,
+            ..
+        }
+        | Event::OfficialRelease {
             value,
             unit,
             valid_at,
@@ -531,6 +537,35 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::Report, subject, since_ns);
             b.valued(value, unit);
             b.opt_instant(valid_at.as_ref(), &wall);
+            b.finish()
+        }
+        Event::LifecycleSignal {
+            kind, effective_at, ..
+        } => {
+            let mut b = Builder::new(Kind::Maintenance, subject, since_ns);
+            b.flag(matches!(
+                kind,
+                view::LifecycleKind::Halted
+                    | view::LifecycleKind::Closed
+                    | view::LifecycleKind::Finalized
+            ));
+            b.opt_instant(effective_at.as_ref(), &wall);
+            b.finish()
+        }
+        Event::ClockReading {
+            server_utc,
+            uncertainty_ns,
+            ..
+        } => {
+            let mut b = Builder::new(Kind::Report, subject, since_ns);
+            b.opt_instant(Some(server_utc), &wall);
+            b.push(match uncertainty_ns {
+                Some(ns) => match usize::try_from(*ns) {
+                    Ok(u) => count_of(u),
+                    Err(_) => count_of(usize::MAX),
+                },
+                None => 0.0,
+            });
             b.finish()
         }
         Event::BalanceAttested {
@@ -616,7 +651,7 @@ pub(crate) fn event(
             b.flag(*terminal);
             b.finish()
         }
-        Event::SourceServed { .. } => {
+        Event::SourceServed { .. } | Event::SourceUnavailable { .. } => {
             let b = Builder::new(Kind::SourceServed, subject, since_ns);
             b.finish()
         }

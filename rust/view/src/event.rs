@@ -33,6 +33,18 @@ pub struct LevelUpdate {
     pub op: LevelOp,
 }
 
+/// Positive MECE lifecycle transition kind for an agreement, market, or event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LifecycleKind {
+    Created,
+    Activated,
+    Halted,
+    Resumed,
+    Closed,
+    Finalized,
+    CorporateAction,
+}
+
 /// Positive MECE dispatch outcome for an [`Event::OrderDispatched`].
 ///
 /// Only `PreSendRefused` and `VenueRejected` prove no order exposure exists at the venue;
@@ -121,15 +133,47 @@ pub enum Event {
     /// Venue settlement-finality notice promoting an already-recorded preliminary determination to
     /// final (`preliminary = false`), e.g. Kalshi WS `market_lifecycle_v2` `"settled"`.
     SettlementFinalized { listing: Agreement },
-    /// Authoritative external measurement, milestone, or index tick (CF Benchmarks, Kalshi
-    /// milestones, BLS, NWS, SEC, NTP).
-    Report {
+    /// Continuous measurement stream tick (index/benchmark ticks such as CF Benchmarks, live
+    /// sports scores/milestones with true measured values, physical/sensor streams). Orthogonal to
+    /// periodic official releases and lifecycle transitions.
+    StreamTick {
+        party: Party,
+        quantity: Quantity,
+        stream_label: String,
+        value: Q,
+        unit: UnitSpec,
+        valid_at: Option<UtcInstant>,
+    },
+    /// Authoritative periodic official release (e.g. BLS CPI, NWS observation, SEC filing) with
+    /// explicit `period` and `revision_seq` (`0` = first print, `1+` = subsequent revision) so
+    /// payout laws distinguishing first-release vs. revised values stay exact.
+    OfficialRelease {
         party: Party,
         quantity: Quantity,
         period: String,
         value: Q,
         unit: UnitSpec,
+        revision_seq: u32,
+        published_at: Option<UtcInstant>,
         valid_at: Option<UtcInstant>,
+    },
+    /// Contract, market, or event lifecycle transition (created, activated, halted, resumed,
+    /// closed, finalized, corporate action). `Halted`, `Closed`, and `Finalized` immediately
+    /// invalidate live resting books for `target`.
+    LifecycleSignal {
+        origin: String,
+        target: Agreement,
+        kind: LifecycleKind,
+        detail: String,
+        effective_at: Option<UtcInstant>,
+    },
+    /// Authoritative time-authority reading (e.g. Cloudflare NTPv4) carrying explicit wall-clock
+    /// offset and round-trip uncertainty bound (`±uncertainty_ns`).
+    ClockReading {
+        authority: Party,
+        server_utc: UtcInstant,
+        offset_ns: Option<i64>,
+        uncertainty_ns: Option<u64>,
     },
     /// Keeper balance attestation on explicit orthogonal accounting coordinates.
     /// Each venue populates only the coordinates it actually states (`None` = unstated).
@@ -192,8 +236,27 @@ pub enum Event {
         terminal: bool,
         status: String,
     },
-    /// An issuer served exact bytes of a governing source document identified by SHA-256 digest.
-    SourceServed { source: Source, digest: Digest },
+    /// An issuer served exact bytes/digest of a governing source document, carrying explicit
+    /// publication/effective timestamps, version tag, and amendment-supersedes lineage so legal
+    /// precedence never depends on fetch order.
+    SourceServed {
+        source: Source,
+        digest: Digest,
+        version_tag: Option<String>,
+        published_at: Option<UtcInstant>,
+        effective_at: Option<UtcInstant>,
+        supersedes: Option<Digest>,
+        content_type: Option<String>,
+        body: Option<Vec<u8>>,
+    },
+    /// Genuine external-world unavailability explicitly returned by an issuer archive (e.g. HTTP
+    /// 404/410), kept strictly distinct from unfetched pipeline obligations.
+    SourceUnavailable {
+        source: Source,
+        status_code: u16,
+        detail: String,
+        observed_utc: Option<UtcInstant>,
+    },
     /// Operator maintenance state transition invalidating open books on that origin.
     Maintenance { origin: String, active: bool },
     /// Operator authorization word binding the worst-case loss cap for a live run (immutable once
@@ -236,8 +299,8 @@ pub fn scoped_key(id: &Scoped) -> (Vec<u8>, Vec<u8>) {
 
 impl Event {
     /// Whether this domain event carries permanent account, custody, provenance, determination,
-    /// settlement, lifecycle, or authoritative observation state that MUST never be dropped by
-    /// rolling market-data retention.
+    /// settlement, lifecycle, clock, or authoritative observation state that MUST never be dropped
+    /// by rolling market-data retention.
     ///
     /// Only transient order-book snapshots/deltas (`BookSnapshot`, `BookUpdates`) and public trade
     /// prints (`TradePrint`) are rolling-eligible, and even those are promoted verbatim if pinned
@@ -252,13 +315,17 @@ impl Event {
             | Event::VenueTermDeclared(_)
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
-            | Event::Report { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
             | Event::BalanceAttested { .. }
             | Event::CashPosting { .. }
             | Event::HistoryWindow { .. }
             | Event::Fill { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
             | Event::WordStated { .. }
             | Event::OrderSubmitted { .. }

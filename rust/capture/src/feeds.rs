@@ -34,6 +34,8 @@ use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
 use wire::ws::{WsConnection, WsMessage};
 
+use crate::governing::GoverningQueue;
+use crate::governor::{Priority, RateGovernor};
 use crate::{StopSignal, TwsConfig};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,7 +83,11 @@ fn gunzip_strict(resp: Response) -> Result<(u16, Vec<u8>), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn http_get_interruptible(
+    origin: &str,
+    priority: Priority,
+    governor: &RateGovernor,
     host: &str,
     port: u16,
     target: &str,
@@ -89,6 +95,12 @@ fn http_get_interruptible(
     trust: &TrustStore,
     stop: &StopSignal,
 ) -> io::Result<Response> {
+    if let Err(err) = governor.acquire(origin, priority, stop, None) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("rate governor aborted ({err:?})"),
+        ));
+    }
     let mut guard = None;
     let mut conn = HttpConnection::connect_interruptible(
         host,
@@ -102,7 +114,9 @@ fn http_get_interruptible(
             Ok(())
         },
     )?;
-    conn.request("GET", target, headers, None, stop.flag())
+    let resp = conn.request("GET", target, headers, None, stop.flag())?;
+    governor.observe_response(origin, &resp);
+    Ok(resp)
 }
 
 fn sign_headers(
@@ -199,10 +213,12 @@ fn fetch_kalshi_paginated(
     base_path: &str,
     limit: u32,
     full_walk: bool,
+    priority: Priority,
     account: &str,
     writer: &TapeWriter,
     creds: &Credentials,
     trust: &TrustStore,
+    governor: &RateGovernor,
     stop: &StopSignal,
 ) -> bool {
     let mut cursor: Option<String> = None;
@@ -224,7 +240,9 @@ fn fetch_kalshi_paginated(
                 return false;
             }
         };
-        let resp = match http_get_interruptible(host, 443, &target, &hdrs, trust, stop) {
+        let resp = match http_get_interruptible(
+            "kalshi", priority, governor, host, 443, &target, &hdrs, trust, stop,
+        ) {
             Ok(r) => r,
             Err(_) => return false,
         };
@@ -305,6 +323,8 @@ pub fn run_kalshi_rest(
     trust: Arc<TrustStore>,
     tickers: Arc<RwLock<Vec<String>>>,
     ws_wakes: Vec<WakeHandle>,
+    governor: Arc<RateGovernor>,
+    governing: Arc<GoverningQueue>,
     stop: StopSignal,
 ) {
     let account = creds.account_id("kalshi").to_owned();
@@ -317,11 +337,22 @@ pub fn run_kalshi_rest(
         if !stop.is_stopped() {
             let target = "/trade-api/v2/events?status=open&with_nested_markets=true&limit=200";
             if let Ok(hdrs) = sign_headers(&creds, "kalshi", "GET", &host, target, false) {
-                if let Ok(resp) = http_get_interruptible(&host, 443, target, &hdrs, &trust, &stop) {
+                if let Ok(resp) = http_get_interruptible(
+                    "kalshi",
+                    Priority::LiveDiscovery,
+                    &governor,
+                    &host,
+                    443,
+                    target,
+                    &hdrs,
+                    &trust,
+                    &stop,
+                ) {
                     if resp.status == 200 {
                         match gunzip_strict(resp) {
                             Ok((_, body)) => {
                                 if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                                    let _ = governing.extract_and_enqueue_from_json(&val);
                                     let mut found = Vec::new();
                                     if let Some(evs) = val.get("events").and_then(Value::as_array) {
                                         for ev in evs {
@@ -392,6 +423,9 @@ pub fn run_kalshi_rest(
                 true,
             ) {
                 if let Ok(resp) = http_get_interruptible(
+                    "kalshi",
+                    Priority::LiveDiscovery,
+                    &governor,
                     &host,
                     443,
                     "/trade-api/v2/portfolio/balance",
@@ -428,10 +462,12 @@ pub fn run_kalshi_rest(
                 "/trade-api/v2/portfolio/orders",
                 200,
                 false,
+                Priority::LiveDiscovery,
                 &account,
                 &writer,
                 &creds,
                 &trust,
+                &governor,
                 &stop,
             );
 
@@ -460,8 +496,19 @@ pub fn run_kalshi_rest(
                 }
                 let full_walk = !genesis_done[idx];
                 if fetch_kalshi_paginated(
-                    stream_id, &host, channel, path, *limit, full_walk, &account, &writer, &creds,
-                    &trust, &stop,
+                    stream_id,
+                    &host,
+                    channel,
+                    path,
+                    *limit,
+                    full_walk,
+                    Priority::HistoryBackfill,
+                    &account,
+                    &writer,
+                    &creds,
+                    &trust,
+                    &governor,
+                    &stop,
                 ) {
                     genesis_done[idx] = true;
                 }
@@ -478,10 +525,23 @@ pub fn run_kalshi_rest(
         {
             let target = "/trade-api/v2/series";
             if let Ok(hdrs) = sign_headers(&creds, "kalshi", "GET", &host, target, false) {
-                if let Ok(resp) = http_get_interruptible(&host, 443, target, &hdrs, &trust, &stop) {
+                if let Ok(resp) = http_get_interruptible(
+                    "kalshi",
+                    Priority::LiveDiscovery,
+                    &governor,
+                    &host,
+                    443,
+                    target,
+                    &hdrs,
+                    &trust,
+                    &stop,
+                ) {
                     if resp.status == 200 {
                         match gunzip_strict(resp) {
                             Ok((_, body)) => {
+                                if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                                    let _ = governing.extract_and_enqueue_from_json(&val);
+                                }
                                 let landing = writer.segment_index();
                                 if !record_http_body(
                                     &writer,
@@ -657,6 +717,7 @@ pub fn run_kalshi_ws(
 /// Polymarket US REST poller: fetches open events first (immediately waking `run_pmus_ws` so L2
 /// books start streaming in <1s), then balances, open orders, and full cursor-to-EOF pagination of
 /// `/v1/portfolio/activities` (`nextCursor` -> `eof == true`).
+#[allow(clippy::too_many_arguments)]
 pub fn run_pmus_rest(
     stream_id: u64,
     writer: Arc<TapeWriter>,
@@ -664,6 +725,8 @@ pub fn run_pmus_rest(
     trust: Arc<TrustStore>,
     slugs: Arc<RwLock<Vec<String>>>,
     ws_wake: WakeHandle,
+    governor: Arc<RateGovernor>,
+    governing: Arc<GoverningQueue>,
     stop: StopSignal,
 ) {
     let host = "api.polymarket.us";
@@ -677,11 +740,22 @@ pub fn run_pmus_rest(
             let gw_host = "gateway.polymarket.us";
             let target = "/v1/events?active=true&closed=false&limit=100";
             let hdrs = vec![Header::plain("User-Agent", "SemArb/1.0")];
-            if let Ok(resp) = http_get_interruptible(gw_host, 443, target, &hdrs, &trust, &stop) {
+            if let Ok(resp) = http_get_interruptible(
+                "polymarket-us",
+                Priority::LiveDiscovery,
+                &governor,
+                gw_host,
+                443,
+                target,
+                &hdrs,
+                &trust,
+                &stop,
+            ) {
                 if resp.status == 200 {
                     match gunzip_strict(resp) {
                         Ok((_, body)) => {
                             if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                                let _ = governing.extract_and_enqueue_from_json(&val);
                                 let mut found = Vec::new();
                                 if let Some(evs) = val.get("events").and_then(Value::as_array) {
                                     for ev in evs {
@@ -742,8 +816,17 @@ pub fn run_pmus_rest(
                     return;
                 }
                 if let Ok(hdrs) = sign_headers(&creds, "polymarket-us", "GET", host, target, true) {
-                    if let Ok(resp) = http_get_interruptible(host, 443, target, &hdrs, &trust, &stop)
-                    {
+                    if let Ok(resp) = http_get_interruptible(
+                        "polymarket-us",
+                        Priority::LiveDiscovery,
+                        &governor,
+                        host,
+                        443,
+                        target,
+                        &hdrs,
+                        &trust,
+                        &stop,
+                    ) {
                         if resp.status == 200 {
                             match gunzip_strict(resp) {
                                 Ok((_, body)) => {
@@ -791,7 +874,17 @@ pub fn run_pmus_rest(
                             break;
                         }
                     };
-                let resp = match http_get_interruptible(host, 443, &target, &hdrs, &trust, &stop) {
+                let resp = match http_get_interruptible(
+                    "polymarket-us",
+                    Priority::HistoryBackfill,
+                    &governor,
+                    host,
+                    443,
+                    &target,
+                    &hdrs,
+                    &trust,
+                    &stop,
+                ) {
                     Ok(r) => r,
                     Err(_) => break,
                 };
@@ -1113,11 +1206,14 @@ pub fn run_ibkr_tws(
 /// and `/v2/accounts/{uuid}/transactions` (`starting_after`) to venue EOF, establishing both
 /// required cash-history streams (`rest/transactions` and `rest/fills`) for zero-residual USD
 /// reconciliation.
+#[allow(clippy::too_many_arguments)]
 pub fn run_coinbase_rest(
     stream_id: u64,
     writer: Arc<TapeWriter>,
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
+    governor: Arc<RateGovernor>,
+    governing: Arc<GoverningQueue>,
     stop: StopSignal,
 ) {
     let host = "api.coinbase.com";
@@ -1145,8 +1241,17 @@ pub fn run_coinbase_rest(
                 let Ok(hdrs) = sign_headers(&creds, "coinbase", "GET", host, &target, true) else {
                     break;
                 };
-                let Ok(resp) = http_get_interruptible(host, 443, &target, &hdrs, &trust, &stop)
-                else {
+                let Ok(resp) = http_get_interruptible(
+                    "coinbase",
+                    Priority::LiveDiscovery,
+                    &governor,
+                    host,
+                    443,
+                    &target,
+                    &hdrs,
+                    &trust,
+                    &stop,
+                ) else {
                     break;
                 };
                 if resp.status != 200 {
@@ -1213,8 +1318,17 @@ pub fn run_coinbase_rest(
                 let Ok(hdrs) = sign_headers(&creds, "coinbase", "GET", host, &target, true) else {
                     break;
                 };
-                let Ok(resp) = http_get_interruptible(host, 443, &target, &hdrs, &trust, &stop)
-                else {
+                let Ok(resp) = http_get_interruptible(
+                    "coinbase",
+                    Priority::HistoryBackfill,
+                    &governor,
+                    host,
+                    443,
+                    &target,
+                    &hdrs,
+                    &trust,
+                    &stop,
+                ) else {
                     break;
                 };
                 if resp.status != 200 {
@@ -1291,9 +1405,17 @@ pub fn run_coinbase_rest(
                         else {
                             break;
                         };
-                        let Ok(resp) =
-                            http_get_interruptible(host, 443, &target, &hdrs, &trust, &stop)
-                        else {
+                        let Ok(resp) = http_get_interruptible(
+                            "coinbase",
+                            Priority::HistoryBackfill,
+                            &governor,
+                            host,
+                            443,
+                            &target,
+                            &hdrs,
+                            &trust,
+                            &stop,
+                        ) else {
                             break;
                         };
                         if resp.status != 200 {
@@ -1365,11 +1487,23 @@ pub fn run_coinbase_rest(
                     return;
                 }
                 if let Ok(hdrs) = sign_headers(&creds, "coinbase", "GET", host, target, true) {
-                    if let Ok(resp) = http_get_interruptible(host, 443, target, &hdrs, &trust, &stop)
-                    {
+                    if let Ok(resp) = http_get_interruptible(
+                        "coinbase",
+                        Priority::LiveDiscovery,
+                        &governor,
+                        host,
+                        443,
+                        target,
+                        &hdrs,
+                        &trust,
+                        &stop,
+                    ) {
                         if resp.status == 200 {
                             match gunzip_strict(resp) {
                                 Ok((_, body)) => {
+                                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                                        let _ = governing.extract_and_enqueue_from_json(&val);
+                                    }
                                     if !record_http_body(
                                         &writer,
                                         &stop,
@@ -1530,7 +1664,7 @@ pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<TapeWriter>, stop: StopSig
                     account: String::new(),
                     direction: Direction::In,
                     kind: 4,
-                    payload: reading.raw_reply.to_vec(),
+                    payload: reading.to_wire_payload(),
                 },
             ) {
                 return;

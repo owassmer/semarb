@@ -2420,10 +2420,10 @@ fn decode_balance_tag(
             hold: None,
             net_liquidation: Some(amount),
         }]),
-        "BuyingPower" | "SettledCash" => Ok(vec![Event::Report {
+        "BuyingPower" | "SettledCash" => Ok(vec![Event::StreamTick {
             party: Party::of(Scoped::of(b"party", b"ibkr")),
             quantity: Quantity::of(Scoped::of(b"ibkr account_summary", tag.as_bytes())),
-            period: format!("{acct}:{currency}"),
+            stream_label: format!("{acct}:{currency}"),
             value: amount,
             unit: usd_unit(),
             valid_at: None,
@@ -2717,10 +2717,10 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     _ => account.to_owned(),
                 };
                 let qty = parse_q_str(ORIGIN, channel, "Position.position", pos_s)?;
-                evs.push(Event::Report {
+                evs.push(Event::StreamTick {
                     party: Party::of(Scoped::of(b"party", b"ibkr")),
                     quantity: Quantity::of(Scoped::of(b"ibkr position", code.as_bytes())),
-                    period: acct,
+                    stream_label: acct,
                     value: qty,
                     unit: pure_unit(),
                     valid_at: None,

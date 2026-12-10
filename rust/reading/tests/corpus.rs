@@ -62,8 +62,8 @@ fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
     assert!(book.cut == view.cut() && book.cut == Mag::from_u64(2));
     assert!(book.listing.records.iter().any(Mag::is_zero));
     assert!(
-        !book.listing.owed.is_empty(),
-        "the listing's parent terms are still owed"
+        !book.listing.obligations.is_empty(),
+        "the listing's missing parent terms are surfaced as identified obligations"
     );
     let corpus = Corpus::default();
     let scope = book.close(&corpus);
@@ -203,7 +203,7 @@ fn a_shared_term_and_governing_passage_reach_the_exact_joint_cash_law() {
     assert!(joint
         .listings
         .iter()
-        .all(|listing| !listing.owed.is_empty()));
+        .all(|listing| !listing.obligations.is_empty()));
     let paid_whole = |paid: &Paid| match paid {
         Paid::Exact { value } => Some(value == &whole),
         Paid::Determined { .. } | Paid::Unresolved => None,

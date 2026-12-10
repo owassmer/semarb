@@ -364,7 +364,7 @@ fn moved_report(
 ) -> Result<Option<Encoded>, LatentError> {
     let mut moved_ev = report.event.clone();
     match &mut moved_ev {
-        Event::Report { value, .. } => {
+        Event::StreamTick { value, .. } | Event::OfficialRelease { value, .. } => {
             *value = value.mul(&branch.ratio.to_q());
         }
         Event::ListingDeclared { .. }
@@ -375,12 +375,15 @@ fn moved_report(
         | Event::TradePrint { .. }
         | Event::Determination { .. }
         | Event::SettlementFinalized { .. }
+        | Event::LifecycleSignal { .. }
+        | Event::ClockReading { .. }
         | Event::BalanceAttested { .. }
         | Event::CashPosting { .. }
         | Event::HistoryWindow { .. }
         | Event::Fill { .. }
         | Event::OrderState { .. }
         | Event::SourceServed { .. }
+        | Event::SourceUnavailable { .. }
         | Event::Maintenance { .. }
         | Event::WordStated { .. }
         | Event::OrderSubmitted { .. }

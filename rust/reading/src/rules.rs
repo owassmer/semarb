@@ -457,7 +457,7 @@ impl Compiled {
                     listing: ListingEvidence {
                         listing: book.listing.agreement,
                         records: book.listing.records,
-                        owed: book.listing.owed,
+                        obligations: book.listing.obligations,
                     },
                     threshold,
                     sources_owed,

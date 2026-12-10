@@ -49,6 +49,7 @@ use wire::sign::Header;
 use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
 
+use crate::governor::{Priority, RateGovernor};
 use crate::{StopSignal, TwsConfig};
 
 /// Parsed operator authorization word (`--word PATH`).
@@ -437,6 +438,7 @@ fn extract_endpoint_id_param<'a>(
 /// Serve order submissions on a mode-0600 Unix socket, folding the authoritative tape directly
 /// (replay on startup + catch-up before every decision) and dispatching over each venue's
 /// declarative [`OrderTransport`] (`http1_tls` or `tws_proto`) with zero venue-name branching.
+#[allow(clippy::too_many_arguments)]
 pub fn serve_order_boundary(
     submissions: Submissions,
     writer: Arc<TapeWriter>,
@@ -444,6 +446,7 @@ pub fn serve_order_boundary(
     trust: Arc<TrustStore>,
     host_overrides: BTreeMap<String, String>,
     tws_cfg: Option<TwsConfig>,
+    governor: Arc<RateGovernor>,
     stop: StopSignal,
 ) {
     let mut reader = match TapeReader::open(&writer.dir()) {
@@ -487,6 +490,7 @@ pub fn serve_order_boundary(
                     &host_overrides,
                     tws_cfg.as_ref(),
                     &mut tws_sessions,
+                    &governor,
                     &stop,
                 );
             }
@@ -552,6 +556,7 @@ fn handle_order(
     host_overrides: &BTreeMap<String, String>,
     tws_cfg: Option<&TwsConfig>,
     tws_sessions: &mut BTreeMap<String, TwsOrderSession>,
+    governor: &RateGovernor,
     stop: &StopSignal,
 ) {
     let Ok(req) = serde_json::from_slice::<Value>(&pending.payload) else {
@@ -1302,6 +1307,29 @@ fn handle_order(
         Vec<(u16, Vec<u8>)>,
     ) = match ep_cfg.transport {
         OrderTransport::Http1Tls => {
+            let priority = if is_cancel {
+                Priority::CancelHedge
+            } else {
+                Priority::OrderSubmit
+            };
+            if let Err(err) = governor.acquire(origin, priority, stop, Some(deadline_instant)) {
+                let reason = match err {
+                    crate::governor::AcquireError::Stopped => "stopped_in_rate_governor",
+                    crate::governor::AcquireError::DeadlineExpired => {
+                        "deadline_expired_in_rate_governor"
+                    }
+                };
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    reason,
+                );
+                return;
+            }
             let signer = creds.get(origin).expect("verified pre-WAL");
             let body_bytes = match req.get("body") {
                 Some(b) if !b.is_null() => b.to_string().into_bytes(),
@@ -1378,52 +1406,55 @@ fn handle_order(
                     format!("wire_uncertain: {err}"),
                     Vec::new(),
                 ),
-                (_, Ok(resp)) => match resp.status {
-                    200..=299 => {
-                        let frames = if !resp.body.is_empty() && ep_cfg.ack_channel.is_some() {
-                            vec![(resp.status, resp.body)]
-                        } else {
-                            Vec::new()
-                        };
-                        (
-                            DispatchStatus::Accepted,
+                (_, Ok(resp)) => {
+                    governor.observe_response(origin, &resp);
+                    match resp.status {
+                        200..=299 => {
+                            let frames = if !resp.body.is_empty() && ep_cfg.ack_channel.is_some() {
+                                vec![(resp.status, resp.body)]
+                            } else {
+                                Vec::new()
+                            };
+                            (
+                                DispatchStatus::Accepted,
+                                true,
+                                format!("http {}", resp.status),
+                                frames,
+                            )
+                        }
+                        // HTTP 409 Conflict can indicate a duplicate accepted order: treat
+                        // conservatively as WireUncertain so active reserves are NEVER released!
+                        408 | 409 | 429 | 500..=599 => (
+                            DispatchStatus::WireUncertain,
                             true,
-                            format!("http {}", resp.status),
-                            frames,
-                        )
+                            format!("http {} (uncertain)", resp.status),
+                            Vec::new(),
+                        ),
+                        400..=499 => {
+                            let err_code = match serde_json::from_slice::<Value>(&resp.body) {
+                                Ok(v) => v
+                                    .get("error")
+                                    .and_then(|e| e.get("code"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                Err(_) => None,
+                            };
+                            let msg = match err_code {
+                                Some(code) if !code.is_empty() => {
+                                    format!("http {} rejected ({code})", resp.status)
+                                }
+                                _ => format!("http {} rejected", resp.status),
+                            };
+                            (DispatchStatus::VenueRejected, false, msg, Vec::new())
+                        }
+                        other => (
+                            DispatchStatus::WireUncertain,
+                            true,
+                            format!("http {other} unexpected"),
+                            Vec::new(),
+                        ),
                     }
-                    // HTTP 409 Conflict can indicate a duplicate accepted order: treat
-                    // conservatively as WireUncertain so active reserves are NEVER released!
-                    408 | 409 | 429 | 500..=599 => (
-                        DispatchStatus::WireUncertain,
-                        true,
-                        format!("http {} (uncertain)", resp.status),
-                        Vec::new(),
-                    ),
-                    400..=499 => {
-                        let err_code = match serde_json::from_slice::<Value>(&resp.body) {
-                            Ok(v) => v
-                                .get("error")
-                                .and_then(|e| e.get("code"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            Err(_) => None,
-                        };
-                        let msg = match err_code {
-                            Some(code) if !code.is_empty() => {
-                                format!("http {} rejected ({code})", resp.status)
-                            }
-                            _ => format!("http {} rejected", resp.status),
-                        };
-                        (DispatchStatus::VenueRejected, false, msg, Vec::new())
-                    }
-                    other => (
-                        DispatchStatus::WireUncertain,
-                        true,
-                        format!("http {other} unexpected"),
-                        Vec::new(),
-                    ),
-                },
+                }
             }
         }
         OrderTransport::TwsProto => {

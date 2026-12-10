@@ -71,7 +71,9 @@ impl Latent {
         for (ev_idx, ev) in events.iter().enumerate() {
             for subject in Subject::of_event(ev) {
                 let key = subject.key();
-                if let Event::Report { quantity, .. } = ev {
+                if let Event::StreamTick { quantity, .. } | Event::OfficialRelease { quantity, .. } =
+                    ev
+                {
                     pending_reports.push((quantity.clone(), key.clone(), ev_idx));
                 }
                 let round = match last_round.get(&key) {
