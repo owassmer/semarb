@@ -1,0 +1,81 @@
+{
+  "frozen_from_commit": "2c00f902641dea5a54ace8fc88361af3030802f5",
+  "section_marker": "## Track B \u2014",
+  "items": [
+    {
+      "id": "B1",
+      "body_sha256": "df5d9e0cfaf5d97c44916f8101833d413a96453e6ae73939cab0b02fbad0d0ec",
+      "title": "B1. Build-time typed schema codegen & complete component mappers across all connected venues"
+    },
+    {
+      "id": "B2",
+      "body_sha256": "f3dc60bb5cd478c5b7a25431d7246a78e46861519f3a24b2e2998a912a754aea",
+      "title": "B2. Zero-residual 4-venue retained & live account reconciliation through the single fold"
+    },
+    {
+      "id": "B3",
+      "body_sha256": "165ad0bdd375921b12ed7e1579f16e1456e91e57fda1edac455b8a6a5349c770",
+      "title": "B3. Host-wide venue rate-limit ledger & latency instrumentation"
+    },
+    {
+      "id": "C1",
+      "body_sha256": "963bf4aeec48227d22ffee9d6993f8e00f0ee46608ebca37588d8cf0c2ddf712",
+      "title": "C1. Implement `#![no_std]` `rust/exact/src/certificate.rs` & generalize `exact` funding/admission"
+    },
+    {
+      "id": "C2",
+      "body_sha256": "98fc31d4433aebcbb08db06ff2bc66c55236577a0b3f306d2e2a42a99f939ef1",
+      "title": "C2. Wire `proposer` + `SoPlex` + live `View` + `reading` + `latent` into one deciding `desk`"
+    },
+    {
+      "id": "C3",
+      "body_sha256": "821fd8da4001dcab1803915ff88519f84e2825d0f5d5cf32d9dd38c798e5e723",
+      "title": "C3. Shadow measurement, demo drill, and live autonomous trading launch"
+    },
+    {
+      "id": "D1",
+      "body_sha256": "0c325fd90713521524ca948c62801428343a9b3c63180698e039f74d9ae85292",
+      "title": "D1. Complete native Burn 7-label GLiNER2.5 extractor, PDF/document addressing & semantic hierarchy"
+    },
+    {
+      "id": "D2",
+      "body_sha256": "f6f09678058a8cd2afbd12386e8b25f5549e1af70a2359b7ad9c2b318057c232",
+      "title": "D2. Implement & train native Burn `ClauseBiaffineHypergraphHead`"
+    },
+    {
+      "id": "D3",
+      "body_sha256": "d78a8b1612a784c53d09117bb4faed289f0aa529d611315c9f86bb886819368e",
+      "title": "D3. Wire deterministic zero-decode `judge` prefill partitions & Provenance-Stratified Credal E-Graph"
+    },
+    {
+      "id": "D4",
+      "body_sha256": "9779feb9d444ea6b0e4cd9805adfa81dd0db806ef8dd6dbe807607f91b9d72f4",
+      "title": "D4. Full-sample settlement-history validation & empirical wall soundness"
+    },
+    {
+      "id": "E1",
+      "body_sha256": "e17dbcf110a4e7527303427d0cc08c158961e99630bced265e363df0bddc43a3",
+      "title": "E1. Stabilize joint training & unfreeze state encoder (`step` weights)"
+    },
+    {
+      "id": "E2",
+      "body_sha256": "3ec4009691ac061d288f6d59b5043b8bd5b072c0826171e4669effd353b525b5",
+      "title": "E2. Build the full $Z^*$ head suite sharing one Burn state"
+    },
+    {
+      "id": "E3",
+      "body_sha256": "4a37026e081066a4cbb0486d40b1f7fe3ac9c31f75c6156b7e419d38c2b18b01",
+      "title": "E3. Durable live prospective issuance, anytime-valid calibration & continuous online learning"
+    },
+    {
+      "id": "F1",
+      "body_sha256": "ee48736bc0f304d9b0f8596a79db146c3951b830b7d2f0bf63da4eb4294883c9",
+      "title": "F1. Extend Lean 4 refinement proofs over the trimmed `Exact.Funs`"
+    },
+    {
+      "id": "F2",
+      "body_sha256": "2e82318ca9f6a7d4b689d13a9bdca38cc631d56cef9688fa4a709415b5d238c3",
+      "title": "F2. Scale compute & low-latency hosting strictly from realized bankroll growth"
+    }
+  ]
+}

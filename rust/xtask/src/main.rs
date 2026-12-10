@@ -1345,6 +1345,328 @@ fn cmd_gate(
     result
 }
 
+const ROADMAP_LOCK_SHA256: &str =
+    "4668f64c64a043788a02262d863fa44c262679c938dd8e033d8befe9c8d1e025";
+
+fn line_matches_prefix(line: &str, prefix: &str) -> bool {
+    let lb = line.as_bytes();
+    let pb = prefix.as_bytes();
+    lb.len() >= pb.len() && &lb[..pb.len()] == pb
+}
+
+struct ParsedRoadmapItem {
+    id: String,
+    checked: bool,
+    body_sha256: String,
+}
+
+fn parse_frozen_roadmap_items(
+    roadmap_text: &str,
+    marker: &str,
+) -> Result<Vec<ParsedRoadmapItem>, String> {
+    let lines: Vec<&str> = roadmap_text.split_inclusive('\n').collect();
+    let mut start = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line_matches_prefix(line, marker) {
+            start = Some(idx);
+            break;
+        }
+    }
+    let Some(mut i) = start else {
+        return Err(format!("missing frozen roadmap section marker `{marker}`"));
+    };
+
+    let mut out = Vec::new();
+    while i < lines.len() {
+        let line = lines[i];
+        let unchecked = line_matches_prefix(line, "- [ ] **");
+        let checked = line_matches_prefix(line, "- [x] **");
+        if unchecked || checked {
+            let rest = &line["- [ ] ".len()..];
+            let mut dot_pos = None;
+            for (pos, b) in rest.bytes().enumerate() {
+                if b == b'.' {
+                    dot_pos = Some(pos);
+                    break;
+                }
+            }
+            let Some(dot) = dot_pos else {
+                return Err(format!("malformed roadmap item header: {line}"));
+            };
+            if dot < 2 || &rest.as_bytes()[..2] != b"**" {
+                return Err(format!("malformed bold roadmap item header: {line}"));
+            }
+            let id = rest[2..dot].to_owned();
+            let mut body = String::from(rest);
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if line_matches_prefix(next, "- [ ] **")
+                    || line_matches_prefix(next, "- [x] **")
+                    || line_matches_prefix(next, "## ")
+                    || next == "---\n"
+                    || next == "---"
+                {
+                    break;
+                }
+                body.push_str(next);
+                i += 1;
+            }
+            while body.as_bytes().last() == Some(&b'\n') {
+                body.pop();
+            }
+            body.push('\n');
+            out.push(ParsedRoadmapItem {
+                id,
+                checked,
+                body_sha256: sha256_bytes(body.as_bytes()),
+            });
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn required_acceptance_tests(item_id: &str) -> &'static [(&'static str, &'static str)] {
+    match item_id {
+        "B1" => &[("codec", "acceptance_b1"), ("capture", "acceptance_b1")],
+        "B2" => &[("intake", "acceptance_b2")],
+        "B3" => &[("capture", "acceptance_b3")],
+        "C1" => &[("exact", "acceptance_c1"), ("proposer", "acceptance_c1")],
+        "C2" => &[("proposer", "acceptance_c2_soplex"), ("desk", "acceptance_c2")],
+        "C3" => &[("capture", "acceptance_c3_drill")],
+        "D1" => &[("reading", "acceptance_d1")],
+        "D2" => &[("reading", "acceptance_d2")],
+        "D3" => &[("reading", "acceptance_d3"), ("judge", "acceptance_d3")],
+        "D4" => &[("reading", "acceptance_d4")],
+        "E1" => &[("latent", "acceptance_e1")],
+        "E2" => &[("latent", "acceptance_e2")],
+        "E3" => &[("desk", "acceptance_e3")],
+        "F2" => &[("desk", "acceptance_f2")],
+        _ => &[],
+    }
+}
+
+fn check_roadmap_item_gate(
+    item_id: &str,
+    paths: &Paths,
+    execute_tests: bool,
+) -> Result<(), Vec<String>> {
+    let mut unmet = Vec::new();
+    let root = &paths.repo_root;
+
+    if item_id == "C2" {
+        // Structural Cargo metadata check (zero substring proxies).
+        let meta_out = Command::new(&paths.cargo_bin)
+            .current_dir(&paths.rust_dir)
+            .env("PATH", &paths.path_env)
+            .args(["metadata", "--format-version=1", "--no-deps", "--locked", "--offline"])
+            .output();
+        match meta_out {
+            Ok(out) if out.status.success() => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                    let mut has_proposer = false;
+                    let mut has_judge = false;
+                    let mut reading_default_features = false;
+                    if let Some(pkgs) = val["packages"].as_array() {
+                        for pkg in pkgs {
+                            if pkg["name"].as_str() == Some("desk") {
+                                if let Some(deps) = pkg["dependencies"].as_array() {
+                                    for d in deps {
+                                        if d["kind"].is_null() {
+                                            match d["name"].as_str() {
+                                                Some("proposer") => has_proposer = true,
+                                                Some("judge") => has_judge = true,
+                                                Some("reading") => {
+                                                    reading_default_features =
+                                                        d["uses_default_features"].as_bool()
+                                                            == Some(true);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !has_proposer {
+                        unmet.push("desk missing normal dependency on `proposer`".to_owned());
+                    }
+                    if !has_judge {
+                        unmet.push("desk missing normal dependency on `judge`".to_owned());
+                    }
+                    if !reading_default_features {
+                        unmet.push(
+                            "desk disables `reading` default features (GLiNER2.5 encoder off)"
+                                .to_owned(),
+                        );
+                    }
+                } else {
+                    unmet.push("failed to parse `cargo metadata` JSON for C2 check".to_owned());
+                }
+            }
+            _ => unmet.push("`cargo metadata` failed during C2 check".to_owned()),
+        }
+    }
+
+    if item_id == "C3" && !root.join("data/live_launch_receipt.json").is_file() {
+        unmet.push("missing live --word launch receipt (data/live_launch_receipt.json)".to_owned());
+    }
+
+    if item_id == "F1" {
+        let lean_acc = root.join("lean/SemArb/Realization/AcceptanceF1.lean");
+        if !lean_acc.is_file() {
+            unmet.push("missing lean/SemArb/Realization/AcceptanceF1.lean".to_owned());
+        } else if execute_tests {
+            let mut cmd = Command::new(&paths.lake_bin);
+            cmd.current_dir(&paths.lean_dir)
+                .env("PATH", &paths.path_env)
+                .env_remove("CI")
+                .args(["env", "lean"])
+                .arg(&lean_acc);
+            if let Err(err) = run_checked(&mut cmd, "AcceptanceF1.lean") {
+                unmet.push(err);
+            }
+        }
+        return if unmet.is_empty() { Ok(()) } else { Err(unmet) };
+    }
+
+    let targets = required_acceptance_tests(item_id);
+    if targets.is_empty() {
+        unmet.push(format!("no executable acceptance target registered for `{item_id}`"));
+        return Err(unmet);
+    }
+
+    for &(crate_name, test_name) in targets {
+        let test_file = root
+            .join("rust")
+            .join(crate_name)
+            .join("tests")
+            .join(format!("{test_name}.rs"));
+        if !test_file.is_file() {
+            unmet.push(format!(
+                "missing executable acceptance test `rust/{crate_name}/tests/{test_name}.rs`"
+            ));
+            continue;
+        }
+        if execute_tests {
+            let mut cmd = Command::new(&paths.cargo_bin);
+            cmd.current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .args([
+                    "test",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                    "-p",
+                    crate_name,
+                    "--test",
+                    test_name,
+                ]);
+            match run_checked(&mut cmd, &format!("{crate_name}::{test_name}")) {
+                Ok(stdout) => {
+                    if bytes_contain(stdout.as_bytes(), b"0 passed; 0 failed;") {
+                        unmet.push(format!(
+                            "acceptance test `{crate_name}::{test_name}` executed 0 tests"
+                        ));
+                    }
+                }
+                Err(err) => unmet.push(err),
+            }
+        }
+    }
+
+    if unmet.is_empty() {
+        Ok(())
+    } else {
+        Err(unmet)
+    }
+}
+
+fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, String> {
+    let repo_root = &paths.repo_root;
+    let lock_path = repo_root.join("docs/roadmap.lock.json");
+    let roadmap_path = repo_root.join("docs/ROADMAP.md");
+    let lock_bytes = fs::read(&lock_path)
+        .map_err(|err| format!("failed to read {}: {err}", lock_path.display()))?;
+    let lock_sha = sha256_bytes(&lock_bytes);
+    if lock_sha != ROADMAP_LOCK_SHA256 {
+        return Err(format!(
+            "docs/roadmap.lock.json sha256 mismatch: expected {ROADMAP_LOCK_SHA256}, got {lock_sha}"
+        ));
+    }
+    let lock_val: Value = serde_json::from_slice(&lock_bytes)
+        .map_err(|err| format!("parse roadmap.lock.json: {err}"))?;
+    let marker = lock_val["section_marker"]
+        .as_str()
+        .ok_or_else(|| "roadmap.lock.json missing section_marker".to_owned())?;
+    let expected_arr = lock_val["items"]
+        .as_array()
+        .ok_or_else(|| "roadmap.lock.json missing items".to_owned())?;
+
+    let roadmap_text = fs::read_to_string(&roadmap_path)
+        .map_err(|err| format!("failed to read {}: {err}", roadmap_path.display()))?;
+    let actual_items = parse_frozen_roadmap_items(&roadmap_text, marker)?;
+
+    if actual_items.len() != expected_arr.len() {
+        return Err(format!(
+            "frozen roadmap item count drifted: expected {}, got {}",
+            expected_arr.len(),
+            actual_items.len()
+        ));
+    }
+
+    let mut checked_count = 0usize;
+    for (exp, act) in expected_arr.iter().zip(actual_items.iter()) {
+        let exp_id = exp["id"]
+            .as_str()
+            .ok_or_else(|| "roadmap.lock.json item missing id".to_owned())?;
+        let exp_sha = exp["body_sha256"]
+            .as_str()
+            .ok_or_else(|| "roadmap.lock.json item missing body_sha256".to_owned())?;
+        if act.id != exp_id {
+            return Err(format!(
+                "frozen roadmap item order drifted: expected `{exp_id}`, got `{}`",
+                act.id
+            ));
+        }
+        if act.body_sha256 != exp_sha {
+            return Err(format!(
+                "frozen acceptance criteria modified for `{exp_id}`: expected sha256 {exp_sha}, got {}",
+                act.body_sha256
+            ));
+        }
+        if act.checked {
+            checked_count += 1;
+            if let Err(reasons) = check_roadmap_item_gate(exp_id, paths, execute_tests) {
+                return Err(format!(
+                    "roadmap item `{exp_id}` marked [x] while acceptance unmet:\n  - {}",
+                    reasons.join("\n  - ")
+                ));
+            }
+        }
+    }
+
+    Ok(json!({
+        "lock_sha256": lock_sha,
+        "frozen_items": actual_items.len(),
+        "checked_items": checked_count
+    }))
+}
+
 fn cmd_gate_inner(
     paths: &Paths,
     scratch: &Path,
@@ -1354,6 +1676,8 @@ fn cmd_gate_inner(
 ) -> Result<(), String> {
     // 0. The release configuration the proofs are of is the one cargo resolves.
     let release_profile_json = release_profile_held(paths, scratch)?;
+    // 0b. Frozen roadmap acceptance lock & executable checkbox verification.
+    let roadmap_lock_json = verify_roadmap_lock(paths, true)?;
 
     // 1. Strict Clippy on workspace & exact in --release.
     let mut clippy = Command::new(&paths.cargo_bin);
@@ -1478,6 +1802,7 @@ fn cmd_gate_inner(
         "rustc": rustc_v.trim(),
         "lean_toolchain": lean_toolchain.trim(),
         "release_profile": release_profile_json,
+        "roadmap_lock": roadmap_lock_json,
         "pins": {
             "cargo_lock_sha256": lock_sha,
             "charon_sha256": charon_sha,
@@ -1703,5 +2028,20 @@ mod tests {
             super::resolve_target_dir(rust, Some(std::ffi::OsStr::new("target/recorder"))),
             PathBuf::from("/repo/rust/target/recorder")
         );
+    }
+
+    #[test]
+    fn roadmap_lock_passes_current_and_refuses_tampering_or_premature_checkoff() {
+        let p = paths();
+        assert!(super::verify_roadmap_lock(&p, false).is_ok());
+        for id in [
+            "B1", "B2", "B3", "C1", "C2", "C3", "D1", "D2", "D3", "D4", "E1", "E2", "E3", "F1",
+            "F2",
+        ] {
+            assert!(
+                super::check_roadmap_item_gate(id, &p, false).is_err(),
+                "expected premature checkoff refusal for {id}"
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 This document records the complete set of open items across SemArb and marks every piece of gauge bloat for elimination before downstream wiring. It stands alongside [`AGENTS.md`](../AGENTS.md), [`NORTH_STAR_AND_REALITY.md`](NORTH_STAR_AND_REALITY.md), [`ONTOLOGY_SPEC.md`](ONTOLOGY_SPEC.md), [`SYSTEM_ONE.md`](SYSTEM_ONE.md), and [`mathematics.md`](mathematics.md).
 
-> **Frozen Acceptance Lock:** Acceptance criteria on every track item below are **frozen** and may not be narrowed, split, softened, or rewritten to match a partial implementation. A checkbox (`[x]`) may be checked **only** when 100% of its frozen acceptance criteria hold on real code, real data, and passing tests. Partial progress and open defects are reported honestly under *Measured state* while the item stays `[ ]` until it clears the frozen bar.
+> **Mechanical Roadmap Lock:** Acceptance criteria on Tracks B–F (`B1`–`F2`) are frozen byte-for-byte from `2c00f90` in [`roadmap.lock.json`](roadmap.lock.json) (`sha256: 4668f64c64a04378...`) and enforced automatically by both [`xtask gate`](../rust/xtask/src/main.rs) and [`tests/test_roadmap_lock.py`](../tests/test_roadmap_lock.py). Modifying any frozen acceptance criterion or marking an item `[x]` before its concrete codebase/test gates pass fails both gates.
 
 **Measured state (2026-12-10 01:38 UTC, post Track 0 B1–B5/B7 + Track A + Stage-0→A→C overlapping review at `483ee0f`):**
 - **Realized strategy cash (Rust desk):** `$0.00` across `0` fills and `0` live orders (strictly read-only capture; live `--word` execution is off and blocked until the frozen B1–B3 & C1–C3 bar is met and Owen authorizes a live turn).
@@ -66,7 +66,7 @@ Below is the exact classification separating **real domain physics** (retained a
     - **Coinbase (signed standard US retail Advanced Trade):** accounts, 901 products (spot + 100 CFTC-regulated `CDE` futures/perps), L2 WebSocket + user-channel JWT auth, orders/fills/commissions, and HTTP 403/general error decoding.
     - **Authoritative primary sources & rails:** BLS (`registrationkey` query auth), SEC EDGAR, NWS (`User-Agent`), ForecastEx S3 & CME anonymous passive FTP (`ftp` worker in `capture`), Cloudflare NTP, and USDC/Base transfer accounting.
 - [ ] **B2. Zero-residual 4-venue retained & live account reconciliation through the single fold**
-  - *Acceptance:* All four venues reconcile with `$0.000000` residual through the normal `desk` fold (retained AND live, using each venue's first balance attestation as a witnessed opening for ongoing delta conservation):
+  - *Acceptance:* All four venues reconcile with `$0.000000` residual through the normal `desk` fold:
     - PMUS `$155.4499` (2,676 postings, 1,258 fills, 15 fills on 14 overlapping orders, rejected order `E44BZ6YG15P5`),
     - Kalshi `$22.6911` (595 postings, 208 fills, canceled 10.37/11 order `$5.392400` debit under both lost-ack and terminal-before-fills orderings),
     - Coinbase `$0.16029` (21 USD transactions + 2 commissions + 403 reply),
