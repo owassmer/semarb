@@ -1,4 +1,5 @@
-//! Desk CLI: read-only inspection, live tape following, account tie-out, and rulebook compilation.
+//! Desk CLI: read-only inspection, live tape following, account tie-out, rulebook compilation,
+//! and shadow whole-view decision valuation (`decide`).
 //!
 //! ```text
 //! desk count TAPE
@@ -7,6 +8,7 @@
 //! desk reconcile TAPE
 //! desk rulebooks TAPE
 //! desk streams TAPE
+//! desk decide TAPE [--with-latent] [--max-scopes N]
 //! ```
 
 use std::env;
@@ -15,14 +17,17 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use desk::decide::{decide_view, format_scope_line, DecideConfig, ScopeStatus};
 use desk::Desk;
 use exact::fees::CashCheck;
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
+use latent::Latent;
+use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams> TAPE";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide> TAPE [--with-latent] [--max-scopes N]";
 
 fn format_mag(m: &Mag) -> String {
     if m.is_zero() {
@@ -72,9 +77,30 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or_else(|| USAGE.to_owned())?;
     let tape_arg = args.next().ok_or_else(|| USAGE.to_owned())?;
+    let mut with_latent = false;
+    let mut max_scopes: Option<usize> = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--with-latent" => with_latent = true,
+            "--max-scopes" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--max-scopes requires an integer argument".to_owned())?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|err| format!("invalid --max-scopes {raw:?}: {err}"))?;
+                max_scopes = Some(parsed);
+            }
+            other => return Err(format!("unrecognized flag {other:?}; {USAGE}")),
+        }
+    }
     let tape_dir = Path::new(&tape_arg);
 
-    let mut desk = Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?;
+    let mut desk = if cmd == "decide" && with_latent {
+        Desk::open(tape_dir, Latent::new(0)).map_err(|err| format!("open desk: {err}"))?
+    } else {
+        Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?
+    };
 
     match cmd.as_str() {
         "count" => {
@@ -188,6 +214,54 @@ fn run() -> Result<(), String> {
                 compiled.shared_values.len(),
                 compiled.supplied_documents.len()
             );
+        }
+        "decide" => {
+            desk.catch_up().map_err(|err| err.to_string())?;
+            let corpus = Corpus::default();
+            let config = DecideConfig {
+                max_scopes,
+                ..DecideConfig::default()
+            };
+            let latent_ctx = match (desk.latent(), desk.state()) {
+                (Some(l), Some(s)) => Some((l, s)),
+                _ => None,
+            };
+            let summary = decide_view(desk.view(), &corpus, latent_ctx, &config);
+            println!(
+                "cut={} active_full_books={} scopes={} certified={} dead={} open_gaps={} refuted={} rejected={} unpriced={} ranked_moves={} elapsed_us={}",
+                summary.cut,
+                summary.active_full_books,
+                summary.scopes_evaluated,
+                summary.certified_surplus,
+                summary.provably_dead,
+                summary.open_gaps,
+                summary.refuted,
+                summary.rejected,
+                summary.unpriced_scopes,
+                summary.ranked_moves.len(),
+                summary.total_elapsed_us
+            );
+            for dec in &summary.decisions {
+                if !matches!(dec.status, ScopeStatus::ProvablyDead { .. }) {
+                    println!("  {}", format_scope_line(dec));
+                }
+            }
+            for dec in summary
+                .decisions
+                .iter()
+                .filter(|d| matches!(d.status, ScopeStatus::ProvablyDead { .. }))
+                .take(15)
+            {
+                println!("  {}", format_scope_line(dec));
+            }
+            for mv in summary.ranked_moves.iter().take(10) {
+                println!(
+                    "  RANKED scope={} net_gain={} rate_per_sec={}",
+                    mv.scope_id,
+                    q_to_ratio_string(&mv.net_gain),
+                    q_to_ratio_string(&mv.net_gain_per_sec)
+                );
+            }
         }
         "follow" => loop {
             let n = desk.catch_up().map_err(|err| err.to_string())?;

@@ -113,6 +113,16 @@ pub fn record_word(writer: &TapeWriter, word: &WordSpec) -> Result<(), String> {
     Ok(())
 }
 
+fn split_host_port(spec: &str, default_port: u16) -> (&str, u16) {
+    match spec.rsplit_once(':') {
+        Some((h, p_str)) if !h.is_empty() => match p_str.parse::<u16>() {
+            Ok(port) => (h, port),
+            Err(_) => (spec, default_port),
+        },
+        _ => (spec, default_port),
+    }
+}
+
 fn valid_order_id_segment(seg: &str) -> bool {
     !seg.is_empty()
         && seg != "."
@@ -638,7 +648,8 @@ fn handle_order(
         return;
     }
 
-    let Ok(mut headers) = signer.sign_request(method, host, target) else {
+    let (connect_host, connect_port) = split_host_port(host, 443);
+    let Ok(mut headers) = signer.sign_request(method, connect_host, target) else {
         refuse_pre_send(
             pending,
             writer,
@@ -656,8 +667,8 @@ fn handle_order(
     //    exact monotonic deadline IMMEDIATELY before writing the first byte to the socket.
     let mut handle_guard = None;
     let conn_res = HttpConnection::connect_interruptible(
-        host,
-        443,
+        connect_host,
+        connect_port,
         trust,
         connect_rem.min(Duration::from_secs(5)),
         Some(Duration::from_secs(10)),

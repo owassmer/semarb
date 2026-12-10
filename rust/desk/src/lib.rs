@@ -7,6 +7,7 @@
 //! commands (`count`, `streams`, `books`, `reconcile`, `rulebooks`) open in view-only mode via
 //! [`Desk::open_view_only`] so zero neural steps are wasted when no latent read is requested.
 
+pub mod decide;
 pub mod settlement;
 
 pub use proposer;

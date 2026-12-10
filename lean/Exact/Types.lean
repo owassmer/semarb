@@ -304,14 +304,54 @@ inductive amount.Expr (I : Type _) (K : Type _) where
   amount.ScalarExpr (amount.Scoped I K) →
   amount.Expr I K
 
-/-- [exact::cumulative::Cumulative]
-    Source: 'exact/src/cumulative.rs', lines 17:0-24:1
+/-- [exact::certificate::RejectReason]
+    Source: 'exact/src/certificate.rs', lines 29:0-64:1
     Visibility: public -/
 @[discriminant isize]
-inductive cumulative.Cumulative where
-| Agrees : num.Q → Std.Usize → cumulative.Cumulative
-| Differs : num.Q → num.Q → Std.Usize → cumulative.Cumulative
-| Unshown : cumulative.Cumulative
+inductive certificate.RejectReason where
+| EmptyWorldSet : certificate.RejectReason
+| EmptyInput : certificate.RejectReason
+| DimensionMismatch : certificate.RejectReason
+| InvalidIndex : certificate.RejectReason
+| NegativeQuantity : certificate.RejectReason
+| NonPositiveWeight : certificate.RejectReason
+| DepthExceeded : certificate.RejectReason
+| WeightMismatch : certificate.RejectReason
+| CostMismatch : certificate.RejectReason
+| LowerBoundMismatch : certificate.RejectReason
+| DualWeightSumInvalid : certificate.RejectReason
+| ShadowPriceMismatch : certificate.RejectReason
+| BudgetMultiplierInvalid : certificate.RejectReason
+| BudgetExceeded : certificate.RejectReason
+| UpperBoundMismatch : certificate.RejectReason
+| WeakDualityViolated : certificate.RejectReason
+| KnotsNotOrdered : certificate.RejectReason
+| ConditioningUncovered : certificate.RejectReason
+| InvalidProbabilityLaw : certificate.RejectReason
+| OutwardPinskerViolated : certificate.RejectReason
+| PayoffRangeViolated : certificate.RejectReason
+| DownsideRangeViolated : certificate.RejectReason
+| TransportedBoundMismatch : certificate.RejectReason
+| ExpectedFloorBelowTarget : certificate.RejectReason
+| DownsideExceedsBudget : certificate.RejectReason
+| DuplicatePool : certificate.RejectReason
+| PoolShortfall : certificate.RejectReason
+| PoolMissing : certificate.RejectReason
+| SameTransferPool : certificate.RejectReason
+| NonPositiveTransfer : certificate.RejectReason
+| MigrationUnavailable : certificate.RejectReason
+| EquityFloorViolated : certificate.RejectReason
+| VoiExceedsGap : certificate.RejectReason
+| TooFewLegs : certificate.RejectReason
+
+/-- [exact::certificate::Verdict]
+    Source: 'exact/src/certificate.rs', lines 68:0-76:1
+    Visibility: public -/
+@[discriminant isize]
+inductive certificate.Verdict (T : Type _) where
+| Established : T → certificate.Verdict T
+| Refuted : Std.Usize → num.Q → certificate.Verdict T
+| Rejected : certificate.RejectReason → certificate.Verdict T
 
 /-- [exact::opt::Opt]
     Source: 'exact/src/opt.rs', lines 14:0-17:1
@@ -320,6 +360,149 @@ inductive cumulative.Cumulative where
 inductive opt.Opt (T : Type _) where
 | None : opt.Opt T
 | Some : T → opt.Opt T
+
+/-- [exact::certificate::CertBookLevel]
+    Source: 'exact/src/certificate.rs', lines 153:0-157:1
+    Visibility: public -/
+structure certificate.CertBookLevel where
+  price : num.Q
+  qty : num.Q
+  max_fee_per_ct : num.Q
+
+/-- [exact::certificate::CertInstrumentBook]
+    Source: 'exact/src/certificate.rs', lines 171:0-175:1
+    Visibility: public -/
+structure certificate.CertInstrumentBook where
+  asks : alloc.vec.Vec certificate.CertBookLevel
+  bids : alloc.vec.Vec certificate.CertBookLevel
+  flat_ticket_fee : num.Q
+
+/-- [exact::certificate::CertFill]
+    Source: 'exact/src/certificate.rs', lines 217:0-222:1
+    Visibility: public -/
+structure certificate.CertFill where
+  instrument : Std.Usize
+  is_buy : Bool
+  level_index : Std.Usize
+  qty : num.Q
+
+/-- [exact::certificate::CertBudget]
+    Source: 'exact/src/certificate.rs', lines 226:0-229:1
+    Visibility: public -/
+structure certificate.CertBudget where
+  loss : num.Q
+  payout_caps : alloc.vec.Vec num.Q
+
+/-- [exact::certificate::CertPrimal]
+    Source: 'exact/src/certificate.rs', lines 233:0-239:1
+    Visibility: public -/
+structure certificate.CertPrimal where
+  weights : alloc.vec.Vec num.Q
+  fills : alloc.vec.Vec certificate.CertFill
+  execution_cost : num.Q
+  worst_world_payoff : num.Q
+  lower_bound : num.Q
+
+/-- [exact::certificate::CertDualEntry]
+    Source: 'exact/src/certificate.rs', lines 243:0-246:1
+    Visibility: public -/
+structure certificate.CertDualEntry where
+  index : Std.Usize
+  weight : num.Q
+
+/-- [exact::certificate::CertDual]
+    Source: 'exact/src/certificate.rs', lines 250:0-256:1
+    Visibility: public -/
+structure certificate.CertDual where
+  support : alloc.vec.Vec certificate.CertDualEntry
+  tail_multipliers : alloc.vec.Vec certificate.CertDualEntry
+  shadow_prices : alloc.vec.Vec num.Q
+  budget_multiplier : num.Q
+  upper_bound : num.Q
+
+/-- [exact::certificate::CertTier1Bracket]
+    Source: 'exact/src/certificate.rs', lines 260:0-263:1
+    Visibility: public -/
+structure certificate.CertTier1Bracket where
+  primal : certificate.CertPrimal
+  dual : certificate.CertDual
+
+/-- [exact::certificate::CheckedBracket]
+    Source: 'exact/src/certificate.rs', lines 267:0-274:1
+    Visibility: public -/
+structure certificate.CheckedBracket where
+  lower_bound : num.Q
+  upper_bound : num.Q
+  execution_cost : num.Q
+  worst_world_payoff : num.Q
+  certified_surplus : Bool
+  provably_dead : Bool
+
+/-- [exact::certificate::FillTotals]
+    Source: 'exact/src/certificate.rs', lines 331:0-334:1 -/
+structure certificate.FillTotals where
+  net_weights : alloc.vec.Vec num.Q
+  cost_before_tickets : num.Q
+
+/-- [exact::certificate::CertAffinePiece]
+    Source: 'exact/src/certificate.rs', lines 772:0-777:1
+    Visibility: public -/
+structure certificate.CertAffinePiece where
+  start_knot : num.Q
+  at_knot : num.Q
+  right_limit : num.Q
+  slope : num.Q
+
+/-- [exact::certificate::CertTier2Credal]
+    Source: 'exact/src/certificate.rs', lines 836:0-851:1
+    Visibility: public -/
+structure certificate.CertTier2Credal where
+  anchors : alloc.vec.Vec (alloc.vec.Vec num.Q)
+  kl_budget_rho : num.Q
+  outward_tv_radius_d : num.Q
+  payoff_vec : alloc.vec.Vec num.Q
+  downside_vec : alloc.vec.Vec num.Q
+  pay_lo : num.Q
+  pay_hi : num.Q
+  down_lo : num.Q
+  down_hi : num.Q
+  min_anchor_pay : num.Q
+  max_anchor_down : num.Q
+  transported_pay_floor : num.Q
+  transported_downside_ceil : num.Q
+  conditioning_covered : Bool
+
+/-- [exact::certificate::CheckedCredal]
+    Source: 'exact/src/certificate.rs', lines 855:0-859:1
+    Visibility: public -/
+structure certificate.CheckedCredal where
+  transported_pay_floor : num.Q
+  transported_downside_ceil : num.Q
+  worst_world_downside : num.Q
+
+/-- [exact::certificate::CertPoolBalance]
+    Source: 'exact/src/certificate.rs', lines 1177:0-1181:1
+    Visibility: public -/
+structure certificate.CertPoolBalance where
+  pool_id : Std.U64
+  cash : num.Q
+  existing_encumbrance : num.Q
+
+/-- [exact::certificate::CertPoolEntry]
+    Source: 'exact/src/certificate.rs', lines 1185:0-1188:1
+    Visibility: public -/
+structure certificate.CertPoolEntry where
+  pool_id : Std.U64
+  amount : num.Q
+
+/-- [exact::cumulative::Cumulative]
+    Source: 'exact/src/cumulative.rs', lines 17:0-24:1
+    Visibility: public -/
+@[discriminant isize]
+inductive cumulative.Cumulative where
+| Agrees : num.Q → Std.Usize → cumulative.Cumulative
+| Differs : num.Q → num.Q → Std.Usize → cumulative.Cumulative
+| Unshown : cumulative.Cumulative
 
 /-- [exact::decimal::Exponents]
     Source: 'exact/src/decimal.rs', lines 37:0-42:1

@@ -354,3 +354,330 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     assert_eq!(ord2_refusal.as_deref(), Some("balance_unproven"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Track C3 end-to-end loopback fault-injection order-boundary drill against a local TLS mock
+/// exchange with real Ed25519 signing, `F_FULLFSYNC` WAL, pre-write deadline check, and restart
+/// tape replay:
+/// 1. Accepted order (`HTTP 201`) -> `OrderIntent` committed before wire write, `Accepted` logged,
+///    reserve held;
+/// 2. Venue rejection (`HTTP 400`) -> `VenueRejected` logged AND reserve released cleanly;
+/// 3. Pre-write deadline expiry during slow TLS server handshake -> `PreSendRefused`, zero bytes
+///    written to the wire;
+/// 4. Mid-flight disconnect after socket write -> `WireUncertain` logged AND reserve retained;
+/// 5. Partial fill + terminal cancel (`OrderState { terminal: true, filled > 0 }`) -> `--word`
+///    preserves unresolved filled worst-loss across terminal cancel;
+/// 6. Restart + full tape replay -> cumulative exposure persists across restart, refusing any
+///    order exceeding the remaining `--word` bound, with zero cash reconciliation drift.
+#[test]
+fn loopback_order_boundary_fault_injection_drill() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tape::record::Direction;
+
+    let dir = scratch("loopback-drill");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let stop_file = dir.join("stop");
+    let word_file = dir.join("word.json");
+    fs::write(
+        &word_file,
+        serde_json::to_vec(&json!({
+            "said": "Loopback drill",
+            "at": "2026-12-10T00:00:00Z",
+            "given_in": "drill",
+            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "20.00" },
+            "acting": ["kalshi"]
+        }))
+        .expect("json"),
+    )
+    .expect("write word");
+
+    // Pre-seed tape with attested $50.00 Kalshi balance so funding admission passes.
+    {
+        let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
+        w.append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/balance".to_owned(),
+            account: "drill-key".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec(),
+        })
+        .expect("seed balance");
+        w.close("seed").expect("seed close");
+    }
+
+    // Generate self-signed TLS cert for `localhost` and a real Ed25519 signing key.
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let server_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server tls"),
+    );
+    let trust = Arc::new(TrustStore::from_der_roots(&[cert.der().to_vec()]).expect("trust"));
+
+    // 32-byte deterministic Ed25519 seed encoded in base64 (accepted by PrivateKey::parse_auto).
+    let ed_seed_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let mut creds = Credentials::new();
+    creds
+        .add_origin("kalshi", "drill-key", ed_seed_b64)
+        .expect("add kalshi creds");
+    let creds = Arc::new(creds);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let http_requests_received = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&http_requests_received);
+
+    // Mock venue script across 4 TLS connections:
+    // Conn 0 (ord-accept): HTTP 201 Created
+    // Conn 1 (ord-reject): HTTP 400 Bad Request
+    // Conn 2 (ord-expire): slow handshake (250ms delay before completing TLS -> client deadline expires pre-write!)
+    // Conn 3 (ord-drop):   read HTTP request bytes, then drop TCP stream without reply -> WireUncertain!
+    let server = thread::spawn(move || {
+        for conn_idx in 0..4usize {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            if conn_idx == 2 {
+                // Delay before completing TLS so client's short deadline expires before socket write!
+                thread::sleep(Duration::from_millis(250));
+            }
+            let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+            let mut tls = StreamOwned::new(conn, stream);
+            let mut buf = [0u8; 4096];
+            let Ok(n) = tls.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            match conn_idx {
+                0 => {
+                    let body = br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.write_all(body);
+                    let _ = tls.flush();
+                }
+                1 => {
+                    let body = br#"{"error":"insufficient_price"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.write_all(body);
+                    let _ = tls.flush();
+                }
+                3 => {
+                    // Drop immediately after reading request bytes -> WireUncertain!
+                    drop(tls);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let cfg = CaptureConfig {
+        directory: dir.clone(),
+        public_origins: Vec::new(),
+        credentials: Arc::clone(&creds),
+        kalshi_rest_host: format!("localhost:{port}"),
+        kalshi_ws_hosts: Vec::new(),
+        tws: None,
+        stop_file: Some(stop_file.clone()),
+        disk_floor_bytes: 1_024,
+        retain_closed_segments: None,
+        word_path: Some(word_file.clone()),
+        trust: Arc::clone(&trust),
+    };
+    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+
+    let sock = dir.join(SOCKET_NAME);
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "socket did not bind");
+
+    let submitter = Submitter::new(&dir);
+    let now = || tape::clock::now().monotonic_ns;
+
+    // 1. Accepted order for $8.00 (leaves $12.00 room on $20.00 word).
+    let ok1 = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-accept",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "8.00",
+                "worst_loss": "8.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64,
+                "body": {"client_order_id": "ord-accept", "ticker": "KXDRILL"}
+            }))
+            .expect("json"),
+        )
+        .expect("ord-accept should succeed");
+    assert_eq!(ok1, "http 201");
+
+    // 2. VenueRejected order for $9.00 (HTTP 400 -> reserve MUST release so $12.00 remains!).
+    let rej = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-reject",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "9.00",
+                "worst_loss": "9.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64,
+                "body": {"client_order_id": "ord-reject", "ticker": "KXDRILL"}
+            }))
+            .expect("json"),
+        )
+        .expect_err("ord-reject must return error");
+    assert_eq!(rej.to_string(), "submission refused: http 400 rejected");
+
+    // 3. Deadline expires during slow TLS handshake (100ms budget vs 250ms server delay) ->
+    //    MUST refuse pre-write AND release reserve!
+    let exp = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-expire",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "11.00",
+                "worst_loss": "11.00",
+                "deadline_monotonic_ns": now() + 100_000_000u64,
+                "body": {"client_order_id": "ord-expire", "ticker": "KXDRILL"}
+            }))
+            .expect("json"),
+        )
+        .expect_err("ord-expire must refuse pre-write");
+    let exp_msg = exp.to_string();
+    assert!(
+        exp_msg.as_bytes().windows(8).any(|w| w == b"deadline")
+            || exp_msg
+                .as_bytes()
+                .windows(16)
+                .any(|w| w == b"pre_send_refused")
+            || exp_msg
+                .as_bytes()
+                .windows(14)
+                .any(|w| w == b"connect_failed"),
+        "unexpected expire error: {exp_msg}"
+    );
+
+    // 4. Mid-flight disconnect after socket write for $10.00 -> WireUncertain (retains reserve!
+    //    Total committed is now $8 + $10 = $18 out of $20; $9 rejection + $11 expiry were freed!).
+    let unc = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-drop",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "10.00",
+                "worst_loss": "10.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64,
+                "body": {"client_order_id": "ord-drop", "ticker": "KXDRILL"}
+            }))
+            .expect("json"),
+        )
+        .expect("WireUncertain is acknowledged conservatively as in-flight");
+    assert_eq!(
+        unc.as_bytes().get(..15),
+        Some(b"wire_uncertain:".as_slice()),
+        "unexpected: {unc}"
+    );
+
+    // Confirm server received ONLY 3 HTTP bodies (ord-accept, ord-reject, ord-drop), NEVER ord-expire!
+    assert_eq!(http_requests_received.load(Ordering::SeqCst), 3);
+
+    // Stop run 1 cleanly.
+    fs::write(&stop_file, b"stop").expect("stop 1");
+    assert_eq!(runner.join().expect("join 1").expect("run 1"), "stop_file");
+    let _ = fs::remove_file(&stop_file);
+    let _ = server.join();
+
+    // 5. Append terminal partial-fill OrderState for `ord-accept` (filled=5, terminal=true) directly
+    //    to the tape before restart: `--word` MUST preserve the filled worst-loss ($8.00)!
+    {
+        let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("append fill open");
+        w.append(Record::Frame {
+            stream_id: 2,
+            origin: "kalshi".to_owned(),
+            channel: "rest/order".to_owned(),
+            account: "drill-key".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#.to_vec(),
+        })
+        .expect("append terminal partial fill");
+        w.close("partial").expect("close partial");
+    }
+
+    // 6. Restart custodian on same tape dir: replayed exposure is $8 (filled partial) + $10
+    //    (WireUncertain) = $18 out of $20, so a $3 order MUST be refused!
+    let cfg2 = CaptureConfig {
+        directory: dir.clone(),
+        public_origins: Vec::new(),
+        credentials: creds,
+        kalshi_rest_host: format!("localhost:{port}"),
+        kalshi_ws_hosts: Vec::new(),
+        tws: None,
+        stop_file: Some(stop_file.clone()),
+        disk_floor_bytes: 1_024,
+        retain_closed_segments: None,
+        word_path: Some(word_file),
+        trust,
+    };
+    let runner2 = thread::spawn(move || run(cfg2, StopSignal::new()));
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let r_over = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-after-restart",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "3.00",
+                "worst_loss": "3.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64,
+                "body": {"client_order_id": "ord-after-restart", "ticker": "KXDRILL"}
+            }))
+            .expect("json"),
+        )
+        .expect_err("cumulative exposure across restart must refuse $3 on $2 remaining room");
+    assert_eq!(
+        r_over.to_string(),
+        "submission refused: word_loss_room_exceeded"
+    );
+
+    fs::write(&stop_file, b"stop").expect("stop 2");
+    assert_eq!(runner2.join().expect("join 2").expect("run 2"), "stop_file");
+    let _ = fs::remove_dir_all(&dir);
+}

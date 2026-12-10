@@ -4,7 +4,124 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use exact::certificate::{RejectReason, Verdict};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
+
+/// Map a `#![no_std]` `exact::certificate::Verdict<T>` into `Result<T, ProposerError>` without
+/// wildcards or loss of failure identity.
+pub fn verdict_to_result<T>(v: Verdict<T>) -> Result<T, ProposerError> {
+    match v {
+        Verdict::Established { checked } => Ok(checked),
+        Verdict::Refuted {
+            witness_index,
+            violation,
+        } => Err(ProposerError::VerificationFailed(format!(
+            "refuted by witness #{witness_index} (violation={})",
+            q_to_ratio_string(&violation)
+        ))),
+        Verdict::Rejected { reason } => match reason {
+            RejectReason::EmptyWorldSet => Err(ProposerError::EmptyWorldSet),
+            RejectReason::DimensionMismatch => Err(ProposerError::DimensionMismatch {
+                expected: 0,
+                actual: 0,
+            }),
+            RejectReason::EmptyInput => Err(ProposerError::InvalidInput("empty input".to_owned())),
+            RejectReason::InvalidIndex => Err(ProposerError::VerificationFailed(
+                "index out of bounds".to_owned(),
+            )),
+            RejectReason::NegativeQuantity => Err(ProposerError::InvalidInput(
+                "negative quantity".to_owned(),
+            )),
+            RejectReason::NonPositiveWeight => Err(ProposerError::VerificationFailed(
+                "non-positive dual weight".to_owned(),
+            )),
+            RejectReason::DepthExceeded => Err(ProposerError::VerificationFailed(
+                "resting depth or inventory exceeded".to_owned(),
+            )),
+            RejectReason::WeightMismatch => Err(ProposerError::VerificationFailed(
+                "fills do not sum to declared weights".to_owned(),
+            )),
+            RejectReason::CostMismatch => Err(ProposerError::VerificationFailed(
+                "declared execution cost disagrees with fills".to_owned(),
+            )),
+            RejectReason::LowerBoundMismatch => Err(ProposerError::VerificationFailed(
+                "lower_bound != worst_world_payoff - execution_cost".to_owned(),
+            )),
+            RejectReason::DualWeightSumInvalid => Err(ProposerError::VerificationFailed(
+                "dual world-mixture weights do not sum to 1".to_owned(),
+            )),
+            RejectReason::ShadowPriceMismatch => Err(ProposerError::VerificationFailed(
+                "dual shadow_prices does not match mixture over worlds and tail rays".to_owned(),
+            )),
+            RejectReason::BudgetMultiplierInvalid => Err(ProposerError::VerificationFailed(
+                "invalid budget multiplier".to_owned(),
+            )),
+            RejectReason::BudgetExceeded => Err(ProposerError::VerificationFailed(
+                "fills can lose more than budget".to_owned(),
+            )),
+            RejectReason::UpperBoundMismatch => Err(ProposerError::VerificationFailed(
+                "dual upper_bound disagrees with conjugate sum".to_owned(),
+            )),
+            RejectReason::WeakDualityViolated => Err(ProposerError::VerificationFailed(
+                "weak duality violated: L > U".to_owned(),
+            )),
+            RejectReason::KnotsNotOrdered => Err(ProposerError::InvalidInput(
+                "piecewise knots must start at 0 and strictly increase".to_owned(),
+            )),
+            RejectReason::ConditioningUncovered => Err(ProposerError::VerificationFailed(
+                "target conditioning regime is not covered by calibrated law".to_owned(),
+            )),
+            RejectReason::InvalidProbabilityLaw => Err(ProposerError::VerificationFailed(
+                "invalid discrete probability law".to_owned(),
+            )),
+            RejectReason::OutwardPinskerViolated => Err(ProposerError::VerificationFailed(
+                "outward Pinsker check failed: rho > 2 * d^2".to_owned(),
+            )),
+            RejectReason::PayoffRangeViolated => Err(ProposerError::VerificationFailed(
+                "payoff vector outside [pay_lo, pay_hi]".to_owned(),
+            )),
+            RejectReason::DownsideRangeViolated => Err(ProposerError::VerificationFailed(
+                "downside vector outside [down_lo, down_hi]".to_owned(),
+            )),
+            RejectReason::TransportedBoundMismatch => Err(ProposerError::VerificationFailed(
+                "KR-shifted floor/downside mismatch".to_owned(),
+            )),
+            RejectReason::ExpectedFloorBelowTarget => Err(ProposerError::VerificationFailed(
+                "KR transported payoff floor below min_expected".to_owned(),
+            )),
+            RejectReason::DownsideExceedsBudget => Err(ProposerError::VerificationFailed(
+                "KR transported downside exceeds loss_budget".to_owned(),
+            )),
+            RejectReason::DuplicatePool => Err(ProposerError::InvalidInput(
+                "duplicate pool in PoolBalance slice".to_owned(),
+            )),
+            RejectReason::PoolShortfall => Err(ProposerError::VerificationFailed(
+                "segregated pool headroom insufficient".to_owned(),
+            )),
+            RejectReason::PoolMissing => Err(ProposerError::VerificationFailed(
+                "required pool absent from authenticated balances".to_owned(),
+            )),
+            RejectReason::SameTransferPool => Err(ProposerError::InvalidInput(
+                "transfer requires distinct pools".to_owned(),
+            )),
+            RejectReason::NonPositiveTransfer => Err(ProposerError::InvalidInput(
+                "transfer amount must be positive".to_owned(),
+            )),
+            RejectReason::MigrationUnavailable => Err(ProposerError::VerificationFailed(
+                "anti-Martingale gate: transfer exceeds provenance-matched mig_avail".to_owned(),
+            )),
+            RejectReason::EquityFloorViolated => Err(ProposerError::VerificationFailed(
+                "transfer fee breaches total credal equity floor".to_owned(),
+            )),
+            RejectReason::VoiExceedsGap => Err(ProposerError::VerificationFailed(
+                "claimed VoI exceeds bracket gap U - L".to_owned(),
+            )),
+            RejectReason::TooFewLegs => Err(ProposerError::InvalidInput(
+                "proper subset partial-fill min requires at least 2 legs".to_owned(),
+            )),
+        },
+    }
+}
 
 /// Explicit failure reasons inside `proposer` (positive, total, zero silent defaults).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -14,6 +14,7 @@
 extern crate alloc;
 
 pub mod amount;
+pub mod certificate;
 pub mod cumulative;
 pub mod decimal;
 pub mod fees;

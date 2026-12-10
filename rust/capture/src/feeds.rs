@@ -40,6 +40,9 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_POLL_SLICE: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE_RECONNECT: Duration = Duration::from_secs(45);
+/// Refresh Kalshi `orderbook_delta` subscriptions every 5 minutes (well within rolling segment
+/// retention windows) so late-joining readers always observe fresh L2 snapshots.
+const KALSHI_SNAPSHOT_REFRESH: Duration = Duration::from_secs(300);
 const MAX_HISTORY_PAGES: usize = 500;
 const HTTP_OK_FRAME_KIND: u16 = 200;
 
@@ -282,14 +285,20 @@ pub fn run_kalshi_rest(
                                             if let Some(mkts) =
                                                 ev.get("markets").and_then(Value::as_array)
                                             {
-                                                for m in mkts {
-                                                    if let Some(t) =
-                                                        m.get("ticker").and_then(Value::as_str)
-                                                    {
-                                                        if found.len() < 120 {
-                                                            found.push(t.to_owned());
-                                                        }
-                                                    }
+                                                let ev_tickers: Vec<String> = mkts
+                                                    .iter()
+                                                    .filter_map(|m| {
+                                                        m.get("ticker")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_owned)
+                                                    })
+                                                    .collect();
+                                                // Keep multi-market events whole so decision scopes
+                                                // see every leg of an event on live L2 depth.
+                                                if !ev_tickers.is_empty()
+                                                    && found.len() + ev_tickers.len() <= 200
+                                                {
+                                                    found.extend(ev_tickers);
                                                 }
                                             }
                                         }
@@ -526,8 +535,12 @@ pub fn run_kalshi_ws(
         let mut subscribed_tickers: Vec<String> = Vec::new();
         let mut last_activity = Instant::now();
         let mut last_ping = Instant::now();
+        let connected_at = Instant::now();
 
         while !stop.is_stopped() {
+            if connected_at.elapsed() >= KALSHI_SNAPSHOT_REFRESH {
+                break;
+            }
             let live_tickers: Vec<String> = match tickers.read() {
                 Ok(g) => g.clone(),
                 Err(_) => Vec::new(),

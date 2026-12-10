@@ -13,11 +13,11 @@ intake = { path = "../intake" }
 latent = { path = "../latent" }
 proposer = { path = "../proposer" }
 reading = { path = "../reading", default-features = false }
+serde_json = "1"
 tape = { path = "../tape" }
 view = { path = "../view" }
 
 [dev-dependencies]
-serde_json = "1"
 
 [lints]
 workspace = true

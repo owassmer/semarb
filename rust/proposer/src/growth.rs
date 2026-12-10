@@ -1162,11 +1162,24 @@ pub fn propose_desk_work_voi(
     if !gap.is_positive() {
         return Ok(None);
     }
-    if !q_le(&req.expected_voi_gain, &gap) {
-        return Err(ProposerError::VerificationFailed(
-            "expected_voi_gain exceeds current bracket gap U - L".to_owned(),
-        ));
-    }
+    let pool_headroom = pools
+        .iter()
+        .find(|p| p.pool == req.cost_pool)
+        .map(PoolBalance::free_headroom)
+        .ok_or_else(|| {
+            ProposerError::VerificationFailed(
+                "DeskWork cost pool absent from authenticated balances".to_owned(),
+            )
+        })?;
+    let _net_before_decay = crate::qmath::verdict_to_result(
+        exact::certificate::check_voi_claim(
+            &req.current_lower_bound,
+            &req.current_upper_bound,
+            &req.expected_voi_gain,
+            &req.max_cost,
+            &pool_headroom,
+        ),
+    )?;
     let net_gain = req
         .expected_voi_gain
         .sub(&req.liquidity_decay_cost)

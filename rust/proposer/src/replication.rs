@@ -1108,32 +1108,25 @@ impl PiecewiseAffinePayoff {
     }
 
     /// **Exact global infimum over ALL uncountably many `S in Q_{>= 0}`:**
+    /// Delegates directly to `#![no_std]` `exact::certificate::check_piecewise_infimum`.
     /// Returns `None` iff `tail_slope < 0` (unbounded below as `S -> +infty`); otherwise returns
     /// the exact global infimum attained across all knots and left/right limits in `O(knots)`!
     pub fn exact_infimum_over_nonneg_q(&self) -> Option<Q> {
-        if self.tail_slope().is_negative() {
-            return None;
+        let cert_pieces: Vec<exact::certificate::CertAffinePiece> = self
+            .pieces
+            .iter()
+            .map(|p| exact::certificate::CertAffinePiece {
+                start_knot: p.start_knot.clone(),
+                at_knot: p.at_knot.clone(),
+                right_limit: p.right_limit.clone(),
+                slope: p.slope.clone(),
+            })
+            .collect();
+        match exact::certificate::check_piecewise_infimum(&cert_pieces) {
+            exact::certificate::Verdict::Established { checked } => Some(checked),
+            exact::certificate::Verdict::Refuted { .. }
+            | exact::certificate::Verdict::Rejected { .. } => None,
         }
-        let mut best = self.pieces[0].at_knot.clone();
-        if q_lt(&self.pieces[0].right_limit, &best) {
-            best = self.pieces[0].right_limit.clone();
-        }
-        let mut i: usize = 1;
-        while i < self.pieces.len() {
-            let k = &self.pieces[i].start_knot;
-            let left_lim = self.eval_at(k, KnotSide::LeftLimit);
-            if q_lt(&left_lim, &best) {
-                best = left_lim;
-            }
-            if q_lt(&self.pieces[i].at_knot, &best) {
-                best = self.pieces[i].at_knot.clone();
-            }
-            if q_lt(&self.pieces[i].right_limit, &best) {
-                best = self.pieces[i].right_limit.clone();
-            }
-            i += 1;
-        }
-        Some(best)
     }
 }
 

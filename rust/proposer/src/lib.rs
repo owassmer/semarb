@@ -46,10 +46,11 @@ pub mod semantic;
 pub mod simplex;
 
 pub use bracket::{
-    certify_dated_calendar_arb, evaluate_fee_expr, model_free_put_strip_es_bound,
-    run_cegis_bracket, solve_tier1_bracket, verify_tier1_bracket, BookLevel, Budget,
-    CanonicalLegFill, CegisOutcome, DatedCalendarWitness, DualWorldMixture, FeeInput,
-    InstrumentBook, ModelFreeEsBound, OrderFeeEnv, PrimalFillPlan, PutStripQuote, Tier1Bracket,
+    certify_dated_calendar_arb, check_tier1_bracket_verdict, evaluate_fee_expr,
+    model_free_put_strip_es_bound, run_cegis_bracket, solve_tier1_bracket, verify_tier1_bracket,
+    BookLevel, Budget, CanonicalLegFill, CegisOutcome, DatedCalendarWitness, DualWorldMixture,
+    FeeInput, InstrumentBook, ModelFreeEsBound, OrderFeeEnv, PrimalFillPlan, PutStripQuote,
+    Tier1Bracket,
 };
 pub use credal::{
     censoring_brier_bracket, evaluate_inventory_next_actions, evalue_alarm_bound,

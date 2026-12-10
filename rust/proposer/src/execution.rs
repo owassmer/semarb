@@ -19,10 +19,15 @@
 
 use std::collections::BTreeMap;
 
+use exact::certificate::{
+    check_disjoint_rfq_exit, check_phase2_prefix_release, check_pool_funding,
+    check_treasury_transfer, directional_ladder_margin as cert_directional_ladder_margin,
+    mutually_exclusive_margin, proper_subset_partial_fill_min, CertPoolBalance, CertPoolEntry,
+};
 use exact::name::Agreement;
 use exact::num::{PosQ, Sign, Q};
 
-use crate::qmath::{q_cmp, q_div, q_gt, q_is_nonneg, q_le, q_lt, ProposerError};
+use crate::qmath::{q_cmp, q_div, q_gt, q_is_nonneg, q_le, q_lt, verdict_to_result, ProposerError};
 
 // =================================================================================================
 // Part A — Pillar 2: Galois-Monotone `FillInterval`, `O(n)` Partial-Fill Min & Fragility Ordering
@@ -123,40 +128,9 @@ pub fn joint_cash_inventory_min_pnl(
 
 /// **Exact `O(n)` Arbitrary-Size Proper-Subset Partial-Fill Minimum
 /// (`AsynchronousExecution.lean::proper_subset_partial_fill_exact`):**
-/// Over ALL `2^n - 2` nonempty proper subsets `empty != S subset [n]` for ANY `n >= 2`
-/// (zero `2^n` cutoffs!), computes the exact minimum `min_S sum_{i in S} leg_returns[i]`:
-/// - If both negative and non-negative legs exist: sum of all negative legs;
-/// - If all legs are negative: sum of all legs minus `max_i leg_returns[i]`;
-/// - If all legs are non-negative: `min_i leg_returns[i]`.
+/// Delegates directly to `#![no_std]` `exact::certificate::proper_subset_partial_fill_min`.
 pub fn exact_proper_subset_min(leg_returns: &[Q]) -> Result<Q, ProposerError> {
-    if leg_returns.len() < 2 {
-        return Err(ProposerError::InvalidInput(
-            "proper subset partial-fill min requires at least 2 legs".to_owned(),
-        ));
-    }
-    let mut neg_sum = Q::zero();
-    let mut neg_count: usize = 0;
-    let mut max_val = leg_returns[0].clone();
-    let mut min_val = leg_returns[0].clone();
-    for r in leg_returns {
-        if r.is_negative() {
-            neg_sum = neg_sum.add(r);
-            neg_count += 1;
-        }
-        if q_gt(r, &max_val) {
-            max_val = r.clone();
-        }
-        if q_lt(r, &min_val) {
-            min_val = r.clone();
-        }
-    }
-    if neg_count == 0 {
-        Ok(min_val)
-    } else if neg_count == leg_returns.len() {
-        Ok(neg_sum.sub(&max_val))
-    } else {
-        Ok(neg_sum)
-    }
+    verdict_to_result(proper_subset_partial_fill_min(leg_returns))
 }
 
 /// One leg in a sequential multi-leg execution schedule (`seqExpectedUnwindCost_global_perm_optimal`).
@@ -246,35 +220,15 @@ pub fn adaptive_recourse_value(c_1: &Q, a_2_prime: &Q, p_1_prime: &Q) -> Q {
 // =================================================================================================
 
 /// **Pillar 4 Exact Clearing Margin on Mutually Exclusive Shorts (`mutually_exclusive_margin_exact`):**
-/// For nonnegative short sizes `n_i >= 0` across mutually exclusive outcomes, `M_excl(-n) = max_i n_i`.
+/// Delegates directly to `#![no_std]` `exact::certificate::mutually_exclusive_margin`.
 pub fn mutually_exclusive_short_margin(short_sizes: &[Q]) -> Result<Q, ProposerError> {
-    let mut m = Q::zero();
-    for s in short_sizes {
-        if !q_is_nonneg(s) {
-            return Err(ProposerError::InvalidInput(
-                "mutually exclusive short sizes must be non-negative".to_owned(),
-            ));
-        }
-        if q_gt(s, &m) {
-            m = s.clone();
-        }
-    }
-    Ok(m)
+    verdict_to_result(mutually_exclusive_margin(short_sizes))
 }
 
 /// **Pillar 4 Exact Directional Threshold Ladder Margin (`directional_ladder_margin_exact`):**
-/// For signed positions `q_0..q_{n-1}` ordered by strike, `M_dir(q) = max_{j=0..n} max(0, -sum_{i < j} q_i)`.
+/// Delegates directly to `#![no_std]` `exact::certificate::directional_ladder_margin`.
 pub fn directional_ladder_margin(signed_positions: &[Q]) -> Q {
-    let mut prefix = Q::zero();
-    let mut worst = Q::zero();
-    for q in signed_positions {
-        prefix = prefix.add(q);
-        let deficit = prefix.neg();
-        if q_gt(&deficit, &worst) {
-            worst = deficit;
-        }
-    }
-    worst
+    cert_directional_ladder_margin(signed_positions)
 }
 
 /// **Pillar 4 Self-Financing Tranche-Chunked Margin Recycling (`tranche_chunked_recycling_breakthrough`):**
@@ -755,105 +709,87 @@ pub fn verify_funding_witness(
     pools: &[PoolBalance],
     witness: &FundingWitness,
 ) -> Result<(), ProposerError> {
-    let mut pool_map: BTreeMap<&PoolKey, &PoolBalance> = BTreeMap::new();
+    let mut id_map: BTreeMap<&PoolKey, u64> = BTreeMap::new();
+    let mut next_id: u64 = 1;
+    let mut cert_pools: Vec<CertPoolBalance> = Vec::with_capacity(pools.len());
     for pb in pools {
-        if pool_map.insert(&pb.pool, pb).is_some() {
-            return Err(ProposerError::InvalidInput(
-                "duplicate pool in PoolBalance slice".to_owned(),
-            ));
-        }
-        if !q_le(&pb.existing_encumbrance, &pb.cash) {
-            return Err(ProposerError::VerificationFailed(
-                "segregated pool already has positive maintenance shortfall".to_owned(),
-            ));
-        }
+        let id = match id_map.get(&pb.pool) {
+            Some(&existing) => existing,
+            None => {
+                let assigned = next_id;
+                next_id += 1;
+                id_map.insert(&pb.pool, assigned);
+                assigned
+            }
+        };
+        cert_pools.push(CertPoolBalance {
+            pool_id: id,
+            cash: pb.cash.clone(),
+            existing_encumbrance: pb.existing_encumbrance.clone(),
+        });
     }
-
+    let mut cert_adds: Vec<CertPoolEntry> =
+        Vec::with_capacity(witness.per_pool_additional_reserve.len());
     for (pk, add_res) in &witness.per_pool_additional_reserve {
-        if !q_is_nonneg(add_res) {
-            return Err(ProposerError::VerificationFailed(
-                "negative additional reserve is invalid".to_owned(),
-            ));
-        }
-        let pb = match pool_map.get(pk) {
-            Some(bal) => bal,
+        let id = match id_map.get(pk) {
+            Some(&existing) => existing,
             None => {
-                return Err(ProposerError::VerificationFailed(
-                    "required funding pool is absent from authenticated pool balances".to_owned(),
-                ));
+                let assigned = next_id;
+                next_id += 1;
+                assigned
             }
         };
-        let total_needed = pb.existing_encumbrance.add(add_res);
-        if !q_le(&total_needed, &pb.cash) {
-            return Err(ProposerError::VerificationFailed(
-                "segregated pool free headroom insufficient for gross prefix reserve".to_owned(),
-            ));
-        }
+        cert_adds.push(CertPoolEntry {
+            pool_id: id,
+            amount: add_res.clone(),
+        });
     }
-
+    let mut cert_post: Vec<CertPoolEntry> =
+        Vec::with_capacity(witness.per_pool_post_encumbrance_floor.len());
     for (pk, post_req) in &witness.per_pool_post_encumbrance_floor {
-        let pb = match pool_map.get(pk) {
-            Some(bal) => bal,
+        let id = match id_map.get(pk) {
+            Some(&existing) => existing,
             None => {
-                return Err(ProposerError::VerificationFailed(
-                    "post-act pool is absent from authenticated pool balances".to_owned(),
-                ));
+                let assigned = next_id;
+                next_id += 1;
+                assigned
             }
         };
-        if !q_le(post_req, &pb.cash) {
-            return Err(ProposerError::VerificationFailed(
-                "post-cancel encumbrance exceeds segregated pool cash".to_owned(),
-            ));
-        }
+        cert_post.push(CertPoolEntry {
+            pool_id: id,
+            amount: post_req.clone(),
+        });
     }
+    let _headroom = verdict_to_result(check_pool_funding(&cert_pools, &cert_adds, &cert_post))?;
     Ok(())
 }
 
 /// **Pillar 8 Prefix Cash Feasibility Gate (`prefix_cash_feasibility_under_partial_release`):**
-/// Gates Phase-2 cash consumption `phase2_cost` strictly on *confirmed* Phase-1 release
-/// `confirmed_phase1_release` (NEVER on planned target release!).
+/// Delegates directly to `#![no_std]` `exact::certificate::check_phase2_prefix_release`.
 pub fn verify_phase2_prefix_release(
     initial_free_bp: &Q,
     confirmed_phase1_release: &Q,
     phase2_cost: &Q,
 ) -> Result<Q, ProposerError> {
-    if !q_is_nonneg(initial_free_bp)
-        || !q_is_nonneg(confirmed_phase1_release)
-        || !q_is_nonneg(phase2_cost)
-    {
-        return Err(ProposerError::InvalidInput(
-            "prefix release quantities must be non-negative".to_owned(),
-        ));
-    }
-    let available = initial_free_bp.add(confirmed_phase1_release);
-    if !q_le(phase2_cost, &available) {
-        return Err(ProposerError::VerificationFailed(
-            "Phase-2 cost exceeds initial_free_bp + confirmed_phase1_release".to_owned(),
-        ));
-    }
-    Ok(available.sub(phase2_cost))
+    verdict_to_result(check_phase2_prefix_release(
+        initial_free_bp,
+        confirmed_phase1_release,
+        phase2_cost,
+    ))
 }
 
 /// **Pillar 9.2 CFTC-Safe Disjoint RFQ vs Passive-Exit Partition (`disjoint_rfq_exit_partition_preserves_coverage`):**
-/// Verifies `q_rfq + q_passive_exit <= owned_parent_qty` so concurrent passive exit fills NEVER
-/// violate combo coverage or require reactive order modification.
+/// Delegates directly to `#![no_std]` `exact::certificate::check_disjoint_rfq_exit`.
 pub fn verify_disjoint_rfq_exit_partition(
     owned_parent_qty: &Q,
     q_rfq_cover: &Q,
     q_passive_exit: &Q,
 ) -> Result<Q, ProposerError> {
-    if !q_is_nonneg(owned_parent_qty) || !q_is_nonneg(q_rfq_cover) || !q_is_nonneg(q_passive_exit) {
-        return Err(ProposerError::InvalidInput(
-            "inventory partition quantities must be non-negative".to_owned(),
-        ));
-    }
-    let total = q_rfq_cover.add(q_passive_exit);
-    if !q_le(&total, owned_parent_qty) {
-        return Err(ProposerError::VerificationFailed(
-            "q_rfq_cover + q_passive_exit exceeds owned parent inventory".to_owned(),
-        ));
-    }
-    Ok(owned_parent_qty.sub(&total))
+    verdict_to_result(check_disjoint_rfq_exit(
+        owned_parent_qty,
+        q_rfq_cover,
+        q_passive_exit,
+    ))
 }
 
 // =================================================================================================
@@ -947,22 +883,12 @@ impl TreasuryState {
         if self.escrow.contains_key(&transfer_key) {
             return Ok(false); // Idempotent retry (`treasury_initiate_idempotent`)
         }
-        if from == to || !q_is_nonneg(fee) {
-            return Err(ProposerError::InvalidInput(
-                "transfer requires distinct pools and fee >= 0".to_owned(),
-            ));
-        }
         let amt_q = amount.to_q();
         let mig_key = (from.clone(), to.clone());
         let avail_mig = match self.mig_avail.get(&mig_key) {
             Some(v) => v.clone(),
             None => Q::zero(),
         };
-        if !q_le(&amt_q, &avail_mig) {
-            return Err(ProposerError::VerificationFailed(
-                "anti-Martingale gate: transfer exceeds provenance-matched mig_avail".to_owned(),
-            ));
-        }
         let src_cash = match self.cash.get(from) {
             Some(v) => v.clone(),
             None => {
@@ -971,18 +897,20 @@ impl TreasuryState {
                 ));
             }
         };
+        let total_equity = self.total_credal_equity();
+        let from_id = 1u64;
+        let to_id = if from == to { 1u64 } else { 2u64 };
+        let _post_equity = verdict_to_result(check_treasury_transfer(
+            from_id,
+            to_id,
+            &src_cash,
+            &avail_mig,
+            &total_equity,
+            equity_floor,
+            &amt_q,
+            fee,
+        ))?;
         let total_debit = amt_q.add(fee);
-        if !q_le(&total_debit, &src_cash) {
-            return Err(ProposerError::VerificationFailed(
-                "source pool cash insufficient for amount + fee".to_owned(),
-            ));
-        }
-        let post_equity = self.total_credal_equity().sub(fee);
-        if !q_le(equity_floor, &post_equity) {
-            return Err(ProposerError::VerificationFailed(
-                "transfer fee breaches total credal equity floor".to_owned(),
-            ));
-        }
         self.cash.insert(from.clone(), src_cash.sub(&total_debit));
         self.mig_avail.insert(mig_key, avail_mig.sub(&amt_q));
         self.escrow.insert(

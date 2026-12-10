@@ -2,9 +2,16 @@
 //! canonical one-sided fills, and closed CEGIS counterexample refinement over `exact::num::Q`.
 
 use exact::amount::{Inputs, ScalarExpr};
+use exact::certificate::{
+    check_tier1_bracket, CertBookLevel, CertBudget, CertDual, CertDualEntry, CertFill,
+    CertInstrumentBook, CertPrimal, CertTier1Bracket, CheckedBracket, Verdict,
+};
 use exact::num::{PosQ, Q};
+use exact::opt::Opt;
 
-use crate::qmath::{q_div, q_dot, q_ge, q_gt, q_is_nonneg, q_le, q_lt, q_sum, ProposerError};
+use crate::qmath::{
+    q_div, q_dot, q_ge, q_gt, q_is_nonneg, q_lt, verdict_to_result, ProposerError,
+};
 use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 
 /// Symbolic inputs for evaluating venue fee expressions directly via Lean-proved
@@ -658,16 +665,101 @@ pub fn solve_tier1_bracket(
     Ok(bracket)
 }
 
-/// Independent `#![no_std]`-equivalent `O(witness)` verifier for a `Tier1Bracket` directly in `exact::num::Q`.
-/// Checks:
-/// 1. `world_payoffs` is inhabited (`!is_empty()`);
-/// 2. Primal canonical fills fit book depth, match net `weights`, and produce exact `execution_cost`;
-/// 3. `worst_world_payoff <= w^T Y_w` for every world `w` and `w^T s >= 0` for every tail slope;
-/// 4. `lower_bound == worst_world_payoff - execution_cost`;
-/// 5. Dual support weights are strictly positive, sum to `1`, and `upper_bound >= lower_bound`
-///    equals `lambda * loss + sum_k C_k^*(shadow_prices[k]; lambda)`;
-/// 6. Where a budget is given, the fills' worst loss is within it and `lambda >= 0`; where none is,
-///    `lambda` is zero.
+/// Convert a proposer `Tier1Bracket` + books/budget into `#![no_std]` `exact::certificate` inputs
+/// and return the raw kernel `Verdict<CheckedBracket>` (preserving `Refuted { witness_index, .. }`
+/// for CEGIS loops and `latent` supervision).
+pub fn check_tier1_bracket_verdict(
+    books: &[InstrumentBook],
+    world_payoffs: &[Vec<Q>],
+    tail_slope_constraints: &[Vec<Q>],
+    budget: Option<&Budget>,
+    bracket: &Tier1Bracket,
+) -> Verdict<CheckedBracket> {
+    let cert_books: Vec<CertInstrumentBook> = books
+        .iter()
+        .map(|bk| CertInstrumentBook {
+            asks: bk
+                .asks
+                .iter()
+                .map(|l| CertBookLevel {
+                    price: l.price.clone(),
+                    qty: l.qty.clone(),
+                    max_fee_per_ct: l.max_fee_per_ct.clone(),
+                })
+                .collect(),
+            bids: bk
+                .bids
+                .iter()
+                .map(|l| CertBookLevel {
+                    price: l.price.clone(),
+                    qty: l.qty.clone(),
+                    max_fee_per_ct: l.max_fee_per_ct.clone(),
+                })
+                .collect(),
+            flat_ticket_fee: bk.flat_ticket_fee.clone(),
+        })
+        .collect();
+    let cert_budget = match budget {
+        Some(b) => Opt::Some {
+            value: CertBudget {
+                loss: b.loss.clone(),
+                payout_caps: b.payout_caps.clone(),
+            },
+        },
+        None => Opt::None,
+    };
+    let cert_bracket = CertTier1Bracket {
+        primal: CertPrimal {
+            weights: bracket.primal.weights.clone(),
+            fills: bracket
+                .primal
+                .fills
+                .iter()
+                .map(|f| CertFill {
+                    instrument: f.instrument,
+                    is_buy: f.is_buy,
+                    level_index: f.level_index,
+                    qty: f.qty.clone(),
+                })
+                .collect(),
+            execution_cost: bracket.primal.execution_cost.clone(),
+            worst_world_payoff: bracket.primal.worst_world_payoff.clone(),
+            lower_bound: bracket.primal.lower_bound.clone(),
+        },
+        dual: CertDual {
+            support: bracket
+                .dual
+                .support
+                .iter()
+                .map(|(idx, w)| CertDualEntry {
+                    index: *idx,
+                    weight: w.clone(),
+                })
+                .collect(),
+            tail_multipliers: bracket
+                .dual
+                .tail_multipliers
+                .iter()
+                .map(|(idx, w)| CertDualEntry {
+                    index: *idx,
+                    weight: w.clone(),
+                })
+                .collect(),
+            shadow_prices: bracket.dual.shadow_prices.clone(),
+            budget_multiplier: bracket.dual.budget_multiplier.clone(),
+            upper_bound: bracket.dual.upper_bound.clone(),
+        },
+    };
+    check_tier1_bracket(
+        &cert_books,
+        world_payoffs,
+        tail_slope_constraints,
+        &cert_budget,
+        &cert_bracket,
+    )
+}
+
+/// Independent `#![no_std]` `O(witness)` verifier delegating directly to `exact::certificate::check_tier1_bracket`.
 pub fn verify_tier1_bracket(
     books: &[InstrumentBook],
     world_payoffs: &[Vec<Q>],
@@ -675,218 +767,13 @@ pub fn verify_tier1_bracket(
     budget: Option<&Budget>,
     bracket: &Tier1Bracket,
 ) -> Result<(), ProposerError> {
-    let n = books.len();
-    if world_payoffs.is_empty() {
-        return Err(ProposerError::EmptyWorldSet);
-    }
-    if bracket.primal.weights.len() != n || bracket.dual.shadow_prices.len() != n {
-        return Err(ProposerError::DimensionMismatch {
-            expected: n,
-            actual: bracket.primal.weights.len(),
-        });
-    }
-
-    // 1. Verify primal fill plan matches weights, respects finite depth, and reproduces exact cost
-    //    (including non-convex flat ticket fee on every active instrument with `w_k != 0`).
-    let mut net_from_fills = vec![Q::zero(); n];
-    let mut cost_from_fills = Q::zero();
-    let mut used_ask: Vec<Vec<Q>> = books
-        .iter()
-        .map(|bk| vec![Q::zero(); bk.asks.len()])
-        .collect();
-    let mut used_bid: Vec<Vec<Q>> = books
-        .iter()
-        .map(|bk| vec![Q::zero(); bk.bids.len()])
-        .collect();
-
-    for f in &bracket.primal.fills {
-        if f.instrument >= n || !q_is_nonneg(&f.qty) {
-            return Err(ProposerError::VerificationFailed(
-                "invalid fill instrument or negative quantity".to_owned(),
-            ));
-        }
-        if f.is_buy {
-            if f.level_index >= books[f.instrument].asks.len() {
-                return Err(ProposerError::VerificationFailed(
-                    "ask level index out of bounds".to_owned(),
-                ));
-            }
-            used_ask[f.instrument][f.level_index] =
-                used_ask[f.instrument][f.level_index].add(&f.qty);
-            if q_gt(
-                &used_ask[f.instrument][f.level_index],
-                &books[f.instrument].asks[f.level_index].qty,
-            ) {
-                return Err(ProposerError::VerificationFailed(
-                    "ask fill exceeds resting depth".to_owned(),
-                ));
-            }
-            net_from_fills[f.instrument] = net_from_fills[f.instrument].add(&f.qty);
-            cost_from_fills = cost_from_fills.add(
-                &f.qty
-                    .mul(&books[f.instrument].asks[f.level_index].effective_buy_cost()),
-            );
-        } else {
-            if f.level_index >= books[f.instrument].bids.len() {
-                return Err(ProposerError::VerificationFailed(
-                    "bid level index out of bounds".to_owned(),
-                ));
-            }
-            used_bid[f.instrument][f.level_index] =
-                used_bid[f.instrument][f.level_index].add(&f.qty);
-            if q_gt(
-                &used_bid[f.instrument][f.level_index],
-                &books[f.instrument].bids[f.level_index].qty,
-            ) {
-                return Err(ProposerError::VerificationFailed(
-                    "bid fill exceeds resting depth".to_owned(),
-                ));
-            }
-            net_from_fills[f.instrument] = net_from_fills[f.instrument].sub(&f.qty);
-            cost_from_fills = cost_from_fills.sub(
-                &f.qty
-                    .mul(&books[f.instrument].bids[f.level_index].effective_sell_receipt()),
-            );
-        }
-    }
-    let mut inst_k: usize = 0;
-    while inst_k < n {
-        if !net_from_fills[inst_k].is_zero() {
-            cost_from_fills = cost_from_fills.add(&books[inst_k].flat_ticket_fee);
-        }
-        inst_k += 1;
-    }
-    if net_from_fills != bracket.primal.weights {
-        return Err(ProposerError::VerificationFailed(
-            "fills do not sum to declared net weights".to_owned(),
-        ));
-    }
-    if cost_from_fills != bracket.primal.execution_cost {
-        return Err(ProposerError::VerificationFailed(
-            "declared execution cost disagrees with fills".to_owned(),
-        ));
-    }
-
-    // 2. Verify worst-case world payoff and tail-slope non-negativity.
-    for row in world_payoffs {
-        let pay = q_dot(row, &bracket.primal.weights)?;
-        if q_lt(&pay, &bracket.primal.worst_world_payoff) {
-            return Err(ProposerError::VerificationFailed(
-                "primal worst_world_payoff overstated against admissible world".to_owned(),
-            ));
-        }
-    }
-    for slope in tail_slope_constraints {
-        let s = q_dot(slope, &bracket.primal.weights)?;
-        if s.is_negative() {
-            return Err(ProposerError::VerificationFailed(
-                "portfolio has negative right-tail slope".to_owned(),
-            ));
-        }
-    }
-    if bracket.primal.lower_bound
-        != bracket
-            .primal
-            .worst_world_payoff
-            .sub(&bracket.primal.execution_cost)
-    {
-        return Err(ProposerError::VerificationFailed(
-            "lower_bound != worst_world_payoff - execution_cost".to_owned(),
-        ));
-    }
-
-    // 3. Verify dual world-mixture probabilities sum to 1, verify `shadow_prices` is genuinely
-    //    generated by `sum_w alpha_w * Y[w] + sum_r eta_r * S[r]`, and verify `L <= U`.
-    let mut probs: Vec<Q> = Vec::with_capacity(bracket.dual.support.len());
-    let mut expected_shadow = vec![Q::zero(); n];
-    for (w_idx, alpha) in &bracket.dual.support {
-        if *w_idx >= world_payoffs.len() || !alpha.is_positive() {
-            return Err(ProposerError::VerificationFailed(
-                "invalid dual world index or non-positive weight".to_owned(),
-            ));
-        }
-        probs.push(alpha.clone());
-        let mut inst: usize = 0;
-        while inst < n {
-            expected_shadow[inst] =
-                expected_shadow[inst].add(&alpha.mul(&world_payoffs[*w_idx][inst]));
-            inst += 1;
-        }
-    }
-    if q_sum(&probs) != Q::one() {
-        return Err(ProposerError::VerificationFailed(
-            "dual world-mixture weights do not sum to 1".to_owned(),
-        ));
-    }
-    for (t_idx, eta) in &bracket.dual.tail_multipliers {
-        if *t_idx >= tail_slope_constraints.len() || !eta.is_positive() {
-            return Err(ProposerError::VerificationFailed(
-                "invalid dual tail-slope index or non-positive multiplier".to_owned(),
-            ));
-        }
-        let mut inst: usize = 0;
-        while inst < n {
-            expected_shadow[inst] =
-                expected_shadow[inst].add(&eta.mul(&tail_slope_constraints[*t_idx][inst]));
-            inst += 1;
-        }
-    }
-    if expected_shadow != bracket.dual.shadow_prices {
-        return Err(ProposerError::VerificationFailed(
-            "dual shadow_prices does not match mixture over admissible worlds and tail rays"
-                .to_owned(),
-        ));
-    }
-    let lambda = &bracket.dual.budget_multiplier;
-    let mut conj_sum = match budget {
-        Some(budget) => {
-            if budget.payout_caps.len() != n {
-                return Err(ProposerError::DimensionMismatch {
-                    expected: n,
-                    actual: budget.payout_caps.len(),
-                });
-            }
-            if !q_is_nonneg(lambda) {
-                return Err(ProposerError::VerificationFailed(
-                    "the budget's multiplier is negative".to_owned(),
-                ));
-            }
-            if q_gt(&budget.risk_of(books, &bracket.primal.fills), &budget.loss) {
-                return Err(ProposerError::VerificationFailed(
-                    "the fills can lose more than the budget".to_owned(),
-                ));
-            }
-            lambda.mul(&budget.loss)
-        }
-        None => {
-            if !lambda.is_zero() {
-                return Err(ProposerError::VerificationFailed(
-                    "a budget multiplier where no budget was given".to_owned(),
-                ));
-            }
-            Q::zero()
-        }
-    };
-    let mut k: usize = 0;
-    while k < n {
-        let cap = match budget {
-            Some(budget) => budget.payout_caps[k].clone(),
-            None => Q::zero(),
-        };
-        conj_sum =
-            conj_sum.add(&books[k].conjugate_at(&bracket.dual.shadow_prices[k], lambda, &cap));
-        k += 1;
-    }
-    if conj_sum != bracket.dual.upper_bound {
-        return Err(ProposerError::VerificationFailed(
-            "dual upper_bound != lambda * loss + sum C_k^*(p; lambda)".to_owned(),
-        ));
-    }
-    if !q_le(&bracket.primal.lower_bound, &bracket.dual.upper_bound) {
-        return Err(ProposerError::VerificationFailed(
-            "weak duality violated: L > U".to_owned(),
-        ));
-    }
+    let _checked = verdict_to_result(check_tier1_bracket_verdict(
+        books,
+        world_payoffs,
+        tail_slope_constraints,
+        budget,
+        bracket,
+    ))?;
     Ok(())
 }
 

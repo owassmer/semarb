@@ -232,96 +232,42 @@ pub struct Tier2CredalCertificate {
 }
 
 impl Tier2CredalCertificate {
+    /// Verify directly through `#![no_std]` `exact::certificate::check_tier2_credal`.
     pub fn verify(&self, min_expected: &Q, loss_budget: &Q) -> Result<(), ProposerError> {
-        if !self.conditioning_covered {
-            return Err(ProposerError::VerificationFailed(
-                "target conditioning regime is not covered by calibrated law".to_owned(),
-            ));
-        }
-        if self.anchors.is_empty() {
-            return Err(ProposerError::InvalidInput(
-                "credal anchor family must be non-empty".to_owned(),
-            ));
-        }
-        let n = self.payoff_vec.len();
-        if n == 0 || self.downside_vec.len() != n {
-            return Err(ProposerError::DimensionMismatch {
-                expected: n,
-                actual: self.downside_vec.len(),
-            });
-        }
-        if !q_is_nonneg(&self.kl_budget_rho) || !q_is_nonneg(&self.outward_tv_radius_d) {
-            return Err(ProposerError::VerificationFailed(
-                "rho and d must be non-negative".to_owned(),
-            ));
-        }
-        let two_d_sq = q_from_u64(2)
-            .mul(&self.outward_tv_radius_d)
-            .mul(&self.outward_tv_radius_d);
-        if !q_le(&self.kl_budget_rho, &two_d_sq) {
-            return Err(ProposerError::VerificationFailed(
-                "outward Pinsker check failed: rho > 2 * d^2".to_owned(),
-            ));
-        }
-        for p in &self.payoff_vec {
-            if !q_le(&self.pay_lo, p) || !q_le(p, &self.pay_hi) {
-                return Err(ProposerError::VerificationFailed(
-                    "payoff_vec outside [pay_lo, pay_hi]".to_owned(),
-                ));
-            }
-        }
-        for d in &self.downside_vec {
-            if !q_le(&self.down_lo, d) || !q_le(d, &self.down_hi) {
-                return Err(ProposerError::VerificationFailed(
-                    "downside_vec outside [down_lo, down_hi]".to_owned(),
-                ));
-            }
-        }
-        for q in &self.anchors {
-            if q.len() != n {
-                return Err(ProposerError::DimensionMismatch {
-                    expected: n,
-                    actual: q.len(),
-                });
-            }
-            let ep = q.expected_value(&self.payoff_vec)?;
-            let ed = q.expected_value(&self.downside_vec)?;
-            if !q_le(&self.min_anchor_pay, &ep) {
-                return Err(ProposerError::VerificationFailed(
-                    "min_anchor_pay exceeds an anchor's expected payoff".to_owned(),
-                ));
-            }
-            if !q_le(&ed, &self.max_anchor_down) {
-                return Err(ProposerError::VerificationFailed(
-                    "max_anchor_down below an anchor's expected downside".to_owned(),
-                ));
-            }
-        }
-        let pay_span = self.pay_hi.sub(&self.pay_lo);
-        let down_span = self.down_hi.sub(&self.down_lo);
-        let expected_floor = self
-            .min_anchor_pay
-            .sub(&pay_span.mul(&self.outward_tv_radius_d));
-        let expected_ceil = self
-            .max_anchor_down
-            .add(&down_span.mul(&self.outward_tv_radius_d));
-        if self.transported_pay_floor != expected_floor
-            || self.transported_downside_ceil != expected_ceil
-        {
-            return Err(ProposerError::VerificationFailed(
-                "KR-shifted floor/downside mismatch".to_owned(),
-            ));
-        }
-        if !q_le(min_expected, &self.transported_pay_floor) {
-            return Err(ProposerError::VerificationFailed(
-                "KR transported payoff floor below min_expected".to_owned(),
-            ));
-        }
-        if !q_le(&self.transported_downside_ceil, loss_budget) {
-            return Err(ProposerError::VerificationFailed(
-                "KR transported downside exceeds loss_budget".to_owned(),
-            ));
-        }
+        self.verify_with_solvency_cap(min_expected, loss_budget, None)
+    }
+
+    /// Verify directly through `#![no_std]` `exact::certificate::check_tier2_credal` with an
+    /// optional hard worst-case solvency cap over ALL admissible worlds `Gamma`.
+    pub fn verify_with_solvency_cap(
+        &self,
+        min_expected: &Q,
+        loss_budget: &Q,
+        hard_solvency_cap: Option<&Q>,
+    ) -> Result<(), ProposerError> {
+        let cert = exact::certificate::CertTier2Credal {
+            anchors: self.anchors.iter().map(|a| a.probs().to_vec()).collect(),
+            kl_budget_rho: self.kl_budget_rho.clone(),
+            outward_tv_radius_d: self.outward_tv_radius_d.clone(),
+            payoff_vec: self.payoff_vec.clone(),
+            downside_vec: self.downside_vec.clone(),
+            pay_lo: self.pay_lo.clone(),
+            pay_hi: self.pay_hi.clone(),
+            down_lo: self.down_lo.clone(),
+            down_hi: self.down_hi.clone(),
+            min_anchor_pay: self.min_anchor_pay.clone(),
+            max_anchor_down: self.max_anchor_down.clone(),
+            transported_pay_floor: self.transported_pay_floor.clone(),
+            transported_downside_ceil: self.transported_downside_ceil.clone(),
+            conditioning_covered: self.conditioning_covered,
+        };
+        let cap = match hard_solvency_cap {
+            Some(c) => exact::opt::Opt::Some { value: c.clone() },
+            None => exact::opt::Opt::None,
+        };
+        let _checked = crate::qmath::verdict_to_result(
+            exact::certificate::check_tier2_credal(&cert, min_expected, loss_budget, &cap),
+        )?;
         Ok(())
     }
 }
