@@ -1181,6 +1181,7 @@ name = "capture"
 version = "0.0.0"
 dependencies = [
  "codec",
+ "evidence",
  "exact",
  "intake",
  "rcgen",
@@ -2474,6 +2475,7 @@ dependencies = [
 name = "desk"
 version = "0.0.0"
 dependencies = [
+ "evidence",
  "exact",
  "intake",
  "latent",
@@ -2819,6 +2821,14 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "evidence"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3711,6 +3721,7 @@ name = "intake"
 version = "0.0.0"
 dependencies = [
  "codec",
+ "evidence",
  "exact",
  "serde_json",
  "tape",

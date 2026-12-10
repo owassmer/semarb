@@ -13,6 +13,7 @@ tape = { path = "../tape" }
 view = { path = "../view" }
 
 [dev-dependencies]
+evidence = { path = "../evidence" }
 serde_json = "1"
 
 [lints]

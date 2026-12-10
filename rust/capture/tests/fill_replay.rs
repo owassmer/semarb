@@ -282,18 +282,13 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
         venue: "polymarket-us",
         ..VenueReport::default()
     };
-    let dir = evidence().join("captures/20261205T073848Z/pmus");
-    let mut pages: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("pmus capture dir")
-        .map(|e| e.expect("dir entry").path())
+    let pages: Vec<String> = evidence::list("20261205T073848Z/pmus")
+        .into_iter()
         .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                let mut parts = n.split('_');
-                parts.next() == Some("portfolio") && parts.next() == Some("activities")
-            })
+            let mut parts = evidence::file_name(p).split('_');
+            parts.next() == Some("portfolio") && parts.next() == Some("activities")
         })
         .collect();
-    pages.sort();
     assert_eq!(pages.len(), 71, "expected all 71 PMUS activity pages");
 
     let mut view = View::new();
@@ -316,7 +311,7 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
     let mut rebate_trade_date: Option<UtcInstant> = None;
 
     for page in &pages {
-        let bytes = fs::read(page).expect("read pmus page");
+        let bytes = evidence::read(page);
         for ev in codec::pmus::decode("rest/activities", "pmus-retail", 1, &bytes)
             .expect("decode pmus activities")
         {
@@ -591,7 +586,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
         venue: "kalshi",
         ..VenueReport::default()
     };
-    let dir = evidence().join("captures/20261205T0700Z/kalshi");
+    let dir = "20261205T0700Z/kalshi";
     let mut orders_by_id: BTreeMap<String, Value> = BTreeMap::new();
     for name in [
         "portfolio_orders_canceled_p1.json",
@@ -602,7 +597,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
         "order_01a23d7e-e0d8-7025-a35a-7ed277960096.json",
         "order_01a23d7e-e0d8-7ef9-9b06-5cc9bd0767e3.json",
     ] {
-        let doc: Value = serde_json::from_slice(&fs::read(dir.join(name)).expect("read kalshi"))
+        let doc: Value = serde_json::from_slice(&evidence::read(&format!("{dir}/{name}")))
             .expect("parse kalshi");
         if let Some(arr) = doc.get("orders").and_then(Value::as_array) {
             for o in arr {
@@ -619,7 +614,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
     let mut seen_fids: BTreeSet<String> = BTreeSet::new();
     let mut api_seq: usize = 0;
     for name in ["portfolio_fills_p1.json", "portfolio_fills_p2.json"] {
-        let doc: Value = serde_json::from_slice(&fs::read(dir.join(name)).expect("read fills"))
+        let doc: Value = serde_json::from_slice(&evidence::read(&format!("{dir}/{name}")))
             .expect("parse fills");
         for f in doc["fills"].as_array().expect("fills array") {
             let fid = f["fill_id"].as_str().expect("fill_id").to_owned();
@@ -645,7 +640,7 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
         ("rest/events", "catalog_events.json"),
         ("rest/markets", "catalog_markets.json"),
     ] {
-        let bytes = fs::read(dir.join(fname)).expect("read real archived kalshi catalog");
+        let bytes = evidence::read(&format!("{dir}/{fname}"));
         for ev in codec::kalshi::decode(channel, "", 1, &bytes).expect("decode real kalshi catalog")
         {
             view.apply(cut, mk_stamp(cut), &ev);
@@ -1378,8 +1373,7 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
             .expect("live kx"),
     )
     .expect("json");
-    let series_kx = fs::read(evidence().join("captures/20261205T0700Z/kalshi/catalog_series.json"))
-        .expect("series");
+    let series_kx = evidence::read("20261205T0700Z/kalshi/catalog_series.json");
     let mut c = 1u64;
     for ev in codec::kalshi::decode("rest/series", "", 1, &series_kx).expect("series") {
         check_view.apply(c, mk_stamp(c), &ev);

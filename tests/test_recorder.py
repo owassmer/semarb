@@ -82,8 +82,9 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
         def stop(self):
             events.append(("stop", self.revision, json.loads(config.read_text())["revision"]))
 
-    def gate(_root, revision):
+    def gate(_root, revision, config_path):
         assert revision == new
+        assert config_path == config
         events.append(("gate", revision))
         return Process(lambda: 1 if outcome == "gate rejected" else 0)
 

@@ -227,6 +227,7 @@ fn run() -> Result<(), String> {
                 _ => None,
             };
             let summary = decide_view(desk.view(), &corpus, latent_ctx, &config);
+            let unpriced: usize = summary.unpriced_by_reason.values().sum();
             println!(
                 "cut={} active_full_books={} scopes={} certified={} dead={} open_gaps={} refuted={} rejected={} unpriced={} ranked_moves={} elapsed_us={}",
                 summary.cut,
@@ -237,10 +238,13 @@ fn run() -> Result<(), String> {
                 summary.open_gaps,
                 summary.refuted,
                 summary.rejected,
-                summary.unpriced_scopes,
+                unpriced,
                 summary.ranked_moves.len(),
                 summary.total_elapsed_us
             );
+            for (reason, books) in &summary.unpriced_by_reason {
+                println!("  UNPRICED reason={reason} books={books}");
+            }
             for dec in &summary.decisions {
                 if !matches!(dec.status, ScopeStatus::ProvablyDead { .. }) {
                     println!("  {}", format_scope_line(dec));

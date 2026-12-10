@@ -250,6 +250,28 @@ fn fetch_kalshi_paginated(
     false
 }
 
+/// Whether a reference catalog (one the fold needs to read the rest of the tape, such as Kalshi's
+/// series with their fee types and fee multipliers) is due to be read again, so that every window
+/// of segments the tape keeps holds one reading of it.
+///
+/// - Before the first reading it is due.
+/// - On a tape that keeps every segment the first reading stays readable, so it is not due again
+///   in this run.
+/// - On a tape that keeps `n` closed segments it is due once `n / 2` segments have opened since
+///   the segment the last reading went to, which leaves the other half of the window for the
+///   read to land. A segment index below that of the last reading (a writer recovered onto a
+///   rescanned prefix) makes it due.
+fn reference_reading_due(last: Option<u64>, now: u64, kept: Option<usize>) -> bool {
+    match (last, kept) {
+        (None, Some(_) | None) => true,
+        (Some(_), None) => false,
+        (Some(at), Some(keep)) => match (now.checked_sub(at), u64::try_from(keep / 2)) {
+            (Some(opened), Ok(half)) => opened >= half,
+            (None, Ok(_) | Err(_)) | (Some(_), Err(_)) => true,
+        },
+    }
+}
+
 /// Kalshi REST poller: open events (waking WS workers immediately), series catalog, balance,
 /// orders, and full cursor-to-EOF pagination over all five balance-affecting cash streams
 /// (`fills`, `settlements`, `deposits`, `withdrawals`, `credit_history`).
@@ -266,7 +288,7 @@ pub fn run_kalshi_rest(
 ) {
     let account = creds.account_id("kalshi").to_owned();
     let authed = creds.get("kalshi").is_some();
-    let mut series_fetched = false;
+    let mut series_segment: Option<u64> = None;
     let mut genesis_done = [false; 5];
 
     while !stop.is_stopped() {
@@ -425,14 +447,21 @@ pub fn run_kalshi_rest(
             }
         }
 
-        // 3. Series catalog (governing contract_terms_url + fee_type), fetched once per run.
-        if !series_fetched && !stop.is_stopped() {
+        // 3. Series catalog (governing contract_terms_url, fee_type, fee_multiplier), read again
+        //    before the window of segments the tape keeps would lose the last reading.
+        if reference_reading_due(
+            series_segment,
+            writer.segment_index(),
+            writer.retained_closed_segments(),
+        ) && !stop.is_stopped()
+        {
             let target = "/trade-api/v2/series";
             if let Ok(hdrs) = sign_headers(&creds, "kalshi", "GET", &host, target, false) {
                 if let Ok(resp) = http_get_interruptible(&host, 443, target, &hdrs, &trust, &stop) {
                     if resp.status == 200 {
                         match gunzip_strict(resp) {
                             Ok((_, body)) => {
+                                let landing = writer.segment_index();
                                 if !record_http_body(
                                     &writer,
                                     &stop,
@@ -445,7 +474,7 @@ pub fn run_kalshi_rest(
                                 ) {
                                     return;
                                 }
-                                series_fetched = true;
+                                series_segment = Some(landing);
                             }
                             Err(err) => eprintln!("capture: kalshi rest/series: {err}"),
                         }
@@ -1487,5 +1516,38 @@ pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<TapeWriter>, stop: StopSig
             }
         }
         stop.sleep_interruptible(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference_reading_due;
+
+    #[test]
+    fn a_reference_catalog_is_read_before_anything_else() {
+        assert!(reference_reading_due(None, 0, Some(32)));
+        assert!(reference_reading_due(None, 7, None));
+    }
+
+    #[test]
+    fn a_tape_that_keeps_every_segment_needs_one_reading_a_run() {
+        assert!(!reference_reading_due(Some(3), 3, None));
+        assert!(!reference_reading_due(Some(3), 10_000, None));
+    }
+
+    #[test]
+    fn a_bounded_tape_reads_again_once_half_its_window_has_opened() {
+        // 32 closed segments kept: due 16 segments after the last reading, not before.
+        assert!(!reference_reading_due(Some(1044), 1044, Some(32)));
+        assert!(!reference_reading_due(Some(1044), 1059, Some(32)));
+        assert!(reference_reading_due(Some(1044), 1060, Some(32)));
+        // A window of one segment or none: due at every pass.
+        assert!(reference_reading_due(Some(5), 5, Some(1)));
+        assert!(reference_reading_due(Some(5), 5, Some(0)));
+    }
+
+    #[test]
+    fn a_segment_index_below_the_last_reading_makes_it_due() {
+        assert!(reference_reading_due(Some(9), 4, Some(32)));
     }
 }

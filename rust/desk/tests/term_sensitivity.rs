@@ -202,18 +202,13 @@ struct PmusFixture {
 }
 
 fn load_pmus_fixture() -> PmusFixture {
-    let dir = evidence_dir().join("captures/20261205T073848Z/pmus");
-    let mut pages: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("pmus dir")
-        .map(|e| e.expect("entry").path())
+    let pages: Vec<String> = evidence::list("20261205T073848Z/pmus")
+        .into_iter()
         .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                let mut parts = n.split('_');
-                parts.next() == Some("portfolio") && parts.next() == Some("activities")
-            })
+            let mut parts = evidence::file_name(p).split('_');
+            parts.next() == Some("portfolio") && parts.next() == Some("activities")
         })
         .collect();
-    pages.sort();
 
     type RawPmusOrder = (String, bool, Vec<(bool, Value, Value)>);
     let mut base_events = Vec::new();
@@ -223,7 +218,7 @@ fn load_pmus_fixture() -> PmusFixture {
     let mut rebate_at: Option<UtcInstant> = None;
 
     for page in &pages {
-        let bytes = fs::read(page).expect("read pmus page");
+        let bytes = evidence::read(page);
         // Decode market declarations via `intake::Fold` frame path!
         let mut fold = intake::Fold::new();
         let env = tape::record::Envelope {
@@ -362,7 +357,7 @@ struct KalshiFixture {
 }
 
 fn load_kalshi_fixture() -> KalshiFixture {
-    let dir = evidence_dir().join("captures/20261205T0700Z/kalshi");
+    let dir = "20261205T0700Z/kalshi";
     let mut base_events = Vec::new();
     let fold_kalshi = |ch: &str, bytes: Vec<u8>, dst: &mut Vec<Event>| {
         let mut fold = intake::Fold::new();
@@ -391,7 +386,7 @@ fn load_kalshi_fixture() -> KalshiFixture {
         ("rest/events", "catalog_events.json"),
         ("rest/markets", "catalog_markets.json"),
     ] {
-        let bytes = fs::read(dir.join(fname)).expect("read kalshi catalog");
+        let bytes = evidence::read(&format!("{dir}/{fname}"));
         fold_kalshi(ch, bytes, &mut base_events);
     }
     // Also fold the real open (unsettled) live Kalshi market fixture `KXBTC15M-26DEC071730-30`
@@ -418,7 +413,7 @@ fn load_kalshi_fixture() -> KalshiFixture {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut seq = 0usize;
     for fname in ["portfolio_fills_p1.json", "portfolio_fills_p2.json"] {
-        let doc: Value = serde_json::from_slice(&fs::read(dir.join(fname)).expect("read")).expect("json");
+        let doc: Value = serde_json::from_slice(&evidence::read(&format!("{dir}/{fname}"))).expect("json");
         for f in doc["fills"].as_array().expect("fills") {
             let fid = f["fill_id"].as_str().expect("fid").to_owned();
             if seen.insert(fid) {

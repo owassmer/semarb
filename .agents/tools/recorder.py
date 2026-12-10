@@ -5,7 +5,9 @@ tape volume, dotenv file, read-only capture flags, TWS client IDs and initially 
 Optional `next_flags` apply to the next release and become its active `flags` at promotion. A
 successful replacement persists its pin in CONFIG after `desk count` confirms the candidate
 capture is writing live decodable venue frames with zero decode errors. The `build` subcommand
-publishes the gated binary pair of one detached commit.
+publishes the gated binary pair of one detached commit. CONFIG's `private_evidence` names the
+private evidence store (the account captures kept outside git); the gate's tests read it through
+`SEMARB_PRIVATE_EVIDENCE`, held to the hashes the commit pins.
 """
 
 from __future__ import annotations
@@ -101,8 +103,14 @@ def prepare_stable_worktree(root: Path, worktree: Path, revision: str) -> None:
     git(worktree, "clean", "-fdx", "-e", "lean/.lake", "-e", "rust/target")
 
 
-def build(root: Path, revision: str) -> None:
+def build(root: Path, revision: str, config_path: Path) -> None:
     """Run the workspace proof gate on one commit and publish capture & desk release binaries."""
+    config = json.loads(config_path.read_text())
+    if "private_evidence" not in config:
+        raise ValueError(f"{config_path} names no private_evidence store for the gate's tests")
+    store = Path(config["private_evidence"])
+    if not store.is_dir():
+        raise ValueError(f"the private evidence store {store} is not a directory")
     source = root / "data" / "recorder-worktree"
     with tempfile.TemporaryDirectory(prefix="recorder-stage-", dir=root / "data") as scratch:
         prepare_stable_worktree(root, source, revision)
@@ -116,6 +124,7 @@ def build(root: Path, revision: str) -> None:
             "CARGO_TARGET_DIR": str(target),
             "SEMARB_LEAN_THREADS": "2",
             "LEAN_NUM_THREADS": "2",
+            "SEMARB_PRIVATE_EVIDENCE": str(store),
         }
         command = [cargo, "run", "--release", "--locked", "--offline", "-p", "xtask", "--"]
         receipt = subprocess.check_output(
@@ -277,14 +286,14 @@ def next_pause(pause: float, lasted: float) -> float:
     return min(2 * pause, RETRY_MAX) if lasted < STABLE_RUN else RETRY_MIN
 
 
-def build_in_background(root: Path, revision: str) -> subprocess.Popen:
+def build_in_background(root: Path, revision: str, config_path: Path) -> subprocess.Popen:
     logs = root / "data" / "recorder_logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"gate-{revision}.log"
     with log.open("ab") as output:
         return subprocess.Popen(
             ["/usr/sbin/taskpolicy", "-b", sys.executable, Path(__file__).resolve(),
-             "build", root, revision],
+             "build", root, revision, config_path],
             cwd=root, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
         )
 
@@ -451,7 +460,7 @@ def supervise(config_path: Path) -> None:
                     head = attempted
                 if head != attempted:
                     try:
-                        worker = build_in_background(root, head)
+                        worker = build_in_background(root, head, config_path)
                     except OSError as error:
                         say(f"{head[:12]}: unable to start the release gate: {error}")
                     else:
@@ -474,9 +483,9 @@ def supervise(config_path: Path) -> None:
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "install":
         install(Path(sys.argv[2]).resolve())
-    elif len(sys.argv) == 4 and sys.argv[1] == "build":
+    elif len(sys.argv) == 5 and sys.argv[1] == "build":
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-        build(Path(sys.argv[2]), sys.argv[3])
+        build(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
     elif len(sys.argv) == 2:
         supervise(Path(sys.argv[1]).resolve())
     else:

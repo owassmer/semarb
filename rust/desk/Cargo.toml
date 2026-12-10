@@ -18,6 +18,7 @@ tape = { path = "../tape" }
 view = { path = "../view" }
 
 [dev-dependencies]
+evidence = { path = "../evidence" }
 
 [lints]
 workspace = true

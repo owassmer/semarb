@@ -1,0 +1,16 @@
+# The private evidence the replay tests read: account captures kept outside the repository, each
+# held to the length and SHA-256 the repository pins in `rows/evidence/private_captures.json`. A
+# test-only crate: it is a dev-dependency of the crates whose tests replay real account history,
+# and no shipped binary links it.
+[package]
+name = "evidence"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

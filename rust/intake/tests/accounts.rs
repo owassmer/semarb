@@ -105,10 +105,9 @@ fn scratch(label: &str) -> PathBuf {
 fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     let dir = scratch("pmus");
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
-    let cap = evidence().join("captures/20261205T073848Z");
+    let cap = "20261205T073848Z";
     let manifest: Value =
-        serde_json::from_slice(&fs::read(cap.join("manifest.json")).expect("manifest"))
-            .expect("json");
+        serde_json::from_slice(&evidence::read(&format!("{cap}/manifest.json"))).expect("json");
     let entries = manifest["entries"].as_array().expect("entries");
     let last_activity_idx = entries
         .iter()
@@ -125,7 +124,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             "/v1/portfolio/activities" => "rest/activities",
             _ => continue,
         };
-        let payload = fs::read(cap.join(entry["file"].as_str().expect("file"))).expect("read");
+        let payload = evidence::read(&format!("{cap}/{}", entry["file"].as_str().expect("file")));
         let kind = if idx == last_activity_idx {
             FRAME_KIND_HISTORY_COMPLETE
         } else {
@@ -175,8 +174,8 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
 fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_order() {
     let dir = scratch("kalshi");
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
-    let cap_0700 = evidence().join("captures/20261205T0700Z");
-    let cap_0738 = evidence().join("captures/20261205T073848Z");
+    let cap_0700 = "20261205T0700Z";
+    let cap_0738 = "20261205T073848Z";
 
     for (base, files) in [
         (
@@ -200,7 +199,7 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
         ),
     ] {
         for (rel, channel) in files {
-            let payload = fs::read(base.join(rel)).expect("read");
+            let payload = evidence::read(&format!("{base}/{rel}"));
             writer
                 .append(Record::Frame {
                     stream_id: 1,
@@ -553,8 +552,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     };
 
     // Real Kalshi balance + fills + order
-    let kx_bal = fs::read(evidence().join("captures/20261205T073848Z/kalshi/portfolio_balance.json"))
-        .expect("kx bal");
+    let kx_bal = evidence::read("20261205T073848Z/kalshi/portfolio_balance.json");
     feed_live(Record::Frame {
         stream_id: 1,
         origin: "kalshi".to_owned(),
@@ -564,10 +562,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         kind: 200,
         payload: kx_bal,
     });
-    let kx_ord = fs::read(
-        evidence().join("captures/20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json"),
-    )
-    .expect("kx ord");
+    let kx_ord = evidence::read("20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json");
     feed_live(Record::Frame {
         stream_id: 1,
         origin: "kalshi".to_owned(),
@@ -577,8 +572,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         kind: 200,
         payload: kx_ord,
     });
-    let kx_fills = fs::read(evidence().join("captures/20261205T0700Z/kalshi/portfolio_fills_p1.json"))
-        .expect("kx fills");
+    let kx_fills = evidence::read("20261205T0700Z/kalshi/portfolio_fills_p1.json");
     feed_live(Record::Frame {
         stream_id: 1,
         origin: "kalshi".to_owned(),
@@ -590,8 +584,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     });
 
     // Real PMUS balance + activity page 1
-    let pm_bal = fs::read(evidence().join("captures/20261205T073848Z/pmus/account_balances.json"))
-        .expect("pm bal");
+    let pm_bal = evidence::read("20261205T073848Z/pmus/account_balances.json");
     feed_live(Record::Frame {
         stream_id: 2,
         origin: "polymarket-us".to_owned(),
@@ -601,8 +594,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         kind: 200,
         payload: pm_bal,
     });
-    let pm_act = fs::read(evidence().join("captures/20261205T073848Z/pmus/portfolio_activities_p001.json"))
-        .expect("pm act");
+    let pm_act = evidence::read("20261205T073848Z/pmus/portfolio_activities_p001.json");
     feed_live(Record::Frame {
         stream_id: 2,
         origin: "polymarket-us".to_owned(),

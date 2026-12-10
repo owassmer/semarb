@@ -308,6 +308,19 @@ impl TapeWriter {
         guard.next_seq
     }
 
+    /// Index of the segment the next append is written to.
+    pub fn segment_index(&self) -> u64 {
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.segment_index
+    }
+
+    /// How many closed segments this tape keeps beside the open one: `Some(n)` on a bounded tape,
+    /// `None` on a tape that keeps every segment.
+    pub fn retained_closed_segments(&self) -> Option<usize> {
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.config.retain_closed_segments
+    }
+
     /// Append a `Stopped` record, finish the active zstd segment cleanly, and close the tape.
     pub fn close(&self, reason: impl Into<String>) -> io::Result<Seq> {
         let mut guard = self.inner.lock().expect("tape mutex poisoned");

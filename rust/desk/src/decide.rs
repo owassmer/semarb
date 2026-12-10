@@ -9,8 +9,8 @@
 //! - **Whole-view, multi-venue, zero catch-alls:** Assembles connected scopes across every active,
 //!   unsettled, non-maintenance full L2 book (`CrossedBook`, `MutuallyExclusiveEvent`,
 //!   `CompiledSharedValue`, and explicit `SemanticRelation` clauses) without closed venue enums or
-//!   guessed zero fees. Unrecognized venue fee structures are tallied explicitly in
-//!   `unpriced_scopes` instead of silently priced at zero.
+//!   guessed zero fees. An active book whose terms the view cannot resolve is tallied in
+//!   `unpriced_by_reason` under the view's own refusal, never priced at zero.
 //! - **Exact rational arithmetic:** Zero floats, zero tolerances, exact rounded-UP decimal
 //!   formatting for `capture::orders` submission payloads.
 
@@ -165,22 +165,28 @@ pub fn venue_terms_at(
     view.resolve_venue_terms(origin, account, &code, Some(listing), &tags, at)
 }
 
+/// The listing's terms, or why the view refuses them: `missing_listing` where the book's listing
+/// is not in the view, otherwise the refusal `View::resolve_venue_terms` states.
 fn resolve_listing_terms(
     view: &View,
     pool_ctx: &PoolContext,
     origin: &str,
     listing: Option<&Listing>,
     at: &UtcInstant,
-) -> Option<VenueTerms> {
-    let l = listing?;
+) -> Result<VenueTerms, &'static str> {
+    let Some(l) = listing else {
+        return Err("missing_listing");
+    };
     let acct = match pool_ctx.usd_by_origin.get(origin) {
         Some((a, _, _, _)) => a.as_str(),
         None => "",
     };
-    let Ok(terms) = venue_terms_at(view, origin, acct, l, at) else {
-        return None;
-    };
-    Some(terms)
+    venue_terms_at(view, origin, acct, l, at)
+}
+
+/// Count one active book that could not be priced, under its reason.
+fn tally_unpriced(unpriced: &mut BTreeMap<&'static str, usize>, reason: &'static str) {
+    *unpriced.entry(reason).or_insert(0) += 1;
 }
 
 /// Linear per-contract economic taker fee for book valuation (net of any active rebate at `at`,
@@ -441,7 +447,8 @@ pub struct DecisionSummary {
     pub open_gaps: usize,
     pub refuted: usize,
     pub rejected: usize,
-    pub unpriced_scopes: usize,
+    /// Active books the view could not price, counted by the reason it states.
+    pub unpriced_by_reason: BTreeMap<&'static str, usize>,
     pub ranked_moves: Vec<RankedMove>,
     pub decisions: Vec<ScopeDecision>,
     pub total_elapsed_us: u128,
@@ -1174,7 +1181,7 @@ pub fn evaluate_semantic_clauses(
         }
         let listing = view.listing(agreement);
         let terms = resolve_listing_terms(view, &pool_ctx, origin, listing.as_ref(), &eval_at)
-            .ok_or_else(|| format!("unknown or expired fee terms for {origin}"))?;
+            .map_err(|reason| format!("terms for {origin} unresolved: {reason}"))?;
         let book = view
             .book(origin, agreement)
             .ok_or_else(|| format!("missing full L2 book on {origin}"))?;
@@ -1249,7 +1256,7 @@ pub fn decide_view(
     }
 
     let mut active_full_books = 0usize;
-    let mut unpriced_scopes = 0usize;
+    let mut unpriced_by_reason: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut scopes: Vec<AssembledScope<'_>> = Vec::new();
 
     // Group active full-book listings by `(origin, parent_event_code)` for venue-enforced
@@ -1271,13 +1278,15 @@ pub fn decide_view(
 
         let listing_opt = listings_by_key.get(listing_key);
         let Some(ref eval_at) = eval_at_opt else {
-            unpriced_scopes += 1;
+            tally_unpriced(&mut unpriced_by_reason, "no_evaluation_time");
             continue;
         };
-        let Some(terms) = resolve_listing_terms(view, &pool_ctx, origin, listing_opt, eval_at)
-        else {
-            unpriced_scopes += 1;
-            continue;
+        let terms = match resolve_listing_terms(view, &pool_ctx, origin, listing_opt, eval_at) {
+            Ok(terms) => terms,
+            Err(reason) => {
+                tally_unpriced(&mut unpriced_by_reason, reason);
+                continue;
+            }
         };
 
         // 1. Single-listing crossed L2 book (`best_bid > best_ask`) on ANY venue, modeled cleanly
@@ -1361,16 +1370,18 @@ pub fn decide_view(
         for (org, book, listing) in members {
             let Some(ref eval_at) = eval_at_opt else {
                 valid = false;
-                unpriced_scopes += 1;
+                tally_unpriced(&mut unpriced_by_reason, "no_evaluation_time");
                 break;
             };
-            let Some(terms) =
-                resolve_listing_terms(view, &pool_ctx, &org, Some(&listing), eval_at)
-            else {
-                valid = false;
-                unpriced_scopes += 1;
-                break;
-            };
+            let terms =
+                match resolve_listing_terms(view, &pool_ctx, &org, Some(&listing), eval_at) {
+                    Ok(terms) => terms,
+                    Err(reason) => {
+                        valid = false;
+                        tally_unpriced(&mut unpriced_by_reason, reason);
+                        break;
+                    }
+                };
             let Some(inst_book) = convert_book(book, &terms) else {
                 valid = false;
                 break;
@@ -1426,7 +1437,9 @@ pub fn decide_view(
                 if *bk_key == key && !view.is_in_maintenance(origin) {
                     let listing_opt = listings_by_key.get(&key);
                     if let Some(ref eval_at) = eval_at_opt {
-                        if let Some(terms) =
+                        // A book whose terms are refused here was already counted, under its
+                        // reason, when the active books were walked.
+                        if let Ok(terms) =
                             resolve_listing_terms(view, &pool_ctx, origin, listing_opt, eval_at)
                         {
                             if let Some(inst_book) = convert_book(book, &terms) {
@@ -1548,7 +1561,7 @@ pub fn decide_view(
         open_gaps,
         refuted,
         rejected,
-        unpriced_scopes,
+        unpriced_by_reason,
         ranked_moves,
         decisions,
         total_elapsed_us: t_start.elapsed().as_micros(),

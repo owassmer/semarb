@@ -992,9 +992,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     // 1. REAL RECORDED PMUS `ORDER_INTENT_BUY_SHORT` fill directly from disk folded through
     //    `codec::pmus` -> `View` (populating real `orderPriceMinTickSize` and `minimumTradeQty`
     //    directly from the venue payload, zero hardcoded fallback defaults!):
-    let pmus_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../rows/evidence/captures/20261205T073848Z/pmus/portfolio_activities_p001.json");
-    let pmus_bytes = fs::read(&pmus_path).expect("read real PMUS activities");
+    let pmus_bytes = evidence::read("20261205T073848Z/pmus/portfolio_activities_p001.json");
     let pmus_json: serde_json::Value = serde_json::from_slice(&pmus_bytes).expect("parse json");
     let mut view = view::View::new();
     let mut cut: u64 = 1;

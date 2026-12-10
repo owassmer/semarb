@@ -1,6 +1,7 @@
 //! Kalshi V2 live-order protocol conformance & demo-exchange drill through our own Rust stack:
 //! 1. Offline deterministic replay of the reviewer's 20 real Kalshi demo exchanges
-//!    (`rows/evidence/captures/20261210-kalshi-demo-order-drill/exchanges.jsonl`), proving
+//!    (`20261210-kalshi-demo-order-drill/exchanges.jsonl` in the private evidence store, read
+//!    through `evidence`), proving
 //!    exact decoding, pre-send refusal of legacy `410` v1 endpoints and unfunded shards, V2
 //!    resting-create + cancel reserve lifecycle, exact fee equality (`$0.002100`), and exact
 //!    `$0.000000` balance tie-out (`$100.0000 -> $99.9679`).
@@ -121,9 +122,8 @@ fn fmt_q_6(q: &Q) -> String {
 
 #[test]
 fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
-    let path = repo_root()
-        .join("rows/evidence/captures/20261210-kalshi-demo-order-drill/exchanges.jsonl");
-    let raw = fs::read_to_string(&path).expect("read reviewer kalshi demo exchanges.jsonl");
+    let raw = String::from_utf8(evidence::read("20261210-kalshi-demo-order-drill/exchanges.jsonl"))
+        .expect("reviewer kalshi demo exchanges.jsonl is UTF-8");
     let exchanges: Vec<Value> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -426,9 +426,8 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
 
 #[test]
 fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
-    let path = repo_root()
-        .join("rows/evidence/captures/20261210-kalshi-demo-rust-drill/exchanges.jsonl");
-    let raw = fs::read_to_string(&path).expect("read rust custodian demo exchanges.jsonl");
+    let raw = String::from_utf8(evidence::read("20261210-kalshi-demo-rust-drill/exchanges.jsonl"))
+        .expect("rust custodian demo exchanges.jsonl is UTF-8");
     let entries: Vec<Value> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -1646,7 +1645,9 @@ fn live_kalshi_demo_order_drill() {
     }
 
     // Archive sanitized drill transcript (zero secrets/user_ids) for permanent auditability!
-    let out_dir = repo_root().join("rows/evidence/captures/20261210-kalshi-demo-rust-drill");
+    // The transcript is private evidence: it goes to the store, and its pin is rewritten with
+    // `.agents/tools/pin_private_captures.py` before a test may read it.
+    let out_dir = evidence::root().join("20261210-kalshi-demo-rust-drill");
     fs::create_dir_all(&out_dir).expect("mkdir out_dir");
     let mut jsonl = String::new();
     for entry in &transcript {

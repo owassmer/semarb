@@ -18,6 +18,7 @@ view = { path = "../view" }
 wire = { path = "../wire" }
 
 [dev-dependencies]
+evidence = { path = "../evidence" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"

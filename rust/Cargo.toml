@@ -7,7 +7,9 @@
 # crate and a binary of its own: the one process that holds the keys and the sockets links
 # nothing that decides. `intake` is the one door into
 # the kernel, which both processes read their tape through. `desk` is the process that decides,
-# which follows the tape through that door and holds no key and no socket.
+# which follows the tape through that door and holds no key and no socket. `evidence` is a test's
+# reader of the private account captures kept outside git, each held to the hash the repository
+# pins; only tests link it.
 [workspace]
 resolver = "2"
 members = [
@@ -23,6 +25,7 @@ members = [
     "proposer",
     "reading",
     "judge",
+    "evidence",
     "xtask",
 ]
 exclude = [
