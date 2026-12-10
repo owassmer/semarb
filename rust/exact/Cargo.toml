@@ -7,6 +7,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+# Tests only, never the crate: the C1 latency control times each check on the thread's own CPU
+# clock, so its verdict is what the check costs and not how long the host left it waiting.
+[dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 
