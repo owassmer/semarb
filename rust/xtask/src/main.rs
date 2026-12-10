@@ -1346,7 +1346,11 @@ fn cmd_gate(
 }
 
 const ROADMAP_LOCK_SHA256: &str =
-    "4668f64c64a043788a02262d863fa44c262679c938dd8e033d8befe9c8d1e025";
+    "4690aebd1da93d88fbfc67697e1370d33553a54975c8d490fd95055d29de5dea";
+
+const TRACK_ITEM_IDS: &[&str] = &[
+    "B1", "B2", "B3", "C1", "C2", "C3", "D1", "D2", "D3", "D4", "E1", "E2", "E3", "F1", "F2",
+];
 
 fn line_matches_prefix(line: &str, prefix: &str) -> bool {
     let lb = line.as_bytes();
@@ -1354,26 +1358,22 @@ fn line_matches_prefix(line: &str, prefix: &str) -> bool {
     lb.len() >= pb.len() && &lb[..pb.len()] == pb
 }
 
-struct ParsedRoadmapItem {
+struct ParsedRoadmapCheckbox {
     id: String,
     checked: bool,
-    body_sha256: String,
 }
 
-fn parse_frozen_roadmap_items(
-    roadmap_text: &str,
-    marker: &str,
-) -> Result<Vec<ParsedRoadmapItem>, String> {
+fn parse_roadmap_checkboxes(roadmap_text: &str) -> Result<Vec<ParsedRoadmapCheckbox>, String> {
     let lines: Vec<&str> = roadmap_text.split_inclusive('\n').collect();
     let mut start = None;
     for (idx, line) in lines.iter().enumerate() {
-        if line_matches_prefix(line, marker) {
+        if line_matches_prefix(line, "## Track B") {
             start = Some(idx);
             break;
         }
     }
     let Some(mut i) = start else {
-        return Err(format!("missing frozen roadmap section marker `{marker}`"));
+        return Err("missing `## Track B` section header in docs/ROADMAP.md".to_owned());
     };
 
     let mut out = Vec::new();
@@ -1396,34 +1396,12 @@ fn parse_frozen_roadmap_items(
             if dot < 2 || &rest.as_bytes()[..2] != b"**" {
                 return Err(format!("malformed bold roadmap item header: {line}"));
             }
-            let id = rest[2..dot].to_owned();
-            let mut body = String::from(rest);
-            i += 1;
-            while i < lines.len() {
-                let next = lines[i];
-                if line_matches_prefix(next, "- [ ] **")
-                    || line_matches_prefix(next, "- [x] **")
-                    || line_matches_prefix(next, "## ")
-                    || next == "---\n"
-                    || next == "---"
-                {
-                    break;
-                }
-                body.push_str(next);
-                i += 1;
-            }
-            while body.as_bytes().last() == Some(&b'\n') {
-                body.pop();
-            }
-            body.push('\n');
-            out.push(ParsedRoadmapItem {
-                id,
+            out.push(ParsedRoadmapCheckbox {
+                id: rest[2..dot].to_owned(),
                 checked,
-                body_sha256: sha256_bytes(body.as_bytes()),
             });
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     Ok(out)
 }
@@ -1599,7 +1577,9 @@ fn check_roadmap_item_gate(
 fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, String> {
     let repo_root = &paths.repo_root;
     let lock_path = repo_root.join("docs/roadmap.lock.json");
+    let acceptance_path = repo_root.join("docs/ACCEPTANCE.md");
     let roadmap_path = repo_root.join("docs/ROADMAP.md");
+
     let lock_bytes = fs::read(&lock_path)
         .map_err(|err| format!("failed to read {}: {err}", lock_path.display()))?;
     let lock_sha = sha256_bytes(&lock_bytes);
@@ -1610,43 +1590,98 @@ fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, Stri
     }
     let lock_val: Value = serde_json::from_slice(&lock_bytes)
         .map_err(|err| format!("parse roadmap.lock.json: {err}"))?;
-    let marker = lock_val["section_marker"]
+    let locked_doc = lock_val["locked_document"]
         .as_str()
-        .ok_or_else(|| "roadmap.lock.json missing section_marker".to_owned())?;
-    let expected_arr = lock_val["items"]
+        .ok_or_else(|| "roadmap.lock.json missing locked_document".to_owned())?;
+    if locked_doc != "docs/ACCEPTANCE.md" {
+        return Err(format!("roadmap.lock.json unexpected locked_document `{locked_doc}`"));
+    }
+    let expected_full_sha = lock_val["full_document_sha256"]
+        .as_str()
+        .ok_or_else(|| "roadmap.lock.json missing full_document_sha256".to_owned())?;
+    let locked_sections = lock_val["locked_sections"]
         .as_array()
-        .ok_or_else(|| "roadmap.lock.json missing items".to_owned())?;
+        .ok_or_else(|| "roadmap.lock.json missing locked_sections".to_owned())?;
+
+    let acceptance_bytes = fs::read(&acceptance_path)
+        .map_err(|err| format!("failed to read {}: {err}", acceptance_path.display()))?;
+    let actual_full_sha = sha256_bytes(&acceptance_bytes);
+    if actual_full_sha != expected_full_sha {
+        return Err(format!(
+            "docs/ACCEPTANCE.md sha256 mismatch: expected {expected_full_sha}, got {actual_full_sha}"
+        ));
+    }
+    let acceptance_text = std::str::from_utf8(&acceptance_bytes)
+        .map_err(|err| format!("docs/ACCEPTANCE.md invalid utf-8: {err}"))?;
+    let acc_lines: Vec<&str> = acceptance_text.split_inclusive('\n').collect();
+
+    let mut starts = Vec::with_capacity(locked_sections.len());
+    let mut cursor = 0usize;
+    for sec in locked_sections {
+        let sec_id = sec["id"]
+            .as_str()
+            .ok_or_else(|| "roadmap.lock.json locked_section missing id".to_owned())?;
+        let marker = sec["section_marker"]
+            .as_str()
+            .ok_or_else(|| format!("roadmap.lock.json section `{sec_id}` missing section_marker"))?;
+        let mut found = None;
+        for (idx, line) in acc_lines.iter().enumerate().skip(cursor) {
+            if line_matches_prefix(line, marker) {
+                found = Some(idx);
+                break;
+            }
+        }
+        let Some(pos) = found else {
+            return Err(format!(
+                "locked acceptance section `{sec_id}` marker `{marker}` missing or out of order"
+            ));
+        };
+        starts.push(pos);
+        cursor = pos + 1;
+    }
+
+    for (idx, sec) in locked_sections.iter().enumerate() {
+        let sec_id = sec["id"]
+            .as_str()
+            .ok_or_else(|| "roadmap.lock.json locked_section missing id".to_owned())?;
+        let exp_sha = sec["body_sha256"]
+            .as_str()
+            .ok_or_else(|| format!("roadmap.lock.json section `{sec_id}` missing body_sha256"))?;
+        let start_idx = starts[idx];
+        let end_idx = if idx + 1 < starts.len() {
+            starts[idx + 1]
+        } else {
+            acc_lines.len()
+        };
+        let mut body = String::new();
+        for line in &acc_lines[start_idx..end_idx] {
+            body.push_str(line);
+        }
+        let act_sha = sha256_bytes(body.as_bytes());
+        if act_sha != exp_sha {
+            return Err(format!(
+                "locked acceptance section modified for `{sec_id}`: expected sha256 {exp_sha}, got {act_sha}"
+            ));
+        }
+    }
 
     let roadmap_text = fs::read_to_string(&roadmap_path)
         .map_err(|err| format!("failed to read {}: {err}", roadmap_path.display()))?;
-    let actual_items = parse_frozen_roadmap_items(&roadmap_text, marker)?;
-
-    if actual_items.len() != expected_arr.len() {
+    let roadmap_items = parse_roadmap_checkboxes(&roadmap_text)?;
+    if roadmap_items.len() != TRACK_ITEM_IDS.len() {
         return Err(format!(
-            "frozen roadmap item count drifted: expected {}, got {}",
-            expected_arr.len(),
-            actual_items.len()
+            "roadmap item count drifted: expected {}, got {}",
+            TRACK_ITEM_IDS.len(),
+            roadmap_items.len()
         ));
     }
 
     let mut checked_count = 0usize;
-    for (exp, act) in expected_arr.iter().zip(actual_items.iter()) {
-        let exp_id = exp["id"]
-            .as_str()
-            .ok_or_else(|| "roadmap.lock.json item missing id".to_owned())?;
-        let exp_sha = exp["body_sha256"]
-            .as_str()
-            .ok_or_else(|| "roadmap.lock.json item missing body_sha256".to_owned())?;
+    for (&exp_id, act) in TRACK_ITEM_IDS.iter().zip(roadmap_items.iter()) {
         if act.id != exp_id {
             return Err(format!(
-                "frozen roadmap item order drifted: expected `{exp_id}`, got `{}`",
+                "roadmap item order drifted: expected `{exp_id}`, got `{}`",
                 act.id
-            ));
-        }
-        if act.body_sha256 != exp_sha {
-            return Err(format!(
-                "frozen acceptance criteria modified for `{exp_id}`: expected sha256 {exp_sha}, got {}",
-                act.body_sha256
             ));
         }
         if act.checked {
@@ -1662,7 +1697,9 @@ fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, Stri
 
     Ok(json!({
         "lock_sha256": lock_sha,
-        "frozen_items": actual_items.len(),
+        "acceptance_sha256": actual_full_sha,
+        "locked_sections": locked_sections.len(),
+        "roadmap_items": roadmap_items.len(),
         "checked_items": checked_count
     }))
 }

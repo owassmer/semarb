@@ -1,11 +1,12 @@
-"""Mechanical roadmap lock verifier and negative controls.
+"""Mechanical acceptance lock verifier and negative controls.
 
-Enforces two invariants on `docs/ROADMAP.md` against `docs/roadmap.lock.json`:
-1. Zero acceptance drift: Tracks B..F (`B1`..`F2`) must keep their exact frozen item IDs,
-   order, and verbatim acceptance body SHA-256 digests from commit `2c00f90`.
-2. Zero premature check-off: No frozen item (`B1`..`F2`) may be marked `[x]` unless its
-   dedicated executable acceptance targets exist and pass (plus structural Cargo feature
-   checks where required by the frozen criterion). Zero substring-grep proxies.
+Enforces two invariants across `docs/ACCEPTANCE.md`, `docs/ROADMAP.md`, and `docs/roadmap.lock.json`:
+1. Zero acceptance drift: `docs/ACCEPTANCE.md` must match its full-document SHA-256 and
+   every locked section (`HEADER`, `META_LAW`, `FOUNDATION_0A`, `B1`..`F2`) in `docs/roadmap.lock.json`,
+   which is itself pinned by `PINNED_LOCK_SHA256`.
+2. Zero premature check-off: No item (`B1`..`F2`) in `docs/ROADMAP.md` may be marked `[x]`
+   unless its dedicated executable acceptance targets exist and pass (plus structural Cargo
+   feature checks where required). Zero substring-grep proxies.
 """
 
 from __future__ import annotations
@@ -17,10 +18,29 @@ import subprocess
 import tomllib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+ACCEPTANCE_PATH = REPO_ROOT / "docs" / "ACCEPTANCE.md"
 ROADMAP_PATH = REPO_ROOT / "docs" / "ROADMAP.md"
 LOCK_PATH = REPO_ROOT / "docs" / "roadmap.lock.json"
 
-PINNED_LOCK_SHA256 = "4668f64c64a043788a02262d863fa44c262679c938dd8e033d8befe9c8d1e025"
+PINNED_LOCK_SHA256 = "4690aebd1da93d88fbfc67697e1370d33553a54975c8d490fd95055d29de5dea"
+
+TRACK_ITEM_IDS: tuple[str, ...] = (
+    "B1",
+    "B2",
+    "B3",
+    "C1",
+    "C2",
+    "C3",
+    "D1",
+    "D2",
+    "D3",
+    "D4",
+    "E1",
+    "E2",
+    "E3",
+    "F1",
+    "F2",
+)
 
 # Frozen executable acceptance suites required before any item in Tracks B..F may be checked `[x]`.
 REQUIRED_ACCEPTANCE_TESTS: dict[str, list[tuple[str, str]]] = {
@@ -41,16 +61,14 @@ REQUIRED_ACCEPTANCE_TESTS: dict[str, list[tuple[str, str]]] = {
 }
 
 
-def parse_frozen_roadmap_items(roadmap_text: str, marker: str) -> list[dict[str, object]]:
-    """Parse every checkbox item under `marker` into `(id, checked, body_sha256)`."""
+def parse_roadmap_checkboxes(roadmap_text: str) -> list[tuple[str, bool]]:
+    """Parse every `- [ ] **ID.` / `- [x] **ID.` item under Tracks B..F in `docs/ROADMAP.md`."""
+    marker = "## Track B"
     if marker not in roadmap_text:
-        raise ValueError(f"missing frozen section marker {marker!r}")
+        raise ValueError(f"missing Track B header {marker!r} in docs/ROADMAP.md")
     tail = roadmap_text[roadmap_text.index(marker) :]
-    lines = tail.splitlines(keepends=True)
-    items: list[dict[str, object]] = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
+    items: list[tuple[str, bool]] = []
+    for line in tail.splitlines():
         is_unchecked = line.startswith("- [ ] **")
         is_checked = line.startswith("- [x] **")
         if is_unchecked or is_checked:
@@ -58,27 +76,7 @@ def parse_frozen_roadmap_items(roadmap_text: str, marker: str) -> list[dict[str,
             if not rest.startswith("**") or "." not in rest:
                 raise ValueError(f"malformed roadmap item header: {line!r}")
             item_id = rest[2 : rest.index(".")]
-            body_lines = [rest]
-            i += 1
-            while i < len(lines) and not (
-                lines[i].startswith("- [ ] **")
-                or lines[i].startswith("- [x] **")
-                or lines[i].startswith("## ")
-                or lines[i] == "---\n"
-                or lines[i] == "---"
-            ):
-                body_lines.append(lines[i])
-                i += 1
-            body = "".join(body_lines).rstrip("\n") + "\n"
-            items.append(
-                {
-                    "id": item_id,
-                    "checked": is_checked,
-                    "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                }
-            )
-        else:
-            i += 1
+            items.append((item_id, is_checked))
     return items
 
 
@@ -162,14 +160,15 @@ def check_item_requirements(
     return unmet
 
 
-def verify_roadmap_lock(
+def verify_acceptance_and_roadmap_lock(
+    acceptance_bytes: bytes,
     roadmap_text: str,
     lock_bytes: bytes,
     root: Path,
     *,
     execute_tests: bool = True,
 ) -> list[str]:
-    """Verify frozen text digests and executable checkbox gates."""
+    """Verify frozen `docs/ACCEPTANCE.md` digests and `docs/ROADMAP.md` checkbox gates."""
     violations: list[str] = []
     actual_lock_sha = hashlib.sha256(lock_bytes).hexdigest()
     if actual_lock_sha != PINNED_LOCK_SHA256:
@@ -178,28 +177,60 @@ def verify_roadmap_lock(
         )
 
     lock = json.loads(lock_bytes.decode("utf-8"))
-    marker = str(lock["section_marker"])
-    expected_items: list[dict[str, str]] = list(lock["items"])
+    if lock.get("locked_document") != "docs/ACCEPTANCE.md":
+        violations.append(f"unexpected locked_document: {lock.get('locked_document')!r}")
+
+    full_sha = hashlib.sha256(acceptance_bytes).hexdigest()
+    if full_sha != lock.get("full_document_sha256"):
+        violations.append(
+            f"docs/ACCEPTANCE.md full sha256 mismatch: expected {lock.get('full_document_sha256')}, got {full_sha}"
+        )
+
+    lines = acceptance_bytes.decode("utf-8").splitlines(keepends=True)
+    sections: list[dict[str, str]] = list(lock.get("locked_sections", []))
+    starts: list[int] = []
+    cursor = 0
+    for sec in sections:
+        marker = sec["section_marker"]
+        found = None
+        for idx in range(cursor, len(lines)):
+            if lines[idx].startswith(marker):
+                found = idx
+                break
+        if found is None:
+            violations.append(
+                f"locked section `{sec['id']}` marker {marker!r} missing or out of order in docs/ACCEPTANCE.md"
+            )
+            return violations
+        starts.append(found)
+        cursor = found + 1
+
+    for i, sec in enumerate(sections):
+        start_idx = starts[i]
+        end_idx = starts[i + 1] if i + 1 < len(sections) else len(lines)
+        body = "".join(lines[start_idx:end_idx])
+        act_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if act_sha != sec["body_sha256"]:
+            violations.append(
+                f"locked acceptance section modified for {sec['id']}: "
+                f"expected sha256 {sec['body_sha256'][:16]}, got {act_sha[:16]}"
+            )
 
     try:
-        actual_items = parse_frozen_roadmap_items(roadmap_text, marker)
+        roadmap_items = parse_roadmap_checkboxes(roadmap_text)
     except ValueError as exc:
-        return [str(exc)]
-
-    expected_ids = [it["id"] for it in expected_items]
-    actual_ids = [str(it["id"]) for it in actual_items]
-    if actual_ids != expected_ids:
-        violations.append(f"frozen item list/order drifted: expected {expected_ids}, got {actual_ids}")
+        violations.append(str(exc))
         return violations
 
-    for exp, act in zip(expected_items, actual_items):
-        item_id = exp["id"]
-        if act["body_sha256"] != exp["body_sha256"]:
-            violations.append(
-                f"frozen acceptance criteria modified for {item_id}: "
-                f"expected sha256 {exp['body_sha256'][:16]}, got {str(act['body_sha256'])[:16]}"
-            )
-        if act["checked"]:
+    actual_ids = tuple(item_id for item_id, _ in roadmap_items)
+    if actual_ids != TRACK_ITEM_IDS:
+        violations.append(
+            f"roadmap item list/order drifted: expected {list(TRACK_ITEM_IDS)}, got {list(actual_ids)}"
+        )
+        return violations
+
+    for item_id, is_checked in roadmap_items:
+        if is_checked:
             unmet = check_item_requirements(item_id, root, execute_tests=execute_tests)
             for reason in unmet:
                 violations.append(f"item {item_id} marked [x] while acceptance unmet: {reason}")
@@ -207,46 +238,57 @@ def verify_roadmap_lock(
     return violations
 
 
-def test_roadmap_matches_frozen_lock_and_checkbox_gates() -> None:
-    violations = verify_roadmap_lock(
+def test_acceptance_matches_frozen_lock_and_checkbox_gates() -> None:
+    violations = verify_acceptance_and_roadmap_lock(
+        ACCEPTANCE_PATH.read_bytes(),
         ROADMAP_PATH.read_text(),
         LOCK_PATH.read_bytes(),
         REPO_ROOT,
         execute_tests=True,
     )
-    assert violations == [], "Roadmap lock violated:\n  - " + "\n  - ".join(violations)
+    assert violations == [], "Acceptance lock violated:\n  - " + "\n  - ".join(violations)
 
 
 def test_negative_control_rejects_narrowing_acceptance_text() -> None:
-    tampered = ROADMAP_PATH.read_text().replace(
-        "IBKR `$59.00` live",
-        "IBKR `$59.00` unestablished",
+    tampered = ACCEPTANCE_PATH.read_text().replace(
+        "Full history from inception is the universal real-time standard",
+        "Witnessed opening is acceptable",
     )
-    violations = verify_roadmap_lock(
-        tampered, LOCK_PATH.read_bytes(), REPO_ROOT, execute_tests=False
+    assert tampered != ACCEPTANCE_PATH.read_text()
+    violations = verify_acceptance_and_roadmap_lock(
+        tampered.encode("utf-8"),
+        ROADMAP_PATH.read_text(),
+        LOCK_PATH.read_bytes(),
+        REPO_ROOT,
+        execute_tests=False,
     )
     assert any("modified for B2" in v for v in violations), f"expected B2 drift refusal, got {violations}"
 
 
 def test_negative_control_rejects_splitting_track_item() -> None:
     tampered = ROADMAP_PATH.read_text().replace("- [ ] **C3.", "- [ ] **C3a.")
-    violations = verify_roadmap_lock(
-        tampered, LOCK_PATH.read_bytes(), REPO_ROOT, execute_tests=False
+    violations = verify_acceptance_and_roadmap_lock(
+        ACCEPTANCE_PATH.read_bytes(),
+        tampered,
+        LOCK_PATH.read_bytes(),
+        REPO_ROOT,
+        execute_tests=False,
     )
     assert any("list/order drifted" in v for v in violations), f"expected split refusal, got {violations}"
 
 
 def test_negative_control_rejects_premature_checkoff_on_every_open_item() -> None:
+    acc_bytes = ACCEPTANCE_PATH.read_bytes()
     base = ROADMAP_PATH.read_text()
     lock_bytes = LOCK_PATH.read_bytes()
-    lock = json.loads(lock_bytes.decode("utf-8"))
-    for it in lock["items"]:
-        item_id = it["id"]
+    for item_id in TRACK_ITEM_IDS:
         token = f"- [ ] **{item_id}."
         checked_token = f"- [x] **{item_id}."
         assert token in base
         tampered = base.replace(token, checked_token, 1)
-        violations = verify_roadmap_lock(tampered, lock_bytes, REPO_ROOT, execute_tests=False)
+        violations = verify_acceptance_and_roadmap_lock(
+            acc_bytes, tampered, lock_bytes, REPO_ROOT, execute_tests=False
+        )
         assert any(
             f"item {item_id} marked [x] while acceptance unmet" in v for v in violations
         ), f"expected premature checkoff refusal for {item_id}, got {violations}"
