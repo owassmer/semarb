@@ -6,6 +6,7 @@
 
 pub mod event;
 pub mod state;
+pub mod terms;
 
 pub use event::{
     scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp,
@@ -14,4 +15,9 @@ pub use state::{
     AccountKey, AccountLedger, Book, BookKey, FillRecord, ForecastRecord, Key, Listing,
     OrderRecord, PayoutFix, PostingRecord, ReportKey, ReportState, Reserve, ReserveKey, Served,
     TopQuote, View, Wanted, WordState,
+};
+pub use terms::{
+    ContractSpecRule, EndpointDecision, FeeFormulaSpec, OrderEndpointRule, OrderFeeFoldSpec,
+    RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, TermCitation, TermCondition,
+    TermRole, TermScope, VenueTermRecord, VenueTermRule,
 };

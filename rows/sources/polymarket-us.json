@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "origin": "polymarket-us",
+  "terms": [
+    {
+      "id": "pmus.taker_fee_api_straight",
+      "effective_from": "2026-11-21T05:01:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement.",
+          "through": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement."
+        },
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:",
+          "through": "is the fee coefficient"
+        }
+      ],
+      "why": "All straight taker orders placed through the Polymarket US API pay raw fee Theta * C * p * (1 - p) with flat Theta = 0.0695 regardless of trailing volume, effective 12:01 AM ET Nov 21, 2026. The market payload's feeCoefficient (0.11) is the app Tier 1 coefficient, not the API coefficient.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "order_entry", "in": ["api"] },
+          { "term": "product_kind", "in": ["straight"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "quadratic",
+        "rate": { "source": "const", "value": "0.0695" },
+        "trade_rounding": null
+      }
+    },
+    {
+      "id": "pmus.maker_fee_straight_tier1",
+      "effective_from": "2026-11-26T02:45:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "Maker rebates apply to standard trades and are credited at the fill.",
+          "through": "| Tier 1 | Below \\$10,000,000 | No maker rebate | 0% |"
+        }
+      ],
+      "why": "Tier 1 makers (< $10M 30-day qualifying maker volume) pay $0 fee and earn $0 maker rebate on straight trades (verified across all 1,014 recorded maker fills in 20261205T073848Z).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "product_kind", "in": ["straight"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "zero"
+      }
+    },
+    {
+      "id": "pmus.api_taker_rebate",
+      "effective_from": "2026-11-21T05:01:00Z",
+      "effective_until": "2027-01-01T05:00:00Z",
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "Starting at 12:01 AM ET on Saturday, November 21, 2026",
+          "through": "**Runs through December 31, 2026.**"
+        },
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "All fees and rebates are rounded to the nearest",
+          "through": "(round half to even)."
+        }
+      ],
+      "why": "API taker trades earn a 70% daily rebate paid in arrears (separate ACTIVITY_TYPE_TAKER_FEE_REBATE posting, rounded half-to-even to $0.01) from 12:01 AM ET Nov 21, 2026 through Dec 31, 2026 ET (2027-01-01T05:00:00Z exclusive). Custody reserves 100% gross cash at execution while the scanner values net economic fee at 30% of gross while active and 100% of gross once expired.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "order_entry", "in": ["api"] }
+        ]
+      },
+      "rule": {
+        "kind": "rebate",
+        "rate": "0.70",
+        "rounding": "half_even",
+        "quantum": "0.01",
+        "timing": "in_arrears_daily"
+      }
+    },
+    {
+      "id": "pmus.order_fee_fold",
+      "effective_from": "2026-11-26T02:45:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "* All fees and rebates are rounded to the nearest",
+          "through": "Maker rebates are computed per fill, independently."
+        },
+        {
+          "doc_key": "pmus_changelog",
+          "sha256": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+          "file": "sources/528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f.md",
+          "from": "`price_to_quantity_filled` (field 41",
+          "through": "the value is the quantity filled at that price."
+        }
+      ],
+      "why": "Published PMUS law rounds order fees half-to-even to $0.01 with cumulative order total capped at HalfEven($0.01, sum raw_i). EMPIRICAL TIE-OUT NOTE: On the 1,258 retained fills in 20261205T073848Z, opening buy multi-fills accumulate raw fee per price level (e.g. E3KDFGY015P1: two fills of 5 @ 0.61 with 0.0827 exact each posted 0.08 then 0.09, matching price_to_quantity_filled), whereas closing sells post min(HalfEven(raw_i), room under cumulative order cap). Set empirical_buy_per_price_level=true explicitly as data rather than unlabeled kernel law.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "cumulative_cap",
+        "rounding": "half_even",
+        "quantum": "0.01",
+        "empirical_buy_per_price_level": true
+      }
+    },
+    {
+      "id": "pmus.balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "The commission fields are **notional units**, scaled by *both* the price scale and the quantity scale:",
+          "through": "One dollar is `price_scale × fractional_quantity_scale`"
+        }
+      ],
+      "why": "PMUS notional and balance ledger precision is 1 / (price_scale * fractional_quantity_scale) = $0.0001 (confirmed by $155.4499 balance and 4dp trade costs).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.0001"
+      }
+    },
+    {
+      "id": "pmus.contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "SELL q NO @ p ≡ BUY q YES @ (1 − p)"
+        }
+      ],
+      "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Tick (`orderPriceMinTickSize`) and lot (`minimumTradeQty`) come strictly from each market payload.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": null,
+        "short_unbounded": false
+      }
+    },
+    {
+      "id": "pmus.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_openapi",
+          "sha256": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+          "file": "sources/66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007.json",
+          "from": "\"/v1/orders\"",
+          "through": "\"/v1/order/{orderId}/cancel\""
+        },
+        {
+          "doc_key": "pmus_orders_v2_openapi",
+          "sha256": "e3db077f9bf8568464980af42d22605e66463cd9c1073137f5f4f5c21a21f099",
+          "file": "sources/e3db077f9bf8568464980af42d22605e66463cd9c1073137f5f4f5c21a21f099.json",
+          "from": "\"/v2/orders\"",
+          "through": "\"/v2/orders\""
+        }
+      ],
+      "why": "Published PMUS v1/v2 order creation and cancellation endpoints.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "endpoints": [
+          { "method": "POST", "path": "/v1/orders", "is_cancel": false },
+          { "method": "POST", "path": "/v2/orders", "is_cancel": false },
+          { "method": "DELETE", "path": "/v1/orders/{id}", "is_cancel": true },
+          { "method": "DELETE", "path": "/v2/orders/{id}", "is_cancel": true },
+          { "method": "POST", "path": "/v1/order/{id}/cancel", "is_cancel": true }
+        ]
+      }
+    }
+  ]
+}

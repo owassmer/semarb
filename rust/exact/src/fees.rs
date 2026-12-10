@@ -449,19 +449,20 @@ fn step_price_accum(
     levels: &mut Vec<PriceLevelAccum>,
     price: &Q,
     raw: Q,
+    rounding: Rounding,
     quantum: &PosQ,
 ) -> Q {
     match find_price_accum(levels, price) {
         Opt::Some { value: idx } => {
             let next_raw = levels[idx].cum_raw.add(&raw);
-            let now_rounded = Rounding::HalfEven.apply(quantum, &next_raw);
+            let now_rounded = rounding.apply(quantum, &next_raw);
             let delta = now_rounded.sub(&levels[idx].prev_rounded);
             levels[idx].cum_raw = next_raw;
             levels[idx].prev_rounded = now_rounded;
             delta
         }
         Opt::None => {
-            let now_rounded = Rounding::HalfEven.apply(quantum, &raw);
+            let now_rounded = rounding.apply(quantum, &raw);
             levels.push(PriceLevelAccum {
                 price: price.clone(),
                 cum_raw: raw,
@@ -472,8 +473,9 @@ fn step_price_accum(
     }
 }
 
-fn eval_pmus_buy_order_fees(
+fn eval_cumulative_per_price_fees(
     rate: &Q,
+    rounding: Rounding,
     quantum: &PosQ,
     fills: &[FillTerm],
     full_payout: &Q,
@@ -487,15 +489,16 @@ fn eval_pmus_buy_order_fees(
             Opt::None => return Opt::None,
             Opt::Some { value } => value,
         };
-        let delta = step_price_accum(&mut levels, &f.yes_price, raw, quantum);
+        let delta = step_price_accum(&mut levels, &f.yes_price, raw, rounding, quantum);
         out.push(delta);
         i += 1;
     }
     Opt::Some { value: out }
 }
 
-fn eval_pmus_sell_order_fees(
+fn eval_cumulative_capped_fees(
     rate: &Q,
+    rounding: Rounding,
     quantum: &PosQ,
     fills: &[FillTerm],
     full_payout: &Q,
@@ -511,8 +514,8 @@ fn eval_pmus_sell_order_fees(
             Opt::Some { value } => value,
         };
         let next_cum = cum_raw.add(&raw);
-        let per_fill = Rounding::HalfEven.apply(quantum, &raw);
-        let cap_total = Rounding::HalfEven.apply(quantum, &next_cum);
+        let per_fill = rounding.apply(quantum, &raw);
+        let cap_total = rounding.apply(quantum, &next_cum);
         let room = Q::zero().max(&cap_total.sub(&cum_collected));
         let posted = per_fill.min(&room);
         cum_raw = next_cum;
@@ -523,38 +526,42 @@ fn eval_pmus_sell_order_fees(
     Opt::Some { value: out }
 }
 
-/// Exact per-fill taker fee evaluation under Polymarket US's published cumulative `HalfEven`
-/// `$0.01` order fee law (`rows/evidence/sources/22d3a860...md`):
-/// - Opening buy multi-fills accumulate `raw = rate * q * p * (F - p) / F` per price level and
-///   post `HalfEven(cum_raw) - prev_rounded`.
-/// - Closing sell multi-fills post `min(HalfEven(raw_i), max(0, HalfEven(cum_raw) - cum_collected))`.
-pub fn eval_pmus_order_fees(
+/// Exact per-fill quadratic fee evaluation under an order-level cumulative-cap fold parameterized
+/// strictly by venue-declared data (`rate`, `rounding`, `quantum`, `per_price_level_accum`):
+/// - When `per_price_level_accum == false` (published order-cap rule): each fill posts
+///   `min(rounding(quantum, raw_i), max(0, rounding(quantum, sum raw) - cum_collected))`.
+/// - When `per_price_level_accum == true` (explicitly declared per-price-level accumulation flag):
+///   fills at the same price accumulate `raw` and post `rounding(quantum, cum_raw_p) - prev_p`.
+pub fn eval_cumulative_cap_order_fees(
     rate: &Q,
+    rounding: Rounding,
     quantum: &PosQ,
-    is_buy_opening: bool,
+    per_price_level_accum: bool,
     fills: &[FillTerm],
     full_payout: &Q,
 ) -> Opt<Vec<Q>> {
     if rate.is_negative() || !le_q(rate, &Q::one()) || !full_payout.is_positive() {
         return Opt::None;
     }
-    if is_buy_opening {
-        eval_pmus_buy_order_fees(rate, quantum, fills, full_payout)
+    if per_price_level_accum {
+        eval_cumulative_per_price_fees(rate, rounding, quantum, fills, full_payout)
     } else {
-        eval_pmus_sell_order_fees(rate, quantum, fills, full_payout)
+        eval_cumulative_capped_fees(rate, rounding, quantum, fills, full_payout)
     }
 }
 
-/// Exact per-fill fee evaluation under Kalshi's published 5-step fee accumulator
-/// (`rows/evidence/sources/de3dc045...md`):
-/// 1. `trade_fee = ceil(trade_quantum, raw)` (`$0.000001`),
+/// Exact per-fill quadratic fee evaluation under an order-level balance-precision fee accumulator
+/// parameterized strictly by venue-declared data (`rate`, `trade_rounding`, `trade_quantum`,
+/// `balance_precision`):
+/// 1. `trade_fee = trade_rounding(trade_quantum, raw)`,
 /// 2. `aligned_outlay = ceil(balance_precision, qty * outlay_price + trade_fee)`,
 /// 3. `rounding_fee = aligned_outlay - (qty * outlay_price + trade_fee)`,
 /// 4. `accum += rounding_fee`,
 /// 5. `rebate = min(floor_precision(accum), floor_precision(trade_fee + rounding_fee))`,
 ///    `accum -= rebate`, `net_fee = trade_fee + rounding_fee - rebate`.
-pub fn eval_kalshi_order_fees(
+pub fn eval_accumulator_order_fees(
     rate: &Q,
+    trade_rounding: Rounding,
     trade_quantum: &PosQ,
     balance_precision: &PosQ,
     fills: &[FillTerm],
@@ -575,7 +582,7 @@ pub fn eval_kalshi_order_fees(
             Opt::None => return Opt::None,
             Opt::Some { value } => value,
         };
-        let trade_fee = Rounding::Up.apply(trade_quantum, &raw);
+        let trade_fee = trade_rounding.apply(trade_quantum, &raw);
         let gross_outlay = f.qty.mul(&f.outlay_price).add(&trade_fee);
         let aligned_outlay = Rounding::Up.apply(balance_precision, &gross_outlay);
         let rounding_fee = aligned_outlay.sub(&gross_outlay);

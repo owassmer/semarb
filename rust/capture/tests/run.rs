@@ -184,11 +184,21 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         w.append(Record::Frame {
             stream_id: 1,
             origin: "kalshi".to_owned(),
-            channel: "rest/markets".to_owned(),
+            channel: "rest/series".to_owned(),
             account: String::new(),
             direction: tape::record::Direction::In,
             kind: 200,
-            payload: br#"{"markets":[{"ticker":"KXTEST","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#.to_vec(),
+            payload: br#"{"series":{"ticker":"KXTEST","fee_type":"quadratic","fee_multiplier":1}}"#.to_vec(),
+        })
+        .expect("seed KXTEST series");
+        w.append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/events".to_owned(),
+            account: String::new(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: br#"{"events":[{"event_ticker":"KXTEST-EV","series_ticker":"KXTEST","markets":[{"ticker":"KXTEST","event_ticker":"KXTEST-EV","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
         })
         .expect("seed KXTEST market terms");
         w.close("prior stop").expect("seed close");
@@ -503,11 +513,21 @@ fn loopback_order_boundary_fault_injection_drill() {
         w.append(Record::Frame {
             stream_id: 1,
             origin: "kalshi".to_owned(),
-            channel: "rest/markets".to_owned(),
+            channel: "rest/series".to_owned(),
             account: String::new(),
             direction: tape::record::Direction::In,
             kind: 200,
-            payload: br#"{"markets":[{"ticker":"KXDRILL","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#.to_vec(),
+            payload: br#"{"series":{"ticker":"KXDRILL","fee_type":"quadratic","fee_multiplier":1}}"#.to_vec(),
+        })
+        .expect("seed series");
+        w.append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/events".to_owned(),
+            account: String::new(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: br#"{"events":[{"event_ticker":"KXDRILL-EV","series_ticker":"KXDRILL","markets":[{"ticker":"KXDRILL","event_ticker":"KXDRILL-EV","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
         })
         .expect("seed market terms");
         w.close("seed").expect("seed close");
@@ -967,6 +987,10 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         wall_ns: 1_796_860_000_000_000_000 + c * 1_000_000,
         monotonic_ns: 1_000_000 + c * 1_000_000,
     };
+    let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
+        view.apply(0, view::Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+    }
     for ev in codec::pmus::decode("rest/activities", "pmus-acct", 1, &pmus_bytes)
         .expect("decode PMUS activities")
     {
@@ -985,10 +1009,21 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         cut += 1;
     }
     for ev in codec::kalshi::decode(
-        "rest/markets",
+        "rest/series",
         "",
         1,
-        br#"{"markets":[{"ticker":"KXTEN","notional_value_dollars":"10.0000","fractional_trading_enabled":false,"price_ranges":[{"start":"0.0000","end":"10.0000","step":"0.0100"}]}]}"#,
+        br#"{"series":{"ticker":"KXTEN","fee_type":"quadratic","fee_multiplier":1}}"#,
+    )
+    .expect("decode kalshi series")
+    {
+        view.apply(cut, mk_stamp(cut), &ev);
+        cut += 1;
+    }
+    for ev in codec::kalshi::decode(
+        "rest/events",
+        "",
+        1,
+        br#"{"events":[{"event_ticker":"KXTEN-EV","series_ticker":"KXTEN","markets":[{"ticker":"KXTEN","event_ticker":"KXTEN-EV","notional_value_dollars":"10.0000","fractional_trading_enabled":false,"price_ranges":[{"start":"0.0000","end":"10.0000","step":"0.0100"}]}]}]}"#,
     )
     .expect("decode kalshi market")
     {

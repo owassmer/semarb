@@ -25,6 +25,7 @@ use exact::certificate::{
 };
 use exact::fees::{fill_fee, raw_quadratic_fee, FeeSchedule};
 use exact::funding::{binary_order_debit, linear_order_bounds, LossRoom, OrderSpec};
+use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
@@ -43,7 +44,7 @@ use proposer::{
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 use serde_json::{json, Value};
-use view::{scoped_key, Book, Listing, View};
+use view::{scoped_key, Book, Listing, ResolvedVenueTerms, View};
 
 fn q_ratio(numer: u64, denom: u64) -> Q {
     Q::from_u64_ratio(
@@ -51,10 +52,6 @@ fn q_ratio(numer: u64, denom: u64) -> Q {
         numer,
         PosMag::from_u64(denom).expect("non-zero denominator"),
     )
-}
-
-fn pos_unit_fraction(denom: u64) -> PosQ {
-    PosQ::unit_fraction(PosMag::from_u64(denom).expect("non-zero denominator"))
 }
 
 fn lt_q(a: &Q, b: &Q) -> bool {
@@ -142,18 +139,9 @@ fn on_grid_toward_zero(weight: &Q, least: &PosQ) -> Q {
     }
 }
 
-/// Published contract & fee mechanics for one tradeable `(origin, listing)`.
-#[derive(Clone)]
-pub struct VenueTerms {
-    pub origin: String,
-    pub full_payout: Q,
-    pub least_fill: PosQ,
-    pub price_tick: PosQ,
-    pub balance_grid: PosQ,
-    pub taker_fee: FeeSchedule,
-    pub flat_ticket_fee: Q,
-    pub is_binary: bool,
-}
+/// Published contract & fee mechanics for one tradeable `(origin, listing)` resolved purely from
+/// [`view::View`] (zero hardcoded venue schedules, rates, precisions, or fallbacks).
+pub type VenueTerms = ResolvedVenueTerms;
 
 fn find_listing_param<'a>(listing: &'a Listing, field: &[u8]) -> Option<&'a ParamValue> {
     listing
@@ -163,270 +151,42 @@ fn find_listing_param<'a>(listing: &'a Listing, field: &[u8]) -> Option<&'a Para
         .map(|p| &p.value)
 }
 
-fn param_pos_q(listing: Option<&Listing>, field: &[u8]) -> Option<PosQ> {
-    match listing.and_then(|l| find_listing_param(l, field)) {
-        Some(ParamValue::Scalar {
-            value:
-                Q::Of {
-                    sign: Sign::Pos,
-                    size,
-                },
-        }) => Some(size.clone()),
-        _ => None,
-    }
+/// Resolve all active venue, listing, and account terms for `(origin, account, listing)` at `at`
+/// strictly through [`view::View::resolve_venue_terms`].
+pub fn venue_terms_at(
+    view: &View,
+    origin: &str,
+    account: &str,
+    listing: &Listing,
+    at: &UtcInstant,
+) -> Result<VenueTerms, &'static str> {
+    let code = String::from_utf8_lossy(listing.agreement.id().code());
+    let tags = [("order_entry".to_owned(), "api".to_owned())];
+    view.resolve_venue_terms(origin, account, &code, Some(listing), &tags, at)
 }
 
-fn param_nonneg_q(listing: Option<&Listing>, field: &[u8]) -> Option<Q> {
-    match listing.and_then(|l| find_listing_param(l, field)) {
-        Some(ParamValue::Scalar { value }) if !value.is_negative() => Some(value.clone()),
-        _ => None,
-    }
+fn resolve_listing_terms(
+    view: &View,
+    pool_ctx: &PoolContext,
+    origin: &str,
+    listing: Option<&Listing>,
+    at: &UtcInstant,
+) -> Option<VenueTerms> {
+    let l = listing?;
+    let acct = match pool_ctx.usd_by_origin.get(origin) {
+        Some((a, _, _, _)) => a.as_str(),
+        None => "",
+    };
+    let Ok(terms) = venue_terms_at(view, origin, acct, l, at) else {
+        return None;
+    };
+    Some(terms)
 }
 
-fn param_flag(listing: Option<&Listing>, field: &[u8]) -> Option<bool> {
-    match listing.and_then(|l| find_listing_param(l, field)) {
-        Some(ParamValue::Flag { value }) => Some(*value),
-        _ => None,
-    }
-}
-
-fn declarative_listing_terms(origin: &str, listing: &Listing) -> Option<VenueTerms> {
-    let fee_rate = param_nonneg_q(Some(listing), b"fee_rate")?;
-    let fee_quantum = match param_pos_q(Some(listing), b"fee_quantum") {
-        Some(q) => q,
-        None => pos_unit_fraction(10_000),
-    };
-    let full_payout = match find_listing_param(listing, b"full_payout")
-        .or_else(|| find_listing_param(listing, b"notional value"))
-    {
-        Some(ParamValue::Scalar { value }) if value.is_positive() => value.clone(),
-        _ => Q::one(),
-    };
-    let least_fill = match param_pos_q(Some(listing), b"least_fill") {
-        Some(q) => q,
-        None => PosQ::one(),
-    };
-    let price_tick = match param_pos_q(Some(listing), b"price_tick") {
-        Some(q) => q,
-        None => pos_unit_fraction(100),
-    };
-    let balance_grid = match param_pos_q(Some(listing), b"balance_grid") {
-        Some(q) => q,
-        None => pos_unit_fraction(10_000),
-    };
-    let flat_ticket_fee = match param_nonneg_q(Some(listing), b"flat_ticket_fee") {
-        Some(q) => q,
-        None => Q::zero(),
-    };
-    let is_binary = !matches!(param_flag(Some(listing), b"is_binary"), Some(false));
-    let taker_fee = match find_listing_param(listing, b"fee_kind") {
-        Some(ParamValue::Quantity { quantity }) => match quantity.id().code() {
-            b"quadratic" => FeeSchedule::Quadratic {
-                rate: fee_rate,
-                rounding: Rounding::Up,
-                quantum: fee_quantum,
-            },
-            b"notional" => FeeSchedule::Notional {
-                rate: fee_rate,
-                rounding: Rounding::Up,
-                quantum: fee_quantum,
-            },
-            b"zero" => FeeSchedule::Zero,
-            _ => FeeSchedule::PerContract {
-                rate: fee_rate,
-                rounding: Rounding::Up,
-                quantum: fee_quantum,
-            },
-        },
-        _ => {
-            if is_binary {
-                FeeSchedule::PerContract {
-                    rate: fee_rate,
-                    rounding: Rounding::Up,
-                    quantum: fee_quantum,
-                }
-            } else {
-                FeeSchedule::Notional {
-                    rate: fee_rate,
-                    rounding: Rounding::Up,
-                    quantum: fee_quantum,
-                }
-            }
-        }
-    };
-    Some(VenueTerms {
-        origin: origin.to_owned(),
-        full_payout,
-        least_fill,
-        price_tick,
-        balance_grid,
-        taker_fee,
-        flat_ticket_fee,
-        is_binary,
-    })
-}
-
-/// Derive exact published venue fee & settlement terms from `(origin, listing)` with zero
-/// silent zero-fee fallbacks and zero closed venue-enum ceiling:
-/// 1. First honors declarative listing parameters for ANY venue (including newly onboarded venues
-///    and multi-product brokerages such as IBKR ForecastEx / CME Event Contracts / OPRA options).
-/// 2. Falls back to observed published venue floor schedules ONLY when a known venue's listing
-///    record omits explicit fee parameters.
-pub fn venue_terms(origin: &str, listing: Option<&Listing>) -> Option<VenueTerms> {
-    if let Some(l) = listing {
-        if let Some(declared) = declarative_listing_terms(origin, l) {
-            return Some(declared);
-        }
-    }
-    match origin {
-        "kalshi" => {
-            let l = listing?;
-            let full_payout = match find_listing_param(l, b"full_payout")
-                .or_else(|| find_listing_param(l, b"notional value"))
-            {
-                Some(ParamValue::Scalar { value }) if value.is_positive() => value.clone(),
-                _ => return None,
-            };
-            let least_fill = param_pos_q(Some(l), b"least_fill")?;
-            let price_tick = param_pos_q(Some(l), b"price_tick")?;
-            let mult = match param_nonneg_q(Some(l), b"fee_multiplier") {
-                Some(m) => m,
-                None => Q::one(),
-            };
-            let rate = mult.mul(&q_ratio(7, 100));
-            let taker_fee = if rate.is_zero() {
-                FeeSchedule::Zero
-            } else {
-                FeeSchedule::QuadraticAccumulator {
-                    rate,
-                    trade_quantum: pos_unit_fraction(1_000_000),
-                    balance_precision: pos_unit_fraction(10_000),
-                }
-            };
-            Some(VenueTerms {
-                origin: origin.to_owned(),
-                full_payout,
-                least_fill,
-                price_tick,
-                balance_grid: pos_unit_fraction(10_000),
-                taker_fee,
-                flat_ticket_fee: q_ratio(1, 10_000),
-                is_binary: true,
-            })
-        }
-        "polymarket-us" => {
-            let l = listing?;
-            let full_payout = match find_listing_param(l, b"full_payout") {
-                Some(ParamValue::Scalar { value }) if value.is_positive() => value.clone(),
-                _ => return None,
-            };
-            let least_fill = param_pos_q(Some(l), b"least_fill")?;
-            let price_tick = param_pos_q(Some(l), b"price_tick")?;
-            Some(VenueTerms {
-                origin: origin.to_owned(),
-                full_payout,
-                least_fill,
-                price_tick,
-                balance_grid: pos_unit_fraction(10_000),
-                taker_fee: FeeSchedule::QuadraticCumulative {
-                    rate: q_ratio(695, 10_000),
-                    rounding: Rounding::HalfEven,
-                    quantum: pos_unit_fraction(100),
-                    rebate_rate: q_ratio(7, 10),
-                },
-                flat_ticket_fee: q_ratio(5, 1_000),
-                is_binary: true,
-            })
-        }
-        "coinbase" => {
-            let l = listing?;
-            let least_fill = param_pos_q(Some(l), b"least_fill")?;
-            let price_tick = param_pos_q(Some(l), b"price_tick")?;
-            let rate = param_nonneg_q(Some(l), b"taker_fee_rate")?;
-            Some(VenueTerms {
-                origin: origin.to_owned(),
-                full_payout: Q::one(),
-                least_fill,
-                price_tick,
-                balance_grid: pos_unit_fraction(100_000_000),
-                taker_fee: FeeSchedule::Notional {
-                    rate,
-                    rounding: Rounding::Up,
-                    quantum: pos_unit_fraction(100_000_000),
-                },
-                flat_ticket_fee: Q::zero(),
-                is_binary: false,
-            })
-        }
-        "ibkr" => {
-            // Product-aware IBKR schedule: distinguish CME Event Contracts ($0.02/ct) vs
-            // ForecastEx ($0.01/ct) vs OPRA/listed options ($0.65/ct min $1.00) when listing
-            // metadata identifies the product class; never misprice non-ForecastEx contracts.
-            let has_token = |targets: &[&str]| -> bool {
-                let Some(l) = listing else {
-                    return false;
-                };
-                let code = String::from_utf8_lossy(l.agreement.id().code());
-                code.split(['-', '/', '_', ':'])
-                    .any(|tok| targets.contains(&tok))
-            };
-            if has_token(&["CME", "EC"]) {
-                Some(VenueTerms {
-                    origin: origin.to_owned(),
-                    full_payout: Q::from_u64(100),
-                    least_fill: PosQ::one(),
-                    price_tick: pos_unit_fraction(4),
-                    balance_grid: pos_unit_fraction(100),
-                    taker_fee: FeeSchedule::PerContract {
-                        rate: q_ratio(2, 100),
-                        rounding: Rounding::Up,
-                        quantum: pos_unit_fraction(10_000),
-                    },
-                    flat_ticket_fee: Q::zero(),
-                    is_binary: true,
-                })
-            } else if has_token(&["XSP", "OPRA"]) {
-                Some(VenueTerms {
-                    origin: origin.to_owned(),
-                    full_payout: Q::from_u64(100),
-                    least_fill: PosQ::one(),
-                    price_tick: pos_unit_fraction(100),
-                    balance_grid: pos_unit_fraction(100),
-                    taker_fee: FeeSchedule::MinTicketPerContract {
-                        rate: q_ratio(65, 100),
-                        min_fee: Q::one(),
-                        rounding: Rounding::Up,
-                        quantum: pos_unit_fraction(10_000),
-                    },
-                    flat_ticket_fee: Q::zero(),
-                    is_binary: false,
-                })
-            } else {
-                Some(VenueTerms {
-                    origin: origin.to_owned(),
-                    full_payout: Q::one(),
-                    least_fill: PosQ::one(),
-                    price_tick: pos_unit_fraction(100),
-                    balance_grid: pos_unit_fraction(100),
-                    taker_fee: FeeSchedule::PerContract {
-                        rate: q_ratio(1, 100),
-                        rounding: Rounding::Up,
-                        quantum: pos_unit_fraction(10_000),
-                    },
-                    flat_ticket_fee: Q::zero(),
-                    is_binary: true,
-                })
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Linear per-contract economic taker fee for book valuation (net of published arrears rebates
-/// such as PMUS's 70% daily API taker rebate, with order-level rounding slack carried once in
-/// `VenueTerms::flat_ticket_fee` instead of overstated per-contract `$0.01` rounding).
-fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
-    match &terms.taker_fee {
+/// Linear per-contract economic taker fee for book valuation (net of any active rebate at `at`,
+/// with order-level rounding/accumulator slack carried once in `VenueTerms::flat_ticket_fee`).
+pub fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
+    let gross_or_net = match &terms.taker_fee {
         FeeSchedule::QuadraticCumulative {
             rate, rebate_rate, ..
         } => {
@@ -435,9 +195,49 @@ fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
             else {
                 return None;
             };
-            Some(raw.mul(&Q::one().sub(rebate_rate)))
+            return Some(raw.mul(&Q::one().sub(rebate_rate)));
         }
         FeeSchedule::QuadraticAccumulator { rate, .. } => {
+            let Opt::Some { value: raw } =
+                raw_quadratic_fee(rate, &Q::one(), price, &terms.full_payout)
+            else {
+                return None;
+            };
+            raw
+        }
+        other @ (FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::Quadratic { .. }
+        | FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. }) => {
+            let unit_qty = if terms.is_binary {
+                Q::one()
+            } else {
+                terms.contract_size.clone()
+            };
+            match fill_fee(other, &unit_qty, price, &terms.full_payout) {
+                Opt::Some { value } => value,
+                Opt::None => return None,
+            }
+        }
+    };
+    match &terms.taker_rebate {
+        Some(reb) => Some(gross_or_net.mul(&Q::one().sub(&reb.rate))),
+        None => Some(gross_or_net),
+    }
+}
+
+/// Linear per-contract maker fee for passive quote valuation, strictly from `terms.maker_fee`
+/// resolved in [`view::View`] (`None` when no active maker fee term is declared).
+pub fn level_maker_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
+    let sched = terms.maker_fee.as_ref()?;
+    match sched {
+        FeeSchedule::QuadraticCumulative { rate, .. }
+        | FeeSchedule::QuadraticAccumulator { rate, .. } => {
             let Opt::Some { value: raw } =
                 raw_quadratic_fee(rate, &Q::one(), price, &terms.full_payout)
             else {
@@ -454,7 +254,12 @@ fn level_economic_fee_per_ct(terms: &VenueTerms, price: &Q) -> Option<Q> {
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
         | FeeSchedule::CarryFinancing { .. }) => {
-            match fill_fee(other, &Q::one(), price, &terms.full_payout) {
+            let unit_qty = if terms.is_binary {
+                Q::one()
+            } else {
+                terms.contract_size.clone()
+            };
+            match fill_fee(other, &unit_qty, price, &terms.full_payout) {
                 Opt::Some { value } => Some(value),
                 Opt::None => None,
             }
@@ -521,6 +326,9 @@ pub struct DecideConfig {
     /// Conservative fallback loss budget when no `--word` is active (read-only shadow sizing).
     /// When `None`, sizes directly to each venue's live free buying power.
     pub shadow_room_override: Option<Q>,
+    /// Explicit UTC timestamp for evaluating dated venue terms (`None` = deterministic
+    /// `view.current_utc()` from the latest tape receipt stamp).
+    pub evaluation_time: Option<UtcInstant>,
 }
 
 impl Default for DecideConfig {
@@ -532,6 +340,7 @@ impl Default for DecideConfig {
             inquiry_decay_cost: q_ratio(5, 1_000),
             default_recovery_secs: PosQ::whole(PosMag::from_u64(3_600).expect("nz")),
             shadow_room_override: None,
+            evaluation_time: None,
         }
     }
 }
@@ -934,9 +743,10 @@ fn evaluate_scope(
                     } else {
                         Opt::None
                     };
+                    let effective_qty = qty.mul(&leg.terms.contract_size);
                     match linear_order_bounds(
                         side,
-                        &qty,
+                        &effective_qty,
                         &worst_px,
                         &max_fill_px,
                         false,
@@ -1336,6 +1146,11 @@ pub fn evaluate_semantic_clauses(
 ) -> Result<ScopeDecision, String> {
     let pool_ctx = build_pool_context(view);
     let room = effective_loss_room(view, &pool_ctx, config);
+    let eval_at = config
+        .evaluation_time
+        .clone()
+        .or_else(|| view.current_utc())
+        .ok_or_else(|| "view lacks UTC timestamp for dated venue term evaluation".to_owned())?;
     let mut assembled_legs = Vec::with_capacity(legs_spec.len());
     let mut notionals = Vec::with_capacity(legs_spec.len());
 
@@ -1344,8 +1159,8 @@ pub fn evaluate_semantic_clauses(
             return Err(format!("origin {origin} is in maintenance"));
         }
         let listing = view.listing(agreement);
-        let terms = venue_terms(origin, listing.as_ref())
-            .ok_or_else(|| format!("unknown fee terms for {origin}"))?;
+        let terms = resolve_listing_terms(view, &pool_ctx, origin, listing.as_ref(), &eval_at)
+            .ok_or_else(|| format!("unknown or expired fee terms for {origin}"))?;
         let book = view
             .book(origin, agreement)
             .ok_or_else(|| format!("missing full L2 book on {origin}"))?;
@@ -1408,6 +1223,10 @@ pub fn decide_view(
     let t_start = Instant::now();
     let pool_ctx = build_pool_context(view);
     let room = effective_loss_room(view, &pool_ctx, config);
+    let eval_at_opt = config
+        .evaluation_time
+        .clone()
+        .or_else(|| view.current_utc());
 
     // Index all listings by scoped key for O(log N) lookup.
     let mut listings_by_key: BTreeMap<(Vec<u8>, Vec<u8>), Listing> = BTreeMap::new();
@@ -1437,7 +1256,12 @@ pub fn decide_view(
         active_full_books += 1;
 
         let listing_opt = listings_by_key.get(listing_key);
-        let Some(terms) = venue_terms(origin, listing_opt) else {
+        let Some(ref eval_at) = eval_at_opt else {
+            unpriced_scopes += 1;
+            continue;
+        };
+        let Some(terms) = resolve_listing_terms(view, &pool_ctx, origin, listing_opt, eval_at)
+        else {
             unpriced_scopes += 1;
             continue;
         };
@@ -1521,7 +1345,14 @@ pub fn decide_view(
         let mut notionals = Vec::new();
         let mut valid = true;
         for (org, book, listing) in members {
-            let Some(terms) = venue_terms(&org, Some(&listing)) else {
+            let Some(ref eval_at) = eval_at_opt else {
+                valid = false;
+                unpriced_scopes += 1;
+                break;
+            };
+            let Some(terms) =
+                resolve_listing_terms(view, &pool_ctx, &org, Some(&listing), eval_at)
+            else {
                 valid = false;
                 unpriced_scopes += 1;
                 break;
@@ -1580,9 +1411,13 @@ pub fn decide_view(
             for ((origin, bk_key), book) in view.books() {
                 if *bk_key == key && !view.is_in_maintenance(origin) {
                     let listing_opt = listings_by_key.get(&key);
-                    if let Some(terms) = venue_terms(origin, listing_opt) {
-                        if let Some(inst_book) = convert_book(book, &terms) {
-                            active_indices.push((l_idx, origin.clone(), book, terms, inst_book));
+                    if let Some(ref eval_at) = eval_at_opt {
+                        if let Some(terms) =
+                            resolve_listing_terms(view, &pool_ctx, origin, listing_opt, eval_at)
+                        {
+                            if let Some(inst_book) = convert_book(book, &terms) {
+                                active_indices.push((l_idx, origin.clone(), book, terms, inst_book));
+                            }
                         }
                     }
                     break;

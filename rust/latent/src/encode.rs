@@ -439,6 +439,10 @@ pub(crate) fn event(
             }
             b.finish()
         }
+        Event::VenueTermDeclared(_) => {
+            let b = Builder::new(Kind::AgreementTerms, subject, since_ns);
+            b.finish()
+        }
         Event::BookSnapshot {
             extent,
             bids,

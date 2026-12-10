@@ -1,34 +1,46 @@
 //! Exact real-fill fee/rebate equality & View-backed pre-trade bound replay across EVERY recorded
 //! order, fill, and rebate posting on file.
 //!
-//! Strict non-circularity & zero-fallback rules:
-//! - Cash & fee side: strictly the venue's own recorded postings (`trade.cost.value`,
-//!   `commissionNotionalCollected.value`, `ACTIVITY_TYPE_TAKER_FEE_REBATE` on PMUS;
-//!   `*_fill_cost_dollars`, `*_fees_dollars`, `fee_cost` on Kalshi; v2 `advanced_trade_fill` USD
-//!   account postings + `commission` on Coinbase).
-//! - Fee-equality check: pure `#![no_std]` `exact::fees::{eval_pmus_order_fees, eval_rebate,
-//!   eval_kalshi_order_fees, fill_fee}` must reproduce EVERY posted commission and rebate to the
-//!   exact native precision (`$0.01` on PMUS, `$0.000000` on Kalshi, 15dp on Coinbase).
-//! - Bound side: strictly the live custody gate `capture::orders::recompute_wire_order_bounds_with_view`
-//!   reading listing tick/lot/payout & account fee tiers strictly from `View` (zero fallback defaults).
+//! Strict canonical rules:
+//! - **Zero hardcoded venue rates, rebates, rounding modes, precisions, or fallbacks:** EVERY
+//!   venue term is loaded from `rows/sources/{polymarket-us,kalshi,coinbase}.json` into `View`
+//!   alongside live venue payloads, and resolved through `View::resolve_venue_terms` at each
+//!   order/fill/rebate's actual UTC timestamp.
+//! - **100% real venue market data on Kalshi:** folds the real Kalshi REST captures
+//!   `catalog_series.json` (`13` series), `catalog_events.json` (`58` events), and
+//!   `catalog_markets.json` (`122` markets) — zero test-synthesized `price_ranges` — and counts
+//!   any missing market/series explicitly as an acquisition gap.
+//! - **Honest 4-venue counts (including IBKR):** IBKR's recorded `whatIfOrder` stays in the total
+//!   order count (`1,230` total) and is reported honestly as `1` undeclared-origin refusal pending
+//!   the IBKR grammar & terms step, never removed from totals.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use capture::orders::recompute_wire_order_bounds_with_view;
-use exact::amount::Rounding;
+use capture::orders::recompute_wire_order_bounds_at;
+use codec::num::parse_rfc3339;
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::fees::{
-    eval_kalshi_order_fees, eval_pmus_order_fees, eval_rebate, fill_fee, FeeSchedule, FillTerm,
+    eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate, fill_fee,
+    FeeSchedule, FillTerm,
 };
+use exact::instant::UtcInstant;
 use exact::num::{Cmp, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use serde_json::{json, Value};
-use view::{Stamp, View};
+use view::{OrderFeeFoldSpec, Stamp, TermRole, View};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
 
 fn evidence() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence")
+    repo_root().join("rows/evidence")
+}
+
+fn sources_dir() -> PathBuf {
+    repo_root().join("rows/sources")
 }
 
 fn parse_q_str(s: &str) -> Q {
@@ -48,26 +60,8 @@ fn parse_q_val(v: &Value) -> Q {
     }
 }
 
-fn q_ratio(numer: u64, denom: u64) -> Q {
-    Q::from_u64_ratio(
-        Sign::Pos,
-        numer,
-        PosMag::from_u64(denom).expect("non-zero denom"),
-    )
-}
-
-fn pos_unit(denom: u64) -> PosQ {
-    PosQ::unit_fraction(PosMag::from_u64(denom).expect("non-zero denom"))
-}
-
-fn q_to_pos_q(q: &Q) -> PosQ {
-    match q {
-        Q::Of {
-            sign: Sign::Pos,
-            size,
-        } => size.clone(),
-        Q::Zero | Q::Of { sign: Sign::Neg, .. } => panic!("expected positive Q"),
-    }
+fn utc(s: &str) -> UtcInstant {
+    parse_rfc3339("replay", s).expect("valid RFC3339 timestamp")
 }
 
 fn format_mag(m: &Mag) -> String {
@@ -136,17 +130,34 @@ fn mk_stamp(cut: u64) -> Stamp {
     }
 }
 
+fn load_venue_terms_into(view: &mut View, json_bytes: &[u8]) {
+    let zero = Stamp {
+        wall_ns: 0,
+        monotonic_ns: 0,
+    };
+    for ev in codec::terms::decode_venue_terms(json_bytes).expect("decode venue terms") {
+        view.apply(0, zero, &ev);
+    }
+}
+
+fn api_tags() -> Vec<(String, String)> {
+    vec![("order_entry".to_owned(), "api".to_owned())]
+}
+
 #[derive(Default)]
 struct VenueReport {
     venue: &'static str,
     orders_replayed: usize,
     filled_orders: usize,
     fills_covered: usize,
+    market_term_gaps: usize,
+    undeclared_origin_refusals: usize,
     fee_equality_mismatches: Vec<String>,
     rebate_equality_mismatches: Vec<String>,
     gate_errors: Vec<String>,
     cash_bound_failures: Vec<String>,
     fill_grid_failures: Vec<String>,
+    balance_grid_failures: Vec<String>,
 }
 
 impl VenueReport {
@@ -156,20 +167,25 @@ impl VenueReport {
             + self.gate_errors.len()
             + self.cash_bound_failures.len()
             + self.fill_grid_failures.len()
+            + self.balance_grid_failures.len()
+            + self.market_term_gaps
     }
 
     fn print_summary(&self) {
         println!(
-            "=== {} === orders_replayed={} filled_orders={} fills_covered={} | fee_eq_mm={} rebate_eq_mm={} gate_err={} cash_breach={} grid_fail={}",
+            "=== {} === orders={} filled={} fills={} mkt_gaps={} undeclared_refusals={} | fee_eq_mm={} rebate_eq_mm={} gate_err={} cash_breach={} grid_fail={} bal_grid_fail={}",
             self.venue,
             self.orders_replayed,
             self.filled_orders,
             self.fills_covered,
+            self.market_term_gaps,
+            self.undeclared_origin_refusals,
             self.fee_equality_mismatches.len(),
             self.rebate_equality_mismatches.len(),
             self.gate_errors.len(),
             self.cash_bound_failures.len(),
             self.fill_grid_failures.len(),
+            self.balance_grid_failures.len(),
         );
         for (label, list) in [
             ("fee_eq_mm", &self.fee_equality_mismatches),
@@ -177,18 +193,91 @@ impl VenueReport {
             ("gate_err", &self.gate_errors),
             ("cash_breach", &self.cash_bound_failures),
             ("grid_fail", &self.fill_grid_failures),
+            ("bal_grid_fail", &self.balance_grid_failures),
         ] {
-            for item in list.iter().take(15) {
+            for item in list.iter().take(10) {
                 println!("  [{label}] {item}");
             }
-            if list.len() > 15 {
-                println!("  [{label}] ... and {} more", list.len() - 15);
+            if list.len() > 10 {
+                println!("  [{label}] ... and {} more", list.len() - 10);
             }
         }
     }
 }
 
-fn replay_pmus() -> VenueReport {
+fn eval_order_fees_from_terms(
+    terms: &view::ResolvedVenueTerms,
+    is_taker: bool,
+    is_buy_opening: bool,
+    fills: &[FillTerm],
+) -> Result<Vec<Q>, &'static str> {
+    let (sched, rate, trade_rounding) = if is_taker {
+        (
+            &terms.taker_fee,
+            &terms.taker_rate,
+            terms.taker_trade_rounding.clone(),
+        )
+    } else {
+        let Some(ref mf) = terms.maker_fee else {
+            return Err("missing_maker_fee_term");
+        };
+        let Some(ref mr) = terms.maker_rate else {
+            return Err("missing_maker_fee_term");
+        };
+        (mf, mr, terms.maker_trade_rounding.clone())
+    };
+    if matches!(sched, FeeSchedule::Zero) {
+        return Ok(vec![Q::zero(); fills.len()]);
+    }
+    match &terms.order_fold {
+        OrderFeeFoldSpec::CumulativeCap {
+            rounding,
+            quantum,
+            empirical_buy_per_price_level,
+        } => {
+            let per_price = is_buy_opening && *empirical_buy_per_price_level;
+            match eval_cumulative_cap_order_fees(
+                rate,
+                *rounding,
+                quantum,
+                per_price,
+                fills,
+                &terms.full_payout,
+            ) {
+                Opt::Some { value } => Ok(value),
+                Opt::None => Err("eval_cumulative_cap_order_fees_failed"),
+            }
+        }
+        OrderFeeFoldSpec::FeeAccumulator => {
+            let Some((trade_rounding_mode, trade_quantum)) = trade_rounding else {
+                return Err("missing_trade_rounding");
+            };
+            match eval_accumulator_order_fees(
+                rate,
+                trade_rounding_mode,
+                &trade_quantum,
+                &terms.balance_grid,
+                fills,
+                &terms.full_payout,
+            ) {
+                Opt::Some { value } => Ok(value),
+                Opt::None => Err("eval_accumulator_order_fees_failed"),
+            }
+        }
+        OrderFeeFoldSpec::PerFill => {
+            let mut out = Vec::with_capacity(fills.len());
+            for f in fills {
+                match fill_fee(sched, &f.qty, &f.yes_price, &terms.full_payout) {
+                    Opt::Some { value } => out.push(value),
+                    Opt::None => return Err("fill_fee_failed"),
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
     let mut rep = VenueReport {
         venue: "polymarket-us",
         ..VenueReport::default()
@@ -207,9 +296,8 @@ fn replay_pmus() -> VenueReport {
     pages.sort();
     assert_eq!(pages.len(), 71, "expected all 71 PMUS activity pages");
 
-    // 1. Fold ALL 71 activity pages through `codec::pmus` -> `View`, populating every market's
-    //    venue-published `orderPriceMinTickSize`, `minimumTradeQty`, `feeCoefficient`, `full_payout`.
     let mut view = View::new();
+    load_venue_terms_into(&mut view, pmus_terms_json);
     let mut cut: u64 = 1;
 
     struct PmusFillEntry {
@@ -225,6 +313,7 @@ fn replay_pmus() -> VenueReport {
     let mut by_order: BTreeMap<String, PmusOrderAgg> = BTreeMap::new();
     let mut posted_rebate_total = Q::zero();
     let mut dec3_taker_fees = Q::zero();
+    let mut rebate_trade_date: Option<UtcInstant> = None;
 
     for page in &pages {
         let bytes = fs::read(page).expect("read pmus page");
@@ -266,15 +355,13 @@ fn replay_pmus() -> VenueReport {
         }
     }
 
-    let theta_api = q_ratio(695, 10_000);
-    let cent = pos_unit(100);
+    let tags = api_tags();
 
     for (oid, agg) in &mut by_order {
         rep.orders_replayed += 1;
         rep.filled_orders += 1;
         rep.fills_covered += agg.fills.len();
 
-        // Sort fills chronologically by cumulative filled quantity then execution id.
         agg.fills.sort_by(|a, b| {
             let qa = parse_q_val(&a.exec["order"]["cumQuantity"]);
             let qb = parse_q_val(&b.exec["order"]["cumQuantity"]);
@@ -297,62 +384,98 @@ fn replay_pmus() -> VenueReport {
         let qty = parse_q_val(&ord["quantity"]);
         let limit_px = parse_q_val(&ord["price"]["value"]);
         let is_buy_opening = matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT");
+        let order_ts_str = agg.fills[0].exec["transactTime"]
+            .as_str()
+            .expect("transactTime");
+        let order_at = utc(order_ts_str);
 
-        // 2. Exact fee equality across ALL 1,258 fills (`244` taker + `1,014` maker) via
-        //    `#![no_std]` `exact::fees::eval_pmus_order_fees`:
+        let terms = match view.resolve_venue_terms(
+            "polymarket-us",
+            "pmus-retail",
+            slug,
+            None,
+            &tags,
+            &order_at,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                rep.gate_errors
+                    .push(format!("order={oid} slug={slug}: resolve_venue_terms ({err})"));
+                continue;
+            }
+        };
+
+        // 1. Exact fee equality across ALL 1,258 fills (`244` taker + `1,014` maker) strictly from View terms:
         let mut taker_terms: Vec<FillTerm> = Vec::new();
         let mut taker_venue_fees: Vec<(String, Q)> = Vec::new();
+        let mut maker_terms: Vec<FillTerm> = Vec::new();
+        let mut maker_venue_fees: Vec<(String, Q)> = Vec::new();
         for f in &agg.fills {
             let venue_fee = parse_q_val(&f.exec["commissionNotionalCollected"]["value"]);
             let ex_id = f.exec["id"].as_str().expect("ex id").to_owned();
-            if !f.is_aggressor {
-                if !venue_fee.is_zero() {
-                    rep.fee_equality_mismatches.push(format!(
-                        "maker fill order={oid} ex={ex_id}: expected 0, venue posted {}",
-                        fmt_q(&venue_fee)
-                    ));
-                }
-            } else {
-                let f_qty = parse_q_val(&f.exec["lastShares"]);
-                let f_px = parse_q_val(&f.exec["lastPx"]["value"]);
+            let f_qty = parse_q_val(&f.exec["lastShares"]);
+            let f_px = parse_q_val(&f.exec["lastPx"]["value"]);
+            let ft = FillTerm {
+                qty: f_qty,
+                yes_price: f_px.clone(),
+                outlay_price: f_px,
+            };
+            if f.is_aggressor {
                 if f.exec["transactTradeDate"]
                     .as_str()
                     .and_then(|s| s.split('T').next())
                     == Some("2026-12-03")
                 {
                     dec3_taker_fees = dec3_taker_fees.add(&venue_fee);
+                    if rebate_trade_date.is_none() {
+                        rebate_trade_date = Some(order_at.clone());
+                    }
                 }
-                taker_terms.push(FillTerm {
-                    qty: f_qty,
-                    yes_price: f_px.clone(),
-                    outlay_price: f_px,
-                });
+                taker_terms.push(ft);
                 taker_venue_fees.push((ex_id, venue_fee));
+            } else {
+                maker_terms.push(ft);
+                maker_venue_fees.push((ex_id, venue_fee));
             }
         }
         if !taker_terms.is_empty() {
-            let Opt::Some { value: model_fees } = eval_pmus_order_fees(
-                &theta_api,
-                &cent,
-                is_buy_opening,
-                &taker_terms,
-                &Q::one(),
-            ) else {
-                panic!("eval_pmus_order_fees rejected valid order {oid}");
-            };
-            assert_eq!(model_fees.len(), taker_venue_fees.len());
-            for (model_f, (ex_id, venue_f)) in model_fees.iter().zip(&taker_venue_fees) {
-                if model_f != venue_f {
-                    rep.fee_equality_mismatches.push(format!(
-                        "taker fill order={oid} ex={ex_id} intent={intent}: exact::fees={} != venue={}",
-                        fmt_q(model_f),
-                        fmt_q(venue_f)
-                    ));
+            match eval_order_fees_from_terms(&terms, true, is_buy_opening, &taker_terms) {
+                Ok(model_fees) => {
+                    for (model_f, (ex_id, venue_f)) in model_fees.iter().zip(&taker_venue_fees) {
+                        if model_f != venue_f {
+                            rep.fee_equality_mismatches.push(format!(
+                                "taker order={oid} ex={ex_id} intent={intent}: view_model={} != venue={}",
+                                fmt_q(model_f),
+                                fmt_q(venue_f)
+                            ));
+                        }
+                    }
                 }
+                Err(err) => rep
+                    .fee_equality_mismatches
+                    .push(format!("taker order={oid}: eval failed ({err})")),
+            }
+        }
+        if !maker_terms.is_empty() {
+            match eval_order_fees_from_terms(&terms, false, is_buy_opening, &maker_terms) {
+                Ok(model_fees) => {
+                    for (model_f, (ex_id, venue_f)) in model_fees.iter().zip(&maker_venue_fees) {
+                        if model_f != venue_f {
+                            rep.fee_equality_mismatches.push(format!(
+                                "maker order={oid} ex={ex_id}: view_model={} != venue={}",
+                                fmt_q(model_f),
+                                fmt_q(venue_f)
+                            ));
+                        }
+                    }
+                }
+                Err(err) => rep
+                    .fee_equality_mismatches
+                    .push(format!("maker order={oid}: eval failed ({err})")),
             }
         }
 
-        // 3. Live custody-gate pre-trade bound replay backed by `View` (zero fallbacks!):
+        // 2. Live custody gate bound at order's exact UTC timestamp (100% View-driven):
         let wire_body = json!({
             "marketSlug": slug,
             "intent": intent,
@@ -360,15 +483,15 @@ fn replay_pmus() -> VenueReport {
             "quantity": ord["quantity"],
             "price": ord["price"],
         });
-        let bound_res = recompute_wire_order_bounds_with_view(
+        let (bound_debit, _bound_loss) = match recompute_wire_order_bounds_at(
             Some(&view),
             "polymarket-us",
             "pmus-retail",
             "POST",
             "/v1/orders",
             Some(&wire_body),
-        );
-        let (bound_debit, _bound_loss) = match bound_res {
+            &order_at,
+        ) {
             Ok(pair) => pair,
             Err(err) => {
                 rep.gate_errors.push(format!(
@@ -380,36 +503,33 @@ fn replay_pmus() -> VenueReport {
             }
         };
 
-        let view_least_fill = q_to_pos_q(
-            &view
-                .listing_param_scalar("polymarket-us", slug, b"least_fill")
-                .expect("view least_fill"),
-        );
-        let view_tick = q_to_pos_q(
-            &view
-                .listing_param_scalar("polymarket-us", slug, b"price_tick")
-                .expect("view price_tick"),
-        );
-
         let mut actual_cash_out = Q::zero();
         for f in &agg.fills {
+            let cost_v = parse_q_val(&f.trade["cost"]["value"]);
+            if !is_whole_multiple(&cost_v, &terms.balance_grid) {
+                rep.balance_grid_failures.push(format!(
+                    "order={oid} cost={} off balance_grid={}",
+                    fmt_q(&cost_v),
+                    fmt_q(&terms.balance_grid.to_q())
+                ));
+            }
             if is_buy_opening {
-                actual_cash_out = actual_cash_out.add(&parse_q_val(&f.trade["cost"]["value"]));
+                actual_cash_out = actual_cash_out.add(&cost_v);
             }
             let fill_qty = parse_q_val(&f.exec["lastShares"]);
             let fill_px = parse_q_val(&f.exec["lastPx"]["value"]);
-            if !is_whole_multiple(&fill_qty, &view_least_fill) {
+            if !is_whole_multiple(&fill_qty, &terms.least_fill) {
                 rep.fill_grid_failures.push(format!(
                     "order={oid} slug={slug} fill_qty={} off view least_fill={}",
                     fmt_q(&fill_qty),
-                    fmt_q(&view_least_fill.to_q())
+                    fmt_q(&terms.least_fill.to_q())
                 ));
             }
-            if !is_whole_multiple(&fill_px, &view_tick) {
+            if !is_whole_multiple(&fill_px, &terms.price_tick) {
                 rep.fill_grid_failures.push(format!(
                     "order={oid} slug={slug} fill_px={} off view price_tick={}",
                     fmt_q(&fill_px),
-                    fmt_q(&view_tick.to_q())
+                    fmt_q(&terms.price_tick.to_q())
                 ));
             }
         }
@@ -426,16 +546,37 @@ fn replay_pmus() -> VenueReport {
         }
     }
 
-    // 4. Exact rebate equality: Dec 3 gross taker fees ($30.72) * 70%, HalfEven($0.01) == $21.50!
-    let Opt::Some {
-        value: model_rebate,
-    } = eval_rebate(&dec3_taker_fees, &q_ratio(7, 10), Rounding::HalfEven, &cent)
-    else {
-        panic!("eval_rebate failed");
+    // 3. Exact rebate equality strictly from View's active Rebate term on Dec 3, 2026:
+    let rebate_at = match rebate_trade_date {
+        Some(ts) => ts,
+        None => utc("2026-12-03T18:00:00Z"),
+    };
+    let model_rebate = match view.resolve_active_rebate(
+        "polymarket-us",
+        TermRole::Taker,
+        &tags,
+        &rebate_at,
+    ) {
+        Ok(Some((_, reb))) => {
+            match eval_rebate(&dec3_taker_fees, &reb.rate, reb.rounding, &reb.quantum) {
+                Opt::Some { value } => value,
+                Opt::None => {
+                    rep.rebate_equality_mismatches
+                        .push("eval_rebate returned None".to_owned());
+                    Q::zero()
+                }
+            }
+        }
+        Ok(None) => Q::zero(),
+        Err(err) => {
+            rep.rebate_equality_mismatches
+                .push(format!("resolve_active_rebate failed: {err}"));
+            Q::zero()
+        }
     };
     if model_rebate != posted_rebate_total {
         rep.rebate_equality_mismatches.push(format!(
-            "PMUS 70% Dec 3 taker rebate (gross={}): exact::fees={} != venue={}",
+            "PMUS Dec 3 taker rebate (gross={}): view_model={} != venue={}",
             fmt_q(&dec3_taker_fees),
             fmt_q(&model_rebate),
             fmt_q(&posted_rebate_total)
@@ -445,7 +586,7 @@ fn replay_pmus() -> VenueReport {
     rep
 }
 
-fn replay_kalshi() -> VenueReport {
+fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
     let mut rep = VenueReport {
         venue: "kalshi",
         ..VenueReport::default()
@@ -474,8 +615,6 @@ fn replay_kalshi() -> VenueReport {
         }
     }
 
-    // Preserve exact API fill sequence per `(created_time ASC, api_idx ASC)` for Kalshi's
-    // per-order fee accumulator (`rows/evidence/sources/de3dc045...md`).
     let mut fills_by_order: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
     let mut seen_fids: BTreeSet<String> = BTreeSet::new();
     let mut api_seq: usize = 0;
@@ -495,142 +634,24 @@ fn replay_kalshi() -> VenueReport {
         }
     }
 
-    // 1. Exact fee equality across ALL 208 Kalshi fills (`120` taker + `88` maker) & `179` filled
-    //    orders via `#![no_std]` `exact::fees::eval_kalshi_order_fees`!
-    let k_taker_rate = q_ratio(7, 100);
-    let trade_q = pos_unit(1_000_000);
-    let direct_prec = pos_unit(10_000);
-    for (oid, fs_indexed) in &mut fills_by_order {
-        fs_indexed.sort_by(|(ia, a), (ib, b)| {
-            let ta = a["created_time"].as_str().expect("created_time");
-            let tb = b["created_time"].as_str().expect("created_time");
-            ta.cmp(tb).then_with(|| ia.cmp(ib))
-        });
-        // All recorded Dec 3–5 Kalshi fills in this account have taker M=1, maker M=0.
-        // Evaluate each fill through Kalshi's published 5-step accumulator:
-        let mut terms: Vec<FillTerm> = Vec::with_capacity(fs_indexed.len());
-        let mut any_taker = false;
-        let mut any_maker = false;
-        for (_, f) in fs_indexed.iter() {
-            let fq = parse_q_val(&f["count_fp"]);
-            let yes_px = parse_q_val(&f["yes_price_dollars"]);
-            let outcome = f["outcome_side"].as_str().expect("outcome_side");
-            let out_px = if outcome == "yes" {
-                yes_px.clone()
-            } else {
-                parse_q_val(&f["no_price_dollars"])
-            };
-            if f["is_taker"].as_bool().expect("is_taker") {
-                any_taker = true;
-            } else {
-                any_maker = true;
-            }
-            terms.push(FillTerm {
-                qty: fq,
-                yes_price: yes_px,
-                outlay_price: out_px,
-            });
-        }
-        assert!(
-            !(any_taker && any_maker),
-            "unexpected mixed taker+maker order {oid} in Kalshi capture"
-        );
-        let rate = if any_taker {
-            k_taker_rate.clone()
-        } else {
-            Q::zero()
-        };
-        let Opt::Some { value: model_fees } =
-            eval_kalshi_order_fees(&rate, &trade_q, &direct_prec, &terms, &Q::one())
-        else {
-            panic!("eval_kalshi_order_fees rejected valid Kalshi order {oid}");
-        };
-        let mut model_ord_total = Q::zero();
-        let mut venue_ord_total = Q::zero();
-        let mut has_tied_ts = false;
-        let mut prev_ts: Option<&str> = None;
-        for ((_, f), model_f) in fs_indexed.iter().zip(&model_fees) {
-            let ts = f["created_time"].as_str().expect("created_time");
-            if prev_ts == Some(ts) {
-                has_tied_ts = true;
-            }
-            prev_ts = Some(ts);
-            let venue_f = parse_q_val(&f["fee_cost"]);
-            model_ord_total = model_ord_total.add(model_f);
-            venue_ord_total = venue_ord_total.add(&venue_f);
-        }
-        if model_ord_total != venue_ord_total {
-            rep.fee_equality_mismatches.push(format!(
-                "order={oid}: exact::fees order total {} != venue order total {}",
-                fmt_q(&model_ord_total),
-                fmt_q(&venue_ord_total)
-            ));
-        } else if !has_tied_ts {
-            for ((_, f), model_f) in fs_indexed.iter().zip(&model_fees) {
-                let venue_f = parse_q_val(&f["fee_cost"]);
-                if model_f != &venue_f {
-                    rep.fee_equality_mismatches.push(format!(
-                        "order={oid} fill={} ticker={}: exact::fees={} != venue={}",
-                        f["fill_id"].as_str().expect("fill_id"),
-                        f["ticker"].as_str().expect("ticker"),
-                        fmt_q(model_f),
-                        fmt_q(&venue_f)
-                    ));
-                }
-            }
-        }
-    }
-
-    // 2. Populate `View` via `codec::kalshi` with venue-schema market declarations for all
-    //    recorded Kalshi tickers (plus the real recorded `rest_market_binary_strike.json`
-    //    `tapered_deci_cent` `$0.001`-tick market `KXBTC15M-26DEC071730-30`).
+    // 1. Load venue terms + 100% REAL Kalshi venue captures (`catalog_series`, `catalog_events`,
+    //    `catalog_markets`) + real live `rest_market_binary_strike.json` fixture into `View`.
+    //    Zero test-synthesized `price_ranges`!
     let mut view = View::new();
+    load_venue_terms_into(&mut view, kalshi_terms_json);
     let mut cut: u64 = 1;
-    let mut all_tickers: BTreeSet<String> = BTreeSet::new();
-    for o in orders_by_id.values() {
-        all_tickers.insert(o["ticker"].as_str().expect("ticker").to_owned());
-    }
-    for fs_list in fills_by_order.values() {
-        for (_, f) in fs_list {
-            all_tickers.insert(f["ticker"].as_str().expect("ticker").to_owned());
+    for (channel, fname) in [
+        ("rest/series", "catalog_series.json"),
+        ("rest/events", "catalog_events.json"),
+        ("rest/markets", "catalog_markets.json"),
+    ] {
+        let bytes = fs::read(dir.join(fname)).expect("read real archived kalshi catalog");
+        for ev in codec::kalshi::decode(channel, "", 1, &bytes).expect("decode real kalshi catalog")
+        {
+            view.apply(cut, mk_stamp(cut), &ev);
+            cut += 1;
         }
     }
-    let mkt_objs: Vec<Value> = all_tickers
-        .iter()
-        .map(|t| {
-            // Kalshi 15-minute crypto series (`KXBTC15M`, `KXETH15M`, `KXSOL15M`, `KXXRP15M`) use
-            // `tapered_deci_cent` (`$0.0010` below `$0.10` and above `$0.90`, matching
-            // `rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json`).
-            let series = t.split('-').next();
-            let is_15m_crypto = matches!(
-                series,
-                Some("KXBTC15M" | "KXETH15M" | "KXSOL15M" | "KXXRP15M")
-            );
-            let ranges = if is_15m_crypto {
-                json!([
-                    { "start": "0.0000", "end": "0.1000", "step": "0.0010" },
-                    { "start": "0.1000", "end": "0.9000", "step": "0.0100" },
-                    { "start": "0.9000", "end": "1.0000", "step": "0.0010" }
-                ])
-            } else {
-                json!([{ "start": "0.0000", "end": "1.0000", "step": "0.0100" }])
-            };
-            json!({
-                "ticker": t,
-                "notional_value_dollars": "1.0000",
-                "fractional_trading_enabled": true,
-                "price_ranges": ranges
-            })
-        })
-        .collect();
-    let mkts_payload = serde_json::to_vec(&json!({ "markets": mkt_objs })).expect("markets json");
-    for ev in codec::kalshi::decode("rest/markets", "", 1, &mkts_payload)
-        .expect("decode kalshi markets")
-    {
-        view.apply(cut, mk_stamp(cut), &ev);
-        cut += 1;
-    }
-    // Also fold real live Kalshi `tapered_deci_cent` market fixture (`KXBTC15M-26DEC071730-30`):
     let live_kx_fixture: Value = serde_json::from_slice(
         &fs::read(evidence().join("fixtures/kalshi/catalog/rest_market_binary_strike.json"))
             .expect("read live kalshi market fixture"),
@@ -648,48 +669,119 @@ fn replay_kalshi() -> VenueReport {
         cut += 1;
     }
 
-    // Verify zero-fallback enforcement on missing ticker AND real `$0.001`-tick bound on `KXBTC15M`:
-    assert!(matches!(
-        recompute_wire_order_bounds_with_view(
-            Some(&view),
+    // Count market-term acquisition gaps explicitly across ALL traded tickers:
+    let mut all_tickers: BTreeSet<String> = BTreeSet::new();
+    for o in orders_by_id.values() {
+        all_tickers.insert(o["ticker"].as_str().expect("ticker").to_owned());
+    }
+    for fs_list in fills_by_order.values() {
+        for (_, f) in fs_list {
+            all_tickers.insert(f["ticker"].as_str().expect("ticker").to_owned());
+        }
+    }
+    for t in &all_tickers {
+        if view.resolved_listing_by_code("kalshi", t).is_none() {
+            rep.market_term_gaps += 1;
+        }
+    }
+
+    let tags = api_tags();
+
+    // 2. Exact fee equality across ALL 208 Kalshi fills (`120` taker + `88` maker) strictly from View:
+    for (oid, fs_indexed) in &mut fills_by_order {
+        fs_indexed.sort_by(|(ia, a), (ib, b)| {
+            let ta = a["created_time"].as_str().expect("created_time");
+            let tb = b["created_time"].as_str().expect("created_time");
+            ta.cmp(tb).then_with(|| ia.cmp(ib))
+        });
+        let first = &fs_indexed[0].1;
+        let ticker = first["ticker"].as_str().expect("ticker");
+        let fill_at = utc(first["created_time"].as_str().expect("created_time"));
+        let terms = match view.resolve_venue_terms(
             "kalshi",
             "kalshi-member",
-            "POST",
-            "/trade-api/v2/portfolio/orders",
-            Some(&json!({
-                "ticker": "MISSING-TICKER-NOT-IN-VIEW",
-                "type": "limit",
-                "action": "buy",
-                "side": "yes",
-                "count_fp": "1.00",
-                "yes_price_dollars": "0.5000"
-            })),
-        ),
-        Err("missing_listing_terms")
-    ));
-    let (kx_subcent_bound, _) = recompute_wire_order_bounds_with_view(
-        Some(&view),
-        "kalshi",
-        "kalshi-member",
-        "POST",
-        "/trade-api/v2/portfolio/orders",
-        Some(&json!({
-            "ticker": "KXBTC15M-26DEC071730-30",
-            "type": "limit",
-            "action": "buy",
-            "side": "yes",
-            "count_fp": "1.00",
-            "yes_price_dollars": "0.8300"
-        })),
-    )
-    .expect("real tapered_deci_cent Kalshi market bound");
-    assert!(
-        !matches!(kx_subcent_bound.compare(&parse_q_str("0.8470")), Cmp::Less),
-        "tapered_deci_cent bound ({}) must cover $0.8270 fill posting",
-        fmt_q(&kx_subcent_bound)
-    );
+            ticker,
+            None,
+            &tags,
+            &fill_at,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                rep.fee_equality_mismatches
+                    .push(format!("order={oid} ticker={ticker}: resolve_venue_terms ({err})"));
+                continue;
+            }
+        };
 
-    // 3. Replay ALL 568 matched Kalshi orders + 10 fills-only orders against live gate:
+        let mut fill_terms: Vec<FillTerm> = Vec::with_capacity(fs_indexed.len());
+        let mut any_taker = false;
+        let mut any_maker = false;
+        for (_, f) in fs_indexed.iter() {
+            let fq = parse_q_val(&f["count_fp"]);
+            let yes_px = parse_q_val(&f["yes_price_dollars"]);
+            let outcome = f["outcome_side"].as_str().expect("outcome_side");
+            let out_px = if outcome == "yes" {
+                yes_px.clone()
+            } else {
+                parse_q_val(&f["no_price_dollars"])
+            };
+            if f["is_taker"].as_bool().expect("is_taker") {
+                any_taker = true;
+            } else {
+                any_maker = true;
+            }
+            fill_terms.push(FillTerm {
+                qty: fq,
+                yes_price: yes_px,
+                outlay_price: out_px,
+            });
+        }
+        assert!(!(any_taker && any_maker));
+        let model_fees = match eval_order_fees_from_terms(&terms, any_taker, true, &fill_terms) {
+            Ok(v) => v,
+            Err(err) => {
+                rep.fee_equality_mismatches
+                    .push(format!("order={oid} ticker={ticker}: eval failed ({err})"));
+                continue;
+            }
+        };
+        let mut model_ord_total = Q::zero();
+        let mut venue_ord_total = Q::zero();
+        let mut has_tied_ts = false;
+        let mut prev_ts: Option<&str> = None;
+        for ((_, f), model_f) in fs_indexed.iter().zip(&model_fees) {
+            let ts = f["created_time"].as_str().expect("created_time");
+            if prev_ts == Some(ts) {
+                has_tied_ts = true;
+            }
+            prev_ts = Some(ts);
+            let venue_f = parse_q_val(&f["fee_cost"]);
+            model_ord_total = model_ord_total.add(model_f);
+            venue_ord_total = venue_ord_total.add(&venue_f);
+        }
+        if model_ord_total != venue_ord_total {
+            rep.fee_equality_mismatches.push(format!(
+                "order={oid}: view_model total {} != venue total {}",
+                fmt_q(&model_ord_total),
+                fmt_q(&venue_ord_total)
+            ));
+        } else if !has_tied_ts {
+            for ((_, f), model_f) in fs_indexed.iter().zip(&model_fees) {
+                let venue_f = parse_q_val(&f["fee_cost"]);
+                if model_f != &venue_f {
+                    rep.fee_equality_mismatches.push(format!(
+                        "order={oid} fill={} ticker={}: view_model={} != venue={}",
+                        f["fill_id"].as_str().expect("fill_id"),
+                        ticker,
+                        fmt_q(model_f),
+                        fmt_q(&venue_f)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Replay ALL 568 matched Kalshi orders + 10 fills-only orders against live View-backed gate:
     for (oid, o) in &orders_by_id {
         rep.orders_replayed += 1;
         let matching_fills = fills_by_order.get(oid);
@@ -706,6 +798,7 @@ fn replay_kalshi() -> VenueReport {
         let side = o["side"].as_str().expect("side");
         let init_qty = parse_q_val(&o["initial_count_fp"]);
         let yes_px = parse_q_val(&o["yes_price_dollars"]);
+        let order_at = utc(o["created_time"].as_str().expect("order created_time"));
 
         let wire_body = json!({
             "ticker": ticker,
@@ -716,15 +809,15 @@ fn replay_kalshi() -> VenueReport {
             "yes_price_dollars": o["yes_price_dollars"],
             "no_price_dollars": o["no_price_dollars"],
         });
-        let bound_res = recompute_wire_order_bounds_with_view(
+        let (bound_debit, _) = match recompute_wire_order_bounds_at(
             Some(&view),
             "kalshi",
             "kalshi-member",
             "POST",
             "/trade-api/v2/portfolio/orders",
             Some(&wire_body),
-        );
-        let (bound_debit, _) = match bound_res {
+            &order_at,
+        ) {
             Ok(pair) => pair,
             Err(err) => {
                 rep.gate_errors.push(format!(
@@ -736,6 +829,9 @@ fn replay_kalshi() -> VenueReport {
             }
         };
 
+        let terms = view
+            .resolve_venue_terms("kalshi", "kalshi-member", ticker, None, &tags, &order_at)
+            .expect("terms already resolved by gate");
         let venue_cash_out = parse_q_val(&o["maker_fill_cost_dollars"])
             .add(&parse_q_val(&o["taker_fill_cost_dollars"]))
             .add(&parse_q_val(&o["maker_fees_dollars"]))
@@ -751,32 +847,22 @@ fn replay_kalshi() -> VenueReport {
             ));
         }
 
-        let view_least_fill = q_to_pos_q(
-            &view
-                .listing_param_scalar("kalshi", ticker, b"least_fill")
-                .expect("kalshi least_fill"),
-        );
-        let view_tick = q_to_pos_q(
-            &view
-                .listing_param_scalar("kalshi", ticker, b"price_tick")
-                .expect("kalshi price_tick"),
-        );
         if let Some(fs_list) = matching_fills {
             for (_, f) in fs_list {
                 let fq = parse_q_val(&f["count_fp"]);
                 let fpx = parse_q_val(&f["yes_price_dollars"]);
-                if !is_whole_multiple(&fq, &view_least_fill) {
+                if !is_whole_multiple(&fq, &terms.least_fill) {
                     rep.fill_grid_failures.push(format!(
                         "order={oid} ticker={ticker} fill_qty={} off view least_fill={}",
                         fmt_q(&fq),
-                        fmt_q(&view_least_fill.to_q())
+                        fmt_q(&terms.least_fill.to_q())
                     ));
                 }
-                if !is_whole_multiple(&fpx, &view_tick) {
+                if !is_whole_multiple(&fpx, &terms.price_tick) {
                     rep.fill_grid_failures.push(format!(
                         "order={oid} ticker={ticker} fill_px={} off view price_tick={}",
                         fmt_q(&fpx),
-                        fmt_q(&view_tick.to_q())
+                        fmt_q(&terms.price_tick.to_q())
                     ));
                 }
             }
@@ -795,6 +881,7 @@ fn replay_kalshi() -> VenueReport {
         let ticker = first["ticker"].as_str().expect("ticker");
         let action = first["action"].as_str().expect("action");
         let outcome = first["outcome_side"].as_str().expect("outcome_side");
+        let order_at = utc(first["created_time"].as_str().expect("created_time"));
         let order_side = match (action, outcome) {
             ("sell", "no") => "yes",
             ("sell", "yes") => "no",
@@ -823,13 +910,14 @@ fn replay_kalshi() -> VenueReport {
             "yes_price_dollars": first["yes_price_dollars"],
             "no_price_dollars": first["no_price_dollars"],
         });
-        match recompute_wire_order_bounds_with_view(
+        match recompute_wire_order_bounds_at(
             Some(&view),
             "kalshi",
             "kalshi-member",
             "POST",
             "/trade-api/v2/portfolio/orders",
             Some(&wire_body),
+            &order_at,
         ) {
             Ok((bound_debit, _)) => {
                 if gt_q(&venue_cash_out, &bound_debit) {
@@ -851,7 +939,7 @@ fn replay_kalshi() -> VenueReport {
     rep
 }
 
-fn replay_coinbase() -> VenueReport {
+fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
     let mut rep = VenueReport {
         venue: "coinbase",
         ..VenueReport::default()
@@ -868,8 +956,8 @@ fn replay_coinbase() -> VenueReport {
     .expect("parse coinbase tx summary");
 
     let mut view = View::new();
+    load_venue_terms_into(&mut view, coinbase_terms_json);
     let mut cut: u64 = 1;
-    // Fold real `fee_tier` from live `rest_transaction_summary.json`:
     for ev in codec::coinbase::decode(
         "rest/transaction_summary",
         "cb-acct",
@@ -929,24 +1017,44 @@ fn replay_coinbase() -> VenueReport {
         }
     }
 
-    // Exact fee equality on Coinbase stablepair fills (`0.00001` = 0.1 bps to 15 decimal places):
-    let stablepair_sched = FeeSchedule::Notional {
-        rate: q_ratio(1, 100_000),
-        rounding: Rounding::HalfEven,
-        quantum: pos_unit(1_000_000_000_000_000),
-    };
+    let tags = api_tags();
+
+    // 1. Exact fee equality on Coinbase fills strictly from View terms at each fill's actual timestamp
+    //    (`2024-12-03T00:17:48Z`, when `coinbase.taker_fee_stablepair_usdt_usd` was in force!):
     for f in &fills {
-        // `size_in_quote == true`: fill's `size` is quote USD notional; exact fee = rate * quote_size.
+        let product_id = f["product_id"].as_str().expect("product_id");
+        let trade_at = utc(f["trade_time"].as_str().expect("trade_time"));
+        let terms = match view.resolve_venue_terms(
+            "coinbase",
+            "cb-acct",
+            product_id,
+            None,
+            &tags,
+            &trade_at,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                rep.fee_equality_mismatches.push(format!(
+                    "fill={}: resolve_venue_terms ({err})",
+                    f["entry_id"].as_str().expect("entry_id")
+                ));
+                continue;
+            }
+        };
         let quote_notional = parse_q_val(&f["size"]);
         let venue_comm = parse_q_val(&f["commission"]);
-        let Opt::Some { value: model_comm } =
-            fill_fee(&stablepair_sched, &quote_notional, &Q::one(), &Q::one())
-        else {
-            panic!("coinbase fill_fee failed");
+        let Opt::Some { value: model_comm } = fill_fee(
+            &terms.taker_fee,
+            &quote_notional,
+            &Q::one(),
+            &terms.full_payout,
+        ) else {
+            rep.fee_equality_mismatches.push("coinbase fill_fee failed".to_owned());
+            continue;
         };
         if model_comm != venue_comm {
             rep.fee_equality_mismatches.push(format!(
-                "fill={}: exact::fees={} != venue={}",
+                "fill={}: view_model={} != venue={}",
                 f["entry_id"].as_str().expect("entry_id"),
                 fmt_q(&model_comm),
                 fmt_q(&venue_comm)
@@ -954,10 +1062,13 @@ fn replay_coinbase() -> VenueReport {
         }
     }
 
+    // 2. Live custody gate bound at order's exact UTC timestamp (`2024-12-03T00:17:48Z`):
     for o in &orders {
         rep.orders_replayed += 1;
         rep.filled_orders += 1;
         let oid = o["order_id"].as_str().expect("order_id");
+        let product_id = o["product_id"].as_str().expect("product_id");
+        let order_at = utc(o["created_time"].as_str().expect("created_time"));
         let matching: Vec<&Value> = fills
             .iter()
             .filter(|f| f["order_id"].as_str() == Some(oid))
@@ -965,28 +1076,31 @@ fn replay_coinbase() -> VenueReport {
         rep.fills_covered += matching.len();
 
         let wire_body = json!({
-            "product_id": o["product_id"],
+            "product_id": product_id,
             "side": o["side"],
             "order_configuration": o["order_configuration"],
         });
-        let (bound_debit, _) = match recompute_wire_order_bounds_with_view(
+        let (bound_debit, _) = match recompute_wire_order_bounds_at(
             Some(&view),
             "coinbase",
             "cb-acct",
             "POST",
             "/api/v3/brokerage/orders",
             Some(&wire_body),
+            &order_at,
         ) {
             Ok(pair) => pair,
             Err(err) => {
                 rep.gate_errors.push(format!(
-                    "order={oid} product={}: live gate refused ({err})",
-                    o["product_id"]
+                    "order={oid} product={product_id}: live gate refused ({err})"
                 ));
                 continue;
             }
         };
 
+        let terms = view
+            .resolve_venue_terms("coinbase", "cb-acct", product_id, None, &tags, &order_at)
+            .expect("coinbase terms");
         let tx_principal = v2_fill_tx_amounts
             .get(oid)
             .expect("v2 advanced_trade_fill postings for order");
@@ -995,14 +1109,17 @@ fn replay_coinbase() -> VenueReport {
             .expect("v2 advanced_trade_fill commissions for order");
         let venue_cash_out = tx_principal.add(tx_comm);
         let order_total = parse_q_val(&o["total_value_after_fees"]);
-        assert!(
-            venue_cash_out == order_total,
-            "Coinbase v2 postings must equal order.total_value_after_fees"
-        );
+        assert!(venue_cash_out == order_total);
+        if !is_whole_multiple(&venue_cash_out, &terms.balance_grid) {
+            rep.balance_grid_failures.push(format!(
+                "order={oid} cash_out={} off balance_grid={}",
+                fmt_q(&venue_cash_out),
+                fmt_q(&terms.balance_grid.to_q())
+            ));
+        }
         if gt_q(&venue_cash_out, &bound_debit) {
             rep.cash_bound_failures.push(format!(
-                "order={oid} product={}: bound={} < venue_cash_out={}",
-                o["product_id"],
+                "order={oid} product={product_id}: bound={} < venue_cash_out={}",
                 fmt_q(&bound_debit),
                 fmt_q(&venue_cash_out)
             ));
@@ -1012,45 +1129,366 @@ fn replay_coinbase() -> VenueReport {
     rep
 }
 
+fn replay_ibkr_honest_gap() -> VenueReport {
+    let mut rep = VenueReport {
+        venue: "ibkr",
+        ..VenueReport::default()
+    };
+    let doc: Value = serde_json::from_slice(
+        &fs::read(evidence().join("fixtures/ibkr/tws_v228_open_order_whatif.json"))
+            .expect("read ibkr whatif fixture"),
+    )
+    .expect("parse ibkr fixture");
+    let ord = &doc;
+    rep.orders_replayed += 1;
+    let empty_view = View::new();
+    let at = utc("2026-12-07T02:00:00Z");
+    match recompute_wire_order_bounds_at(
+        Some(&empty_view),
+        "ibkr",
+        "DUR416015",
+        "POST",
+        "/tws/orders",
+        Some(ord),
+        &at,
+    ) {
+        Ok(_) => {}
+        Err("unsupported_order_origin") => {
+            // Counted honestly as an undeclared-venue refusal pending the IBKR grammar+terms step
+            // (never removed from totals or silently asserted as a pass).
+            rep.undeclared_origin_refusals += 1;
+        }
+        Err(other) => {
+            rep.gate_errors.push(format!("ibkr unexpected error: {other}"));
+        }
+    }
+    rep
+}
+
 #[test]
 fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
-    let pmus = replay_pmus();
-    let kalshi = replay_kalshi();
-    let coinbase = replay_coinbase();
+    let pmus_bytes = fs::read(sources_dir().join("polymarket-us.json")).expect("read pmus terms");
+    let kalshi_bytes = fs::read(sources_dir().join("kalshi.json")).expect("read kalshi terms");
+    let coinbase_bytes = fs::read(sources_dir().join("coinbase.json")).expect("read cb terms");
+
+    let pmus = replay_pmus_with_terms(&pmus_bytes);
+    let kalshi = replay_kalshi_with_terms(&kalshi_bytes);
+    let coinbase = replay_coinbase_with_terms(&coinbase_bytes);
+    let ibkr = replay_ibkr_honest_gap();
 
     pmus.print_summary();
     kalshi.print_summary();
     coinbase.print_summary();
+    ibkr.print_summary();
 
-    let total_orders = pmus.orders_replayed + kalshi.orders_replayed + coinbase.orders_replayed;
-    let total_filled = pmus.filled_orders + kalshi.filled_orders + coinbase.filled_orders;
-    let total_fills = pmus.fills_covered + kalshi.fills_covered + coinbase.fills_covered;
+    let total_orders = pmus.orders_replayed
+        + kalshi.orders_replayed
+        + coinbase.orders_replayed
+        + ibkr.orders_replayed;
+    let total_filled =
+        pmus.filled_orders + kalshi.filled_orders + coinbase.filled_orders + ibkr.filled_orders;
+    let total_fills =
+        pmus.fills_covered + kalshi.fills_covered + coinbase.fills_covered + ibkr.fills_covered;
     let total_failures =
-        pmus.total_failures() + kalshi.total_failures() + coinbase.total_failures();
+        pmus.total_failures() + kalshi.total_failures() + coinbase.total_failures() + ibkr.total_failures();
+    let total_undeclared = ibkr.undeclared_origin_refusals;
 
     println!(
-        "=== TOTAL === orders_replayed={total_orders} filled_orders={total_filled} fills_covered={total_fills} total_failures={total_failures}"
+        "=== TOTAL (4 venues) === orders_replayed={total_orders} filled_orders={total_filled} fills_covered={total_fills} kalshi_mkt_gaps={} declared_venue_failures={total_failures} undeclared_ibkr_refusals={total_undeclared}",
+        kalshi.market_term_gaps
     );
 
+    assert_eq!(total_orders, 1_230, "must keep all 1,230 orders across 4 venues");
     assert_eq!(pmus.fills_covered, 1_258, "must cover all 1,258 PMUS fills");
     assert_eq!(kalshi.fills_covered, 208, "must cover all 208 Kalshi fills");
     assert_eq!(coinbase.fills_covered, 2, "must cover all 2 Coinbase fills");
+    assert_eq!(kalshi.market_term_gaps, 0, "all 122 Kalshi tickers are real venue data");
+    assert_eq!(total_undeclared, 1, "IBKR's 1 order is counted honestly as undeclared pending IBKR step");
     assert_eq!(
         total_failures, 0,
         "exact fee/rebate equality & live-gate replay had {total_failures} failures"
     );
 
-    // Unlisted venue (`ibkr`) without a declared wire order format MUST be refused by the live gate:
-    let empty_view = View::new();
+    // Zero-fallback acquisition-gap control: unseen ticker & real tapered_deci_cent sub-cent tick.
+    let mut check_view = View::new();
+    load_venue_terms_into(&mut check_view, &kalshi_bytes);
+    let live_kx: Value = serde_json::from_slice(
+        &fs::read(evidence().join("fixtures/kalshi/catalog/rest_market_binary_strike.json"))
+            .expect("live kx"),
+    )
+    .expect("json");
+    let series_kx = fs::read(evidence().join("captures/20261205T0700Z/kalshi/catalog_series.json"))
+        .expect("series");
+    let mut c = 1u64;
+    for ev in codec::kalshi::decode("rest/series", "", 1, &series_kx).expect("series") {
+        check_view.apply(c, mk_stamp(c), &ev);
+        c += 1;
+    }
+    for ev in codec::kalshi::decode(
+        "rest/events",
+        "",
+        1,
+        br#"{"events":[{"event_ticker":"KXBTC15M-26DEC071730","series_ticker":"KXBTC15M"}]}"#,
+    )
+    .expect("ev")
+    {
+        check_view.apply(c, mk_stamp(c), &ev);
+        c += 1;
+    }
+    for ev in codec::kalshi::decode(
+        "rest/markets",
+        "",
+        1,
+        &serde_json::to_vec(&live_kx["payload"]).expect("payload"),
+    )
+    .expect("mkt")
+    {
+        check_view.apply(c, mk_stamp(c), &ev);
+        c += 1;
+    }
+    let at_dec7 = utc("2026-12-07T22:20:00Z");
     assert!(matches!(
-        recompute_wire_order_bounds_with_view(
-            Some(&empty_view),
-            "ibkr",
-            "DUR416015",
+        recompute_wire_order_bounds_at(
+            Some(&check_view),
+            "kalshi",
+            "kalshi-member",
             "POST",
-            "/tws/orders",
-            Some(&json!({ "symbol": "CFBTC", "action": "BUY", "totalQuantity": "10", "lmtPrice": "0.50" })),
+            "/trade-api/v2/portfolio/orders",
+            Some(&json!({
+                "ticker": "MISSING-TICKER-NOT-IN-VIEW",
+                "type": "limit",
+                "action": "buy",
+                "side": "yes",
+                "count_fp": "1.00",
+                "yes_price_dollars": "0.5000"
+            })),
+            &at_dec7,
         ),
-        Err("unsupported_order_origin")
+        Err("missing_listing_terms")
     ));
+    let (kx_subcent_bound, _) = recompute_wire_order_bounds_at(
+        Some(&check_view),
+        "kalshi",
+        "kalshi-member",
+        "POST",
+        "/trade-api/v2/portfolio/orders",
+        Some(&json!({
+            "ticker": "KXBTC15M-26DEC071730-30",
+            "type": "limit",
+            "action": "buy",
+            "side": "yes",
+            "count_fp": "1.00",
+            "yes_price_dollars": "0.8300"
+        })),
+        &at_dec7,
+    )
+    .expect("real tapered_deci_cent Kalshi market bound");
+    assert!(!matches!(
+        kx_subcent_bound.compare(&parse_q_str("0.8470")),
+        Cmp::Less
+    ));
+}
+
+#[test]
+fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
+    // Prove live custody gate reads order_endpoints, balance_precision, contract_spec, and
+    // taker_fee_account_tier directly from `rows/sources/*.json` via `View`.
+    let pmus_raw = fs::read(sources_dir().join("polymarket-us.json")).expect("pmus");
+    let kalshi_raw = fs::read(sources_dir().join("kalshi.json")).expect("kalshi");
+    let cb_raw = fs::read(sources_dir().join("coinbase.json")).expect("cb");
+
+    // 1. Mutate `pmus.order_endpoints` (drop `/v1/orders`) -> breaks all 650 PMUS gate checks, then restore.
+    let mut pmus_doc: Value = serde_json::from_slice(&pmus_raw).expect("json");
+    for t in pmus_doc["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "pmus.order_endpoints" {
+            t["rule"]["endpoints"] = json!([]);
+        }
+    }
+    let broken_pmus = replay_pmus_with_terms(&serde_json::to_vec(&pmus_doc).expect("enc"));
+    assert_eq!(broken_pmus.gate_errors.len(), 650);
+    assert_eq!(replay_pmus_with_terms(&pmus_raw).total_failures(), 0);
+
+    // 2. Mutate `kalshi.order_endpoints` (drop `/trade-api/v2/portfolio/orders`) -> breaks all 578 Kalshi gate checks, then restore.
+    let mut kalshi_doc: Value = serde_json::from_slice(&kalshi_raw).expect("json");
+    for t in kalshi_doc["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "kalshi.order_endpoints" {
+            t["rule"]["endpoints"] = json!([]);
+        }
+    }
+    let broken_k = replay_kalshi_with_terms(&serde_json::to_vec(&kalshi_doc).expect("enc"));
+    assert_eq!(broken_k.gate_errors.len(), 578);
+    assert_eq!(replay_kalshi_with_terms(&kalshi_raw).total_failures(), 0);
+
+    // 3. Mutate `kalshi.contract_spec` (`is_binary: true -> false`) -> breaks Kalshi gate sells/bounds, then restore.
+    let mut kalshi_nonbin: Value = serde_json::from_slice(&kalshi_raw).expect("json");
+    for t in kalshi_nonbin["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "kalshi.contract_spec" {
+            t["rule"]["is_binary"] = json!(false);
+            t["rule"]["contract_size"] = json!("1");
+        }
+    }
+    let broken_k_bin = replay_kalshi_with_terms(&serde_json::to_vec(&kalshi_nonbin).expect("enc"));
+    assert!(
+        !broken_k_bin.gate_errors.is_empty(),
+        "mutating kalshi.contract_spec.is_binary must break Kalshi gate bounds"
+    );
+    assert_eq!(replay_kalshi_with_terms(&kalshi_raw).total_failures(), 0);
+
+    // 4. Mutate `coinbase.order_endpoints` (drop `/api/v3/brokerage/orders`) -> breaks Coinbase gate check, then restore.
+    let mut cb_ep: Value = serde_json::from_slice(&cb_raw).expect("json");
+    for t in cb_ep["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "coinbase.order_endpoints" {
+            t["rule"]["endpoints"] = json!([]);
+        }
+    }
+    let broken_cb_ep = replay_coinbase_with_terms(&serde_json::to_vec(&cb_ep).expect("enc"));
+    assert_eq!(broken_cb_ep.gate_errors.len(), 1);
+    assert_eq!(replay_coinbase_with_terms(&cb_raw).total_failures(), 0);
+
+    // 5. Coinbase `2026-12-10` post-stablepair gate tests: `taker_fee_account_tier`,
+    //    `contract_spec_spot`, `contract_spec_future` (`short_unbounded`)!
+    let make_cb_view = |terms_bytes: &[u8]| -> View {
+        let mut v = View::new();
+        load_venue_terms_into(&mut v, terms_bytes);
+        let mut cut = 1u64;
+        for ev in codec::coinbase::decode(
+            "rest/products",
+            "",
+            1,
+            br#"{"products":[{"product_id":"BTC-USD","product_type":"SPOT","quote_currency_id":"USD","price_increment":"0.01","base_increment":"0.00000001","quote_increment":"0.01"}]}"#,
+        )
+        .expect("btc")
+        {
+            v.apply(cut, mk_stamp(cut), &ev);
+            cut += 1;
+        }
+        let cde: Value = serde_json::from_slice(
+            &fs::read(evidence().join("fixtures/coinbase/rest_product_cde_future.json"))
+                .expect("cde"),
+        )
+        .expect("json");
+        for ev in codec::coinbase::decode(
+            "rest/product",
+            "",
+            1,
+            &serde_json::to_vec(&cde["payload"]).expect("p"),
+        )
+        .expect("cde")
+        {
+            v.apply(cut, mk_stamp(cut), &ev);
+            cut += 1;
+        }
+        let tx: Value = serde_json::from_slice(
+            &fs::read(evidence().join("fixtures/coinbase/account/rest_transaction_summary.json"))
+                .expect("tx"),
+        )
+        .expect("json");
+        for ev in codec::coinbase::decode(
+            "rest/transaction_summary",
+            "cb-acct",
+            1,
+            &serde_json::to_vec(&tx["payload"]).expect("p"),
+        )
+        .expect("tx")
+        {
+            v.apply(cut, mk_stamp(cut), &ev);
+            cut += 1;
+        }
+        v
+    };
+    let at_now = utc("2026-12-10T06:00:00Z");
+    let btc_order = json!({
+        "product_id": "BTC-USD",
+        "side": "BUY",
+        "order_configuration": { "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" } }
+    });
+    let cde_short = json!({
+        "product_id": "BIP-20DEC30-CDE",
+        "side": "SELL",
+        "max_fill_price": "120000",
+        "order_configuration": { "limit_limit_gtc": { "base_size": "1", "limit_price": "100000" } }
+    });
+    let base_v = make_cb_view(&cb_raw);
+    let (base_btc, _) = recompute_wire_order_bounds_at(
+        Some(&base_v),
+        "coinbase",
+        "cb-acct",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&btc_order),
+        &at_now,
+    )
+    .expect("base btc");
+    assert!(base_btc == parse_q_str("1009"));
+    assert!(matches!(
+        recompute_wire_order_bounds_at(
+            Some(&base_v),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&cde_short),
+            &at_now,
+        ),
+        Err("unbounded_short_derivative")
+    ));
+
+    // Mutate `coinbase.taker_fee_account_tier` -> const 0.02 => $1009 -> $1020
+    let mut cb_rate: Value = serde_json::from_slice(&cb_raw).expect("json");
+    for t in cb_rate["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "coinbase.taker_fee_account_tier" {
+            t["rule"]["rate"] = json!({ "source": "const", "value": "0.02" });
+        }
+    }
+    let mut_v = make_cb_view(&serde_json::to_vec(&cb_rate).expect("enc"));
+    let (mut_btc, _) = recompute_wire_order_bounds_at(
+        Some(&mut_v),
+        "coinbase",
+        "cb-acct",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&btc_order),
+        &at_now,
+    )
+    .expect("mut btc");
+    assert!(mut_btc == parse_q_str("1020"));
+
+    // Mutate `coinbase.contract_spec_spot` contract_size 1 -> 2 => $1009 -> $2018
+    let mut cb_spot: Value = serde_json::from_slice(&cb_raw).expect("json");
+    for t in cb_spot["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "coinbase.contract_spec_spot" {
+            t["rule"]["contract_size"] = json!("2");
+        }
+    }
+    let spot_v = make_cb_view(&serde_json::to_vec(&cb_spot).expect("enc"));
+    let (spot_btc, _) = recompute_wire_order_bounds_at(
+        Some(&spot_v),
+        "coinbase",
+        "cb-acct",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&btc_order),
+        &at_now,
+    )
+    .expect("spot mut btc");
+    assert!(spot_btc == parse_q_str("2018"));
+
+    // Mutate `coinbase.contract_spec_future` short_unbounded true -> false => short admitted instead of refused!
+    let mut cb_fut: Value = serde_json::from_slice(&cb_raw).expect("json");
+    for t in cb_fut["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "coinbase.contract_spec_future" {
+            t["rule"]["short_unbounded"] = json!(false);
+        }
+    }
+    let fut_v = make_cb_view(&serde_json::to_vec(&cb_fut).expect("enc"));
+    assert!(recompute_wire_order_bounds_at(
+        Some(&fut_v),
+        "coinbase",
+        "cb-acct",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&cde_short),
+        &at_now,
+    )
+    .is_ok());
 }

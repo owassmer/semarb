@@ -5,4 +5,5 @@
 
 pub mod fold;
 
+pub use codec::terms;
 pub use fold::{ChannelStats, Count, Fold, FoldOutcome};

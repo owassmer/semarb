@@ -49,6 +49,7 @@ impl Subject {
                 vec![Subject::Agreement(listing.clone())]
             }
             Event::AgreementTerms { agreement, .. } => vec![Subject::Agreement(agreement.clone())],
+            Event::VenueTermDeclared(_) => Vec::new(),
             Event::Report {
                 party, quantity, ..
             } => vec![Subject::Reported {

@@ -59,6 +59,10 @@ fn stamp(cut: u64) -> Stamp {
 
 fn seed_funded_kalshi_view() -> View {
     let mut view = View::new();
+    let sources_dir = intake::terms::locate_sources_dir().expect("rows/sources dir");
+    for ev in intake::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
+        view.apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+    }
     view.apply(
         1,
         stamp(1),
@@ -82,6 +86,18 @@ fn seed_funded_kalshi_view() -> View {
         },
     );
     view
+}
+
+fn kalshi_fee_params() -> Vec<Param> {
+    vec![
+        term_param(
+            b"fee_type",
+            ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"kalshi fee_type", b"quadratic")),
+            },
+        ),
+        term_param(b"fee_multiplier", ParamValue::Scalar { value: Q::one() }),
+    ]
 }
 
 #[test]
@@ -116,6 +132,13 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
                     term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
                     term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                     term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
+                    term_param(
+                        b"fee_type",
+                        ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"kalshi fee_type", b"quadratic")),
+                        },
+                    ),
+                    term_param(b"fee_multiplier", ParamValue::Scalar { value: Q::one() }),
                 ],
                 legs: Vec::new(),
             },
@@ -167,6 +190,13 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
                     term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
                     term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                     term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
+                    term_param(
+                        b"fee_type",
+                        ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"kalshi fee_type", b"quadratic")),
+                        },
+                    ),
+                    term_param(b"fee_multiplier", ParamValue::Scalar { value: Q::one() }),
                 ],
                 legs: Vec::new(),
             },
@@ -314,6 +344,13 @@ fn compiled_shared_value_ladder_certifies_inversion_and_maintenance_excludes_ven
                     term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                     term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
                     term_param(
+                        b"fee_type",
+                        ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"kalshi fee_type", b"quadratic")),
+                        },
+                    ),
+                    term_param(b"fee_multiplier", ParamValue::Scalar { value: Q::one() }),
+                    term_param(
                         b"primary rules",
                         ParamValue::Inline {
                             source: Source::of(Scoped::of(
@@ -408,6 +445,8 @@ fn cross_venue_semantic_clauses_certify_equivalence_and_monotone_void_kills_phan
                 term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
                 term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                 term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
+                kalshi_fee_params()[0].clone(),
+                kalshi_fee_params()[1].clone(),
             ],
             legs: Vec::new(),
         },
@@ -419,9 +458,17 @@ fn cross_venue_semantic_clauses_certify_equivalence_and_monotone_void_kills_phan
             listing: p_mkt.clone(),
             constituting_source: p_src,
             params: vec![
-                term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
                 term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                 term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
+                term_param(
+                    b"product_kind",
+                    ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"polymarket-us product kind",
+                            b"straight",
+                        )),
+                    },
+                ),
             ],
             legs: Vec::new(),
         },
@@ -541,11 +588,22 @@ fn decimal_ceil_formatting_and_tape_backed_crossed_book_work() {
         .append(Record::Frame {
             stream_id: 1,
             origin: "kalshi".to_owned(),
-            channel: "rest/markets".to_owned(),
+            channel: "rest/series".to_owned(),
             account: String::new(),
             direction: Direction::In,
             kind: 200,
-            payload: br#"{"markets":[{"ticker":"KXCROSS-1","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#.to_vec(),
+            payload: br#"{"series":{"ticker":"KXCROSS","fee_type":"quadratic","fee_multiplier":1}}"#.to_vec(),
+        })
+        .expect("series");
+    writer
+        .append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/events".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: br#"{"events":[{"event_ticker":"KXCROSS-EV","series_ticker":"KXCROSS","markets":[{"ticker":"KXCROSS-1","event_ticker":"KXCROSS-EV","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
         })
         .expect("mkt");
     writer

@@ -1,8 +1,9 @@
 //! Deterministic tape-to-view fold and per-channel record accounting.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use codec::{decode_frame, DecodeError, FRAME_KIND_HISTORY_COMPLETE};
+use codec::{decode_frame, terms, DecodeError, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::Q;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
@@ -102,6 +103,42 @@ impl Fold {
         &self.count
     }
 
+    /// Load declarative venue term records from raw JSON bytes directly into `self.view`.
+    pub fn load_venue_terms_bytes(&mut self, bytes: &[u8]) -> Result<usize, DecodeError> {
+        let evs = terms::decode_venue_terms(bytes)?;
+        let n = evs.len();
+        let zero_stamp = Stamp {
+            wall_ns: 0,
+            monotonic_ns: 0,
+        };
+        for ev in &evs {
+            self.view.apply(0, zero_stamp, ev);
+        }
+        Ok(n)
+    }
+
+    /// Load every `*.json` venue term file in `dir` directly into `self.view`.
+    pub fn load_venue_terms_dir(&mut self, dir: &Path) -> Result<usize, DecodeError> {
+        let evs = terms::load_venue_terms_dir(dir)?;
+        let n = evs.len();
+        let zero_stamp = Stamp {
+            wall_ns: 0,
+            monotonic_ns: 0,
+        };
+        for ev in &evs {
+            self.view.apply(0, zero_stamp, ev);
+        }
+        Ok(n)
+    }
+
+    /// Load venue terms from the workspace `rows/sources` directory if located.
+    pub fn load_default_venue_terms(&mut self) -> Result<usize, DecodeError> {
+        match terms::locate_sources_dir() {
+            Some(dir) => self.load_venue_terms_dir(&dir),
+            None => Ok(0),
+        }
+    }
+
     /// Fold one tape envelope into `self.view` and `self.count`, returning all emitted events.
     pub fn take(&mut self, env: &Envelope) -> FoldOutcome {
         let cut = env.seq.0;
@@ -164,6 +201,7 @@ impl Fold {
                                                     }
                                                     Event::ListingDeclared { .. }
                                                     | Event::AgreementTerms { .. }
+                                                    | Event::VenueTermDeclared(_)
                                                     | Event::BookSnapshot { .. }
                                                     | Event::BookUpdates { .. }
                                                     | Event::TradePrint { .. }

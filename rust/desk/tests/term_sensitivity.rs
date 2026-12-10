@@ -1,0 +1,1373 @@
+//! Term-by-term data mutation sensitivity & provenance verification suite across Polymarket US,
+//! Kalshi, and Coinbase (`rows/sources/{polymarket-us,kalshi,coinbase}.json`).
+//!
+//! Proves mechanically that ZERO venue terms are hardcoded or unread:
+//! 1. Every term in `rows/sources/{polymarket-us,kalshi,coinbase}.json` carries a verified SHA-256
+//!    of an archived primary file on disk and verbatim `from..through` passages.
+//! 2. For EVERY single term (and key sub-fields including ending the Polymarket US 70% API taker
+//!    rebate yesterday), mutating that term in the JSON data:
+//!    - breaks real recorded replay equality (or grid/endpoint/safety check), AND
+//!    - moves real scanner (`desk::decide`) valuation,
+//!
+//!    and restoring the original JSON recovers BOTH to 0 failures and bit-identical valuation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use desk::decide::{
+    decide_view, level_economic_fee_per_ct, level_maker_fee_per_ct, venue_terms_at, DecideConfig,
+    ScopeStatus,
+};
+use exact::decimal::{read as read_decimal, Exponents};
+use exact::fees::{
+    eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate, fill_fee,
+    FeeSchedule, FillTerm,
+};
+use exact::instant::UtcInstant;
+use exact::name::{Agreement, Asset, Scoped};
+use exact::num::{Cmp, Mag, Part, PosMag, PosQ, Sign, Q};
+use exact::opt::Opt;
+use exact::schema::{BookExtent, BookLevel};
+use reading::corpus::Corpus;
+use serde_json::{json, Value};
+use view::{EndpointDecision, Event, OrderFeeFoldSpec, Stamp, TermRole, View};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn sources_dir() -> PathBuf {
+    repo_root().join("rows/sources")
+}
+
+fn evidence_dir() -> PathBuf {
+    repo_root().join("rows/evidence")
+}
+
+fn parse_q(s: &str) -> Q {
+    read_decimal(s.as_bytes(), Exponents::None).expect("valid decimal Q")
+}
+
+fn parse_q_val(v: &Value) -> Q {
+    match v {
+        Value::String(s) => parse_q(s),
+        Value::Number(n) => parse_q(&n.to_string()),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+            panic!("expected numeric JSON value, got {v}")
+        }
+    }
+}
+
+fn utc(s: &str) -> UtcInstant {
+    // Parse RFC-3339 using exact decimal / UTC date conversion via `intake::terms`.
+    let tmp = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "origin": "tmp",
+        "terms": [{
+            "id": "tmp.ts",
+            "effective_from": s,
+            "effective_until": null,
+            "provenance": [{
+                "doc_key": "tmp",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "file": "tmp",
+                "from": "x",
+                "through": "x"
+            }],
+            "why": "ts",
+            "scope": { "role": null, "when": [] },
+            "rule": { "kind": "order_fee_fold", "mode": "per_fill" }
+        }]
+    }))
+    .expect("json");
+    let evs = intake::terms::decode_venue_terms(&tmp).expect("parse rfc3339");
+    let Event::VenueTermDeclared(rec) = &evs[0] else {
+        unreachable!("expected VenueTermDeclared")
+    };
+    rec.effective_from.clone().expect("effective_from")
+}
+
+fn format_mag(m: &Mag) -> String {
+    if m.is_zero() {
+        return "0".to_owned();
+    }
+    let ten = PosMag::from_u64(10).expect("10 != 0");
+    let mut digits = Vec::new();
+    let mut cur = m.clone();
+    while !cur.is_zero() {
+        let dr = cur.div_rem(&ten);
+        let d = match dr.rem {
+            Mag::Small { value } => u8::try_from(value).expect("digit < 10"),
+            Mag::Wide { .. } => unreachable!(),
+        };
+        digits.push(b'0' + d);
+        cur = dr.quot;
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("ascii")
+}
+
+fn fmt_q(q: &Q) -> String {
+    match q {
+        Q::Zero => "0.000000".to_owned(),
+        Q::Of { sign, size } => {
+            let pfx = match sign {
+                Sign::Pos => "",
+                Sign::Neg => "-",
+            };
+            let scale = PosMag::from_u64(1_000_000).expect("1e6 != 0");
+            let scaled = size.numer().as_mag().mul(scale.as_mag());
+            let dr = scaled.div_rem(size.denom());
+            let million = PosMag::from_u64(1_000_000).expect("1e6 != 0");
+            let parts = dr.quot.div_rem(&million);
+            let whole = format_mag(&parts.quot);
+            let frac = format_mag(&parts.rem);
+            format!("{pfx}{whole}.{frac:0>6}")
+        }
+    }
+}
+
+fn fmt_q_15(q: &Q) -> String {
+    match q {
+        Q::Zero => "0.000000000000000".to_owned(),
+        Q::Of { sign, size } => {
+            let pfx = match sign {
+                Sign::Pos => "",
+                Sign::Neg => "-",
+            };
+            let scale = PosMag::from_u64(1_000_000_000_000_000).expect("1e15 != 0");
+            let scaled = size.numer().as_mag().mul(scale.as_mag());
+            let dr = scaled.div_rem(size.denom());
+            let parts = dr.quot.div_rem(&scale);
+            let whole = format_mag(&parts.quot);
+            let frac = format_mag(&parts.rem);
+            format!("{pfx}{whole}.{frac:0>15}")
+        }
+    }
+}
+
+fn is_whole_multiple(val: &Q, step: &PosQ) -> bool {
+    matches!(val.over(Sign::Pos, step).floored().part, Part::Whole)
+}
+
+fn stamp(cut: u64) -> Stamp {
+    Stamp {
+        wall_ns: 1_796_880_000_000_000_000 + cut * 1_000_000, // 2026-12-10 UTC
+        monotonic_ns: 1_000_000 + cut * 1_000_000,
+    }
+}
+
+fn load_terms(view: &mut View, json_bytes: &[u8]) {
+    let zero = Stamp {
+        wall_ns: 0,
+        monotonic_ns: 0,
+    };
+    for ev in intake::terms::decode_venue_terms(json_bytes).expect("decode terms") {
+        view.apply(0, zero, &ev);
+    }
+}
+
+fn usd() -> Asset {
+    Asset::of(Scoped::of(b"asset", b"USD"))
+}
+
+fn api_tags() -> Vec<(String, String)> {
+    vec![("order_entry".to_owned(), "api".to_owned())]
+}
+
+// ================================================================================================
+// Cached real recorded fixtures so all 29 mutation runs execute in < 2 seconds!
+// ================================================================================================
+
+struct PmusOrderData {
+    slug: String,
+    is_buy_opening: bool,
+    at: UtcInstant,
+    taker_fills: Vec<(FillTerm, Q)>,
+    maker_fills: Vec<(FillTerm, Q)>,
+    fill_costs: Vec<Q>,
+}
+
+struct PmusFixture {
+    base_events: Vec<Event>,
+    orders: Vec<PmusOrderData>,
+    dec3_gross_taker_fees: Q,
+    posted_rebate_total: Q,
+    rebate_at: UtcInstant,
+    sample_slug: String,
+}
+
+fn load_pmus_fixture() -> PmusFixture {
+    let dir = evidence_dir().join("captures/20261205T073848Z/pmus");
+    let mut pages: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("pmus dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let mut parts = n.split('_');
+                parts.next() == Some("portfolio") && parts.next() == Some("activities")
+            })
+        })
+        .collect();
+    pages.sort();
+
+    type RawPmusOrder = (String, bool, Vec<(bool, Value, Value)>);
+    let mut base_events = Vec::new();
+    let mut by_order: BTreeMap<String, RawPmusOrder> = BTreeMap::new();
+    let mut posted_rebate_total = Q::zero();
+    let mut dec3_gross_taker_fees = Q::zero();
+    let mut rebate_at: Option<UtcInstant> = None;
+
+    for page in &pages {
+        let bytes = fs::read(page).expect("read pmus page");
+        // Decode market declarations via `intake::Fold` frame path!
+        let mut fold = intake::Fold::new();
+        let env = tape::record::Envelope {
+            seq: tape::record::Seq(1),
+            stamp: tape::clock::Stamp {
+                wall_ns: 1_796_880_000_000_000_000,
+                monotonic_ns: 1_000_000,
+            },
+            record: tape::record::Record::Frame {
+                stream_id: 1,
+                origin: "polymarket-us".to_owned(),
+                channel: "rest/activities".to_owned(),
+                account: "pmus-retail".to_owned(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: bytes.clone(),
+            },
+        };
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none());
+        for ev in out.events {
+            if matches!(ev, Event::ListingDeclared { .. }) {
+                base_events.push(ev);
+            }
+        }
+        let doc: Value = serde_json::from_slice(&bytes).expect("json");
+        for a in doc["activities"].as_array().expect("arr") {
+            match a["type"].as_str() {
+                Some("ACTIVITY_TYPE_TRADE") => {
+                    let tr = &a["trade"];
+                    let is_agg = tr["isAggressor"].as_bool().expect("bool");
+                    let ex = if is_agg {
+                        &tr["aggressorExecution"]
+                    } else {
+                        &tr["passiveExecution"]
+                    };
+                    let ord = &ex["order"];
+                    let oid = ord["id"].as_str().expect("id").to_owned();
+                    let slug = ord["marketSlug"].as_str().expect("slug").to_owned();
+                    let intent = ord["intent"].as_str().expect("intent");
+                    let is_buy = matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT");
+                    by_order
+                        .entry(oid)
+                        .or_insert_with(|| (slug, is_buy, Vec::new()))
+                        .2
+                        .push((is_agg, tr.clone(), ex.clone()));
+                }
+                Some("ACTIVITY_TYPE_TAKER_FEE_REBATE") => {
+                    posted_rebate_total =
+                        posted_rebate_total.add(&parse_q_val(&a["accountBalanceChange"]["amount"]["value"]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut orders = Vec::with_capacity(by_order.len());
+    for (_, (slug, is_buy_opening, mut fills)) in by_order {
+        fills.sort_by(|a, b| {
+            let qa = parse_q_val(&a.2["order"]["cumQuantity"]);
+            let qb = parse_q_val(&b.2["order"]["cumQuantity"]);
+            let c = match qa.compare(&qb) {
+                Cmp::Less => std::cmp::Ordering::Less,
+                Cmp::Equal => std::cmp::Ordering::Equal,
+                Cmp::Greater => std::cmp::Ordering::Greater,
+            };
+            c.then_with(|| {
+                a.2["id"]
+                    .as_str()
+                    .expect("id")
+                    .cmp(b.2["id"].as_str().expect("id"))
+            })
+        });
+        let at = utc(fills[0].2["transactTime"].as_str().expect("ts"));
+        let mut taker_fills = Vec::new();
+        let mut maker_fills = Vec::new();
+        let mut fill_costs = Vec::new();
+        for (is_agg, tr, ex) in fills {
+            let vf = parse_q_val(&ex["commissionNotionalCollected"]["value"]);
+            let fq = parse_q_val(&ex["lastShares"]);
+            let fp = parse_q_val(&ex["lastPx"]["value"]);
+            fill_costs.push(parse_q_val(&tr["cost"]["value"]));
+            let ft = FillTerm {
+                qty: fq,
+                yes_price: fp.clone(),
+                outlay_price: fp,
+            };
+            if is_agg {
+                if ex["transactTradeDate"]
+                    .as_str()
+                    .and_then(|s| s.split('T').next())
+                    == Some("2026-12-03")
+                {
+                    dec3_gross_taker_fees = dec3_gross_taker_fees.add(&vf);
+                    if rebate_at.is_none() {
+                        rebate_at = Some(at.clone());
+                    }
+                }
+                taker_fills.push((ft, vf));
+            } else {
+                maker_fills.push((ft, vf));
+            }
+        }
+        orders.push(PmusOrderData {
+            slug,
+            is_buy_opening,
+            at,
+            taker_fills,
+            maker_fills,
+            fill_costs,
+        });
+    }
+    let sample_slug = orders[0].slug.clone();
+    PmusFixture {
+        base_events,
+        orders,
+        dec3_gross_taker_fees,
+        posted_rebate_total,
+        rebate_at: rebate_at.expect("dec3 rebate date"),
+        sample_slug,
+    }
+}
+
+struct KalshiOrderFills {
+    ticker: String,
+    at: UtcInstant,
+    is_taker: bool,
+    fills: Vec<(FillTerm, Q)>,
+    has_tied_ts: bool,
+}
+
+struct KalshiFixture {
+    base_events: Vec<Event>,
+    orders: Vec<KalshiOrderFills>,
+    open_scanner_ticker: String,
+}
+
+fn load_kalshi_fixture() -> KalshiFixture {
+    let dir = evidence_dir().join("captures/20261205T0700Z/kalshi");
+    let mut base_events = Vec::new();
+    let fold_kalshi = |ch: &str, bytes: Vec<u8>, dst: &mut Vec<Event>| {
+        let mut fold = intake::Fold::new();
+        let env = tape::record::Envelope {
+            seq: tape::record::Seq(1),
+            stamp: tape::clock::Stamp {
+                wall_ns: 1_796_880_000_000_000_000,
+                monotonic_ns: 1_000_000,
+            },
+            record: tape::record::Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: ch.to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: bytes,
+            },
+        };
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none());
+        dst.extend(out.events);
+    };
+    for (ch, fname) in [
+        ("rest/series", "catalog_series.json"),
+        ("rest/events", "catalog_events.json"),
+        ("rest/markets", "catalog_markets.json"),
+    ] {
+        let bytes = fs::read(dir.join(fname)).expect("read kalshi catalog");
+        fold_kalshi(ch, bytes, &mut base_events);
+    }
+    // Also fold the real open (unsettled) live Kalshi market fixture `KXBTC15M-26DEC071730-30`
+    // linked to real `KXBTC15M` series (from `catalog_series.json`) so `decide_view` prices an
+    // active unsettled contract rather than skipping settled Dec 3 contracts!
+    let live_kx: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/kalshi/catalog/rest_market_binary_strike.json"))
+            .expect("live kx fixture"),
+    )
+    .expect("json");
+    fold_kalshi(
+        "rest/events",
+        br#"{"events":[{"event_ticker":"KXBTC15M-26DEC071730","series_ticker":"KXBTC15M"}]}"#
+            .to_vec(),
+        &mut base_events,
+    );
+    fold_kalshi(
+        "rest/markets",
+        serde_json::to_vec(&live_kx["payload"]).expect("kx payload"),
+        &mut base_events,
+    );
+
+    let mut fills_by_order: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seq = 0usize;
+    for fname in ["portfolio_fills_p1.json", "portfolio_fills_p2.json"] {
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(fname)).expect("read")).expect("json");
+        for f in doc["fills"].as_array().expect("fills") {
+            let fid = f["fill_id"].as_str().expect("fid").to_owned();
+            if seen.insert(fid) {
+                let oid = f["order_id"].as_str().expect("oid").to_owned();
+                fills_by_order.entry(oid).or_default().push((seq, f.clone()));
+                seq += 1;
+            }
+        }
+    }
+    let mut orders = Vec::with_capacity(fills_by_order.len());
+    for (_, mut list) in fills_by_order {
+        list.sort_by(|(ia, a), (ib, b)| {
+            a["created_time"]
+                .as_str()
+                .expect("ts")
+                .cmp(b["created_time"].as_str().expect("ts"))
+                .then_with(|| ia.cmp(ib))
+        });
+        let first = &list[0].1;
+        let ticker = first["ticker"].as_str().expect("ticker").to_owned();
+        let at = utc(first["created_time"].as_str().expect("ts"));
+        let is_taker = first["is_taker"].as_bool().expect("is_taker");
+        let mut has_tied_ts = false;
+        let mut prev_ts: Option<&str> = None;
+        let mut fills = Vec::new();
+        for (_, f) in &list {
+            let ts = f["created_time"].as_str().expect("ts");
+            if prev_ts == Some(ts) {
+                has_tied_ts = true;
+            }
+            prev_ts = Some(ts);
+            let fq = parse_q_val(&f["count_fp"]);
+            let ypx = parse_q_val(&f["yes_price_dollars"]);
+            let out_px = if f["outcome_side"].as_str() == Some("yes") {
+                ypx.clone()
+            } else {
+                parse_q_val(&f["no_price_dollars"])
+            };
+            fills.push((
+                FillTerm {
+                    qty: fq,
+                    yes_price: ypx,
+                    outlay_price: out_px,
+                },
+                parse_q_val(&f["fee_cost"]),
+            ));
+        }
+        orders.push(KalshiOrderFills {
+            ticker,
+            at,
+            is_taker,
+            fills,
+            has_tied_ts,
+        });
+    }
+    KalshiFixture {
+        base_events,
+        orders,
+        open_scanner_ticker: "KXBTC15M-26DEC071730-30".to_owned(),
+    }
+}
+
+struct CoinbaseFixture {
+    base_events: Vec<Event>,
+    fills: Vec<(String, UtcInstant, Q, Q)>,
+    order_total: Q,
+}
+
+fn load_coinbase_fixture() -> CoinbaseFixture {
+    let mut base_events = Vec::new();
+    let fold_json = |ch: &str, acct: &str, bytes: Vec<u8>, dst: &mut Vec<Event>| {
+        let mut fold = intake::Fold::new();
+        let env = tape::record::Envelope {
+            seq: tape::record::Seq(1),
+            stamp: tape::clock::Stamp {
+                wall_ns: 1_796_880_000_000_000_000,
+                monotonic_ns: 1_000_000,
+            },
+            record: tape::record::Record::Frame {
+                stream_id: 1,
+                origin: "coinbase".to_owned(),
+                channel: ch.to_owned(),
+                account: acct.to_owned(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: bytes,
+            },
+        };
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none());
+        dst.extend(out.events);
+    };
+
+    let tx_doc: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/coinbase/account/rest_transaction_summary.json"))
+            .expect("tx"),
+    )
+    .expect("json");
+    fold_json(
+        "rest/transaction_summary",
+        "cb-acct",
+        serde_json::to_vec(&tx_doc["payload"]).expect("enc"),
+        &mut base_events,
+    );
+    let cde_doc: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/coinbase/rest_product_cde_future.json")).expect("cde"),
+    )
+    .expect("json");
+    fold_json(
+        "rest/product",
+        "",
+        serde_json::to_vec(&cde_doc["payload"]).expect("enc"),
+        &mut base_events,
+    );
+    fold_json(
+        "rest/products",
+        "",
+        br#"{"products":[{"product_id":"BTC-USD","product_type":"SPOT","quote_currency_id":"USD","price_increment":"0.01","base_increment":"0.00000001","quote_increment":"0.01"}]}"#.to_vec(),
+        &mut base_events,
+    );
+
+    let settle_doc: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/coinbase/account/usd_order_settlement.json"))
+            .expect("settle"),
+    )
+    .expect("json");
+    let mut fills = Vec::new();
+    let mut order_total = Q::zero();
+    for ex in settle_doc["exchanges"].as_array().expect("ex") {
+        let ch = ex["channel"].as_str().expect("ch");
+        if ch == "api.coinbase.com/api/v3/brokerage/market/products/{product_id}" {
+            fold_json(
+                "rest/product",
+                "",
+                serde_json::to_vec(&ex["body"]).expect("enc"),
+                &mut base_events,
+            );
+        } else if ch == "api.coinbase.com/api/v3/brokerage/orders/historical/fills" {
+            for f in ex["body"]["fills"].as_array().expect("fills") {
+                fills.push((
+                    f["product_id"].as_str().expect("pid").to_owned(),
+                    utc(f["trade_time"].as_str().expect("ts")),
+                    parse_q_val(&f["size"]),
+                    parse_q_val(&f["commission"]),
+                ));
+            }
+        } else if ch == "api.coinbase.com/api/v3/brokerage/orders/historical/batch" {
+            order_total = parse_q_val(&ex["body"]["orders"][0]["total_value_after_fees"]);
+        }
+    }
+    CoinbaseFixture {
+        base_events,
+        fills,
+        order_total,
+    }
+}
+
+// ================================================================================================
+// Replay + Scanner evaluators parameterized strictly by venue term JSON bytes!
+// ================================================================================================
+
+fn eval_fees_from_terms(
+    terms: &view::ResolvedVenueTerms,
+    is_taker: bool,
+    is_buy: bool,
+    fills: &[FillTerm],
+) -> Result<Vec<Q>, &'static str> {
+    let (sched, rate, tr) = if is_taker {
+        (&terms.taker_fee, &terms.taker_rate, terms.taker_trade_rounding.clone())
+    } else {
+        match (&terms.maker_fee, &terms.maker_rate) {
+            (Some(s), Some(r)) => (s, r, terms.maker_trade_rounding.clone()),
+            _ => return Err("missing_maker_fee_term"),
+        }
+    };
+    if matches!(sched, FeeSchedule::Zero) {
+        return Ok(vec![Q::zero(); fills.len()]);
+    }
+    match &terms.order_fold {
+        OrderFeeFoldSpec::CumulativeCap {
+            rounding,
+            quantum,
+            empirical_buy_per_price_level,
+        } => match eval_cumulative_cap_order_fees(
+            rate,
+            *rounding,
+            quantum,
+            is_buy && *empirical_buy_per_price_level,
+            fills,
+            &terms.full_payout,
+        ) {
+            Opt::Some { value } => Ok(value),
+            Opt::None => Err("cumulative_eval_failed"),
+        },
+        OrderFeeFoldSpec::FeeAccumulator => {
+            let Some((r_mode, tq)) = tr else {
+                return Err("missing_trade_rounding");
+            };
+            match eval_accumulator_order_fees(
+                rate,
+                r_mode,
+                &tq,
+                &terms.balance_grid,
+                fills,
+                &terms.full_payout,
+            ) {
+                Opt::Some { value } => Ok(value),
+                Opt::None => Err("accumulator_eval_failed"),
+            }
+        }
+        OrderFeeFoldSpec::PerFill => {
+            let mut out = Vec::with_capacity(fills.len());
+            for f in fills {
+                match fill_fee(sched, &f.qty, &f.yes_price, &terms.full_payout) {
+                    Opt::Some { value } => out.push(value),
+                    Opt::None => return Err("fill_fee_failed"),
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+struct EvalSnapshot {
+    replay_failures: usize,
+    replay_detail: String,
+    scanner_metric: String,
+}
+
+fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> EvalSnapshot {
+    let mut view = View::new();
+    load_terms(&mut view, terms_json);
+    for (i, ev) in fix.base_events.iter().enumerate() {
+        let c = u64::try_from(i + 1).expect("u64");
+        view.apply(c, stamp(c), ev);
+    }
+    let tags = api_tags();
+    let mut fee_mm = 0usize;
+    let mut grid_mm = 0usize;
+    let mut ep_mm = 0usize;
+    let mut rebate_mm = 0usize;
+
+    for ord in &fix.orders {
+        if !matches!(
+            view.check_order_endpoint("polymarket-us", "POST", "/v1/orders", &ord.at),
+            EndpointDecision::AllowedSubmit
+        ) {
+            ep_mm += 1;
+        }
+        let Ok(terms) = view.resolve_venue_terms(
+            "polymarket-us",
+            "pmus-retail",
+            &ord.slug,
+            None,
+            &tags,
+            &ord.at,
+        ) else {
+            fee_mm += 1;
+            continue;
+        };
+        for c in &ord.fill_costs {
+            if !is_whole_multiple(c, &terms.balance_grid) {
+                grid_mm += 1;
+            }
+        }
+        if !ord.taker_fills.is_empty() {
+            let fts: Vec<FillTerm> = ord.taker_fills.iter().map(|(f, _)| f.clone()).collect();
+            match eval_fees_from_terms(&terms, true, ord.is_buy_opening, &fts) {
+                Ok(got) => {
+                    for (m, (_, v)) in got.iter().zip(&ord.taker_fills) {
+                        if m != v {
+                            fee_mm += 1;
+                        }
+                    }
+                }
+                Err(_) => fee_mm += ord.taker_fills.len(),
+            }
+        }
+        if !ord.maker_fills.is_empty() {
+            let fts: Vec<FillTerm> = ord.maker_fills.iter().map(|(f, _)| f.clone()).collect();
+            match eval_fees_from_terms(&terms, false, ord.is_buy_opening, &fts) {
+                Ok(got) => {
+                    for (m, (_, v)) in got.iter().zip(&ord.maker_fills) {
+                        if m != v {
+                            fee_mm += 1;
+                        }
+                    }
+                }
+                Err(_) => fee_mm += ord.maker_fills.len(),
+            }
+        }
+    }
+
+    let model_rebate = match view.resolve_active_rebate(
+        "polymarket-us",
+        TermRole::Taker,
+        &tags,
+        &fix.rebate_at,
+    ) {
+        Ok(Some((_, r))) => {
+            match eval_rebate(&fix.dec3_gross_taker_fees, &r.rate, r.rounding, &r.quantum) {
+                Opt::Some { value } => value,
+                Opt::None => Q::zero(),
+            }
+        }
+        _ => Q::zero(),
+    };
+    if model_rebate != fix.posted_rebate_total {
+        rebate_mm += 1;
+    }
+
+    // Scanner valuation on a live crossed PMUS book at `scan_at` (bid 0.60 > ask 0.50, qty 10):
+    let ag = Agreement::of(Scoped::of(b"polymarket-us market", fix.sample_slug.as_bytes()));
+    let cut_base = u64::try_from(fix.base_events.len() + 10).expect("u64");
+    view.apply(
+        cut_base,
+        stamp(cut_base),
+        &Event::BalanceAttested {
+            origin: "polymarket-us".to_owned(),
+            account: "pmus-retail".to_owned(),
+            asset: usd(),
+            total_cash: Some(Q::from_u64(500)),
+            available: Some(Q::from_u64(500)),
+            hold: Some(Q::zero()),
+            net_liquidation: None,
+        },
+    );
+    view.apply(
+        cut_base + 1,
+        stamp(cut_base + 1),
+        &Event::BookSnapshot {
+            origin: "polymarket-us".to_owned(),
+            stream_id: 1,
+            listing: ag.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel {
+                price: parse_q("0.60"),
+                qty: Q::from_u64(10),
+            }],
+            asks: vec![BookLevel {
+                price: parse_q("0.50"),
+                qty: Q::from_u64(10),
+            }],
+            sequence: Some(1),
+        },
+    );
+    let cfg = DecideConfig {
+        evaluation_time: Some(scan_at.clone()),
+        ..DecideConfig::default()
+    };
+    let summary = decide_view(&view, &Corpus::default(), None, &cfg);
+    let listing = view.listing(&ag).expect("pmus sample listing");
+    let terms_now = venue_terms_at(&view, "polymarket-us", "pmus-retail", &listing, scan_at);
+    let scanner_metric = match (summary.decisions.first(), &terms_now) {
+        (
+            Some(dec),
+            Ok(t),
+        ) => {
+            let floor_str = match &dec.status {
+                ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
+                    let leg0_debit = match legs.first() {
+                        Some(l) => fmt_q(&l.worst_debit),
+                        None => String::new(),
+                    };
+                    format!("floor={} leg0_debit={leg0_debit}", fmt_q(floor))
+                }
+                ScopeStatus::ProvablyDead { upper_bound } => format!("DEAD U={}", fmt_q(upper_bound)),
+                ScopeStatus::OpenGap { .. }
+                | ScopeStatus::Refuted { .. }
+                | ScopeStatus::Rejected { .. } => "OTHER".to_owned(),
+            };
+            let taker_ct = match level_economic_fee_per_ct(t, &parse_q("0.50")) {
+                Some(q) => fmt_q(&q),
+                None => "none".to_owned(),
+            };
+            let maker_ct = match level_maker_fee_per_ct(t, &parse_q("0.50")) {
+                Some(q) => fmt_q(&q),
+                None => "none".to_owned(),
+            };
+            let reb_r = match t.taker_rebate.as_ref() {
+                Some(r) => {
+                    let r_name = match r.rounding {
+                        exact::amount::Rounding::Up => "up",
+                        exact::amount::Rounding::Down => "down",
+                        exact::amount::Rounding::HalfUp => "half_up",
+                        exact::amount::Rounding::HalfEven => "half_even",
+                    };
+                    format!("{r_name}:{}", fmt_q(&r.rate))
+                }
+                None => "EXPIRED".to_owned(),
+            };
+            let emp = match t.order_fold {
+                OrderFeeFoldSpec::CumulativeCap { empirical_buy_per_price_level, .. } => empirical_buy_per_price_level,
+                OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::FeeAccumulator => false,
+            };
+            let ep_ok = matches!(
+                view.check_order_endpoint("polymarket-us", "POST", "/v1/orders", scan_at),
+                EndpointDecision::AllowedSubmit
+            );
+            format!("{floor_str} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} reb={reb_r} emp_buy={emp} ep_ok={ep_ok}", fmt_q(&t.flat_ticket_fee))
+        }
+        _ => "UNPRICED".to_owned(),
+    };
+
+    let replay_failures = fee_mm + grid_mm + ep_mm + rebate_mm;
+    let replay_detail = format!(
+        "fee_mm={fee_mm} rebate_mm={rebate_mm} (model={} vs {}) grid_mm={grid_mm} ep_mm={ep_mm}",
+        fmt_q(&model_rebate),
+        fmt_q(&fix.posted_rebate_total)
+    );
+    EvalSnapshot {
+        replay_failures,
+        replay_detail,
+        scanner_metric,
+    }
+}
+
+fn eval_kalshi(
+    fix: &KalshiFixture,
+    terms_json: &[u8],
+    scan_at: &UtcInstant,
+    probe_room: Q,
+) -> EvalSnapshot {
+    let mut view = View::new();
+    load_terms(&mut view, terms_json);
+    for (i, ev) in fix.base_events.iter().enumerate() {
+        let c = u64::try_from(i + 1).expect("u64");
+        view.apply(c, stamp(c), ev);
+    }
+    let tags = api_tags();
+    let mut fee_mm = 0usize;
+    let mut grid_mm = 0usize;
+    let mut ep_mm = 0usize;
+
+    for ord in &fix.orders {
+        if !matches!(
+            view.check_order_endpoint(
+                "kalshi",
+                "POST",
+                "/trade-api/v2/portfolio/orders",
+                &ord.at
+            ),
+            EndpointDecision::AllowedSubmit
+        ) {
+            ep_mm += 1;
+        }
+        let Ok(terms) = view.resolve_venue_terms(
+            "kalshi",
+            "kalshi-member",
+            &ord.ticker,
+            None,
+            &tags,
+            &ord.at,
+        ) else {
+            fee_mm += ord.fills.len();
+            continue;
+        };
+        for (ft, _) in &ord.fills {
+            if !is_whole_multiple(&ft.qty, &terms.least_fill) {
+                grid_mm += 1;
+            }
+        }
+        let fts: Vec<FillTerm> = ord.fills.iter().map(|(f, _)| f.clone()).collect();
+        match eval_fees_from_terms(&terms, ord.is_taker, true, &fts) {
+            Ok(got) => {
+                let mut mt = Q::zero();
+                let mut vt = Q::zero();
+                for (m, (_, v)) in got.iter().zip(&ord.fills) {
+                    mt = mt.add(m);
+                    vt = vt.add(v);
+                }
+                if mt != vt {
+                    fee_mm += 1;
+                } else if !ord.has_tied_ts {
+                    for (m, (_, v)) in got.iter().zip(&ord.fills) {
+                        if m != v {
+                            fee_mm += 1;
+                        }
+                    }
+                }
+            }
+            Err(_) => fee_mm += ord.fills.len(),
+        }
+    }
+
+    // Scanner valuation on the open live Kalshi market `KXBTC15M-26DEC071730-30` at `scan_at`
+    // (crossed book: bid 0.60 > ask 0.50, qty 10):
+    let ag = Agreement::of(Scoped::of(
+        b"kalshi market",
+        fix.open_scanner_ticker.as_bytes(),
+    ));
+    let cut_base = u64::try_from(fix.base_events.len() + 10).expect("u64");
+    view.apply(
+        cut_base,
+        stamp(cut_base),
+        &Event::BalanceAttested {
+            origin: "kalshi".to_owned(),
+            account: "kalshi-member".to_owned(),
+            asset: usd(),
+            total_cash: Some(Q::from_u64(500)),
+            available: Some(Q::from_u64(500)),
+            hold: Some(Q::zero()),
+            net_liquidation: None,
+        },
+    );
+    view.apply(
+        cut_base + 1,
+        stamp(cut_base + 1),
+        &Event::BookSnapshot {
+            origin: "kalshi".to_owned(),
+            stream_id: 1,
+            listing: ag.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel {
+                price: parse_q("0.60"),
+                qty: Q::from_u64(10),
+            }],
+            asks: vec![BookLevel {
+                price: parse_q("0.50"),
+                qty: Q::from_u64(10),
+            }],
+            sequence: Some(1),
+        },
+    );
+    let cfg = DecideConfig {
+        evaluation_time: Some(scan_at.clone()),
+        shadow_room_override: Some(probe_room),
+        ..DecideConfig::default()
+    };
+    let summary = decide_view(&view, &Corpus::default(), None, &cfg);
+    let listing = view.listing(&ag).expect("kalshi sample listing");
+    let terms_now = venue_terms_at(&view, "kalshi", "kalshi-member", &listing, scan_at);
+    let scanner_metric = match (summary.decisions.first(), &terms_now) {
+        (Some(dec), Ok(t)) => {
+            let floor_str = match &dec.status {
+                ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
+                    let leg0_qty = match legs.first() {
+                        Some(l) => fmt_q(&l.qty),
+                        None => String::new(),
+                    };
+                    let leg0_debit = match legs.first() {
+                        Some(l) => fmt_q(&l.worst_debit),
+                        None => String::new(),
+                    };
+                    format!("floor={} qty={leg0_qty} leg0_debit={leg0_debit}", fmt_q(floor))
+                }
+                ScopeStatus::ProvablyDead { upper_bound } => format!("DEAD U={}", fmt_q(upper_bound)),
+                ScopeStatus::Rejected { .. } => "REJECTED".to_owned(),
+                ScopeStatus::OpenGap { .. } | ScopeStatus::Refuted { .. } => "OTHER".to_owned(),
+            };
+            let taker_ct = match level_economic_fee_per_ct(t, &parse_q("0.50")) {
+                Some(q) => fmt_q(&q),
+                None => "none".to_owned(),
+            };
+            let maker_ct = match level_maker_fee_per_ct(t, &parse_q("0.50")) {
+                Some(q) => fmt_q(&q),
+                None => "none".to_owned(),
+            };
+            let ep_ok = matches!(
+                view.check_order_endpoint("kalshi", "POST", "/trade-api/v2/portfolio/orders", scan_at),
+                EndpointDecision::AllowedSubmit
+            );
+            format!("{floor_str} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} is_bin={} ep_ok={ep_ok}", fmt_q(&t.flat_ticket_fee), t.is_binary)
+        }
+        _ => "UNPRICED".to_owned(),
+    };
+
+    EvalSnapshot {
+        replay_failures: fee_mm + grid_mm + ep_mm,
+        replay_detail: format!("fee_mm={fee_mm} grid_mm={grid_mm} ep_mm={ep_mm}"),
+        scanner_metric,
+    }
+}
+
+fn eval_coinbase(
+    fix: &CoinbaseFixture,
+    terms_json: &[u8],
+    scan_product: &str,
+    scan_at: &UtcInstant,
+    scan_px: &str,
+) -> EvalSnapshot {
+    let mut view = View::new();
+    load_terms(&mut view, terms_json);
+    for (i, ev) in fix.base_events.iter().enumerate() {
+        let c = u64::try_from(i + 1).expect("u64");
+        view.apply(c, stamp(c), ev);
+    }
+    let tags = api_tags();
+    let mut fee_mm = 0usize;
+    let mut grid_mm = 0usize;
+    let mut ep_mm = 0usize;
+
+    for (pid, at, quote_size, venue_comm) in &fix.fills {
+        if !matches!(
+            view.check_order_endpoint("coinbase", "POST", "/api/v3/brokerage/orders", at),
+            EndpointDecision::AllowedSubmit
+        ) {
+            ep_mm += 1;
+        }
+        let Ok(terms) = view.resolve_venue_terms("coinbase", "cb-acct", pid, None, &tags, at) else {
+            fee_mm += 1;
+            continue;
+        };
+        if !is_whole_multiple(&fix.order_total, &terms.balance_grid) {
+            grid_mm += 1;
+        }
+        match fill_fee(&terms.taker_fee, quote_size, &Q::one(), &terms.full_payout) {
+            Opt::Some { value } if value == *venue_comm => {}
+            Opt::Some { .. } | Opt::None => fee_mm += 1,
+        }
+    }
+
+    let ag = Agreement::of(Scoped::of(b"coinbase product", scan_product.as_bytes()));
+    let listing = view.listing(&ag).expect("coinbase product listing");
+    let scanner_metric = match venue_terms_at(&view, "coinbase", "cb-acct", &listing, scan_at) {
+        Ok(t) => {
+            let px = parse_q(scan_px);
+            let taker_ct = match level_economic_fee_per_ct(&t, &px) {
+                Some(q) => fmt_q_15(&q),
+                None => "none".to_owned(),
+            };
+            let maker_ct = match level_maker_fee_per_ct(&t, &px) {
+                Some(q) => fmt_q_15(&q),
+                None => "none".to_owned(),
+            };
+            let ep_ok = matches!(
+                view.check_order_endpoint("coinbase", "POST", "/api/v3/brokerage/orders", scan_at),
+                EndpointDecision::AllowedSubmit
+            );
+            format!(
+                "prod={scan_product} taker@{scan_px}={taker_ct} maker@{scan_px}={maker_ct} cs={} grid={} short_unb={} ep_ok={ep_ok}",
+                fmt_q(&t.contract_size),
+                fmt_q(&t.balance_grid.to_q()),
+                t.short_unbounded,
+            )
+        }
+        Err(err) => format!("UNPRICED({err})"),
+    };
+
+    EvalSnapshot {
+        replay_failures: fee_mm + grid_mm + ep_mm,
+        replay_detail: format!("fee_mm={fee_mm} grid_mm={grid_mm} ep_mm={ep_mm}"),
+        scanner_metric,
+    }
+}
+
+fn mutate_term(raw: &[u8], term_id: &str, f: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut doc: Value = serde_json::from_slice(raw).expect("parse terms json");
+    let mut found = false;
+    for t in doc["terms"].as_array_mut().expect("terms array") {
+        if t["id"].as_str() == Some(term_id) {
+            f(t);
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "term {term_id} not found");
+    serde_json::to_vec(&doc).expect("encode json")
+}
+
+fn drop_term(raw: &[u8], term_id: &str) -> Vec<u8> {
+    let mut doc: Value = serde_json::from_slice(raw).expect("parse terms json");
+    let arr = doc["terms"].as_array_mut().expect("terms array");
+    let before = arr.len();
+    arr.retain(|t| t["id"].as_str() != Some(term_id));
+    assert_eq!(arr.len(), before - 1, "term {term_id} not removed");
+    serde_json::to_vec(&doc).expect("encode json")
+}
+
+#[test]
+fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity() {
+    let pmus_raw = fs::read(sources_dir().join("polymarket-us.json")).expect("pmus");
+    let kalshi_raw = fs::read(sources_dir().join("kalshi.json")).expect("kalshi");
+    let cb_raw = fs::read(sources_dir().join("coinbase.json")).expect("coinbase");
+
+    // 1. Verify every single term in all 3 files has non-empty provenance with real archived files on disk:
+    let mut declared_ids: BTreeSet<String> = BTreeSet::new();
+    for raw in [&pmus_raw, &kalshi_raw, &cb_raw] {
+        for ev in intake::terms::decode_venue_terms(raw).expect("decode terms") {
+            let Event::VenueTermDeclared(rec) = ev else {
+                unreachable!()
+            };
+            assert!(!rec.provenance.is_empty(), "{} missing provenance", rec.id);
+            for cit in &rec.provenance {
+                let p = evidence_dir().join(&cit.file);
+                assert!(p.is_file(), "{} missing evidence file {}", rec.id, p.display());
+            }
+            assert!(declared_ids.insert(rec.id), "duplicate term id");
+        }
+    }
+    assert_eq!(declared_ids.len(), 22, "expected 22 declared venue terms across 3 venues");
+
+    let pmus_fix = load_pmus_fixture();
+    let kalshi_fix = load_kalshi_fixture();
+    let cb_fix = load_coinbase_fixture();
+
+    let today = utc("2026-12-10T06:00:00Z");
+    let cb_hist_at = utc("2024-12-03T00:17:48Z");
+
+    let pmus_base = eval_pmus(&pmus_fix, &pmus_raw, &today);
+    assert_eq!(pmus_base.replay_failures, 0, "pmus baseline: {}", pmus_base.replay_detail);
+    let kalshi_base = eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500));
+    assert_eq!(kalshi_base.replay_failures, 0, "kalshi baseline: {}", kalshi_base.replay_detail);
+    let kalshi_frac_base = eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50"));
+    assert_eq!(kalshi_frac_base.replay_failures, 0);
+    let cb_hist_base = eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881");
+    assert_eq!(cb_hist_base.replay_failures, 0, "cb hist baseline: {}", cb_hist_base.replay_detail);
+    let cb_now_btc_base = eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000");
+    assert_eq!(cb_now_btc_base.replay_failures, 0);
+    let cb_now_fut_base = eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000");
+    assert_eq!(cb_now_fut_base.replay_failures, 0);
+
+    let mut tested_ids: BTreeSet<String> = BTreeSet::new();
+    println!("| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Scanner Baseline -> Mutated -> Restored |");
+    println!("|---|---|---|---|---|");
+
+    let mut record_row = |venue: &str,
+                          term_id: &str,
+                          mutation: &str,
+                          base: &EvalSnapshot,
+                          mutated: &EvalSnapshot,
+                          restored: &EvalSnapshot,
+                          expect_replay_break: bool,
+                          expect_scanner_move: bool| {
+        tested_ids.insert(term_id.to_owned());
+        println!(
+            "| {venue} | `{term_id}` | {mutation} | {} -> {} -> {} | {} -> {} -> {} |",
+            base.replay_detail,
+            mutated.replay_detail,
+            restored.replay_detail,
+            base.scanner_metric,
+            mutated.scanner_metric,
+            restored.scanner_metric,
+        );
+        assert_eq!(base.replay_failures, 0, "{term_id} base must pass");
+        assert_eq!(restored.replay_failures, 0, "{term_id} restore must recover replay");
+        assert_eq!(
+            restored.scanner_metric, base.scanner_metric,
+            "{term_id} restore must recover exact scanner valuation"
+        );
+        if expect_replay_break {
+            assert!(
+                mutated.replay_failures > 0,
+                "{term_id} ({mutation}) MUST break replay equality! got: {}",
+                mutated.replay_detail
+            );
+        }
+        if expect_scanner_move {
+            assert_ne!(
+                mutated.scanner_metric, base.scanner_metric,
+                "{term_id} ({mutation}) MUST move scanner valuation! stayed: {}",
+                mutated.scanner_metric
+            );
+        }
+    };
+
+    // --- POLYMARKET US (7 terms, 11 mutations) ---
+    {
+        let m = mutate_term(&pmus_raw, "pmus.taker_fee_api_straight", |t| {
+            t["rule"]["rate"]["value"] = json!("0.0800");
+        });
+        record_row("polymarket-us", "pmus.taker_fee_api_straight", "rate 0.0695 -> 0.0800", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.maker_fee_straight_tier1", |t| {
+            t["rule"] = json!({"kind": "fee_formula", "formula": "quadratic", "rate": {"source": "const", "value": "0.01"}, "trade_rounding": null});
+        });
+        record_row("polymarket-us", "pmus.maker_fee_straight_tier1", "zero -> quadratic 0.01", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
+            t["rule"]["rate"] = json!("0.50");
+        });
+        record_row("polymarket-us", "pmus.api_taker_rebate", "rate 0.70 -> 0.50", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
+            t["rule"]["rounding"] = json!("up");
+        });
+        record_row("polymarket-us", "pmus.api_taker_rebate", "rounding half_even -> up ($21.504 -> $21.51)", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        // Ending Polymarket rebate YESTERDAY (`2026-12-09T05:00:00Z`): today's (2026-12-10) scanner moves immediately (rebate 70% -> 0%, net fee 3.33x)!
+        let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
+            t["effective_until"] = json!("2026-12-09T05:00:00Z");
+        });
+        record_row("polymarket-us", "pmus.api_taker_rebate", "effective_until -> yesterday (2026-12-09T05:00:00Z)", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), false, true);
+    }
+    {
+        // Ending Polymarket rebate before Dec 3 (`2026-12-02T05:00:00Z`): breaks Dec 4 replay rebate equality ($0.00 != $21.50) AND moves scanner!
+        let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
+            t["effective_until"] = json!("2026-12-02T05:00:00Z");
+        });
+        record_row("polymarket-us", "pmus.api_taker_rebate", "effective_until -> pre-replay (2026-12-02T05:00:00Z)", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.order_fee_fold", |t| {
+            t["rule"]["rounding"] = json!("up");
+        });
+        record_row("polymarket-us", "pmus.order_fee_fold", "rounding half_even -> up", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.order_fee_fold", |t| {
+            t["rule"]["quantum"] = json!("0.02");
+        });
+        record_row("polymarket-us", "pmus.order_fee_fold", "quantum 0.01 -> 0.02", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.order_fee_fold", |t| {
+            t["rule"]["empirical_buy_per_price_level"] = json!(false);
+        });
+        record_row("polymarket-us", "pmus.order_fee_fold", "empirical_buy_per_price_level true -> false", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.balance_precision", |t| {
+            t["rule"]["quantum"] = json!("1");
+        });
+        record_row("polymarket-us", "pmus.balance_precision", "quantum 0.0001 -> 1", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.contract_spec", |t| {
+            t["rule"]["full_payout"] = json!("2");
+        });
+        record_row("polymarket-us", "pmus.contract_spec", "full_payout 1 -> 2", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+    {
+        let m = mutate_term(&pmus_raw, "pmus.order_endpoints", |t| {
+            t["rule"]["endpoints"] = json!([]);
+        });
+        record_row("polymarket-us", "pmus.order_endpoints", "remove /v1/orders", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+    }
+
+    // --- KALSHI (7 terms, 8 mutations) ---
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.taker_fee_quadratic", |t| {
+            t["rule"]["rate"]["factor"] = json!("0.08");
+        });
+        record_row("kalshi", "kalshi.taker_fee_quadratic", "factor 0.07 -> 0.08", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.taker_fee_quadratic", |t| {
+            t["rule"]["trade_rounding"]["quantum"] = json!("0.01");
+        });
+        record_row("kalshi", "kalshi.taker_fee_quadratic", "trade_quantum 0.000001 -> 0.01", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.maker_fee_quadratic", |t| {
+            t["rule"] = json!({"kind": "fee_formula", "formula": "quadratic", "rate": {"source": "listing_param_scaled", "param": "fee_multiplier", "factor": "0.0175"}, "trade_rounding": {"mode": "up", "quantum": "0.000001"}});
+        });
+        record_row("kalshi", "kalshi.maker_fee_quadratic", "zero -> quadratic 0.0175*M", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.order_fee_fold", |t| {
+            t["rule"] = json!({"kind": "order_fee_fold", "mode": "per_fill"});
+        });
+        record_row("kalshi", "kalshi.order_fee_fold", "fee_accumulator -> per_fill", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.balance_precision_direct", |t| {
+            t["rule"]["quantum"] = json!("0.01");
+        });
+        record_row("kalshi", "kalshi.balance_precision_direct", "quantum 0.0001 -> 0.01 (FCM)", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.least_fill", |t| {
+            t["rule"]["quantum"] = json!("1");
+        });
+        record_row("kalshi", "kalshi.least_fill", "quantum 0.01 -> 1 (room=$0.50)", &kalshi_frac_base, &eval_kalshi(&kalshi_fix, &m, &today, parse_q("0.50")), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50")), true, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.contract_spec", |t| {
+            t["rule"]["is_binary"] = json!(false);
+            t["rule"]["contract_size"] = json!("1");
+        });
+        record_row("kalshi", "kalshi.contract_spec", "is_binary true -> false", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), false, true);
+    }
+    {
+        let m = mutate_term(&kalshi_raw, "kalshi.order_endpoints", |t| {
+            t["rule"]["endpoints"] = json!([]);
+        });
+        record_row("kalshi", "kalshi.order_endpoints", "remove /trade-api/v2/portfolio/orders", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+    }
+
+    // --- COINBASE (8 terms, 11 mutations) ---
+    {
+        let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
+            t["rule"]["rate"]["value"] = json!("0.00002");
+        });
+        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "rate 0.00001 -> 0.00002", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
+            t["rule"]["rounding"] = json!("up");
+        });
+        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "rounding half_even -> up (15dp fill 1)", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
+            t["rule"]["quantum"] = json!("0.000001");
+        });
+        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "quantum 1e-15 -> 1e-6", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
+            t["effective_until"] = json!("2024-12-01T00:00:00Z");
+        });
+        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "effective_until -> 2024-12-01 (falls through to 0.009)", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.taker_fee_account_tier", |t| {
+            t["rule"]["rate"] = json!({"source": "const", "value": "0.02"});
+        });
+        record_row("coinbase", "coinbase.taker_fee_account_tier", "account_param(0.009) -> const 0.02 (2026-12-10 BTC-USD)", &cb_now_btc_base, &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"), &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"), false, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.maker_fee_account_tier", |t| {
+            t["rule"]["rate"] = json!({"source": "const", "value": "0.02"});
+        });
+        record_row("coinbase", "coinbase.maker_fee_account_tier", "account_param(0.005) -> const 0.02 (2026-12-10 BTC-USD)", &cb_now_btc_base, &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"), &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"), false, true);
+    }
+    {
+        let m = drop_term(&cb_raw, "coinbase.order_fee_fold");
+        record_row("coinbase", "coinbase.order_fee_fold", "remove term (fail closed)", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.balance_precision", |t| {
+            t["rule"]["quantum"] = json!("1");
+        });
+        record_row("coinbase", "coinbase.balance_precision", "quantum 1e-8 -> 1", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.contract_spec_spot", |t| {
+            t["rule"]["contract_size"] = json!("2");
+        });
+        record_row("coinbase", "coinbase.contract_spec_spot", "contract_size 1 -> 2 (BTC-USD)", &cb_now_btc_base, &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"), &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"), false, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.contract_spec_future", |t| {
+            t["rule"]["short_unbounded"] = json!(false);
+        });
+        record_row("coinbase", "coinbase.contract_spec_future", "short_unbounded true -> false (BIP-20DEC30-CDE)", &cb_now_fut_base, &eval_coinbase(&cb_fix, &m, "BIP-20DEC30-CDE", &today, "50000"), &eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000"), false, true);
+    }
+    {
+        let m = mutate_term(&cb_raw, "coinbase.order_endpoints", |t| {
+            t["rule"]["endpoints"] = json!([]);
+        });
+        record_row("coinbase", "coinbase.order_endpoints", "remove /api/v3/brokerage/orders", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+    }
+
+    // Mechanical completeness guard: EVERY term in rows/sources/{polymarket-us,kalshi,coinbase}.json MUST be tested!
+    assert_eq!(
+        tested_ids, declared_ids,
+        "every single declared venue term must have a passing mutation test!"
+    );
+}

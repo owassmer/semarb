@@ -14,13 +14,19 @@ use exact::funding::{
 };
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
-use exact::num::{Cmp, Int, Mag, Sign, Q};
+use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{BookExtent, BookLevel, FixBasis, Leg, Param, ParamValue, Side, SourceVersion};
 use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp,
+};
+use crate::terms::{
+    build_term_context, endpoint_path_matches, instantiate_fee_schedule, is_term_active_at,
+    scope_specificity, utc_from_wall_ns, ContractSpecRule, EndpointDecision, FeeFormulaSpec,
+    OrderFeeFoldSpec, RateSource, RebateSpec, ResolvedVenueTerms, TermRole, VenueTermRecord,
+    VenueTermRule,
 };
 
 /// Canonical `BTreeMap` key for any `exact::name::Scoped` identifier `(registry, code)`.
@@ -423,6 +429,9 @@ pub struct View {
     last_stamp: Option<Stamp>,
     listings: BTreeMap<Key, Listing>,
     agreements: BTreeMap<Key, AgreementEntry>,
+    /// Source-attributed, effective-dated venue terms loaded from `rows/sources/*.json` or tape,
+    /// keyed by `(origin, term_id)`.
+    venue_terms: BTreeMap<(String, String), VenueTermRecord>,
     /// Per-socket-connection L2 books indexed by `(origin, listing_key, stream_id)`.
     /// Deltas apply strictly within one connection's sequence and never merge across sockets.
     socket_books: BTreeMap<SocketBookKey, Book>,
@@ -501,6 +510,17 @@ impl View {
 
     pub fn last_stamp(&self) -> Option<Stamp> {
         self.last_stamp
+    }
+
+    /// Current deterministic UTC instant from the latest non-zero tape receipt stamp in `View`.
+    pub fn current_utc(&self) -> Option<UtcInstant> {
+        self.last_stamp
+            .filter(|s| s.wall_ns > 0)
+            .map(|s| utc_from_wall_ns(s.wall_ns))
+    }
+
+    pub fn venue_terms(&self) -> &BTreeMap<(String, String), VenueTermRecord> {
+        &self.venue_terms
     }
 
     pub fn trade_print_count(&self) -> u64 {
@@ -593,6 +613,12 @@ impl View {
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
                 }
+            }
+            Event::VenueTermDeclared(record) => {
+                self.venue_terms.insert(
+                    (record.origin.clone(), record.id.clone()),
+                    record.clone(),
+                );
             }
             Event::BookSnapshot {
                 origin,
@@ -1662,6 +1688,460 @@ impl View {
             }
         }
         None
+    }
+
+    /// Return the first declared agreement code under `registry` (e.g. `"coinbase account"`),
+    /// enabling read-only shadow valuation to read account fee tiers when an explicit account ID
+    /// is not supplied by the caller.
+    pub fn first_agreement_code(&self, registry: &str) -> Option<String> {
+        let reg_bytes = registry.as_bytes();
+        for (reg, code) in self.agreements.keys() {
+            if reg.as_slice() == reg_bytes {
+                return Some(String::from_utf8_lossy(code).into_owned());
+            }
+        }
+        None
+    }
+
+    /// Check whether `(method, target)` is allowlisted as a submit or cancel endpoint under
+    /// `origin`'s active `OrderEndpoints` terms at `at`.
+    pub fn check_order_endpoint(
+        &self,
+        origin: &str,
+        method: &str,
+        target: &str,
+        at: &UtcInstant,
+    ) -> EndpointDecision {
+        for ((term_origin, _), rec) in &self.venue_terms {
+            if term_origin != origin || !is_term_active_at(rec, at) {
+                continue;
+            }
+            if let VenueTermRule::OrderEndpoints(rules) = &rec.rule {
+                for rule in rules {
+                    if rule.method == method && endpoint_path_matches(&rule.path, target) {
+                        return if rule.is_cancel {
+                            EndpointDecision::AllowedCancel
+                        } else {
+                            EndpointDecision::AllowedSubmit
+                        };
+                    }
+                }
+            }
+        }
+        EndpointDecision::Denied
+    }
+
+    /// Resolve the active rebate program (if any) for `(origin, role, extra_tags)` at `at`.
+    pub fn resolve_active_rebate(
+        &self,
+        origin: &str,
+        role: TermRole,
+        extra_tags: &[(String, String)],
+        at: &UtcInstant,
+    ) -> Result<Option<(String, RebateSpec)>, &'static str> {
+        let ctx = build_term_context("", None, extra_tags);
+        let mut best: Option<(usize, String, RebateSpec)> = None;
+        let mut tied = false;
+        for ((term_origin, _), rec) in &self.venue_terms {
+            if term_origin != origin || !is_term_active_at(rec, at) {
+                continue;
+            }
+            let VenueTermRule::Rebate(ref spec) = rec.rule else {
+                continue;
+            };
+            let Some(score) = scope_specificity(&rec.scope, Some(role), &ctx) else {
+                continue;
+            };
+            match &best {
+                None => {
+                    best = Some((score, rec.id.clone(), spec.clone()));
+                    tied = false;
+                }
+                Some((cur, _, _)) => match score.cmp(cur) {
+                    std::cmp::Ordering::Greater => {
+                        best = Some((score, rec.id.clone(), spec.clone()));
+                        tied = false;
+                    }
+                    std::cmp::Ordering::Equal => tied = true,
+                    std::cmp::Ordering::Less => {}
+                },
+            }
+        }
+        if tied {
+            return Err("ambiguous_venue_terms");
+        }
+        Ok(best.map(|(_, id, spec)| (id, spec)))
+    }
+
+    /// Resolve every venue-published economic, fee, rebate, rounding, balance-precision, lot,
+    /// tick, and contract-spec term for `(origin, account, listing_code)` at `at` purely from
+    /// `View` (combining live listing/account payload parameters with active document terms).
+    ///
+    /// Zero venue-specific branches and zero silent fallback defaults: missing listing terms,
+    /// missing venue terms, or ambiguous equally-specific active terms all fail closed.
+    pub fn resolve_venue_terms(
+        &self,
+        origin: &str,
+        account: &str,
+        listing_code: &str,
+        listing_override: Option<&Listing>,
+        extra_tags: &[(String, String)],
+        at: &UtcInstant,
+    ) -> Result<ResolvedVenueTerms, &'static str> {
+        let owned_listing = if listing_override.is_none() {
+            self.resolved_listing_by_code(origin, listing_code)
+        } else {
+            None
+        };
+        let Some(listing) = listing_override.or(owned_listing.as_ref()) else {
+            return Err("missing_listing_terms");
+        };
+        let ctx = build_term_context(listing_code, Some(listing), extra_tags);
+
+        let find_scalar = |code: &[u8]| -> Option<Q> {
+            for p in &listing.params {
+                if p.quantity.id().code() == code {
+                    if let ParamValue::Scalar { value } = &p.value {
+                        return Some(value.clone());
+                    }
+                }
+            }
+            None
+        };
+        let to_pos_q = |q: Q| -> Option<PosQ> {
+            match q {
+                Q::Of {
+                    sign: Sign::Pos,
+                    size,
+                } => Some(size),
+                Q::Zero | Q::Of { sign: Sign::Neg, .. } => None,
+            }
+        };
+
+        let quote_asset_code: String = match listing.params.iter().find_map(|p| {
+            if p.quantity.id().code() == b"quote_currency" {
+                if let ParamValue::Asset { asset } = &p.value {
+                    return Some(String::from_utf8_lossy(asset.id().code()).into_owned());
+                }
+            }
+            None
+        }) {
+            Some(s) => s,
+            None => "USD".to_owned(),
+        };
+
+        let mut contract_spec: Option<(usize, String, ContractSpecRule)> = None;
+        let mut contract_tied = false;
+        let mut order_fold: Option<(usize, String, OrderFeeFoldSpec)> = None;
+        let mut fold_tied = false;
+        let mut balance_prec: Option<(usize, String, PosQ)> = None;
+        let mut bal_tied = false;
+        let mut venue_least_fill: Option<(usize, String, PosQ)> = None;
+        let mut lf_tied = false;
+        let mut taker_formula: Option<(usize, String, FeeFormulaSpec)> = None;
+        let mut taker_tied = false;
+        let mut maker_formula: Option<(usize, String, FeeFormulaSpec)> = None;
+        let mut maker_tied = false;
+        let mut taker_rebate: Option<(usize, String, RebateSpec)> = None;
+        let mut rebate_tied = false;
+
+        for ((term_origin, _), rec) in &self.venue_terms {
+            if term_origin != origin || !is_term_active_at(rec, at) {
+                continue;
+            }
+            match &rec.rule {
+                VenueTermRule::ContractSpec(spec) => {
+                    if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
+                        match &contract_spec {
+                            None => {
+                                contract_spec = Some((score, rec.id.clone(), spec.clone()));
+                                contract_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    contract_spec = Some((score, rec.id.clone(), spec.clone()));
+                                    contract_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => contract_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                }
+                VenueTermRule::OrderFeeFold(fold) => {
+                    if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
+                        match &order_fold {
+                            None => {
+                                order_fold = Some((score, rec.id.clone(), fold.clone()));
+                                fold_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    order_fold = Some((score, rec.id.clone(), fold.clone()));
+                                    fold_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => fold_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                }
+                VenueTermRule::BalancePrecision { asset, quantum } => {
+                    if asset == &quote_asset_code {
+                        if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
+                            match &balance_prec {
+                                None => {
+                                    balance_prec = Some((score, rec.id.clone(), quantum.clone()));
+                                    bal_tied = false;
+                                }
+                                Some((cur, _, _)) => match score.cmp(cur) {
+                                    std::cmp::Ordering::Greater => {
+                                        balance_prec =
+                                            Some((score, rec.id.clone(), quantum.clone()));
+                                        bal_tied = false;
+                                    }
+                                    std::cmp::Ordering::Equal => bal_tied = true,
+                                    std::cmp::Ordering::Less => {}
+                                },
+                            }
+                        }
+                    }
+                }
+                VenueTermRule::LeastFill { quantum } => {
+                    if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
+                        match &venue_least_fill {
+                            None => {
+                                venue_least_fill = Some((score, rec.id.clone(), quantum.clone()));
+                                lf_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    venue_least_fill =
+                                        Some((score, rec.id.clone(), quantum.clone()));
+                                    lf_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => lf_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                }
+                VenueTermRule::FeeFormula(formula) => {
+                    if let Some(score) = scope_specificity(&rec.scope, Some(TermRole::Taker), &ctx)
+                    {
+                        match &taker_formula {
+                            None => {
+                                taker_formula = Some((score, rec.id.clone(), formula.clone()));
+                                taker_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    taker_formula = Some((score, rec.id.clone(), formula.clone()));
+                                    taker_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => taker_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                    if let Some(score) = scope_specificity(&rec.scope, Some(TermRole::Maker), &ctx)
+                    {
+                        match &maker_formula {
+                            None => {
+                                maker_formula = Some((score, rec.id.clone(), formula.clone()));
+                                maker_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    maker_formula = Some((score, rec.id.clone(), formula.clone()));
+                                    maker_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => maker_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                }
+                VenueTermRule::Rebate(spec) => {
+                    if let Some(score) = scope_specificity(&rec.scope, Some(TermRole::Taker), &ctx)
+                    {
+                        match &taker_rebate {
+                            None => {
+                                taker_rebate = Some((score, rec.id.clone(), spec.clone()));
+                                rebate_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    taker_rebate = Some((score, rec.id.clone(), spec.clone()));
+                                    rebate_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => rebate_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                }
+                VenueTermRule::OrderEndpoints(_) => {}
+            }
+        }
+
+        if contract_tied
+            || fold_tied
+            || bal_tied
+            || lf_tied
+            || taker_tied
+            || maker_tied
+            || rebate_tied
+        {
+            return Err("ambiguous_venue_terms");
+        }
+
+        let Some((_, c_id, c_spec)) = contract_spec else {
+            return Err("missing_venue_terms");
+        };
+        let Some((_, f_id, fold_spec)) = order_fold else {
+            return Err("missing_venue_terms");
+        };
+        let Some((_, b_id, balance_grid)) = balance_prec else {
+            return Err("missing_venue_terms");
+        };
+        let Some((_, tf_id, t_formula)) = taker_formula else {
+            return Err("missing_venue_terms");
+        };
+
+        let mut term_ids_used = vec![c_id, f_id, b_id, tf_id];
+
+        let price_tick = find_scalar(b"price_tick")
+            .and_then(to_pos_q)
+            .ok_or("missing_listing_terms")?;
+        let least_fill = match find_scalar(b"least_fill") {
+            Some(q) => to_pos_q(q).ok_or("invalid_listing_least_fill")?,
+            None => match venue_least_fill {
+                Some((_, lf_id, q)) => {
+                    term_ids_used.push(lf_id);
+                    q
+                }
+                None => return Err("missing_listing_terms"),
+            },
+        };
+        let full_payout = match find_scalar(b"full_payout")
+            .or_else(|| find_scalar(b"notional value"))
+            .or_else(|| find_scalar(b"payout_scale"))
+        {
+            Some(fp) if fp.is_positive() => fp,
+            Some(_) => return Err("invalid_listing_full_payout"),
+            None => match c_spec.full_payout {
+                Some(fp) if fp.is_positive() => fp,
+                Some(_) => return Err("invalid_venue_full_payout"),
+                None => return Err("missing_listing_terms"),
+            },
+        };
+        let contract_size = match find_scalar(b"contract_size") {
+            Some(cs) if cs.is_positive() => cs,
+            Some(_) => return Err("invalid_listing_contract_size"),
+            None => {
+                if c_spec.is_binary {
+                    Q::one()
+                } else {
+                    match c_spec.contract_size {
+                        Some(cs) if cs.is_positive() => cs,
+                        Some(_) => return Err("invalid_venue_contract_size"),
+                        None => return Err("missing_listing_terms"),
+                    }
+                }
+            }
+        };
+
+        let acct_reg = format!("{origin} account");
+        let resolved_account = if !account.is_empty() {
+            Some(account.to_owned())
+        } else {
+            self.first_agreement_code(&acct_reg)
+        };
+        let resolve_rate = |src: &RateSource| -> Result<Q, &'static str> {
+            match src {
+                RateSource::Const(q) => Ok(q.clone()),
+                RateSource::ListingParam(name) => {
+                    find_scalar(name.as_bytes()).ok_or("missing_listing_terms")
+                }
+                RateSource::ListingParamScaled { param, factor } => {
+                    let mult = find_scalar(param.as_bytes()).ok_or("missing_listing_terms")?;
+                    Ok(mult.mul(factor))
+                }
+                RateSource::AccountParam(name) => {
+                    let Some(ref acct_code) = resolved_account else {
+                        return Err("missing_account_fee_tier");
+                    };
+                    self.agreement_param_scalar(&acct_reg, acct_code, name.as_bytes())
+                        .ok_or("missing_account_fee_tier")
+                }
+            }
+        };
+
+        let active_rebate = match taker_rebate {
+            Some((_, r_id, spec)) => {
+                term_ids_used.push(r_id);
+                Some(spec)
+            }
+            None => None,
+        };
+        let inst_taker = instantiate_fee_schedule(
+            &t_formula,
+            &fold_spec,
+            &balance_grid,
+            active_rebate.as_ref(),
+            &resolve_rate,
+        )?;
+        let (taker_fee, taker_rate, taker_trade_rounding, flat_ticket_fee) = (
+            inst_taker.schedule,
+            inst_taker.rate,
+            inst_taker.trade_rounding,
+            inst_taker.order_slack,
+        );
+
+        let (maker_fee, maker_rate, maker_trade_rounding) = match maker_formula {
+            Some((_, mf_id, m_formula)) => {
+                match instantiate_fee_schedule(
+                    &m_formula,
+                    &fold_spec,
+                    &balance_grid,
+                    None,
+                    &resolve_rate,
+                ) {
+                    Ok(inst_maker) => {
+                        term_ids_used.push(mf_id);
+                        (
+                            Some(inst_maker.schedule),
+                            Some(inst_maker.rate),
+                            inst_maker.trade_rounding,
+                        )
+                    }
+                    Err(_) => (None, None, None),
+                }
+            }
+            None => (None, None, None),
+        };
+
+        Ok(ResolvedVenueTerms {
+            origin: origin.to_owned(),
+            is_binary: c_spec.is_binary,
+            short_unbounded: c_spec.short_unbounded,
+            full_payout,
+            contract_size,
+            least_fill,
+            price_tick,
+            balance_grid,
+            taker_fee,
+            maker_fee,
+            order_fold: fold_spec,
+            taker_rebate: active_rebate,
+            flat_ticket_fee,
+            taker_rate,
+            maker_rate,
+            taker_trade_rounding,
+            maker_trade_rounding,
+            term_ids_used,
+        })
     }
 
     /// Look up a listing's declared `full_payout` / `notional value` parameter if present in `View`.

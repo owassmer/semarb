@@ -6,6 +6,8 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Digest, FixBasis, Leg, Param, Side};
 use exact::unit::UnitSpec;
 
+use crate::terms::VenueTermRecord;
+
 /// Host receipt clock stamp accompanying each event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stamp {
@@ -74,6 +76,10 @@ pub enum Event {
         agreement: Agreement,
         params: Vec<Param>,
     },
+    /// Document-stated venue term record (fee formula, order fold, rebate, balance precision,
+    /// least fill, contract spec, or order endpoints) carrying archived document SHA-256,
+    /// verbatim passage, and effective dates.
+    VenueTermDeclared(VenueTermRecord),
     /// Full L2 depth snapshot (`BookExtent::Full`) or top-of-book quote (`BookExtent::Top`).
     /// Full depth and top quotes occupy independent coordinates in `View` and never overwrite each
     /// other.

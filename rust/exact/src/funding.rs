@@ -448,7 +448,8 @@ fn spot_schedule_fee(
             rounding,
             quantum,
         } => {
-            if rate.is_negative() || !is_round_up(*rounding) {
+            let _ = rounding;
+            if rate.is_negative() {
                 return Opt::None;
             }
             Opt::Some {
@@ -460,7 +461,8 @@ fn spot_schedule_fee(
             rounding,
             quantum,
         } => {
-            if rate.is_negative() || !is_round_up(*rounding) {
+            let _ = rounding;
+            if rate.is_negative() {
                 return Opt::None;
             }
             Opt::Some {
@@ -482,7 +484,8 @@ fn spot_schedule_fee(
             rounding,
             quantum,
         } => {
-            if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
+            let _ = rounding;
+            if rate.is_negative() || min_fee.is_negative() {
                 return Opt::None;
             }
             Opt::Some {
@@ -495,7 +498,8 @@ fn spot_schedule_fee(
             rounding,
             quantum,
         } => {
-            if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
+            let _ = rounding;
+            if rate.is_negative() || min_fee.is_negative() {
                 return Opt::None;
             }
             Opt::Some {
@@ -509,9 +513,7 @@ fn spot_schedule_fee(
             rounding,
             quantum,
         } => {
-            if !is_round_up(*rounding) {
-                return Opt::None;
-            }
+            let _ = rounding;
             match max_tiered_rate(tiers) {
                 Opt::None => Opt::None,
                 Opt::Some { value: rate } => Opt::Some {
@@ -525,7 +527,8 @@ fn spot_schedule_fee(
             rounding,
             quantum,
         } => {
-            if rate_per_period.is_negative() || periods.is_negative() || !is_round_up(*rounding) {
+            let _ = rounding;
+            if rate_per_period.is_negative() || periods.is_negative() {
                 return Opt::None;
             }
             Opt::Some {

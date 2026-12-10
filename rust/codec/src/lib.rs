@@ -8,8 +8,10 @@ pub mod gzip;
 pub mod ibkr;
 pub mod kalshi;
 pub mod num;
+pub mod order_wire;
 pub mod pmus;
 pub mod sources;
+pub mod terms;
 
 use std::fmt;
 
@@ -60,6 +62,9 @@ pub fn decode_frame(
     stream_id: u64,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
+    if channel == "venue/terms" {
+        return terms::decode_venue_terms(payload);
+    }
     match origin {
         "kalshi" => kalshi::decode(channel, account, stream_id, payload),
         "polymarket-us" => pmus::decode(channel, account, stream_id, payload),

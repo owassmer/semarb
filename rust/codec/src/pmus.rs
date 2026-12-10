@@ -412,9 +412,16 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
             value: ParamValue::Scalar { value: q },
         });
     }
+    let is_combo = m
+        .get("legs")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let product_kind: &[u8] = if is_combo { b"combo" } else { b"straight" };
     params.push(Param {
-        quantity: Quantity::of(Scoped::of(b"term", b"full_payout")),
-        value: ParamValue::Scalar { value: Q::one() },
+        quantity: Quantity::of(Scoped::of(b"term", b"product_kind")),
+        value: ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"polymarket-us product kind", product_kind)),
+        },
     });
     events.push(Event::ListingDeclared {
         listing: listing(slug),

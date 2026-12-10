@@ -65,9 +65,11 @@ impl Desk {
     /// Open a desk with both exact `View` folding and `Latent` stepping enabled.
     pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
+        let mut fold = Fold::new();
+        let _ = fold.load_default_venue_terms();
         Ok(Self {
             reader,
-            fold: Fold::new(),
+            fold,
             latent: Some((latent, LatentState::new())),
             counts: DeskCounts::default(),
             stopped_reason: None,
@@ -77,13 +79,22 @@ impl Desk {
     /// Open a pure exact `View` desk without instantiating or stepping `Latent` weights.
     pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
+        let mut fold = Fold::new();
+        let _ = fold.load_default_venue_terms();
         Ok(Self {
             reader,
-            fold: Fold::new(),
+            fold,
             latent: None,
             counts: DeskCounts::default(),
             stopped_reason: None,
         })
+    }
+
+    /// Load venue term JSON files from `dir` directly into this desk's `View`.
+    pub fn load_venue_terms_dir(&mut self, dir: &Path) -> Result<usize, String> {
+        self.fold
+            .load_venue_terms_dir(dir)
+            .map_err(|err| err.to_string())
     }
 
     /// Fold (and optionally step `Latent` on) one tape record, returning `Ok(Some(seq))` or

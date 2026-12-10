@@ -1,0 +1,581 @@
+//! Declarative venue term records loaded from primary governing documents into [`crate::View`].
+//!
+//! Every published venue fee, rebate, rounding fold, balance precision, minimum fill increment,
+//! contract spec, and order endpoint enters [`crate::View`] as data carrying its archived document
+//! SHA-256 digest, verbatim passage, and `[effective_from, effective_until)` UTC validity window.
+//! Neither the order gate, nor the scanner, nor replay hardcodes venue rates, dates, or precisions.
+
+use std::collections::BTreeMap;
+
+use exact::amount::Rounding;
+use exact::fees::FeeSchedule;
+use exact::instant::{Precision, UtcInstant};
+use exact::name::{Clock, Scoped};
+use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
+use exact::schema::{Digest, ParamValue};
+
+use crate::state::Listing;
+
+/// Trading liquidity role governed by a fee or rebate term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TermRole {
+    Taker,
+    Maker,
+}
+
+/// Verbatim provenance anchor binding a venue term to an archived primary source document.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TermCitation {
+    pub doc_key: String,
+    pub sha256: Digest,
+    pub file: String,
+    pub from: String,
+    pub through: String,
+}
+
+/// One positive matching condition on listing/order context tags (`term in values`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermCondition {
+    pub term: String,
+    pub values: Vec<String>,
+}
+
+/// Declarative applicability scope for a [`VenueTermRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TermScope {
+    pub role: Option<TermRole>,
+    pub when: Vec<TermCondition>,
+}
+
+/// Exact rational rate source for a fee formula — either a document-stated constant or a live
+/// parameter inherited from the listing (`market -> event -> series`) or account agreement in `View`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RateSource {
+    Const(Q),
+    ListingParam(String),
+    ListingParamScaled { param: String, factor: Q },
+    AccountParam(String),
+}
+
+/// Declarative per-fill fee formula stated in a venue's fee schedule document.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FeeFormulaSpec {
+    Zero,
+    Quadratic {
+        rate: RateSource,
+        trade_rounding: Option<(Rounding, PosQ)>,
+    },
+    Notional {
+        rate: RateSource,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    PerContract {
+        rate: RateSource,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    MinTicketPerContract {
+        rate: RateSource,
+        min_fee: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    MinTicketNotional {
+        rate: RateSource,
+        min_fee: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    FlatTicket {
+        fee: Q,
+    },
+}
+
+/// Declarative order-level fee aggregation/rounding fold across fills of one order.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OrderFeeFoldSpec {
+    /// Each fill is charged and rounded independently.
+    PerFill,
+    /// Order total is capped at `rounding(quantum, sum raw_i)` (e.g. Polymarket US).
+    /// `empirical_buy_per_price_level` explicitly flags empirical per-price-level buy accumulation
+    /// separately from the published order-cap rule.
+    CumulativeCap {
+        rounding: Rounding,
+        quantum: PosQ,
+        empirical_buy_per_price_level: bool,
+    },
+    /// Per-order rounding-fee accumulator aligned to the active `BalancePrecision` (e.g. Kalshi).
+    FeeAccumulator,
+}
+
+/// Whether a rebate credits immediately on fill or settles later in arrears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebateTiming {
+    /// Paid in arrears (e.g. daily): custody reserves gross cash at execution while economic
+    /// valuation nets the rebate.
+    InArrearsDaily,
+    /// Credited directly at execution.
+    AtFill,
+}
+
+/// Declarative rebate program with explicit rate, rounding, quantum, and timing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RebateSpec {
+    pub rate: Q,
+    pub rounding: Rounding,
+    pub quantum: PosQ,
+    pub timing: RebateTiming,
+}
+
+/// Declarative contract-class mechanics (binary vs. linear, settlement scale, short liability).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ContractSpecRule {
+    pub is_binary: bool,
+    pub full_payout: Option<Q>,
+    pub contract_size: Option<Q>,
+    pub short_unbounded: bool,
+}
+
+/// One allowlisted venue order endpoint template (e.g. `POST /v1/orders`, `DELETE /v1/orders/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderEndpointRule {
+    pub method: String,
+    pub path: String,
+    pub is_cancel: bool,
+}
+
+/// Orthogonal MECE rule carried by one [`VenueTermRecord`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum VenueTermRule {
+    FeeFormula(FeeFormulaSpec),
+    OrderFeeFold(OrderFeeFoldSpec),
+    Rebate(RebateSpec),
+    BalancePrecision { asset: String, quantum: PosQ },
+    LeastFill { quantum: PosQ },
+    ContractSpec(ContractSpecRule),
+    OrderEndpoints(Vec<OrderEndpointRule>),
+}
+
+/// One source-attributed, effective-dated venue term record folded into [`crate::View`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct VenueTermRecord {
+    pub id: String,
+    pub origin: String,
+    pub effective_from: Option<UtcInstant>,
+    pub effective_until: Option<UtcInstant>,
+    pub provenance: Vec<TermCitation>,
+    pub why: String,
+    pub scope: TermScope,
+    pub rule: VenueTermRule,
+}
+
+/// Result of checking a `(method, target)` against a venue's active `OrderEndpoints` terms in `View`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointDecision {
+    AllowedSubmit,
+    AllowedCancel,
+    Denied,
+}
+
+/// Fully resolved, venue-agnostic economic and execution terms for one `(origin, account, listing)`
+/// evaluated at a specific `UtcInstant`, combining live payload parameters with active document terms
+/// from [`crate::View`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedVenueTerms {
+    pub origin: String,
+    pub is_binary: bool,
+    pub short_unbounded: bool,
+    pub full_payout: Q,
+    pub contract_size: Q,
+    pub least_fill: PosQ,
+    pub price_tick: PosQ,
+    pub balance_grid: PosQ,
+    pub taker_fee: FeeSchedule,
+    pub maker_fee: Option<FeeSchedule>,
+    pub order_fold: OrderFeeFoldSpec,
+    pub taker_rebate: Option<RebateSpec>,
+    pub flat_ticket_fee: Q,
+    pub taker_rate: Q,
+    pub maker_rate: Option<Q>,
+    pub taker_trade_rounding: Option<(Rounding, PosQ)>,
+    pub maker_trade_rounding: Option<(Rounding, PosQ)>,
+    pub term_ids_used: Vec<String>,
+}
+
+/// Convert a nanosecond Unix UTC timestamp (`u64`) into an exact `UtcInstant`.
+pub fn utc_from_wall_ns(wall_ns: u64) -> UtcInstant {
+    let ticks = match PosMag::from_u64(wall_ns) {
+        Some(pm) => Int::Of {
+            sign: Sign::Pos,
+            mag: pm,
+        },
+        None => Int::Zero,
+    };
+    UtcInstant::on(
+        Clock::of(Scoped::of(b"clock", b"host_utc")),
+        ticks,
+        Precision::of(PosMag::one()),
+    )
+}
+
+/// Exact half-open `[effective_from, effective_until)` activity check at `at`.
+pub fn is_term_active_at(record: &VenueTermRecord, at: &UtcInstant) -> bool {
+    let after_start = match &record.effective_from {
+        None => true,
+        Some(from) => !matches!(at.ticks_ns().compare(from.ticks_ns()), Cmp::Less),
+    };
+    let before_end = match &record.effective_until {
+        None => true,
+        Some(until) => matches!(at.ticks_ns().compare(until.ticks_ns()), Cmp::Less),
+    };
+    after_start && before_end
+}
+
+/// Check whether `scope` matches `(role, ctx)`, returning specificity (`when.len()`) on match.
+pub fn scope_specificity(
+    scope: &TermScope,
+    role: Option<TermRole>,
+    ctx: &BTreeMap<String, String>,
+) -> Option<usize> {
+    if scope.role != role {
+        return None;
+    }
+    for cond in &scope.when {
+        let actual = ctx.get(&cond.term)?;
+        if !cond.values.iter().any(|v| v == actual) {
+            return None;
+        }
+    }
+    Some(scope.when.len())
+}
+
+/// Build the exact matching context from a resolved listing's symbolic `Quantity` parameters plus
+/// explicit caller/order tags and `listing_code`.
+pub fn build_term_context(
+    listing_code: &str,
+    listing: Option<&Listing>,
+    extra_tags: &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut ctx = BTreeMap::new();
+    ctx.insert("listing_code".to_owned(), listing_code.to_owned());
+    if let Some(l) = listing {
+        for p in &l.params {
+            if let ParamValue::Quantity { quantity } = &p.value {
+                let k = String::from_utf8_lossy(p.quantity.id().code()).into_owned();
+                let v = String::from_utf8_lossy(quantity.id().code()).into_owned();
+                ctx.insert(k, v);
+            }
+        }
+    }
+    for (k, v) in extra_tags {
+        ctx.insert(k.clone(), v.clone());
+    }
+    ctx
+}
+
+/// Maximum order-level rounding slack for a cumulative-cap fold (`quantum / 2` for half-rounding,
+/// `quantum` for ceiling, `0` for floor).
+pub fn cumulative_rounding_slack(rounding: Rounding, quantum: &PosQ) -> Q {
+    match rounding {
+        Rounding::HalfEven | Rounding::HalfUp => {
+            let two = PosQ::whole(PosMag::from_u64(2).expect("2 != 0"));
+            quantum.to_q().over(Sign::Pos, &two)
+        }
+        Rounding::Up => quantum.to_q(),
+        Rounding::Down => Q::zero(),
+    }
+}
+
+fn valid_id_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn target_has_forbidden_money_movement_segment(target: &str) -> bool {
+    if target.as_bytes().first() != Some(&b'/')
+        || target
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'?' | b'#' | b' ' | b'\t'))
+    {
+        return true;
+    }
+    if target.split('/').any(|s| s == "." || s == "..") {
+        return true;
+    }
+    let lower = target.to_ascii_lowercase();
+    for seg in lower.split(['/', '-', '_']) {
+        if matches!(
+            seg,
+            "withdraw"
+                | "withdrawal"
+                | "withdrawals"
+                | "transfer"
+                | "transfers"
+                | "deposit"
+                | "deposits"
+                | "payout"
+                | "payouts"
+                | "bank"
+                | "ach"
+                | "wire"
+                | "wallet"
+                | "wallets"
+                | "send"
+                | "crypto"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact segment-by-segment match of a wire `target` path against a declared `path_template`
+/// (supporting `{id}` parameter segments validated as safe non-empty identifiers).
+pub fn endpoint_path_matches(template: &str, target: &str) -> bool {
+    if target_has_forbidden_money_movement_segment(target) {
+        return false;
+    }
+    let t_segs: Vec<&str> = template.split('/').collect();
+    let a_segs: Vec<&str> = target.split('/').collect();
+    if t_segs.len() != a_segs.len() {
+        return false;
+    }
+    for (ts, asg) in t_segs.iter().zip(a_segs.iter()) {
+        let is_param = ts.as_bytes().first() == Some(&b'{')
+            && ts.as_bytes().last() == Some(&b'}')
+            && ts.len() >= 3;
+        if is_param {
+            if !valid_id_segment(asg) {
+                return false;
+            }
+        } else if ts != asg {
+            return false;
+        }
+    }
+    true
+}
+
+/// Instantiated fee schedule alongside its resolved scalar rate, optional per-trade rounding, and
+/// exact order-level rounding/ticket slack.
+pub struct InstantiatedFee {
+    pub schedule: FeeSchedule,
+    pub rate: Q,
+    pub trade_rounding: Option<(Rounding, PosQ)>,
+    pub order_slack: Q,
+}
+
+/// Construct a `FeeSchedule` and its resolved scalar rate + optional trade rounding from a
+/// [`FeeFormulaSpec`], [`OrderFeeFoldSpec`], `balance_grid`, and optional active [`RebateSpec`].
+#[allow(clippy::too_many_arguments)]
+pub fn instantiate_fee_schedule(
+    formula: &FeeFormulaSpec,
+    fold: &OrderFeeFoldSpec,
+    balance_grid: &PosQ,
+    rebate: Option<&RebateSpec>,
+    resolve_rate: &dyn Fn(&RateSource) -> Result<Q, &'static str>,
+) -> Result<InstantiatedFee, &'static str> {
+    let rebate_rate = match rebate {
+        Some(r) => r.rate.clone(),
+        None => Q::zero(),
+    };
+    match formula {
+        FeeFormulaSpec::Zero => Ok(InstantiatedFee {
+            schedule: FeeSchedule::Zero,
+            rate: Q::zero(),
+            trade_rounding: None,
+            order_slack: Q::zero(),
+        }),
+        FeeFormulaSpec::Quadratic {
+            rate,
+            trade_rounding,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            if resolved.is_zero() {
+                return Ok(InstantiatedFee {
+                    schedule: FeeSchedule::Zero,
+                    rate: Q::zero(),
+                    trade_rounding: trade_rounding.clone(),
+                    order_slack: Q::zero(),
+                });
+            }
+            match fold {
+                OrderFeeFoldSpec::CumulativeCap {
+                    rounding, quantum, ..
+                } => {
+                    let slack = cumulative_rounding_slack(*rounding, quantum);
+                    Ok(InstantiatedFee {
+                        schedule: FeeSchedule::QuadraticCumulative {
+                            rate: resolved.clone(),
+                            rounding: *rounding,
+                            quantum: quantum.clone(),
+                            rebate_rate,
+                        },
+                        rate: resolved,
+                        trade_rounding: Some((*rounding, quantum.clone())),
+                        order_slack: slack,
+                    })
+                }
+                OrderFeeFoldSpec::FeeAccumulator => {
+                    let Some((_, trade_q)) = trade_rounding else {
+                        return Err("missing_venue_trade_quantum");
+                    };
+                    let slack = balance_grid.to_q().add(&trade_q.to_q());
+                    Ok(InstantiatedFee {
+                        schedule: FeeSchedule::QuadraticAccumulator {
+                            rate: resolved.clone(),
+                            trade_quantum: trade_q.clone(),
+                            balance_precision: balance_grid.clone(),
+                        },
+                        rate: resolved,
+                        trade_rounding: trade_rounding.clone(),
+                        order_slack: slack,
+                    })
+                }
+                OrderFeeFoldSpec::PerFill => {
+                    let (r, q) = match trade_rounding {
+                        Some((r, q)) => (*r, q.clone()),
+                        None => (Rounding::Up, balance_grid.clone()),
+                    };
+                    Ok(InstantiatedFee {
+                        schedule: FeeSchedule::Quadratic {
+                            rate: resolved.clone(),
+                            rounding: r,
+                            quantum: q.clone(),
+                        },
+                        rate: resolved,
+                        trade_rounding: Some((r, q)),
+                        order_slack: Q::zero(),
+                    })
+                }
+            }
+        }
+        FeeFormulaSpec::Notional {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok(InstantiatedFee {
+                schedule: FeeSchedule::Notional {
+                    rate: resolved.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                rate: resolved,
+                trade_rounding: Some((*rounding, quantum.clone())),
+                order_slack: Q::zero(),
+            })
+        }
+        FeeFormulaSpec::PerContract {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok(InstantiatedFee {
+                schedule: FeeSchedule::PerContract {
+                    rate: resolved.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                rate: resolved,
+                trade_rounding: Some((*rounding, quantum.clone())),
+                order_slack: Q::zero(),
+            })
+        }
+        FeeFormulaSpec::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() || min_fee.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok(InstantiatedFee {
+                schedule: FeeSchedule::MinTicketPerContract {
+                    rate: resolved.clone(),
+                    min_fee: min_fee.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                rate: resolved,
+                trade_rounding: Some((*rounding, quantum.clone())),
+                order_slack: min_fee.clone(),
+            })
+        }
+        FeeFormulaSpec::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            let resolved = resolve_rate(rate)?;
+            if resolved.is_negative() || min_fee.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok(InstantiatedFee {
+                schedule: FeeSchedule::MinTicketNotional {
+                    rate: resolved.clone(),
+                    min_fee: min_fee.clone(),
+                    rounding: *rounding,
+                    quantum: quantum.clone(),
+                },
+                rate: resolved,
+                trade_rounding: Some((*rounding, quantum.clone())),
+                order_slack: min_fee.clone(),
+            })
+        }
+        FeeFormulaSpec::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Err("invalid_venue_fee_rate");
+            }
+            Ok(InstantiatedFee {
+                schedule: FeeSchedule::FlatTicket { fee: fee.clone() },
+                rate: fee.clone(),
+                trade_rounding: None,
+                order_slack: fee.clone(),
+            })
+        }
+    }
+}
+
+/// Convert `Mag` to `u64` when small (utility for timestamp construction).
+pub fn utc_instant_from_ns_i64(ns: i64) -> UtcInstant {
+    let ticks = if ns == 0 {
+        Int::Zero
+    } else if ns > 0 {
+        let m = u64::try_from(ns).expect("positive i64 fits u64");
+        Int::Of {
+            sign: Sign::Pos,
+            mag: PosMag::from_u64(m).expect("non-zero"),
+        }
+    } else {
+        let abs_u = ns.unsigned_abs();
+        Int::Of {
+            sign: Sign::Neg,
+            mag: PosMag::from_u64(abs_u).expect("non-zero"),
+        }
+    };
+    let _ = Mag::zero();
+    UtcInstant::on(
+        Clock::of(Scoped::of(b"clock", b"utc")),
+        ticks,
+        Precision::of(PosMag::one()),
+    )
+}

@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "origin": "coinbase",
+  "terms": [
+    {
+      "id": "coinbase.taker_fee_stablepair_usdt_usd",
+      "effective_from": null,
+      "effective_until": "2025-05-01T00:00:00Z",
+      "provenance": [
+        {
+          "doc_key": "coinbase_usd_order_settlement",
+          "sha256": "9245f9e8e27870a21d169d8b65b9cdef0aad7cf822a5942cc5ff84b770302511",
+          "file": "fixtures/coinbase/account/usd_order_settlement.json",
+          "from": "\"commission\": \"0.000000100129119\"",
+          "through": "\"commission\": \"0.000900187968\""
+        },
+        {
+          "doc_key": "coinbase_rest_list_fills",
+          "sha256": "44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8",
+          "file": "sources/44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8.md",
+          "from": "commission:",
+          "through": "Fee amount for fill."
+        }
+      ],
+      "why": "Prior to Coinbase's May 1, 2025 stablepair policy removal (2025-05-01T00:00:00Z), USDT-USD taker fills paid 0.001% (0.00001, 0.1 bps) rounded half-to-even at 15 decimal places (1e-15). Note: coinbase.com/advanced-fees is Cloudflare-challenged, so historical provenance cites the recorded Dec 3, 2024 Coinbase settlement fixture directly; on or after 2025-05-01T00:00:00Z this term expires and USDT-USD falls through to coinbase.taker_fee_account_tier.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "listing_code", "in": ["USDT-USD"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "notional",
+        "rate": { "source": "const", "value": "0.00001" },
+        "rounding": "half_even",
+        "quantum": "0.000000000000001"
+      }
+    },
+    {
+      "id": "coinbase.taker_fee_account_tier",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_tx_summary",
+          "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7",
+          "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md",
+          "from": "Taker fee rate, applied if the order takes liquidity.",
+          "through": "Taker fee rate, applied if the order takes liquidity."
+        },
+        {
+          "doc_key": "coinbase_rest_tx_summary",
+          "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7",
+          "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md",
+          "from": "String representation allows for unlimited precision.",
+          "through": "String representation allows for unlimited precision."
+        }
+      ],
+      "why": "Coinbase Advanced Trade taker fees apply the account's live fee_tier.taker_fee_rate from GET /api/v3/brokerage/transaction_summary (folded into View on coinbase account) to fill notional at 1e-15 precision.",
+      "scope": {
+        "role": "taker",
+        "when": []
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "notional",
+        "rate": { "source": "account_param", "param": "taker_fee_rate" },
+        "rounding": "half_even",
+        "quantum": "0.000000000000001"
+      }
+    },
+    {
+      "id": "coinbase.maker_fee_account_tier",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_tx_summary",
+          "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7",
+          "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md",
+          "from": "Maker fee rate, applied if the order creates liquidity.",
+          "through": "Maker fee rate, applied if the order creates liquidity."
+        }
+      ],
+      "why": "Coinbase Advanced Trade maker fees apply the account's live fee_tier.maker_fee_rate from GET /api/v3/brokerage/transaction_summary to fill notional.",
+      "scope": {
+        "role": "maker",
+        "when": []
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "notional",
+        "rate": { "source": "account_param", "param": "maker_fee_rate" },
+        "rounding": "half_even",
+        "quantum": "0.000000000000001"
+      }
+    },
+    {
+      "id": "coinbase.order_fee_fold",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_list_fills",
+          "sha256": "44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8",
+          "file": "sources/44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8.md",
+          "from": "commission:",
+          "through": "Fee amount for fill."
+        }
+      ],
+      "why": "Coinbase computes and posts fill commission independently per fill.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "per_fill"
+      }
+    },
+    {
+      "id": "coinbase.balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_tx_summary",
+          "sha256": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7",
+          "file": "sources/2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7.md",
+          "from": "String representation allows for unlimited precision.",
+          "through": "String representation allows for unlimited precision."
+        }
+      ],
+      "why": "Coinbase USD balance reserve grid aligns to $0.00000001 (1e-8) covering 5dp posted balances ($0.16029, $90.02971).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.00000001"
+      }
+    },
+    {
+      "id": "coinbase.contract_spec_spot",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_advanced_openapi",
+          "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
+          "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
+          "from": "The amount of the first Asset in the Trading Pair. For example,",
+          "through": "BTC is the Base Asset."
+        }
+      ],
+      "why": "Coinbase SPOT products are linear (non-binary) spot trades where 1 unit of base_size equals 1 unit of the base asset (contract_size = 1, fully owned spot sale is not an unbounded short).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "product_type", "in": ["SPOT"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": false,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false
+      }
+    },
+    {
+      "id": "coinbase.contract_spec_future",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_future_products",
+          "sha256": "0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2",
+          "file": "sources/0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2.json",
+          "from": "\"product_type\":\"FUTURE\"",
+          "through": "\"contract_size\":"
+        }
+      ],
+      "why": "Coinbase US CFTC FUTURE products carry their multiplier in future_product_details.contract_size on each product payload (zero fallback if omitted), and short futures carry unbounded upside liability.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "product_type", "in": ["FUTURE"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": false,
+        "full_payout": "1",
+        "contract_size": null,
+        "short_unbounded": true
+      }
+    },
+    {
+      "id": "coinbase.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_advanced_openapi",
+          "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
+          "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
+          "from": "/api/v3/brokerage/orders:",
+          "through": "/api/v3/brokerage/orders/batch_cancel:"
+        }
+      ],
+      "why": "Published Coinbase Advanced Trade v3 order creation and batch cancellation endpoints.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "endpoints": [
+          { "method": "POST", "path": "/api/v3/brokerage/orders", "is_cancel": false },
+          { "method": "POST", "path": "/api/v3/brokerage/orders/batch_cancel", "is_cancel": true }
+        ]
+      }
+    }
+  ]
+}

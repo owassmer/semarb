@@ -671,19 +671,9 @@ fn push_market(
             ));
         }
         None => {
-            // Kalshi v2 `_fp` markets without an explicit `fractional_trading_enabled: false`
-            // support 0.01-contract minimum granularity per Kalshi OpenAPI (`c0d6c41f...yaml`).
-            if m.get("open_interest_fp").is_some()
-                || m.get("volume_fp").is_some()
-                || m.get("yes_bid_size_fp").is_some()
-            {
-                params.push(term_param(
-                    b"least_fill",
-                    ParamValue::Scalar {
-                        value: cents_to_q(1),
-                    },
-                ));
-            }
+            // Do not guess lot size from `_fp` field names; when a market omits
+            // `fractional_trading_enabled`, `View` resolves `least_fill` strictly from the
+            // venue's documented `rows/sources/kalshi.json` term (failing closed if absent).
         }
     }
     if let Some(close_time) = m.get("close_time").and_then(Value::as_str) {

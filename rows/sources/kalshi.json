@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "origin": "kalshi",
+  "terms": [
+    {
+      "id": "kalshi.taker_fee_quadratic",
+      "effective_from": "2026-07-07T00:00:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf",
+          "sha256": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+          "file": "sources/c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601.pdf",
+          "from": "fees = round up(M x 0.07 x C x P x (1-P))",
+          "through": "Last updated and effective: July 7, 2026"
+        },
+        {
+          "doc_key": "kalshi_fee_rounding",
+          "sha256": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce",
+          "file": "sources/de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce.md",
+          "from": "| **Trade fee** | Fee from the fee model, rounded up to the nearest `$0.000001` |",
+          "through": "| **Trade fee** | Fee from the fee model, rounded up to the nearest `$0.000001` |"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ],
+      "why": "Kalshi General Trading Fees for quadratic series charge trade_fee = ceil($0.000001, M * 0.07 * C * P * (1 - P)), where M is inherited strictly from event fee_multiplier_override or series fee_multiplier in View (zero fallback when series/event is absent). Effective July 7, 2026.",
+      "scope": {
+        "role": "taker",
+        "when": [
+          {
+            "term": "fee_type",
+            "in": [
+              "quadratic",
+              "quadratic_with_maker_fees",
+              "quadratic_with_combo_maker_fees"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "quadratic",
+        "rate": {
+          "source": "listing_param_scaled",
+          "param": "fee_multiplier",
+          "factor": "0.07"
+        },
+        "trade_rounding": {
+          "mode": "up",
+          "quantum": "0.000001"
+        }
+      }
+    },
+    {
+      "id": "kalshi.maker_fee_quadratic",
+      "effective_from": "2026-07-07T00:00:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf",
+          "sha256": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+          "file": "sources/c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601.pdf",
+          "from": "M = the multiplier for each contract (default is 0 unless otherwise indicated)",
+          "through": "Last updated and effective: July 7, 2026"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ],
+      "why": "Series with fee_type == quadratic charge $0 maker fee (verified across all 88 recorded maker fills in 20261205T0700Z).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "fee_type", "in": ["quadratic"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "zero"
+      }
+    },
+    {
+      "id": "kalshi.order_fee_fold",
+      "effective_from": "2026-07-07T00:00:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_rounding",
+          "sha256": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce",
+          "file": "sources/de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce.md",
+          "from": "When a trade produces a balance change that is more precise than",
+          "through": "cannot become negative."
+        }
+      ],
+      "why": "Kalshi maintains a per-order fee accumulator across all fills, aligning each balance change to the account's target balance precision and rebating whole precision increments without making a fill's net fee negative.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "fee_accumulator"
+      }
+    },
+    {
+      "id": "kalshi.balance_precision_direct",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_rounding",
+          "sha256": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce",
+          "file": "sources/de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce.md",
+          "from": "User balances have a target precision before and after every fill:",
+          "through": "the key is tied to your direct membership."
+        }
+      ],
+      "why": "Direct Kalshi member balances (including API keys created under direct membership) align to $0.0001 (0.01c) before and after every fill (verified on 208/208 fills in 20261205T0700Z; only 67/208 match $0.01 FCM precision).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.0001"
+      }
+    },
+    {
+      "id": "kalshi.least_fill",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Fixed-point contract count string (2 decimals",
+          "through": "the minimum granularity is 0.01 contracts."
+        }
+      ],
+      "why": "Kalshi OpenAPI states fixed-point contract counts have minimum granularity 0.01 contracts unless a specific market explicitly sets fractional_trading_enabled=false (verified across all 208 fills in 20261205T0700Z, including 0.37, 4.57, 18.59).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "least_fill",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "kalshi.contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        }
+      ],
+      "why": "Kalshi markets are binary contracts whose settlement notional (full_payout) and tick schedule (price_ranges) come strictly from each market payload (zero fallback if omitted).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": null,
+        "contract_size": null,
+        "short_unbounded": false
+      }
+    },
+    {
+      "id": "kalshi.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "/portfolio/orders:",
+          "through": "/portfolio/orders/{order_id}:"
+        }
+      ],
+      "why": "Published Kalshi trade-api v2 order creation and cancellation endpoints.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "endpoints": [
+          { "method": "POST", "path": "/trade-api/v2/portfolio/orders", "is_cancel": false },
+          { "method": "DELETE", "path": "/trade-api/v2/portfolio/orders/{id}", "is_cancel": true }
+        ]
+      }
+    }
+  ]
+}

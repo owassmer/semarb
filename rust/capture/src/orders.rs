@@ -22,15 +22,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use exact::amount::Rounding;
+use codec::order_wire::{decode_order_wire, OrderQtyWire};
 use exact::certificate::Verdict;
 use exact::decimal::{read as read_decimal, Exponents};
-use exact::fees::FeeSchedule;
 use exact::funding::{
     binary_order_debit, linear_order_bounds, quote_buy_order_bounds, Funded, LossRoom, OrderSpec,
 };
+use exact::instant::UtcInstant;
 use exact::name::{Asset, Scoped};
-use exact::num::{Cmp, PosMag, PosQ, Sign, Q};
+use exact::num::{Cmp, Q};
 use exact::opt::Opt;
 use exact::schema::Side;
 use intake::Fold;
@@ -39,7 +39,8 @@ use tape::clock;
 use tape::record::{Direction, DispatchStatus, Record};
 use tape::store::{TapeReader, TapeWriter};
 use tape::submission::{PendingSubmission, Submissions};
-use view::View;
+use view::terms::utc_from_wall_ns;
+use view::{EndpointDecision, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::sign::Header;
@@ -131,46 +132,6 @@ fn split_host_port(spec: &str, default_port: u16) -> (&str, u16) {
     }
 }
 
-fn valid_order_id_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// Whether an allowlisted endpoint is a risk-reducing cancel request (`worst_debit = 0`).
-fn is_cancel_endpoint(origin: &str, method: &str, target: &str) -> bool {
-    let segs: Vec<&str> = target.split('/').collect();
-    match (origin, method, segs.as_slice()) {
-        ("kalshi", "DELETE", ["", "trade-api", "v2", "portfolio", "orders", _])
-        | ("polymarket-us", "DELETE", ["", "v1" | "v2", "orders", _])
-        | ("coinbase", "POST", ["", "api", "v3", "brokerage", "orders", "batch_cancel"]) => true,
-        (_, "DELETE", parts) if parts.iter().any(|s| *s == "orders" || *s == "order") => true,
-        (_, "POST", parts)
-            if parts
-                .iter()
-                .any(|s| *s == "cancel" || *s == "batch_cancel" || *s == "cancel_order") =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
-fn q_ratio_pos(numer: u64, denom: u64) -> Q {
-    Q::from_u64_ratio(
-        Sign::Pos,
-        numer,
-        PosMag::from_u64(denom).expect("non-zero denominator"),
-    )
-}
-
-fn pos_unit(denom: u64) -> PosQ {
-    PosQ::unit_fraction(PosMag::from_u64(denom).expect("non-zero denominator"))
-}
-
 fn read_json_q(val: &Value) -> Option<Q> {
     match val {
         Value::String(s) => read_decimal(s.as_bytes(), Exponents::None),
@@ -179,25 +140,106 @@ fn read_json_q(val: &Value) -> Option<Q> {
     }
 }
 
-fn q_to_pos_q(q: Q) -> Option<PosQ> {
-    match q {
-        Q::Of {
-            sign: Sign::Pos,
-            size,
-        } => Some(size),
-        Q::Zero | Q::Of { sign: Sign::Neg, .. } => None,
+/// Independently recompute the exact worst-case cash debit and worst-case loss directly from the
+/// exact wire order payload and live `View` (combining payload-declared listing/account terms with
+/// active document-stated venue terms at `at`) via `#![no_std]` `exact::funding`.
+///
+/// 100% venue-agnostic: zero hardcoded venue fee rates, rebates, precisions, payouts, contract
+/// multipliers, or endpoint paths live in the gate. Any missing venue term, missing listing term,
+/// missing account fee tier, expired schedule, or undeclared wire origin fails closed.
+pub fn recompute_wire_order_bounds_at(
+    view: Option<&View>,
+    origin: &str,
+    account: &str,
+    method: &str,
+    target: &str,
+    body: Option<&Value>,
+    at: &UtcInstant,
+) -> Result<(Q, Q), &'static str> {
+    let Some(v) = view else {
+        return Err("missing_view_listing_terms");
+    };
+    match v.check_order_endpoint(origin, method, target, at) {
+        EndpointDecision::AllowedCancel => return Ok((Q::zero(), Q::zero())),
+        EndpointDecision::AllowedSubmit => {}
+        EndpointDecision::Denied => {
+            if v.venue_terms().keys().any(|(o, _)| o == origin) {
+                return Err("endpoint_not_allowlisted");
+            }
+            let Some(raw_body) = body else {
+                return Err("missing_order_body");
+            };
+            let _ = decode_order_wire(origin, raw_body, v)?;
+            return Err("missing_venue_terms");
+        }
+    }
+    let Some(raw_body) = body else {
+        return Err("missing_order_body");
+    };
+    let wire = decode_order_wire(origin, raw_body, v)?;
+    let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
+
+    match wire.qty {
+        OrderQtyWire::QuoteBuy { quote_size } => {
+            if !matches!(wire.side, Side::Buy) {
+                return Err("invalid_order_body_bounds");
+            }
+            match quote_buy_order_bounds(&quote_size, &[terms.taker_fee], &terms.balance_grid) {
+                Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
+                Opt::None => Err("invalid_order_body_bounds"),
+            }
+        }
+        OrderQtyWire::ContractsAtLimit {
+            qty,
+            limit_price,
+            max_fill_price,
+        } => {
+            if terms.is_binary {
+                let spec = OrderSpec {
+                    side: wire.side,
+                    quantity: qty,
+                    limit: limit_price,
+                    least_fill: terms.least_fill,
+                    price_tick: terms.price_tick,
+                };
+                match binary_order_debit(
+                    &spec,
+                    &terms.full_payout,
+                    &[terms.taker_fee],
+                    &terms.balance_grid,
+                ) {
+                    Opt::Some { value } => Ok((value.clone(), value)),
+                    Opt::None => Err("invalid_order_body_bounds"),
+                }
+            } else {
+                if terms.short_unbounded && matches!(wire.side, Side::Sell) {
+                    return Err("unbounded_short_derivative");
+                }
+                let effective_qty = qty.mul(&terms.contract_size);
+                let max_px = match max_fill_price {
+                    Some(value) => Opt::Some { value },
+                    None => Opt::None,
+                };
+                match linear_order_bounds(
+                    wire.side,
+                    &effective_qty,
+                    &limit_price,
+                    &max_px,
+                    false,
+                    &Opt::None,
+                    &[terms.taker_fee],
+                    &terms.balance_grid,
+                ) {
+                    Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
+                    Opt::None => Err("invalid_order_body_bounds"),
+                }
+            }
+        }
     }
 }
 
-/// Independently recompute the exact worst-case cash debit and worst-case loss directly from the
-/// exact wire order JSON body and live `View` venue-published listing/account terms using
-/// `#![no_std]` `exact::funding::{binary_order_debit, linear_order_bounds, quote_buy_order_bounds}`.
-///
-/// Strict zero-fallback & zero-caller-override policy:
-/// - Required listing tick (`price_tick`), lot (`least_fill`), payout scale (`full_payout`), and
-///   account fee tiers come strictly from `View` — if missing, the order is refused as an
-///   acquisition gap (`missing_listing_terms` / `missing_account_fee_tier`), never defaulted.
-/// - Unlisted venues whose wire order format is not declared are refused (`unsupported_order_origin`).
+/// Convenience wrapper evaluating [`recompute_wire_order_bounds_at`] at `view.current_utc()`
+/// (or the host UTC clock if the view has no non-zero stamp yet).
 pub fn recompute_wire_order_bounds_with_view(
     view: Option<&View>,
     origin: &str,
@@ -206,360 +248,11 @@ pub fn recompute_wire_order_bounds_with_view(
     target: &str,
     body: Option<&Value>,
 ) -> Result<(Q, Q), &'static str> {
-    if is_cancel_endpoint(origin, method, target) {
-        return Ok((Q::zero(), Q::zero()));
-    }
-    let Some(obj) = body.and_then(Value::as_object) else {
-        return Err("missing_order_body");
+    let at = match view.and_then(View::current_utc) {
+        Some(ts) => ts,
+        None => utc_from_wall_ns(clock::now().wall_ns),
     };
-    let Some(v) = view else {
-        return Err("missing_view_listing_terms");
-    };
-
-    match origin {
-        "kalshi" => {
-            if let Some(order_type) = obj.get("type").and_then(Value::as_str) {
-                if !order_type.eq_ignore_ascii_case("limit") {
-                    return Err("market_order_unbounded");
-                }
-            }
-            let action = obj
-                .get("action")
-                .and_then(Value::as_str)
-                .ok_or("invalid_order_body_action")?;
-            let side_str = obj
-                .get("side")
-                .and_then(Value::as_str)
-                .ok_or("invalid_order_body_side")?;
-            let exact_side = match action {
-                "buy" => Side::Buy,
-                "sell" => Side::Sell,
-                _ => return Err("invalid_order_body_action"),
-            };
-            let qty_fp = obj.get("count_fp").and_then(read_json_q);
-            let qty_int = obj.get("count").and_then(read_json_q);
-            let qty = match (qty_fp, qty_int) {
-                (Some(a), Some(b)) => {
-                    if a != b {
-                        return Err("conflicting_order_qty");
-                    }
-                    a
-                }
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return Err("invalid_order_body_qty"),
-            };
-            if !qty.is_positive() {
-                return Err("invalid_order_body_qty");
-            }
-            let ticker = obj
-                .get("ticker")
-                .and_then(Value::as_str)
-                .ok_or("missing_order_ticker")?;
-            let full_payout = v
-                .listing_full_payout(origin, ticker)
-                .ok_or("missing_listing_terms")?;
-            let least_fill = v
-                .listing_param_scalar(origin, ticker, b"least_fill")
-                .and_then(q_to_pos_q)
-                .ok_or("missing_listing_terms")?;
-            let price_tick = v
-                .listing_param_scalar(origin, ticker, b"price_tick")
-                .and_then(q_to_pos_q)
-                .ok_or("missing_listing_terms")?;
-            let yes_px = obj
-                .get("yes_price_dollars")
-                .and_then(read_json_q)
-                .or_else(|| {
-                    obj.get("yes_price")
-                        .and_then(Value::as_u64)
-                        .map(|c| q_ratio_pos(c, 100))
-                });
-            let no_px = obj
-                .get("no_price_dollars")
-                .and_then(read_json_q)
-                .or_else(|| {
-                    obj.get("no_price")
-                        .and_then(Value::as_u64)
-                        .map(|c| q_ratio_pos(c, 100))
-                });
-            if let (Some(y), Some(n)) = (&yes_px, &no_px) {
-                if y.add(n) != full_payout {
-                    return Err("conflicting_order_price");
-                }
-            }
-            let limit = match side_str {
-                "yes" => yes_px
-                    .or_else(|| no_px.map(|p| full_payout.sub(&p)))
-                    .ok_or("invalid_order_body_price")?,
-                "no" => no_px
-                    .or_else(|| yes_px.map(|p| full_payout.sub(&p)))
-                    .ok_or("invalid_order_body_price")?,
-                _ => return Err("invalid_order_body_side"),
-            };
-            let spec = OrderSpec {
-                side: exact_side,
-                quantity: qty,
-                limit,
-                least_fill,
-                price_tick,
-            };
-            // Kalshi published schedule (`kalshi-fee-schedule.pdf` + `fee_rounding.md`):
-            // default taker multiplier M = 1 unless overridden by series/event `fee_multiplier`;
-            // `$0.000001` trade-fee ceiling + `$0.0001` direct-member balance-precision accumulator.
-            let multiplier = match v.listing_param_scalar(origin, ticker, b"fee_multiplier") {
-                Some(m) if !m.is_negative() => m,
-                Some(_) => return Err("invalid_listing_fee_multiplier"),
-                None => Q::one(),
-            };
-            let rate = multiplier.mul(&q_ratio_pos(7, 100));
-            let sched = if rate.is_zero() {
-                FeeSchedule::Zero
-            } else {
-                FeeSchedule::QuadraticAccumulator {
-                    rate,
-                    trade_quantum: pos_unit(1_000_000),
-                    balance_precision: pos_unit(10_000),
-                }
-            };
-            let balance_grid = pos_unit(10_000);
-            match binary_order_debit(&spec, &full_payout, &[sched], &balance_grid) {
-                Opt::Some { value } => Ok((value.clone(), value)),
-                Opt::None => Err("invalid_order_body_bounds"),
-            }
-        }
-        "polymarket-us" => {
-            if matches!(
-                obj.get("type").and_then(Value::as_str),
-                Some("market" | "MARKET" | "ORDER_TYPE_MARKET")
-            ) {
-                return Err("market_order_unbounded");
-            }
-            // Real PMUS convention: `order.price` is ALWAYS quoted as the LONG price!
-            // - `ORDER_INTENT_BUY_LONG` / `ORDER_INTENT_SELL_SHORT` => `Side::Buy` (outlay `price`)
-            // - `ORDER_INTENT_SELL_LONG` / `ORDER_INTENT_BUY_SHORT` => `Side::Sell` (outlay `1 - price`)
-            let exact_side = match obj
-                .get("intent")
-                .and_then(Value::as_str)
-                .or_else(|| obj.get("side").and_then(Value::as_str))
-            {
-                Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_SELL_SHORT" | "BUY" | "buy") => {
-                    Side::Buy
-                }
-                Some("ORDER_INTENT_SELL_LONG" | "ORDER_INTENT_BUY_SHORT" | "SELL" | "sell") => {
-                    Side::Sell
-                }
-                _ => return Err("invalid_order_body_side"),
-            };
-            let slug = obj
-                .get("marketSlug")
-                .and_then(Value::as_str)
-                .ok_or("missing_order_market_slug")?;
-            let full_payout = v
-                .listing_full_payout(origin, slug)
-                .ok_or("missing_listing_terms")?;
-            let least_fill = v
-                .listing_param_scalar(origin, slug, b"least_fill")
-                .and_then(q_to_pos_q)
-                .ok_or("missing_listing_terms")?;
-            let price_tick = v
-                .listing_param_scalar(origin, slug, b"price_tick")
-                .and_then(q_to_pos_q)
-                .ok_or("missing_listing_terms")?;
-            let qty = obj
-                .get("quantity")
-                .and_then(read_json_q)
-                .ok_or("invalid_order_body_qty")?;
-            if !qty.is_positive() {
-                return Err("invalid_order_body_qty");
-            }
-            let limit = obj
-                .get("price")
-                .and_then(|p| p.get("value").and_then(read_json_q).or_else(|| read_json_q(p)))
-                .ok_or("invalid_order_body_price")?;
-            let spec = OrderSpec {
-                side: exact_side,
-                quantity: qty,
-                limit,
-                least_fill,
-                price_tick,
-            };
-            // Published PMUS API schedule (`rows/evidence/sources/22d3a860...md`):
-            // flat Theta = 0.0695 for all API orders, HalfEven to $0.01 with cumulative order cap,
-            // 70% daily API taker rebate (custody reserves 100% gross cash at execution).
-            let sched = FeeSchedule::QuadraticCumulative {
-                rate: q_ratio_pos(695, 10_000),
-                rounding: Rounding::HalfEven,
-                quantum: pos_unit(100),
-                rebate_rate: q_ratio_pos(7, 10),
-            };
-            let balance_grid = pos_unit(10_000);
-            match binary_order_debit(&spec, &full_payout, &[sched], &balance_grid) {
-                Opt::Some { value } => Ok((value.clone(), value)),
-                Opt::None => Err("invalid_order_body_bounds"),
-            }
-        }
-        "coinbase" => {
-            let side = match obj.get("side").and_then(Value::as_str) {
-                Some("BUY") => Side::Buy,
-                Some("SELL") => Side::Sell,
-                _ => return Err("invalid_order_body_side"),
-            };
-            let cfg = obj
-                .get("order_configuration")
-                .and_then(Value::as_object)
-                .ok_or("invalid_order_body_config")?;
-            let (cfg_kind, inner) = cfg
-                .iter()
-                .find_map(|(k, v)| v.as_object().map(|o| (k.as_str(), o)))
-                .ok_or("invalid_order_body_config")?;
-            let product_id = obj
-                .get("product_id")
-                .and_then(Value::as_str)
-                .ok_or("missing_order_product_id")?;
-            let _price_tick = v
-                .listing_param_scalar(origin, product_id, b"price_tick")
-                .and_then(q_to_pos_q)
-                .ok_or("missing_listing_terms")?;
-            let _least_fill = v
-                .listing_param_scalar(origin, product_id, b"least_fill")
-                .and_then(q_to_pos_q)
-                .ok_or("missing_listing_terms")?;
-            let product_type = v
-                .listing_param_quantity(origin, product_id, b"product_type")
-                .ok_or("missing_listing_terms")?;
-            let is_derivative_product = product_type.as_slice() != b"SPOT";
-            let taker_rate = v
-                .agreement_param_scalar("coinbase account", account, b"taker_fee_rate")
-                .ok_or("missing_account_fee_tier")?;
-            if taker_rate.is_negative() {
-                return Err("invalid_account_fee_tier");
-            }
-            let sched = FeeSchedule::Notional {
-                rate: taker_rate,
-                rounding: Rounding::Up,
-                quantum: pos_unit(100_000_000),
-            };
-            let balance_grid = pos_unit(100_000_000);
-            if cfg_kind.split('_').any(|tok| tok == "market") {
-                if !matches!(side, Side::Buy) {
-                    return Err("market_order_unbounded");
-                }
-                let Some(quote) = inner.get("quote_size").and_then(read_json_q) else {
-                    return Err("market_order_unbounded");
-                };
-                return match quote_buy_order_bounds(&quote, &[sched], &balance_grid) {
-                    Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
-                    Opt::None => Err("invalid_order_body_bounds"),
-                };
-            }
-            if let (Some(base), Some(px)) = (
-                inner.get("base_size").and_then(read_json_q),
-                inner.get("limit_price").and_then(read_json_q),
-            ) {
-                if is_derivative_product && matches!(side, Side::Sell) {
-                    return Err("unbounded_short_derivative");
-                }
-                let contract_size = match v.listing_param_scalar(origin, product_id, b"contract_size")
-                {
-                    Some(cs) if cs.is_positive() => cs,
-                    Some(_) => return Err("invalid_listing_contract_size"),
-                    None => Q::one(),
-                };
-                let effective_qty = base.mul(&contract_size);
-                let max_fill_price = match obj.get("max_fill_price") {
-                    None | Some(Value::Null) => Opt::None,
-                    Some(val) => Opt::Some {
-                        value: read_json_q(val).ok_or("invalid_order_body_price")?,
-                    },
-                };
-                match linear_order_bounds(
-                    side,
-                    &effective_qty,
-                    &px,
-                    &max_fill_price,
-                    false,
-                    &Opt::None,
-                    &[sched],
-                    &balance_grid,
-                ) {
-                    Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
-                    Opt::None => Err("invalid_order_body_bounds"),
-                }
-            } else if let Some(quote) = inner.get("quote_size").and_then(read_json_q) {
-                if !matches!(side, Side::Buy) {
-                    return Err("invalid_order_body_bounds");
-                }
-                match quote_buy_order_bounds(&quote, &[sched], &balance_grid) {
-                    Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
-                    Opt::None => Err("invalid_order_body_bounds"),
-                }
-            } else {
-                Err("invalid_order_body_bounds")
-            }
-        }
-        _ => Err("unsupported_order_origin"),
-    }
-}
-
-/// Positive allowlist of venue order endpoints. Withdrawals, transfers, and path traversals are
-/// structurally impossible to dispatch through the order boundary.
-fn endpoint_allowed(origin: &str, method: &str, target: &str) -> bool {
-    if target.as_bytes().first() != Some(&b'/')
-        || target
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'?' | b'#' | b' ' | b'\t'))
-    {
-        return false;
-    }
-    let segs: Vec<&str> = target.split('/').collect();
-    if segs.iter().any(|s| *s == "." || *s == "..") {
-        return false;
-    }
-    let lower = target.to_ascii_lowercase();
-    for seg in lower.split(['/', '-', '_']) {
-        if matches!(
-            seg,
-            "withdraw"
-                | "withdrawal"
-                | "withdrawals"
-                | "transfer"
-                | "transfers"
-                | "deposit"
-                | "deposits"
-                | "payout"
-                | "payouts"
-                | "bank"
-                | "ach"
-                | "wire"
-                | "wallet"
-                | "wallets"
-                | "send"
-                | "crypto"
-        ) {
-            return false;
-        }
-    }
-    match (origin, method, segs.as_slice()) {
-        ("kalshi", "POST", ["", "trade-api", "v2", "portfolio", "orders"]) => true,
-        ("kalshi", "DELETE", ["", "trade-api", "v2", "portfolio", "orders", id]) => {
-            valid_order_id_segment(id)
-        }
-        ("polymarket-us", "POST", ["", "v1" | "v2", "orders"]) => true,
-        ("polymarket-us", "DELETE", ["", "v1" | "v2", "orders", id]) => valid_order_id_segment(id),
-        ("coinbase", "POST", ["", "api", "v3", "brokerage", "orders"]) => true,
-        ("coinbase", "POST", ["", "api", "v3", "brokerage", "orders", "batch_cancel"]) => true,
-        ("kalshi" | "polymarket-us" | "coinbase", _, _) => false,
-        // Declarative open-universe order endpoints for IBKR and newly onboarded venues.
-        (_, "POST" | "DELETE", parts) => {
-            parts.iter().any(|s| *s == "orders" || *s == "order")
-                && parts
-                    .iter()
-                    .skip(1)
-                    .all(|s| valid_order_id_segment(s))
-        }
-        _ => false,
-    }
+    recompute_wire_order_bounds_at(view, origin, account, method, target, body, &at)
 }
 
 fn catch_up_tape(reader: &mut TapeReader, fold: &mut Fold) -> Result<(), String> {
@@ -594,6 +287,11 @@ pub fn serve_order_boundary(
         }
     };
     let mut fold = Fold::new();
+    if let Err(err) = fold.load_default_venue_terms() {
+        eprintln!("capture: order-boundary failed to load venue terms: {err}");
+        stop.trigger("order_boundary_venue_terms_failed");
+        return;
+    }
     if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
         eprintln!("capture: {err}");
         stop.trigger("order_boundary_replay_failed");
@@ -731,7 +429,11 @@ fn handle_order(
         );
         return;
     };
-    if !endpoint_allowed(origin, method, target) {
+    let now_utc = utc_from_wall_ns(clock::now().wall_ns);
+    let ep_decision = fold
+        .view()
+        .check_order_endpoint(origin, method, target, &now_utc);
+    if matches!(ep_decision, EndpointDecision::Denied) {
         refuse_pre_send(
             pending,
             writer,
@@ -873,7 +575,7 @@ fn handle_order(
         );
         return;
     };
-    let is_cancel = is_cancel_endpoint(origin, method, target);
+    let is_cancel = matches!(ep_decision, EndpointDecision::AllowedCancel);
     if is_cancel {
         if worst_debit.is_negative() || worst_loss.is_negative() {
             refuse_pre_send(
@@ -903,13 +605,14 @@ fn handle_order(
     // Independently recompute exact worst-case debit & loss from the wire order payload directly
     // through `#![no_std]` `exact::funding` / `exact::fees` — refuse any caller whose declared
     // bound understates the actual wire payload!
-    let (body_debit, body_loss) = match recompute_wire_order_bounds_with_view(
+    let (body_debit, body_loss) = match recompute_wire_order_bounds_at(
         Some(fold.view()),
         origin,
         account,
         method,
         target,
         req.get("body"),
+        &now_utc,
     ) {
         Ok(pair) => pair,
         Err(reason) => {
