@@ -3,14 +3,18 @@
 
 use exact::amount::{Inputs, ScalarExpr};
 use exact::certificate::{
-    check_tier1_bracket, CertBookLevel, CertBudget, CertDual, CertDualEntry, CertFill,
-    CertInstrumentBook, CertPrimal, CertTier1Bracket, CheckedBracket, Verdict,
+    budget_risk_of_bounds, check_executable_grid, check_fills_against_fee_schedules,
+    check_multi_basis_payoff_infimum, check_piecewise_infimum_on_domain, check_tier1_bracket,
+    CertAffinePiece, CertBookLevel, CertBudget, CertDual, CertDualEntry, CertFill,
+    CertInstrumentBook, CertPayoffBasis, CertPrimal, CertTier1Bracket, CheckedBracket,
+    UnderlyingDomain, Verdict, WitnessKind,
 };
-use exact::num::{PosQ, Q};
+use exact::fees::FeeSchedule;
+use exact::num::{PosQ, Sign, Q};
 use exact::opt::Opt;
 
 use crate::qmath::{
-    q_div, q_dot, q_ge, q_gt, q_is_nonneg, q_lt, verdict_to_result, ProposerError,
+    pos_mag_two, q_div, q_dot, q_gt, q_is_nonneg, q_lt, verdict_to_result, ProposerError,
 };
 use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 
@@ -192,57 +196,88 @@ impl InstrumentBook {
         }
     }
 
-    /// Convex conjugate of the cost on this instrument at shadow price `p`, with a budget's
-    /// multiplier `lambda` charging each level the most it can lose (`cap` is the most the
-    /// instrument can pay): a buy can lose what it costs, `c_l^+`, and a sell can lose `cap - r_l^-`.
-    /// `max(0, sum_l q_l^ask * max(0, p - c_l^+ - lambda c_l^+)
-    ///        + sum_l q_l^bid * max(0, r_l^- - p - lambda (cap - r_l^-)) - flat_ticket_fee)`.
-    /// With `lambda` zero it is `C_B^*(p) = sup_w (p * w - C_B(w))`, whatever `cap` is.
+    /// Convert into the canonical `#![no_std]` `exact::certificate::CertInstrumentBook`.
+    pub fn to_cert(&self) -> CertInstrumentBook {
+        CertInstrumentBook {
+            asks: self
+                .asks
+                .iter()
+                .map(|l| CertBookLevel {
+                    price: l.price.clone(),
+                    qty: l.qty.clone(),
+                    max_fee_per_ct: l.max_fee_per_ct.clone(),
+                })
+                .collect(),
+            bids: self
+                .bids
+                .iter()
+                .map(|l| CertBookLevel {
+                    price: l.price.clone(),
+                    qty: l.qty.clone(),
+                    max_fee_per_ct: l.max_fee_per_ct.clone(),
+                })
+                .collect(),
+            flat_ticket_fee: self.flat_ticket_fee.clone(),
+        }
+    }
+
+    /// Convex conjugate of the cost on this instrument at shadow price `p`, delegating directly
+    /// to `#![no_std]` `exact::certificate::CertInstrumentBook::conjugate_at_bounds`.
     pub fn conjugate_at(&self, p: &Q, lambda: &Q, cap: &Q) -> Q {
-        let mut acc = Q::zero();
-        for ask in &self.asks {
-            let cost = ask.effective_buy_cost();
-            let margin = p.sub(&cost).sub(&lambda.mul(&cost));
-            if margin.is_positive() {
-                acc = acc.add(&ask.qty.mul(&margin));
-            }
-        }
-        for bid in &self.bids {
-            let receipt = bid.effective_sell_receipt();
-            let margin = receipt.sub(p).sub(&lambda.mul(&cap.sub(&receipt)));
-            if margin.is_positive() {
-                acc = acc.add(&bid.qty.mul(&margin));
-            }
-        }
-        Q::zero().max(&acc.sub(&self.flat_ticket_fee))
+        self.to_cert()
+            .conjugate_at_bounds(p, lambda, &Q::zero(), cap)
+    }
+
+    /// General bounded-payoff conjugate supporting negative payout floors (futures/perps/swaps).
+    pub fn conjugate_at_bounds(&self, p: &Q, lambda: &Q, floor: &Q, cap: &Q) -> Q {
+        self.to_cert().conjugate_at_bounds(p, lambda, floor, cap)
     }
 }
 
-/// The most a plan may lose in the worst world the terms allow, where each instrument pays anything
-/// from nothing up to its cap (`payout_caps`, one per instrument): a review that sets payouts, or a
-/// void, as much as an ordinary settlement. A buy can lose what it costs, its price and fee; a sell
-/// can lose its instrument's cap less what it receives. `loss` is the room a plan is sized to.
+/// The most a plan may lose in the worst world the terms allow, where each instrument pays
+/// anywhere in `[payout_floors[k], payout_caps[k]]` (supporting binary `[0, 1]` as well as
+/// negative-payoff futures, perpetuals, and swaps).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Budget {
     pub loss: Q,
+    pub payout_floors: Vec<Q>,
     pub payout_caps: Vec<Q>,
 }
 
 impl Budget {
-    /// The most a plan's fills can lose, by the levels they take.
-    pub fn risk_of(&self, books: &[InstrumentBook], fills: &[CanonicalLegFill]) -> Q {
-        let mut risk = Q::zero();
-        for fill in fills {
-            let book = &books[fill.instrument];
-            let per = if fill.is_buy {
-                book.asks[fill.level_index].effective_buy_cost()
-            } else {
-                self.payout_caps[fill.instrument]
-                    .sub(&book.bids[fill.level_index].effective_sell_receipt())
-            };
-            risk = risk.add(&fill.qty.mul(&per));
+    /// Convenience constructor for non-negative payoff instruments (`payout_floors = [0, ..., 0]`).
+    pub fn new(loss: Q, payout_caps: Vec<Q>) -> Self {
+        let n = payout_caps.len();
+        Budget {
+            loss,
+            payout_floors: vec![Q::zero(); n],
+            payout_caps,
         }
-        risk
+    }
+
+    /// General constructor for arbitrary bounded payoffs (`payout_floors[k] <= payout_caps[k]`).
+    pub fn with_bounds(loss: Q, payout_floors: Vec<Q>, payout_caps: Vec<Q>) -> Self {
+        Budget {
+            loss,
+            payout_floors,
+            payout_caps,
+        }
+    }
+
+    /// Exact worst-case loss risk of `fills` PLUS per-side non-convex `flat_ticket_fee` —
+    /// delegates directly to `#![no_std]` `exact::certificate::budget_risk_of_bounds`.
+    pub fn risk_of(&self, books: &[InstrumentBook], fills: &[CanonicalLegFill]) -> Q {
+        let cert_books: Vec<CertInstrumentBook> = books.iter().map(InstrumentBook::to_cert).collect();
+        let cert_fills: Vec<CertFill> = fills
+            .iter()
+            .map(|f| CertFill {
+                instrument: f.instrument,
+                is_buy: f.is_buy,
+                level_index: f.level_index,
+                qty: f.qty.clone(),
+            })
+            .collect();
+        budget_risk_of_bounds(&cert_books, &self.payout_floors, &self.payout_caps, &cert_fills)
     }
 }
 
@@ -339,16 +374,23 @@ pub fn solve_tier1_bracket(
         }
     }
     if let Some(budget) = budget {
-        if budget.payout_caps.len() != n {
+        if budget.payout_caps.len() != n || budget.payout_floors.len() != n {
             return Err(ProposerError::DimensionMismatch {
                 expected: n,
                 actual: budget.payout_caps.len(),
             });
         }
-        if !q_is_nonneg(&budget.loss) || !budget.payout_caps.iter().all(q_is_nonneg) {
+        if !q_is_nonneg(&budget.loss) {
             return Err(ProposerError::InvalidInput(
-                "a budget's loss and every payout cap must be non-negative".to_owned(),
+                "a budget's loss must be non-negative".to_owned(),
             ));
+        }
+        for k in 0..n {
+            if q_gt(&budget.payout_floors[k], &budget.payout_caps[k]) {
+                return Err(ProposerError::InvalidInput(
+                    "a budget's payout_floor must not exceed payout_cap".to_owned(),
+                ));
+            }
         }
     }
 
@@ -468,11 +510,11 @@ pub fn solve_tier1_bracket(
         b.push(Q::zero());
         ti += 1;
     }
-    // The budget row: sum c^+ x^+ + sum (cap - r^-) x^- + z = loss, the worst loss within it.
+    // The budget row: sum (c^+ - floor) x^+ + sum (cap - r^-) x^- + z = loss, the worst loss within it.
     if let Some(budget) = budget {
         let mut row = vec![Q::zero(); total_cols];
         for (ai5, var) in ask_vars.iter().enumerate() {
-            row[ai5] = var.3.clone();
+            row[ai5] = var.3.sub(&budget.payout_floors[var.0]);
         }
         for (bi5, var) in bid_vars.iter().enumerate() {
             row[bid_start + bi5] = budget.payout_caps[var.0].sub(&var.3);
@@ -571,8 +613,69 @@ pub fn solve_tier1_bracket(
         w_idx += 1;
     }
     let mut lower_bound = worst_world_payoff.sub(&execution_cost);
-    // If non-convex `flat_ticket_fee` turned an otherwise gross-positive linear fill negative,
-    // dominate strictly with the zero-trade primal (`w = 0, L = 0`) so `0 <= L <= U` holds.
+    // If non-convex `flat_ticket_fee` pushed worst-case budget risk over `budget.loss`, or turned
+    // an otherwise gross-positive linear fill negative, scale/dominate cleanly so the primal
+    // always satisfies exact budget & weak-duality invariants verified by `exact::certificate`.
+    if let Some(b) = budget {
+        let risk = b.risk_of(books, &fills);
+        if q_gt(&risk, &b.loss) {
+            let mut ticket_sum = Q::zero();
+            let mut k_t: usize = 0;
+            while k_t < n {
+                if !weights[k_t].is_zero() {
+                    ticket_sum = ticket_sum.add(&books[k_t].flat_ticket_fee);
+                }
+                k_t += 1;
+            }
+            let linear_risk = risk.sub(&ticket_sum);
+            let avail_linear = b.loss.sub(&ticket_sum);
+            if avail_linear.is_positive() && linear_risk.is_positive() {
+                let scale = q_div(&avail_linear, &linear_risk)?;
+                weights = weights.into_iter().map(|w| w.mul(&scale)).collect();
+                fills.clear();
+                execution_cost = Q::zero();
+                let mut k_s: usize = 0;
+                while k_s < n {
+                    let (leg_cost, leg_fills) = match books[k_s].canonical_fill_cost(&weights[k_s])
+                    {
+                        Some(pair) => pair,
+                        None => {
+                            return Err(ProposerError::VerificationFailed(
+                                "scaled canonical fill exceeded available depth".to_owned(),
+                            ));
+                        }
+                    };
+                    execution_cost = execution_cost.add(&leg_cost);
+                    let is_buy = weights[k_s].is_positive();
+                    for (lvl_idx, qty) in leg_fills {
+                        fills.push(CanonicalLegFill {
+                            instrument: k_s,
+                            is_buy,
+                            level_index: lvl_idx,
+                            qty,
+                        });
+                    }
+                    k_s += 1;
+                }
+                worst_world_payoff = q_dot(&world_payoffs[0], &weights)?;
+                let mut ws: usize = 1;
+                while ws < w_count {
+                    let pay = q_dot(&world_payoffs[ws], &weights)?;
+                    if q_lt(&pay, &worst_world_payoff) {
+                        worst_world_payoff = pay;
+                    }
+                    ws += 1;
+                }
+                lower_bound = worst_world_payoff.sub(&execution_cost);
+            } else {
+                weights = vec![Q::zero(); n];
+                fills.clear();
+                execution_cost = Q::zero();
+                worst_world_payoff = Q::zero();
+                lower_bound = Q::zero();
+            }
+        }
+    }
     if lower_bound.is_negative() {
         weights = vec![Q::zero(); n];
         fills.clear();
@@ -629,12 +732,16 @@ pub fn solve_tier1_bracket(
     };
     let mut k3: usize = 0;
     while k3 < n {
-        let cap = match budget {
-            Some(budget) => budget.payout_caps[k3].clone(),
-            None => Q::zero(),
+        let (floor, cap) = match budget {
+            Some(budget) => (budget.payout_floors[k3].clone(), budget.payout_caps[k3].clone()),
+            None => (Q::zero(), Q::zero()),
         };
-        upper_bound =
-            upper_bound.add(&books[k3].conjugate_at(&shadow_prices[k3], &budget_multiplier, &cap));
+        upper_bound = upper_bound.add(&books[k3].conjugate_at_bounds(
+            &shadow_prices[k3],
+            &budget_multiplier,
+            &floor,
+            &cap,
+        ));
         k3 += 1;
     }
 
@@ -675,34 +782,12 @@ pub fn check_tier1_bracket_verdict(
     budget: Option<&Budget>,
     bracket: &Tier1Bracket,
 ) -> Verdict<CheckedBracket> {
-    let cert_books: Vec<CertInstrumentBook> = books
-        .iter()
-        .map(|bk| CertInstrumentBook {
-            asks: bk
-                .asks
-                .iter()
-                .map(|l| CertBookLevel {
-                    price: l.price.clone(),
-                    qty: l.qty.clone(),
-                    max_fee_per_ct: l.max_fee_per_ct.clone(),
-                })
-                .collect(),
-            bids: bk
-                .bids
-                .iter()
-                .map(|l| CertBookLevel {
-                    price: l.price.clone(),
-                    qty: l.qty.clone(),
-                    max_fee_per_ct: l.max_fee_per_ct.clone(),
-                })
-                .collect(),
-            flat_ticket_fee: bk.flat_ticket_fee.clone(),
-        })
-        .collect();
+    let cert_books: Vec<CertInstrumentBook> = books.iter().map(InstrumentBook::to_cert).collect();
     let cert_budget = match budget {
         Some(b) => Opt::Some {
             value: CertBudget {
                 loss: b.loss.clone(),
+                payout_floors: b.payout_floors.clone(),
                 payout_caps: b.payout_caps.clone(),
             },
         },
@@ -777,6 +862,60 @@ pub fn verify_tier1_bracket(
     Ok(())
 }
 
+/// Independently verify executable lot-grid (`least_fill`) and `price_tick` conformance of `fills`
+/// directly through `#![no_std]` `exact::certificate::check_executable_grid`.
+pub fn verify_fills_grid(
+    books: &[InstrumentBook],
+    fills: &[CanonicalLegFill],
+    least_fills: &[PosQ],
+    price_ticks: &[PosQ],
+) -> Result<(), ProposerError> {
+    let cert_books: Vec<CertInstrumentBook> = books.iter().map(InstrumentBook::to_cert).collect();
+    let cert_fills: Vec<CertFill> = fills
+        .iter()
+        .map(|f| CertFill {
+            instrument: f.instrument,
+            is_buy: f.is_buy,
+            level_index: f.level_index,
+            qty: f.qty.clone(),
+        })
+        .collect();
+    let _ = verdict_to_result(check_executable_grid(
+        &cert_books,
+        &cert_fills,
+        least_fills,
+        price_ticks,
+    ))?;
+    Ok(())
+}
+
+/// Independently verify booked per-contract + flat ticket fees on `fills` against declarative
+/// `exact::fees::FeeSchedule`s directly inside `#![no_std]` `exact::certificate`.
+pub fn verify_fills_fee_schedules(
+    books: &[InstrumentBook],
+    fills: &[CanonicalLegFill],
+    full_payouts: &[Q],
+    schedules: &[Vec<FeeSchedule>],
+) -> Result<(), ProposerError> {
+    let cert_books: Vec<CertInstrumentBook> = books.iter().map(InstrumentBook::to_cert).collect();
+    let cert_fills: Vec<CertFill> = fills
+        .iter()
+        .map(|f| CertFill {
+            instrument: f.instrument,
+            is_buy: f.is_buy,
+            level_index: f.level_index,
+            qty: f.qty.clone(),
+        })
+        .collect();
+    let _ = verdict_to_result(check_fills_against_fee_schedules(
+        &cert_books,
+        &cert_fills,
+        full_payouts,
+        schedules,
+    ))?;
+    Ok(())
+}
+
 /// Outcome of one CEGIS refinement round against a global world oracle.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CegisOutcome {
@@ -834,15 +973,34 @@ where
                 });
             }
             Some(ce_world) => {
-                let ce_pay = q_dot(&ce_world, &bracket.primal.weights)?;
-                if q_ge(&ce_pay, &bracket.primal.worst_world_payoff) {
-                    return Ok(CegisOutcome::Certified {
-                        bracket,
-                        iterations: iter,
-                        working_worlds: working.len(),
-                    });
+                // Route counterexample adjudication directly through `#![no_std]` `exact::certificate`
+                // so CEGIS stops iff `exact::certificate` establishes the bracket on `working + ce_world`!
+                let mut probe_worlds = working.clone();
+                probe_worlds.push(ce_world.clone());
+                match check_tier1_bracket_verdict(
+                    books,
+                    &probe_worlds,
+                    tail_slope_constraints,
+                    budget,
+                    &bracket,
+                ) {
+                    Verdict::Established { .. } => {
+                        return Ok(CegisOutcome::Certified {
+                            bracket,
+                            iterations: iter,
+                            working_worlds: working.len(),
+                        });
+                    }
+                    Verdict::Refuted {
+                        kind: WitnessKind::WorldPayoff,
+                        ..
+                    } => {
+                        working.push(ce_world);
+                    }
+                    other @ Verdict::Refuted { .. } | other @ Verdict::Rejected { .. } => {
+                        let _ = verdict_to_result(other)?;
+                    }
                 }
-                working.push(ce_world);
                 if iter >= max_iterations {
                     let final_bracket =
                         solve_tier1_bracket(books, &working, tail_slope_constraints, budget)?;
@@ -889,16 +1047,98 @@ pub fn certify_dated_calendar_arb(
             "calendar collateral outlays must be non-negative".to_owned(),
         ));
     }
+    let d_q = d_02.to_q();
+    let r_q = min_reinvest_e2_zero.to_q();
     let n_ratio = min_reinvest_e2_zero.reciprocal().to_q();
     let cost = n_ratio.mul(c_no1).add(c_yes2);
-    let npv = d_02.to_q().sub(&cost);
+    let npv = d_q.sub(&cost);
     if !npv.is_positive() {
         return Ok(None);
     }
+    // Independently certify the exact dated-calendar payoff & NPV bracket strictly inside
+    // `#![no_std]` `exact::certificate::check_tier1_bracket` across all three admissible worlds
+    // under `E_1 => E_2`: `(E1=1, E2=1)`, `(E1=0, E2=1)`, and `(E1=0, E2=0)`.
+    let books = vec![
+        CertInstrumentBook {
+            asks: vec![CertBookLevel {
+                price: c_no1.clone(),
+                qty: n_ratio.clone(),
+                max_fee_per_ct: Q::zero(),
+            }],
+            bids: Vec::new(),
+            flat_ticket_fee: Q::zero(),
+        },
+        CertInstrumentBook {
+            asks: vec![CertBookLevel {
+                price: c_yes2.clone(),
+                qty: Q::one(),
+                max_fee_per_ct: Q::zero(),
+            }],
+            bids: Vec::new(),
+            flat_ticket_fee: Q::zero(),
+        },
+    ];
+    let d_r = d_q.mul(&r_q);
+    let world_payoffs = vec![
+        vec![Q::zero(), d_q.clone()],
+        vec![d_r.clone(), d_q.clone()],
+        vec![d_r.clone(), Q::zero()],
+    ];
+    let half_npv = npv.over(Sign::Pos, &PosQ::whole(pos_mag_two()));
+    let s0 = n_ratio.mul(c_no1);
+    let alpha_2 = q_div(&s0.add(&half_npv), &d_q)?;
+    let alpha_0 = q_div(&c_yes2.add(&half_npv), &d_q)?;
+    let p0 = alpha_2.mul(&d_r);
+    let p1 = alpha_0.mul(&d_q);
+    let cert = CertTier1Bracket {
+        primal: CertPrimal {
+            weights: vec![n_ratio.clone(), Q::one()],
+            fills: vec![
+                CertFill {
+                    instrument: 0,
+                    is_buy: true,
+                    level_index: 0,
+                    qty: n_ratio.clone(),
+                },
+                CertFill {
+                    instrument: 1,
+                    is_buy: true,
+                    level_index: 0,
+                    qty: Q::one(),
+                },
+            ],
+            execution_cost: cost.clone(),
+            worst_world_payoff: d_q,
+            lower_bound: npv.clone(),
+        },
+        dual: CertDual {
+            support: vec![
+                CertDualEntry {
+                    index: 0,
+                    weight: alpha_0,
+                },
+                CertDualEntry {
+                    index: 2,
+                    weight: alpha_2,
+                },
+            ],
+            tail_multipliers: Vec::new(),
+            shadow_prices: vec![p0, p1],
+            budget_multiplier: Q::zero(),
+            upper_bound: npv.clone(),
+        },
+    };
+    let checked = verdict_to_result(check_tier1_bracket(
+        &books,
+        &world_payoffs,
+        &[],
+        &Opt::None,
+        &cert,
+    ))?;
     Ok(Some(DatedCalendarWitness {
         early_no1_ratio: n_ratio,
         funded_cost_per_unit: cost,
-        certified_funded_npv: npv,
+        certified_funded_npv: checked.lower_bound,
     }))
 }
 
@@ -939,35 +1179,53 @@ pub fn model_free_put_strip_es_bound(
             "tail level beta must lie in (0, 1]".to_owned(),
         ));
     }
-    if !q_is_nonneg(&puts[0].forward_put_price) {
-        return Err(ProposerError::InvalidInput(
-            "forward put price must be non-negative".to_owned(),
-        ));
-    }
     let ratio = q_div(&rn_ceiling_lambda.to_q(), &tail_beta.to_q())?;
+    let mut candidates: Vec<Q> = Vec::with_capacity(puts.len());
     let mut best_idx: usize = 0;
-    let mut best_val = spot_s0
-        .sub(&puts[0].strike)
-        .add(&ratio.mul(&puts[0].forward_put_price));
-    let mut i: usize = 1;
-    while i < puts.len() {
-        if !q_is_nonneg(&puts[i].forward_put_price) {
+    for (idx, put) in puts.iter().enumerate() {
+        if !q_is_nonneg(&put.forward_put_price) {
             return Err(ProposerError::InvalidInput(
                 "forward put price must be non-negative".to_owned(),
             ));
         }
         let cand = spot_s0
-            .sub(&puts[i].strike)
-            .add(&ratio.mul(&puts[i].forward_put_price));
-        if q_lt(&cand, &best_val) {
-            best_val = cand;
-            best_idx = i;
+            .sub(&put.strike)
+            .add(&ratio.mul(&put.forward_put_price));
+        if idx == 0 || q_lt(&cand, &candidates[best_idx]) {
+            best_idx = idx;
         }
-        i += 1;
+        candidates.push(cand);
     }
+    // Certify BOTH (1) the exact minimum across the put strip via `#![no_std]`
+    // `check_multi_basis_payoff_infimum(DiscreteWorlds)` AND (2) the pointwise super-replication
+    // residual `[(S_0 - K*) + max(0, K* - S_T)] - (S_0 - S_T) >= 0` over ALL `S_T in Q` via
+    // `#![no_std]` `check_piecewise_infimum_on_domain(FullLine)`!
+    let k_star = &puts[best_idx].strike;
+    let residual_piece = CertAffinePiece {
+        start_knot: k_star.clone(),
+        at_knot: Q::zero(),
+        right_limit: Q::zero(),
+        slope: Q::one(),
+    };
+    let residual_inf = verdict_to_result(check_piecewise_infimum_on_domain(
+        UnderlyingDomain::FullLine,
+        &Opt::Some { value: Q::zero() },
+        &Opt::Some { value: Q::zero() },
+        &[residual_piece],
+    ))?;
+    if residual_inf.is_negative() {
+        return Err(ProposerError::VerificationFailed(
+            "put strip super-replication residual negative".to_owned(),
+        ));
+    }
+    let certified_min = verdict_to_result(check_multi_basis_payoff_infimum(&[
+        CertPayoffBasis::DiscreteWorlds {
+            payoffs: candidates,
+        },
+    ]))?;
     Ok(ModelFreeEsBound {
         optimal_strike_index: best_idx,
         optimal_strike: puts[best_idx].strike.clone(),
-        upper_bound: best_val,
+        upper_bound: certified_min,
     })
 }

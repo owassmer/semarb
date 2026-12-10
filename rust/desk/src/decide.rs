@@ -19,23 +19,27 @@ use std::time::Instant;
 
 use exact::amount::Rounding;
 use exact::certificate::{
-    check_pool_funding, check_tier2_credal, check_voi_claim, proper_subset_partial_fill_min,
-    CertPoolBalance, CertPoolEntry, CertTier2Credal, RejectReason, Verdict,
+    check_executable_grid, check_fills_against_fee_schedules, check_partial_fill_exposure,
+    check_pathwise_solvency, check_pool_funding, check_voi_claim, CertConditioningWitness,
+    CertFill, CertInstrumentBook, CertPathStep, CertPathTrajectory, CertPoolBalance,
+    CertPoolEntry, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };
 use exact::fees::{fill_fee, FeeSchedule};
-use exact::funding::{binary_order_debit, LossRoom, OrderSpec};
+use exact::funding::{binary_order_debit, linear_order_bounds, LossRoom, OrderSpec};
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::payout::Paid;
 use exact::schema::{ParamValue, Side};
 use latent::{Latent, LatentState, Paid as LatentPaid, Payout};
+use proposer::qmath::{reject_reason_name, witness_kind_name, witness_loc_string};
 use proposer::{
     check_tier1_bracket_verdict, compile_semantic_scope, optimal_fragility_order,
     propose_credal_transport, propose_desk_work_voi, q_to_ratio_string,
     rank_candidates_by_growth_rate, solve_tier1_bracket, stated_worlds, BookLevel, Budget,
-    CandidateMove, CredalTransportRequest, DeskWorkVoiRequest, DiscreteLaw, InstrumentBook,
-    PoolBalance, PoolKey, ProposalTier, SemanticClause, SequentialLegSpec, Stated, Tier1Bracket,
+    CandidateMove, CanonicalLegFill, CredalTransportRequest, DeskWorkVoiRequest, DiscreteLaw,
+    InstrumentBook, PoolBalance, PoolKey, PrimalFillPlan, ProposalTier, SemanticClause,
+    SequentialLegSpec, Stated, Tier1Bracket,
 };
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
@@ -160,9 +164,121 @@ fn find_listing_param<'a>(listing: &'a Listing, field: &[u8]) -> Option<&'a Para
         .map(|p| &p.value)
 }
 
+fn param_pos_q(listing: Option<&Listing>, field: &[u8]) -> Option<PosQ> {
+    match listing.and_then(|l| find_listing_param(l, field)) {
+        Some(ParamValue::Scalar {
+            value:
+                Q::Of {
+                    sign: Sign::Pos,
+                    size,
+                },
+        }) => Some(size.clone()),
+        _ => None,
+    }
+}
+
+fn param_nonneg_q(listing: Option<&Listing>, field: &[u8]) -> Option<Q> {
+    match listing.and_then(|l| find_listing_param(l, field)) {
+        Some(ParamValue::Scalar { value }) if !value.is_negative() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn param_flag(listing: Option<&Listing>, field: &[u8]) -> Option<bool> {
+    match listing.and_then(|l| find_listing_param(l, field)) {
+        Some(ParamValue::Flag { value }) => Some(*value),
+        _ => None,
+    }
+}
+
+fn declarative_listing_terms(origin: &str, listing: &Listing) -> Option<VenueTerms> {
+    let fee_rate = param_nonneg_q(Some(listing), b"fee_rate")?;
+    let fee_quantum = match param_pos_q(Some(listing), b"fee_quantum") {
+        Some(q) => q,
+        None => pos_unit_fraction(10_000),
+    };
+    let full_payout = match find_listing_param(listing, b"full_payout")
+        .or_else(|| find_listing_param(listing, b"notional value"))
+    {
+        Some(ParamValue::Scalar { value }) if value.is_positive() => value.clone(),
+        _ => Q::one(),
+    };
+    let least_fill = match param_pos_q(Some(listing), b"least_fill") {
+        Some(q) => q,
+        None => PosQ::one(),
+    };
+    let price_tick = match param_pos_q(Some(listing), b"price_tick") {
+        Some(q) => q,
+        None => pos_unit_fraction(100),
+    };
+    let balance_grid = match param_pos_q(Some(listing), b"balance_grid") {
+        Some(q) => q,
+        None => pos_unit_fraction(10_000),
+    };
+    let flat_ticket_fee = match param_nonneg_q(Some(listing), b"flat_ticket_fee") {
+        Some(q) => q,
+        None => Q::zero(),
+    };
+    let is_binary = !matches!(param_flag(Some(listing), b"is_binary"), Some(false));
+    let taker_fee = match find_listing_param(listing, b"fee_kind") {
+        Some(ParamValue::Quantity { quantity }) => match quantity.id().code() {
+            b"quadratic" => FeeSchedule::Quadratic {
+                rate: fee_rate,
+                rounding: Rounding::Up,
+                quantum: fee_quantum,
+            },
+            b"notional" => FeeSchedule::Notional {
+                rate: fee_rate,
+                rounding: Rounding::Up,
+                quantum: fee_quantum,
+            },
+            b"zero" => FeeSchedule::Zero,
+            _ => FeeSchedule::PerContract {
+                rate: fee_rate,
+                rounding: Rounding::Up,
+                quantum: fee_quantum,
+            },
+        },
+        _ => {
+            if is_binary {
+                FeeSchedule::PerContract {
+                    rate: fee_rate,
+                    rounding: Rounding::Up,
+                    quantum: fee_quantum,
+                }
+            } else {
+                FeeSchedule::Notional {
+                    rate: fee_rate,
+                    rounding: Rounding::Up,
+                    quantum: fee_quantum,
+                }
+            }
+        }
+    };
+    Some(VenueTerms {
+        origin: origin.to_owned(),
+        full_payout,
+        least_fill,
+        price_tick,
+        balance_grid,
+        taker_fee,
+        flat_ticket_fee,
+        is_binary,
+    })
+}
+
 /// Derive exact published venue fee & settlement terms from `(origin, listing)` with zero
-/// silent zero-fee fallbacks. Returns `None` when a venue/contract's terms are not yet known.
+/// silent zero-fee fallbacks and zero closed venue-enum ceiling:
+/// 1. First honors declarative listing parameters for ANY venue (including newly onboarded venues
+///    and multi-product brokerages such as IBKR ForecastEx / CME Event Contracts / OPRA options).
+/// 2. Falls back to observed published venue floor schedules ONLY when a known venue's listing
+///    record omits explicit fee parameters.
 pub fn venue_terms(origin: &str, listing: Option<&Listing>) -> Option<VenueTerms> {
+    if let Some(l) = listing {
+        if let Some(declared) = declarative_listing_terms(origin, l) {
+            return Some(declared);
+        }
+    }
     match origin {
         "kalshi" => {
             let full_payout = match listing.and_then(|l| find_listing_param(l, b"notional value")) {
@@ -206,27 +322,73 @@ pub fn venue_terms(origin: &str, listing: Option<&Listing>) -> Option<VenueTerms
             price_tick: pos_unit_fraction(100),
             balance_grid: pos_unit_fraction(100_000_000),
             taker_fee: FeeSchedule::Notional {
-                rate: q_ratio(6, 1_000),
+                rate: q_ratio(12, 1_000),
                 rounding: Rounding::Up,
                 quantum: pos_unit_fraction(100_000_000),
             },
             flat_ticket_fee: Q::zero(),
             is_binary: false,
         }),
-        "ibkr" => Some(VenueTerms {
-            origin: origin.to_owned(),
-            full_payout: Q::one(),
-            least_fill: PosQ::one(),
-            price_tick: pos_unit_fraction(100),
-            balance_grid: pos_unit_fraction(100),
-            taker_fee: FeeSchedule::PerContract {
-                rate: q_ratio(1, 100),
-                rounding: Rounding::Up,
-                quantum: pos_unit_fraction(10_000),
-            },
-            flat_ticket_fee: Q::zero(),
-            is_binary: true,
-        }),
+        "ibkr" => {
+            // Product-aware IBKR schedule: distinguish CME Event Contracts ($0.02/ct) vs
+            // ForecastEx ($0.01/ct) vs OPRA/listed options ($0.65/ct min $1.00) when listing
+            // metadata identifies the product class; never misprice non-ForecastEx contracts.
+            let has_token = |targets: &[&str]| -> bool {
+                let Some(l) = listing else {
+                    return false;
+                };
+                let code = String::from_utf8_lossy(l.agreement.id().code());
+                code.split(['-', '/', '_', ':'])
+                    .any(|tok| targets.contains(&tok))
+            };
+            if has_token(&["CME", "EC"]) {
+                Some(VenueTerms {
+                    origin: origin.to_owned(),
+                    full_payout: Q::from_u64(100),
+                    least_fill: PosQ::one(),
+                    price_tick: pos_unit_fraction(4),
+                    balance_grid: pos_unit_fraction(100),
+                    taker_fee: FeeSchedule::PerContract {
+                        rate: q_ratio(2, 100),
+                        rounding: Rounding::Up,
+                        quantum: pos_unit_fraction(10_000),
+                    },
+                    flat_ticket_fee: Q::zero(),
+                    is_binary: true,
+                })
+            } else if has_token(&["XSP", "OPRA"]) {
+                Some(VenueTerms {
+                    origin: origin.to_owned(),
+                    full_payout: Q::from_u64(100),
+                    least_fill: PosQ::one(),
+                    price_tick: pos_unit_fraction(100),
+                    balance_grid: pos_unit_fraction(100),
+                    taker_fee: FeeSchedule::MinTicketPerContract {
+                        rate: q_ratio(65, 100),
+                        min_fee: Q::one(),
+                        rounding: Rounding::Up,
+                        quantum: pos_unit_fraction(10_000),
+                    },
+                    flat_ticket_fee: Q::zero(),
+                    is_binary: false,
+                })
+            } else {
+                Some(VenueTerms {
+                    origin: origin.to_owned(),
+                    full_payout: Q::one(),
+                    least_fill: PosQ::one(),
+                    price_tick: pos_unit_fraction(100),
+                    balance_grid: pos_unit_fraction(100),
+                    taker_fee: FeeSchedule::PerContract {
+                        rate: q_ratio(1, 100),
+                        rounding: Rounding::Up,
+                        quantum: pos_unit_fraction(10_000),
+                    },
+                    flat_ticket_fee: Q::zero(),
+                    is_binary: true,
+                })
+            }
+        }
         _ => None,
     }
 }
@@ -363,7 +525,8 @@ pub enum ScopeStatus {
         credal_floor: Option<Q>,
     },
     Refuted {
-        witness_index: usize,
+        kind: WitnessKind,
+        loc: WitnessLoc,
         violation: Q,
     },
     Rejected {
@@ -486,7 +649,9 @@ fn effective_loss_room(view: &View, pool_ctx: &PoolContext, config: &DecideConfi
         if let Some(first_origin) = word.acting.first() {
             match view.check_loss_room(first_origin, &word.bound_asset, &Q::zero()) {
                 Some(LossRoom::Within { remaining }) => return remaining,
-                Some(LossRoom::Exceeded { .. } | LossRoom::Unshown) | None => return Q::zero(),
+                Some(LossRoom::Exceeded { .. } | LossRoom::Invalid { .. }) | None => {
+                    return Q::zero()
+                }
             }
         }
         return Q::zero();
@@ -541,10 +706,7 @@ fn evaluate_scope(
         .iter()
         .map(|l| l.terms.full_payout.clone())
         .collect();
-    let budget = Budget {
-        loss: room.clone(),
-        payout_caps: caps.clone(),
-    };
+    let budget = Budget::new(room.clone(), caps.clone());
 
     let bracket: Tier1Bracket = match solve_tier1_bracket(&books, &scope.world_payoffs, &[], Some(&budget)) {
         Ok(b) => b,
@@ -575,7 +737,8 @@ fn evaluate_scope(
     let checked = match verdict {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
-            witness_index,
+            kind,
+            loc,
             violation,
         } => {
             return ScopeDecision {
@@ -586,7 +749,8 @@ fn evaluate_scope(
                 bracket_lower: bracket.primal.lower_bound,
                 bracket_upper: bracket.dual.upper_bound,
                 status: ScopeStatus::Refuted {
-                    witness_index,
+                    kind,
+                    loc,
                     violation,
                 },
                 elapsed_us: t0.elapsed().as_micros(),
@@ -625,10 +789,17 @@ fn evaluate_scope(
         // Round weights onto each listing's exact `least_fill` grid and re-verify exact floor,
         // partial-fill worst subset, optimal fragility order, segregated pool funding, and --word.
         let mut grid_weights = Vec::with_capacity(n);
+        let mut grid_fills: Vec<CanonicalLegFill> = Vec::new();
         let mut exec_cost = Q::zero();
         let mut decided_legs = Vec::new();
         let mut seq_legs = Vec::new();
-        let mut leg_worst_returns = Vec::new();
+        let mut leg_costs = vec![Q::zero(); n];
+        let mut leg_flat_fees: Vec<Q> = scope
+            .legs
+            .iter()
+            .map(|l| l.terms.flat_ticket_fee.clone())
+            .collect();
+        let mut entry_prices = vec![Q::zero(); n];
         let mut pool_entries: Vec<CertPoolEntry> = Vec::new();
         let mut pool_lockup: BTreeMap<PoolKey, Q> = BTreeMap::new();
         let mut all_pools_known = true;
@@ -643,6 +814,7 @@ fn evaluate_scope(
                     break;
                 };
                 exec_cost = exec_cost.add(&cost);
+                leg_costs[k] = cost.sub(&leg.terms.flat_ticket_fee);
                 let is_buy = w.is_positive();
                 let side = if is_buy { Side::Buy } else { Side::Sell };
                 let qty = w.abs();
@@ -652,7 +824,13 @@ fn evaluate_scope(
                 } else {
                     leg.terms.full_payout.clone()
                 };
-                for &(lvl_idx, _) in &taken {
+                for &(lvl_idx, ref take_qty) in &taken {
+                    grid_fills.push(CanonicalLegFill {
+                        instrument: k,
+                        is_buy,
+                        level_index: lvl_idx,
+                        qty: take_qty.clone(),
+                    });
                     let px = if is_buy {
                         &leg.inst_book.asks[lvl_idx].price
                     } else {
@@ -662,6 +840,7 @@ fn evaluate_scope(
                         worst_px = px.clone();
                     }
                 }
+                entry_prices[k] = worst_px.clone();
                 let order_spec = OrderSpec {
                     side,
                     quantity: qty.clone(),
@@ -669,31 +848,46 @@ fn evaluate_scope(
                     least_fill: leg.terms.least_fill.clone(),
                     price_tick: leg.terms.price_tick.clone(),
                 };
-                let worst_debit = if leg.terms.is_binary {
+                let (worst_debit, worst_loss) = if leg.terms.is_binary {
                     match binary_order_debit(
                         &order_spec,
                         &leg.terms.full_payout,
                         std::slice::from_ref(&leg.terms.taker_fee),
                         &leg.terms.balance_grid,
                     ) {
-                        Opt::Some { value } => value,
+                        Opt::Some { value } => (value.clone(), value),
                         Opt::None => {
                             grid_ok = false;
                             break;
                         }
                     }
                 } else {
-                    cost.abs()
+                    // Non-binary linear/spot/option order: derive exact bounds strictly inside
+                    // `#![no_std]` `exact::funding::linear_order_bounds` (NEVER `cost.abs()`!).
+                    let max_fill_px = if matches!(side, Side::Sell) {
+                        Opt::Some {
+                            value: worst_px.max(&leg.terms.full_payout),
+                        }
+                    } else {
+                        Opt::None
+                    };
+                    match linear_order_bounds(
+                        side,
+                        &qty,
+                        &worst_px,
+                        &max_fill_px,
+                        false,
+                        &Opt::None,
+                        std::slice::from_ref(&leg.terms.taker_fee),
+                        &leg.terms.balance_grid,
+                    ) {
+                        Opt::Some { value } => (value.worst_debit, value.worst_loss),
+                        Opt::None => {
+                            grid_ok = false;
+                            break;
+                        }
+                    }
                 };
-                let worst_loss = worst_debit.clone();
-
-                // Worst standalone return on this leg if it fills while other legs miss.
-                let standalone_worst = if is_buy {
-                    cost.neg()
-                } else {
-                    qty.mul(&leg.terms.full_payout).neg().sub(&cost)
-                };
-                leg_worst_returns.push(standalone_worst);
 
                 // Book-derived unwind cost per unit for fragility ordering: live two-sided
                 // spread when both sides are quoted, 0 on locked/crossed books, or full
@@ -752,6 +946,9 @@ fn evaluate_scope(
                     });
                 }
             }
+            if w.is_zero() {
+                leg_flat_fees[k] = Q::zero();
+            }
             grid_weights.push(w);
         }
 
@@ -769,23 +966,105 @@ fn evaluate_scope(
                 }
             }
             let floor = least_paid.sub(&exec_cost);
-            if floor.is_positive() {
-                let mut worst_any_paid = Q::zero();
-                for k in 0..n {
-                    if grid_weights[k].is_negative() {
-                        worst_any_paid = worst_any_paid.add(&grid_weights[k].mul(&caps[k]));
-                    }
-                }
-                let worst_any_loss = Q::zero().max(&exec_cost.sub(&worst_any_paid));
+            // Independently re-certify the exact post-grid executable plan directly through
+            // `#![no_std]` `exact::certificate::{check_tier1_bracket, check_executable_grid,
+            // check_fills_against_fee_schedules}`!
+            let cert_books: Vec<CertInstrumentBook> =
+                books.iter().map(InstrumentBook::to_cert).collect();
+            let cert_fills: Vec<CertFill> = grid_fills
+                .iter()
+                .map(|f| CertFill {
+                    instrument: f.instrument,
+                    is_buy: f.is_buy,
+                    level_index: f.level_index,
+                    qty: f.qty.clone(),
+                })
+                .collect();
+            let least_fills: Vec<PosQ> =
+                scope.legs.iter().map(|l| l.terms.least_fill.clone()).collect();
+            let price_ticks: Vec<PosQ> =
+                scope.legs.iter().map(|l| l.terms.price_tick.clone()).collect();
+            let schedules_by_leg: Vec<Vec<FeeSchedule>> = scope
+                .legs
+                .iter()
+                .map(|l| vec![l.terms.taker_fee.clone()])
+                .collect();
+            let grid_certified = matches!(
+                check_executable_grid(&cert_books, &cert_fills, &least_fills, &price_ticks),
+                Verdict::Established { .. }
+            );
+            let fees_certified = matches!(
+                check_fills_against_fee_schedules(&cert_books, &cert_fills, &caps, &schedules_by_leg),
+                Verdict::Established { .. }
+            );
+            let post_grid_bracket = Tier1Bracket {
+                primal: PrimalFillPlan {
+                    weights: grid_weights.clone(),
+                    fills: grid_fills,
+                    execution_cost: exec_cost.clone(),
+                    worst_world_payoff: least_paid,
+                    lower_bound: floor.clone(),
+                },
+                dual: bracket.dual.clone(),
+                simplex_pivots: bracket.simplex_pivots,
+            };
+            let post_grid_established = grid_certified
+                && fees_certified
+                && matches!(
+                    check_tier1_bracket_verdict(
+                        &books,
+                        &scope.world_payoffs,
+                        &[],
+                        Some(&budget),
+                        &post_grid_bracket,
+                    ),
+                    Verdict::Established {
+                        checked: post_checked
+                    } if post_checked.certified_surplus
+                );
+            if floor.is_positive() && post_grid_established {
+                let worst_any_loss = budget.risk_of(&books, &post_grid_bracket.primal.fills);
 
-                let partial_fill_worst = if leg_worst_returns.len() >= 2 {
-                    match proper_subset_partial_fill_min(&leg_worst_returns) {
-                        Verdict::Established { checked: pf } => Some(pf),
-                        Verdict::Refuted { .. } | Verdict::Rejected { .. } => None,
-                    }
-                } else {
-                    None
+                // Exact `O(|Gamma| * M)` fractional partial-fill exposure across ALL admissible
+                // worlds & partial fills directly inside `#![no_std]` `exact::certificate`!
+                let partial_fill_worst = match check_partial_fill_exposure(
+                    &scope.world_payoffs,
+                    &grid_weights,
+                    &leg_costs,
+                    &leg_flat_fees,
+                    &Opt::None,
+                ) {
+                    Verdict::Established { checked: pf } => Some(pf),
+                    Verdict::Refuted { .. } | Verdict::Rejected { .. } => None,
                 };
+
+                // Path-wise solvency gate directly through `#![no_std]`
+                // `exact::certificate::check_pathwise_solvency` across all admissible mark states.
+                let init_eq = if pool_ctx.total_usd_headroom.is_positive() {
+                    pool_ctx.total_usd_headroom.clone()
+                } else {
+                    room.clone()
+                };
+                let mark_steps: Vec<CertPathStep> = scope
+                    .world_payoffs
+                    .iter()
+                    .map(|wrow| CertPathStep {
+                        mark_prices: wrow.clone(),
+                        cumulative_funding_and_carry: Q::zero(),
+                        variation_margin_call: Q::zero(),
+                        maintenance_margin_req: Q::zero(),
+                        liquidation_buffer: Q::zero(),
+                    })
+                    .collect();
+                let path_solvent = matches!(
+                    check_pathwise_solvency(
+                        &init_eq,
+                        &grid_weights,
+                        &entry_prices,
+                        &[CertPathTrajectory { steps: mark_steps }],
+                    ),
+                    Verdict::Established { .. }
+                );
 
                 let fragility_order = match optimal_fragility_order(&seq_legs) {
                     Ok((ord, _)) => ord,
@@ -793,6 +1072,7 @@ fn evaluate_scope(
                 };
 
                 let pool_funded = all_pools_known
+                    && path_solvent
                     && matches!(
                         check_pool_funding(&pool_ctx.cert_pools, &pool_entries, &[]),
                         Verdict::Established { .. }
@@ -937,7 +1217,11 @@ fn evaluate_scope(
                             cost.neg(),
                         ];
                         let down_vec = vec![Q::zero(), cost.clone(), cost];
-                        // Conservative wide KL budget rho = 1/4 until live calibration narrows it.
+                        // Never fabricate conditioning coverage before Track E prospective
+                        // calibration establishes it: empty `conditioning_event_worlds` and zero
+                        // `conditioning_mass_floor` fail closed inside `#![no_std]`
+                        // `exact::certificate::check_tier2_credal`.
+                        let cut = view.cut_u64();
                         let req = CredalTransportRequest {
                             anchors: vec![law],
                             kl_budget_rho: q_ratio(1, 4),
@@ -946,35 +1230,17 @@ fn evaluate_scope(
                             downside_vec: down_vec,
                             min_expected: Q::zero(),
                             loss_budget: room.clone(),
-                            conditioning_covered: true,
+                            hard_solvency_cap: room.clone(),
+                            conditioning: CertConditioningWitness {
+                                conditioning_event_worlds: Vec::new(),
+                                conditioning_mass_floor: Q::zero(),
+                                model_training_cut: cut,
+                                issued_cut: cut,
+                                determination_cut: Opt::None,
+                            },
                         };
                         if let Ok(cert) = propose_credal_transport(req) {
-                            let cert_exact = CertTier2Credal {
-                                anchors: cert.anchors.iter().map(|a| a.probs().to_vec()).collect(),
-                                kl_budget_rho: cert.kl_budget_rho,
-                                outward_tv_radius_d: cert.outward_tv_radius_d,
-                                payoff_vec: cert.payoff_vec,
-                                downside_vec: cert.downside_vec,
-                                pay_lo: cert.pay_lo,
-                                pay_hi: cert.pay_hi,
-                                down_lo: cert.down_lo,
-                                down_hi: cert.down_hi,
-                                min_anchor_pay: cert.min_anchor_pay,
-                                max_anchor_down: cert.max_anchor_down,
-                                transported_pay_floor: cert.transported_pay_floor,
-                                transported_downside_ceil: cert.transported_downside_ceil,
-                                conditioning_covered: cert.conditioning_covered,
-                            };
-                            if let Verdict::Established { checked: cc } = check_tier2_credal(
-                                &cert_exact,
-                                &Q::zero(),
-                                room,
-                                &Opt::Some {
-                                    value: room.clone(),
-                                },
-                            ) {
-                                credal_floor = Some(cc.transported_pay_floor);
-                            }
+                            credal_floor = Some(cert.transported_pay_floor);
                         }
                     }
                 }
@@ -1549,13 +1815,18 @@ pub fn format_scope_line(d: &ScopeDecision) -> String {
             )
         }
         ScopeStatus::Refuted {
-            witness_index,
+            kind,
+            loc,
             violation,
         } => format!(
-            "REFUTED witness={witness_index} violation={}",
+            "REFUTED kind={} loc={} violation={}",
+            witness_kind_name(*kind),
+            witness_loc_string(*loc),
             q_to_ratio_string(violation)
         ),
-        ScopeStatus::Rejected { .. } => "REJECTED".to_owned(),
+        ScopeStatus::Rejected { reason } => {
+            format!("REJECTED reason={}", reject_reason_name(*reason))
+        }
     };
     format!(
         "scope={} legs={} worlds={} {} ({}us)",

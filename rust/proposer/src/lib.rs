@@ -47,10 +47,10 @@ pub mod simplex;
 
 pub use bracket::{
     certify_dated_calendar_arb, check_tier1_bracket_verdict, evaluate_fee_expr,
-    model_free_put_strip_es_bound, run_cegis_bracket, solve_tier1_bracket, verify_tier1_bracket,
-    BookLevel, Budget, CanonicalLegFill, CegisOutcome, DatedCalendarWitness, DualWorldMixture,
-    FeeInput, InstrumentBook, ModelFreeEsBound, OrderFeeEnv, PrimalFillPlan, PutStripQuote,
-    Tier1Bracket,
+    model_free_put_strip_es_bound, run_cegis_bracket, solve_tier1_bracket,
+    verify_fills_fee_schedules, verify_fills_grid, verify_tier1_bracket, BookLevel, Budget,
+    CanonicalLegFill, CegisOutcome, DatedCalendarWitness, DualWorldMixture, FeeInput,
+    InstrumentBook, ModelFreeEsBound, OrderFeeEnv, PrimalFillPlan, PutStripQuote, Tier1Bracket,
 };
 pub use credal::{
     censoring_brier_bracket, evaluate_inventory_next_actions, evalue_alarm_bound,
@@ -60,12 +60,13 @@ pub use credal::{
 };
 pub use execution::{
     adaptive_recourse_value, build_and_verify_funding_witness, directional_ladder_margin,
-    exact_proper_subset_min, joint_cash_inventory_min_pnl, mutually_exclusive_short_margin,
-    optimal_fragility_order, plan_originating_event_capacity, plan_self_financing_tranches,
-    verify_disjoint_rfq_exit_partition, verify_funding_witness, verify_phase2_prefix_release,
-    AsyncLegFundingSpec, EscrowTransfer, FundingSpec, FundingWitness, OriginatingEventCapacityPlan,
-    OriginatingEventSpec, PendingOrderInterval, PoolBalance, PoolKey, SequentialLegSpec,
-    TreasuryState,
+    joint_cash_inventory_min_pnl, mutually_exclusive_short_margin, optimal_fragility_order,
+    plan_originating_event_capacity, plan_self_financing_tranches, verify_clearing_margin,
+    verify_disjoint_rfq_exit_partition, verify_funding_witness, verify_multi_numeraire_funding,
+    verify_partial_fill_exposure, verify_pathwise_solvency, verify_phase2_prefix_release,
+    verify_sequential_prefix_exposure, AsyncLegFundingSpec, EscrowStatus, EscrowTransfer,
+    FundingSpec, FundingWitness, OriginatingEventCapacityPlan, OriginatingEventSpec,
+    PendingOrderInterval, PoolBalance, PoolKey, SequentialLegSpec, TreasuryState,
 };
 pub use growth::{
     allocate_across_pools, clears_davis_norman_transfer_wedge, counterfactual_pool_shadow_price,

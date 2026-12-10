@@ -90,15 +90,19 @@ def check_item_requirements(
     unmet: list[str] = []
 
     if item_id == "C2":
-        desk_toml = tomllib.loads((root / "rust" / "desk" / "Cargo.toml").read_text())
-        deps = desk_toml.get("dependencies", {})
-        if "proposer" not in deps:
-            unmet.append("rust/desk/Cargo.toml missing `proposer` dependency")
-        if "judge" not in deps:
-            unmet.append("rust/desk/Cargo.toml missing `judge` dependency")
-        reading_dep = deps.get("reading")
-        if not isinstance(reading_dep, dict) or reading_dep.get("default-features") is False:
-            unmet.append("rust/desk/Cargo.toml disables `reading` default features (encoder off)")
+        desk_toml_path = root / "rust" / "desk" / "Cargo.toml"
+        if not desk_toml_path.is_file():
+            unmet.append("missing rust/desk/Cargo.toml")
+        else:
+            desk_toml = tomllib.loads(desk_toml_path.read_text())
+            deps = desk_toml.get("dependencies", {})
+            if "proposer" not in deps:
+                unmet.append("rust/desk/Cargo.toml missing `proposer` dependency")
+            if "judge" not in deps:
+                unmet.append("rust/desk/Cargo.toml missing `judge` dependency")
+            reading_dep = deps.get("reading")
+            if not isinstance(reading_dep, dict) or reading_dep.get("default-features") is False:
+                unmet.append("rust/desk/Cargo.toml disables `reading` default features (encoder off)")
 
     if item_id == "C3":
         receipt_path = root / "data" / "live_launch_receipt.json"
@@ -277,18 +281,30 @@ def test_negative_control_rejects_splitting_track_item() -> None:
     assert any("list/order drifted" in v for v in violations), f"expected split refusal, got {violations}"
 
 
-def test_negative_control_rejects_premature_checkoff_on_every_open_item() -> None:
+def test_negative_control_rejects_premature_checkoff_on_every_open_item(tmp_path: Path) -> None:
     acc_bytes = ACCEPTANCE_PATH.read_bytes()
     base = ROADMAP_PATH.read_text()
     lock_bytes = LOCK_PATH.read_bytes()
+    # 1. Against a clean root lacking executable acceptance tests, EVERY item must be refused.
     for item_id in TRACK_ITEM_IDS:
+        tampered = base.replace(f"- [ ] **{item_id}.", f"- [x] **{item_id}.", 1)
+        violations = verify_acceptance_and_roadmap_lock(
+            acc_bytes, tampered, lock_bytes, tmp_path, execute_tests=False
+        )
+        assert any(
+            f"item {item_id} marked [x] while acceptance unmet" in v for v in violations
+        ), f"expected empty-root premature checkoff refusal for {item_id}, got {violations}"
+    # 2. Against the live repo, every still-unimplemented item lacking suites must also be refused.
+    for item_id in TRACK_ITEM_IDS:
+        if item_id == "C1":
+            continue
         token = f"- [ ] **{item_id}."
-        checked_token = f"- [x] **{item_id}."
-        assert token in base
-        tampered = base.replace(token, checked_token, 1)
+        if token not in base:
+            continue
+        tampered = base.replace(token, f"- [x] **{item_id}.", 1)
         violations = verify_acceptance_and_roadmap_lock(
             acc_bytes, tampered, lock_bytes, REPO_ROOT, execute_tests=False
         )
         assert any(
             f"item {item_id} marked [x] while acceptance unmet" in v for v in violations
-        ), f"expected premature checkoff refusal for {item_id}, got {violations}"
+        ), f"expected live-repo premature checkoff refusal for {item_id}, got {violations}"

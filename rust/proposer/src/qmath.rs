@@ -4,133 +4,154 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use exact::certificate::{RejectReason, Verdict};
+use exact::certificate::{RejectReason, Verdict, WitnessKind, WitnessLoc};
 use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 
-/// Map a `#![no_std]` `exact::certificate::Verdict<T>` into `Result<T, ProposerError>` without
-/// wildcards or loss of failure identity.
+pub fn witness_kind_name(kind: WitnessKind) -> &'static str {
+    match kind {
+        WitnessKind::WorldPayoff => "WorldPayoff",
+        WitnessKind::RightTailRay => "RightTailRay",
+        WitnessKind::LeftTailRay => "LeftTailRay",
+        WitnessKind::PayoutCap => "PayoutCap",
+        WitnessKind::PayoutFloor => "PayoutFloor",
+        WitnessKind::BudgetExceeded => "BudgetExceeded",
+        WitnessKind::GridQty => "GridQty",
+        WitnessKind::GridPrice => "GridPrice",
+        WitnessKind::FeeUnderstated => "FeeUnderstated",
+        WitnessKind::PathStep => "PathStep",
+        WitnessKind::PartialFillExposure => "PartialFillExposure",
+        WitnessKind::PoolShortfall => "PoolShortfall",
+        WitnessKind::DownsideUncoupled => "DownsideUncoupled",
+        WitnessKind::HardSolvencyWorld => "HardSolvencyWorld",
+        WitnessKind::ConditioningSupport => "ConditioningSupport",
+        WitnessKind::AnchorPayoff => "AnchorPayoff",
+        WitnessKind::AnchorDownside => "AnchorDownside",
+        WitnessKind::GrowMartingale => "GrowMartingale",
+        WitnessKind::GrowNegativeWealth => "GrowNegativeWealth",
+        WitnessKind::LpPrimalNegative => "LpPrimalNegative",
+        WitnessKind::LpPrimalEquality => "LpPrimalEquality",
+        WitnessKind::LpDualInfeasible => "LpDualInfeasible",
+        WitnessKind::LpDualityGap => "LpDualityGap",
+        WitnessKind::LpFarkasDual => "LpFarkasDual",
+        WitnessKind::LpFarkasObjective => "LpFarkasObjective",
+        WitnessKind::LpUnboundedPointNegative => "LpUnboundedPointNegative",
+        WitnessKind::LpUnboundedPointEquality => "LpUnboundedPointEquality",
+        WitnessKind::LpUnboundedRayNegative => "LpUnboundedRayNegative",
+        WitnessKind::LpUnboundedRayEquality => "LpUnboundedRayEquality",
+        WitnessKind::LpUnboundedObjective => "LpUnboundedObjective",
+    }
+}
+
+pub fn witness_loc_string(loc: WitnessLoc) -> String {
+    match loc {
+        WitnessLoc::Index { index } => format!("#{index}"),
+        WitnessLoc::Pair { primary, secondary } => format!("({primary}, {secondary})"),
+        WitnessLoc::Pool { pool_id } => format!("pool:{pool_id}"),
+    }
+}
+
+pub fn reject_reason_name(reason: RejectReason) -> &'static str {
+    match reason {
+        RejectReason::EmptyWorldSet => "EmptyWorldSet",
+        RejectReason::EmptyInput => "EmptyInput",
+        RejectReason::DimensionMismatch => "DimensionMismatch",
+        RejectReason::InvalidIndex => "InvalidIndex",
+        RejectReason::NegativeQuantity => "NegativeQuantity",
+        RejectReason::NonPositiveWeight => "NonPositiveWeight",
+        RejectReason::DepthExceeded => "DepthExceeded",
+        RejectReason::WeightMismatch => "WeightMismatch",
+        RejectReason::CostMismatch => "CostMismatch",
+        RejectReason::LowerBoundMismatch => "LowerBoundMismatch",
+        RejectReason::DualWeightSumInvalid => "DualWeightSumInvalid",
+        RejectReason::ShadowPriceMismatch => "ShadowPriceMismatch",
+        RejectReason::BudgetMultiplierInvalid => "BudgetMultiplierInvalid",
+        RejectReason::UpperBoundMismatch => "UpperBoundMismatch",
+        RejectReason::WeakDualityViolated => "WeakDualityViolated",
+        RejectReason::KnotsNotOrdered => "KnotsNotOrdered",
+        RejectReason::InvalidBasis => "InvalidBasis",
+        RejectReason::ConditioningUncovered => "ConditioningUncovered",
+        RejectReason::ConditioningCausalLeak => "ConditioningCausalLeak",
+        RejectReason::InvalidProbabilityLaw => "InvalidProbabilityLaw",
+        RejectReason::OutwardPinskerViolated => "OutwardPinskerViolated",
+        RejectReason::PayoffRangeViolated => "PayoffRangeViolated",
+        RejectReason::DownsideRangeViolated => "DownsideRangeViolated",
+        RejectReason::TransportedBoundMismatch => "TransportedBoundMismatch",
+        RejectReason::ExpectedFloorBelowTarget => "ExpectedFloorBelowTarget",
+        RejectReason::DownsideExceedsBudget => "DownsideExceedsBudget",
+        RejectReason::PayoffWorldMismatch => "PayoffWorldMismatch",
+        RejectReason::InvalidGrowAlpha => "InvalidGrowAlpha",
+        RejectReason::GrowWealthMismatch => "GrowWealthMismatch",
+        RejectReason::DuplicatePool => "DuplicatePool",
+        RejectReason::DuplicateAsset => "DuplicateAsset",
+        RejectReason::InvalidHaircut => "InvalidHaircut",
+        RejectReason::InvalidFxBounds => "InvalidFxBounds",
+        RejectReason::PoolMissing => "PoolMissing",
+        RejectReason::CancelIncreasesExposure => "CancelIncreasesExposure",
+        RejectReason::InvalidClearingRule => "InvalidClearingRule",
+        RejectReason::SameTransferPool => "SameTransferPool",
+        RejectReason::NonPositiveTransfer => "NonPositiveTransfer",
+        RejectReason::MigrationUnavailable => "MigrationUnavailable",
+        RejectReason::EquityFloorViolated => "EquityFloorViolated",
+        RejectReason::InvalidEscrowTransition => "InvalidEscrowTransition",
+        RejectReason::ConservationViolated => "ConservationViolated",
+        RejectReason::VoiExceedsGap => "VoiExceedsGap",
+        RejectReason::VoiNotExceedingCost => "VoiNotExceedingCost",
+        RejectReason::InvalidFeeSchedule => "InvalidFeeSchedule",
+    }
+}
+
+/// Map a `#![no_std]` `exact::certificate::Verdict<T>` into `Result<T, ProposerError>` losslessly,
+/// preserving exact `WitnessKind`, non-colliding `WitnessLoc`, `violation`, and `RejectReason`.
 pub fn verdict_to_result<T>(v: Verdict<T>) -> Result<T, ProposerError> {
     match v {
         Verdict::Established { checked } => Ok(checked),
         Verdict::Refuted {
-            witness_index,
+            kind,
+            loc,
             violation,
-        } => Err(ProposerError::VerificationFailed(format!(
-            "refuted by witness #{witness_index} (violation={})",
-            q_to_ratio_string(&violation)
-        ))),
-        Verdict::Rejected { reason } => match reason {
-            RejectReason::EmptyWorldSet => Err(ProposerError::EmptyWorldSet),
-            RejectReason::DimensionMismatch => Err(ProposerError::DimensionMismatch {
-                expected: 0,
-                actual: 0,
-            }),
-            RejectReason::EmptyInput => Err(ProposerError::InvalidInput("empty input".to_owned())),
-            RejectReason::InvalidIndex => Err(ProposerError::VerificationFailed(
-                "index out of bounds".to_owned(),
-            )),
-            RejectReason::NegativeQuantity => Err(ProposerError::InvalidInput(
-                "negative quantity".to_owned(),
-            )),
-            RejectReason::NonPositiveWeight => Err(ProposerError::VerificationFailed(
-                "non-positive dual weight".to_owned(),
-            )),
-            RejectReason::DepthExceeded => Err(ProposerError::VerificationFailed(
-                "resting depth or inventory exceeded".to_owned(),
-            )),
-            RejectReason::WeightMismatch => Err(ProposerError::VerificationFailed(
-                "fills do not sum to declared weights".to_owned(),
-            )),
-            RejectReason::CostMismatch => Err(ProposerError::VerificationFailed(
-                "declared execution cost disagrees with fills".to_owned(),
-            )),
-            RejectReason::LowerBoundMismatch => Err(ProposerError::VerificationFailed(
-                "lower_bound != worst_world_payoff - execution_cost".to_owned(),
-            )),
-            RejectReason::DualWeightSumInvalid => Err(ProposerError::VerificationFailed(
-                "dual world-mixture weights do not sum to 1".to_owned(),
-            )),
-            RejectReason::ShadowPriceMismatch => Err(ProposerError::VerificationFailed(
-                "dual shadow_prices does not match mixture over worlds and tail rays".to_owned(),
-            )),
-            RejectReason::BudgetMultiplierInvalid => Err(ProposerError::VerificationFailed(
-                "invalid budget multiplier".to_owned(),
-            )),
-            RejectReason::BudgetExceeded => Err(ProposerError::VerificationFailed(
-                "fills can lose more than budget".to_owned(),
-            )),
-            RejectReason::UpperBoundMismatch => Err(ProposerError::VerificationFailed(
-                "dual upper_bound disagrees with conjugate sum".to_owned(),
-            )),
-            RejectReason::WeakDualityViolated => Err(ProposerError::VerificationFailed(
-                "weak duality violated: L > U".to_owned(),
-            )),
-            RejectReason::KnotsNotOrdered => Err(ProposerError::InvalidInput(
-                "piecewise knots must start at 0 and strictly increase".to_owned(),
-            )),
-            RejectReason::ConditioningUncovered => Err(ProposerError::VerificationFailed(
-                "target conditioning regime is not covered by calibrated law".to_owned(),
-            )),
-            RejectReason::InvalidProbabilityLaw => Err(ProposerError::VerificationFailed(
-                "invalid discrete probability law".to_owned(),
-            )),
-            RejectReason::OutwardPinskerViolated => Err(ProposerError::VerificationFailed(
-                "outward Pinsker check failed: rho > 2 * d^2".to_owned(),
-            )),
-            RejectReason::PayoffRangeViolated => Err(ProposerError::VerificationFailed(
-                "payoff vector outside [pay_lo, pay_hi]".to_owned(),
-            )),
-            RejectReason::DownsideRangeViolated => Err(ProposerError::VerificationFailed(
-                "downside vector outside [down_lo, down_hi]".to_owned(),
-            )),
-            RejectReason::TransportedBoundMismatch => Err(ProposerError::VerificationFailed(
-                "KR-shifted floor/downside mismatch".to_owned(),
-            )),
-            RejectReason::ExpectedFloorBelowTarget => Err(ProposerError::VerificationFailed(
-                "KR transported payoff floor below min_expected".to_owned(),
-            )),
-            RejectReason::DownsideExceedsBudget => Err(ProposerError::VerificationFailed(
-                "KR transported downside exceeds loss_budget".to_owned(),
-            )),
-            RejectReason::DuplicatePool => Err(ProposerError::InvalidInput(
-                "duplicate pool in PoolBalance slice".to_owned(),
-            )),
-            RejectReason::PoolShortfall => Err(ProposerError::VerificationFailed(
-                "segregated pool headroom insufficient".to_owned(),
-            )),
-            RejectReason::PoolMissing => Err(ProposerError::VerificationFailed(
-                "required pool absent from authenticated balances".to_owned(),
-            )),
-            RejectReason::SameTransferPool => Err(ProposerError::InvalidInput(
-                "transfer requires distinct pools".to_owned(),
-            )),
-            RejectReason::NonPositiveTransfer => Err(ProposerError::InvalidInput(
-                "transfer amount must be positive".to_owned(),
-            )),
-            RejectReason::MigrationUnavailable => Err(ProposerError::VerificationFailed(
-                "anti-Martingale gate: transfer exceeds provenance-matched mig_avail".to_owned(),
-            )),
-            RejectReason::EquityFloorViolated => Err(ProposerError::VerificationFailed(
-                "transfer fee breaches total credal equity floor".to_owned(),
-            )),
-            RejectReason::VoiExceedsGap => Err(ProposerError::VerificationFailed(
-                "claimed VoI exceeds bracket gap U - L".to_owned(),
-            )),
-            RejectReason::TooFewLegs => Err(ProposerError::InvalidInput(
-                "proper subset partial-fill min requires at least 2 legs".to_owned(),
-            )),
-        },
+        } => Err(ProposerError::Refuted {
+            kind,
+            loc,
+            violation,
+        }),
+        Verdict::Rejected { reason } => {
+            if matches!(reason, RejectReason::EmptyWorldSet) {
+                Err(ProposerError::EmptyWorldSet)
+            } else if matches!(reason, RejectReason::DimensionMismatch) {
+                Err(ProposerError::DimensionMismatch {
+                    expected: 0,
+                    actual: 0,
+                })
+            } else {
+                Err(ProposerError::Rejected(reason))
+            }
+        }
     }
 }
 
 /// Explicit failure reasons inside `proposer` (positive, total, zero silent defaults).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProposerError {
     ZeroDivisor,
     EmptyWorldSet,
     InvalidInput(String),
-    DimensionMismatch { expected: usize, actual: usize },
+    DimensionMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    Refuted {
+        kind: WitnessKind,
+        loc: WitnessLoc,
+        violation: Q,
+    },
+    Rejected(RejectReason),
     VerificationFailed(String),
+}
+
+impl fmt::Debug for ProposerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
 }
 
 impl fmt::Display for ProposerError {
@@ -141,6 +162,20 @@ impl fmt::Display for ProposerError {
             ProposerError::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             ProposerError::DimensionMismatch { expected, actual } => {
                 write!(f, "dimension mismatch: expected {expected}, got {actual}")
+            }
+            ProposerError::Refuted {
+                kind,
+                loc,
+                violation,
+            } => write!(
+                f,
+                "kernel refuted ({} {}, violation={})",
+                witness_kind_name(*kind),
+                witness_loc_string(*loc),
+                q_to_ratio_string(violation)
+            ),
+            ProposerError::Rejected(reason) => {
+                write!(f, "kernel rejected ({})", reject_reason_name(*reason))
             }
             ProposerError::VerificationFailed(msg) => {
                 write!(f, "witness verification failed: {msg}")
@@ -316,9 +351,11 @@ pub fn mag_isqrt_floor(n: &Mag) -> Mag {
     let mut x = mag_pow2(init_exp);
     let two = pos_mag_two();
     loop {
+        // Invariant: for `n >= 2`, Newton iterates `x_k >= isqrt_floor(n) >= 1`, so `x` is
+        // strictly positive (`PosMag::from_mag` is total here).
         let pos_x = match PosMag::from_mag(x.clone()) {
             Some(p) => p,
-            None => return Mag::zero(),
+            None => unreachable!("Newton iterate for n >= 2 is strictly positive"),
         };
         let q = n.div_rem(&pos_x).quot;
         let next = x.add(&q).div_rem(&two).quot;
@@ -448,15 +485,20 @@ pub fn q_pow_u64(base: &Q, mut exp: u64) -> Q {
 /// Because `|t| < 1`, the tail satisfies
 /// `|ln(u) - S_K(t)| <= 2 * |t|^{2K+1} / ((2K+1) * (1 - t^2))`,
 /// proving `lo <= ln(u) <= hi` with zero floating-point arithmetic.
-fn ln_bracket_reduced(u: &Q, terms: u64) -> (Q, Q) {
-    if *u == Q::one() {
+fn ln_bracket_reduced(u: &PosQ, terms: u64) -> (Q, Q) {
+    let u_q = u.to_q();
+    if u_q == Q::one() {
         return (Q::zero(), Q::zero());
     }
-    let num = u.sub(&Q::one());
-    let den = u.add(&Q::one());
-    let den_pos = match q_pos_from_q(&den) {
-        Ok(p) => p,
-        Err(_e) => return (Q::zero(), Q::zero()),
+    // Since `u > 0`, `den = u + 1 > 1 > 0` and `1 - t^2 = 4u / (u + 1)^2 > 0` identically.
+    let num = u_q.sub(&Q::one());
+    let den_q = u_q.add(&Q::one());
+    let den_pos = match den_q {
+        Q::Of {
+            sign: Sign::Pos,
+            size,
+        } => size,
+        Q::Zero | Q::Of { sign: Sign::Neg, .. } => unreachable!("PosQ + 1 is strictly positive"),
     };
     let t = num.over(Sign::Pos, &den_pos);
     let t_sq = t.mul(&t);
@@ -478,10 +520,16 @@ fn ln_bracket_reduced(u: &Q, terms: u64) -> (Q, Q) {
     let one_minus_t_sq = Q::one().sub(&t_sq);
     let rem_denom = next_odd.to_q().mul(&one_minus_t_sq);
     let abs_pow = pow.abs();
-    let rem = match q_pos_from_q(&rem_denom) {
-        Ok(rd_pos) => two.mul(&abs_pow).over(Sign::Pos, &rd_pos),
-        Err(_e) => Q::zero(),
+    let rd_pos = match rem_denom {
+        Q::Of {
+            sign: Sign::Pos,
+            size,
+        } => size,
+        Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+            unreachable!("(2K+1)*(1 - t^2) is strictly positive for u > 0")
+        }
     };
+    let rem = two.mul(&abs_pow).over(Sign::Pos, &rd_pos);
     if t.is_negative() {
         (approx.sub(&rem), approx)
     } else {
@@ -494,20 +542,20 @@ fn ln_bracket_reduced(u: &Q, terms: u64) -> (Q, Q) {
 /// to `bracket(ln m)`. Guarantees `ln_lo <= ln(u) <= ln_hi` for EVERY positive rational `u`!
 pub fn q_ln_bracket(u: &PosQ, terms: u64) -> (Q, Q) {
     let k = if terms == 0 { 1 } else { terms };
-    let two = Q::from_u64(2);
     let two_pos = PosQ::whole(pos_mag_two());
     let three_pos = PosQ::whole(PosMag::after(&Mag::from_u64(2)));
     let lo_band = Q::from_u64(2).over(Sign::Pos, &three_pos); // 2/3
     let hi_band = Q::from_u64(4).over(Sign::Pos, &three_pos); // 4/3
 
-    let mut m = u.to_q();
+    let mut m = u.clone();
     let mut exp_two: i64 = 0;
-    while q_gt(&m, &hi_band) {
-        m = m.over(Sign::Pos, &two_pos);
+    let half_pos = two_pos.reciprocal();
+    while q_gt(&m.to_q(), &hi_band) {
+        m = m.times(&half_pos);
         exp_two += 1;
     }
-    while q_lt(&m, &lo_band) {
-        m = m.mul(&two);
+    while q_lt(&m.to_q(), &lo_band) {
+        m = m.times(&two_pos);
         exp_two -= 1;
     }
 
@@ -515,7 +563,7 @@ pub fn q_ln_bracket(u: &PosQ, terms: u64) -> (Q, Q) {
     if exp_two == 0 {
         return (m_lo, m_hi);
     }
-    let (ln2_lo, ln2_hi) = ln_bracket_reduced(&two, k + 2);
+    let (ln2_lo, ln2_hi) = ln_bracket_reduced(&two_pos, k + 2);
     let e_q = q_from_i64(exp_two);
     if exp_two > 0 {
         (m_lo.add(&e_q.mul(&ln2_lo)), m_hi.add(&e_q.mul(&ln2_hi)))

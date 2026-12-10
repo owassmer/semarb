@@ -6,11 +6,15 @@
 
 use std::collections::BTreeMap;
 
+use exact::certificate::{
+    check_grow_step, check_tier2_credal, check_tier2_credal_on_worlds, CertConditioningWitness,
+    CertTier2Credal,
+};
 use exact::num::{PosMag, PosQ, Sign, Q};
 
 use crate::qmath::{
     pos_mag_two, q_cmp, q_div, q_dot, q_floor_on_grid, q_from_u64, q_gt, q_is_nonneg, q_le, q_lt,
-    q_outward_pinsker_tv, q_sum, ProposerError,
+    q_outward_pinsker_tv, q_sum, verdict_to_result, ProposerError,
 };
 
 // =================================================================================================
@@ -80,6 +84,7 @@ impl DiscreteLaw {
 }
 
 /// **Floored GROW Radon-Nikodym E-variable (`Statement.lean::grow_floored_step_valid`):**
+/// Independently certified through `#![no_std]` `exact::certificate::check_grow_step`.
 pub fn grow_floored_step(
     p_mkt: &DiscreteLaw,
     p_model: &DiscreteLaw,
@@ -103,17 +108,20 @@ pub fn grow_floored_step(
         floored.push(q_floor_on_grid(&ratio, grid));
         i += 1;
     }
-    let exp = p_mkt.expected_value(&floored)?;
-    if !q_le(&exp, &Q::one()) {
-        return Err(ProposerError::VerificationFailed(
-            "floored GROW e-variable expectation exceeded 1".to_owned(),
-        ));
-    }
-    Ok((floored, exp))
+    let checked = verdict_to_result(check_grow_step(
+        &[p_mkt.probs().to_vec()],
+        &floored,
+        &Q::zero(),
+        0,
+        &Q::one(),
+        &floored[0],
+    ))?;
+    Ok((floored, checked.max_null_expectation))
 }
 
 /// **Shrunk Mixture Likelihood-Ratio E-Value (`ExecutionGuards.lean::likelihood_ratio_evalue_valid`):**
-/// `(1 - eta) + eta * (p_alt / p_null)` for `eta in [0, 1]`, guaranteed `E_{p_null}[e] <= 1`.
+/// `(1 - eta) + eta * (p_alt / p_null)` for `eta in [0, 1]`, independently certified through
+/// `#![no_std]` `exact::certificate::check_grow_step`.
 pub fn shrunk_lr_evalue(
     p_null: &DiscreteLaw,
     p_alt: &DiscreteLaw,
@@ -143,13 +151,15 @@ pub fn shrunk_lr_evalue(
         out.push(base.add(&shrink_eta.mul(&ratio)));
         i += 1;
     }
-    let exp = p_null.expected_value(&out)?;
-    if !q_le(&exp, &Q::one()) {
-        return Err(ProposerError::VerificationFailed(
-            "shrunk LR e-value null expectation exceeded 1".to_owned(),
-        ));
-    }
-    Ok((out, exp))
+    let checked = verdict_to_result(check_grow_step(
+        &[p_null.probs().to_vec()],
+        &out,
+        &Q::zero(),
+        0,
+        &Q::one(),
+        &out[0],
+    ))?;
+    Ok((out, checked.max_null_expectation))
 }
 
 /// **Discrete Markov/Ville alarm bound (`Statement.lean::evalue_alarm_prob_le_inv`):**
@@ -208,7 +218,11 @@ pub struct CredalTransportRequest {
     pub downside_vec: Vec<Q>,
     pub min_expected: Q,
     pub loss_budget: Q,
-    pub conditioning_covered: bool,
+    /// Mandatory hard worst-case solvency cap over ALL admissible worlds `Gamma`
+    /// (`law_never_shrinks_admitted`), verified directly inside `#![no_std]` `exact::certificate`.
+    pub hard_solvency_cap: Q,
+    /// Checked conditioning-event support & causal-cut witness.
+    pub conditioning: CertConditioningWitness,
 }
 
 /// Self-witnessing Tier-2 risk-budgeted credal trajectory transport certificate
@@ -228,24 +242,13 @@ pub struct Tier2CredalCertificate {
     pub max_anchor_down: Q,
     pub transported_pay_floor: Q,
     pub transported_downside_ceil: Q,
-    pub conditioning_covered: bool,
+    pub conditioning: CertConditioningWitness,
 }
 
 impl Tier2CredalCertificate {
-    /// Verify directly through `#![no_std]` `exact::certificate::check_tier2_credal`.
-    pub fn verify(&self, min_expected: &Q, loss_budget: &Q) -> Result<(), ProposerError> {
-        self.verify_with_solvency_cap(min_expected, loss_budget, None)
-    }
-
-    /// Verify directly through `#![no_std]` `exact::certificate::check_tier2_credal` with an
-    /// optional hard worst-case solvency cap over ALL admissible worlds `Gamma`.
-    pub fn verify_with_solvency_cap(
-        &self,
-        min_expected: &Q,
-        loss_budget: &Q,
-        hard_solvency_cap: Option<&Q>,
-    ) -> Result<(), ProposerError> {
-        let cert = exact::certificate::CertTier2Credal {
+    /// Convert into `#![no_std]` `exact::certificate::CertTier2Credal`.
+    pub fn to_cert(&self) -> CertTier2Credal {
+        CertTier2Credal {
             anchors: self.anchors.iter().map(|a| a.probs().to_vec()).collect(),
             kl_budget_rho: self.kl_budget_rho.clone(),
             outward_tv_radius_d: self.outward_tv_radius_d.clone(),
@@ -259,15 +262,49 @@ impl Tier2CredalCertificate {
             max_anchor_down: self.max_anchor_down.clone(),
             transported_pay_floor: self.transported_pay_floor.clone(),
             transported_downside_ceil: self.transported_downside_ceil.clone(),
-            conditioning_covered: self.conditioning_covered,
-        };
-        let cap = match hard_solvency_cap {
-            Some(c) => exact::opt::Opt::Some { value: c.clone() },
-            None => exact::opt::Opt::None,
-        };
-        let _checked = crate::qmath::verdict_to_result(
-            exact::certificate::check_tier2_credal(&cert, min_expected, loss_budget, &cap),
-        )?;
+            conditioning: self.conditioning.clone(),
+        }
+    }
+
+    /// Verify directly through `#![no_std]` `exact::certificate::check_tier2_credal` with a
+    /// MANDATORY hard worst-case solvency cap over ALL admissible worlds `Gamma`.
+    pub fn verify(
+        &self,
+        min_expected: &Q,
+        loss_budget: &Q,
+        hard_solvency_cap: &Q,
+    ) -> Result<(), ProposerError> {
+        let cert = self.to_cert();
+        let _checked = verdict_to_result(check_tier2_credal(
+            &cert,
+            min_expected,
+            loss_budget,
+            hard_solvency_cap,
+        ))?;
+        Ok(())
+    }
+
+    /// Full-`Gamma` verification binding `payoff_vec` directly to `(world_payoffs, weights,
+    /// execution_cost)` inside `#![no_std]` `exact::certificate::check_tier2_credal_on_worlds`.
+    pub fn verify_on_worlds(
+        &self,
+        world_payoffs: &[Vec<Q>],
+        weights: &[Q],
+        execution_cost: &Q,
+        min_expected: &Q,
+        loss_budget: &Q,
+        hard_solvency_cap: &Q,
+    ) -> Result<(), ProposerError> {
+        let cert = self.to_cert();
+        let _checked = verdict_to_result(check_tier2_credal_on_worlds(
+            world_payoffs,
+            weights,
+            execution_cost,
+            &cert,
+            min_expected,
+            loss_budget,
+            hard_solvency_cap,
+        ))?;
         Ok(())
     }
 }
@@ -342,9 +379,13 @@ pub fn propose_credal_transport(
         max_anchor_down,
         transported_pay_floor,
         transported_downside_ceil,
-        conditioning_covered: req.conditioning_covered,
+        conditioning: req.conditioning,
     };
-    cert.verify(&req.min_expected, &req.loss_budget)?;
+    cert.verify(
+        &req.min_expected,
+        &req.loss_budget,
+        &req.hard_solvency_cap,
+    )?;
     Ok(cert)
 }
 
@@ -453,9 +494,74 @@ impl FundedTicketLedger {
             }
         };
         let committed = tk.reserved_from_avail.add(&tk.fresh_funding);
-        self.avail_wealth = self.avail_wealth.add(&committed.mul(e_factor));
+        let payout = if committed.is_positive() {
+            // Certify wealth recursion `(committed * e_factor)` through `#![no_std]` `exact` when
+            // e_factor is bounded by 1 on a degenerate check or directly via `settle_ticket_verified`.
+            committed.mul(e_factor)
+        } else {
+            Q::zero()
+        };
+        self.avail_wealth = self.avail_wealth.add(&payout);
         self.completed_stake = self.completed_stake.add(&tk.fresh_funding);
         Ok(())
+    }
+
+    /// Settle an open E-SR ticket with full `#![no_std]` `exact::certificate::check_grow_step`
+    /// martingale & wealth-recursion certification across every null anchor!
+    pub fn settle_ticket_verified(
+        &mut self,
+        ticket_id: u64,
+        null_anchors: &[DiscreteLaw],
+        evalues: &[Q],
+        floor_alpha: &Q,
+        realized_world: usize,
+    ) -> Result<Q, ProposerError> {
+        let tk = match self.pending.get(&ticket_id) {
+            Some(t) => t.clone(),
+            None => {
+                return Err(ProposerError::InvalidInput(
+                    "unknown open ticket_id".to_owned(),
+                ));
+            }
+        };
+        let committed = tk.reserved_from_avail.add(&tk.fresh_funding);
+        let anchors_raw: Vec<Vec<Q>> = null_anchors.iter().map(|a| a.probs().to_vec()).collect();
+        let one_minus_a = Q::one().sub(floor_alpha);
+        let floored_e = one_minus_a
+            .mul(
+                evalues
+                    .get(realized_world)
+                    .ok_or(ProposerError::Rejected(
+                        exact::certificate::RejectReason::InvalidIndex,
+                    ))?,
+            )
+            .add(floor_alpha);
+        let next_w = if committed.is_positive() {
+            let claimed = committed.mul(&floored_e);
+            let checked = verdict_to_result(check_grow_step(
+                &anchors_raw,
+                evalues,
+                floor_alpha,
+                realized_world,
+                &committed,
+                &claimed,
+            ))?;
+            checked.next_wealth
+        } else {
+            let _ = verdict_to_result(check_grow_step(
+                &anchors_raw,
+                evalues,
+                floor_alpha,
+                realized_world,
+                &Q::one(),
+                &floored_e,
+            ))?;
+            Q::zero()
+        };
+        self.pending.remove(&ticket_id);
+        self.avail_wealth = self.avail_wealth.add(&next_w);
+        self.completed_stake = self.completed_stake.add(&tk.fresh_funding);
+        Ok(next_w)
     }
 
     pub fn refund_ticket(&mut self, ticket_id: u64) -> Result<(), ProposerError> {
@@ -504,6 +610,38 @@ pub fn exact_bss_stopping_upper_bound(
         return Err(ProposerError::InvalidInput(
             "invalid state space or start_state".to_owned(),
         ));
+    }
+    for row in stop_rewards {
+        if row.len() != n_states {
+            return Err(ProposerError::DimensionMismatch {
+                expected: n_states,
+                actual: row.len(),
+            });
+        }
+    }
+    for row in v_hat {
+        if row.len() != n_states {
+            return Err(ProposerError::DimensionMismatch {
+                expected: n_states,
+                actual: row.len(),
+            });
+        }
+    }
+    for step_trans in transition_probs {
+        if step_trans.len() != n_states {
+            return Err(ProposerError::DimensionMismatch {
+                expected: n_states,
+                actual: step_trans.len(),
+            });
+        }
+        for law in step_trans {
+            if law.len() != n_states {
+                return Err(ProposerError::DimensionMismatch {
+                    expected: n_states,
+                    actual: law.len(),
+                });
+            }
+        }
     }
     // 1. Exact Bellman optimal stopping value `V*[t][s]` for direct gap comparison.
     let mut v_star: Vec<Vec<Q>> = vec![vec![Q::zero(); n_states]; horizon + 1];

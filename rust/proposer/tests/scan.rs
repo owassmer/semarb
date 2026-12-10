@@ -220,16 +220,10 @@ fn each_statement_allows_its_worlds() {
 fn a_bracket_past_its_budget_is_refused() {
     let books = vec![bids(&[(40, 10)]), bids(&[(38, 10)]), bids(&[(32, 10)])];
     let worlds = stated_worlds(Stated::AtMostOne, &ones(3));
-    let budget = Budget {
-        loss: q_from_u64(5),
-        payout_caps: ones(3),
-    };
+    let budget = Budget::new(q_from_u64(5), ones(3));
     let bracket = solve_tier1_bracket(&books, &worlds, &[], Some(&budget)).expect("a bracket");
     assert!(verify_tier1_bracket(&books, &worlds, &[], Some(&budget), &bracket).is_ok());
-    let smaller = Budget {
-        loss: q_from_u64(1),
-        payout_caps: ones(3),
-    };
+    let smaller = Budget::new(q_from_u64(1), ones(3));
     assert!(verify_tier1_bracket(&books, &worlds, &[], Some(&smaller), &bracket).is_err());
     assert!(verify_tier1_bracket(&books, &worlds, &[], None, &bracket).is_err());
 }

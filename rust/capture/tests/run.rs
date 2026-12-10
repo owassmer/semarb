@@ -120,6 +120,7 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
         retain_closed_segments: Some(4),
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
+        enable_feeds: false,
     };
     let err = run(cfg, StopSignal::new()).expect_err("must refuse --word + --retain-segments");
     assert_eq!(
@@ -195,6 +196,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         retain_closed_segments: None,
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
+        enable_feeds: false,
     };
     let stop = StopSignal::new();
     let runner = thread::spawn(move || run(cfg, stop));
@@ -222,7 +224,15 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "target": "/trade-api/v2/portfolio/orders",
                 "worst_debit": "6.00",
                 "worst_loss": "6.00",
-                "deadline_monotonic_ns": now_mono + 60_000_000_000u64
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
+                "body": {
+                    "client_order_id": "ord-1",
+                    "ticker": "KXTEST",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -250,7 +260,8 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         "submission refused: endpoint_not_allowlisted"
     );
 
-    // 3. Duplicate client_order_id from prior run MUST be refused
+    // 3. Duplicate client_order_id from prior run MUST be refused AND MUST NOT release `prior-ord`'s
+    //    live $20.00 reserve!
     let r_dup = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -261,7 +272,15 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "target": "/trade-api/v2/portfolio/orders",
                 "worst_debit": "1.00",
                 "worst_loss": "1.00",
-                "deadline_monotonic_ns": now_mono + 60_000_000_000u64
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
+                "body": {
+                    "client_order_id": "prior-ord",
+                    "ticker": "KXTEST",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "1.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -269,6 +288,66 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     assert_eq!(
         r_dup.to_string(),
         "submission refused: duplicate_client_order_id"
+    );
+
+    // 3b. Adversarial check: after duplicate `prior-ord` refusal, a fresh $6.00 order MUST STILL
+    //     fail `word_loss_room_exceeded` (proving `prior-ord`'s $20 reserve was NOT wiped!).
+    let r_still_held = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-after-dup",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "6.00",
+                "worst_loss": "6.00",
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
+                "body": {
+                    "client_order_id": "ord-after-dup",
+                    "ticker": "KXTEST",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
+            }))
+            .expect("json"),
+        )
+        .expect_err("prior-ord reserve must stay intact after duplicate refusal");
+    assert_eq!(
+        r_still_held.to_string(),
+        "submission refused: word_loss_room_exceeded"
+    );
+
+    // 3c. Adversarial wire-body tamper: caller declares $1.00 debit on a wire body that actually
+    //     buys 10 contracts at $0.50 ($5.20 worst debit) -> MUST be refused at custody boundary!
+    let r_tamper = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-tamper",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "1.00",
+                "worst_loss": "1.00",
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
+                "body": {
+                    "client_order_id": "ord-tamper",
+                    "ticker": "KXTEST",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
+            }))
+            .expect("json"),
+        )
+        .expect_err("tampered low worst_debit vs body must be refused");
+    assert_eq!(
+        r_tamper.to_string(),
+        "submission refused: declared_bound_below_wire_body"
     );
 
     // 4. Negative debit MUST be refused
@@ -303,7 +382,15 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "target": "/trade-api/v2/portfolio/orders",
                 "worst_debit": "5.00",
                 "worst_loss": "5.00",
-                "deadline_monotonic_ns": now_mono + 60_000_000_000u64
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
+                "body": {
+                    "client_order_id": "ord-2",
+                    "ticker": "KXTEST",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "8.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -432,13 +519,14 @@ fn loopback_order_boundary_fault_injection_drill() {
     let http_requests_received = Arc::new(AtomicUsize::new(0));
     let req_counter = Arc::clone(&http_requests_received);
 
-    // Mock venue script across 4 TLS connections:
+    // Mock venue script across 5 TLS connections:
     // Conn 0 (ord-accept): HTTP 201 Created
     // Conn 1 (ord-reject): HTTP 400 Bad Request
     // Conn 2 (ord-expire): slow handshake (250ms delay before completing TLS -> client deadline expires pre-write!)
     // Conn 3 (ord-drop):   read HTTP request bytes, then drop TCP stream without reply -> WireUncertain!
+    // Conn 4 (ord-cancel): HTTP 200 OK risk-reducing DELETE cancel admitted even at tight room!
     let server = thread::spawn(move || {
-        for conn_idx in 0..4usize {
+        for conn_idx in 0..5usize {
             let Ok((stream, _)) = listener.accept() else {
                 break;
             };
@@ -482,6 +570,16 @@ fn loopback_order_boundary_fault_injection_drill() {
                     // Drop immediately after reading request bytes -> WireUncertain!
                     drop(tls);
                 }
+                4 => {
+                    let body = br#"{"order":{"order_id":"ex-1","status":"canceled"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.write_all(body);
+                    let _ = tls.flush();
+                }
                 _ => {}
             }
         }
@@ -499,6 +597,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         retain_closed_segments: None,
         word_path: Some(word_file.clone()),
         trust: Arc::clone(&trust),
+        enable_feeds: false,
     };
     let runner = thread::spawn(move || run(cfg, StopSignal::new()));
 
@@ -514,7 +613,8 @@ fn loopback_order_boundary_fault_injection_drill() {
     let submitter = Submitter::new(&dir);
     let now = || tape::clock::now().monotonic_ns;
 
-    // 1. Accepted order for $8.00 (leaves $12.00 room on $20.00 word).
+    // 1. Accepted order for $8.00 (10 contracts @ 0.50 -> body debit $5.20 <= $8.00 declared;
+    //    leaves $12.00 room on $20.00 word).
     let ok1 = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -526,7 +626,14 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "worst_debit": "8.00",
                 "worst_loss": "8.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
-                "body": {"client_order_id": "ord-accept", "ticker": "KXDRILL"}
+                "body": {
+                    "client_order_id": "ord-accept",
+                    "ticker": "KXDRILL",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -545,7 +652,14 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "worst_debit": "9.00",
                 "worst_loss": "9.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
-                "body": {"client_order_id": "ord-reject", "ticker": "KXDRILL"}
+                "body": {
+                    "client_order_id": "ord-reject",
+                    "ticker": "KXDRILL",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -565,7 +679,14 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "worst_debit": "11.00",
                 "worst_loss": "11.00",
                 "deadline_monotonic_ns": now() + 100_000_000u64,
-                "body": {"client_order_id": "ord-expire", "ticker": "KXDRILL"}
+                "body": {
+                    "client_order_id": "ord-expire",
+                    "ticker": "KXDRILL",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -597,7 +718,14 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "worst_debit": "10.00",
                 "worst_loss": "10.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
-                "body": {"client_order_id": "ord-drop", "ticker": "KXDRILL"}
+                "body": {
+                    "client_order_id": "ord-drop",
+                    "ticker": "KXDRILL",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "10.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -608,8 +736,91 @@ fn loopback_order_boundary_fault_injection_drill() {
         "unexpected: {unc}"
     );
 
-    // Confirm server received ONLY 3 HTTP bodies (ord-accept, ord-reject, ord-drop), NEVER ord-expire!
-    assert_eq!(http_requests_received.load(Ordering::SeqCst), 3);
+    // 4a. Non-tautological cancel-relief checks:
+    //     - Cancel of unknown order (with or without forged `post_cancel_encumbrance: "0.00"`) MUST be refused!
+    //     - Cancel of tracked order with `post_cancel_encumbrance` exceeding $50 cash MUST be refused!
+    let cancel_unknown = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-cancel-unknown",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "DELETE",
+                "target": "/trade-api/v2/portfolio/orders/no-such-order",
+                "worst_debit": "0.00",
+                "worst_loss": "0.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64
+            }))
+            .expect("json"),
+        )
+        .expect_err("unknown cancel target without post_cancel_encumbrance must be refused");
+    assert_eq!(
+        cancel_unknown.to_string(),
+        "submission refused: cancel_post_encumbrance_unproven"
+    );
+    let cancel_unknown_forged = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-cancel-unknown-forged",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "DELETE",
+                "target": "/trade-api/v2/portfolio/orders/no-such-order",
+                "post_cancel_encumbrance": "0.00",
+                "worst_debit": "0.00",
+                "worst_loss": "0.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64
+            }))
+            .expect("json"),
+        )
+        .expect_err("unknown cancel target with forged post_cancel_encumbrance must be refused");
+    assert_eq!(
+        cancel_unknown_forged.to_string(),
+        "submission refused: cancel_post_encumbrance_unproven"
+    );
+    let cancel_inc = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-cancel-inc",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "DELETE",
+                "target": "/trade-api/v2/portfolio/orders/ex-1",
+                "post_cancel_encumbrance": "60.00",
+                "worst_debit": "0.00",
+                "worst_loss": "0.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64
+            }))
+            .expect("json"),
+        )
+        .expect_err("exposure-increasing cancel exceeding cash must be refused");
+    assert_eq!(
+        cancel_inc.to_string(),
+        "submission refused: cancel_relief_refused"
+    );
+
+    // 4b. Risk-reducing DELETE cancel (`worst_debit = 0`, `worst_loss = 0`) on tracked `ex-1`
+    //     MUST be admitted via `#![no_std]` `exact::certificate::check_cancel_relief`!
+    let cancel_ok = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-cancel-1",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "DELETE",
+                "target": "/trade-api/v2/portfolio/orders/ex-1",
+                "worst_debit": "0.00",
+                "worst_loss": "0.00",
+                "deadline_monotonic_ns": now() + 5_000_000_000u64
+            }))
+            .expect("json"),
+        )
+        .expect("risk-reducing cancel must succeed");
+    assert_eq!(cancel_ok, "http 200");
+
+    // Confirm server received ONLY 4 HTTP requests (ord-accept, ord-reject, ord-drop, ord-cancel),
+    // NEVER ord-expire!
+    assert_eq!(http_requests_received.load(Ordering::SeqCst), 4);
 
     // Stop run 1 cleanly.
     fs::write(&stop_file, b"stop").expect("stop 1");
@@ -617,8 +828,9 @@ fn loopback_order_boundary_fault_injection_drill() {
     let _ = fs::remove_file(&stop_file);
     let _ = server.join();
 
-    // 5. Append terminal partial-fill OrderState for `ord-accept` (filled=5, terminal=true) directly
-    //    to the tape before restart: `--word` MUST preserve the filled worst-loss ($8.00)!
+    // 5. Append terminal partial-fill OrderState for `ord-accept` (filled=5, terminal=true) AND
+    //    then a STALE out-of-order OrderState (filled=0, terminal=true) directly to the tape:
+    //    `--word` MUST reject the stale zero-fill status and preserve the filled worst-loss ($8.00)!
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("append fill open");
         w.append(Record::Frame {
@@ -631,11 +843,35 @@ fn loopback_order_boundary_fault_injection_drill() {
             payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#.to_vec(),
         })
         .expect("append terminal partial fill");
+        w.append(Record::Frame {
+            stream_id: 3,
+            origin: "kalshi".to_owned(),
+            channel: "rest/order".to_owned(),
+            account: "drill-key".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"0.00","status":"canceled"}}"#.to_vec(),
+        })
+        .expect("append stale zero-fill order state");
         w.close("partial").expect("close partial");
     }
 
-    // 6. Restart custodian on same tape dir: replayed exposure is $8 (filled partial) + $10
-    //    (WireUncertain) = $18 out of $20, so a $3 order MUST be refused!
+    // 6. Restart custodian on same tape dir with a WEAKER word ($50.00) -> MUST NOT weaken the
+    //    original $20.00 bound! Replayed exposure is $8 (filled partial) + $10 (WireUncertain)
+    //    = $18 out of $20, so a $3 order MUST STILL be refused!
+    let weaker_word = dir.join("word_weaker.json");
+    fs::write(
+        &weaker_word,
+        serde_json::to_vec(&json!({
+            "said": "Attempted weaker restart",
+            "at": "2026-12-10T00:05:00Z",
+            "given_in": "drill",
+            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "50.00" },
+            "acting": ["kalshi"]
+        }))
+        .expect("json"),
+    )
+    .expect("write weaker word");
     let cfg2 = CaptureConfig {
         directory: dir.clone(),
         public_origins: Vec::new(),
@@ -646,8 +882,9 @@ fn loopback_order_boundary_fault_injection_drill() {
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
         retain_closed_segments: None,
-        word_path: Some(word_file),
+        word_path: Some(weaker_word),
         trust,
+        enable_feeds: false,
     };
     let runner2 = thread::spawn(move || run(cfg2, StopSignal::new()));
     for _ in 0..80 {
@@ -667,7 +904,14 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "worst_debit": "3.00",
                 "worst_loss": "3.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
-                "body": {"client_order_id": "ord-after-restart", "ticker": "KXDRILL"}
+                "body": {
+                    "client_order_id": "ord-after-restart",
+                    "ticker": "KXDRILL",
+                    "action": "buy",
+                    "side": "yes",
+                    "count_fp": "4.00",
+                    "yes_price_dollars": "0.5000"
+                }
             }))
             .expect("json"),
         )
@@ -680,4 +924,218 @@ fn loopback_order_boundary_fault_injection_drill() {
     fs::write(&stop_file, b"stop").expect("stop 2");
     assert_eq!(runner2.join().expect("join 2").expect("run 2"), "stop_file");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venues() {
+    use capture::orders::{recompute_wire_order_bounds, recompute_wire_order_bounds_with_view};
+    use exact::decimal::{read as read_decimal, Exponents};
+    use exact::num::Cmp;
+
+    let q_dec = |s: &str| read_decimal(s.as_bytes(), Exponents::None).expect("dec");
+
+    // 1. REAL RECORDED PMUS `ORDER_INTENT_BUY_SHORT` fill directly from disk:
+    //    `portfolio_activities_p001.json` trade `E44C11W0H68A` (`order.id = E44C11VG15PA`):
+    //    `ORDER_INTENT_BUY_SHORT`, LONG `price = 0.64`, `quantity = 3`, actual cash outlay = $1.13!
+    let pmus_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../rows/evidence/captures/20261205T073848Z/pmus/portfolio_activities_p001.json");
+    let pmus_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&pmus_path).expect("read real PMUS activities"))
+            .expect("parse json");
+    let real_order = pmus_json["activities"]
+        .as_array()
+        .expect("activities")
+        .iter()
+        .find_map(|a| {
+            let ord = &a["trade"]["aggressorExecution"]["order"];
+            if ord["id"].as_str() == Some("E44C11VG15PA") {
+                Some(ord.clone())
+            } else {
+                None
+            }
+        })
+        .expect("real recorded BUY_SHORT order E44C11VG15PA must exist");
+    let (real_debit, real_loss) =
+        recompute_wire_order_bounds("polymarket-us", "POST", "/v1/orders", Some(&real_order))
+            .expect("real PMUS BUY_SHORT bounds");
+    // Actual cash outlay was 3 * (1 - 0.64) + $0.05 = $1.13; exact kernel bound must be >= $1.13
+    // and strictly smaller than the wrong Side::Buy outlay (3 * 0.64 = $1.92)!
+    assert!(
+        !matches!(real_debit.compare(&q_dec("1.13")), Cmp::Less),
+        "BUY_SHORT bound must cover actual recorded $1.13 outlay"
+    );
+    assert!(
+        matches!(real_debit.compare(&q_dec("1.50")), Cmp::Less),
+        "BUY_SHORT at long price 0.64 must use 1-0.64=0.36, not 0.64"
+    );
+    assert!(real_debit == real_loss);
+
+    // 1b. Verifier Counterexample #1: PMUS `ORDER_INTENT_BUY_SHORT` at `price = 0.10, qty = 10`
+    //     actually risks `10 * (1 - 0.10) + fee >= $9.07` (NOT `10 * 0.10 + fee = $1.20`!).
+    let short_low_px = json!({
+        "marketSlug": "test-slug",
+        "intent": "ORDER_INTENT_BUY_SHORT",
+        "type": "ORDER_TYPE_LIMIT",
+        "quantity": "10",
+        "price": { "value": "0.10", "currency": "USD" }
+    });
+    let (short_debit, _) =
+        recompute_wire_order_bounds("polymarket-us", "POST", "/v1/orders", Some(&short_low_px))
+            .expect("BUY_SHORT low price");
+    assert!(
+        !matches!(short_debit.compare(&q_dec("9.07")), Cmp::Less),
+        "BUY_SHORT at price=0.10, qty=10 must reserve >= $9.07"
+    );
+    // PMUS market order MUST be rejected!
+    let pmus_mkt = json!({
+        "marketSlug": "test-slug",
+        "intent": "ORDER_INTENT_BUY_LONG",
+        "type": "ORDER_TYPE_MARKET",
+        "quantity": "10",
+        "price": { "value": "0.50", "currency": "USD" }
+    });
+    assert!(matches!(
+        recompute_wire_order_bounds("polymarket-us", "POST", "/v1/orders", Some(&pmus_mkt)),
+        Err("market_order_unbounded")
+    ));
+
+    // 2. Kalshi holes closed: market order, conflicting `count` vs `count_fp`, conflicting yes+no,
+    //    and non-$1 (`$10`) `full_payout`!
+    assert!(matches!(
+        recompute_wire_order_bounds(
+            "kalshi",
+            "POST",
+            "/trade-api/v2/portfolio/orders",
+            Some(&json!({
+                "action": "buy",
+                "side": "yes",
+                "type": "market",
+                "count": 5,
+                "yes_price_dollars": "0.50"
+            })),
+        ),
+        Err("market_order_unbounded")
+    ));
+    assert!(matches!(
+        recompute_wire_order_bounds(
+            "kalshi",
+            "POST",
+            "/trade-api/v2/portfolio/orders",
+            Some(&json!({
+                "action": "buy",
+                "side": "yes",
+                "count": 5,
+                "count_fp": "10.00",
+                "yes_price_dollars": "0.50"
+            })),
+        ),
+        Err("conflicting_order_qty")
+    ));
+    let (ten_dollar_debit, _) = recompute_wire_order_bounds_with_view(
+        None,
+        "kalshi",
+        "POST",
+        "/trade-api/v2/portfolio/orders",
+        Some(&json!({
+            "action": "sell",
+            "side": "yes",
+            "count": 1,
+            "yes_price_dollars": "4.00"
+        })),
+        Some(&json!({ "full_payout": "10.00" })),
+    )
+    .expect("$10 Kalshi contract");
+    assert!(
+        !matches!(ten_dollar_debit.compare(&q_dec("6.00")), Cmp::Less),
+        "selling $10 binary at $4 must reserve >= $6"
+    );
+
+    // 3. Coinbase routed 100% through `#![no_std]` `exact::funding` at 120 bps ceiling:
+    //    - Rejects unbounded `base_size` market order;
+    //    - Rejects `SELL` without `max_fill_price`;
+    //    - Rejects short `-CDE` derivative without `declared_hard_loss_cap`;
+    //    - Admits `BUY` limit at 120 bps (`1000 * 1.012 = $1012`).
+    assert!(matches!(
+        recompute_wire_order_bounds(
+            "coinbase",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&json!({
+                "product_id": "BTC-USD",
+                "side": "BUY",
+                "order_configuration": {
+                    "market_market_ioc": { "base_size": "1" }
+                }
+            })),
+        ),
+        Err("market_order_unbounded")
+    ));
+    assert!(recompute_wire_order_bounds(
+        "coinbase",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&json!({
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "order_configuration": {
+                "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" }
+            }
+        })),
+    )
+    .is_err());
+    assert!(recompute_wire_order_bounds(
+        "coinbase",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&json!({
+            "product_id": "BIP-20DEC30-CDE",
+            "side": "SELL",
+            "max_fill_price": "120000",
+            "order_configuration": {
+                "limit_limit_gtc": { "base_size": "1", "limit_price": "100000" }
+            }
+        })),
+    )
+    .is_err());
+    let (cb_buy, _) = recompute_wire_order_bounds(
+        "coinbase",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&json!({
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "order_configuration": {
+                "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" }
+            }
+        })),
+    )
+    .expect("coinbase buy");
+    assert!(cb_buy == q_dec("1012"));
+
+    // 4. Open-universe declarative order bounds for IBKR / newly onboarded venue (zero closed enum!):
+    let (ibkr_debit, _) = recompute_wire_order_bounds_with_view(
+        None,
+        "ibkr",
+        "POST",
+        "/v1/orders",
+        Some(&json!({ "symbol": "EC-SPX", "qty": "5" })),
+        Some(&json!({
+            "payoff_kind": "binary",
+            "side": "buy",
+            "quantity": "5",
+            "limit": "0.40",
+            "full_payout": "1.00",
+            "least_fill": "1",
+            "price_tick": "0.01",
+            "fee_schedules": [{
+                "kind": "per_contract",
+                "rate": "0.02",
+                "rounding": "up",
+                "quantum": "0.0001"
+            }]
+        })),
+    )
+    .expect("declarative IBKR CME Event Contract bounds");
+    // 5 * (0.40 + 0.02) = $2.10!
+    assert!(ibkr_debit == q_dec("2.10"));
 }

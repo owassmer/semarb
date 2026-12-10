@@ -40,3 +40,11 @@ lean_lib «S1» where
 lean_lib «PortChecks» where
   globs := #[.submodules `PortChecks]
   defaultFacets := #[LeanLib.elabArtsFacet]
+
+-- Axiom and module-completeness audit compiled as a Lake target so Lake's exact trace hashes
+-- cache its elaboration whenever no local Lean module changed, and automatically re-elaborate
+-- (failing the build on any custom/non-standard axiom) whenever any local Lean module changes.
+@[default_target]
+lean_lib «Audit» where
+  roots := #[`Audit]
+  defaultFacets := #[LeanLib.elabArtsFacet]

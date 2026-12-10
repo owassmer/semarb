@@ -13,7 +13,7 @@ use proposer::{
     counterfactual_pool_shadow_price, directional_ladder_margin, enumerate_admissible_worlds,
     evaluate_fee_expr, evaluate_inventory_next_actions, evaluate_pbox_short_basket,
     evaluate_semantic_scope, evaluate_separator_lower_bound, evalue_alarm_bound,
-    exact_bss_stopping_upper_bound, exact_proper_subset_min, grow_floored_step,
+    exact_bss_stopping_upper_bound, grow_floored_step,
     joint_cash_inventory_min_pnl, linear_payoff_clique_costs, mag_isqrt_ceil,
     marshall_olkin_renewal_rate, min_sum_ve, model_free_put_strip_es_bound,
     mutually_exclusive_short_margin, online_dual_mirror_descent_step, optimal_fragility_order,
@@ -26,7 +26,8 @@ use proposer::{
     solve_joint_dealership_packing_lp, solve_semi_markov_log_growth, solve_standard_form,
     solve_tier1_bracket, solve_topk_cvar_subbasket, solve_unified_fill_collateral_lp,
     try_reuse_basis, universal_causal_mixture_wealth, verify_disjoint_rfq_exit_partition,
-    verify_funding_witness, verify_lp_solution, verify_phase2_prefix_release, verify_tier1_bracket,
+    verify_funding_witness, verify_lp_solution, verify_partial_fill_exposure,
+    verify_phase2_prefix_release, verify_tier1_bracket,
     AsyncLegFundingSpec, BookLevel, CandidateMove, CegisOutcome, CollateralFillLevel,
     CommonShockSpec, ConstraintAuthority, CredalTransportRequest, DealershipClaimSpec,
     DealershipParentSpec, DeskWorkVoiRequest, DiscreteLaw, FactorClique, FactorGraph, FeeInput,
@@ -577,18 +578,25 @@ fn pillars_2_3_4_6_8_execution_tranche_100x_treasury_and_segregated_funding() {
     assert!(worst_pnl == qr(-149, 10));
     assert!(worst_f[0] == q_from_u64(10));
 
-    // B. Pillar 2 `proper_subset_partial_fill_exact` (`counterexample_seven_leg_partial_fill`: -60c on 7-way):
-    let seven_legs = vec![
-        qr(-10, 100),
-        qr(-10, 100),
-        qr(-10, 100),
-        qr(-10, 100),
-        qr(-10, 100),
-        qr(-10, 100),
-        qr(-5, 100),
+    // B. Pillar 2 Exact O(|Gamma|*M) fractional partial-fill worst-case exposure (multi-world):
+    //    7 negative standalone legs [-10c]*6 + [-5c] -> global fractional partial-fill infimum = -65c!
+    let seven_worlds = vec![vec![Q::zero(); 7]];
+    let seven_qtys = vec![Q::one(); 7];
+    let seven_costs = vec![
+        qu(10, 100),
+        qu(10, 100),
+        qu(10, 100),
+        qu(10, 100),
+        qu(10, 100),
+        qu(10, 100),
+        qu(5, 100),
     ];
-    // All 7 negative -> drop max (-5c) -> sum of 6 remaining = -60c in O(n)!
-    assert!(exact_proper_subset_min(&seven_legs).expect("proper min") == qr(-60, 100));
+    let seven_flats = vec![Q::zero(); 7];
+    assert!(
+        verify_partial_fill_exposure(&seven_worlds, &seven_qtys, &seven_costs, &seven_flats, None)
+            .expect("partial fill min")
+            == qr(-65, 100)
+    );
 
     // C. Pillar 2 Global n!-optimal fragility ordering (`certain_leg_strictly_last`) & adaptive recourse:
     let legs = vec![
@@ -844,7 +852,21 @@ fn credal_grow_kr_escrow_bss_universal_mixture_and_toxicity_controls() {
     let (b_lo, b_hi) = censoring_brier_bracket(&[qu(1, 10), qu(1, 5)], 1).expect("brier");
     assert!(b_lo == qu(1, 10) && b_hi == qu(13, 30));
 
-    // KR transport controls:
+    // KR transport controls (with checked conditioning-event support + mandatory hard solvency):
+    let causal_cond = exact::certificate::CertConditioningWitness {
+        conditioning_event_worlds: vec![0, 1],
+        conditioning_mass_floor: Q::one(),
+        model_training_cut: 10,
+        issued_cut: 20,
+        determination_cut: exact::opt::Opt::Some { value: 30 },
+    };
+    let uncovered_cond = exact::certificate::CertConditioningWitness {
+        conditioning_event_worlds: Vec::new(),
+        conditioning_mass_floor: Q::zero(),
+        model_training_cut: 10,
+        issued_cut: 20,
+        determination_cut: exact::opt::Opt::Some { value: 30 },
+    };
     let payoff = vec![Q::one(), q_from_i64(-1)];
     let downside = vec![Q::zero(), Q::one()];
     assert!(propose_credal_transport(CredalTransportRequest {
@@ -855,7 +877,8 @@ fn credal_grow_kr_escrow_bss_universal_mixture_and_toxicity_controls() {
         downside_vec: downside.clone(),
         min_expected: Q::zero(),
         loss_budget: Q::one(),
-        conditioning_covered: true,
+        hard_solvency_cap: Q::one(),
+        conditioning: causal_cond.clone(),
     })
     .is_err());
 
@@ -867,7 +890,8 @@ fn credal_grow_kr_escrow_bss_universal_mixture_and_toxicity_controls() {
         downside_vec: downside.clone(),
         min_expected: qu(1, 4),
         loss_budget: qu(1, 2),
-        conditioning_covered: true,
+        hard_solvency_cap: Q::one(),
+        conditioning: causal_cond,
     })
     .expect("Tier-2 KR transport certifies");
     assert!(cert.transported_pay_floor == qu(1, 2));
@@ -882,7 +906,8 @@ fn credal_grow_kr_escrow_bss_universal_mixture_and_toxicity_controls() {
         downside_vec: downside,
         min_expected: qu(1, 4),
         loss_budget: qu(1, 2),
-        conditioning_covered: false,
+        hard_solvency_cap: Q::one(),
+        conditioning: uncovered_cond,
     })
     .is_err());
 
@@ -1368,6 +1393,13 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         },
     ];
     let grid = PosMag::from_u64(10_000).expect("grid");
+    let sem_cond = exact::certificate::CertConditioningWitness {
+        conditioning_event_worlds: vec![0, 1, 2, 3],
+        conditioning_mass_floor: Q::one(),
+        model_training_cut: 100,
+        issued_cut: 200,
+        determination_cut: exact::opt::Opt::None,
+    };
     let nat_val = evaluate_semantic_scope(
         &nat_books,
         &nat_clauses,
@@ -1375,6 +1407,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(5, 1),
         1024,
+        sem_cond.clone(),
     )
     .expect("eval nat");
     assert!(nat_val.tier1_certified.primal.lower_bound == Q::zero());
@@ -1411,6 +1444,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(10, 1),
         64,
+        sem_cond.clone(),
     )
     .expect("eval normal ladder");
     assert!(normal_val.tier1_certified.primal.lower_bound == Q::zero());
@@ -1432,6 +1466,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(10, 1),
         64,
+        sem_cond.clone(),
     )
     .expect("eval inverted ladder");
     assert!(inv_val.tier1_certified.primal.lower_bound == qu(9, 100));
@@ -1478,6 +1513,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(2, 1), // max risk budget covers worst-case 0.85 mismatch downside
         32,
+        sem_cond.clone(),
     )
     .expect("eval xv");
     assert!(xv_val.tier1_certified.primal.lower_bound == Q::zero());
@@ -1496,6 +1532,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(50, 100), // below 0.85 downside
         32,
+        sem_cond.clone(),
     )
     .expect("eval tight");
     assert!(xv_tight.tier2_candidate.is_none());
@@ -1521,6 +1558,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(2, 1),
         32,
+        sem_cond.clone(),
     )
     .expect("eval ambig");
     assert!(xv_amb_val.tier2_candidate.is_none());
@@ -1550,6 +1588,7 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
         grid.clone(),
         qu(2, 1),
         32,
+        sem_cond.clone(),
     )
     .expect("strict");
     assert!(strict_val.tier1_certified.primal.lower_bound == qu(10, 100));
@@ -1571,9 +1610,16 @@ fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
             .expect("3-way"),
         )),
     });
-    let void_val =
-        evaluate_semantic_scope(&part_books, &void_clauses, Q::zero(), grid, qu(2, 1), 32)
-            .expect("void");
+    let void_val = evaluate_semantic_scope(
+        &part_books,
+        &void_clauses,
+        Q::zero(),
+        grid,
+        qu(2, 1),
+        32,
+        sem_cond,
+    )
+    .expect("void");
     assert!(void_val.tier1_certified.primal.lower_bound == Q::zero());
 
     // 5. Fail-closed enumeration guard: unconstrained 20-claim scope NEVER truncates Gamma!

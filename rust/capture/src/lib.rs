@@ -213,6 +213,9 @@ pub struct CaptureConfig {
     pub retain_closed_segments: Option<usize>,
     pub word_path: Option<PathBuf>,
     pub trust: Arc<TrustStore>,
+    /// Whether to launch background venue/NTP network workers (`true` in production; `false` in
+    /// isolated loopback order-boundary drills so unit tests never dial the public internet).
+    pub enable_feeds: bool,
 }
 
 /// Query available unprivileged bytes on the filesystem containing `dir`.
@@ -333,8 +336,9 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     let enabled = |origin: &str| {
-        config.credentials.get(origin).is_some()
-            || config.public_origins.iter().any(|o| o == origin)
+        config.enable_feeds
+            && (config.credentials.get(origin).is_some()
+                || config.public_origins.iter().any(|o| o == origin))
     };
 
     // Kalshi REST + wakeable dual WebSocket feeds

@@ -18,10 +18,14 @@
 //! Sizes are whole least fills: the program's answer, toward zero onto each listing's grid, then
 //! evaluated again exactly. A plan whose floor is not positive on the grid is none.
 
-use exact::num::{Int, PosQ, Sign, Q};
+use exact::certificate::{check_executable_grid, CertFill, CertInstrumentBook};
+use exact::num::{Int, PosMag, PosQ, Sign, Q};
 
-use crate::bracket::{solve_tier1_bracket, Budget, CanonicalLegFill, InstrumentBook, Tier1Bracket};
-use crate::qmath::{q_dot, q_lt, ProposerError};
+use crate::bracket::{
+    solve_tier1_bracket, verify_tier1_bracket, Budget, CanonicalLegFill, InstrumentBook,
+    PrimalFillPlan, Tier1Bracket,
+};
+use crate::qmath::{q_dot, q_lt, verdict_to_result, ProposerError};
 
 /// The worlds a venue states a group of binary listings can settle in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,10 +127,7 @@ pub fn propose(
         }
     }
     let worlds = stated_worlds(stated, notionals);
-    let budget = Budget {
-        loss: room.clone(),
-        payout_caps: notionals.to_vec(),
-    };
+    let budget = Budget::new(room.clone(), notionals.to_vec());
     let bracket = solve_tier1_bracket(books, &worlds, &[], Some(&budget))?;
     if !bracket.is_certified_surplus() {
         return Ok(None);
@@ -170,18 +171,62 @@ pub fn propose(
         return Ok(None);
     }
 
-    let mut worst_paid = Q::zero();
-    for k in 0..n {
-        if weights[k].is_negative() {
-            worst_paid = worst_paid.add(&weights[k].mul(&notionals[k]));
+    // Independently certify the post-grid executable plan directly through `#![no_std]`
+    // `exact::certificate::{check_tier1_bracket, check_executable_grid}` (verifying lot-grid,
+    // depth, exact cost + per-side flat ticket fees, worst-world payoff floor, worst-case budget
+    // risk, and weak duality `L_grid <= U`)!
+    let post_grid_bracket = Tier1Bracket {
+        primal: PrimalFillPlan {
+            weights: weights.clone(),
+            fills: fills.clone(),
+            execution_cost: execution_cost.clone(),
+            worst_world_payoff: least_paid,
+            lower_bound: floor.clone(),
+        },
+        dual: bracket.dual.clone(),
+        simplex_pivots: bracket.simplex_pivots,
+    };
+    verify_tier1_bracket(books, &worlds, &[], Some(&budget), &post_grid_bracket)?;
+
+    // Certify executable lot-grid conformance inside `#![no_std]` `exact::certificate`
+    // (using exact minimal price ticks dividing all quoted fill prices).
+    let cert_books: Vec<CertInstrumentBook> = books.iter().map(InstrumentBook::to_cert).collect();
+    let cert_fills: Vec<CertFill> = fills
+        .iter()
+        .map(|f| CertFill {
+            instrument: f.instrument,
+            is_buy: f.is_buy,
+            level_index: f.level_index,
+            qty: f.qty.clone(),
+        })
+        .collect();
+    let mut price_ticks: Vec<PosQ> = Vec::with_capacity(n);
+    for (k, book) in books.iter().enumerate() {
+        let mut den = PosMag::one();
+        for f in &fills {
+            if f.instrument == k {
+                let px = if f.is_buy {
+                    &book.asks[f.level_index].price
+                } else {
+                    &book.bids[f.level_index].price
+                };
+                if let Q::Of { size, .. } = px {
+                    den = den.mul(size.denom());
+                }
+            }
         }
+        price_ticks.push(PosQ::unit_fraction(den));
     }
-    let worst_any = worst_paid.sub(&execution_cost);
-    if q_lt(&worst_any, &room.neg()) {
-        return Err(ProposerError::VerificationFailed(
-            "the plan on the grid can lose more than its room".to_owned(),
-        ));
-    }
+    let _ = verdict_to_result(check_executable_grid(
+        &cert_books,
+        &cert_fills,
+        least,
+        &price_ticks,
+    ))?;
+
+    // Worst-case loss risk over all unconstrained payouts in `[0, notional]` comes straight from
+    // `#![no_std]` `exact::certificate::budget_risk_of_bounds` (zero duplicate risk calculation!).
+    let worst_any = budget.risk_of(books, &fills).neg();
 
     Ok(Some(Proposal {
         weights,

@@ -50,85 +50,92 @@ def share_lake_packages(root: Path, source: Path) -> None:
         for name in ("lean-toolchain", "lake-manifest.json")
     ):
         (staged / ".lake").mkdir(parents=True, exist_ok=True)
-        (staged / ".lake" / "packages").symlink_to(cache, target_is_directory=True)
+        link = staged / ".lake" / "packages"
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(cache, target_is_directory=True)
+
+
+def seed_lake_build_cache(root: Path, source: Path) -> None:
+    """Copy-on-write clone local Lake `.lake/build` artifacts when toolchain+manifest match.
+
+    Lake verifies every `.olean`/`.ilean` against its exact cryptographic `.trace` input hash, so
+    unchanged Lean modules replay in seconds while any modified `.lean` file always rebuilds.
+    """
+    current, staged = root / "lean", source / "lean"
+    src_build = current / ".lake" / "build"
+    dst_build = staged / ".lake" / "build"
+    if dst_build.exists() or not src_build.is_dir():
+        return
+    if not all(
+        (staged / name).read_bytes() == (current / name).read_bytes()
+        for name in ("lean-toolchain", "lake-manifest.json")
+    ):
+        return
+    (staged / ".lake").mkdir(parents=True, exist_ok=True)
+    # APFS copy-on-write clone on macOS (<50ms, 0 extra bytes); falls back cleanly on other FS.
+    cloned = subprocess.run(
+        ["/bin/cp", "-cR", str(src_build), str(dst_build)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if cloned.returncode != 0 and not dst_build.exists():
+        shutil.copytree(src_build, dst_build)
+
+
+def prepare_stable_worktree(root: Path, worktree: Path, revision: str) -> None:
+    """Maintain one clean detached worktree at `worktree` so Cargo and Lake reuse incremental caches."""
+    if not (worktree / ".git").exists():
+        if worktree.exists():
+            shutil.rmtree(worktree)
+        subprocess.run(
+            ["git", "-C", str(root), "worktree", "prune"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        git(root, "worktree", "add", "--detach", str(worktree), revision)
+    else:
+        git(worktree, "checkout", "--force", "--detach", revision)
+    # Remove any untracked leftovers while preserving Lake's trace-verified `.lake` cache.
+    git(worktree, "clean", "-fdx", "-e", "lean/.lake", "-e", "rust/target")
 
 
 def build(root: Path, revision: str) -> None:
     """Run the workspace proof gate on one commit and publish capture & desk release binaries."""
-    with tempfile.TemporaryDirectory(prefix="recorder-build-", dir=root / "data") as scratch:
-        source = Path(scratch) / "source"
-        added = False
-        try:
-            git(root, "worktree", "add", "--detach", str(source), revision)
-            added = True
-            share_lake_packages(root, source)
-            cargo = Path.home() / ".cargo" / "bin" / "cargo"
-            target = root / "rust" / "target" / "recorder"
-            environment = os.environ | {
-                "CARGO_BUILD_JOBS": "2",
-                "CARGO_INCREMENTAL": "0",
-                "CARGO_TARGET_DIR": str(target),
-            }
-            # Purge cached workspace crate artifacts before building a detached worktree so
-            # Cargo never reuses stale mtime-matched rlibs from a different commit, while
-            # keeping compiled third-party dependencies warm in `target`.
-            workspace_crates = (
-                "exact",
-                "view",
-                "tape",
-                "wire",
-                "codec",
-                "intake",
-                "capture",
-                "desk",
-                "latent",
-                "proposer",
-                "reading",
-                "judge",
-                "xtask",
-            )
-            clean_args = [
-                cargo,
-                "clean",
-                "--locked",
-                "--offline",
-                "--release",
-                *[arg for crate in workspace_crates for arg in ("-p", crate)],
-            ]
-            subprocess.run(clean_args, cwd=source / "rust", env=environment, check=False)
-            command = [cargo, "run", "--release", "--locked", "--offline", "-p", "xtask", "--"]
-            receipt = subprocess.check_output(
-                [*command, "gate"], cwd=source / "rust", env=environment,
-            )
-            if json.loads(receipt)["git_head"] != revision:
-                raise ValueError("the gate receipt names a different revision")
-            releases = root / "data" / "bin"
-            releases.mkdir(parents=True, exist_ok=True)
-            paths = pin(revision)
-            for name, original in (
-                ("capture", target / "release" / "capture"),
-                ("desk", target / "release" / "desk"),
-            ):
-                staging = Path(scratch) / name
-                shutil.copy2(original, staging)
-                os.replace(staging, root / paths[name])
-            proof = Path(scratch) / "gate.json"
-            proof.write_bytes(receipt)
-            os.replace(proof, releases / f"gate-{revision}.json")
-        finally:
-            if added or source.exists():
-                subprocess.run(
-                    ["git", "-C", root, "worktree", "remove", "--force", str(source)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-            subprocess.run(
-                ["git", "-C", root, "worktree", "prune"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+    source = root / "data" / "recorder-worktree"
+    with tempfile.TemporaryDirectory(prefix="recorder-stage-", dir=root / "data") as scratch:
+        prepare_stable_worktree(root, source, revision)
+        share_lake_packages(root, source)
+        seed_lake_build_cache(root, source)
+        cargo = Path.home() / ".cargo" / "bin" / "cargo"
+        target = root / "rust" / "target" / "recorder"
+        environment = os.environ | {
+            "CARGO_BUILD_JOBS": "4",
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_TARGET_DIR": str(target),
+            "SEMARB_LEAN_THREADS": "2",
+            "LEAN_NUM_THREADS": "2",
+        }
+        command = [cargo, "run", "--release", "--locked", "--offline", "-p", "xtask", "--"]
+        receipt = subprocess.check_output(
+            [*command, "gate"], cwd=source / "rust", env=environment,
+        )
+        if json.loads(receipt)["git_head"] != revision:
+            raise ValueError("the gate receipt names a different revision")
+        releases = root / "data" / "bin"
+        releases.mkdir(parents=True, exist_ok=True)
+        paths = pin(revision)
+        for name, original in (
+            ("capture", target / "release" / "capture"),
+            ("desk", target / "release" / "desk"),
+        ):
+            staging = Path(scratch) / name
+            shutil.copy2(original, staging)
+            os.replace(staging, root / paths[name])
+        proof = Path(scratch) / "gate.json"
+        proof.write_bytes(receipt)
+        os.replace(proof, releases / f"gate-{revision}.json")
 
 
 def say(message: str) -> None:

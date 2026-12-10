@@ -10,7 +10,7 @@ use exact::num::{Mag, PosMag, PosQ, Sign, Q};
 
 use crate::bracket::{solve_tier1_bracket, InstrumentBook, Tier1Bracket};
 use crate::qmath::{
-    pos_mag_two, q_cmp, q_div, q_dot, q_from_u64, q_gt, q_is_nonneg, q_le, q_lt, q_pow_u64, q_sum,
+    pos_mag_two, q_cmp, q_div, q_dot, q_from_u64, q_is_nonneg, q_le, q_lt, q_pow_u64, q_sum,
     ProposerError,
 };
 use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
@@ -114,6 +114,18 @@ impl FactorGraph {
         }
         let ca = &self.cliques[idx_a];
         let cb = &self.cliques[idx_b];
+        if clique_costs[idx_a].len() != ca.allowed_tuples.len() {
+            return Err(ProposerError::DimensionMismatch {
+                expected: ca.allowed_tuples.len(),
+                actual: clique_costs[idx_a].len(),
+            });
+        }
+        if clique_costs[idx_b].len() != cb.allowed_tuples.len() {
+            return Err(ProposerError::DimensionMismatch {
+                expected: cb.allowed_tuples.len(),
+                actual: clique_costs[idx_b].len(),
+            });
+        }
         let mut union_vars = ca.vars.clone();
         for &v in &cb.vars {
             if !union_vars.contains(&v) {
@@ -552,6 +564,14 @@ pub fn evaluate_separator_lower_bound(
             actual: clique_costs.len(),
         });
     }
+    for (clq, costs) in graph.cliques.iter().zip(clique_costs.iter()) {
+        if costs.len() != clq.allowed_tuples.len() {
+            return Err(ProposerError::DimensionMismatch {
+                expected: clq.allowed_tuples.len(),
+                actual: costs.len(),
+            });
+        }
+    }
     let mut reparam: Vec<Vec<Q>> = clique_costs.to_vec();
     for msg in messages {
         if msg.from_clique >= graph.cliques.len() || msg.to_clique >= graph.cliques.len() {
@@ -586,23 +606,21 @@ pub fn evaluate_separator_lower_bound(
         }
     }
 
-    let mut total = Q::zero();
+    let mut clique_bases: Vec<Vec<exact::certificate::CertPayoffBasis>> =
+        Vec::with_capacity(reparam.len());
     for costs in &reparam {
-        let first = match costs.first() {
-            Some(c) => c,
-            None => return Err(ProposerError::EmptyWorldSet),
-        };
-        let mut local_min = first.clone();
-        let mut idx: usize = 1;
-        while idx < costs.len() {
-            if q_lt(&costs[idx], &local_min) {
-                local_min = costs[idx].clone();
-            }
-            idx += 1;
+        if costs.is_empty() {
+            return Err(ProposerError::EmptyWorldSet);
         }
-        total = total.add(&local_min);
+        clique_bases.push(vec![exact::certificate::CertPayoffBasis::DiscreteWorlds {
+            payoffs: costs.clone(),
+        }]);
     }
-    Ok(total)
+    // Delegate exact additive clique lower-bound summation directly to `#![no_std]`
+    // `exact::certificate::check_multi_underlying_additive_infimum`!
+    crate::qmath::verdict_to_result(
+        exact::certificate::check_multi_underlying_additive_infimum(&clique_bases),
+    )
 }
 
 /// **Monotone Coordinate-Ascent Separator-Message Optimizer (`docs/mathematics.md` line 221):**
@@ -621,6 +639,14 @@ pub fn optimize_separator_messages(
             expected: graph.cliques.len(),
             actual: clique_costs.len(),
         });
+    }
+    for (clq, costs) in graph.cliques.iter().zip(clique_costs.iter()) {
+        if costs.len() != clq.allowed_tuples.len() {
+            return Err(ProposerError::DimensionMismatch {
+                expected: clq.allowed_tuples.len(),
+                actual: costs.len(),
+            });
+        }
     }
     let two_pos = PosQ::whole(pos_mag_two());
     let mut reparam: Vec<Vec<Q>> = clique_costs.to_vec();
@@ -799,13 +825,18 @@ pub struct AffinePiece {
     pub slope: Q,
 }
 
-/// **Universal Canonical Piecewise-Affine Payoff Over `Q_{>= 0}`:**
+/// **Universal Canonical Piecewise-Affine Payoff Over `Q_{>= 0}` OR ALL of `Q`:**
 /// Represents ANY single-underlying payoff (option, vertical, box, butterfly, collar, scalar band,
-/// binary digital, range contract, capped future, or ANY linear combination thereof) in ONE closed
-/// algebraic type — zero closed-enum instrument taxonomy!
+/// binary digital, range contract, future, perpetual, swap, CPI/GDP/temperature/spread contract,
+/// or ANY linear combination thereof) in ONE closed algebraic type — zero closed-enum taxonomy!
 #[derive(Clone, PartialEq, Eq)]
 pub struct PiecewiseAffinePayoff {
-    /// Strictly increasing non-empty list of pieces with `pieces[0].start_knot == 0`.
+    /// Domain of the underlying: `NonNegative` (`Q_{>= 0}`) or `FullLine` (all of `Q`, allowing
+    /// negative knots and left-tail rays).
+    domain: exact::certificate::UnderlyingDomain,
+    left_tail_slope: Option<Q>,
+    left_limit_at_first_knot: Option<Q>,
+    /// Strictly increasing non-empty list of pieces (`pieces[0].start_knot == 0` iff `NonNegative`).
     pieces: Vec<AffinePiece>,
 }
 
@@ -819,7 +850,8 @@ impl PiecewiseAffinePayoff {
         pieces.sort_by(|a, b| q_cmp(&a.start_knot, &b.start_knot));
         if !pieces[0].start_knot.is_zero() {
             return Err(ProposerError::InvalidInput(
-                "first AffinePiece must start at 0".to_owned(),
+                "first AffinePiece must start at 0 on Q_{>= 0}; use from_full_line_pieces for Q"
+                    .to_owned(),
             ));
         }
         let mut i: usize = 1;
@@ -831,7 +863,47 @@ impl PiecewiseAffinePayoff {
             }
             i += 1;
         }
-        Ok(PiecewiseAffinePayoff { pieces })
+        Ok(PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::NonNegative,
+            left_tail_slope: None,
+            left_limit_at_first_knot: None,
+            pieces,
+        })
+    }
+
+    /// Construct a piecewise-affine payoff over the ENTIRE real/rational line `Q` (supporting
+    /// negative strikes/knots and negative underlyings such as CPI, GDP, temperatures, spreads,
+    /// futures, and perpetuals).
+    pub fn from_full_line_pieces(
+        mut pieces: Vec<AffinePiece>,
+        left_tail_slope: Q,
+        left_limit_at_first_knot: Q,
+    ) -> Result<Self, ProposerError> {
+        if pieces.is_empty() {
+            return Err(ProposerError::InvalidInput(
+                "PiecewiseAffinePayoff requires at least one piece".to_owned(),
+            ));
+        }
+        pieces.sort_by(|a, b| q_cmp(&a.start_knot, &b.start_knot));
+        let mut i: usize = 1;
+        while i < pieces.len() {
+            if !q_lt(&pieces[i - 1].start_knot, &pieces[i].start_knot) {
+                return Err(ProposerError::InvalidInput(
+                    "AffinePiece knots must be strictly increasing".to_owned(),
+                ));
+            }
+            i += 1;
+        }
+        Ok(PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::FullLine,
+            left_tail_slope: Some(left_tail_slope),
+            left_limit_at_first_knot: Some(left_limit_at_first_knot),
+            pieces,
+        })
+    }
+
+    pub fn domain(&self) -> exact::certificate::UnderlyingDomain {
+        self.domain
     }
 
     pub fn pieces(&self) -> &[AffinePiece] {
@@ -840,6 +912,9 @@ impl PiecewiseAffinePayoff {
 
     pub fn constant(payout: Q) -> Self {
         PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::NonNegative,
+            left_tail_slope: None,
+            left_limit_at_first_knot: None,
             pieces: vec![AffinePiece {
                 start_knot: Q::zero(),
                 at_knot: payout.clone(),
@@ -852,11 +927,14 @@ impl PiecewiseAffinePayoff {
     pub fn forward(strike: Q, multiplier: Q) -> Result<Self, ProposerError> {
         if !q_is_nonneg(&strike) {
             return Err(ProposerError::InvalidInput(
-                "strike must be non-negative".to_owned(),
+                "strike must be non-negative on Q_{>= 0}; use forward_full_line for Q".to_owned(),
             ));
         }
         let v0 = multiplier.mul(&strike.neg());
         Ok(PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::NonNegative,
+            left_tail_slope: None,
+            left_limit_at_first_knot: None,
             pieces: vec![AffinePiece {
                 start_knot: Q::zero(),
                 at_knot: v0.clone(),
@@ -864,6 +942,21 @@ impl PiecewiseAffinePayoff {
                 slope: multiplier,
             }],
         })
+    }
+
+    /// Linear forward / future / perp payoff `multiplier * (S - strike)` over ALL `S in Q`.
+    pub fn forward_full_line(strike: Q, multiplier: Q) -> Self {
+        PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::FullLine,
+            left_tail_slope: Some(multiplier.clone()),
+            left_limit_at_first_knot: Some(Q::zero()),
+            pieces: vec![AffinePiece {
+                start_knot: strike,
+                at_knot: Q::zero(),
+                right_limit: Q::zero(),
+                slope: multiplier,
+            }],
+        }
     }
 
     pub fn call(strike: Q, multiplier: Q) -> Result<Self, ProposerError> {
@@ -874,6 +967,9 @@ impl PiecewiseAffinePayoff {
         }
         if strike.is_zero() {
             return Ok(PiecewiseAffinePayoff {
+                domain: exact::certificate::UnderlyingDomain::NonNegative,
+                left_tail_slope: None,
+                left_limit_at_first_knot: None,
                 pieces: vec![AffinePiece {
                     start_knot: Q::zero(),
                     at_knot: Q::zero(),
@@ -883,6 +979,9 @@ impl PiecewiseAffinePayoff {
             });
         }
         Ok(PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::NonNegative,
+            left_tail_slope: None,
+            left_limit_at_first_knot: None,
             pieces: vec![
                 AffinePiece {
                     start_knot: Q::zero(),
@@ -911,6 +1010,9 @@ impl PiecewiseAffinePayoff {
         }
         let v0 = multiplier.mul(&strike);
         Ok(PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::NonNegative,
+            left_tail_slope: None,
+            left_limit_at_first_knot: None,
             pieces: vec![
                 AffinePiece {
                     start_knot: Q::zero(),
@@ -976,6 +1078,9 @@ impl PiecewiseAffinePayoff {
             return Ok(PiecewiseAffinePayoff::constant(payout));
         }
         Ok(PiecewiseAffinePayoff {
+            domain: exact::certificate::UnderlyingDomain::NonNegative,
+            left_tail_slope: None,
+            left_limit_at_first_knot: None,
             pieces: vec![
                 AffinePiece {
                     start_knot: Q::zero(),
@@ -1006,15 +1111,19 @@ impl PiecewiseAffinePayoff {
     }
 
     /// Exact right-tail slope `lim_{S -> +infty} payoff'(S)`.
+    /// Invariant: `self.pieces` is non-empty by construction.
     pub fn tail_slope(&self) -> Q {
-        match self.pieces.last() {
-            Some(p) => p.slope.clone(),
-            None => Q::zero(),
-        }
+        self.pieces[self.pieces.len() - 1].slope.clone()
     }
 
-    /// Exact payoff at `(spot, side)` for any `spot >= 0`.
+    /// Exact payoff at `(spot, side)` over the payoff's full domain (`Q_{>= 0}` or all of `Q`).
     pub fn eval_at(&self, spot: &Q, side: KnotSide) -> Q {
+        if q_lt(spot, &self.pieces[0].start_knot) {
+            if let (Some(ls), Some(ll0)) = (&self.left_tail_slope, &self.left_limit_at_first_knot)
+            {
+                return ll0.add(&ls.mul(&spot.sub(&self.pieces[0].start_knot)));
+            }
+        }
         // Find rightmost piece with `start_knot <= spot`.
         let mut idx: usize = 0;
         let mut i: usize = 1;
@@ -1033,7 +1142,10 @@ impl PiecewiseAffinePayoff {
                 KnotSide::RightLimit => p.right_limit.clone(),
                 KnotSide::LeftLimit => {
                     if idx == 0 {
-                        p.at_knot.clone()
+                        match &self.left_limit_at_first_knot {
+                            Some(ll0) => ll0.clone(),
+                            None => p.at_knot.clone(),
+                        }
                     } else {
                         let prev = &self.pieces[idx - 1];
                         prev.right_limit
@@ -1057,7 +1169,15 @@ impl PiecewiseAffinePayoff {
                 slope: p.slope.mul(factor),
             });
         }
-        PiecewiseAffinePayoff { pieces: out }
+        PiecewiseAffinePayoff {
+            domain: self.domain,
+            left_tail_slope: self.left_tail_slope.as_ref().map(|s| s.mul(factor)),
+            left_limit_at_first_knot: self
+                .left_limit_at_first_knot
+                .as_ref()
+                .map(|v| v.mul(factor)),
+            pieces: out,
+        }
     }
 
     /// Closed exact pointwise sum `self + other` over the union of breakpoints!
@@ -1071,6 +1191,34 @@ impl PiecewiseAffinePayoff {
         }
         knots.sort_by(q_cmp);
         knots.dedup();
+
+        let is_full_line = matches!(
+            (self.domain, other.domain),
+            (exact::certificate::UnderlyingDomain::FullLine, _)
+                | (_, exact::certificate::UnderlyingDomain::FullLine)
+        );
+        let (domain, left_tail_slope, left_limit_at_first_knot) = if is_full_line {
+            let ls_self = match &self.left_tail_slope {
+                Some(v) => v.clone(),
+                None => Q::zero(),
+            };
+            let ls_other = match &other.left_tail_slope {
+                Some(v) => v.clone(),
+                None => Q::zero(),
+            };
+            let ls = ls_self.add(&ls_other);
+            let k0 = &knots[0];
+            let ll0 = self
+                .eval_at(k0, KnotSide::LeftLimit)
+                .add(&other.eval_at(k0, KnotSide::LeftLimit));
+            (
+                exact::certificate::UnderlyingDomain::FullLine,
+                Some(ls),
+                Some(ll0),
+            )
+        } else {
+            (exact::certificate::UnderlyingDomain::NonNegative, None, None)
+        };
 
         let mut out: Vec<AffinePiece> = Vec::with_capacity(knots.len());
         for k in knots {
@@ -1090,10 +1238,20 @@ impl PiecewiseAffinePayoff {
                 slope: s1.add(&s2),
             });
         }
-        PiecewiseAffinePayoff { pieces: out }
+        PiecewiseAffinePayoff {
+            domain,
+            left_tail_slope,
+            left_limit_at_first_knot,
+            pieces: out,
+        }
     }
 
     fn slope_right_of(&self, spot: &Q) -> Q {
+        if q_lt(spot, &self.pieces[0].start_knot) {
+            if let Some(ls) = &self.left_tail_slope {
+                return ls.clone();
+            }
+        }
         let mut idx: usize = 0;
         let mut i: usize = 1;
         while i < self.pieces.len() {
@@ -1107,11 +1265,11 @@ impl PiecewiseAffinePayoff {
         self.pieces[idx].slope.clone()
     }
 
-    /// **Exact global infimum over ALL uncountably many `S in Q_{>= 0}`:**
-    /// Delegates directly to `#![no_std]` `exact::certificate::check_piecewise_infimum`.
-    /// Returns `None` iff `tail_slope < 0` (unbounded below as `S -> +infty`); otherwise returns
-    /// the exact global infimum attained across all knots and left/right limits in `O(knots)`!
-    pub fn exact_infimum_over_nonneg_q(&self) -> Option<Q> {
+    /// **Exact global infimum verdict over ALL uncountably many `S` in `self.domain`:**
+    /// Delegates directly to `#![no_std]` `exact::certificate::check_piecewise_infimum_on_domain`,
+    /// preserving exact `Verdict::Established`, `Verdict::Refuted(LeftTailRay | RightTailRay, ...)`,
+    /// or `Verdict::Rejected`.
+    pub fn exact_infimum_verdict(&self) -> exact::certificate::Verdict<Q> {
         let cert_pieces: Vec<exact::certificate::CertAffinePiece> = self
             .pieces
             .iter()
@@ -1122,7 +1280,22 @@ impl PiecewiseAffinePayoff {
                 slope: p.slope.clone(),
             })
             .collect();
-        match exact::certificate::check_piecewise_infimum(&cert_pieces) {
+        let ls = match &self.left_tail_slope {
+            Some(v) => exact::opt::Opt::Some { value: v.clone() },
+            None => exact::opt::Opt::None,
+        };
+        let ll0 = match &self.left_limit_at_first_knot {
+            Some(v) => exact::opt::Opt::Some { value: v.clone() },
+            None => exact::opt::Opt::None,
+        };
+        exact::certificate::check_piecewise_infimum_on_domain(self.domain, &ls, &ll0, &cert_pieces)
+    }
+
+    /// **Exact global infimum over ALL uncountably many `S in Q_{>= 0}`:**
+    /// Delegates directly to `#![no_std]` `exact::certificate::check_piecewise_infimum`.
+    /// Returns `None` iff `tail_slope < 0` (unbounded below as `S -> +infty`).
+    pub fn exact_infimum_over_nonneg_q(&self) -> Option<Q> {
+        match self.exact_infimum_verdict() {
             exact::certificate::Verdict::Established { checked } => Some(checked),
             exact::certificate::Verdict::Refuted { .. }
             | exact::certificate::Verdict::Rejected { .. } => None,
@@ -1130,15 +1303,19 @@ impl PiecewiseAffinePayoff {
     }
 }
 
-/// Canonical finite quotient of `S in Q_{>= 0}` for ANY family of `PiecewiseAffinePayoff`s.
+/// Canonical finite quotient of `S in Q_{>= 0}` or `S in Q` for ANY family of `PiecewiseAffinePayoff`s.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PiecewiseQuotient {
+    pub domain: exact::certificate::UnderlyingDomain,
     pub knot_labels: Vec<(Q, KnotSide)>,
     pub world_payoffs: Vec<Vec<Q>>,
     pub tail_slope: Vec<Q>,
+    /// Left-tail slopes as `S -> -infty` (empty when `domain == NonNegative`).
+    pub left_tail_slope: Vec<Q>,
 }
 
-/// Compile the exact canonical knot quotient of `instruments` over ALL `S in Q_{>= 0}`.
+/// Compile the exact canonical knot quotient of `instruments` over their union domain
+/// (`Q_{>= 0}` if all are `NonNegative`, or all of `Q` if any is `FullLine`).
 pub fn compile_knot_worlds(
     instruments: &[PiecewiseAffinePayoff],
 ) -> Result<PiecewiseQuotient, ProposerError> {
@@ -1147,7 +1324,19 @@ pub fn compile_knot_worlds(
             "at least one instrument required".to_owned(),
         ));
     }
-    let mut knots: Vec<Q> = vec![Q::zero()];
+    let is_full_line = instruments
+        .iter()
+        .any(|inst| matches!(inst.domain, exact::certificate::UnderlyingDomain::FullLine));
+    let domain = if is_full_line {
+        exact::certificate::UnderlyingDomain::FullLine
+    } else {
+        exact::certificate::UnderlyingDomain::NonNegative
+    };
+    let mut knots: Vec<Q> = if is_full_line {
+        Vec::new()
+    } else {
+        vec![Q::zero()]
+    };
     for inst in instruments {
         for piece in inst.pieces() {
             knots.push(piece.start_knot.clone());
@@ -1158,18 +1347,19 @@ pub fn compile_knot_worlds(
 
     let mut knot_labels: Vec<(Q, KnotSide)> = Vec::new();
     for k in knots {
+        let has_left = is_full_line || k.is_positive();
         let mut has_jump = false;
         for inst in instruments {
             let at = inst.eval_at(&k, KnotSide::AtPoint);
             let right = inst.eval_at(&k, KnotSide::RightLimit);
             let left = inst.eval_at(&k, KnotSide::LeftLimit);
-            if at != right || (k.is_positive() && at != left) {
+            if at != right || (has_left && at != left) {
                 has_jump = true;
                 break;
             }
         }
         if has_jump {
-            if k.is_positive() {
+            if has_left {
                 knot_labels.push((k.clone(), KnotSide::LeftLimit));
             }
             knot_labels.push((k.clone(), KnotSide::AtPoint));
@@ -1192,17 +1382,31 @@ pub fn compile_knot_worlds(
         .iter()
         .map(PiecewiseAffinePayoff::tail_slope)
         .collect();
+    let left_tail_slope: Vec<Q> = if is_full_line {
+        instruments
+            .iter()
+            .map(|inst| match &inst.left_tail_slope {
+                Some(v) => v.clone(),
+                None => Q::zero(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(PiecewiseQuotient {
+        domain,
         knot_labels,
         world_payoffs,
         tail_slope,
+        left_tail_slope,
     })
 }
 
-/// **Exact continuous-spot static arbitrage certification over ALL `S in Q_{>= 0}`:**
-/// Compiles arbitrary `PiecewiseAffinePayoff` claims into their exact knot + tail-slope quotient,
-/// solves the exact finite-depth `Tier1Bracket`, AND cross-verifies the resulting portfolio sum
-/// directly via `PiecewiseAffinePayoff::exact_infimum_over_nonneg_q()`!
+/// **Exact continuous-spot static arbitrage certification over ALL `S in Q_{>= 0}` or `S in Q`:**
+/// Compiles arbitrary `PiecewiseAffinePayoff` claims into their exact knot + tail-slope quotient
+/// (including both `S -> +infty` and, on `FullLine`, `S -> -infty` rays), solves the exact
+/// finite-depth `Tier1Bracket`, AND cross-verifies the resulting portfolio sum directly via
+/// `#![no_std]` `exact::certificate::check_piecewise_infimum_on_domain`!
 pub fn propose_piecewise_replication_bracket(
     instruments: &[PiecewiseAffinePayoff],
     books: &[InstrumentBook],
@@ -1214,16 +1418,36 @@ pub fn propose_piecewise_replication_bracket(
         });
     }
     let quotient = compile_knot_worlds(instruments)?;
-    let has_nonzero_slope = quotient.tail_slope.iter().any(|s| !s.is_zero());
-    let tail_constraints: Vec<Vec<Q>> = if has_nonzero_slope {
-        vec![quotient.tail_slope.clone()]
-    } else {
-        Vec::new()
-    };
+    let mut tail_constraints: Vec<Vec<Q>> = Vec::new();
+    if quotient.tail_slope.iter().any(|s| !s.is_zero()) {
+        tail_constraints.push(quotient.tail_slope.clone());
+    }
+    // For `FullLine`, `S -> -infty` requires `sum_i w_i * left_tail_slope_i <= 0`, i.e.
+    // `sum_i w_i * (-left_tail_slope_i) >= 0`.
+    if quotient.left_tail_slope.iter().any(|s| !s.is_zero()) {
+        tail_constraints.push(quotient.left_tail_slope.iter().map(Q::neg).collect());
+    }
     let bracket = solve_tier1_bracket(books, &quotient.world_payoffs, &tail_constraints, None)?;
 
-    // Independent algebraic cross-check across ALL uncountably many `S in Q_{>= 0}`!
-    let mut combined = PiecewiseAffinePayoff::constant(Q::zero());
+    // Independent algebraic cross-check across ALL uncountably many `S` in `quotient.domain`
+    // directly inside `#![no_std]` `exact::certificate::check_piecewise_infimum_on_domain`!
+    let mut combined = match quotient.domain {
+        exact::certificate::UnderlyingDomain::NonNegative => {
+            PiecewiseAffinePayoff::constant(Q::zero())
+        }
+        exact::certificate::UnderlyingDomain::FullLine => {
+            PiecewiseAffinePayoff::from_full_line_pieces(
+                vec![AffinePiece {
+                    start_knot: Q::zero(),
+                    at_knot: Q::zero(),
+                    right_limit: Q::zero(),
+                    slope: Q::zero(),
+                }],
+                Q::zero(),
+                Q::zero(),
+            )?
+        }
+    };
     let mut i: usize = 0;
     while i < instruments.len() {
         if !bracket.primal.weights[i].is_zero() {
@@ -1231,13 +1455,16 @@ pub fn propose_piecewise_replication_bracket(
         }
         i += 1;
     }
-    let inf_ok = match combined.exact_infimum_over_nonneg_q() {
-        Some(inf_val) => q_le(&bracket.primal.worst_world_payoff, &inf_val),
-        None => false,
+    let inf_ok = match combined.exact_infimum_verdict() {
+        exact::certificate::Verdict::Established { checked } => {
+            q_le(&bracket.primal.worst_world_payoff, &checked)
+        }
+        exact::certificate::Verdict::Refuted { .. }
+        | exact::certificate::Verdict::Rejected { .. } => false,
     };
     if !inf_ok {
         return Err(ProposerError::VerificationFailed(
-            "portfolio failed exact algebraic infimum check over Q_{>= 0}".to_owned(),
+            "portfolio failed exact algebraic infimum check over its underlying domain".to_owned(),
         ));
     }
     Ok((quotient, bracket))
@@ -1410,10 +1637,48 @@ pub fn solve_topk_cvar_subbasket(
         }
         l5 += 1;
     }
-    let cvar_threshold_t = primal[t_col].clone();
-    let cvar_excess_u = primal[u_start..u_start + n].to_vec();
-    let max_settlement_liability = cap_k.mul(&cvar_threshold_t).add(&q_sum(&cvar_excess_u));
-    let certified_surplus = bid_proceeds.sub(&max_settlement_liability);
+    // Account for non-convex `flat_ticket_fee` on every touched instrument (`short_quantities[i] > 0`).
+    let mut ticket_fees = Q::zero();
+    let mut k_f: usize = 0;
+    while k_f < n {
+        if short_quantities[k_f].is_positive() {
+            ticket_fees = ticket_fees.add(&books[k_f].flat_ticket_fee);
+        }
+        k_f += 1;
+    }
+    bid_proceeds = bid_proceeds.sub(&ticket_fees);
+    gross_collateral_used = gross_collateral_used.add(&ticket_fees);
+    let mut cvar_threshold_t = primal[t_col].clone();
+    let mut cvar_excess_u = primal[u_start..u_start + n].to_vec();
+    let mut max_settlement_liability = cap_k.mul(&cvar_threshold_t).add(&q_sum(&cvar_excess_u));
+    let mut certified_surplus = bid_proceeds.sub(&max_settlement_liability);
+    let budget_breached = match max_collateral_budget {
+        Some(bud) => !matches!(
+            exact::certificate::check_pool_funding(
+                &[exact::certificate::CertPoolBalance {
+                    pool_id: 0,
+                    cash: bud.clone(),
+                    existing_encumbrance: Q::zero(),
+                }],
+                &[exact::certificate::CertPoolEntry {
+                    pool_id: 0,
+                    amount: gross_collateral_used.clone(),
+                }],
+                &[],
+            ),
+            exact::certificate::Verdict::Established { .. }
+        ),
+        None => false,
+    };
+    if certified_surplus.is_negative() || budget_breached {
+        short_quantities = vec![Q::zero(); n];
+        bid_proceeds = Q::zero();
+        gross_collateral_used = Q::zero();
+        cvar_threshold_t = Q::zero();
+        cvar_excess_u = vec![Q::zero(); n];
+        max_settlement_liability = Q::zero();
+        certified_surplus = Q::zero();
+    }
 
     Ok(TopKCvarSubBasketSolution {
         short_quantities,
@@ -1749,8 +2014,8 @@ pub fn evaluate_pbox_short_basket(
             "max_leg_short_qty must be non-negative".to_owned(),
         ));
     }
-    let mut mass_sum = Q::zero();
-    let mut global_sup = focal_elements[0].sup_cap.clone();
+    let mut masses: Vec<Q> = Vec::with_capacity(focal_elements.len());
+    let mut focal_floors: Vec<Q> = Vec::with_capacity(focal_elements.len());
     let mut choquet_cap = Q::zero();
     for el in focal_elements {
         if !el.mass.is_positive() || !q_is_nonneg(&el.sup_cap) {
@@ -1758,18 +2023,37 @@ pub fn evaluate_pbox_short_basket(
                 "focal element requires mass > 0 and sup_cap >= 0".to_owned(),
             ));
         }
-        mass_sum = mass_sum.add(&el.mass);
-        if q_gt(&el.sup_cap, &global_sup) {
-            global_sup = el.sup_cap.clone();
-        }
+        masses.push(el.mass.clone());
+        focal_floors.push(net_proceeds.sub(&el.sup_cap.mul(max_leg_short_qty)));
         choquet_cap = choquet_cap.add(&el.mass.mul(&el.sup_cap));
     }
-    if mass_sum != Q::one() {
-        return Err(ProposerError::InvalidInput(
-            "RandomSet/PBox focal masses must sum strictly to 1".to_owned(),
-        ));
-    }
-    let unconditional_structural_floor = net_proceeds.sub(&global_sup.mul(max_leg_short_qty));
+    // Verify focal mass distribution validity directly inside `#![no_std]` `exact::certificate`
+    // via `check_grow_step` (unit constant e-variable verifies `masses >= 0` and `sum(masses) == 1`)!
+    let ones = vec![Q::one(); masses.len()];
+    let _ = crate::qmath::verdict_to_result(exact::certificate::check_grow_step(
+        &[masses],
+        &ones,
+        &Q::zero(),
+        0,
+        &Q::one(),
+        &Q::one(),
+    ))?;
+    // Certify unconditional structural floor over all focal elements directly through `#![no_std]`
+    // `exact::certificate::check_multi_basis_payoff_infimum(DiscreteWorlds)`!
+    let unconditional_structural_floor = crate::qmath::verdict_to_result(
+        exact::certificate::check_multi_basis_payoff_infimum(&[
+            exact::certificate::CertPayoffBasis::DiscreteWorlds {
+                payoffs: focal_floors,
+            },
+        ]),
+    )?;
+    let neg_caps: Vec<Q> = focal_elements.iter().map(|e| e.sup_cap.neg()).collect();
+    let global_sup = crate::qmath::verdict_to_result(
+        exact::certificate::check_multi_basis_payoff_infimum(&[
+            exact::certificate::CertPayoffBasis::DiscreteWorlds { payoffs: neg_caps },
+        ]),
+    )?
+    .neg();
     let choquet_lower_expected_surplus = net_proceeds.sub(&choquet_cap.mul(max_leg_short_qty));
     Ok(PBoxShortBasketValuation {
         global_sup_cap: global_sup,

@@ -19,13 +19,21 @@
 
 use std::collections::BTreeMap;
 
+use exact::amount::Rounding;
 use exact::certificate::{
-    check_disjoint_rfq_exit, check_phase2_prefix_release, check_pool_funding,
-    check_treasury_transfer, directional_ladder_margin as cert_directional_ladder_margin,
-    mutually_exclusive_margin, proper_subset_partial_fill_min, CertPoolBalance, CertPoolEntry,
+    check_cancel_relief, check_clearing_margin, check_disjoint_rfq_exit,
+    check_multi_numeraire_pool_funding, check_partial_fill_exposure, check_pathwise_solvency,
+    check_phase2_prefix_release, check_pool_funding, check_sequential_prefix_exposure,
+    check_treasury_transition, directional_ladder_margin as cert_directional_ladder_margin,
+    mutually_exclusive_margin, CertClearingRule, CertEscrowStatus, CertMultiNumerairePool,
+    CertPathTrajectory, CertPoolBalance, CertPoolEntry, CertTreasuryOp,
 };
+use exact::fees::FeeSchedule;
+use exact::funding::linear_order_bounds;
 use exact::name::Agreement;
-use exact::num::{PosQ, Sign, Q};
+use exact::num::{PosMag, PosQ, Sign, Q};
+use exact::opt::Opt;
+use exact::schema::Side;
 
 use crate::qmath::{q_cmp, q_div, q_gt, q_is_nonneg, q_le, q_lt, verdict_to_result, ProposerError};
 
@@ -126,11 +134,49 @@ pub fn joint_cash_inventory_min_pnl(
     Ok((base, worst_fills))
 }
 
-/// **Exact `O(n)` Arbitrary-Size Proper-Subset Partial-Fill Minimum
-/// (`AsynchronousExecution.lean::proper_subset_partial_fill_exact`):**
-/// Delegates directly to `#![no_std]` `exact::certificate::proper_subset_partial_fill_min`.
-pub fn exact_proper_subset_min(leg_returns: &[Q]) -> Result<Q, ProposerError> {
-    verdict_to_result(proper_subset_partial_fill_min(leg_returns))
+/// **Exact `O(|Gamma| * M)` Fractional Partial-Fill Exposure Over All Worlds & Partial Fills:**
+/// Delegates directly to `#![no_std]` `exact::certificate::check_partial_fill_exposure` (zero `2^M`
+/// enumeration, zero fixed leg cutoff, exact multi-world payoff correlation + flat ticket fees).
+pub fn verify_partial_fill_exposure(
+    world_payoffs: &[Vec<Q>],
+    signed_qtys: &[Q],
+    leg_costs: &[Q],
+    leg_flat_fees: &[Q],
+    max_loss_bound: Option<&Q>,
+) -> Result<Q, ProposerError> {
+    let cap = match max_loss_bound {
+        Some(c) => Opt::Some { value: c.clone() },
+        None => Opt::None,
+    };
+    verdict_to_result(check_partial_fill_exposure(
+        world_payoffs,
+        signed_qtys,
+        leg_costs,
+        leg_flat_fees,
+        &cap,
+    ))
+}
+
+/// **Exact `O(|Gamma| * M)` Sequential Execution-Prefix Exposure Over All Worlds:**
+/// Delegates directly to `#![no_std]` `exact::certificate::check_sequential_prefix_exposure`.
+pub fn verify_sequential_prefix_exposure(
+    world_payoffs: &[Vec<Q>],
+    signed_qtys: &[Q],
+    leg_costs: &[Q],
+    leg_flat_fees: &[Q],
+    max_loss_bound: Option<&Q>,
+) -> Result<Q, ProposerError> {
+    let cap = match max_loss_bound {
+        Some(c) => Opt::Some { value: c.clone() },
+        None => Opt::None,
+    };
+    verdict_to_result(check_sequential_prefix_exposure(
+        world_payoffs,
+        signed_qtys,
+        leg_costs,
+        leg_flat_fees,
+        &cap,
+    ))
 }
 
 /// One leg in a sequential multi-leg execution schedule (`seqExpectedUnwindCost_global_perm_optimal`).
@@ -143,10 +189,31 @@ pub struct SequentialLegSpec {
     pub unwind_cost: Q,
 }
 
+fn fragility_tier(leg: &SequentialLegSpec) -> u8 {
+    let one_minus_p = Q::one().sub(&leg.fill_prob);
+    if one_minus_p.is_positive() {
+        if leg.fill_prob.is_zero() || leg.unwind_cost.is_zero() {
+            0
+        } else {
+            1
+        }
+    } else if leg.unwind_cost.is_zero() {
+        2
+    } else {
+        3
+    }
+}
+
 /// **Global `n!`-Optimal Execution Fragility Ordering (`seqExpectedUnwindCost_global_perm_optimal`):**
-/// Sorts legs in ascending division-free fragility preorder `p_a*(1 - p_b)*u_a <= p_b*(1 - p_a)*u_b`
-/// (strictly placing guaranteed-fill legs `p = 1, u > 0` LAST), minimizing expected unwind cost
-/// across ALL `n!` permutations! Returns `(sorted_indices, expected_unwind_cost)`.
+/// Sorts legs under the strict transitive total preorder on fragility `p u / (1 - p) in [0, +inf]`:
+/// - Tier 0 (`p < 1 && (p == 0 || u == 0)`): fragility `0` (executed first);
+/// - Tier 1 (`0 < p < 1 && u > 0`): ordered by exact cross-multiplication
+///   `p_a * u_a * (1 - p_b) <= p_b * u_b * (1 - p_a)` (strictly transitive since `1 - p > 0`);
+/// - Tier 2 (`p == 1 && u == 0`): zero-cost guaranteed leg (neutral);
+/// - Tier 3 (`p == 1 && u > 0`): fragility `+inf` (guaranteed fill with positive unwind cost,
+///   strictly placed LAST!).
+///
+/// Ties break deterministically by `leg.id`. Returns `(sorted_indices, expected_unwind_cost)`.
 pub fn optimal_fragility_order(
     legs: &[SequentialLegSpec],
 ) -> Result<(Vec<usize>, Q), ProposerError> {
@@ -162,22 +229,29 @@ pub fn optimal_fragility_order(
     }
     let mut order: Vec<usize> = (0..legs.len()).collect();
     order.sort_by(|&a, &b| {
-        let one_minus_b = Q::one().sub(&legs[b].fill_prob);
-        let one_minus_a = Q::one().sub(&legs[a].fill_prob);
-        let lhs = legs[a]
-            .fill_prob
-            .mul(&one_minus_b)
-            .mul(&legs[a].unwind_cost);
-        let rhs = legs[b]
-            .fill_prob
-            .mul(&one_minus_a)
-            .mul(&legs[b].unwind_cost);
-        let cmp = q_cmp(&lhs, &rhs);
-        if cmp == std::cmp::Ordering::Equal {
-            legs[a].id.cmp(&legs[b].id)
-        } else {
-            cmp
+        let ta = fragility_tier(&legs[a]);
+        let tb = fragility_tier(&legs[b]);
+        let tier_cmp = ta.cmp(&tb);
+        if tier_cmp != std::cmp::Ordering::Equal {
+            return tier_cmp;
         }
+        if ta == 1 {
+            let one_minus_b = Q::one().sub(&legs[b].fill_prob);
+            let one_minus_a = Q::one().sub(&legs[a].fill_prob);
+            let lhs = legs[a]
+                .fill_prob
+                .mul(&one_minus_b)
+                .mul(&legs[a].unwind_cost);
+            let rhs = legs[b]
+                .fill_prob
+                .mul(&one_minus_a)
+                .mul(&legs[b].unwind_cost);
+            let ratio_cmp = q_cmp(&lhs, &rhs);
+            if ratio_cmp != std::cmp::Ordering::Equal {
+                return ratio_cmp;
+            }
+        }
+        legs[a].id.cmp(&legs[b].id)
     });
 
     // Exact sequential expected unwind cost:
@@ -585,7 +659,50 @@ pub fn build_and_verify_funding_witness(
                     "CashSecured parameters must be non-negative".to_owned(),
                 ));
             }
-            let req = qty.mul(&limit_px.add(max_fee_per_ct)).add(max_flat_fee);
+            let req = if qty.is_zero() {
+                max_flat_fee.clone()
+            } else if limit_px.is_zero() {
+                // Zero-price acquisition: only per-contract + flat fees.
+                let grid = PosQ::unit_fraction(PosMag::from_u64(1_000_000_000).expect("nz"));
+                let fee_sched = FeeSchedule::PerContract {
+                    rate: max_fee_per_ct.clone(),
+                    rounding: Rounding::Up,
+                    quantum: grid.clone(),
+                };
+                match exact::fees::fill_fee(&fee_sched, qty, &Q::zero(), &Q::one()) {
+                    Opt::Some { value } => value.add(max_flat_fee),
+                    Opt::None => {
+                        return Err(ProposerError::Rejected(
+                            exact::certificate::RejectReason::InvalidFeeSchedule,
+                        ));
+                    }
+                }
+            } else {
+                // Compute exact cash-secured outlay inside `#![no_std]` `exact::funding::linear_order_bounds`!
+                let fine_grid = PosQ::unit_fraction(PosMag::from_u64(1_000_000_000_000).expect("nz"));
+                let var_sched = FeeSchedule::PerContract {
+                    rate: max_fee_per_ct.clone(),
+                    rounding: Rounding::Up,
+                    quantum: fine_grid.clone(),
+                };
+                match linear_order_bounds(
+                    Side::Buy,
+                    qty,
+                    limit_px,
+                    &Opt::None,
+                    false,
+                    &Opt::None,
+                    &[var_sched],
+                    &fine_grid,
+                ) {
+                    Opt::Some { value } => value.worst_debit.add(max_flat_fee),
+                    Opt::None => {
+                        return Err(ProposerError::Rejected(
+                            exact::certificate::RejectReason::InvalidFeeSchedule,
+                        ));
+                    }
+                }
+            };
             reserves.insert(pool.clone(), req);
         }
         FundingSpec::AtomicDebitVertical {
@@ -610,7 +727,16 @@ pub fn build_and_verify_funding_witness(
                         .to_owned(),
                 ));
             }
-            let req = qty.mul(&max_debit.add(max_fee_per_ct)).add(max_flat_fee);
+            // Route atomic BAG vertical margin directly through `#![no_std]` `exact::certificate::check_clearing_margin`!
+            let debit_total = qty.mul(&max_debit.add(max_fee_per_ct)).add(max_flat_fee);
+            let req = verdict_to_result(check_clearing_margin(&CertClearingRule::AtomicBagVertical {
+                is_debit: true,
+                long_strike: multiplier.mul(k_lo),
+                short_strike: multiplier.mul(k_hi),
+                qty: qty.clone(),
+                debit_cost_or_credit_proceeds: debit_total,
+                credit_offsets_margin: false,
+            }))?;
             reserves.insert(pool.clone(), req);
         }
         FundingSpec::AtomicCreditVertical {
@@ -634,10 +760,25 @@ pub fn build_and_verify_funding_witness(
                         .to_owned(),
                 ));
             }
-            let width = multiplier.mul(&k_hi.sub(k_lo));
-            let net_per_ct = Q::zero().max(&width.add(max_fee_per_ct).sub(min_credit));
-            let req = qty.mul(&net_per_ct).add(max_flat_fee);
-            reserves.insert(pool.clone(), req);
+            // Route atomic BAG credit-vertical margin directly through `#![no_std]`
+            // `exact::certificate::check_clearing_margin` (spread width computed inside `exact`!)!
+            let net_credit = qty.mul(min_credit).sub(&qty.mul(max_fee_per_ct)).sub(max_flat_fee);
+            let (credit_proceeds, fee_add) = if net_credit.is_negative() {
+                (Q::zero(), net_credit.neg())
+            } else {
+                (net_credit, Q::zero())
+            };
+            let base_margin = verdict_to_result(check_clearing_margin(
+                &CertClearingRule::AtomicBagVertical {
+                    is_debit: false,
+                    long_strike: multiplier.mul(k_lo),
+                    short_strike: multiplier.mul(k_hi),
+                    qty: qty.clone(),
+                    debit_cost_or_credit_proceeds: credit_proceeds,
+                    credit_offsets_margin: true,
+                },
+            ))?;
+            reserves.insert(pool.clone(), base_margin.add(&fee_add));
         }
         FundingSpec::MultiLegAsync { legs } => {
             if legs.is_empty() {
@@ -701,8 +842,65 @@ pub fn build_and_verify_funding_witness(
         per_pool_additional_reserve: reserves,
         per_pool_post_encumbrance_floor: post_enc,
     };
+    if let FundingSpec::CancelOrder {
+        pool,
+        post_cancel_encumbrance,
+    } = spec
+    {
+        // Risk-reducing cancels route through `exact::certificate::check_cancel_relief` so
+        // risk-reducing cancels are admitted even at `$0` free headroom (or under maintenance
+        // recovery), while cancels that increase exposure above pool cash are rejected!
+        let pb = pools
+            .iter()
+            .find(|p| &p.pool == pool)
+            .ok_or(ProposerError::Rejected(
+                exact::certificate::RejectReason::PoolMissing,
+            ))?;
+        let _headroom = verdict_to_result(check_cancel_relief(
+            &pb.cash,
+            &pb.existing_encumbrance,
+            post_cancel_encumbrance,
+        ))?;
+        return Ok(witness);
+    }
     verify_funding_witness(pools, &witness)?;
     Ok(witness)
+}
+
+/// Delegate any declarative clearinghouse margin rule directly to `#![no_std]`
+/// `exact::certificate::check_clearing_margin`.
+pub fn verify_clearing_margin(rule: &CertClearingRule) -> Result<Q, ProposerError> {
+    verdict_to_result(check_clearing_margin(rule))
+}
+
+/// Delegate path-wise intermediate MTM/funding/VM/liquidation solvency directly to `#![no_std]`
+/// `exact::certificate::check_pathwise_solvency` (MTM computed strictly inside `exact`).
+pub fn verify_pathwise_solvency(
+    initial_equity: &Q,
+    positions: &[Q],
+    entry_prices: &[Q],
+    trajectories: &[CertPathTrajectory],
+) -> Result<Q, ProposerError> {
+    verdict_to_result(check_pathwise_solvency(
+        initial_equity,
+        positions,
+        entry_prices,
+        trajectories,
+    ))
+}
+
+/// Delegate multi-numeraire segregated collateral funding (haircuts + FX bounds) directly to
+/// `#![no_std]` `exact::certificate::check_multi_numeraire_pool_funding`.
+pub fn verify_multi_numeraire_funding(
+    pools: &[CertMultiNumerairePool],
+    additional_reserves: &[CertPoolEntry],
+    post_cancel_floors: &[CertPoolEntry],
+) -> Result<Q, ProposerError> {
+    verdict_to_result(check_multi_numeraire_pool_funding(
+        pools,
+        additional_reserves,
+        post_cancel_floors,
+    ))
 }
 
 pub fn verify_funding_witness(
@@ -798,44 +996,89 @@ pub fn verify_disjoint_rfq_exit_partition(
 //           `provenance_gated_martingale_drain_impossible`)
 // =================================================================================================
 
-/// One keyed in-transit rail transfer held in escrow until exchange-confirmed settlement or refund.
+/// Crash-safe lifecycle status of a keyed escrow transfer (tombstones preserve idempotency across
+/// retries and restarts so finalized keys can never be re-initiated or double-settled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscrowStatus {
+    InTransit,
+    Settled,
+    Refunded,
+}
+
+/// One keyed rail transfer held in escrow with crash-safe idempotent tombstone status.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EscrowTransfer {
     pub from_pool: PoolKey,
     pub to_pool: PoolKey,
     pub principal: Q,
+    pub status: EscrowStatus,
 }
 
 /// **Canonical 4-Account Multi-Venue Treasury State (`CollateralNetwork.lean::TreasuryState`):**
-/// Four orthogonal accounts — `cash`, keyed `escrow`, `inv_equity`, and provenance-matched
-/// `mig_avail[(src, dst)]` — preserving exact balance-sheet conservation across every rail event
-/// and structurally eliminating Martingale loss funding.
+/// Four orthogonal accounts — `cash` (with per-pool `encumbrance`), keyed tombstoned `escrow`,
+/// `inv_equity`, and provenance-matched `mig_avail[(src, dst)]` — preserving exact balance-sheet
+/// conservation across every rail event and structurally eliminating Martingale loss funding.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TreasuryState {
     pub cash: BTreeMap<PoolKey, Q>,
+    pub encumbrance: BTreeMap<PoolKey, Q>,
     pub escrow: BTreeMap<String, EscrowTransfer>,
     pub inv_equity: BTreeMap<PoolKey, Q>,
     pub mig_avail: BTreeMap<(PoolKey, PoolKey), Q>,
+}
+
+fn escrow_status_to_cert(status: Option<EscrowStatus>) -> CertEscrowStatus {
+    match status {
+        None => CertEscrowStatus::Absent,
+        Some(EscrowStatus::InTransit) => CertEscrowStatus::InTransit,
+        Some(EscrowStatus::Settled) => CertEscrowStatus::Settled,
+        Some(EscrowStatus::Refunded) => CertEscrowStatus::Refunded,
+    }
+}
+
+fn cert_to_escrow_status(status: CertEscrowStatus) -> EscrowStatus {
+    match status {
+        CertEscrowStatus::Absent | CertEscrowStatus::InTransit => EscrowStatus::InTransit,
+        CertEscrowStatus::Settled => EscrowStatus::Settled,
+        CertEscrowStatus::Refunded => EscrowStatus::Refunded,
+    }
 }
 
 impl TreasuryState {
     pub fn new(cash: BTreeMap<PoolKey, Q>, inv_equity: BTreeMap<PoolKey, Q>) -> Self {
         TreasuryState {
             cash,
+            encumbrance: BTreeMap::new(),
             escrow: BTreeMap::new(),
             inv_equity,
             mig_avail: BTreeMap::new(),
         }
     }
 
-    /// Exact total credal equity across all 4 orthogonal accounts (`cash + escrow + inv_equity`).
+    pub fn with_encumbrance(
+        cash: BTreeMap<PoolKey, Q>,
+        encumbrance: BTreeMap<PoolKey, Q>,
+        inv_equity: BTreeMap<PoolKey, Q>,
+    ) -> Self {
+        TreasuryState {
+            cash,
+            encumbrance,
+            escrow: BTreeMap::new(),
+            inv_equity,
+            mig_avail: BTreeMap::new(),
+        }
+    }
+
+    /// Exact total credal equity across all 4 orthogonal accounts (`cash + in_transit_escrow + inv_equity`).
     pub fn total_credal_equity(&self) -> Q {
         let mut acc = Q::zero();
         for v in self.cash.values() {
             acc = acc.add(v);
         }
         for e in self.escrow.values() {
-            acc = acc.add(&e.principal);
+            if e.status == EscrowStatus::InTransit {
+                acc = acc.add(&e.principal);
+            }
         }
         for v in self.inv_equity.values() {
             acc = acc.add(v);
@@ -864,13 +1107,9 @@ impl TreasuryState {
         Ok(())
     }
 
-    /// Initiate a provenance-gated, idempotent transfer (`treasury_initiate_conservation` &
-    /// `provenance_gated_martingale_drain_impossible`):
-    /// - Duplicate `transfer_key` is strictly idempotent (no-op);
-    /// - Enforces `0 < amount <= mig_avail[(from, to)]`, `amount + fee <= cash[from]`, and
-    ///   `total_credal_equity - fee >= equity_floor`;
-    /// - Debits `cash[from]` by `amount + fee`, debits `mig_avail` by `amount`, credits `escrow[key]`
-    ///   by `amount`, leaves `cash[to]` untouched, changing `total_credal_equity` by exactly `-fee`!
+    /// Initiate a provenance-gated, crash-safe idempotent transfer directly through `#![no_std]`
+    /// `exact::certificate::check_treasury_transition` (tombstone check, unencumbered cash check,
+    /// destination balance conservation, and equity floor all verified inside `exact`!).
     pub fn initiate_transfer(
         &mut self,
         transfer_key: String,
@@ -880,9 +1119,7 @@ impl TreasuryState {
         fee: &Q,
         equity_floor: &Q,
     ) -> Result<bool, ProposerError> {
-        if self.escrow.contains_key(&transfer_key) {
-            return Ok(false); // Idempotent retry (`treasury_initiate_idempotent`)
-        }
+        let current_status = escrow_status_to_cert(self.escrow.get(&transfer_key).map(|e| e.status));
         let amt_q = amount.to_q();
         let mig_key = (from.clone(), to.clone());
         let avail_mig = match self.mig_avail.get(&mig_key) {
@@ -892,26 +1129,45 @@ impl TreasuryState {
         let src_cash = match self.cash.get(from) {
             Some(v) => v.clone(),
             None => {
-                return Err(ProposerError::VerificationFailed(
-                    "source pool absent from treasury cash".to_owned(),
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::PoolMissing,
                 ));
             }
+        };
+        let dst_cash = match self.cash.get(to) {
+            Some(v) => v.clone(),
+            None => {
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::PoolMissing,
+                ));
+            }
+        };
+        let src_enc = match self.encumbrance.get(from) {
+            Some(v) => v.clone(),
+            None => Q::zero(),
         };
         let total_equity = self.total_credal_equity();
         let from_id = 1u64;
         let to_id = if from == to { 1u64 } else { 2u64 };
-        let _post_equity = verdict_to_result(check_treasury_transfer(
+        let checked = verdict_to_result(check_treasury_transition(
+            CertTreasuryOp::Initiate,
+            current_status,
             from_id,
             to_id,
             &src_cash,
+            &src_enc,
+            &dst_cash,
             &avail_mig,
             &total_equity,
             equity_floor,
             &amt_q,
             fee,
         ))?;
-        let total_debit = amt_q.add(fee);
-        self.cash.insert(from.clone(), src_cash.sub(&total_debit));
+        if !checked.applied {
+            return Ok(false);
+        }
+        self.cash.insert(from.clone(), checked.from_cash_after);
+        self.cash.insert(to.clone(), checked.to_cash_after);
         self.mig_avail.insert(mig_key, avail_mig.sub(&amt_q));
         self.escrow.insert(
             transfer_key,
@@ -919,47 +1175,116 @@ impl TreasuryState {
                 from_pool: from.clone(),
                 to_pool: to.clone(),
                 principal: amt_q,
+                status: cert_to_escrow_status(checked.next_status),
             },
         );
         Ok(true)
     }
 
-    /// Settle an in-transit escrow transfer into `to_pool` cash (`treasury_settle_conservation`:
-    /// exact zero equity change!).
+    /// Settle an in-transit escrow transfer directly through `#![no_std]`
+    /// `exact::certificate::check_treasury_transition(Settle)` (conserving global equity identically).
     pub fn settle_transfer(&mut self, transfer_key: &str) -> Result<(), ProposerError> {
-        let tr = match self.escrow.remove(transfer_key) {
-            Some(t) => t,
+        let tr = match self.escrow.get(transfer_key) {
+            Some(t) => t.clone(),
             None => {
-                return Err(ProposerError::InvalidInput(
-                    "unknown escrow transfer_key".to_owned(),
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::InvalidEscrowTransition,
                 ));
             }
         };
-        let dst_prev = match self.cash.get(&tr.to_pool) {
+        let src_cash = match self.cash.get(&tr.from_pool) {
+            Some(v) => v.clone(),
+            None => {
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::PoolMissing,
+                ));
+            }
+        };
+        let dst_cash = match self.cash.get(&tr.to_pool) {
+            Some(v) => v.clone(),
+            None => {
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::PoolMissing,
+                ));
+            }
+        };
+        let src_enc = match self.encumbrance.get(&tr.from_pool) {
             Some(v) => v.clone(),
             None => Q::zero(),
         };
-        self.cash.insert(tr.to_pool, dst_prev.add(&tr.principal));
+        let total_equity = self.total_credal_equity();
+        let checked = verdict_to_result(check_treasury_transition(
+            CertTreasuryOp::Settle,
+            escrow_status_to_cert(Some(tr.status)),
+            1u64,
+            if tr.from_pool == tr.to_pool { 1u64 } else { 2u64 },
+            &src_cash,
+            &src_enc,
+            &dst_cash,
+            &tr.principal,
+            &total_equity,
+            &Q::zero(),
+            &tr.principal,
+            &Q::zero(),
+        ))?;
+        if let Some(slot) = self.escrow.get_mut(transfer_key) {
+            slot.status = cert_to_escrow_status(checked.next_status);
+        }
+        self.cash.insert(tr.to_pool, checked.to_cash_after);
         Ok(())
     }
 
-    /// Refund an aborted escrow transfer back to `from_pool` cash and restore `mig_avail`
-    /// (`treasury_refund_conservation`: exact zero equity change!).
+    /// Refund an aborted escrow transfer directly through `#![no_std]`
+    /// `exact::certificate::check_treasury_transition(Refund)` and restore `mig_avail`.
     pub fn refund_transfer(&mut self, transfer_key: &str) -> Result<(), ProposerError> {
-        let tr = match self.escrow.remove(transfer_key) {
-            Some(t) => t,
+        let tr = match self.escrow.get(transfer_key) {
+            Some(t) => t.clone(),
             None => {
-                return Err(ProposerError::InvalidInput(
-                    "unknown escrow transfer_key".to_owned(),
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::InvalidEscrowTransition,
                 ));
             }
         };
-        let src_prev = match self.cash.get(&tr.from_pool) {
+        let src_cash = match self.cash.get(&tr.from_pool) {
+            Some(v) => v.clone(),
+            None => {
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::PoolMissing,
+                ));
+            }
+        };
+        let dst_cash = match self.cash.get(&tr.to_pool) {
+            Some(v) => v.clone(),
+            None => {
+                return Err(ProposerError::Rejected(
+                    exact::certificate::RejectReason::PoolMissing,
+                ));
+            }
+        };
+        let src_enc = match self.encumbrance.get(&tr.from_pool) {
             Some(v) => v.clone(),
             None => Q::zero(),
         };
+        let total_equity = self.total_credal_equity();
+        let checked = verdict_to_result(check_treasury_transition(
+            CertTreasuryOp::Refund,
+            escrow_status_to_cert(Some(tr.status)),
+            1u64,
+            if tr.from_pool == tr.to_pool { 1u64 } else { 2u64 },
+            &src_cash,
+            &src_enc,
+            &dst_cash,
+            &tr.principal,
+            &total_equity,
+            &Q::zero(),
+            &tr.principal,
+            &Q::zero(),
+        ))?;
+        if let Some(slot) = self.escrow.get_mut(transfer_key) {
+            slot.status = cert_to_escrow_status(checked.next_status);
+        }
         self.cash
-            .insert(tr.from_pool.clone(), src_prev.add(&tr.principal));
+            .insert(tr.from_pool.clone(), checked.from_cash_after);
         let mig_key = (tr.from_pool, tr.to_pool);
         let mig_prev = match self.mig_avail.get(&mig_key) {
             Some(v) => v.clone(),

@@ -19,7 +19,7 @@
 //! `0 <= limit <= full_payout`, `full_payout > 0`, and non-negative reserves, debits, and losses.
 
 use crate::amount::Rounding;
-use crate::fees::{raw_quadratic_fee, FeeSchedule};
+use crate::fees::{max_tiered_rate, raw_quadratic_fee, FeeSchedule};
 use crate::num::{Cmp, Part, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::Side;
@@ -34,27 +34,51 @@ pub struct OrderSpec {
     pub price_tick: PosQ,
 }
 
-/// Whether an account can fund an act.
+/// Exact worst-case cash debit and worst-case loss derived inside `#![no_std]` `exact::funding`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrderBounds {
+    pub worst_debit: Q,
+    pub worst_loss: Q,
+}
+
+/// Positive typed reason why a funding admission input was invalid (zero `Unshown` variants).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FundingInvalid {
+    BalanceMissing,
+    ReserveMissing,
+    ReserveNegative,
+    DebitMissing,
+    DebitNegative,
+}
+
+/// Whether an account can fund an act (positive MECE verdict; zero pipeline-ignorance `Unshown`).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Funded {
     /// The balance covers every reserve and the act's debit, with this left over.
     Admits { left: Q },
     /// It does not: the act's debit and the reserves exceed the balance by this much.
     Short { by: Q },
-    /// The law shows nothing: the balance is not attested, or a reserve or the act's debit is
-    /// unshown or invalid (negative).
-    Unshown,
+    /// The admission request itself was malformed or lacked a valid balance/reserve/debit input.
+    Invalid { reason: FundingInvalid },
 }
 
-/// Whether a candidate's worst-case loss fits inside an authorized loss bound.
+/// Positive typed reason why a loss-room input was invalid (zero `Unshown` variants).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LossInvalid {
+    BoundNegative,
+    CommittedNegative,
+    CandidateNegative,
+}
+
+/// Whether a candidate's worst-case loss fits inside an authorized loss bound (positive MECE).
 #[derive(Clone, PartialEq, Eq)]
 pub enum LossRoom {
     /// The bound covers committed worst-case loss and the candidate's worst-case loss.
     Within { remaining: Q },
     /// The bound would be exceeded by `over`.
     Exceeded { over: Q },
-    /// One of the inputs was negative; the bound cannot be established.
-    Unshown,
+    /// One of the inputs was negative; rejected positively with the exact failing field.
+    Invalid { reason: LossInvalid },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -145,18 +169,28 @@ pub fn binary_unit_outlay(side: Side, limit: &Q, full_payout: &Q) -> Opt<Q> {
     Opt::Some { value: outlay }
 }
 
-/// Whether `least_fill * price_tick` is a whole multiple of `fee_quantum` (`hgrid` in Lean).
-fn on_fee_grid(least_fill: &PosQ, price_tick: &PosQ, fee_quantum: &PosQ) -> bool {
+/// Whether `order.limit` stands on `price_tick` AND `least_fill * price_tick` is a whole multiple
+/// of `fee_quantum` (`hgrid` in Lean: guarantees `q * |p - p'| = k * fee_quantum` for all on-tick
+/// price-improving fills `p'`).
+fn on_fee_grid(limit: &Q, least_fill: &PosQ, price_tick: &PosQ, fee_quantum: &PosQ) -> bool {
+    let limit_on_tick = on_whole(limit.over(Sign::Pos, price_tick).floored().part);
     let step = least_fill.to_q().mul(&price_tick.to_q());
     let ratio = step.over(Sign::Pos, fee_quantum);
-    on_whole(ratio.floored().part)
+    both(limit_on_tick, on_whole(ratio.floored().part))
 }
 
 /// Grid-aware fee charge upper bound for a Lipschitz fee (`0 <= rate <= 1`):
-/// uses exact `Rounding::Up` when `least_fill * price_tick` divides `quantum` (`hgrid` in Lean),
-/// and the proved grid-free Lipschitz bound `raw + quantum` otherwise.
-fn lipschitz_charge(raw: &Q, least_fill: &PosQ, price_tick: &PosQ, quantum: &PosQ) -> Q {
-    if on_fee_grid(least_fill, price_tick, quantum) {
+/// uses exact `Rounding::Up` ONLY when `order.limit` is on `price_tick` AND `least_fill *
+/// price_tick` divides `quantum` (`hgrid` in Lean), and the proved grid-free Lipschitz bound
+/// `raw + quantum` otherwise (never under-reserving off-tick orders under price improvement).
+fn lipschitz_charge(
+    limit: &Q,
+    raw: &Q,
+    least_fill: &PosQ,
+    price_tick: &PosQ,
+    quantum: &PosQ,
+) -> Q {
+    if on_fee_grid(limit, least_fill, price_tick, quantum) {
         Rounding::Up.apply(quantum, raw)
     } else {
         raw.add(&quantum.to_q())
@@ -228,7 +262,13 @@ fn schedule_atomic_debit(
                     if !le_q(rate, &Q::one()) {
                         return Opt::None;
                     }
-                    lipschitz_charge(&raw, &order.least_fill, &order.price_tick, quantum)
+                    lipschitz_charge(
+                        &order.limit,
+                        &raw,
+                        &order.least_fill,
+                        &order.price_tick,
+                        quantum,
+                    )
                 }
             };
             Opt::Some {
@@ -246,15 +286,350 @@ fn schedule_atomic_debit(
             match raw_quadratic_fee(rate, &least_q, &order.limit, full_payout) {
                 Opt::None => Opt::None,
                 Opt::Some { value: raw } => {
-                    let charge =
-                        lipschitz_charge(&raw, &order.least_fill, &order.price_tick, quantum);
+                    let charge = lipschitz_charge(
+                        &order.limit,
+                        &raw,
+                        &order.least_fill,
+                        &order.price_tick,
+                        quantum,
+                    );
                     Opt::Some {
                         value: least_fill_debit(&drawn, &charge, grid),
                     }
                 }
             }
         }
+        FeeSchedule::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: least_fill_debit(&drawn, fee, grid),
+            }
+        }
+        FeeSchedule::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            let charge = Rounding::Up.apply(quantum, &rate.mul(&least_q)).max(min_fee);
+            Opt::Some {
+                value: least_fill_debit(&drawn, &charge, grid),
+            }
+        }
+        FeeSchedule::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            let raw = rate.mul(&least_q).mul(&order.limit);
+            let var_charge = match order.side {
+                Side::Buy => Rounding::Up.apply(quantum, &raw),
+                Side::Sell => {
+                    if !le_q(rate, &Q::one()) {
+                        return Opt::None;
+                    }
+                    lipschitz_charge(
+                        &order.limit,
+                        &raw,
+                        &order.least_fill,
+                        &order.price_tick,
+                        quantum,
+                    )
+                }
+            };
+            let charge = var_charge.max(min_fee);
+            Opt::Some {
+                value: least_fill_debit(&drawn, &charge, grid),
+            }
+        }
+        FeeSchedule::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            if !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            match max_tiered_rate(tiers) {
+                Opt::None => Opt::None,
+                Opt::Some { value: rate } => {
+                    let raw = rate.mul(&least_q).mul(&order.limit);
+                    let charge = match order.side {
+                        Side::Buy => Rounding::Up.apply(quantum, &raw),
+                        Side::Sell => {
+                            if !le_q(&rate, &Q::one()) {
+                                return Opt::None;
+                            }
+                            lipschitz_charge(
+                                &order.limit,
+                                &raw,
+                                &order.least_fill,
+                                &order.price_tick,
+                                quantum,
+                            )
+                        }
+                    };
+                    Opt::Some {
+                        value: least_fill_debit(&drawn, &charge, grid),
+                    }
+                }
+            }
+        }
+        FeeSchedule::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => {
+            if rate_per_period.is_negative() || periods.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            let eff_rate = rate_per_period.mul(periods);
+            let raw = eff_rate.mul(&least_q).mul(&order.limit);
+            let charge = match order.side {
+                Side::Buy => Rounding::Up.apply(quantum, &raw),
+                Side::Sell => {
+                    if !le_q(&eff_rate, &Q::one()) {
+                        return Opt::None;
+                    }
+                    lipschitz_charge(
+                        &order.limit,
+                        &raw,
+                        &order.least_fill,
+                        &order.price_tick,
+                        quantum,
+                    )
+                }
+            };
+            Opt::Some {
+                value: least_fill_debit(&drawn, &charge, grid),
+            }
+        }
     }
+}
+
+/// Worst-case fee upper bound for a spot/linear order of `qty` at limit `limit` (using
+/// `max_fill_price` on `Side::Sell` to cover price-improving fills where notional fees grow).
+fn spot_schedule_fee(
+    schedule: &FeeSchedule,
+    side: Side,
+    qty: &Q,
+    limit: &Q,
+    max_fill_price: &Opt<Q>,
+) -> Opt<Q> {
+    let fee_price = match side {
+        Side::Buy => limit.clone(),
+        Side::Sell => match max_fill_price {
+            Opt::Some { value: hi } => {
+                if !le_q(limit, hi) {
+                    return Opt::None;
+                }
+                hi.clone()
+            }
+            Opt::None => return Opt::None,
+        },
+    };
+    match schedule {
+        FeeSchedule::Zero => Opt::Some { value: Q::zero() },
+        FeeSchedule::PerContract {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(quantum, &rate.mul(qty)),
+            }
+        }
+        FeeSchedule::Notional {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(quantum, &rate.mul(qty).mul(&fee_price)),
+            }
+        }
+        FeeSchedule::Quadratic { .. } => Opt::None,
+        FeeSchedule::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Opt::None;
+            }
+            Opt::Some { value: fee.clone() }
+        }
+        FeeSchedule::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(quantum, &rate.mul(qty)).max(min_fee),
+            }
+        }
+        FeeSchedule::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up
+                    .apply(quantum, &rate.mul(qty).mul(&fee_price))
+                    .max(min_fee),
+            }
+        }
+        FeeSchedule::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            if !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            match max_tiered_rate(tiers) {
+                Opt::None => Opt::None,
+                Opt::Some { value: rate } => Opt::Some {
+                    value: Rounding::Up.apply(quantum, &rate.mul(qty).mul(&fee_price)),
+                },
+            }
+        }
+        FeeSchedule::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => {
+            if rate_per_period.is_negative() || periods.is_negative() || !is_round_up(*rounding) {
+                return Opt::None;
+            }
+            Opt::Some {
+                value: Rounding::Up.apply(
+                    quantum,
+                    &rate_per_period.mul(periods).mul(qty).mul(&fee_price),
+                ),
+            }
+        }
+    }
+}
+
+/// Exact worst-case cash debit and worst-case loss for a non-binary spot or capped-linear order
+/// computed strictly inside `#![no_std]` `exact::funding`.
+///
+/// - On `Side::Buy`: worst cash debit and worst loss are `ceil_grid(qty * limit + worst_fee)`.
+/// - On `Side::Sell`: requires an explicit `max_fill_price >= limit` (for price-improvement fee
+///   growth) AND for short/margin sales (`is_short_liability == true`) requires an explicit
+///   `declared_hard_loss_cap >= 0` (never silently capping unbounded short derivatives at `qty * limit`).
+#[allow(clippy::too_many_arguments)]
+pub fn linear_order_bounds(
+    side: Side,
+    qty: &Q,
+    limit: &Q,
+    max_fill_price: &Opt<Q>,
+    is_short_liability: bool,
+    declared_hard_loss_cap: &Opt<Q>,
+    schedules: &[FeeSchedule],
+    grid: &PosQ,
+) -> Opt<OrderBounds> {
+    if !qty.is_positive() || !limit.is_positive() || schedules.is_empty() {
+        return Opt::None;
+    }
+    let mut worst_fee = Opt::Some { value: Q::zero() };
+    let mut i: usize = 0;
+    while i < schedules.len() {
+        let f = spot_schedule_fee(&schedules[i], side, qty, limit, max_fill_price);
+        worst_fee = merge_debit(worst_fee, f, i == 0);
+        i += 1;
+    }
+    let fee = match worst_fee {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let notional = qty.mul(limit);
+    match side {
+        Side::Buy => {
+            let debit = Rounding::Up.apply(grid, &notional.add(&fee));
+            Opt::Some {
+                value: OrderBounds {
+                    worst_debit: debit.clone(),
+                    worst_loss: debit,
+                },
+            }
+        }
+        Side::Sell => {
+            if is_short_liability {
+                match declared_hard_loss_cap {
+                    Opt::None => Opt::None,
+                    Opt::Some { value: cap } => {
+                        if cap.is_negative() {
+                            return Opt::None;
+                        }
+                        let total = Rounding::Up.apply(grid, &cap.add(&fee));
+                        Opt::Some {
+                            value: OrderBounds {
+                                worst_debit: total.clone(),
+                                worst_loss: total,
+                            },
+                        }
+                    }
+                }
+            } else {
+                // Fully owned spot sale: cash outlay is at most fee (proceeds are non-negative),
+                // and conservative reserve covers notional exposure if custody tracks quote basis.
+                let debit = Rounding::Up.apply(grid, &notional.add(&fee));
+                Opt::Some {
+                    value: OrderBounds {
+                        worst_debit: debit.clone(),
+                        worst_loss: debit,
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Exact worst-case cash debit and worst-case loss for a quote-denominated spot buy order
+/// (`quote_size > 0`) strictly inside `#![no_std]` `exact::funding`.
+pub fn quote_buy_order_bounds(
+    quote_size: &Q,
+    schedules: &[FeeSchedule],
+    grid: &PosQ,
+) -> Opt<OrderBounds> {
+    if !quote_size.is_positive() || schedules.is_empty() {
+        return Opt::None;
+    }
+    linear_order_bounds(
+        Side::Buy,
+        &Q::one(),
+        quote_size,
+        &Opt::Some {
+            value: quote_size.clone(),
+        },
+        false,
+        &Opt::None,
+        schedules,
+        grid,
+    )
 }
 
 /// Worst-case total debit of a binary-contract order across all partitions into `least_fill`
@@ -286,30 +661,40 @@ pub fn binary_order_debit(
     }
 }
 
-/// The reserves summed so far, and whether each was shown and non-negative.
+/// The reserves summed so far, and any positive invalid reason if a reserve was missing/negative.
 struct Summed {
     total: Q,
-    shown: bool,
+    invalid: Opt<FundingInvalid>,
 }
 
 fn with_reserve(so_far: Summed, reserve: &Opt<Q>) -> Summed {
-    match reserve {
-        Opt::Some { value } => {
-            if value.is_negative() {
-                Summed {
-                    total: so_far.total,
-                    shown: false,
-                }
-            } else {
-                Summed {
-                    total: so_far.total.add(value),
-                    shown: so_far.shown,
+    match so_far.invalid {
+        Opt::Some { value } => Summed {
+            total: so_far.total,
+            invalid: Opt::Some { value },
+        },
+        Opt::None => match reserve {
+            Opt::Some { value } => {
+                if value.is_negative() {
+                    Summed {
+                        total: so_far.total,
+                        invalid: Opt::Some {
+                            value: FundingInvalid::ReserveNegative,
+                        },
+                    }
+                } else {
+                    Summed {
+                        total: so_far.total.add(value),
+                        invalid: Opt::None,
+                    }
                 }
             }
-        }
-        Opt::None => Summed {
-            total: so_far.total,
-            shown: false,
+            Opt::None => Summed {
+                total: so_far.total,
+                invalid: Opt::Some {
+                    value: FundingInvalid::ReserveMissing,
+                },
+            },
         },
     }
 }
@@ -317,7 +702,7 @@ fn with_reserve(so_far: Summed, reserve: &Opt<Q>) -> Summed {
 fn summed(reserves: &[Opt<Q>]) -> Summed {
     let mut so_far = Summed {
         total: Q::zero(),
-        shown: true,
+        invalid: Opt::None,
     };
     let mut i: usize = 0;
     while i < reserves.len() {
@@ -338,47 +723,102 @@ fn left_over(balance: &Q, covered: &Q) -> Funded {
     }
 }
 
-/// The verdict where every reserve was shown and valid, and nothing shown where one was not.
-fn when_shown(shown: bool, verdict: Funded) -> Funded {
-    if shown {
-        verdict
-    } else {
-        Funded::Unshown
-    }
-}
-
-/// The funding law: the keeper's attested balance, where it is attested; the non-negative reserve
-/// of every act whose outcome is unproven or whose order may still fill, each where it is shown;
-/// and the non-negative most this act may debit, where that is shown.
+/// The funding law: the keeper's attested balance, every non-negative active reserve, and the
+/// act's non-negative debit — returning a positive MECE `Funded` verdict (zero `Unshown` states).
 pub fn funded(attested: &Opt<Q>, reserves: &[Opt<Q>], debit: &Opt<Q>) -> Funded {
     let all = summed(reserves);
     match attested {
-        Opt::None => Funded::Unshown,
+        Opt::None => Funded::Invalid {
+            reason: FundingInvalid::BalanceMissing,
+        },
         Opt::Some { value: balance } => match debit {
-            Opt::None => Funded::Unshown,
+            Opt::None => Funded::Invalid {
+                reason: FundingInvalid::DebitMissing,
+            },
             Opt::Some { value: own } => {
                 if own.is_negative() {
-                    Funded::Unshown
+                    Funded::Invalid {
+                        reason: FundingInvalid::DebitNegative,
+                    }
                 } else {
-                    when_shown(all.shown, left_over(balance, &all.total.add(own)))
+                    match all.invalid {
+                        Opt::Some { value: reason } => Funded::Invalid { reason },
+                        Opt::None => left_over(balance, &all.total.add(own)),
+                    }
                 }
             }
         },
     }
 }
 
+/// Monotone authorized loss-bound update across restarts: a subsequent authorization bound can
+/// ONLY tighten (`min`), NEVER weaken an active run's bound. Returns `Opt::None` if either bound
+/// is non-positive.
+pub fn tighten_loss_bound(existing_bound: &Q, requested_bound: &Q) -> Opt<Q> {
+    if !existing_bound.is_positive() || !requested_bound.is_positive() {
+        return Opt::None;
+    }
+    Opt::Some {
+        value: existing_bound.min(requested_bound),
+    }
+}
+
+/// Cumulative authorized worst-case loss admission across all four custody exposure buckets:
+/// open orders, unresolved filled exposure, wire-uncertain orders, and realized losses.
+pub fn check_cumulative_loss_admission(
+    authorized_bound: &Q,
+    open_order_worst_loss: &Q,
+    unresolved_filled_worst_loss: &Q,
+    wire_uncertain_worst_loss: &Q,
+    realized_loss: &Q,
+    candidate_worst_loss: &Q,
+) -> LossRoom {
+    if authorized_bound.is_negative() {
+        return LossRoom::Invalid {
+            reason: LossInvalid::BoundNegative,
+        };
+    }
+    if open_order_worst_loss.is_negative()
+        || unresolved_filled_worst_loss.is_negative()
+        || wire_uncertain_worst_loss.is_negative()
+        || realized_loss.is_negative()
+    {
+        return LossRoom::Invalid {
+            reason: LossInvalid::CommittedNegative,
+        };
+    }
+    if candidate_worst_loss.is_negative() {
+        return LossRoom::Invalid {
+            reason: LossInvalid::CandidateNegative,
+        };
+    }
+    let committed = open_order_worst_loss
+        .add(unresolved_filled_worst_loss)
+        .add(wire_uncertain_worst_loss)
+        .add(realized_loss);
+    check_loss_room(authorized_bound, &committed, candidate_worst_loss)
+}
+
 /// Checks whether `committed_worst_loss + candidate_worst_loss <= authorized_bound`.
-/// Refuses (`LossRoom::Unshown`) if any input is negative.
 pub fn check_loss_room(
     authorized_bound: &Q,
     committed_worst_loss: &Q,
     candidate_worst_loss: &Q,
 ) -> LossRoom {
-    if authorized_bound.is_negative()
-        || committed_worst_loss.is_negative()
-        || candidate_worst_loss.is_negative()
-    {
-        return LossRoom::Unshown;
+    if authorized_bound.is_negative() {
+        return LossRoom::Invalid {
+            reason: LossInvalid::BoundNegative,
+        };
+    }
+    if committed_worst_loss.is_negative() {
+        return LossRoom::Invalid {
+            reason: LossInvalid::CommittedNegative,
+        };
+    }
+    if candidate_worst_loss.is_negative() {
+        return LossRoom::Invalid {
+            reason: LossInvalid::CandidateNegative,
+        };
     }
     let total = committed_worst_loss.add(candidate_worst_loss);
     let remaining = authorized_bound.sub(&total);
@@ -395,7 +835,7 @@ pub fn check_loss_room(
 mod tests {
     use super::{
         binary_order_debit, check_loss_room, fill_debit, funded, least_fills, worst_debit, Funded,
-        LossRoom, OrderSpec,
+        FundingInvalid, LossInvalid, LossRoom, OrderSpec,
     };
     use crate::amount::Rounding;
     use crate::fees::{fill_fee, FeeSchedule};
@@ -595,22 +1035,40 @@ mod tests {
                 &some(Q::from_u64(8)),
             ) == Funded::Short { by: Q::from_u64(1) }
         );
-        // Unshown balance, unshown reserve, unshown debit
-        assert!(funded(&Opt::None, &[], &some(Q::from_u64(1))) == Funded::Unshown);
+        // Missing balance, missing reserve, missing debit -> positive typed Invalid reason
         assert!(
-            funded(&some(Q::from_u64(10)), &[Opt::None], &some(Q::from_u64(1))) == Funded::Unshown
+            funded(&Opt::None, &[], &some(Q::from_u64(1)))
+                == Funded::Invalid {
+                    reason: FundingInvalid::BalanceMissing
+                }
         );
-        assert!(funded(&some(Q::from_u64(10)), &[], &Opt::None) == Funded::Unshown);
-        // Negative reserve or negative own debit refused
+        assert!(
+            funded(&some(Q::from_u64(10)), &[Opt::None], &some(Q::from_u64(1)))
+                == Funded::Invalid {
+                    reason: FundingInvalid::ReserveMissing
+                }
+        );
+        assert!(
+            funded(&some(Q::from_u64(10)), &[], &Opt::None)
+                == Funded::Invalid {
+                    reason: FundingInvalid::DebitMissing
+                }
+        );
+        // Negative reserve or negative own debit refused positively
         assert!(
             funded(
                 &some(Q::from_u64(10)),
                 &[some(Q::from_u64(1).neg())],
                 &some(Q::from_u64(1)),
-            ) == Funded::Unshown
+            ) == Funded::Invalid {
+                reason: FundingInvalid::ReserveNegative
+            }
         );
         assert!(
-            funded(&some(Q::from_u64(10)), &[], &some(Q::from_u64(1).neg())) == Funded::Unshown
+            funded(&some(Q::from_u64(10)), &[], &some(Q::from_u64(1).neg()))
+                == Funded::Invalid {
+                    reason: FundingInvalid::DebitNegative
+                }
         );
 
         assert!(
@@ -625,17 +1083,108 @@ mod tests {
                     over: Q::from_u64(1)
                 }
         );
-        // Negative loss-room arguments refused
+        // Negative loss-room arguments refused positively
         assert!(
-            check_loss_room(&Q::from_u64(50).neg(), &Q::zero(), &Q::zero()) == LossRoom::Unshown
+            check_loss_room(&Q::from_u64(50).neg(), &Q::zero(), &Q::zero())
+                == LossRoom::Invalid {
+                    reason: LossInvalid::BoundNegative
+                }
         );
         assert!(
             check_loss_room(&Q::from_u64(50), &Q::from_u64(1).neg(), &Q::zero())
-                == LossRoom::Unshown
+                == LossRoom::Invalid {
+                    reason: LossInvalid::CommittedNegative
+                }
         );
         assert!(
             check_loss_room(&Q::from_u64(50), &Q::zero(), &Q::from_u64(1).neg())
-                == LossRoom::Unshown
+                == LossRoom::Invalid {
+                    reason: LossInvalid::CandidateNegative
+                }
+        );
+    }
+
+    /// Regression control for off-tick limit price on a nominally aligned fee grid:
+    /// `Side::Sell`, `limit = 0.199`, `price_tick = 0.01`, `least_fill = 1`, `quantum = 0.01`,
+    /// `Notional { rate = 100/199 }`. An on-tick price-improving fill at `p' = 0.20` posts
+    /// `0.80 + ceil_0.01(20/199) = $0.9100`, so `binary_order_debit` MUST bound `>= $0.9100`.
+    #[test]
+    fn off_tick_limit_uses_lipschitz_bound_and_never_under_reserves() {
+        let sched = FeeSchedule::Notional {
+            rate: ratio(100, 199),
+            rounding: Rounding::Up,
+            quantum: quantum(100),
+        };
+        let grid = quantum(10_000);
+        let sell = OrderSpec {
+            side: Side::Sell,
+            quantity: Q::one(),
+            limit: ratio(199, 1000),
+            least_fill: PosQ::one(),
+            price_tick: quantum(100),
+        };
+        let Opt::Some { value: bound } =
+            binary_order_debit(&sell, &Q::one(), core::slice::from_ref(&sched), &grid)
+        else {
+            panic!("expected bound");
+        };
+        let Opt::Some { value: better_fee } =
+            fill_fee(&sched, &Q::one(), &ratio(20, 100), &Q::one())
+        else {
+            panic!("expected fee");
+        };
+        let actual = fill_debit(&Q::one(), &ratio(80, 100), &better_fee, &grid);
+        assert!(actual == ratio(91, 100));
+        assert!(matches!(bound.compare(&actual), Cmp::Greater | Cmp::Equal));
+    }
+
+    #[test]
+    fn cumulative_loss_admission_and_monotone_bound_tightening() {
+        use super::{check_cumulative_loss_admission, tighten_loss_bound};
+
+        assert!(
+            tighten_loss_bound(&Q::from_u64(100), &Q::from_u64(40)) == some(Q::from_u64(40))
+        );
+        assert!(
+            tighten_loss_bound(&Q::from_u64(40), &Q::from_u64(100)) == some(Q::from_u64(40))
+        );
+        assert!(tighten_loss_bound(&Q::zero(), &Q::from_u64(10)) == Opt::None);
+
+        assert!(
+            check_cumulative_loss_admission(
+                &Q::from_u64(100),
+                &Q::from_u64(20),
+                &Q::from_u64(30),
+                &Q::from_u64(15),
+                &Q::from_u64(10),
+                &Q::from_u64(25),
+            ) == LossRoom::Within {
+                remaining: Q::zero()
+            }
+        );
+        assert!(
+            check_cumulative_loss_admission(
+                &Q::from_u64(100),
+                &Q::from_u64(20),
+                &Q::from_u64(30),
+                &Q::from_u64(15),
+                &Q::from_u64(10),
+                &Q::from_u64(26),
+            ) == LossRoom::Exceeded {
+                over: Q::from_u64(1)
+            }
+        );
+        assert!(
+            check_cumulative_loss_admission(
+                &Q::from_u64(100),
+                &Q::zero(),
+                &Q::zero(),
+                &Q::from_u64(1).neg(),
+                &Q::zero(),
+                &Q::zero(),
+            ) == LossRoom::Invalid {
+                reason: LossInvalid::CommittedNegative
+            }
         );
     }
 }

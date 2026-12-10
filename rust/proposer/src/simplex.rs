@@ -16,9 +16,10 @@
 //! 4. **Self-verifying certificates (`verify_lp_solution`):** independently checks primal
 //!    feasibility, dual feasibility, strong duality, or Farkas infeasibility directly on `(A, b, c)`.
 
+use exact::certificate::{check_lp_solution, CertLpWitness};
 use exact::num::Q;
 
-use crate::qmath::{q_div, q_dot, q_gt, q_is_nonneg, q_le, q_lt, ProposerError};
+use crate::qmath::{q_div, q_dot, q_gt, q_lt, verdict_to_result, ProposerError};
 
 /// Canonical standard-form LP `min c^T x  s.t.  A x = b, x >= 0`.
 #[derive(Clone, PartialEq, Eq)]
@@ -813,133 +814,33 @@ pub fn try_reuse_basis(
     }))
 }
 
-/// Independent deterministic witness verifier for any `LpSolution` over `(A, b, c)` in exact `Q`.
+/// Independent deterministic `#![no_std]` witness verifier for any `LpSolution` over `(A, b, c)`:
+/// delegates 100% of primal, dual, Farkas, and unbounded verification directly to
+/// `exact::certificate::check_lp_solution` (zero duplicate LP checking outside `exact`).
 pub fn verify_lp_solution(lp: &StandardFormLp, sol: &LpSolution) -> Result<(), ProposerError> {
-    match sol {
+    let witness = match sol {
         LpSolution::Optimal {
             primal,
             dual,
             objective,
             basis: _,
             pivots: _,
-        } => {
-            if primal.len() != lp.num_cols || dual.len() != lp.num_rows {
-                return Err(ProposerError::VerificationFailed(
-                    "primal/dual length mismatch".to_owned(),
-                ));
-            }
-            for x in primal {
-                if !q_is_nonneg(x) {
-                    return Err(ProposerError::VerificationFailed(
-                        "primal variable is negative".to_owned(),
-                    ));
-                }
-            }
-            let mut r: usize = 0;
-            while r < lp.num_rows {
-                if q_dot(&lp.a[r], primal)? != lp.b[r] {
-                    return Err(ProposerError::VerificationFailed(format!(
-                        "primal equality violated at row {r}"
-                    )));
-                }
-                r += 1;
-            }
-            let mut j: usize = 0;
-            while j < lp.num_cols {
-                let mut aty = Q::zero();
-                let mut r2: usize = 0;
-                while r2 < lp.num_rows {
-                    aty = aty.add(&lp.a[r2][j].mul(&dual[r2]));
-                    r2 += 1;
-                }
-                if !q_le(&aty, &lp.c[j]) {
-                    return Err(ProposerError::VerificationFailed(format!(
-                        "dual feasibility violated at col {j}"
-                    )));
-                }
-                j += 1;
-            }
-            let p_obj = q_dot(&lp.c, primal)?;
-            let d_obj = q_dot(&lp.b, dual)?;
-            if p_obj != *objective || d_obj != *objective {
-                return Err(ProposerError::VerificationFailed(
-                    "strong duality gap is non-zero".to_owned(),
-                ));
-            }
-            Ok(())
-        }
+        } => CertLpWitness::Optimal {
+            primal: primal.clone(),
+            dual: dual.clone(),
+            objective: objective.clone(),
+        },
         LpSolution::Infeasible {
             farkas_ray,
             from_structural_reduction: _,
-        } => {
-            if farkas_ray.len() != lp.num_rows {
-                return Err(ProposerError::VerificationFailed(
-                    "Farkas ray length mismatch".to_owned(),
-                ));
-            }
-            let mut j: usize = 0;
-            while j < lp.num_cols {
-                let mut aty = Q::zero();
-                let mut r: usize = 0;
-                while r < lp.num_rows {
-                    aty = aty.add(&lp.a[r][j].mul(&farkas_ray[r]));
-                    r += 1;
-                }
-                if !q_is_nonneg(&aty) {
-                    return Err(ProposerError::VerificationFailed(format!(
-                        "Farkas ray fails A^T y >= 0 at col {j}"
-                    )));
-                }
-                j += 1;
-            }
-            let bty = q_dot(&lp.b, farkas_ray)?;
-            if !bty.is_negative() {
-                return Err(ProposerError::VerificationFailed(
-                    "Farkas ray fails b^T y < 0".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-        LpSolution::Unbounded { point, ray } => {
-            if point.len() != lp.num_cols || ray.len() != lp.num_cols {
-                return Err(ProposerError::VerificationFailed(
-                    "unbounded witness length mismatch".to_owned(),
-                ));
-            }
-            for x in point {
-                if !q_is_nonneg(x) {
-                    return Err(ProposerError::VerificationFailed(
-                        "unbounded base point negative".to_owned(),
-                    ));
-                }
-            }
-            for d in ray {
-                if !q_is_nonneg(d) {
-                    return Err(ProposerError::VerificationFailed(
-                        "unbounded ray negative".to_owned(),
-                    ));
-                }
-            }
-            let mut r: usize = 0;
-            while r < lp.num_rows {
-                if q_dot(&lp.a[r], point)? != lp.b[r] {
-                    return Err(ProposerError::VerificationFailed(
-                        "unbounded base point fails Ax = b".to_owned(),
-                    ));
-                }
-                if !q_dot(&lp.a[r], ray)?.is_zero() {
-                    return Err(ProposerError::VerificationFailed(
-                        "unbounded ray fails Ad = 0".to_owned(),
-                    ));
-                }
-                r += 1;
-            }
-            if !q_dot(&lp.c, ray)?.is_negative() {
-                return Err(ProposerError::VerificationFailed(
-                    "unbounded ray fails c^T d < 0".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-    }
+        } => CertLpWitness::Infeasible {
+            farkas_ray: farkas_ray.clone(),
+        },
+        LpSolution::Unbounded { point, ray } => CertLpWitness::Unbounded {
+            point: point.clone(),
+            ray: ray.clone(),
+        },
+    };
+    let _checked = verdict_to_result(check_lp_solution(&lp.a, &lp.b, &lp.c, &witness))?;
+    Ok(())
 }

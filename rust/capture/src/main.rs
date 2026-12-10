@@ -147,6 +147,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         retain_closed_segments,
         word_path,
         trust: Arc::new(TrustStore::webpki_mozilla()),
+        enable_feeds: true,
     })
 }
 

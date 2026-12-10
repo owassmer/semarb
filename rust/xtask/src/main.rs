@@ -22,6 +22,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -605,12 +607,23 @@ fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, Extracti
             let root = segments.next();
             let dotted = segments.next().is_some();
             let is_audited_external = dotted && root.is_some_and(|root| audited.contains(root));
-            let is_local_payout_cell = {
-                let mut segs = token.split('.');
-                matches!((segs.next(), segs.next()), (Some("payout"), Some("Cell")))
+            // Allow `payout.Cell` (our local struct `exact::payout::Cell`) ONLY at segment 1
+            // following segment 0 == `"payout"`, while still checking every OTHER segment/part
+            // of the token so `payout.Cell.I8` or `payout.Cell.sorry` can never bypass the gate!
+            let has_forbidden = {
+                let mut prev_seg: Option<&str> = None;
+                let mut bad = false;
+                for (idx, seg) in token.split('.').enumerate() {
+                    let is_local_cell_seg =
+                        idx == 1 && prev_seg == Some("payout") && seg == "Cell";
+                    if !is_local_cell_seg && seg.split('#').any(|part| forbidden.contains(part)) {
+                        bad = true;
+                        break;
+                    }
+                    prev_seg = Some(seg);
+                }
+                bad
             };
-            let has_forbidden = !is_local_payout_cell
-                && parts_of(&token).any(|part| forbidden.contains(part));
             if has_forbidden {
                 violations.insert(Violation::Forbidden { file, token });
                 continue;
@@ -636,12 +649,69 @@ fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, Extracti
     })
 }
 
+/// Persistent per-stage Cargo cache root inside the active target directory so Charon, no-OS,
+/// and in-tree controls keep warm dependency artifacts without colliding with the main workspace
+/// build lock or leaving artifacts in source directories.
+fn xtask_cache_dir(paths: &Paths, bucket: &str) -> PathBuf {
+    let target = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
+    target.join("xtask-cache").join(bucket)
+}
+
+fn lean_num_threads() -> String {
+    match env::var("SEMARB_LEAN_THREADS") {
+        Ok(val) if !val.is_empty() => val,
+        Ok(_) | Err(_) => "2".to_owned(),
+    }
+}
+
+fn collect_lean_disk_modules_in(
+    dir: &Path,
+    root: &Path,
+    prefix: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read Lean directory {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("Lean dir entry error: {err}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lean_disk_modules_in(&path, root, prefix, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lean") {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| format!("strip_prefix error: {err}"))?;
+            let stem = rel.with_extension("");
+            let mut parts = vec![prefix.to_owned()];
+            for comp in stem.components() {
+                parts.push(comp.as_os_str().to_string_lossy().into_owned());
+            }
+            out.insert(parts.join("."));
+        }
+    }
+    Ok(())
+}
+
+/// Walk `lean/{SemArb,S1,PortChecks,Exact}` on disk (<1ms) to enumerate every local `.lean` module.
+fn collect_lean_disk_modules(lean_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let mut mods = BTreeSet::new();
+    for dir_name in ["SemArb", "S1", "PortChecks", "Exact"] {
+        let root = lean_dir.join(dir_name);
+        collect_lean_disk_modules_in(&root, &root, dir_name, &mut mods)?;
+    }
+    Ok(mods)
+}
+
 fn extract_crate_to(
     paths: &Paths,
     work_dir: &Path,
     crate_stem: &str,
     extra_cargo_args: &[&str],
     out_dir: &Path,
+    charon_cache_bucket: Option<&str>,
 ) -> Result<(), String> {
     if out_dir.exists() {
         fs::remove_dir_all(out_dir)
@@ -651,9 +721,10 @@ fn extract_crate_to(
         .map_err(|err| format!("failed to create {}: {err}", out_dir.display()))?;
 
     let llbc_path = out_dir.join(format!("{crate_stem}.llbc"));
-    // Charon builds into a directory of its own, removed with the LLBC, so an extraction leaves
-    // nothing in the crate's tree and its directory holds the model alone.
-    let charon_target = out_dir.join("charon-target");
+    let (charon_target, cleanup_target) = match charon_cache_bucket {
+        Some(bucket) => (xtask_cache_dir(paths, bucket), false),
+        None => (out_dir.join("charon-target"), true),
+    };
     let mut charon = Command::new(paths.charon_bin());
     charon
         .current_dir(work_dir)
@@ -686,7 +757,7 @@ fn extract_crate_to(
     run_checked(&mut aeneas, "aeneas Lean generation")?;
 
     fs::remove_file(&llbc_path).map_err(|err| format!("failed to remove temporary llbc: {err}"))?;
-    if charon_target.exists() {
+    if cleanup_target && charon_target.exists() {
         fs::remove_dir_all(&charon_target)
             .map_err(|err| format!("failed to remove charon's build directory: {err}"))?;
     }
@@ -713,7 +784,7 @@ impl ReleaseUnit {
 /// The units of a workspace's own packages in its release build, as cargo resolves it
 /// (`cargo build --release --unit-graph`): the profile each unit is in fact built with, from the
 /// manifest and from everything that can override it. Nothing is compiled.
-fn release_units(paths: &Paths, dir: &Path, scratch: &Path) -> Result<Vec<ReleaseUnit>, String> {
+fn release_units(paths: &Paths, dir: &Path, _scratch: &Path) -> Result<Vec<ReleaseUnit>, String> {
     let mut members: BTreeMap<String, String> = BTreeMap::new();
     for pkg in workspace_packages(paths, dir)? {
         let id = pkg.get("id").and_then(Value::as_str);
@@ -731,7 +802,7 @@ fn release_units(paths: &Paths, dir: &Path, scratch: &Path) -> Result<Vec<Releas
     graph_cmd
         .current_dir(dir)
         .env("PATH", &paths.path_env)
-        .env("CARGO_TARGET_DIR", scratch.join("unit_graph_target"))
+        .env("CARGO_TARGET_DIR", xtask_cache_dir(paths, "unit-graph"))
         .args([
             "build",
             "--workspace",
@@ -851,209 +922,249 @@ fn has_compiler_error(messages: &str, code: &str) -> bool {
 
 fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, String> {
     let controls_dir = paths.rust_dir.join("xtask").join("controls");
+    // Run all three isolated in-tree controls concurrently with persistent per-control caches.
+    thread::scope(|scope| {
+        let h_unmodeled = scope.spawn(|| -> Result<String, String> {
+            // Control 1: unmodeled_external MUST fail Aeneas zero-template / positive allowlist check.
+            let unmodeled_dir = controls_dir.join("unmodeled_external");
+            let unmodeled_out = scratch_root.join("ctrl_unmodeled");
+            extract_crate_to(
+                paths,
+                &unmodeled_dir,
+                "unmodeled_external",
+                &["--lib"],
+                &unmodeled_out,
+                Some("ctrl-unmodeled-charon"),
+            )?;
+            let unmodeled_refusal = match audit_extracted_lean(&unmodeled_out) {
+                Ok(_) => {
+                    return Err(
+                        "control failure: `unmodeled_external` unexpectedly passed positive allowlist"
+                            .to_owned(),
+                    );
+                }
+                Err(refusal) => refusal,
+            };
+            let for_its_templates = match &unmodeled_refusal {
+                ExtractionRefusal::OtherFiles(names) => names
+                    .iter()
+                    .all(|name| EXTERNAL_TEMPLATES.contains(&name.as_str())),
+                ExtractionRefusal::Unreadable(_) | ExtractionRefusal::Violations(_) => false,
+            };
+            if !for_its_templates {
+                return Err(format!(
+                    "control failure: `unmodeled_external` failed for wrong reason: {unmodeled_refusal}"
+                ));
+            }
+            Ok(unmodeled_refusal.to_string())
+        });
 
-    // Control 1: unmodeled_external MUST fail Aeneas zero-template / positive allowlist check.
-    let unmodeled_dir = controls_dir.join("unmodeled_external");
-    let unmodeled_out = scratch_root.join("ctrl_unmodeled");
-    extract_crate_to(
-        paths,
-        &unmodeled_dir,
-        "unmodeled_external",
-        &["--lib"],
-        &unmodeled_out,
-    )?;
-    let unmodeled_refusal = match audit_extracted_lean(&unmodeled_out) {
-        Ok(_) => {
-            return Err(
-                "control failure: `unmodeled_external` unexpectedly passed positive allowlist"
-                    .to_owned(),
-            );
-        }
-        Err(refusal) => refusal,
-    };
-    // It is refused for the files beside its model, and each of them is a template by name.
-    let for_its_templates = match &unmodeled_refusal {
-        ExtractionRefusal::OtherFiles(names) => names
-            .iter()
-            .all(|name| EXTERNAL_TEMPLATES.contains(&name.as_str())),
-        ExtractionRefusal::Unreadable(_) | ExtractionRefusal::Violations(_) => false,
-    };
-    if !for_its_templates {
-        return Err(format!(
-            "control failure: `unmodeled_external` failed for wrong reason: {unmodeled_refusal}"
-        ));
-    }
-    let unmodeled_err = unmodeled_refusal.to_string();
+        let h_rem = scope.spawn(|| -> Result<String, String> {
+            // Control 2: signed_rem_divergence (Finding 2b):
+            //   (a) Release binary MUST panic on `i8::MIN % -1` with overflow checks enabled;
+            //   (b) Charon/Aeneas extraction succeeds, and positive allowlist MUST reject `I8`.
+            let rem_dir = controls_dir.join("signed_rem_divergence");
+            let rem_target = xtask_cache_dir(paths, "ctrl-rem-build");
+            let mut rem_build = Command::new(&paths.cargo_bin);
+            rem_build
+                .current_dir(&rem_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TARGET_DIR", &rem_target)
+                .args(["build", "--release", "--bin", "signed_rem_divergence"]);
+            run_checked(&mut rem_build, "control build signed_rem_divergence")?;
+            let rem_bin = rem_target.join("release").join("signed_rem_divergence");
+            let rem_run = Command::new(&rem_bin)
+                .output()
+                .map_err(|err| format!("failed to run signed_rem_divergence: {err}"))?;
+            if rem_run.status.success() {
+                return Err(
+                    "control failure: release binary did not panic on `i8::MIN % -1` (overflow checks off?)"
+                        .to_owned(),
+                );
+            }
+            let rem_stderr = String::from_utf8_lossy(&rem_run.stderr).into_owned();
+            if !rem_stderr.lines().any(|line| line == REMAINDER_OVERFLOW) {
+                return Err(format!(
+                    "control failure: `i8::MIN % -1` failed without overflow panic: {rem_stderr}"
+                ));
+            }
+            let rem_out = scratch_root.join("ctrl_rem_lean");
+            extract_crate_to(
+                paths,
+                &rem_dir,
+                "signed_rem_divergence",
+                &["--lib"],
+                &rem_out,
+                Some("ctrl-rem-charon"),
+            )?;
+            let rem_refusal = match audit_extracted_lean(&rem_out) {
+                Ok(_) => {
+                    return Err(
+                        "control failure: `signed_rem_divergence` unexpectedly passed positive allowlist"
+                            .to_owned(),
+                    );
+                }
+                Err(refusal) => refusal,
+            };
+            let for_its_signed_scalar = match &rem_refusal {
+                ExtractionRefusal::Violations(found) => {
+                    found.iter().any(|violation| match violation {
+                        Violation::Forbidden { file: _, token } => {
+                            parts_of(token).any(|part| part == "I8")
+                        }
+                        Violation::Unapproved { file: _, token: _ } => false,
+                    })
+                }
+                ExtractionRefusal::Unreadable(_) | ExtractionRefusal::OtherFiles(_) => false,
+            };
+            if !for_its_signed_scalar {
+                return Err(format!(
+                    "control failure: `signed_rem_divergence` failed for wrong reason: {rem_refusal}"
+                ));
+            }
+            Ok(rem_refusal.to_string())
+        });
 
-    // Control 2: signed_rem_divergence (Finding 2b):
-    //   (a) Release binary MUST panic on `i8::MIN % -1` with overflow checks enabled;
-    //   (b) Charon/Aeneas extraction succeeds, and positive allowlist MUST reject `I8`.
-    let rem_dir = controls_dir.join("signed_rem_divergence");
-    let rem_target = scratch_root.join("ctrl_rem_target");
-    let mut rem_build = Command::new(&paths.cargo_bin);
-    rem_build
-        .current_dir(&rem_dir)
-        .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_TARGET_DIR", &rem_target)
-        .args(["build", "--release", "--bin", "signed_rem_divergence"]);
-    run_checked(&mut rem_build, "control build signed_rem_divergence")?;
-    let rem_bin = rem_target.join("release").join("signed_rem_divergence");
-    let rem_run = Command::new(&rem_bin)
-        .output()
-        .map_err(|err| format!("failed to run signed_rem_divergence: {err}"))?;
-    let _ = fs::remove_dir_all(&rem_target);
-    if rem_run.status.success() {
-        return Err(
-            "control failure: release binary did not panic on `i8::MIN % -1` (overflow checks off?)"
-                .to_owned(),
-        );
-    }
-    let rem_stderr = String::from_utf8_lossy(&rem_run.stderr).into_owned();
-    if !rem_stderr.lines().any(|line| line == REMAINDER_OVERFLOW) {
-        return Err(format!(
-            "control failure: `i8::MIN % -1` failed without overflow panic: {rem_stderr}"
-        ));
-    }
-    let rem_out = scratch_root.join("ctrl_rem_lean");
-    extract_crate_to(
-        paths,
-        &rem_dir,
-        "signed_rem_divergence",
-        &["--lib"],
-        &rem_out,
-    )?;
-    let rem_refusal = match audit_extracted_lean(&rem_out) {
-        Ok(_) => {
-            return Err(
-                "control failure: `signed_rem_divergence` unexpectedly passed positive allowlist"
-                    .to_owned(),
-            );
-        }
-        Err(refusal) => refusal,
-    };
-    // It is refused for a token one of whose parts is `I8`, whole.
-    let for_its_signed_scalar = match &rem_refusal {
-        ExtractionRefusal::Violations(found) => found.iter().any(|violation| match violation {
-            Violation::Forbidden { file: _, token } => parts_of(token).any(|part| part == "I8"),
-            Violation::Unapproved { file: _, token: _ } => false,
-        }),
-        ExtractionRefusal::Unreadable(_) | ExtractionRefusal::OtherFiles(_) => false,
-    };
-    if !for_its_signed_scalar {
-        return Err(format!(
-            "control failure: `signed_rem_divergence` failed for wrong reason: {rem_refusal}"
-        ));
-    }
-    let rem_allowlist_err = rem_refusal.to_string();
+        let h_cfg = scope.spawn(|| -> Result<(), String> {
+            // Control 3: release_cfg_probe:
+            //   (a) Release binary returns "1";
+            //   (b) Charon/Aeneas `--release` extraction passes positive allowlist and emits `1#u8`.
+            let cfg_dir = controls_dir.join("release_cfg_probe");
+            let cfg_target = xtask_cache_dir(paths, "ctrl-cfg-build");
+            let mut cfg_build = Command::new(&paths.cargo_bin);
+            cfg_build
+                .current_dir(&cfg_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TARGET_DIR", &cfg_target)
+                .args(["build", "--release", "--bin", "release_cfg_probe"]);
+            run_checked(&mut cfg_build, "control build release_cfg_probe")?;
+            let cfg_bin = cfg_target.join("release").join("release_cfg_probe");
+            let cfg_stdout =
+                run_checked(&mut Command::new(&cfg_bin), "control run release_cfg_probe")?;
+            if cfg_stdout.trim() != "1" {
+                return Err(format!(
+                    "control failure: release_cfg_probe returned {:?}, expected \"1\"",
+                    cfg_stdout.trim()
+                ));
+            }
+            let cfg_out = scratch_root.join("ctrl_cfg_lean");
+            extract_crate_to(
+                paths,
+                &cfg_dir,
+                "release_cfg_probe",
+                &["--lib"],
+                &cfg_out,
+                Some("ctrl-cfg-charon"),
+            )?;
+            let _ = audit_extracted_lean(&cfg_out).map_err(|refusal| refusal.to_string())?;
+            let cfg_funs = fs::read_to_string(cfg_out.join("Funs.lean"))
+                .map_err(|err| format!("failed to read release_cfg_probe Funs.lean: {err}"))?;
+            let cfg_tokens = lean_tokens(&cfg_funs);
+            let says_one = cfg_tokens.iter().any(|token| token == "1#u8");
+            let says_zero = cfg_tokens.iter().any(|token| token == "0#u8");
+            if !says_one || says_zero {
+                return Err(format!(
+                    "control failure: release_cfg_probe Lean extraction did not reflect release cfg:\n{cfg_funs}"
+                ));
+            }
+            Ok(())
+        });
 
-    // Control 3: release_cfg_probe:
-    //   (a) Release binary returns "1";
-    //   (b) Charon/Aeneas `--release` extraction passes positive allowlist and emits `1#u8`.
-    let cfg_dir = controls_dir.join("release_cfg_probe");
-    let cfg_target = scratch_root.join("ctrl_cfg_target");
-    let mut cfg_build = Command::new(&paths.cargo_bin);
-    cfg_build
-        .current_dir(&cfg_dir)
-        .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_TARGET_DIR", &cfg_target)
-        .args(["build", "--release", "--bin", "release_cfg_probe"]);
-    run_checked(&mut cfg_build, "control build release_cfg_probe")?;
-    let cfg_bin = cfg_target.join("release").join("release_cfg_probe");
-    let cfg_stdout = run_checked(&mut Command::new(&cfg_bin), "control run release_cfg_probe")?;
-    let _ = fs::remove_dir_all(&cfg_target);
-    if cfg_stdout.trim() != "1" {
-        return Err(format!(
-            "control failure: release_cfg_probe returned {:?}, expected \"1\"",
-            cfg_stdout.trim()
-        ));
-    }
-    let cfg_out = scratch_root.join("ctrl_cfg_lean");
-    extract_crate_to(paths, &cfg_dir, "release_cfg_probe", &["--lib"], &cfg_out)?;
-    let _ = audit_extracted_lean(&cfg_out).map_err(|refusal| refusal.to_string())?;
-    let cfg_funs = fs::read_to_string(cfg_out.join("Funs.lean"))
-        .map_err(|err| format!("failed to read release_cfg_probe Funs.lean: {err}"))?;
-    // The model's marker is the literal one, and the literal zero is nowhere in it.
-    let cfg_tokens = lean_tokens(&cfg_funs);
-    let says_one = cfg_tokens.iter().any(|token| token == "1#u8");
-    let says_zero = cfg_tokens.iter().any(|token| token == "0#u8");
-    if !says_one || says_zero {
-        return Err(format!(
-            "control failure: release_cfg_probe Lean extraction did not reflect release cfg:\n{cfg_funs}"
-        ));
-    }
+        let unmodeled_err = h_unmodeled
+            .join()
+            .map_err(|_| "unmodeled_external control thread panicked".to_owned())??;
+        let rem_allowlist_err = h_rem
+            .join()
+            .map_err(|_| "signed_rem_divergence control thread panicked".to_owned())??;
+        h_cfg
+            .join()
+            .map_err(|_| "release_cfg_probe control thread panicked".to_owned())??;
 
-    Ok(json!({
-        "unmodeled_external_rejected": unmodeled_err,
-        "signed_rem_release_panicked": true,
-        "signed_rem_allowlist_rejected": rem_allowlist_err,
-        "release_cfg_probe_rust_and_lean_agree_on_1": true
-    }))
+        Ok(json!({
+            "unmodeled_external_rejected": unmodeled_err,
+            "signed_rem_release_panicked": true,
+            "signed_rem_allowlist_rejected": rem_allowlist_err,
+            "release_cfg_probe_rust_and_lean_agree_on_1": true
+        }))
+    })
 }
 
 /// Gate §6.1: Verify `exact` compiles cleanly with no OS (`--target aarch64-unknown-none`)
 /// AND verify the in-tree negative control `std_in_noos` (`std::time::SystemTime::now()`) FAILS
 /// on the same target for missing `std`.
-fn verify_exact_no_os_build(paths: &Paths, scratch_root: &Path) -> Result<Value, String> {
-    let noos_target = scratch_root.join("noos_exact_target");
-    let mut exact_cmd = Command::new(&paths.cargo_bin);
-    exact_cmd
-        .current_dir(&paths.rust_dir)
-        .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_TARGET_DIR", &noos_target)
-        .args([
-            "build",
-            "-p",
-            "exact",
-            "--lib",
-            "--release",
-            "--locked",
-            "--offline",
-            "--target",
-            NO_OS_TARGET,
-        ]);
-    let exact_res = run_checked(&mut exact_cmd, "no-OS build of exact");
-    let _ = fs::remove_dir_all(&noos_target);
-    exact_res?;
-
+fn verify_exact_no_os_build(paths: &Paths, _scratch_root: &Path) -> Result<Value, String> {
+    let noos_target = xtask_cache_dir(paths, "noos-exact");
     let ctrl_dir = paths
         .rust_dir
         .join("xtask")
         .join("controls")
         .join("std_in_noos");
-    let ctrl_target = scratch_root.join("noos_ctrl_target");
-    let ctrl_out = Command::new(&paths.cargo_bin)
-        .current_dir(&ctrl_dir)
-        .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_TARGET_DIR", &ctrl_target)
-        .args([
-            "build",
-            "--lib",
-            "--release",
-            "--target",
-            NO_OS_TARGET,
-            "--message-format=json",
-        ])
-        .output()
-        .map_err(|err| format!("failed to spawn std_in_noos control build: {err}"))?;
-    let _ = fs::remove_dir_all(&ctrl_target);
-    if ctrl_out.status.success() {
-        return Err(
-            "control failure: `std_in_noos` unexpectedly built under no-OS target".to_owned(),
-        );
-    }
-    // The compiler's own diagnostics, as cargo gives them: one of them is that a crate (`std`)
-    // cannot be found.
-    let ctrl_messages = String::from_utf8_lossy(&ctrl_out.stdout).into_owned();
-    if !has_compiler_error(&ctrl_messages, CRATE_NOT_FOUND) {
-        let ctrl_stderr = String::from_utf8_lossy(&ctrl_out.stderr).into_owned();
-        return Err(format!(
-            "control failure: `std_in_noos` failed for wrong reason:\n{ctrl_messages}\n{ctrl_stderr}"
-        ));
-    }
+    let ctrl_target = xtask_cache_dir(paths, "noos-ctrl");
+
+    thread::scope(|scope| {
+        let h_exact = scope.spawn(|| -> Result<(), String> {
+            let mut exact_cmd = Command::new(&paths.cargo_bin);
+            exact_cmd
+                .current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TARGET_DIR", &noos_target)
+                .args([
+                    "build",
+                    "-p",
+                    "exact",
+                    "--lib",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                    "--target",
+                    NO_OS_TARGET,
+                ]);
+            let _ = run_checked(&mut exact_cmd, "no-OS build of exact")?;
+            Ok(())
+        });
+
+        let h_ctrl = scope.spawn(|| -> Result<(), String> {
+            let ctrl_out = Command::new(&paths.cargo_bin)
+                .current_dir(&ctrl_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TARGET_DIR", &ctrl_target)
+                .args([
+                    "build",
+                    "--lib",
+                    "--release",
+                    "--target",
+                    NO_OS_TARGET,
+                    "--message-format=json",
+                ])
+                .output()
+                .map_err(|err| format!("failed to spawn std_in_noos control build: {err}"))?;
+            if ctrl_out.status.success() {
+                return Err(
+                    "control failure: `std_in_noos` unexpectedly built under no-OS target".to_owned(),
+                );
+            }
+            let ctrl_messages = String::from_utf8_lossy(&ctrl_out.stdout).into_owned();
+            if !has_compiler_error(&ctrl_messages, CRATE_NOT_FOUND) {
+                let ctrl_stderr = String::from_utf8_lossy(&ctrl_out.stderr).into_owned();
+                return Err(format!(
+                    "control failure: `std_in_noos` failed for wrong reason:\n{ctrl_messages}\n{ctrl_stderr}"
+                ));
+            }
+            Ok(())
+        });
+
+        h_exact
+            .join()
+            .map_err(|_| "no-OS exact build thread panicked".to_owned())??;
+        h_ctrl
+            .join()
+            .map_err(|_| "std_in_noos control thread panicked".to_owned())??;
+        Ok::<(), String>(())
+    })?;
 
     Ok(json!({
         "target": NO_OS_TARGET,
@@ -1109,8 +1220,28 @@ impl fmt::Display for GraphRefusal {
     }
 }
 
-/// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal dependency of one of
-/// its crates on another is an edge of the table, and `exact` has no normal dependency at all.
+/// External networking/TLS/async-socket crates strictly forbidden inside pure/decision crates.
+const FORBIDDEN_NETWORK_CRATES: &[&str] = &[
+    "reqwest",
+    "tokio",
+    "tungstenite",
+    "hyper",
+    "ureq",
+    "surf",
+    "async-std",
+    "smol",
+    "rustls",
+];
+
+/// Workspace crates that must remain strictly network/socket-free (only `wire`, `capture`,
+/// `judge` may touch sockets/TLS/HTTP).
+const NON_NETWORK_CRATES: &[&str] = &[
+    "exact", "proposer", "view", "desk", "latent", "reading", "codec", "intake", "tape",
+];
+
+/// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal or build dependency of
+/// one of its crates on another is an edge of the table, `exact` has no normal/build dependency at
+/// all, and non-network pure/decision crates have zero external network/socket crate dependencies.
 fn audit_crate_graph(packages: &[Value]) -> Result<Value, GraphRefusal> {
     let mut workspace_crates: BTreeSet<String> = BTreeSet::new();
     for pkg in packages {
@@ -1136,11 +1267,12 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, GraphRefusal> {
             None => continue,
         };
         for dep in deps {
-            let is_normal = match dep.get("kind") {
+            let is_normal_or_build = match dep.get("kind") {
                 None | Some(Value::Null) => true,
+                Some(Value::String(k)) if k == "build" => true,
                 Some(_) => false,
             };
-            if !is_normal {
+            if !is_normal_or_build {
                 continue;
             }
             let to = match dep.get("name").and_then(Value::as_str) {
@@ -1149,6 +1281,12 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, GraphRefusal> {
             };
             if from == "exact" {
                 refusal.exact_depends_on.insert(to.to_owned());
+                continue;
+            }
+            if NON_NETWORK_CRATES.contains(&from) && FORBIDDEN_NETWORK_CRATES.contains(&to) {
+                refusal
+                    .unauthorized
+                    .insert((from.to_owned(), to.to_owned()));
                 continue;
             }
             if workspace_crates.contains(to) {
@@ -1304,6 +1442,7 @@ fn cmd_extract(paths: &Paths) -> Result<(), String> {
         "exact",
         &["-p", "exact", "--lib", "--locked", "--offline"],
         &scratch,
+        Some("charon-exact"),
     )?;
     let audit = audit_extracted_lean(&scratch).map_err(|refusal| refusal.to_string())?;
     fs::create_dir_all(&dest)
@@ -1676,7 +1815,7 @@ fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, Stri
         ));
     }
 
-    let mut checked_count = 0usize;
+    let mut checked_ids: Vec<String> = Vec::new();
     for (&exp_id, act) in TRACK_ITEM_IDS.iter().zip(roadmap_items.iter()) {
         if act.id != exp_id {
             return Err(format!(
@@ -1685,7 +1824,7 @@ fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, Stri
             ));
         }
         if act.checked {
-            checked_count += 1;
+            checked_ids.push(exp_id.to_owned());
             if let Err(reasons) = check_roadmap_item_gate(exp_id, paths, execute_tests) {
                 return Err(format!(
                     "roadmap item `{exp_id}` marked [x] while acceptance unmet:\n  - {}",
@@ -1700,46 +1839,205 @@ fn verify_roadmap_lock(paths: &Paths, execute_tests: bool) -> Result<Value, Stri
         "acceptance_sha256": actual_full_sha,
         "locked_sections": locked_sections.len(),
         "roadmap_items": roadmap_items.len(),
-        "checked_items": checked_count
+        "checked_items": checked_ids.len(),
+        "checked_ids": checked_ids
     }))
 }
 
-fn cmd_gate_inner(
+/// Verify that Lean builds cleanly with bounded worker threads and that `Audit.lean` (compiled as
+/// Lake default target `Audit`, trace-cached by Lake on unchanged `.lean` inputs) verified 100% of
+/// disk modules with zero custom or non-standard axioms. If any `.lean` file on disk is missing
+/// from `Audit`'s compiled module count or `.olean` outputs, falls back to direct `Audit.lean`
+/// execution so no untracked `.lean` module can ever escape auditing.
+fn run_lean_build_and_audit(paths: &Paths) -> Result<(String, u128, u128), String> {
+    let audit_file = paths.lean_dir.join("Audit.lean");
+    if !audit_file.exists() {
+        return Err(format!(
+            "missing required Lean axiom audit {}",
+            audit_file.display()
+        ));
+    }
+    let threads = lean_num_threads();
+    let t_build = Instant::now();
+    let mut lake = Command::new(&paths.lake_bin);
+    lake.current_dir(&paths.lean_dir)
+        .env("PATH", &paths.path_env)
+        .env("LEAN_NUM_THREADS", &threads)
+        .env_remove("CI")
+        .arg("build");
+    let build_out = run_checked(&mut lake, "lake build (CI unset)")?;
+    let lake_build_ms = t_build.elapsed().as_millis();
+
+    let t_audit = Instant::now();
+    let disk_mods = collect_lean_disk_modules(&paths.lean_dir)?;
+    let olean_root = paths.lean_dir.join(".lake/build/lib/lean");
+    let all_oleans_present = disk_mods.iter().all(|m| {
+        let mut p = olean_root.clone();
+        for part in m.split('.') {
+            p.push(part);
+        }
+        p.set_extension("olean");
+        p.is_file()
+    });
+    let expected_disk_marker = format!("(disk={}, missing=0)", disk_mods.len());
+    let zero_axiom_marker = "Non-standard or custom axioms: 0 []";
+    let trace_path = olean_root.join("Audit.trace");
+    let audit_olean = olean_root.join("Audit.olean");
+    let trace_has_markers = match fs::read_to_string(&trace_path) {
+        Ok(trace_text) => {
+            bytes_contain(trace_text.as_bytes(), expected_disk_marker.as_bytes())
+                && bytes_contain(trace_text.as_bytes(), zero_axiom_marker.as_bytes())
+        }
+        Err(_) => false,
+    };
+    let out_has_markers = bytes_contain(build_out.as_bytes(), expected_disk_marker.as_bytes())
+        && bytes_contain(build_out.as_bytes(), zero_axiom_marker.as_bytes());
+    let trace_verified =
+        audit_olean.is_file() && all_oleans_present && (out_has_markers || trace_has_markers);
+
+    let status = if trace_verified {
+        format!(
+            "Audited modules: disk={} missing=0 | {zero_axiom_marker} (lake trace-verified)",
+            disk_mods.len()
+        )
+    } else {
+        let mut lean_audit = Command::new(&paths.lake_bin);
+        lean_audit
+            .current_dir(&paths.lean_dir)
+            .env("PATH", &paths.path_env)
+            .env("LEAN_NUM_THREADS", &threads)
+            .env_remove("CI")
+            .args(["env", "lean", "Audit.lean"]);
+        run_checked(&mut lean_audit, "Audit.lean axiom audit")?
+            .trim()
+            .to_owned()
+    };
+    let lean_audit_ms = t_audit.elapsed().as_millis();
+    Ok((status, lake_build_ms, lean_audit_ms))
+}
+
+fn verify_checked_acceptance_targets_ran(
+    roadmap_lock_json: &Value,
+    workspace_test_stdout: &str,
+) -> Result<(), String> {
+    let Some(ids) = roadmap_lock_json["checked_ids"].as_array() else {
+        return Ok(());
+    };
+    for id_val in ids {
+        let Some(item_id) = id_val.as_str() else {
+            continue;
+        };
+        if item_id == "F1" {
+            continue;
+        }
+        for &(crate_name, test_name) in required_acceptance_tests(item_id) {
+            let marker = format!("Running tests/{test_name}.rs");
+            if !bytes_contain(workspace_test_stdout.as_bytes(), marker.as_bytes()) {
+                return Err(format!(
+                    "checked roadmap item `{item_id}` required acceptance test `{crate_name}::{test_name}` did not execute in workspace test run"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_dir_files_into(dir: &Path, root: &Path, hasher: &mut Sha256) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|err| format!("failed to read {}: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out)?;
+            } else if p.is_file() {
+                out.push(p);
+            }
+        }
+        Ok(())
+    }
+    walk(dir, &mut paths)?;
+    paths.sort();
+    for p in paths {
+        let rel = p
+            .strip_prefix(root)
+            .map_err(|err| format!("strip_prefix error: {err}"))?;
+        let bytes = fs::read(&p).map_err(|err| format!("failed to read {}: {err}", p.display()))?;
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        let len_u64 = u64::try_from(bytes.len())
+            .map_err(|err| format!("file length overflow: {err}"))?;
+        hasher.update(len_u64.to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(())
+}
+
+/// Cryptographic digest of every input that determines `exact`'s release Charon+Aeneas extraction:
+/// workspace `Cargo.toml` + `Cargo.lock`, `exact/Cargo.toml`, every file under `exact/src/`,
+/// `charon` binary, `aeneas` binary, and `rustc -vV`.
+fn exact_extraction_input_sha256(paths: &Paths, rustc_v: &str) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for file in [
+        paths.rust_dir.join("Cargo.toml"),
+        paths.rust_dir.join("Cargo.lock"),
+        paths.rust_dir.join("exact").join("Cargo.toml"),
+        paths.charon_bin(),
+        paths.aeneas_bin(),
+    ] {
+        let bytes =
+            fs::read(&file).map_err(|err| format!("failed to read {}: {err}", file.display()))?;
+        hasher.update(file.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        let len_u64 = u64::try_from(bytes.len())
+            .map_err(|err| format!("file length overflow: {err}"))?;
+        hasher.update(len_u64.to_le_bytes());
+        hasher.update(&bytes);
+    }
+    hasher.update(rustc_v.as_bytes());
+    hasher.update(b"\0");
+    let exact_src = paths.rust_dir.join("exact").join("src");
+    hash_dir_files_into(&exact_src, &paths.rust_dir, &mut hasher)?;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn verify_exact_extraction_or_cached(
     paths: &Paths,
     scratch: &Path,
-    skip_lean: bool,
-    skip_repro_build: bool,
-    skip_controls: bool,
-) -> Result<(), String> {
-    // 0. The release configuration the proofs are of is the one cargo resolves.
-    let release_profile_json = release_profile_held(paths, scratch)?;
-    // 0b. Frozen roadmap acceptance lock & executable checkbox verification.
-    let roadmap_lock_json = verify_roadmap_lock(paths, true)?;
+    rustc_v: &str,
+) -> Result<(ExtractionAudit, bool), String> {
+    let committed_dir = paths.lean_dir.join("Exact");
+    let force_extract = matches!(env::var("SEMARB_FORCE_EXTRACT").as_deref(), Ok("1" | "true"));
+    let input_sha = exact_extraction_input_sha256(paths, rustc_v)?;
+    let receipt_path = xtask_cache_dir(paths, "exact-extract-receipt.json");
 
-    // 1. Strict Clippy on workspace & exact in --release.
-    let mut clippy = Command::new(&paths.cargo_bin);
-    clippy
-        .current_dir(&paths.rust_dir)
-        .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .args([
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--release",
-            "--locked",
-            "--offline",
-            "--",
-            "-D",
-            "warnings",
-        ]);
-    run_checked(&mut clippy, "workspace release clippy")?;
+    if !force_extract {
+        if let Ok(raw) = fs::read_to_string(&receipt_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let rec_input = val["input_sha256"].as_str();
+                let rec_types = val["types_sha256"].as_str();
+                let rec_funs = val["funs_sha256"].as_str();
+                if rec_input == Some(input_sha.as_str()) {
+                    if let Ok(audit) = audit_extracted_lean(&committed_dir) {
+                        if rec_types == Some(audit.types_sha256.as_str())
+                            && rec_funs == Some(audit.funs_sha256.as_str())
+                        {
+                            return Ok((audit, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    // 1b. Gate §6.1 no-OS build of `exact` (+ `std_in_noos` negative control) and §6.6 crate graph.
-    let no_os_json = verify_exact_no_os_build(paths, scratch)?;
-    let crate_graph_json = verify_workspace_crate_graph(paths)?;
-
-    // 2. Release Charon + Aeneas extraction of `exact` + positive allowlist + committed diff check.
     let exact_out = scratch.join("exact_lean");
     extract_crate_to(
         paths,
@@ -1747,10 +2045,9 @@ fn cmd_gate_inner(
         "exact",
         &["-p", "exact", "--lib", "--locked", "--offline"],
         &exact_out,
+        Some("charon-exact"),
     )?;
     let audit = audit_extracted_lean(&exact_out).map_err(|refusal| refusal.to_string())?;
-
-    let committed_dir = paths.lean_dir.join("Exact");
     for file in ["Types.lean", "Funs.lean"] {
         let fresh = fs::read(exact_out.join(file))
             .map_err(|err| format!("failed to read fresh {file}: {err}"))?;
@@ -1766,62 +2063,188 @@ fn cmd_gate_inner(
             ));
         }
     }
+    if let Some(parent) = receipt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let receipt = json!({
+        "input_sha256": input_sha,
+        "types_sha256": audit.types_sha256,
+        "funs_sha256": audit.funs_sha256
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&receipt) {
+        let _ = fs::write(&receipt_path, text);
+    }
+    Ok((audit, false))
+}
 
-    // 3. In-tree pass/fail and executable-vs-model semantic differential controls.
-    let controls_json = if skip_controls {
-        json!("skipped")
-    } else {
-        run_in_tree_controls(paths, scratch)?
-    };
-
-    // 4. Workspace tests in --release --locked --offline.
-    let mut tests = Command::new(&paths.cargo_bin);
-    tests
-        .current_dir(&paths.rust_dir)
-        .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .args(["test", "--workspace", "--release", "--locked", "--offline"]);
-    run_checked(&mut tests, "workspace release tests")?;
-
-    // 5. Build shipping release binaries (`capture` and `desk`) under pinned release profile.
-    let (capture_sha256, desk_sha256) = if skip_repro_build {
-        ("skipped".to_owned(), "skipped".to_owned())
-    } else {
-        build_release_binaries(paths)?
-    };
-
-    // 6. Lean 4.36 full build (`CI` unset) + Audit.lean.
-    let lean_status = if skip_lean {
-        "skipped".to_owned()
-    } else {
-        let mut lake = Command::new(&paths.lake_bin);
-        lake.current_dir(&paths.lean_dir)
-            .env("PATH", &paths.path_env)
-            .env_remove("CI")
-            .arg("build");
-        run_checked(&mut lake, "lake build (CI unset)")?;
-        let audit_file = paths.lean_dir.join("Audit.lean");
-        if !audit_file.exists() {
-            return Err(format!("missing required Lean axiom audit {}", audit_file.display()));
-        }
-        let mut lean_audit = Command::new(&paths.lake_bin);
-        lean_audit
-            .current_dir(&paths.lean_dir)
-            .env("PATH", &paths.path_env)
-            .env_remove("CI")
-            .args(["env", "lean", "Audit.lean"]);
-        run_checked(&mut lean_audit, "Audit.lean axiom audit")?
-            .trim()
-            .to_owned()
-    };
-
-    // 7. Gather pins and emit manifest.
+fn cmd_gate_inner(
+    paths: &Paths,
+    scratch: &Path,
+    skip_lean: bool,
+    skip_repro_build: bool,
+    skip_controls: bool,
+) -> Result<(), String> {
+    let t_total = Instant::now();
     let rustc_v = run_checked(
         Command::new("rustc")
             .env("PATH", &paths.path_env)
             .arg("-vV"),
         "rustc -vV",
     )?;
+
+    // Phase 1: Run three lock-disjoint lanes in parallel:
+    //   Lane A (main Cargo target): workspace release clippy -> workspace tests (+ fast xtask unit
+    //           tests, without duplicating steps 0/1b/3) -> release binaries (`capture` & `desk`).
+    //   Lane B (isolated xtask-cache/*): release profile pin + roadmap lock + crate graph + no-OS
+    //           build + 3 parallel in-tree controls.
+    //   Lane C (isolated xtask-cache/charon-exact): fresh Charon+Aeneas extraction of `exact` +
+    //           positive allowlist audit + byte-identity check against committed `lean/Exact/*`.
+    let (
+        (capture_sha256, desk_sha256, workspace_test_stdout, lane_rust_ms),
+        (release_profile_json, roadmap_lock_json, no_os_json, crate_graph_json, controls_json, lane_checks_ms),
+        (audit, extract_cached, lane_extract_ms),
+    ) = thread::scope(|scope| {
+        let h_rust = scope.spawn(|| -> Result<(String, String, String, u128), String> {
+            let t0 = Instant::now();
+            // 1. Strict Clippy on workspace & exact in --release.
+            let mut clippy = Command::new(&paths.cargo_bin);
+            clippy
+                .current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .args([
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                    "--",
+                    "-D",
+                    "warnings",
+                ]);
+            run_checked(&mut clippy, "workspace release clippy")?;
+
+            // 4. Workspace tests in --release --locked --offline (all 12 non-xtask crates run
+            //    once, plus xtask's non-duplicate fast unit tests so no heavy control runs twice).
+            let mut tests = Command::new(&paths.cargo_bin);
+            tests
+                .current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .args([
+                    "test",
+                    "--workspace",
+                    "--exclude",
+                    "xtask",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                ]);
+            let test_stdout = run_checked(&mut tests, "workspace release tests")?;
+
+            let mut xtask_unit = Command::new(&paths.cargo_bin);
+            xtask_unit
+                .current_dir(&paths.rust_dir)
+                .env("PATH", &paths.path_env)
+                .env("CARGO_INCREMENTAL", "0")
+                .args([
+                    "test",
+                    "-p",
+                    "xtask",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                    "--",
+                    "--skip",
+                    "the_release_profile_cargo_resolves",
+                    "--skip",
+                    "each_extraction_control",
+                    "--skip",
+                    "the_crate_graph_is_the_table",
+                    "--skip",
+                    "exact_builds_with_no_os",
+                ]);
+            run_checked(&mut xtask_unit, "xtask fast unit tests")?;
+
+            // 5. Build shipping release binaries (`capture` and `desk`) under pinned release profile.
+            let (cap_sha, desk_sha) = if skip_repro_build {
+                ("skipped".to_owned(), "skipped".to_owned())
+            } else {
+                build_release_binaries(paths)?
+            };
+            Ok((cap_sha, desk_sha, test_stdout, t0.elapsed().as_millis()))
+        });
+
+        let h_checks = scope.spawn(|| -> Result<(Value, Value, Value, Value, Value, u128), String> {
+            let t0 = Instant::now();
+            // 0. The release configuration the proofs are of is the one cargo resolves.
+            let release_profile = release_profile_held(paths, scratch)?;
+            // 0b. Frozen roadmap acceptance lock & structural/file checks (Rust acceptance tests
+            //     execute once in Lane A and are verified against `test_stdout` after join).
+            let roadmap_lock = verify_roadmap_lock(paths, false)?;
+            // 1b. Gate §6.1 no-OS build of `exact` (+ `std_in_noos` control) and §6.6 crate graph.
+            let crate_graph = verify_workspace_crate_graph(paths)?;
+            let no_os = verify_exact_no_os_build(paths, scratch)?;
+            // 3. In-tree pass/fail and executable-vs-model semantic differential controls.
+            let controls = if skip_controls {
+                json!("skipped")
+            } else {
+                run_in_tree_controls(paths, scratch)?
+            };
+            Ok((
+                release_profile,
+                roadmap_lock,
+                no_os,
+                crate_graph,
+                controls,
+                t0.elapsed().as_millis(),
+            ))
+        });
+
+        let h_extract = scope.spawn(|| -> Result<(ExtractionAudit, bool, u128), String> {
+            let t0 = Instant::now();
+            // 2. Release Charon + Aeneas extraction of `exact` + positive allowlist + diff check
+            //    (cryptographic input-digest receipt skips redundant re-extraction when every byte
+            //    of `exact`, Cargo config/lock, charon, aeneas, rustc, and `lean/Exact/*` matches).
+            let (audit, cached) = verify_exact_extraction_or_cached(paths, scratch, &rustc_v)?;
+            Ok((audit, cached, t0.elapsed().as_millis()))
+        });
+
+        let rust_res = h_rust
+            .join()
+            .map_err(|_| "rust clippy/test/build lane panicked".to_owned())??;
+        let checks_res = h_checks
+            .join()
+            .map_err(|_| "checks/controls lane panicked".to_owned())??;
+        let extract_res = h_extract
+            .join()
+            .map_err(|_| "charon/aeneas extraction lane panicked".to_owned())??;
+        Ok::<_, String>((rust_res, checks_res, extract_res))
+    })?;
+
+    verify_checked_acceptance_targets_ran(&roadmap_lock_json, &workspace_test_stdout)?;
+
+    // If `F1` is checked in ROADMAP.md, execute AcceptanceF1.lean explicitly.
+    if let Some(ids) = roadmap_lock_json["checked_ids"].as_array() {
+        if ids.iter().any(|v| v.as_str() == Some("F1")) {
+            check_roadmap_item_gate("F1", paths, true).map_err(|reasons| {
+                format!(
+                    "roadmap item `F1` marked [x] while acceptance unmet:\n  - {}",
+                    reasons.join("\n  - ")
+                )
+            })?;
+        }
+    }
+
+    // Phase 2: Lean 4.36 full build (`CI` unset, memory-bounded LEAN_NUM_THREADS) + Audit.lean.
+    let (lean_status, lake_build_ms, lean_audit_ms) = if skip_lean {
+        ("skipped".to_owned(), 0u128, 0u128)
+    } else {
+        run_lean_build_and_audit(paths)?
+    };
+
+    // 7. Gather pins and emit manifest.
     let lean_toolchain = fs::read_to_string(paths.lean_dir.join("lean-toolchain"))
         .map_err(|err| format!("failed to read lean/lean-toolchain: {err}"))?;
     let lock_sha = sha256_file(&paths.rust_dir.join("Cargo.lock"))?;
@@ -1833,6 +2256,7 @@ fn cmd_gate_inner(
             .args(["rev-parse", "HEAD"]),
         "git rev-parse HEAD",
     )?;
+    let total_ms = t_total.elapsed().as_millis();
 
     let manifest = json!({
         "git_head": git_head.trim(),
@@ -1849,6 +2273,7 @@ fn cmd_gate_inner(
             "types_sha256": audit.types_sha256,
             "funs_sha256": audit.funs_sha256,
             "external_templates": 0,
+            "receipt_hit": extract_cached,
             "approved_external_symbols": audit.external_symbols.into_iter().collect::<Vec<_>>()
         },
         "no_os_build": no_os_json,
@@ -1858,7 +2283,15 @@ fn cmd_gate_inner(
             "capture_sha256": capture_sha256,
             "desk_sha256": desk_sha256
         },
-        "lean_audit": lean_status
+        "lean_audit": lean_status,
+        "timings_ms": {
+            "phase1_rust_clippy_test_build": lane_rust_ms,
+            "phase1_checks_and_controls": lane_checks_ms,
+            "phase1_charon_aeneas_extract": lane_extract_ms,
+            "phase2_lake_build": lake_build_ms,
+            "phase2_lean_audit": lean_audit_ms,
+            "total": total_ms
+        }
     });
     println!(
         "{}",
@@ -2036,6 +2469,8 @@ mod tests {
         for bad in [
             "def bad : core.cell.Cell := sorry\n",
             "def bad : Cell := 0\n",
+            "def bad : payout.Cell.I8 := 0\n",
+            "def bad : payout.Cell.sorry := 0\n",
             "def bad : SharedI8.add := 0\n",
             "def bad : Init.Data.Float := 0\n",
             "def bad : Std.I8 := 0\n",
@@ -2044,6 +2479,37 @@ mod tests {
             assert!(audit_extracted_lean(&dir).is_err(), "expected refusal for {bad}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crate_graph_audit_refuses_exact_build_deps_and_network_crates_in_pure_crates() {
+        let exact_build_dep = vec![serde_json::json!({
+            "name": "exact",
+            "dependencies": [
+                { "name": "cc", "kind": "build" }
+            ]
+        })];
+        let err = super::audit_crate_graph(&exact_build_dep).expect_err("must refuse exact build dep");
+        assert!(err.exact_depends_on.contains("cc"));
+
+        let proposer_net = vec![
+            serde_json::json!({
+                "name": "exact",
+                "dependencies": []
+            }),
+            serde_json::json!({
+                "name": "proposer",
+                "dependencies": [
+                    { "name": "exact", "kind": null },
+                    { "name": "reqwest", "kind": null }
+                ]
+            }),
+        ];
+        let err2 =
+            super::audit_crate_graph(&proposer_net).expect_err("must refuse reqwest in proposer");
+        assert!(err2
+            .unauthorized
+            .contains(&("proposer".to_owned(), "reqwest".to_owned())));
     }
 
     #[test]
@@ -2071,14 +2537,53 @@ mod tests {
     fn roadmap_lock_passes_current_and_refuses_tampering_or_premature_checkoff() {
         let p = paths();
         assert!(super::verify_roadmap_lock(&p, false).is_ok());
+        // Synthetic empty root has zero acceptance suites: EVERY track item must be refused.
+        let empty_root = scratch("roadmap-empty-root");
+        let empty_paths = Paths {
+            repo_root: empty_root.clone(),
+            rust_dir: empty_root.join("rust"),
+            lean_dir: empty_root.join("lean"),
+            aeneas_dir: p.aeneas_dir.clone(),
+            cargo_bin: p.cargo_bin.clone(),
+            lake_bin: p.lake_bin.clone(),
+            path_env: p.path_env.clone(),
+        };
         for id in [
             "B1", "B2", "B3", "C1", "C2", "C3", "D1", "D2", "D3", "D4", "E1", "E2", "E3", "F1",
             "F2",
+        ] {
+            assert!(
+                super::check_roadmap_item_gate(id, &empty_paths, false).is_err(),
+                "expected refusal on empty root for {id}"
+            );
+        }
+        // On live repo, C1's executable acceptance suites exist while all remaining B..F items stay refused.
+        assert!(super::check_roadmap_item_gate("C1", &p, false).is_ok());
+        for id in [
+            "B1", "B2", "B3", "C2", "C3", "D1", "D2", "D3", "D4", "E1", "E2", "E3", "F1", "F2",
         ] {
             assert!(
                 super::check_roadmap_item_gate(id, &p, false).is_err(),
                 "expected premature checkoff refusal for {id}"
             );
         }
+        let _ = fs::remove_dir_all(&empty_root);
+    }
+
+    #[test]
+    fn lean_disk_module_walk_and_exact_input_digest_are_complete_and_sensitive() {
+        let p = paths();
+        let mods = super::collect_lean_disk_modules(&p.lean_dir).expect("walk lean dir");
+        assert!(mods.contains("Exact.Types"));
+        assert!(mods.contains("Exact.Funs"));
+        assert!(mods.contains("SemArb.World.Amount"));
+        assert!(mods.contains("S1.CanonicalRealization"));
+        assert!(mods.contains("PortChecks.SetRepresentation"));
+
+        let d1 = super::exact_extraction_input_sha256(&p, "rustc-a").expect("digest a");
+        let d2 = super::exact_extraction_input_sha256(&p, "rustc-a").expect("digest a2");
+        let d3 = super::exact_extraction_input_sha256(&p, "rustc-b").expect("digest b");
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d3, "rustc change must invalidate extraction digest");
     }
 }

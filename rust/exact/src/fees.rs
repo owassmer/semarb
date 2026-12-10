@@ -3,11 +3,21 @@
 //! Every calculation is exact over `Q` (`crate::num::Q`) with explicit rounding modes and quanta
 //! (`crate::amount::Rounding`). Zero floating-point arithmetic, zero silent defaults.
 
+use alloc::vec::Vec;
+
 use crate::amount::Rounding;
 use crate::num::{Cmp, PosQ, Sign, Q};
 use crate::opt::Opt;
 
-/// The kind of fee schedule governing fills on a venue or series.
+/// One progressive notional volume tier in [`FeeSchedule::TieredNotional`].
+/// `upper_notional = Opt::None` denotes the open-ended top tier.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FeeTier {
+    pub upper_notional: Opt<Q>,
+    pub rate: Q,
+}
+
+/// Open-universe declarative fee, ticket, gas, tier, and financing schedule governing fills.
 #[derive(Clone, PartialEq, Eq)]
 pub enum FeeSchedule {
     /// Zero fee (maker tiers, public reads).
@@ -31,6 +41,38 @@ pub enum FeeSchedule {
     /// PMUS 0.0695 to $0.01). Reduces to `rate * qty * price * (1 - price)` when `full_payout == 1`.
     Quadratic {
         rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    /// Fixed non-convex per-order ticket, gas, or settlement-rail fee (charged whenever `qty > 0`).
+    FlatTicket { fee: Q },
+    /// Per-contract fee with an order/fill minimum ticket floor: `max(min_fee, round(rate * qty))`
+    /// (e.g. brokerage options commissions such as IBKR OPRA `$0.65/ct`, min `$1.00`).
+    MinTicketPerContract {
+        rate: Q,
+        min_fee: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    /// Notional fee with an order/fill minimum ticket floor: `max(min_fee, round(rate * qty * price))`.
+    MinTicketNotional {
+        rate: Q,
+        min_fee: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    /// Dynamic volume-tiered notional fee: selects the first tier whose `upper_notional` covers
+    /// `qty * price` (or the open-ended top tier), computing `round(tier.rate * qty * price)`.
+    TieredNotional {
+        tiers: Vec<FeeTier>,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    /// Financing, borrow, or perpetual funding accrual over `periods` intervals:
+    /// `round(rate_per_period * periods * qty * price)`.
+    CarryFinancing {
+        rate_per_period: Q,
+        periods: Q,
         rounding: Rounding,
         quantum: PosQ,
     },
@@ -75,6 +117,93 @@ pub fn raw_quadratic_fee(rate: &Q, qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q
             }
         }
     }
+}
+
+fn pick_first_rate(cur: Opt<Q>, cond: bool, rate: &Q) -> Opt<Q> {
+    match cur {
+        Opt::Some { value } => Opt::Some { value },
+        Opt::None => {
+            if cond {
+                Opt::Some {
+                    value: rate.clone(),
+                }
+            } else {
+                Opt::None
+            }
+        }
+    }
+}
+
+fn next_upper(prev: Q, upper: &Opt<Q>) -> Q {
+    match upper {
+        Opt::Some { value } => value.clone(),
+        Opt::None => prev,
+    }
+}
+
+fn tiered_rate_for_notional(tiers: &[FeeTier], notional: &Q) -> Opt<Q> {
+    if tiers.is_empty() {
+        return Opt::None;
+    }
+    let mut prev_upper = Q::zero();
+    let mut selected: Opt<Q> = Opt::None;
+    let mut i: usize = 0;
+    while i < tiers.len() {
+        let t = &tiers[i];
+        if t.rate.is_negative() {
+            return Opt::None;
+        }
+        match &t.upper_notional {
+            Opt::Some { value: up } => {
+                if !le_q(&prev_upper, up) || !up.is_positive() {
+                    return Opt::None;
+                }
+                selected = pick_first_rate(selected, le_q(notional, up), &t.rate);
+            }
+            Opt::None => {
+                if i + 1 != tiers.len() {
+                    return Opt::None;
+                }
+                selected = pick_first_rate(selected, true, &t.rate);
+            }
+        }
+        prev_upper = next_upper(prev_upper, &t.upper_notional);
+        i += 1;
+    }
+    selected
+}
+
+/// Maximum rate across all tiers in a validated `TieredNotional` schedule (used for conservative
+/// upper-bound fee reserves).
+pub fn max_tiered_rate(tiers: &[FeeTier]) -> Opt<Q> {
+    if tiers.is_empty() {
+        return Opt::None;
+    }
+    let mut prev_upper = Q::zero();
+    let mut best = Q::zero();
+    let mut i: usize = 0;
+    while i < tiers.len() {
+        let t = &tiers[i];
+        if t.rate.is_negative() {
+            return Opt::None;
+        }
+        match &t.upper_notional {
+            Opt::Some { value: up } => {
+                if !le_q(&prev_upper, up) || !up.is_positive() {
+                    return Opt::None;
+                }
+            }
+            Opt::None => {
+                if i + 1 != tiers.len() {
+                    return Opt::None;
+                }
+            }
+        }
+        prev_upper = next_upper(prev_upper, &t.upper_notional);
+        best = best.max(&t.rate);
+        i += 1;
+    }
+    Opt::Some { value: best }
 }
 
 /// Exact charge on a single fill of `qty` contracts at price `price` under `schedule` for a
@@ -123,6 +252,80 @@ pub fn fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q) -> 
                 value: rounding.apply(quantum, &raw),
             },
         },
+        FeeSchedule::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Opt::None;
+            }
+            if qty.is_zero() {
+                Opt::Some { value: Q::zero() }
+            } else {
+                Opt::Some { value: fee.clone() }
+            }
+        }
+        FeeSchedule::MinTicketPerContract {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() {
+                return Opt::None;
+            }
+            if qty.is_zero() {
+                return Opt::Some { value: Q::zero() };
+            }
+            let rounded = rounding.apply(quantum, &rate.mul(qty));
+            Opt::Some {
+                value: rounded.max(min_fee),
+            }
+        }
+        FeeSchedule::MinTicketNotional {
+            rate,
+            min_fee,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || min_fee.is_negative() || price.is_negative() {
+                return Opt::None;
+            }
+            if qty.is_zero() {
+                return Opt::Some { value: Q::zero() };
+            }
+            let rounded = rounding.apply(quantum, &rate.mul(qty).mul(price));
+            Opt::Some {
+                value: rounded.max(min_fee),
+            }
+        }
+        FeeSchedule::TieredNotional {
+            tiers,
+            rounding,
+            quantum,
+        } => {
+            if price.is_negative() {
+                return Opt::None;
+            }
+            let notional = qty.mul(price);
+            match tiered_rate_for_notional(tiers, &notional) {
+                Opt::None => Opt::None,
+                Opt::Some { value: rate } => Opt::Some {
+                    value: rounding.apply(quantum, &rate.mul(&notional)),
+                },
+            }
+        }
+        FeeSchedule::CarryFinancing {
+            rate_per_period,
+            periods,
+            rounding,
+            quantum,
+        } => {
+            if rate_per_period.is_negative() || periods.is_negative() || price.is_negative() {
+                return Opt::None;
+            }
+            let raw = rate_per_period.mul(periods).mul(qty).mul(price);
+            Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            }
+        }
     }
 }
 

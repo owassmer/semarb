@@ -32,7 +32,7 @@ use crate::execution::{
     PoolBalance, PoolKey,
 };
 use crate::qmath::{
-    q_cmp, q_div, q_gt, q_is_nonneg, q_le, q_ln_bracket, q_lt, q_pos_from_q, ProposerError,
+    q_cmp, q_div, q_gt, q_is_nonneg, q_ln_bracket, q_lt, q_pos_from_q, ProposerError,
 };
 use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 
@@ -147,13 +147,25 @@ pub fn marshall_olkin_renewal_rate(
 ) -> Result<Q, ProposerError> {
     let mut num = Q::zero();
     let mut den = Q::one();
+    let mut unique_active: Vec<usize> = Vec::with_capacity(active_indices.len());
     for &idx in active_indices {
         if idx >= opps.len() {
             return Err(ProposerError::InvalidInput(
                 "active opportunity index out of bounds".to_owned(),
             ));
         }
+        if !unique_active.contains(&idx) {
+            unique_active.push(idx);
+        }
+    }
+    for &idx in &unique_active {
         let op = &opps[idx];
+        if !q_is_nonneg(&op.intensity_alpha) || !q_is_nonneg(&op.occupation_tau) {
+            return Err(ProposerError::InvalidInput(
+                "RenewalOpportunity requires intensity_alpha >= 0 and occupation_tau >= 0"
+                    .to_owned(),
+            ));
+        }
         num = num.add(&op.intensity_alpha.mul(&op.log_gain_g));
         den = den.add(&op.intensity_alpha.mul(&op.occupation_tau));
     }
@@ -165,7 +177,7 @@ pub fn marshall_olkin_renewal_rate(
         }
         let mut hit_active: Vec<usize> = Vec::new();
         for &fi in &sh.footprint {
-            if active_indices.contains(&fi) && !hit_active.contains(&fi) {
+            if unique_active.contains(&fi) && !hit_active.contains(&fi) {
                 hit_active.push(fi);
             }
         }
@@ -305,28 +317,15 @@ pub fn solve_semi_markov_log_growth(
     // Dual interpretation: `A^T y <= c = -g` where `A[s', a] = 1_{from=s'} - P(s'|a)` and `A[S, a] = tau_a`.
     // Expanding: `y[from] - sum_{s'} P(s'|a) y[s'] + tau_a * y[S] <= -g_a`.
     // Rearranging with `h(s) = -y[s]` and `rho = -y[S]`:
-    //   `g_a + sum_{s'} P(s'|a) h(s') - h(from) <= rho * tau_a`!
+    //   `g_a + sum_{s'} P(s'|a) h(s') - h(from) <= rho * tau_a`,
+    // already independently verified across EVERY action inside `#![no_std]`
+    // `exact::certificate::check_lp_solution` via `verify_lp_solution(&lp, &sol)?` above!
     let optimal_growth_rho = obj.neg();
     let mut bias_potential_h: Vec<Q> = Vec::with_capacity(num_states);
     let mut s_i: usize = 0;
     while s_i < num_states {
         bias_potential_h.push(dual[s_i].neg());
         s_i += 1;
-    }
-
-    // Independent Bellman optimality inequality check across EVERY action!
-    for act in actions {
-        let next_h = act.next_state_law.expected_value(&bias_potential_h)?;
-        let lhs = act
-            .expected_log_gain
-            .add(&next_h)
-            .sub(&bias_potential_h[act.from_state]);
-        let rhs = optimal_growth_rho.mul(&act.duration_tau.to_q());
-        if !q_le(&lhs, &rhs) {
-            return Err(ProposerError::VerificationFailed(
-                "Semi-Markov Bellman dual inequality violated".to_owned(),
-            ));
-        }
     }
 
     Ok(SemiMarkovGrowthSolution {
@@ -809,6 +808,21 @@ pub fn solve_credal_kelly_log_growth_lp(
         s4 += 1;
     }
 
+    // Independently certify strictly positive terminal wealth across EVERY state inside
+    // `#![no_std]` `exact::certificate::check_multi_basis_payoff_infimum` (ruin impossible!).
+    let worst_wealth = crate::qmath::verdict_to_result(
+        exact::certificate::check_multi_basis_payoff_infimum(&[
+            exact::certificate::CertPayoffBasis::DiscreteWorlds {
+                payoffs: terminal_wealth_by_state.clone(),
+            },
+        ]),
+    )?;
+    if q_lt(&worst_wealth, &wealth_knots[0].to_q()) {
+        return Err(ProposerError::VerificationFailed(
+            "Credal Kelly terminal wealth violated positive solvency knot floor".to_owned(),
+        ));
+    }
+
     Ok(CredalKellyAllocation {
         fractions,
         terminal_wealth_by_state,
@@ -1004,8 +1018,10 @@ pub fn allocate_across_pools(
         p2 += 1;
     }
 
-    // Build and independently verify joint multi-candidate segregated-pool funding!
+    // Build and independently verify joint multi-candidate segregated-pool funding, preserving
+    // BOTH scaled per-pool additional reserves AND all active post-cancel encumbrance floors!
     let mut agg_res: BTreeMap<PoolKey, Q> = BTreeMap::new();
+    let mut agg_post_enc: BTreeMap<PoolKey, Q> = BTreeMap::new();
     let mut ci4: usize = 0;
     while ci4 < n_cand {
         if fractions[ci4].is_positive() {
@@ -1020,12 +1036,24 @@ pub fn allocate_across_pools(
                     }
                 }
             }
+            for (pk, floor) in &candidates[ci4].funding.per_pool_post_encumbrance_floor {
+                match agg_post_enc.get_mut(pk) {
+                    Some(prev) => {
+                        if q_gt(floor, prev) {
+                            *prev = floor.clone();
+                        }
+                    }
+                    None => {
+                        agg_post_enc.insert(pk.clone(), floor.clone());
+                    }
+                }
+            }
         }
         ci4 += 1;
     }
     let aggregate_funding = FundingWitness {
         per_pool_additional_reserve: agg_res,
-        per_pool_post_encumbrance_floor: BTreeMap::new(),
+        per_pool_post_encumbrance_floor: agg_post_enc,
     };
     verify_funding_witness(pools, &aggregate_funding)?;
 
@@ -1105,6 +1133,56 @@ pub fn propose_treasury_transfer(
         }
     };
     let amt_q = req.amount.to_q();
+    let from_pb = pools
+        .iter()
+        .find(|p| p.pool == req.from_pool)
+        .ok_or(ProposerError::Rejected(
+            exact::certificate::RejectReason::PoolMissing,
+        ))?;
+    if !pools.iter().any(|p| p.pool == req.to_pool) {
+        return Err(ProposerError::Rejected(
+            exact::certificate::RejectReason::PoolMissing,
+        ));
+    }
+    // Enforce anti-Martingale `amount <= verified_equity_migration`, unencumbered source balance,
+    // and equity conservation directly through `#![no_std]` `exact::certificate::check_treasury_transfer`!
+    let mut total_cash = Q::zero();
+    for p in pools {
+        total_cash = total_cash.add(&p.cash);
+    }
+    let from_id = 1u64;
+    let to_id = if req.from_pool == req.to_pool {
+        1u64
+    } else {
+        2u64
+    };
+    let to_pb = pools
+        .iter()
+        .find(|p| p.pool == req.to_pool)
+        .ok_or(ProposerError::Rejected(
+            exact::certificate::RejectReason::PoolMissing,
+        ))?;
+    match exact::certificate::check_treasury_transfer(
+        from_id,
+        to_id,
+        &from_pb.cash,
+        &from_pb.existing_encumbrance,
+        &to_pb.cash,
+        &req.verified_equity_migration,
+        &total_cash,
+        &Q::zero(),
+        &amt_q,
+        &req.transfer_fee,
+    ) {
+        exact::certificate::Verdict::Established { .. } => {}
+        exact::certificate::Verdict::Rejected {
+            reason: exact::certificate::RejectReason::MigrationUnavailable,
+        } => return Ok(None),
+        other @ exact::certificate::Verdict::Refuted { .. }
+        | other @ exact::certificate::Verdict::Rejected { .. } => {
+            let _ = crate::qmath::verdict_to_result(other)?;
+        }
+    }
     let gross_benefit = lam_to
         .sub(lam_from)
         .mul(&amt_q)
@@ -1158,7 +1236,9 @@ pub fn propose_desk_work_voi(
             "VoI gain, decay cost, and max_cost must be non-negative".to_owned(),
         ));
     }
-    let gap = req.current_upper_bound.sub(&req.current_lower_bound);
+    let eff_u = Q::zero().max(&req.current_upper_bound);
+    let eff_l = Q::zero().max(&req.current_lower_bound);
+    let gap = eff_u.sub(&eff_l);
     if !gap.is_positive() {
         return Ok(None);
     }
@@ -1166,20 +1246,25 @@ pub fn propose_desk_work_voi(
         .iter()
         .find(|p| p.pool == req.cost_pool)
         .map(PoolBalance::free_headroom)
-        .ok_or_else(|| {
-            ProposerError::VerificationFailed(
-                "DeskWork cost pool absent from authenticated balances".to_owned(),
-            )
-        })?;
-    let _net_before_decay = crate::qmath::verdict_to_result(
-        exact::certificate::check_voi_claim(
-            &req.current_lower_bound,
-            &req.current_upper_bound,
-            &req.expected_voi_gain,
-            &req.max_cost,
-            &pool_headroom,
-        ),
-    )?;
+        .ok_or(ProposerError::Rejected(
+            exact::certificate::RejectReason::PoolMissing,
+        ))?;
+    match exact::certificate::check_voi_claim(
+        &req.current_lower_bound,
+        &req.current_upper_bound,
+        &req.expected_voi_gain,
+        &req.max_cost,
+        &pool_headroom,
+    ) {
+        exact::certificate::Verdict::Established { .. } => {}
+        exact::certificate::Verdict::Rejected {
+            reason: exact::certificate::RejectReason::VoiNotExceedingCost,
+        } => return Ok(None),
+        other @ exact::certificate::Verdict::Refuted { .. }
+        | other @ exact::certificate::Verdict::Rejected { .. } => {
+            let _ = crate::qmath::verdict_to_result(other)?;
+        }
+    }
     let net_gain = req
         .expected_voi_gain
         .sub(&req.liquidity_decay_cost)

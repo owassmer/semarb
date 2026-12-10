@@ -6,12 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use exact::certificate::{check_cancel_relief, Verdict};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::fees::{reconcile_cash, CashCheck};
-use exact::funding::{check_loss_room, funded, Funded, LossRoom};
+use exact::funding::{
+    check_cumulative_loss_admission, funded, tighten_loss_bound, Funded, LossRoom,
+};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
-use exact::num::{Cmp, Mag, Q};
+use exact::num::{Cmp, Int, Mag, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{BookExtent, BookLevel, FixBasis, Leg, Param, ParamValue, Side, SourceVersion};
 use exact::unit::UnitSpec;
@@ -374,12 +377,15 @@ pub enum Served {
     Disputed,
 }
 
-/// Operator authorization word governing live trading exposure (immutable once stated).
+/// Operator authorization word governing live trading exposure (monotone-tightening across
+/// restarts: a subsequent authorization can tighten the bound or restrict venues, never weaken).
 #[derive(Clone)]
 pub struct WordState {
     pub bound_asset: Asset,
     pub bound_loss: Q,
     pub acting: Vec<String>,
+    pub started_cut: u64,
+    pub started_stamp: Stamp,
 }
 
 /// Active worst-case cash & loss reserve held against an open, unproven, or filled-awaiting-balance
@@ -392,6 +398,9 @@ pub struct Reserve {
     pub asset: Asset,
     pub worst_debit: Q,
     pub worst_loss: Q,
+    /// Last confirmed dispatch outcome (`Accepted` / `WireUncertain`). Prevents duplicate or stale
+    /// `PreSendRefused` / `VenueRejected` records from ever wiping an active/in-flight reserve.
+    pub dispatch_status: Option<DispatchOutcome>,
     /// Set once a terminal fill arrives; buying-power reserve stays held until a newer
     /// `BalanceAttested` (`cut > terminal_cut`) confirms the balance reflects the fill debit.
     pub terminal_filled_cut: Option<u64>,
@@ -429,9 +438,20 @@ pub struct View {
     served: BTreeMap<Key, Served>,
     word: Option<WordState>,
     open_reserves: BTreeMap<ReserveKey, Reserve>,
+    /// Map `(origin, account, exchange_order_id) -> client_order_id` populated from order statuses
+    /// so late exchange fills and cancel-relief checks resolve their custody reserve deterministically.
+    order_id_to_client: BTreeMap<(String, String, String), String>,
+    /// Conservative sentinel retaining `(asset, worst_loss)` for orders released on an observed
+    /// terminal zero-fill status; if a late exchange `Fill` arrives afterward (e.g. Kalshi
+    /// terminal-before-fills ordering), its `worst_loss` is immediately promoted to
+    /// `committed_filled_loss` so `--word` exposure can never leak.
+    released_zero_fill_reserves: BTreeMap<ReserveKey, (Asset, Q)>,
     /// Cumulative worst-case loss committed by filled orders that already exited `open_reserves`,
     /// preserving the `--word` loss bound across terminal fills and restarts.
     committed_filled_loss: BTreeMap<ReserveKey, (Asset, Q)>,
+    /// Realized fee/funding/liquidation/settlement losses accrued since `word.started_cut`, keyed
+    /// by `asset_key` (never double-counting open or unresolved filled order reserves).
+    realized_losses: BTreeMap<Key, Q>,
     forecasts: Vec<ForecastRecord>,
     trade_prints: u64,
 }
@@ -917,6 +937,49 @@ impl View {
                                 cut,
                             },
                         );
+                        // Accrue realized loss-bearing cash postings occurring on or after the
+                        // active `--word` authorization window into bucket 4 (`realized_loss`).
+                        // When `effective_at` is present, gate on `effective_at >= started_stamp`
+                        // so pre-word historical backfills never falsely drain live `--word` room.
+                        if let Some(ref w) = self.word {
+                            let started_ns =
+                                Int::of(Sign::Pos, Mag::from_u64(w.started_stamp.wall_ns));
+                            let in_window = match effective_at {
+                                Some(ts) => {
+                                    !matches!(ts.ticks_ns().compare(&started_ns), Cmp::Less)
+                                }
+                                None => cut >= w.started_cut,
+                            };
+                            let origin_acting = w.acting.iter().any(|o| o == origin);
+                            if in_window
+                                && origin_acting
+                                && scoped_key(asset.id()) == scoped_key(w.bound_asset.id())
+                                && amount.is_negative()
+                                && matches!(
+                                    kind.as_str(),
+                                    "fee"
+                                        | "fill_fee"
+                                        | "trade_fee"
+                                        | "deposit_fee"
+                                        | "commission"
+                                        | "funding"
+                                        | "interest"
+                                        | "liquidation"
+                                        | "realized_loss"
+                                        | "variation_margin"
+                                        | "settlement_debit"
+                                        | "realized_pnl"
+                                        | "position_resolution"
+                                )
+                            {
+                                let akey = scoped_key(asset.id());
+                                let prev = match self.realized_losses.get(&akey) {
+                                    Some(q) => q.clone(),
+                                    None => Q::zero(),
+                                };
+                                self.realized_losses.insert(akey, prev.add(&amount.neg()));
+                            }
+                        }
                     }
                 }
             }
@@ -1006,6 +1069,32 @@ impl View {
                                 cut,
                             },
                         );
+                        // Protect against terminal-before-fills out-of-order venue streams (e.g.
+                        // Kalshi): if a positive exchange fill arrives for an order whose reserve
+                        // was already released on a `terminal=true, filled=0` status, immediately
+                        // restore its `worst_loss` into `committed_filled_loss`.
+                        if qty.is_positive() {
+                            let okey = (origin.clone(), account.clone(), order_id.clone());
+                            let cid = self.order_id_to_client.get(&okey).cloned().or_else(|| {
+                                ledger
+                                    .orders
+                                    .get(order_id)
+                                    .map(|o| o.client_order_id.clone())
+                                    .filter(|c| !c.is_empty())
+                            });
+                            if let Some(client_id) = cid {
+                                let rkey = (origin.clone(), account.clone(), client_id);
+                                if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                                    if res.terminal_filled_cut.is_none() {
+                                        res.terminal_filled_cut = Some(cut);
+                                    }
+                                } else if let Some(saved) =
+                                    self.released_zero_fill_reserves.remove(&rkey)
+                                {
+                                    self.committed_filled_loss.entry(rkey).or_insert(saved);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1061,20 +1150,36 @@ impl View {
                             cut,
                         },
                     );
-                }
-                if *terminal && !client_order_id.is_empty() {
-                    let rkey = (origin.clone(), account.clone(), client_order_id.clone());
-                    let confirmed_zero_fill = matches!(filled, Some(q) if q.is_zero());
-                    if confirmed_zero_fill {
-                        // Confirmed unfilled cancel/reject/expire: safe to release both cash and
-                        // loss reserves completely.
-                        self.open_reserves.remove(&rkey);
-                    } else if let Some(res) = self.open_reserves.get_mut(&rkey) {
-                        // Filled (or fill unknown): keep buying-power reserve until a fresher
-                        // BalanceAttested reflects the fill debit, and NEVER erase worst_loss
-                        // from the cumulative `--word` budget.
-                        if res.terminal_filled_cut.is_none() {
-                            res.terminal_filled_cut = Some(cut);
+                    if !client_order_id.is_empty() {
+                        self.order_id_to_client.insert(
+                            (origin.clone(), account.clone(), order_id.clone()),
+                            client_order_id.clone(),
+                        );
+                    }
+                    if *terminal && !client_order_id.is_empty() {
+                        let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                        let has_exchange_fill = ledger.fills.values().any(|f| {
+                            f.order_id == *order_id && f.qty.is_positive()
+                        });
+                        let confirmed_zero_fill =
+                            !has_exchange_fill && matches!(filled, Some(q) if q.is_zero());
+                        if confirmed_zero_fill {
+                            // Move to `released_zero_fill_reserves` sentinel instead of discarding
+                            // permanently: frees buying-power reserve now, while guaranteeing any
+                            // late out-of-order `Event::Fill` immediately restores `worst_loss`.
+                            if let Some(res) = self.open_reserves.remove(&rkey) {
+                                if !self.committed_filled_loss.contains_key(&rkey) {
+                                    self.released_zero_fill_reserves
+                                        .insert(rkey, (res.asset, res.worst_loss));
+                                }
+                            }
+                        } else if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                            // Filled (or fill unknown): keep buying-power reserve until a fresher
+                            // BalanceAttested reflects the fill debit, and NEVER erase worst_loss
+                            // from the cumulative `--word` budget.
+                            if res.terminal_filled_cut.is_none() {
+                                res.terminal_filled_cut = Some(cut);
+                            }
                         }
                     }
                 }
@@ -1118,14 +1223,36 @@ impl View {
                 bound_loss,
                 acting,
             } => {
-                // Immutable once stated for the run; must authorize a positive cap and at least
-                // one acting origin.
-                if self.word.is_none() && bound_loss.is_positive() && !acting.is_empty() {
-                    self.word = Some(WordState {
-                        bound_asset: bound_asset.clone(),
-                        bound_loss: bound_loss.clone(),
-                        acting: acting.clone(),
-                    });
+                // Monotone across restarts: first valid authorization establishes the run's word;
+                // any subsequent `--word` on the same asset can ONLY tighten `bound_loss` via
+                // `#![no_std]` `exact::funding::tighten_loss_bound` and restrict `acting`, NEVER
+                // weaken the active bound or reset exposure.
+                if bound_loss.is_positive() && !acting.is_empty() {
+                    match &mut self.word {
+                        None => {
+                            self.word = Some(WordState {
+                                bound_asset: bound_asset.clone(),
+                                bound_loss: bound_loss.clone(),
+                                acting: acting.clone(),
+                                started_cut: cut,
+                                started_stamp: stamp,
+                            });
+                        }
+                        Some(existing)
+                            if scoped_key(existing.bound_asset.id())
+                                == scoped_key(bound_asset.id()) =>
+                        {
+                            if let Opt::Some { value: tightened } =
+                                tighten_loss_bound(&existing.bound_loss, bound_loss)
+                            {
+                                existing.bound_loss = tightened;
+                            }
+                            existing
+                                .acting
+                                .retain(|o| acting.iter().any(|next| next == o));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             Event::OrderSubmitted {
@@ -1155,6 +1282,7 @@ impl View {
                             asset: asset.clone(),
                             worst_debit: worst_debit.clone(),
                             worst_loss: worst_loss.clone(),
+                            dispatch_status: None,
                             terminal_filled_cut: None,
                         },
                     );
@@ -1165,16 +1293,42 @@ impl View {
                 origin,
                 account,
                 outcome,
-            } => match outcome {
-                DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected => {
-                    let rkey = (origin.clone(), account.clone(), client_order_id.clone());
-                    self.open_reserves.remove(&rkey);
+            } => {
+                let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                match outcome {
+                    DispatchOutcome::PreSendRefused => {
+                        // NEVER let a duplicate/stale PreSendRefused wipe an order that already
+                        // reached Accepted, WireUncertain, or a terminal fill!
+                        let safe_to_remove = matches!(
+                            self.open_reserves.get(&rkey),
+                            Some(res)
+                                if res.dispatch_status.is_none()
+                                    && res.terminal_filled_cut.is_none()
+                        );
+                        if safe_to_remove {
+                            self.open_reserves.remove(&rkey);
+                        }
+                    }
+                    DispatchOutcome::VenueRejected => {
+                        // Release ONLY if the order never reached Accepted/WireUncertain and has no
+                        // terminal fill (prevents duplicate/stale rejects wiping live/uncertain reserves).
+                        let safe_to_remove = matches!(
+                            self.open_reserves.get(&rkey),
+                            Some(res)
+                                if res.dispatch_status.is_none()
+                                    && res.terminal_filled_cut.is_none()
+                        );
+                        if safe_to_remove {
+                            self.open_reserves.remove(&rkey);
+                        }
+                    }
+                    DispatchOutcome::Accepted | DispatchOutcome::WireUncertain => {
+                        if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                            res.dispatch_status = Some(*outcome);
+                        }
+                    }
                 }
-                DispatchOutcome::Accepted | DispatchOutcome::WireUncertain => {
-                    // Preserve reserve until venue confirms order terminal & zero-filled or
-                    // balance reflects the fill debit.
-                }
-            },
+            }
             Event::ForecastIssued {
                 cut: issued_cut,
                 model_training_cut,
@@ -1392,9 +1546,107 @@ impl View {
         )
     }
 
-    /// Exact operator `--word` worst-case loss room check across all acting origins.
-    /// Enforces `asset == word.bound_asset` and sums both open-order reserves and filled
-    /// cumulative worst-case losses.
+    /// Derive exact post-cancel encumbrance for canceling a tracked active order (`target_id` may
+    /// be either its `client_order_id` or its exchange `order_id`) on `(origin, account, asset)`.
+    /// Returns `None` if no tracked active reserve matches `target_id` (zero tautological fallback).
+    pub fn derived_post_cancel_encumbrance(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+        target_id: &str,
+    ) -> Option<Q> {
+        if target_id.is_empty() {
+            return None;
+        }
+        let asset_key = scoped_key(asset.id());
+        let resolved_client_id = match self.order_id_to_client.get(&(
+            origin.to_owned(),
+            account.to_owned(),
+            target_id.to_owned(),
+        )) {
+            Some(cid) => cid.as_str(),
+            None => target_id,
+        };
+        let rkey = (
+            origin.to_owned(),
+            account.to_owned(),
+            resolved_client_id.to_owned(),
+        );
+        let target_res = self.open_reserves.get(&rkey)?;
+        if scoped_key(target_res.asset.id()) != asset_key {
+            return None;
+        }
+        let mut existing_enc = Q::zero();
+        for res in self.open_reserves.values() {
+            if res.origin == origin
+                && res.account == account
+                && scoped_key(res.asset.id()) == asset_key
+            {
+                existing_enc = existing_enc.add(&res.worst_debit);
+            }
+        }
+        Some(Q::zero().max(&existing_enc.sub(&target_res.worst_debit)))
+    }
+
+    /// Look up a listing's declared `full_payout` / `payout_scale` parameter if present in `View`.
+    pub fn listing_full_payout(&self, origin: &str, ticker_or_code: &str) -> Option<Q> {
+        let code_bytes = ticker_or_code.as_bytes();
+        let origin_bytes = origin.as_bytes();
+        for listing in self.listings.values() {
+            let reg = listing.agreement.id().registry();
+            let code = listing.agreement.id().code();
+            if code == code_bytes
+                && (reg == origin_bytes || reg.split(|&b| b == b'/').next() == Some(origin_bytes))
+            {
+                for p in &listing.params {
+                    let qcode = p.quantity.id().code();
+                    if qcode == b"full_payout" || qcode == b"payout_scale" {
+                        if let ParamValue::Scalar { value } = &p.value {
+                            if value.is_positive() {
+                                return Some(value.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Exact risk-reducing cancel relief check on `(origin, account, asset)` delegating directly
+    /// to `#![no_std]` `exact::certificate::check_cancel_relief` (requires an explicit or
+    /// reserve-derived `post_cancel_encumbrance`, NEVER tautologically substituting `existing_enc`).
+    pub fn check_cancel_relief(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+        post_cancel_encumbrance: &Q,
+    ) -> Verdict<Q> {
+        let asset_key = scoped_key(asset.id());
+        let mut existing_enc = Q::zero();
+        for res in self.open_reserves.values() {
+            if res.origin == origin
+                && res.account == account
+                && scoped_key(res.asset.id()) == asset_key
+            {
+                existing_enc = existing_enc.add(&res.worst_debit);
+            }
+        }
+        let cash = match self
+            .account(origin, account, asset)
+            .and_then(|l| l.attested_available.as_ref())
+        {
+            Some(v) => v.clone(),
+            None => Q::zero(),
+        };
+        check_cancel_relief(&cash, &existing_enc, post_cancel_encumbrance)
+    }
+
+    /// Exact operator `--word` cumulative worst-case loss admission across all four custody
+    /// buckets (open orders, unresolved filled exposure, wire-uncertain orders, and realized
+    /// losses), delegating directly to `#![no_std]` `exact::funding::check_cumulative_loss_admission`.
     pub fn check_loss_room(
         &self,
         origin: &str,
@@ -1409,20 +1661,35 @@ impl View {
         if scoped_key(asset.id()) != bound_key {
             return None;
         }
-        let mut committed = Q::zero();
+        let mut open_order_loss = Q::zero();
+        let mut unresolved_filled_loss = Q::zero();
+        let mut wire_uncertain_loss = Q::zero();
         for reserve in self.open_reserves.values() {
             if scoped_key(reserve.asset.id()) == bound_key {
-                committed = committed.add(&reserve.worst_loss);
+                if reserve.terminal_filled_cut.is_some() {
+                    unresolved_filled_loss = unresolved_filled_loss.add(&reserve.worst_loss);
+                } else if matches!(reserve.dispatch_status, Some(DispatchOutcome::WireUncertain)) {
+                    wire_uncertain_loss = wire_uncertain_loss.add(&reserve.worst_loss);
+                } else {
+                    open_order_loss = open_order_loss.add(&reserve.worst_loss);
+                }
             }
         }
         for (res_asset, loss) in self.committed_filled_loss.values() {
             if scoped_key(res_asset.id()) == bound_key {
-                committed = committed.add(loss);
+                unresolved_filled_loss = unresolved_filled_loss.add(loss);
             }
         }
-        Some(check_loss_room(
+        let realized_loss = match self.realized_losses.get(&bound_key) {
+            Some(v) => v.clone(),
+            None => Q::zero(),
+        };
+        Some(check_cumulative_loss_admission(
             &word.bound_loss,
-            &committed,
+            &open_order_loss,
+            &unresolved_filled_loss,
+            &wire_uncertain_loss,
+            &realized_loss,
             candidate_worst_loss,
         ))
     }
@@ -2023,5 +2290,372 @@ mod tests {
             },
         );
         assert!(view.forecasts().is_empty());
+    }
+
+    #[test]
+    fn monotone_word_tightening_four_bucket_loss_and_cancel_relief() {
+        let mut view = View::new();
+        // Establish initial `--word` at $50 across kalshi + pmus
+        view.apply(
+            0,
+            stamp(1),
+            &Event::WordStated {
+                bound_asset: usd(),
+                bound_loss: Q::from_u64(50),
+                acting: vec!["kalshi".to_owned(), "pmus".to_owned()],
+            },
+        );
+        // Tightening to $30 and restricting to kalshi only MUST take effect
+        view.apply(
+            1,
+            stamp(2),
+            &Event::WordStated {
+                bound_asset: usd(),
+                bound_loss: Q::from_u64(30),
+                acting: vec!["kalshi".to_owned()],
+            },
+        );
+        // Attempting to weaken back to $100 and re-add pmus MUST NOT weaken bound or widen acting
+        view.apply(
+            2,
+            stamp(3),
+            &Event::WordStated {
+                bound_asset: usd(),
+                bound_loss: Q::from_u64(100),
+                acting: vec!["kalshi".to_owned(), "pmus".to_owned()],
+            },
+        );
+        let word = view.word().expect("word active");
+        assert!(word.bound_loss == Q::from_u64(30));
+        assert_eq!(word.acting, vec!["kalshi".to_owned()]);
+        assert!(view.check_loss_room("pmus", &usd(), &Q::one()).is_none());
+
+        // Bucket 1 (open order): $8
+        view.apply(
+            3,
+            stamp(4),
+            &Event::OrderSubmitted {
+                client_order_id: "ord-open".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(8),
+                worst_loss: Q::from_u64(8),
+            },
+        );
+        view.apply(
+            4,
+            stamp(5),
+            &Event::OrderDispatched {
+                client_order_id: "ord-open".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                outcome: DispatchOutcome::Accepted,
+            },
+        );
+
+        // Bucket 3 (wire-uncertain): $7; duplicate VenueRejected + PreSendRefused MUST NOT wipe it!
+        view.apply(
+            5,
+            stamp(6),
+            &Event::OrderSubmitted {
+                client_order_id: "ord-uncertain".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(7),
+                worst_loss: Q::from_u64(7),
+            },
+        );
+        view.apply(
+            6,
+            stamp(7),
+            &Event::OrderDispatched {
+                client_order_id: "ord-uncertain".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                outcome: DispatchOutcome::WireUncertain,
+            },
+        );
+        view.apply(
+            7,
+            stamp(8),
+            &Event::OrderDispatched {
+                client_order_id: "ord-uncertain".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                outcome: DispatchOutcome::VenueRejected,
+            },
+        );
+        view.apply(
+            8,
+            stamp(9),
+            &Event::OrderDispatched {
+                client_order_id: "ord-uncertain".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                outcome: DispatchOutcome::PreSendRefused,
+            },
+        );
+
+        // Bucket 2 (unresolved filled): $6
+        view.apply(
+            9,
+            stamp(10),
+            &Event::OrderSubmitted {
+                client_order_id: "ord-filled".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(6),
+                worst_loss: Q::from_u64(6),
+            },
+        );
+        view.apply(
+            10,
+            stamp(11),
+            &Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX-1"),
+                order_id: "ex-filled".to_owned(),
+                client_order_id: "ord-filled".to_owned(),
+                side: Side::Buy,
+                limit: Q::from_u64(1),
+                qty: Q::from_u64(6),
+                filled: Some(Q::from_u64(6)),
+                terminal: true,
+                status: "executed".to_owned(),
+            },
+        );
+        // Fresh balance attest of $15 (exact match for remaining open reserves $8 + $7 = $15 -> $0 headroom!)
+        view.apply(
+            11,
+            stamp(12),
+            &Event::BalanceAttested {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(15)),
+                available: Some(Q::from_u64(15)),
+                hold: Some(Q::zero()),
+                net_liquidation: None,
+            },
+        );
+
+        // Bucket 4 (realized funding/variation margin loss): $4
+        view.apply(
+            12,
+            stamp(13),
+            &Event::CashPosting {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                posting_id: "p-vm-1".to_owned(),
+                amount: Q::from_u64(4).neg(),
+                kind: "variation_margin".to_owned(),
+                effective_at: None,
+            },
+        );
+
+        // Total across all 4 buckets = 8 + 6 + 7 + 4 = $25 against $30 bound -> $5 remaining!
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(5))
+                == Some(LossRoom::Within {
+                    remaining: Q::zero()
+                })
+        );
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(6))
+                == Some(LossRoom::Exceeded { over: Q::one() })
+        );
+
+        // Risk-reducing cancel admitted even at $0 free headroom ($15 cash, $15 encumbered -> $7 post-cancel)!
+        assert!(
+            view.check_funded("kalshi", "a", &usd(), &Q::one())
+                == Funded::Short { by: Q::one() }
+        );
+        assert!(matches!(
+            view.check_cancel_relief("kalshi", "a", &usd(), &Q::from_u64(7)),
+            exact::certificate::Verdict::Established { checked } if checked == Q::from_u64(8)
+        ));
+        // Exposure-increasing cancel rejected!
+        assert!(matches!(
+            view.check_cancel_relief("kalshi", "a", &usd(), &Q::from_u64(20)),
+            exact::certificate::Verdict::Rejected {
+                reason: exact::certificate::RejectReason::CancelIncreasesExposure
+            }
+        ));
+    }
+
+    #[test]
+    fn bucket4_real_codec_kinds_effective_at_and_kalshi_terminal_before_fills() {
+        use exact::instant::{Precision, UtcInstant};
+        use exact::name::{Clock, Scoped};
+        use exact::num::PosMag;
+
+        let mut view = View::new();
+        let word_wall_ns = 1_765_000_000_000_000_000u64;
+        let word_stamp = Stamp {
+            wall_ns: word_wall_ns,
+            monotonic_ns: 1_000,
+        };
+        view.apply(
+            1,
+            word_stamp,
+            &Event::WordStated {
+                bound_asset: usd(),
+                bound_loss: Q::from_u64(20),
+                acting: vec!["kalshi".to_owned(), "polymarket-us".to_owned(), "coinbase".to_owned()],
+            },
+        );
+        let clock = Clock::of(Scoped::of(b"clock", b"utc"));
+        let ns_prec = Precision::of(PosMag::one());
+        let before_word = UtcInstant::on(
+            clock.clone(),
+            Int::of(Sign::Pos, Mag::from_u64(word_wall_ns - 60_000_000_000)),
+            ns_prec.clone(),
+        );
+        let after_word = UtcInstant::on(
+            clock,
+            Int::of(Sign::Pos, Mag::from_u64(word_wall_ns + 5_000_000_000)),
+            ns_prec,
+        );
+
+        // Pre-word historical Coinbase backfill (`effective_at < started_stamp`) MUST NOT drain `--word`!
+        view.apply(
+            2,
+            Stamp {
+                wall_ns: word_wall_ns + 10,
+                monotonic_ns: 1_010,
+            },
+            &Event::CashPosting {
+                origin: "coinbase".to_owned(),
+                account: "cb".to_owned(),
+                asset: usd(),
+                posting_id: "cb-hist-1".to_owned(),
+                amount: Q::from_u64(15).neg(),
+                kind: "commission".to_owned(),
+                effective_at: Some(before_word),
+            },
+        );
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(20))
+                == Some(LossRoom::Within {
+                    remaining: Q::zero()
+                })
+        );
+
+        // Real codec loss kinds AFTER word start (`fill_fee`, `deposit_fee`, `trade_fee`, negative `position_resolution`):
+        for (idx, (origin, kind)) in [
+            ("kalshi", "fill_fee"),
+            ("kalshi", "deposit_fee"),
+            ("polymarket-us", "trade_fee"),
+            ("polymarket-us", "position_resolution"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let idx_u64 = u64::try_from(idx).expect("idx fits u64");
+            view.apply(
+                3 + idx_u64,
+                Stamp {
+                    wall_ns: word_wall_ns + 100 + idx_u64,
+                    monotonic_ns: 1_100 + idx_u64,
+                },
+                &Event::CashPosting {
+                    origin: (*origin).to_owned(),
+                    account: "a".to_owned(),
+                    asset: usd(),
+                    posting_id: format!("p-{idx}"),
+                    amount: Q::from_u64(1).neg(),
+                    kind: (*kind).to_owned(),
+                    effective_at: Some(after_word.clone()),
+                },
+            );
+        }
+        // $4 realized across the 4 real codec kinds -> $16 left out of $20!
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(16))
+                == Some(LossRoom::Within {
+                    remaining: Q::zero()
+                })
+        );
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(17))
+                == Some(LossRoom::Exceeded { over: Q::one() })
+        );
+
+        // Kalshi terminal-before-fills protection:
+        // Submit $10 order -> terminal OrderState(filled=0) arrives FIRST -> late Fill arrives SECOND.
+        // The $10 worst_loss MUST be immediately restored into committed_filled_loss!
+        view.apply(
+            10,
+            Stamp {
+                wall_ns: word_wall_ns + 200,
+                monotonic_ns: 1_200,
+            },
+            &Event::OrderSubmitted {
+                client_order_id: "cid-late-fill".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(10),
+                worst_loss: Q::from_u64(10),
+            },
+        );
+        view.apply(
+            11,
+            Stamp {
+                wall_ns: word_wall_ns + 210,
+                monotonic_ns: 1_210,
+            },
+            &Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX-LATE"),
+                order_id: "ex-late-1".to_owned(),
+                client_order_id: "cid-late-fill".to_owned(),
+                side: Side::Buy,
+                limit: Q::from_u64(1),
+                qty: Q::from_u64(10),
+                filled: Some(Q::zero()),
+                terminal: true,
+                status: "canceled".to_owned(),
+            },
+        );
+        // Late exchange fill arrives AFTER terminal zero-fill status!
+        view.apply(
+            12,
+            Stamp {
+                wall_ns: word_wall_ns + 220,
+                monotonic_ns: 1_220,
+            },
+            &Event::Fill {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX-LATE"),
+                order_id: "ex-late-1".to_owned(),
+                trade_id: "tr-late-1".to_owned(),
+                side: Side::Buy,
+                price: Q::from_u64(1),
+                qty: Q::from_u64(5),
+                fee: Q::zero(),
+            },
+        );
+        // Total exposure is now $4 realized + $10 restored filled loss = $14 -> only $6 left!
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(6))
+                == Some(LossRoom::Within {
+                    remaining: Q::zero()
+                })
+        );
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(7))
+                == Some(LossRoom::Exceeded { over: Q::one() })
+        );
     }
 }

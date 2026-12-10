@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 
+use exact::certificate::{CertConditioningWitness, RejectReason, WitnessKind};
 use exact::num::{PosMag, PosQ, Q};
 
 use crate::bracket::{
@@ -505,8 +506,8 @@ pub fn enumerate_admissible_worlds(
     let mut partial = Vec::with_capacity(n_claims);
     backtrack_binary_worlds(n_claims, constraints, &mut partial, &mut worlds, max_worlds)?;
 
-    // Monotone widening: adjoin void-completion worlds for every VoidOrDiscretionAdmitted clause.
-    let base_count = worlds.len();
+    // Monotone widening: adjoin void-completion worlds for every VoidOrDiscretionAdmitted clause,
+    // iterating over ALL worlds accumulated so far so simultaneous multi-clause voids are included.
     for c in constraints {
         if let SemanticConstraint::VoidOrDiscretionAdmitted {
             indices,
@@ -517,8 +518,9 @@ pub fn enumerate_admissible_worlds(
             for &i in indices {
                 idx_set.insert(i);
             }
+            let cur_len = worlds.len();
             let mut k: usize = 0;
-            while k < base_count {
+            while k < cur_len {
                 let mut voided = worlds[k].clone();
                 for &i in &idx_set {
                     voided[i] = void_payoff.clone();
@@ -801,7 +803,9 @@ pub fn linear_payoff_clique_costs(
 /// 2. The hypothesized upper bound `U_hyp`,
 /// 3. When Tier-1 has `L <= 0` but a probabilistic reading implies positive credal EV across the
 ///    FULL ambiguity interval (`[min_violation_mass, max_violation_mass]` + outward Pinsker KL ball)
-///    within `max_risk_budget`, a verified `Tier2CredalCertificate` (strictly tagged Tier-2).
+///    within `max_risk_budget`, a verified `Tier2CredalCertificate` (strictly tagged Tier-2 and
+///    enforcing hard worst-case solvency over ALL widened worlds inside `exact::certificate`).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_semantic_scope(
     books: &[InstrumentBook],
     clauses: &[SemanticClause],
@@ -809,6 +813,7 @@ pub fn evaluate_semantic_scope(
     pinsker_grid_scale: PosMag,
     max_risk_budget: Q,
     max_worlds: usize,
+    conditioning: CertConditioningWitness,
 ) -> Result<SemanticScopeValuation, ProposerError> {
     if books.is_empty() {
         return Err(ProposerError::InvalidInput(
@@ -840,75 +845,100 @@ pub fn evaluate_semantic_scope(
     {
         let plan = &hyp_bracket.primal;
         let cost = &plan.execution_cost;
+        let w_len = compiled.certified_worlds.len();
 
-        let mut worst_sat_pnl: Option<Q> = None;
-        let mut worst_viol_pnl: Option<Q> = None;
+        // Preserve EVERY admissible world in `compiled.certified_worlds` (zero 2-scalar collapse
+        // outside `exact`!): build full `W`-dimensional `payoff_vec`, `downside_vec`, and
+        // worst-case vertex anchor laws over `Gamma`, then certify directly through `#![no_std]`
+        // `exact::certificate::check_tier2_credal_on_worlds`!
+        let mut payoff_vec: Vec<Q> = Vec::with_capacity(w_len);
+        let mut downside_vec: Vec<Q> = Vec::with_capacity(w_len);
+        let mut worst_sat_idx: Option<usize> = None;
+        let mut worst_viol_idx: Option<usize> = None;
 
-        for w in &compiled.certified_worlds {
+        for (wi, w) in compiled.certified_worlds.iter().enumerate() {
             let pnl = q_dot(&plan.weights, w)?.sub(cost);
+            let down = if pnl.is_negative() {
+                pnl.neg()
+            } else {
+                Q::zero()
+            };
             let in_hyp = compiled.hypothesized_worlds.iter().any(|hw| hw == w);
             if in_hyp {
-                worst_sat_pnl = Some(match worst_sat_pnl {
-                    None => pnl,
-                    Some(cur) => cur.min(&pnl),
-                });
-            } else {
-                worst_viol_pnl = Some(match worst_viol_pnl {
-                    None => pnl,
-                    Some(cur) => cur.min(&pnl),
-                });
+                if worst_sat_idx.is_none_or(|best| crate::qmath::q_lt(&pnl, &payoff_vec[best])) {
+                    worst_sat_idx = Some(wi);
+                }
+            } else if worst_viol_idx.is_none_or(|best| crate::qmath::q_lt(&pnl, &payoff_vec[best]))
+            {
+                worst_viol_idx = Some(wi);
             }
+            payoff_vec.push(pnl);
+            downside_vec.push(down);
         }
 
-        if let (Some(sat_pnl), Some(viol_pnl)) = (worst_sat_pnl, worst_viol_pnl) {
-            let downside_sat = if sat_pnl.is_negative() {
-                sat_pnl.neg()
+        if let (Some(sat_idx), Some(viol_idx)) = (worst_sat_idx, worst_viol_idx) {
+            let mut p_opt = vec![Q::zero(); w_len];
+            p_opt[sat_idx] = Q::one().sub(&compiled.min_violation_mass);
+            p_opt[viol_idx] = compiled.min_violation_mass.clone();
+
+            let mut p_pess = vec![Q::zero(); w_len];
+            p_pess[sat_idx] = Q::one().sub(&compiled.max_violation_mass);
+            p_pess[viol_idx] = compiled.max_violation_mass.clone();
+
+            let law_opt = DiscreteLaw::of(p_opt)?;
+            let law_pess = DiscreteLaw::of(p_pess)?;
+            let anchors = if law_opt == law_pess {
+                vec![law_pess]
             } else {
-                Q::zero()
-            };
-            let downside_viol = if viol_pnl.is_negative() {
-                viol_pnl.neg()
-            } else {
-                Q::zero()
+                vec![law_opt, law_pess]
             };
 
-            // Enforce hard worst-case solvency (`FundedCredalRiskBudget`) across EVERY widened
-            // world BEFORE checking KR expected payoff & expected downside transport!
-            if q_le(&downside_sat, &max_risk_budget) && q_le(&downside_viol, &max_risk_budget) {
-                let p_sat_opt = Q::one().sub(&compiled.min_violation_mass);
-                let p_sat_pess = Q::one().sub(&compiled.max_violation_mass);
-
-                let law_opt =
-                    DiscreteLaw::of(vec![p_sat_opt, compiled.min_violation_mass.clone()])?;
-                let law_pess =
-                    DiscreteLaw::of(vec![p_sat_pess, compiled.max_violation_mass.clone()])?;
-                let anchors = if law_opt == law_pess {
-                    vec![law_pess]
-                } else {
-                    vec![law_opt, law_pess]
-                };
-
-                let req = CredalTransportRequest {
-                    anchors,
-                    kl_budget_rho: kl_radius,
-                    grid_scale: pinsker_grid_scale,
-                    payoff_vec: vec![sat_pnl, viol_pnl],
-                    downside_vec: vec![downside_sat, downside_viol],
-                    min_expected: Q::zero(),
-                    loss_budget: max_risk_budget,
-                    conditioning_covered: true,
-                };
-                match propose_credal_transport(req) {
-                    Ok(cert) => {
-                        if cert.transported_pay_floor.is_positive() {
-                            tier2_candidate = Some((plan.clone(), cert));
-                        }
+            let req = CredalTransportRequest {
+                anchors,
+                kl_budget_rho: kl_radius,
+                grid_scale: pinsker_grid_scale,
+                payoff_vec,
+                downside_vec,
+                min_expected: Q::zero(),
+                loss_budget: max_risk_budget.clone(),
+                hard_solvency_cap: max_risk_budget.clone(),
+                conditioning,
+            };
+            match propose_credal_transport(req) {
+                Ok(cert) => {
+                    // Bind `payoff_vec` back to the FULL admissible world matrix `Gamma` inside
+                    // `#![no_std]` `exact::certificate::check_tier2_credal_on_worlds`!
+                    cert.verify_on_worlds(
+                        &compiled.certified_worlds,
+                        &plan.weights,
+                        cost,
+                        &Q::zero(),
+                        &max_risk_budget,
+                        &max_risk_budget,
+                    )?;
+                    if cert.transported_pay_floor.is_positive() {
+                        tier2_candidate = Some((plan.clone(), cert));
                     }
-                    Err(ProposerError::VerificationFailed(_)) => {
-                        tier2_candidate = None;
-                    }
-                    Err(other) => return Err(other),
                 }
+                // Economic refutation / threshold non-clearance cleanly leaves Tier-2 absent;
+                // structural/causal failures (uncovered conditioning, causal leak, uncoupled
+                // downside) propagate as explicit `Err` rather than being swallowed.
+                Err(
+                    ProposerError::Refuted {
+                        kind:
+                            WitnessKind::HardSolvencyWorld
+                            | WitnessKind::AnchorPayoff
+                            | WitnessKind::AnchorDownside,
+                        ..
+                    }
+                    | ProposerError::Rejected(
+                        RejectReason::ExpectedFloorBelowTarget
+                        | RejectReason::DownsideExceedsBudget,
+                    ),
+                ) => {
+                    tier2_candidate = None;
+                }
+                Err(other) => return Err(other),
             }
         }
     }

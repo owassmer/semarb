@@ -2912,14 +2912,17 @@ fn ends(factor: &Q, low: &Q, high: &Q) -> Span {
 /// is determined apart, from the least to the most.
 fn determined_range(determination: &Determination, yes: &Q, no: &Q) -> Option<Span> {
     match &determination.sum {
-        Opt::None => {
-            let of_yes = ends(yes, &determination.least, &determination.most);
-            let of_no = ends(no, &determination.least, &determination.most);
-            Some(Span {
-                least: of_yes.least.add(&of_no.least),
-                most: of_yes.most.add(&of_no.most),
-            })
-        }
+        Opt::None => match determination.least.compare(&determination.most) {
+            Cmp::Greater => None,
+            Cmp::Less | Cmp::Equal => {
+                let of_yes = ends(yes, &determination.least, &determination.most);
+                let of_no = ends(no, &determination.least, &determination.most);
+                Some(Span {
+                    least: of_yes.least.add(&of_no.least),
+                    most: of_yes.most.add(&of_no.most),
+                })
+            }
+        },
         Opt::Some { value: sum } => {
             let low = determination.least.max(&sum.sub(&determination.most));
             let high = determination.most.min(&sum.sub(&determination.least));
