@@ -2,6 +2,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+/.pi/
+/docs/local/
 .hypothesis/
 .DS_Store
 lean/.lake/
@@ -18,3 +21,24 @@ reports/live_paper_scorecard.md
 reports/live_trading_dashboard.md
 reports/live_trading_state.json
 model/artifacts/*_cache.*
+
+# Local reference paper and raw capture archives. Only the replay inputs and
+# the cited governing-document capture belong in a reviewer checkout.
+/combinatorial_semantic_arbitrage.pdf
+/rows/evidence/captures/**
+!/rows/evidence/captures/20261205T0700Z/
+!/rows/evidence/captures/20261205T0700Z/manifest.json
+!/rows/evidence/captures/20261205T0700Z/kalshi/
+!/rows/evidence/captures/20261205T0700Z/kalshi/portfolio_fills_p[12].json
+!/rows/evidence/captures/20261205T0700Z/kalshi/portfolio_settlements_p1.json
+!/rows/evidence/captures/20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json
+!/rows/evidence/captures/20261205T073848Z/
+!/rows/evidence/captures/20261205T073848Z/manifest.json
+!/rows/evidence/captures/20261205T073848Z/kalshi/
+!/rows/evidence/captures/20261205T073848Z/kalshi/portfolio_balance.json
+!/rows/evidence/captures/20261205T073848Z/kalshi/portfolio_deposits.json
+!/rows/evidence/captures/20261205T073848Z/pmus/
+!/rows/evidence/captures/20261205T073848Z/pmus/account_balances.json
+!/rows/evidence/captures/20261205T073848Z/pmus/portfolio_activities_p*.json
+!/rows/evidence/captures/20261209T2100Z-kalshi-governing/
+!/rows/evidence/captures/20261209T2100Z-kalshi-governing/*.json

@@ -1,0 +1,6 @@
+# Publisher originals are versioned test inputs, not SemArb source code.
+rows/evidence/sources/** linguist-vendored
+# Review the decoder and proof changes before machine-produced payloads and models.
+rows/evidence/captures/** linguist-generated=true
+lean/Exact/Funs.lean linguist-generated=true
+lean/Exact/Types.lean linguist-generated=true
