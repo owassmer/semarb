@@ -1966,6 +1966,8 @@ impl View {
         let mut bal_tied = false;
         let mut venue_least_fill: Option<(usize, String, PosQ)> = None;
         let mut lf_tied = false;
+        let mut venue_price_tick: Option<(usize, String, PosQ)> = None;
+        let mut pt_tied = false;
         let mut taker_formula: Option<(usize, String, FeeFormulaSpec)> = None;
         let mut taker_tied = false;
         let mut maker_formula: Option<(usize, String, FeeFormulaSpec)> = None;
@@ -2054,6 +2056,25 @@ impl View {
                         }
                     }
                 }
+                VenueTermRule::PriceTick { quantum } => {
+                    if let Some(score) = scope_specificity(&rec.scope, None, &ctx) {
+                        match &venue_price_tick {
+                            None => {
+                                venue_price_tick = Some((score, rec.id.clone(), quantum.clone()));
+                                pt_tied = false;
+                            }
+                            Some((cur, _, _)) => match score.cmp(cur) {
+                                std::cmp::Ordering::Greater => {
+                                    venue_price_tick =
+                                        Some((score, rec.id.clone(), quantum.clone()));
+                                    pt_tied = false;
+                                }
+                                std::cmp::Ordering::Equal => pt_tied = true,
+                                std::cmp::Ordering::Less => {}
+                            },
+                        }
+                    }
+                }
                 VenueTermRule::FeeFormula(formula) => {
                     if let Some(score) = scope_specificity(&rec.scope, Some(TermRole::Taker), &ctx)
                     {
@@ -2117,6 +2138,7 @@ impl View {
             || fold_tied
             || bal_tied
             || lf_tied
+            || pt_tied
             || taker_tied
             || maker_tied
             || rebate_tied
@@ -2139,9 +2161,16 @@ impl View {
 
         let mut term_ids_used = vec![c_id, f_id, b_id, tf_id];
 
-        let price_tick = find_scalar(b"price_tick")
-            .and_then(to_pos_q)
-            .ok_or("missing_listing_terms")?;
+        let price_tick = match find_scalar(b"price_tick") {
+            Some(q) => to_pos_q(q).ok_or("invalid_listing_price_tick")?,
+            None => match venue_price_tick {
+                Some((_, pt_id, q)) => {
+                    term_ids_used.push(pt_id);
+                    q
+                }
+                None => return Err("missing_listing_terms"),
+            },
+        };
         let least_fill = match find_scalar(b"least_fill") {
             Some(q) => to_pos_q(q).ok_or("invalid_listing_least_fill")?,
             None => match venue_least_fill {

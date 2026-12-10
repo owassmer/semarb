@@ -1130,7 +1130,31 @@ fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
     rep
 }
 
-fn replay_ibkr_honest_gap() -> VenueReport {
+fn decode_b64_fixture(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            other => panic!("invalid base64 byte {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xFF).expect("byte"));
+        }
+    }
+    out
+}
+
+fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
     let mut rep = VenueReport {
         venue: "ibkr",
         ..VenueReport::default()
@@ -1140,28 +1164,144 @@ fn replay_ibkr_honest_gap() -> VenueReport {
             .expect("read ibkr whatif fixture"),
     )
     .expect("parse ibkr fixture");
-    let ord = &doc;
+    let raw = decode_b64_fixture(doc["payload_b64"].as_str().expect("payload_b64"));
+
+    // Decode the real captured Paper DUR416015 TWS v228 protobuf frame via our ported grammar!
+    let msg = codec::ibkr::decode_v228(&raw).expect("decode ibkr whatIf protobuf");
+    let codec::ibkr::TwsMessage::OpenOrder(oo) = msg else {
+        panic!("expected OpenOrder in tws_v228_open_order_whatif.json");
+    };
+    let mut view = View::new();
+    load_venue_terms_into(&mut view, ibkr_terms_bytes);
+    for (cut, ev) in (1u64..).zip(
+        codec::ibkr::decode("ibkr/tws-api", "DUR416015", &raw).expect("fold ibkr whatIf"),
+    ) {
+        view.apply(cut, mk_stamp(cut), &ev);
+    }
+
+    let acct = match oo.order.account.as_deref() {
+        Some(a) if !a.is_empty() => a,
+        _ => "DUR416015",
+    };
+    let listing_code = oo
+        .contract
+        .listing_code()
+        .expect("ibkr contract listing_code");
+    let wire_body = json!({
+        "contract": {
+            "con_id": oo.contract.con_id,
+            "symbol": oo.contract.symbol,
+            "sec_type": oo.contract.sec_type,
+            "exchange": oo.contract.exchange,
+            "currency": oo.contract.currency,
+            "local_symbol": listing_code,
+        },
+        "action": oo.order.action,
+        "order_type": oo.order.order_type,
+        "total_quantity": oo.order.total_quantity,
+        "limit_price": oo.order.limit_price,
+        "tif": oo.order.tif,
+        "account": acct,
+        "what_if": oo.order.what_if,
+    });
+    let at = utc(doc["captured_utc"].as_str().expect("captured_utc"));
+
     rep.orders_replayed += 1;
-    let empty_view = View::new();
-    let at = utc("2026-12-07T02:00:00Z");
-    match recompute_wire_order_bounds_at(
-        Some(&empty_view),
+    let (bound_debit, _bound_loss) = match recompute_wire_order_bounds_at(
+        Some(&view),
         "ibkr",
-        "DUR416015",
+        acct,
         "POST",
         "/tws/orders",
-        Some(ord),
+        Some(&wire_body),
         &at,
     ) {
-        Ok(_) => {}
-        Err("unsupported_order_origin") => {
-            // Counted honestly as an undeclared-venue refusal pending the IBKR grammar+terms step
-            // (never removed from totals or silently asserted as a pass).
-            rep.undeclared_origin_refusals += 1;
+        Ok(pair) => pair,
+        Err(err) => {
+            rep.gate_errors.push(format!(
+                "ibkr order={:?} listing={listing_code}: live gate refused ({err})",
+                oo.order_id
+            ));
+            return rep;
         }
-        Err(other) => {
-            rep.gate_errors.push(format!("ibkr unexpected error: {other}"));
+    };
+
+    // Compare against IBKR's OWN live whatIfOrder commissionAndFees ($0.10) & net cash delta ($5.10)!
+    let venue_comm = parse_q_str(
+        oo.order_state
+            .commission_and_fees
+            .as_deref()
+            .expect("whatIf commissionAndFees"),
+    );
+    let eq_before = parse_q_str(
+        oo.order_state
+            .equity_with_loan_before
+            .as_deref()
+            .expect("whatIf equityWithLoanBefore"),
+    );
+    let eq_after = parse_q_str(
+        oo.order_state
+            .equity_with_loan_after
+            .as_deref()
+            .expect("whatIf equityWithLoanAfter"),
+    );
+    let init_chg = parse_q_str(
+        oo.order_state
+            .init_margin_change
+            .as_deref()
+            .expect("whatIf initMarginChange"),
+    );
+    // Exact AvailableFunds consumed = initMarginChange + (equityWithLoanBefore - equityWithLoanAfter)
+    let venue_cash_out = init_chg.add(&eq_before.sub(&eq_after));
+    let qty = parse_q_str(oo.order.total_quantity.as_deref().expect("qty"));
+    let limit_px = parse_q_str(oo.order.limit_price.as_deref().expect("lmt"));
+
+    let tags = [
+        ("order_entry".to_owned(), "api".to_owned()),
+        (
+            "exchange".to_owned(),
+            oo.contract.exchange.clone().expect("exchange"),
+        ),
+        (
+            "sec_type".to_owned(),
+            oo.contract.sec_type.clone().expect("sec_type"),
+        ),
+    ];
+    let terms = match view.resolve_venue_terms("ibkr", acct, &listing_code, None, &tags, &at) {
+        Ok(t) => t,
+        Err(err) => {
+            rep.gate_errors
+                .push(format!("ibkr resolve_venue_terms failed ({err})"));
+            return rep;
         }
+    };
+    let Opt::Some { value: model_fee } =
+        exact::fees::fill_fee(&terms.taker_fee, &qty, &limit_px, &terms.full_payout)
+    else {
+        rep.fee_equality_mismatches
+            .push(format!("ibkr fill_fee returned None for {listing_code}"));
+        return rep;
+    };
+    if model_fee != venue_comm {
+        rep.fee_equality_mismatches.push(format!(
+            "ibkr {listing_code}: model_fee={} != venue_whatif_comm={}",
+            fmt_q(&model_fee),
+            fmt_q(&venue_comm)
+        ));
+    }
+    if !is_whole_multiple(&venue_cash_out, &terms.balance_grid) {
+        rep.balance_grid_failures.push(format!(
+            "ibkr {listing_code}: cash_out={} off balance_grid={}",
+            fmt_q(&venue_cash_out),
+            fmt_q(&terms.balance_grid.to_q())
+        ));
+    }
+    if bound_debit != venue_cash_out {
+        rep.cash_bound_failures.push(format!(
+            "ibkr {listing_code}: gate_bound={} != venue_whatif_cash_out={}",
+            fmt_q(&bound_debit),
+            fmt_q(&venue_cash_out)
+        ));
     }
     rep
 }
@@ -1171,11 +1311,12 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
     let pmus_bytes = fs::read(sources_dir().join("polymarket-us.json")).expect("read pmus terms");
     let kalshi_bytes = fs::read(sources_dir().join("kalshi.json")).expect("read kalshi terms");
     let coinbase_bytes = fs::read(sources_dir().join("coinbase.json")).expect("read cb terms");
+    let ibkr_bytes = fs::read(sources_dir().join("ibkr.json")).expect("read ibkr terms");
 
     let pmus = replay_pmus_with_terms(&pmus_bytes);
     let kalshi = replay_kalshi_with_terms(&kalshi_bytes);
     let coinbase = replay_coinbase_with_terms(&coinbase_bytes);
-    let ibkr = replay_ibkr_honest_gap();
+    let ibkr = replay_ibkr_with_terms(&ibkr_bytes);
 
     pmus.print_summary();
     kalshi.print_summary();
@@ -1204,7 +1345,7 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
     assert_eq!(kalshi.fills_covered, 208, "must cover all 208 Kalshi fills");
     assert_eq!(coinbase.fills_covered, 2, "must cover all 2 Coinbase fills");
     assert_eq!(kalshi.market_term_gaps, 0, "all 122 Kalshi tickers are real venue data");
-    assert_eq!(total_undeclared, 1, "IBKR's 1 order is counted honestly as undeclared pending IBKR step");
+    assert_eq!(total_undeclared, 0, "all 4 venues (including IBKR) are now declared and replayed");
     assert_eq!(
         total_failures, 0,
         "exact fee/rebate equality & live-gate replay had {total_failures} failures"
@@ -1297,6 +1438,7 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     let pmus_raw = fs::read(sources_dir().join("polymarket-us.json")).expect("pmus");
     let kalshi_raw = fs::read(sources_dir().join("kalshi.json")).expect("kalshi");
     let cb_raw = fs::read(sources_dir().join("coinbase.json")).expect("cb");
+    let ibkr_raw = fs::read(sources_dir().join("ibkr.json")).expect("ibkr");
 
     // 1. Mutate `pmus.order_endpoints` (drop `/v1/orders`) -> breaks all 650 PMUS gate checks, then restore.
     let mut pmus_doc: Value = serde_json::from_slice(&pmus_raw).expect("json");
@@ -1345,6 +1487,26 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     let broken_cb_ep = replay_coinbase_with_terms(&serde_json::to_vec(&cb_ep).expect("enc"));
     assert_eq!(broken_cb_ep.gate_errors.len(), 1);
     assert_eq!(replay_coinbase_with_terms(&cb_raw).total_failures(), 0);
+
+    // 4b. Mutate `ibkr.order_endpoints` & `ibkr.forecastex_taker_fee` -> breaks IBKR gate & equality, then restore.
+    let mut ibkr_ep: Value = serde_json::from_slice(&ibkr_raw).expect("json");
+    for t in ibkr_ep["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "ibkr.order_endpoints" {
+            t["rule"]["endpoints"] = json!([]);
+        }
+    }
+    let broken_ibkr_ep = replay_ibkr_with_terms(&serde_json::to_vec(&ibkr_ep).expect("enc"));
+    assert_eq!(broken_ibkr_ep.gate_errors.len(), 1);
+    let mut ibkr_fee: Value = serde_json::from_slice(&ibkr_raw).expect("json");
+    for t in ibkr_fee["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "ibkr.forecastex_taker_fee" {
+            t["rule"]["rate"]["value"] = json!("0.02");
+        }
+    }
+    let broken_ibkr_fee = replay_ibkr_with_terms(&serde_json::to_vec(&ibkr_fee).expect("enc"));
+    assert_eq!(broken_ibkr_fee.fee_equality_mismatches.len(), 1);
+    assert_eq!(broken_ibkr_fee.cash_bound_failures.len(), 1);
+    assert_eq!(replay_ibkr_with_terms(&ibkr_raw).total_failures(), 0);
 
     // 5. Coinbase `2026-12-10` post-stablepair gate tests: `taker_fee_account_tier`,
     //    `contract_spec_spot`, `contract_spec_future` (`short_unbounded`)!

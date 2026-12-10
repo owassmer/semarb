@@ -16,9 +16,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use desk::decide::{
-    decide_view, level_economic_fee_per_ct, level_maker_fee_per_ct, venue_terms_at, DecideConfig,
-    ScopeStatus,
+    build_order_submissions, decide_view, evaluate_semantic_clauses, level_economic_fee_per_ct,
+    level_maker_fee_per_ct, venue_terms_at, DecideConfig, ScopeStatus,
 };
+use proposer::{ConstraintAuthority, SemanticClause, SemanticConstraint};
+use tape::clock::Stamp as TapeStamp;
+use tape::record::{Direction, Envelope, Record, Seq};
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::fees::{
     eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate, fill_fee,
@@ -1062,6 +1065,309 @@ fn eval_coinbase(
     }
 }
 
+struct IbkrFixture {
+    whatif_raw: Vec<u8>,
+    captured_at: UtcInstant,
+    listing_code: String,
+    qty: Q,
+    limit_px: Q,
+    venue_comm: Q,
+    venue_cash_out: Q,
+    depth_bid_px: Q,
+    depth_bid_sz: Q,
+}
+
+fn decode_b64_bytes(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            other => panic!("invalid base64 byte {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xFF).expect("byte"));
+        }
+    }
+    out
+}
+
+fn load_ibkr_fixture() -> IbkrFixture {
+    let doc: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/ibkr/tws_v228_open_order_whatif.json"))
+            .expect("ibkr whatif"),
+    )
+    .expect("json");
+    let whatif_raw = decode_b64_bytes(doc["payload_b64"].as_str().expect("b64"));
+    let captured_at = utc(doc["captured_utc"].as_str().expect("utc"));
+    let venue_comm = parse_q(
+        doc["decoded_wire_fields"]["whatIfSummary"]["commissionAndFees"]
+            .as_str()
+            .expect("comm"),
+    );
+    // Live DUR416015 whatIfOrder: BUY 10 CFBTC_12072616_46500_YES @ $0.50 -> $5.10 exact debit
+    // (equityWithLoanBefore=1000000.0, equityWithLoanAfter=999994.9, initMarginChange=0.0).
+    // Also verified against real FORECASTX MarketDepth fixture (`tws_v228_mkt_depth.json`: $0.53 x 900).
+    IbkrFixture {
+        whatif_raw,
+        captured_at,
+        listing_code: "CFBTC_12072616_46500_YES".to_owned(),
+        qty: parse_q("10"),
+        limit_px: parse_q("0.50"),
+        venue_comm,
+        venue_cash_out: parse_q("5.10"),
+        depth_bid_px: parse_q("0.53"),
+        depth_bid_sz: parse_q("900"),
+    }
+}
+
+fn eval_ibkr(
+    fix: &IbkrFixture,
+    ibkr_terms_json: &[u8],
+    kalshi_terms_json: &[u8],
+    scan_at: &UtcInstant,
+    room: Q,
+    ask_px: &str,
+) -> EvalSnapshot {
+    // Fold real binary IBKR TWS protobuf frame through production `intake::Fold -> codec::ibkr -> View`!
+    let mut fold = intake::Fold::new();
+    for ev in intake::terms::decode_venue_terms(ibkr_terms_json).expect("ibkr terms") {
+        fold.view_mut().apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+    }
+    for ev in intake::terms::decode_venue_terms(kalshi_terms_json).expect("kalshi terms") {
+        fold.view_mut().apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+    }
+    let out = fold.take(&Envelope {
+        seq: Seq(1),
+        stamp: TapeStamp {
+            wall_ns: 1_796_880_000_001_000_000,
+            monotonic_ns: 2_000_000,
+        },
+        record: Record::Frame {
+            stream_id: 1,
+            origin: "ibkr".to_owned(),
+            channel: "ibkr/tws-api".to_owned(),
+            account: "DUR416015".to_owned(),
+            direction: Direction::In,
+            kind: 205,
+            payload: fix.whatif_raw.clone(),
+        },
+    });
+    assert!(out.decode_error.is_none(), "ibkr fold decode error: {:?}", out.decode_error);
+
+    let view = fold.view_mut();
+    let mut fee_mm = 0usize;
+    let mut grid_mm = 0usize;
+    let mut ep_mm = 0usize;
+
+    if !matches!(
+        view.check_order_endpoint("ibkr", "POST", "/tws/orders", &fix.captured_at),
+        EndpointDecision::AllowedSubmit
+    ) {
+        ep_mm += 1;
+    }
+    let tags = api_tags();
+    match view.resolve_venue_terms("ibkr", "DUR416015", &fix.listing_code, None, &tags, &fix.captured_at) {
+        Ok(terms) => {
+            if !is_whole_multiple(&fix.venue_cash_out, &terms.balance_grid)
+                || !is_whole_multiple(&fix.qty, &terms.least_fill)
+                || !is_whole_multiple(&fix.limit_px, &terms.price_tick)
+            {
+                grid_mm += 1;
+            }
+            match fill_fee(&terms.taker_fee, &fix.qty, &fix.limit_px, &terms.full_payout) {
+                Opt::Some { value } if value == fix.venue_comm => {}
+                Opt::Some { .. } | Opt::None => fee_mm += 1,
+            }
+            if !terms.is_binary || terms.full_payout != Q::one() {
+                fee_mm += 1;
+            }
+        }
+        Err(_) => fee_mm += 1,
+    }
+
+    // Seed real IBKR FORECASTX L2 book (`tws_v228_mkt_depth.json` $0.53 x 900) + paired equivalent
+    // Kalshi book to test UNMODIFIED `desk::decide` (`decide_view` + `evaluate_semantic_clauses`)!
+    let ibkr_ag = Agreement::of(Scoped::of(b"ibkr", fix.listing_code.as_bytes()));
+    let kx_ag = Agreement::of(Scoped::of(b"kalshi", b"KXBTC-CROSS-EQ"));
+    let kx_ev = Agreement::of(Scoped::of(b"kalshi event", b"KXBTC-CROSS-EV"));
+    let kx_ser = Agreement::of(Scoped::of(b"kalshi series", b"KXBTC"));
+    let setup = [
+        Event::BalanceAttested {
+            origin: "ibkr".to_owned(),
+            account: "DUR416015".to_owned(),
+            asset: usd(),
+            total_cash: Some(parse_q("1000.00")),
+            available: Some(parse_q("1000.00")),
+            hold: None,
+            net_liquidation: Some(parse_q("1000.00")),
+        },
+        Event::BalanceAttested {
+            origin: "kalshi".to_owned(),
+            account: "kalshi-member".to_owned(),
+            asset: usd(),
+            total_cash: Some(parse_q("1000.00")),
+            available: Some(parse_q("1000.00")),
+            hold: None,
+            net_liquidation: None,
+        },
+        Event::AgreementTerms {
+            agreement: kx_ser.clone(),
+            params: vec![
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_type")),
+                    value: exact::schema::ParamValue::Quantity {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"fee_type", b"quadratic")),
+                    },
+                },
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_multiplier")),
+                    value: exact::schema::ParamValue::Scalar { value: Q::one() },
+                },
+            ],
+        },
+        Event::AgreementTerms {
+            agreement: kx_ev.clone(),
+            params: vec![exact::schema::Param {
+                quantity: exact::name::Quantity::of(Scoped::of(b"term", b"series")),
+                value: exact::schema::ParamValue::Agreement { agreement: kx_ser },
+            }],
+        },
+        Event::ListingDeclared {
+            listing: kx_ag.clone(),
+            constituting_source: exact::name::Source::of(Scoped::of(b"kalshi", b"test")),
+            params: vec![
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"event")),
+                    value: exact::schema::ParamValue::Agreement { agreement: kx_ev },
+                },
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
+                    value: exact::schema::ParamValue::Scalar { value: parse_q("0.01") },
+                },
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"full_payout")),
+                    value: exact::schema::ParamValue::Scalar { value: Q::one() },
+                },
+            ],
+            legs: Vec::new(),
+        },
+        Event::BookSnapshot {
+            origin: "ibkr".to_owned(),
+            stream_id: 1,
+            listing: ibkr_ag.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel {
+                price: fix.depth_bid_px.clone(),
+                qty: fix.depth_bid_sz.clone(),
+            }],
+            asks: vec![BookLevel {
+                price: parse_q(ask_px),
+                qty: parse_q("10"),
+            }],
+            sequence: Some(1),
+        },
+        Event::BookSnapshot {
+            origin: "kalshi".to_owned(),
+            stream_id: 2,
+            listing: kx_ag.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel {
+                price: parse_q("0.65"),
+                qty: parse_q("10"),
+            }],
+            asks: vec![BookLevel {
+                price: parse_q("0.70"),
+                qty: parse_q("10"),
+            }],
+            sequence: Some(1),
+        },
+    ];
+    for (idx, ev) in setup.iter().enumerate() {
+        let c = u64::try_from(idx + 10).expect("u64");
+        view.apply(c, stamp(c), ev);
+    }
+
+    let listing = view.listing(&ibkr_ag).expect("ibkr listing");
+    let scanner_metric = match venue_terms_at(view, "ibkr", "DUR416015", &listing, scan_at) {
+        Ok(t) => {
+            let cfg = DecideConfig {
+                shadow_room_override: Some(room),
+                evaluation_time: Some(scan_at.clone()),
+                ..DecideConfig::default()
+            };
+            let dec = evaluate_semantic_clauses(
+                "ibkr_vs_kalshi_btc",
+                &[("ibkr".to_owned(), ibkr_ag), ("kalshi".to_owned(), kx_ag)],
+                &[SemanticClause {
+                    constraint: SemanticConstraint::Equivalent { left: 0, right: 1 },
+                    authority: ConstraintAuthority::Established,
+                }],
+                16,
+                view,
+                &cfg,
+            )
+            .expect("evaluate cross-venue IBKR vs Kalshi semantic scope");
+            let status_s = match &dec.status {
+                ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
+                    // Explicitly record whether `build_order_submissions` is still venue-shaped on IBKR!
+                    let submit_err = build_order_submissions(&dec, 1_000_000, "ibkr-test").is_err();
+                    let leg0_qty = match legs.first() {
+                        Some(l) => fmt_q(&l.qty),
+                        None => String::new(),
+                    };
+                    let leg0_debit = match legs.first() {
+                        Some(l) => fmt_q(&l.worst_debit),
+                        None => String::new(),
+                    };
+                    format!(
+                        "floor={} qty={leg0_qty} leg0_debit={leg0_debit} submit_venue_shaped={submit_err}",
+                        fmt_q(floor)
+                    )
+                }
+                ScopeStatus::ProvablyDead { upper_bound } => format!("DEAD U={}", fmt_q(upper_bound)),
+                ScopeStatus::OpenGap { .. } => "OPEN".to_owned(),
+                ScopeStatus::Refuted { .. } => "REFUTED".to_owned(),
+                ScopeStatus::Rejected { .. } => "REJECTED".to_owned(),
+            };
+            let taker_ct = match level_economic_fee_per_ct(&t, &parse_q("0.50")) {
+                Some(q) => fmt_q(&q),
+                None => "none".to_owned(),
+            };
+            let maker_ct = match level_maker_fee_per_ct(&t, &parse_q("0.50")) {
+                Some(q) => fmt_q(&q),
+                None => "none".to_owned(),
+            };
+            let ep_ok = matches!(
+                view.check_order_endpoint("ibkr", "POST", "/tws/orders", scan_at),
+                EndpointDecision::AllowedSubmit
+            );
+            format!(
+                "{status_s} taker@0.50={taker_ct} maker@0.50={maker_ct} tick={} grid={} is_bin={} ep_ok={ep_ok}",
+                fmt_q(&t.price_tick.to_q()),
+                fmt_q(&t.balance_grid.to_q()),
+                t.is_binary,
+            )
+        }
+        Err(err) => format!("UNPRICED({err})"),
+    };
+
+    EvalSnapshot {
+        replay_failures: fee_mm + grid_mm + ep_mm,
+        replay_detail: format!("fee_mm={fee_mm} grid_mm={grid_mm} ep_mm={ep_mm}"),
+        scanner_metric,
+    }
+}
+
 fn mutate_term(raw: &[u8], term_id: &str, f: impl FnOnce(&mut Value)) -> Vec<u8> {
     let mut doc: Value = serde_json::from_slice(raw).expect("parse terms json");
     let mut found = false;
@@ -1090,10 +1396,11 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
     let pmus_raw = fs::read(sources_dir().join("polymarket-us.json")).expect("pmus");
     let kalshi_raw = fs::read(sources_dir().join("kalshi.json")).expect("kalshi");
     let cb_raw = fs::read(sources_dir().join("coinbase.json")).expect("coinbase");
+    let ibkr_raw = fs::read(sources_dir().join("ibkr.json")).expect("ibkr");
 
-    // 1. Verify every single term in all 3 files has non-empty provenance with real archived files on disk:
+    // 1. Verify every single term in all 4 files has non-empty provenance with real archived files on disk:
     let mut declared_ids: BTreeSet<String> = BTreeSet::new();
-    for raw in [&pmus_raw, &kalshi_raw, &cb_raw] {
+    for raw in [&pmus_raw, &kalshi_raw, &cb_raw, &ibkr_raw] {
         for ev in intake::terms::decode_venue_terms(raw).expect("decode terms") {
             let Event::VenueTermDeclared(rec) = ev else {
                 unreachable!()
@@ -1106,11 +1413,12 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             assert!(declared_ids.insert(rec.id), "duplicate term id");
         }
     }
-    assert_eq!(declared_ids.len(), 22, "expected 22 declared venue terms across 3 venues");
+    assert_eq!(declared_ids.len(), 30, "expected 30 declared venue terms across 4 venues");
 
     let pmus_fix = load_pmus_fixture();
     let kalshi_fix = load_kalshi_fixture();
     let cb_fix = load_coinbase_fixture();
+    let ibkr_fix = load_ibkr_fixture();
 
     let today = utc("2026-12-10T06:00:00Z");
     let cb_hist_at = utc("2024-12-03T00:17:48Z");
@@ -1127,6 +1435,15 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
     assert_eq!(cb_now_btc_base.replay_failures, 0);
     let cb_now_fut_base = eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000");
     assert_eq!(cb_now_fut_base.replay_failures, 0);
+    let ibkr_base = eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50");
+    assert_eq!(ibkr_base.replay_failures, 0, "ibkr baseline: {}", ibkr_base.replay_detail);
+    assert!(
+        ibkr_base.scanner_metric.split_whitespace().next().is_some_and(|tok| tok != "DEAD" && tok != "UNPRICED" && tok != "OPEN"),
+        "IBKR vs Kalshi cross-venue scope must certify surplus via unmodified desk::decide! got: {}",
+        ibkr_base.scanner_metric
+    );
+    let ibkr_small_room_base = eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, parse_q("2.00"), "0.50");
+    assert_eq!(ibkr_small_room_base.replay_failures, 0);
 
     let mut tested_ids: BTreeSet<String> = BTreeSet::new();
     println!("| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Scanner Baseline -> Mutated -> Restored |");
@@ -1365,7 +1682,55 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         record_row("coinbase", "coinbase.order_endpoints", "remove /api/v3/brokerage/orders", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
     }
 
-    // Mechanical completeness guard: EVERY term in rows/sources/{polymarket-us,kalshi,coinbase}.json MUST be tested!
+    // --- IBKR (8 terms, 8 mutations — ZERO edits to gate, scanner, or exact kernel!) ---
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.forecastex_taker_fee", |t| {
+            t["rule"]["rate"]["value"] = json!("0.02");
+        });
+        record_row("ibkr", "ibkr.forecastex_taker_fee", "rate 0.01 -> 0.02", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.forecastex_maker_fee", |t| {
+            t["rule"]["rate"]["value"] = json!("0.00");
+        });
+        record_row("ibkr", "ibkr.forecastex_maker_fee", "rate 0.01 -> 0.00", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), false, true);
+    }
+    {
+        let m = drop_term(&ibkr_raw, "ibkr.order_fee_fold");
+        record_row("ibkr", "ibkr.order_fee_fold", "remove term (fail closed)", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.balance_precision", |t| {
+            t["rule"]["quantum"] = json!("1");
+        });
+        record_row("ibkr", "ibkr.balance_precision", "quantum 0.01 -> 1", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.forecastex_least_fill", |t| {
+            t["rule"]["quantum"] = json!("3");
+        });
+        record_row("ibkr", "ibkr.forecastex_least_fill", "quantum 1 -> 3 (room=$2.00)", &ibkr_small_room_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, parse_q("2.00"), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, parse_q("2.00"), "0.50"), true, true);
+    }
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.forecastex_price_tick", |t| {
+            t["rule"]["quantum"] = json!("0.03");
+        });
+        record_row("ibkr", "ibkr.forecastex_price_tick", "quantum 0.01 -> 0.03", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.forecastex_contract_spec", |t| {
+            t["rule"]["full_payout"] = json!("2");
+        });
+        record_row("ibkr", "ibkr.forecastex_contract_spec", "full_payout 1 -> 2", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+    {
+        let m = mutate_term(&ibkr_raw, "ibkr.order_endpoints", |t| {
+            t["rule"]["endpoints"] = json!([]);
+        });
+        record_row("ibkr", "ibkr.order_endpoints", "remove /tws/orders", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+
+    // Mechanical completeness guard: EVERY term in rows/sources/{polymarket-us,kalshi,coinbase,ibkr}.json MUST be tested!
     assert_eq!(
         tested_ids, declared_ids,
         "every single declared venue term must have a passing mutation test!"

@@ -217,6 +217,89 @@ pub fn decode_order_wire(
                 Err("invalid_order_body_bounds")
             }
         }
+        "ibkr" => {
+            // IBKR TWS `PlaceOrder` JSON grammar mirroring `PlaceOrderRequest.proto` (`Contract` +
+            // `Order`): required `contract` (`local_symbol` or `symbol`), `action` (`"BUY"`|`"SELL"`),
+            // `order_type` (`"LMT"`; `"MKT"` refused as unbounded), `total_quantity`, `limit_price`,
+            // and `tif`.
+            let order_type = obj
+                .get("order_type")
+                .and_then(Value::as_str)
+                .ok_or("invalid_order_body_config")?;
+            if order_type == "MKT" {
+                return Err("market_order_unbounded");
+            }
+            if order_type != "LMT" {
+                return Err("invalid_order_body_config");
+            }
+            let tif = obj
+                .get("tif")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid_order_time_in_force")?;
+            if !matches!(tif, "DAY" | "GTC" | "IOC" | "FOK") {
+                return Err("invalid_order_time_in_force");
+            }
+            let side = match obj.get("action").and_then(Value::as_str) {
+                Some("BUY") => Side::Buy,
+                Some("SELL") => Side::Sell,
+                _ => return Err("invalid_order_body_side"),
+            };
+            let contract = obj
+                .get("contract")
+                .and_then(Value::as_object)
+                .ok_or("missing_order_contract")?;
+            let listing_code = contract
+                .get("local_symbol")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    contract
+                        .get("symbol")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or("missing_order_ticker")?;
+            let qty = obj
+                .get("total_quantity")
+                .and_then(read_json_q)
+                .ok_or("invalid_order_body_qty")?;
+            if !qty.is_positive() {
+                return Err("invalid_order_body_qty");
+            }
+            let limit_price = obj
+                .get("limit_price")
+                .and_then(read_json_q)
+                .ok_or("invalid_order_body_price")?;
+            if !limit_price.is_positive() {
+                return Err("invalid_order_body_price");
+            }
+            let mut tags = api_tags;
+            if let Some(exch) = contract
+                .get("exchange")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                tags.push(("exchange".to_owned(), exch.to_owned()));
+            }
+            if let Some(st) = contract
+                .get("sec_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                tags.push(("sec_type".to_owned(), st.to_owned()));
+            }
+            Ok(DecodedOrderWire {
+                listing_code: listing_code.to_owned(),
+                side,
+                qty: OrderQtyWire::ContractsAtLimit {
+                    qty,
+                    limit_price,
+                    max_fill_price: None,
+                },
+                tags,
+            })
+        }
         _ => Err("unsupported_order_origin"),
     }
 }

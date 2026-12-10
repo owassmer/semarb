@@ -155,6 +155,7 @@ pub enum VenueTermRule {
     Rebate(RebateSpec),
     BalancePrecision { asset: String, quantum: PosQ },
     LeastFill { quantum: PosQ },
+    PriceTick { quantum: PosQ },
     ContractSpec(ContractSpecRule),
     OrderEndpoints(Vec<OrderEndpointRule>),
 }

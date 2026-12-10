@@ -447,6 +447,14 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 quantum: parse_pos_q(origin, "least_fill.quantum", qv)?,
             })
         }
+        "price_tick" => {
+            let qv = obj.get("quantum").ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "price_tick missing quantum")
+            })?;
+            Ok(VenueTermRule::PriceTick {
+                quantum: parse_pos_q(origin, "price_tick.quantum", qv)?,
+            })
+        }
         "contract_spec" => {
             let is_binary = obj
                 .get("is_binary")

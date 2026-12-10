@@ -1,34 +1,287 @@
-//! Strict IBKR TWS v228 protobuf wire decoder (`[4-byte BE msg_id][protobuf body]`).
+//! Interactive Brokers TWS API session grammar (`ibkr/tws-api`, `serverVersion` 100..187 NUL
+//! text and 226..228 native protobuf), ported cleanly from `6750c65~1:rust/codec/src/ibkr_tws.rs`
+//! and aligned byte-for-byte with IBKR's archived TWS v10.53 `.proto` definitions.
 //!
-//! Message IDs in TWS API v201+ protobuf framing are `base_id + 200`:
-//! - `204` (`4 + 200`): `ErrorMessage`
-//! - `209` (`9 + 200`): `NextValidId`
-//! - `215` (`15 + 200`): `ManagedAccounts`
-//! - `261` (`61 + 200`): `Position`
-//! - `262` (`62 + 200`): `PositionEnd`
-//! - `263` (`63 + 200`): `AccountSummary` (orthogonal `AvailableFunds`, `NetLiquidation`, `TotalCashValue`)
-//! - `264` (`64 + 200`): `AccountSummaryEnd`
+//! Covers:
+//! - Handshake framing (`encode_handshake` / `decode_handshake`);
+//! - Outbound `v226..228` protobuf request encoding (`Request::to_v228_payload`) and exact
+//!   round-trip inverse (`decode_sent_v228`) across reads, subscriptions, `whatIf` margin
+//!   previews, `PlaceOrder`, and `CancelOrder`;
+//! - Inbound `v226..228` protobuf decoding (`decode_v228`) and `v100..187` NUL-delimited text
+//!   decoding (`decode_v187_text`) with zero catch-all fallback on undocumented message IDs;
+//! - Canonical [`view::Event`] folding (`decode`) emitting orthogonal `BalanceAttested`,
+//!   `ListingDeclared`, `OrderState`, `Fill`, `CashPosted`, `PositionAttested`, and `Report`.
 
-use exact::name::{Party, Quantity, Scoped};
+use exact::decimal::{read as read_decimal, Exponents};
+use exact::instant::UtcInstant;
+use exact::name::{Agreement, Party, Quantity, Scoped, Source};
+use exact::num::Q;
+use exact::schema::{Param, ParamValue, Side};
 use view::Event;
 
-use crate::num::{asset, parse_q_str, usd_unit};
+use crate::num::{
+    asset, parse_q_str, parse_rfc3339, pure_unit, unix_millis_instant, unix_secs_instant,
+    usd_asset, usd_unit,
+};
 use crate::DecodeError;
 
 const ORIGIN: &str = "ibkr";
 
+/// Grammar identifier for IBKR TWS API sessions.
+pub const GRAMMAR: &str = "ibkr/tws-api";
+
+/// Sentinel offset added to canonical message IDs for protobuf wire frames (`serverVersion >= 201`).
+pub const PROTOBUF_MSG_ID_OFFSET: u32 = 200;
+
+/// Documented hard cap on concurrent `reqMktDepth` subscriptions on a default 100-line account.
+pub const MAX_CONCURRENT_DEPTH_SUBS: usize = 3;
+
+// Canonical TWS v228 wire message IDs (`canonical_id + 200`).
+pub const MSG_TICK_PRICE: u32 = 201;
+pub const MSG_TICK_SIZE: u32 = 202;
+pub const MSG_ORDER_STATUS: u32 = 203;
 pub const MSG_ERROR: u32 = 204;
+pub const MSG_OPEN_ORDER: u32 = 205;
+pub const MSG_ACCOUNT_VALUE: u32 = 206;
+pub const MSG_PORTFOLIO_VALUE: u32 = 207;
+pub const MSG_ACCOUNT_UPDATE_TIME: u32 = 208;
 pub const MSG_NEXT_VALID_ID: u32 = 209;
+pub const MSG_CONTRACT_DATA: u32 = 210;
+pub const MSG_EXECUTION_DATA: u32 = 211;
+pub const MSG_MARKET_DEPTH: u32 = 212;
+pub const MSG_MARKET_DEPTH_L2: u32 = 213;
 pub const MSG_MANAGED_ACCOUNTS: u32 = 215;
+pub const MSG_BOND_CONTRACT_DATA: u32 = 218;
+pub const MSG_TICK_GENERIC: u32 = 245;
+pub const MSG_TICK_STRING: u32 = 246;
+pub const MSG_CURRENT_TIME: u32 = 249;
+pub const MSG_CONTRACT_DATA_END: u32 = 252;
 pub const MSG_OPEN_ORDER_END: u32 = 253;
+pub const MSG_ACCOUNT_DOWNLOAD_END: u32 = 254;
 pub const MSG_EXECUTION_DATA_END: u32 = 255;
+pub const MSG_TICK_SNAPSHOT_END: u32 = 257;
+pub const MSG_MARKET_DATA_TYPE: u32 = 258;
+pub const MSG_COMMISSION_REPORT: u32 = 259;
 pub const MSG_POSITION: u32 = 261;
 pub const MSG_POSITION_END: u32 = 262;
 pub const MSG_ACCOUNT_SUMMARY: u32 = 263;
 pub const MSG_ACCOUNT_SUMMARY_END: u32 = 264;
+pub const MSG_SEC_DEF_OPT_PARAMETER: u32 = 275;
+pub const MSG_SEC_DEF_OPT_PARAMETER_END: u32 = 276;
+pub const MSG_COMPLETED_ORDER: u32 = 301;
 pub const MSG_COMPLETED_ORDERS_END: u32 = 302;
+pub const MSG_CURRENT_TIME_IN_MILLIS: u32 = 309;
+pub const MSG_CONFIG_RESPONSE: u32 = 310;
 
-/// Decoded IBKR TWS v228 control/session message info useful for the live TWS worker.
+/// Closed normalized operation class for outbound TWS requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationKind {
+    Read,
+    PreviewMargin,
+    CreateOrder,
+    CancelOrder,
+}
+
+/// Market data type codes (`reqMarketDataType` & `MarketDataType` msgId 58).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketDataType {
+    Live,
+    Frozen,
+    Delayed,
+    DelayedFrozen,
+}
+
+impl MarketDataType {
+    pub fn as_i32(self) -> i32 {
+        match self {
+            MarketDataType::Live => 1,
+            MarketDataType::Frozen => 2,
+            MarketDataType::Delayed => 3,
+            MarketDataType::DelayedFrozen => 4,
+        }
+    }
+
+    pub fn from_i32(code: i32) -> Result<Self, DecodeError> {
+        match code {
+            1 => Ok(MarketDataType::Live),
+            2 => Ok(MarketDataType::Frozen),
+            3 => Ok(MarketDataType::Delayed),
+            4 => Ok(MarketDataType::DelayedFrozen),
+            other => Err(DecodeError::new(
+                ORIGIN,
+                "tws",
+                format!("unknown TWS MarketDataType {other}"),
+            )),
+        }
+    }
+}
+
+/// Typed IBKR contract descriptor (zero `f64` at API boundary: strike & multiplier are exact
+/// decimal strings validated before TWS protobuf encoding).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContractSpec {
+    pub con_id: Option<i32>,
+    pub symbol: Option<String>,
+    pub sec_type: Option<String>,
+    pub last_trade_date_or_contract_month: Option<String>,
+    pub strike: Option<String>,
+    pub right: Option<String>,
+    pub multiplier: Option<String>,
+    pub exchange: Option<String>,
+    pub primary_exch: Option<String>,
+    pub currency: Option<String>,
+    pub local_symbol: Option<String>,
+    pub trading_class: Option<String>,
+    pub include_expired: bool,
+}
+
+impl ContractSpec {
+    /// Canonical listing identifier: `local_symbol` when present (e.g. `CFBTC_12072616_46500_YES`),
+    /// otherwise `symbol` (e.g. `SPY`), otherwise `conId`.
+    pub fn listing_code(&self) -> Option<String> {
+        if let Some(ref ls) = self.local_symbol {
+            if !ls.is_empty() {
+                return Some(ls.clone());
+            }
+        }
+        if let Some(ref sym) = self.symbol {
+            if !sym.is_empty() {
+                return Some(sym.clone());
+            }
+        }
+        self.con_id.map(|id| format!("conid:{id}"))
+    }
+}
+
+/// Order side on IBKR TWS (`BUY` or `SELL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderAction {
+    Buy,
+    Sell,
+}
+
+impl OrderAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrderAction::Buy => "BUY",
+            OrderAction::Sell => "SELL",
+        }
+    }
+
+    pub fn from_str_strict(s: &str) -> Result<Self, DecodeError> {
+        match s {
+            "BUY" | "BOT" => Ok(OrderAction::Buy),
+            "SELL" | "SLD" => Ok(OrderAction::Sell),
+            other => Err(DecodeError::new(
+                ORIGIN,
+                "tws",
+                format!("unknown IBKR order action {other:?}"),
+            )),
+        }
+    }
+
+    pub fn to_side(self) -> Side {
+        match self {
+            OrderAction::Buy => Side::Buy,
+            OrderAction::Sell => Side::Sell,
+        }
+    }
+}
+
+/// Unified typed outbound TWS API request forms (reads, subscriptions, `whatIf` margin previews,
+/// and order create/cancel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    StartApi {
+        client_id: i32,
+        optional_capabilities: String,
+    },
+    ReqMarketDataType {
+        market_data_type: MarketDataType,
+    },
+    /// Always encodes `regulatorySnapshot = false` (non-chargeable read).
+    ReqMktData {
+        req_id: i32,
+        contract: ContractSpec,
+        generic_tick_list: String,
+        snapshot: bool,
+    },
+    CancelMktData {
+        req_id: i32,
+    },
+    ReqMktDepth {
+        req_id: i32,
+        contract: ContractSpec,
+        num_rows: i32,
+        is_smart_depth: bool,
+    },
+    CancelMktDepth {
+        req_id: i32,
+        is_smart_depth: bool,
+    },
+    ReqContractData {
+        req_id: i32,
+        contract: ContractSpec,
+    },
+    CancelContractData {
+        req_id: i32,
+    },
+    ReqSecDefOptParams {
+        req_id: i32,
+        underlying_symbol: String,
+        fut_fop_exchange: String,
+        underlying_sec_type: String,
+        underlying_con_id: i32,
+    },
+    ReqCurrentTime,
+    ReqCurrentTimeInMillis,
+    ReqPositions,
+    CancelPositions,
+    ReqAccountSummary {
+        req_id: i32,
+        group: String,
+        tags: String,
+    },
+    CancelAccountSummary {
+        req_id: i32,
+    },
+    ReqAccountData {
+        subscribe: bool,
+        acct_code: String,
+    },
+    ReqExecutions {
+        req_id: i32,
+        acct_code: Option<String>,
+        symbol: Option<String>,
+        sec_type: Option<String>,
+        exchange: Option<String>,
+        last_n_days: Option<i32>,
+    },
+    ReqConfig {
+        req_id: i32,
+    },
+    ReqOpenOrders,
+    ReqAllOpenOrders,
+    ReqCompletedOrders {
+        api_only: bool,
+    },
+    PlaceOrder {
+        order_id: i32,
+        contract: ContractSpec,
+        action: OrderAction,
+        order_type: String,
+        total_quantity_decimal: String,
+        limit_price_decimal: Option<String>,
+        tif: String,
+        account: Option<String>,
+        what_if: bool,
+    },
+    CancelOrder {
+        order_id: i32,
+    },
+}
+
+/// Decoded IBKR TWS v228 control/session message info used by the live TWS worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwsControl {
     NextValidId(u64),
@@ -39,13 +292,1771 @@ pub enum TwsControl {
     DataMessage(u32),
 }
 
-fn proto_utf8(channel: &str, bytes: &[u8]) -> Result<String, DecodeError> {
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|err| DecodeError::new(ORIGIN, channel, format!("invalid UTF-8 in TWS field: {err}")))
+/// Decoded TWS handshake server reply (`<server_version>\0<connection_time>\0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeReply {
+    pub server_version: u32,
+    pub connection_time: String,
 }
 
-/// Inspect the 4-byte message ID and control fields of a TWS v228 frame.
+/// Decoded `Order` sub-message from `OpenOrder` / `CompletedOrder` (`Order.proto`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrderMsg {
+    pub client_id: Option<i32>,
+    pub order_id: Option<i32>,
+    pub perm_id: Option<i64>,
+    pub action: Option<String>,
+    pub total_quantity: Option<String>,
+    pub order_type: Option<String>,
+    pub limit_price: Option<String>,
+    pub tif: Option<String>,
+    pub account: Option<String>,
+    pub order_ref: Option<String>,
+    pub what_if: bool,
+}
+
+/// Decoded `OrderState` sub-message from `OpenOrder` / `CompletedOrder` (`OrderState.proto`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrderStateMsg {
+    pub status: Option<String>,
+    pub init_margin_before: Option<String>,
+    pub maint_margin_before: Option<String>,
+    pub equity_with_loan_before: Option<String>,
+    pub init_margin_change: Option<String>,
+    pub maint_margin_change: Option<String>,
+    pub equity_with_loan_change: Option<String>,
+    pub init_margin_after: Option<String>,
+    pub maint_margin_after: Option<String>,
+    pub equity_with_loan_after: Option<String>,
+    pub commission_and_fees: Option<String>,
+    pub commission_currency: Option<String>,
+    pub completed_status: Option<String>,
+}
+
+/// Decoded `OpenOrder` / `CompletedOrder` composite message (`OpenOrder.proto`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenOrderMsg {
+    pub order_id: Option<i32>,
+    pub contract: ContractSpec,
+    pub order: OrderMsg,
+    pub order_state: OrderStateMsg,
+    pub is_completed: bool,
+}
+
+/// Decoded `ExecutionDetails` message (`ExecutionDetails.proto`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionDetailsMsg {
+    pub req_id: Option<i32>,
+    pub contract: ContractSpec,
+    pub order_id: Option<i32>,
+    pub exec_id: Option<String>,
+    pub time: Option<String>,
+    pub account: Option<String>,
+    pub exec_exchange: Option<String>,
+    pub side: Option<String>,
+    pub shares: Option<String>,
+    pub price: Option<String>,
+    pub perm_id: Option<i64>,
+    pub client_id: Option<i32>,
+    pub cum_qty: Option<String>,
+    pub avg_price: Option<String>,
+    pub order_ref: Option<String>,
+    pub last_liquidity: Option<i32>,
+}
+
+/// Full typed inbound TWS message decoded from either `v226..228` protobuf or `v100..187` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwsMessage {
+    ManagedAccounts {
+        accounts: Vec<String>,
+    },
+    NextValidId {
+        order_id: i32,
+    },
+    ErrorMessage {
+        id: Option<i32>,
+        error_time: Option<i64>,
+        error_code: Option<i32>,
+        error_msg: Option<String>,
+    },
+    TickPrice {
+        req_id: i32,
+        tick_type: i32,
+        price: Option<String>,
+    },
+    TickSize {
+        req_id: i32,
+        tick_type: i32,
+        size: Option<String>,
+    },
+    TickString {
+        req_id: i32,
+        tick_type: i32,
+        value: Option<String>,
+    },
+    TickGeneric {
+        req_id: i32,
+        tick_type: i32,
+        value: Option<String>,
+    },
+    TickSnapshotEnd {
+        req_id: i32,
+    },
+    MarketDataType {
+        req_id: i32,
+        market_data_type: MarketDataType,
+    },
+    MarketDepth {
+        req_id: i32,
+        is_l2: bool,
+        position: Option<i32>,
+        operation: Option<i32>,
+        side: Option<i32>,
+        price: Option<String>,
+        size: Option<String>,
+    },
+    OrderStatus {
+        order_id: Option<i32>,
+        status: Option<String>,
+        filled: Option<String>,
+        remaining: Option<String>,
+        avg_fill_price: Option<String>,
+        perm_id: Option<i64>,
+    },
+    OpenOrder(Box<OpenOrderMsg>),
+    AccountValue {
+        key: Option<String>,
+        value: Option<String>,
+        currency: Option<String>,
+        account: Option<String>,
+    },
+    PortfolioValue {
+        account: Option<String>,
+        contract: ContractSpec,
+    },
+    AccountUpdateTime {
+        timestamp: Option<String>,
+    },
+    AccountDataEnd {
+        account_name: Option<String>,
+    },
+    ContractData {
+        req_id: i32,
+        contract: ContractSpec,
+        min_tick: Option<String>,
+    },
+    ContractDataEnd {
+        req_id: i32,
+    },
+    ExecutionDetails(Box<ExecutionDetailsMsg>),
+    ExecutionDetailsEnd {
+        req_id: i32,
+    },
+    CommissionReport {
+        exec_id: Option<String>,
+        commission_and_fees: Option<String>,
+        currency: Option<String>,
+        realized_pnl: Option<String>,
+    },
+    Position {
+        account: Option<String>,
+        contract: ContractSpec,
+        position: Option<String>,
+        avg_cost: Option<String>,
+    },
+    PositionEnd,
+    OpenOrdersEnd,
+    CompletedOrdersEnd,
+    AccountSummary {
+        req_id: i32,
+        account: Option<String>,
+        tag: Option<String>,
+        value: Option<String>,
+        currency: Option<String>,
+    },
+    AccountSummaryEnd {
+        req_id: i32,
+    },
+    SecDefOptParameter {
+        req_id: i32,
+        underlying_con_id: Option<i32>,
+    },
+    SecDefOptParameterEnd {
+        req_id: i32,
+    },
+    CurrentTime {
+        current_time: Option<i64>,
+    },
+    CurrentTimeInMillis {
+        current_time_in_millis: Option<i64>,
+    },
+    ConfigResponse {
+        req_id: i32,
+        read_only_api: Option<bool>,
+    },
+    OtherDocumented {
+        canonical_id: u32,
+    },
+}
+
+/// Encode the TWS client opening handshake `b"API\0" + u32_be(len) + version_string`.
+pub fn encode_handshake(
+    min_version: u32,
+    max_version: u32,
+    pace_api: bool,
+) -> Result<Vec<u8>, DecodeError> {
+    if min_version == 0 || min_version > max_version {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("invalid TWS version range {min_version}..{max_version}"),
+        ));
+    }
+    let ver = if pace_api {
+        format!("v{min_version}..{max_version} +PACEAPI")
+    } else {
+        format!("v{min_version}..{max_version}")
+    };
+    let len = u32::try_from(ver.len())
+        .map_err(|_| DecodeError::new(ORIGIN, "tws", "handshake version length overflow"))?;
+    let mut out = Vec::with_capacity(8 + ver.len());
+    out.extend_from_slice(b"API\0");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(ver.as_bytes());
+    Ok(out)
+}
+
+/// Decode a TWS server handshake reply `<server_version>\0<connection_time>\0`.
+pub fn decode_handshake(payload: &[u8]) -> Result<HandshakeReply, DecodeError> {
+    let fields = split_nul_fields(payload)?;
+    if fields.len() != 2 {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("handshake reply expected 2 NUL fields, got {}", fields.len()),
+        ));
+    }
+    let server_version = fields[0].parse::<u32>().map_err(|_| {
+        DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("invalid handshake serverVersion {:?}", fields[0]),
+        )
+    })?;
+    Ok(HandshakeReply {
+        server_version,
+        connection_time: fields[1].to_owned(),
+    })
+}
+
+fn validate_contract_target(c: &ContractSpec) -> Result<(), DecodeError> {
+    let has_id = c.con_id.is_some();
+    let has_sym = c.symbol.as_deref().is_some_and(|s| !s.is_empty());
+    let has_local = c.local_symbol.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_id && !has_sym && !has_local {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            "TWS rejects empty-symbol queries (Error 321); set con_id, symbol, or local_symbol",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_decimal_str(raw: &str, field: &str) -> Result<(), DecodeError> {
+    if read_decimal(raw.as_bytes(), Exponents::UpTo { greatest: 64 }).is_none() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("invalid decimal {raw:?} in {field}"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_wire_double(raw: &str, field: &str) -> Result<f64, DecodeError> {
+    validate_decimal_str(raw, field)?;
+    let parsed = raw.parse::<f64>().map_err(|_| {
+        DecodeError::new(ORIGIN, "tws", format!("invalid finite decimal {raw:?} in {field}"))
+    })?;
+    if !parsed.is_finite() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("non-finite double in {field}"),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn f64_to_exact_decimal_string(v: f64, field: &str) -> Result<String, DecodeError> {
+    if !v.is_finite() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("non-finite wire double in {field}"),
+        ));
+    }
+    if v == 0.0 {
+        return Ok("0".to_owned());
+    }
+    Ok(format!("{v}"))
+}
+
+fn encode_contract_proto(c: &ContractSpec) -> Result<Vec<u8>, DecodeError> {
+    let mut buf = Vec::new();
+    if let Some(id) = c.con_id {
+        pb_put_int32(&mut buf, 1, id);
+    }
+    if let Some(ref s) = c.symbol {
+        pb_put_str(&mut buf, 2, s);
+    }
+    if let Some(ref s) = c.sec_type {
+        pb_put_str(&mut buf, 3, s);
+    }
+    if let Some(ref s) = c.last_trade_date_or_contract_month {
+        pb_put_str(&mut buf, 4, s);
+    }
+    if let Some(ref strike_s) = c.strike {
+        pb_put_double(&mut buf, 5, parse_wire_double(strike_s, "contract.strike")?);
+    }
+    if let Some(ref s) = c.right {
+        pb_put_str(&mut buf, 6, s);
+    }
+    if let Some(ref mult_s) = c.multiplier {
+        pb_put_double(
+            &mut buf,
+            7,
+            parse_wire_double(mult_s, "contract.multiplier")?,
+        );
+    }
+    if let Some(ref s) = c.exchange {
+        pb_put_str(&mut buf, 8, s);
+    }
+    if let Some(ref s) = c.primary_exch {
+        pb_put_str(&mut buf, 9, s);
+    }
+    if let Some(ref s) = c.currency {
+        pb_put_str(&mut buf, 10, s);
+    }
+    if let Some(ref s) = c.local_symbol {
+        pb_put_str(&mut buf, 11, s);
+    }
+    if let Some(ref s) = c.trading_class {
+        pb_put_str(&mut buf, 12, s);
+    }
+    if c.include_expired {
+        pb_put_bool(&mut buf, 18, true);
+    }
+    Ok(buf)
+}
+
+impl Request {
+    /// Closed normalized operation kind derived directly from the request constructor.
+    pub fn operation_kind(&self) -> OperationKind {
+        match self {
+            Request::StartApi { .. }
+            | Request::ReqMarketDataType { .. }
+            | Request::ReqMktData { .. }
+            | Request::CancelMktData { .. }
+            | Request::ReqMktDepth { .. }
+            | Request::CancelMktDepth { .. }
+            | Request::ReqContractData { .. }
+            | Request::CancelContractData { .. }
+            | Request::ReqSecDefOptParams { .. }
+            | Request::ReqCurrentTime
+            | Request::ReqCurrentTimeInMillis
+            | Request::ReqPositions
+            | Request::CancelPositions
+            | Request::ReqAccountSummary { .. }
+            | Request::CancelAccountSummary { .. }
+            | Request::ReqAccountData { .. }
+            | Request::ReqExecutions { .. }
+            | Request::ReqConfig { .. }
+            | Request::ReqOpenOrders
+            | Request::ReqAllOpenOrders
+            | Request::ReqCompletedOrders { .. } => OperationKind::Read,
+            Request::PlaceOrder { what_if: true, .. } => OperationKind::PreviewMargin,
+            Request::PlaceOrder { what_if: false, .. } => OperationKind::CreateOrder,
+            Request::CancelOrder { .. } => OperationKind::CancelOrder,
+        }
+    }
+
+    /// Encode as a `v226..228` TWS message payload `[u32_be (canonical_id + 200)][protobuf_bytes]`.
+    pub fn to_v228_payload(&self) -> Result<Vec<u8>, DecodeError> {
+        let mut body = Vec::new();
+        let canonical_id: u32 = match self {
+            Request::StartApi {
+                client_id,
+                optional_capabilities,
+            } => {
+                pb_put_int32(&mut body, 1, *client_id);
+                if !optional_capabilities.is_empty() {
+                    pb_put_str(&mut body, 2, optional_capabilities);
+                }
+                71
+            }
+            Request::ReqMarketDataType { market_data_type } => {
+                pb_put_int32(&mut body, 1, market_data_type.as_i32());
+                59
+            }
+            Request::ReqMktData {
+                req_id,
+                contract,
+                generic_tick_list,
+                snapshot,
+            } => {
+                validate_contract_target(contract)?;
+                pb_put_int32(&mut body, 1, *req_id);
+                let cbytes = encode_contract_proto(contract)?;
+                pb_put_bytes(&mut body, 2, &cbytes);
+                if !generic_tick_list.is_empty() {
+                    pb_put_str(&mut body, 3, generic_tick_list);
+                }
+                if *snapshot {
+                    pb_put_bool(&mut body, 4, true);
+                }
+                // Field 5 (`regulatorySnapshot`) intentionally omitted/false (non-chargeable).
+                1
+            }
+            Request::CancelMktData { req_id } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                2
+            }
+            Request::ReqMktDepth {
+                req_id,
+                contract,
+                num_rows,
+                is_smart_depth,
+            } => {
+                validate_contract_target(contract)?;
+                if *num_rows <= 0 {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        "tws",
+                        format!("num_rows must be > 0, got {num_rows}"),
+                    ));
+                }
+                pb_put_int32(&mut body, 1, *req_id);
+                let cbytes = encode_contract_proto(contract)?;
+                pb_put_bytes(&mut body, 2, &cbytes);
+                pb_put_int32(&mut body, 3, *num_rows);
+                if *is_smart_depth {
+                    pb_put_bool(&mut body, 4, true);
+                }
+                10
+            }
+            Request::CancelMktDepth {
+                req_id,
+                is_smart_depth,
+            } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                if *is_smart_depth {
+                    pb_put_bool(&mut body, 2, true);
+                }
+                11
+            }
+            Request::ReqContractData { req_id, contract } => {
+                validate_contract_target(contract)?;
+                pb_put_int32(&mut body, 1, *req_id);
+                let cbytes = encode_contract_proto(contract)?;
+                pb_put_bytes(&mut body, 2, &cbytes);
+                9
+            }
+            Request::CancelContractData { req_id } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                106
+            }
+            Request::ReqSecDefOptParams {
+                req_id,
+                underlying_symbol,
+                fut_fop_exchange,
+                underlying_sec_type,
+                underlying_con_id,
+            } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                pb_put_str(&mut body, 2, underlying_symbol);
+                if !fut_fop_exchange.is_empty() {
+                    pb_put_str(&mut body, 3, fut_fop_exchange);
+                }
+                pb_put_str(&mut body, 4, underlying_sec_type);
+                pb_put_int32(&mut body, 5, *underlying_con_id);
+                78
+            }
+            Request::ReqCurrentTime => 49,
+            Request::ReqCurrentTimeInMillis => 105,
+            Request::ReqPositions => 61,
+            Request::CancelPositions => 64,
+            Request::ReqAccountSummary {
+                req_id,
+                group,
+                tags,
+            } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                pb_put_str(&mut body, 2, group);
+                pb_put_str(&mut body, 3, tags);
+                62
+            }
+            Request::CancelAccountSummary { req_id } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                63
+            }
+            Request::ReqAccountData {
+                subscribe,
+                acct_code,
+            } => {
+                pb_put_bool(&mut body, 1, *subscribe);
+                if !acct_code.is_empty() {
+                    pb_put_str(&mut body, 2, acct_code);
+                }
+                6
+            }
+            Request::ReqExecutions {
+                req_id,
+                acct_code,
+                symbol,
+                sec_type,
+                exchange,
+                last_n_days,
+            } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                let mut filt = Vec::new();
+                if let Some(ref a) = acct_code {
+                    pb_put_str(&mut filt, 2, a);
+                }
+                if let Some(ref s) = symbol {
+                    pb_put_str(&mut filt, 4, s);
+                }
+                if let Some(ref t) = sec_type {
+                    pb_put_str(&mut filt, 5, t);
+                }
+                if let Some(ref e) = exchange {
+                    pb_put_str(&mut filt, 6, e);
+                }
+                if let Some(days) = last_n_days {
+                    if !(1..=7).contains(days) {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            "tws",
+                            "IBKR ReqExecutions lastNDays must be in 1..=7",
+                        ));
+                    }
+                    pb_put_int32(&mut filt, 8, *days);
+                }
+                if !filt.is_empty() {
+                    pb_put_bytes(&mut body, 2, &filt);
+                }
+                7
+            }
+            Request::ReqConfig { req_id } => {
+                pb_put_int32(&mut body, 1, *req_id);
+                108
+            }
+            Request::ReqOpenOrders => 5,
+            Request::ReqAllOpenOrders => 16,
+            Request::ReqCompletedOrders { api_only } => {
+                pb_put_bool(&mut body, 1, *api_only);
+                99
+            }
+            Request::PlaceOrder {
+                order_id,
+                contract,
+                action,
+                order_type,
+                total_quantity_decimal,
+                limit_price_decimal,
+                tif,
+                account,
+                what_if,
+            } => {
+                validate_contract_target(contract)?;
+                if order_type.is_empty() || tif.is_empty() {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        "tws",
+                        "PlaceOrder order_type and tif must be non-empty",
+                    ));
+                }
+                validate_decimal_str(total_quantity_decimal, "total_quantity_decimal")?;
+                let mut ord = Vec::new();
+                pb_put_int32(&mut ord, 2, *order_id);
+                pb_put_str(&mut ord, 5, action.as_str());
+                pb_put_str(&mut ord, 6, total_quantity_decimal);
+                pb_put_str(&mut ord, 8, order_type);
+                if let Some(ref lmt) = limit_price_decimal {
+                    pb_put_double(&mut ord, 9, parse_wire_double(lmt, "limit_price_decimal")?);
+                }
+                pb_put_str(&mut ord, 11, tif);
+                if let Some(ref acct) = account {
+                    if !acct.is_empty() {
+                        pb_put_str(&mut ord, 12, acct);
+                    }
+                }
+                if *what_if {
+                    pb_put_bool(&mut ord, 65, true);
+                }
+                // Per official `Order.proto` line 133: `transmit` (field 66) must be explicitly
+                // `true` in protobuf framing so TWS processes both `whatIf` checks and live orders.
+                pb_put_bool(&mut ord, 66, true);
+                let cbytes = encode_contract_proto(contract)?;
+                pb_put_int32(&mut body, 1, *order_id);
+                pb_put_bytes(&mut body, 2, &cbytes);
+                pb_put_bytes(&mut body, 3, &ord);
+                3
+            }
+            Request::CancelOrder { order_id } => {
+                pb_put_int32(&mut body, 1, *order_id);
+                4
+            }
+        };
+
+        let wire_id = canonical_id + PROTOBUF_MSG_ID_OFFSET;
+        let mut payload = Vec::with_capacity(4 + body.len());
+        payload.extend_from_slice(&wire_id.to_be_bytes());
+        payload.extend_from_slice(&body);
+        Ok(payload)
+    }
+}
+
+/// Exact inverse decoder of outbound `v226..228` TWS protobuf request frames.
+pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
+    if payload.len() < 4 {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws/sent",
+            "sent TWS frame shorter than 4 bytes",
+        ));
+    }
+    let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let Some(canonical_id) = wire_id.checked_sub(PROTOBUF_MSG_ID_OFFSET) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws/sent",
+            format!("sent wire_id {wire_id} <= {PROTOBUF_MSG_ID_OFFSET}"),
+        ));
+    };
+    let body = &payload[4..];
+    match canonical_id {
+        71 => {
+            let mut client_id = 0i32;
+            let mut optional_capabilities = String::new();
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => client_id = pb_as_i32(v, "StartApi.clientId")?,
+                    2 => {
+                        optional_capabilities =
+                            pb_as_str(v, "StartApi.optionalCapabilities")?.to_owned()
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Request::StartApi {
+                client_id,
+                optional_capabilities,
+            })
+        }
+        59 => {
+            let mut mdt = 1i32;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    mdt = pb_as_i32(v, "MarketDataTypeRequest.marketDataType")?;
+                }
+            }
+            Ok(Request::ReqMarketDataType {
+                market_data_type: MarketDataType::from_i32(mdt)?,
+            })
+        }
+        61 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(Request::ReqPositions)
+        }
+        64 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(Request::CancelPositions)
+        }
+        62 => {
+            let mut req_id = 0i32;
+            let mut group = String::new();
+            let mut tags = String::new();
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "AccountSummaryRequest.reqId")?,
+                    2 => group = pb_as_str(v, "AccountSummaryRequest.group")?.to_owned(),
+                    3 => tags = pb_as_str(v, "AccountSummaryRequest.tags")?.to_owned(),
+                    _ => {}
+                }
+            }
+            Ok(Request::ReqAccountSummary {
+                req_id,
+                group,
+                tags,
+            })
+        }
+        63 => {
+            let mut req_id = 0i32;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = pb_as_i32(v, "CancelAccountSummary.reqId")?;
+                }
+            }
+            Ok(Request::CancelAccountSummary { req_id })
+        }
+        7 => {
+            let mut req_id = 0i32;
+            let mut acct_code = None;
+            let mut symbol = None;
+            let mut sec_type = None;
+            let mut exchange = None;
+            let mut last_n_days = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "ExecutionRequest.reqId")?,
+                    2 => {
+                        let raw = pb_as_bytes(v, "ExecutionRequest.executionFilter")?;
+                        for (ff, fv) in parse_proto_fields(raw)? {
+                            match ff {
+                                2 => acct_code = Some(pb_as_str(fv, "ExecutionFilter.acctCode")?.to_owned()),
+                                4 => symbol = Some(pb_as_str(fv, "ExecutionFilter.symbol")?.to_owned()),
+                                5 => sec_type = Some(pb_as_str(fv, "ExecutionFilter.secType")?.to_owned()),
+                                6 => exchange = Some(pb_as_str(fv, "ExecutionFilter.exchange")?.to_owned()),
+                                8 => last_n_days = Some(pb_as_i32(fv, "ExecutionFilter.lastNDays")?),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Request::ReqExecutions {
+                req_id,
+                acct_code,
+                symbol,
+                sec_type,
+                exchange,
+                last_n_days,
+            })
+        }
+        5 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(Request::ReqOpenOrders)
+        }
+        16 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(Request::ReqAllOpenOrders)
+        }
+        99 => {
+            let mut api_only = false;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    api_only = pb_as_bool(v, "CompletedOrdersRequest.apiOnly")?;
+                }
+            }
+            Ok(Request::ReqCompletedOrders { api_only })
+        }
+        3 => {
+            let mut order_id = 0i32;
+            let mut contract = ContractSpec::default();
+            let mut order = OrderMsg::default();
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => order_id = pb_as_i32(v, "PlaceOrderRequest.orderId")?,
+                    2 => contract = decode_contract_proto(pb_as_bytes(v, "PlaceOrderRequest.contract")?)?,
+                    3 => order = decode_order_proto(pb_as_bytes(v, "PlaceOrderRequest.order")?)?,
+                    _ => {}
+                }
+            }
+            let action_str = order.action.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, "tws/sent", "PlaceOrder missing Order.action")
+            })?;
+            let action = OrderAction::from_str_strict(action_str)?;
+            let order_type = order.order_type.ok_or_else(|| {
+                DecodeError::new(ORIGIN, "tws/sent", "PlaceOrder missing Order.orderType")
+            })?;
+            let total_quantity_decimal = order.total_quantity.ok_or_else(|| {
+                DecodeError::new(ORIGIN, "tws/sent", "PlaceOrder missing Order.totalQuantity")
+            })?;
+            let tif = order.tif.ok_or_else(|| {
+                DecodeError::new(ORIGIN, "tws/sent", "PlaceOrder missing Order.tif")
+            })?;
+            Ok(Request::PlaceOrder {
+                order_id,
+                contract,
+                action,
+                order_type,
+                total_quantity_decimal,
+                limit_price_decimal: order.limit_price,
+                tif,
+                account: order.account,
+                what_if: order.what_if,
+            })
+        }
+        4 => {
+            let mut order_id = 0i32;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    order_id = pb_as_i32(v, "CancelOrderRequest.orderId")?;
+                }
+            }
+            Ok(Request::CancelOrder { order_id })
+        }
+        other => Err(DecodeError::new(
+            ORIGIN,
+            "tws/sent",
+            format!("unhandled sent TWS canonical msg_id {other}"),
+        )),
+    }
+}
+
+/// Encode a TWS v228 `ReqAccountSummary` (msg_id = 62 + 200 = 262) protobuf frame requesting
+/// AvailableFunds, NetLiquidation, and TotalCashValue.
+pub fn encode_req_account_summary(req_id: u32) -> Vec<u8> {
+    let rid = i32::try_from(req_id).expect("req_id fits i32");
+    Request::ReqAccountSummary {
+        req_id: rid,
+        group: "All".to_owned(),
+        tags: "AvailableFunds,NetLiquidation,TotalCashValue".to_owned(),
+    }
+    .to_v228_payload()
+    .expect("valid ReqAccountSummary")
+}
+
+/// Encode a TWS v228 `CancelAccountSummary` (msg_id = 63 + 200 = 263) protobuf frame.
+pub fn encode_cancel_account_summary(req_id: u32) -> Vec<u8> {
+    let rid = i32::try_from(req_id).expect("req_id fits i32");
+    Request::CancelAccountSummary { req_id: rid }
+        .to_v228_payload()
+        .expect("valid CancelAccountSummary")
+}
+
+/// Encode a TWS v228 `ReqPositions` (msg_id = 61 + 200 = 261) frame.
+pub fn encode_req_positions() -> Vec<u8> {
+    Request::ReqPositions
+        .to_v228_payload()
+        .expect("valid ReqPositions")
+}
+
+fn is_documented_canonical_id(id: u32) -> bool {
+    matches!(
+        id,
+        1..=21 | 45..=46 | 49..=50 | 52..=55 | 57..=59 | 61..=68 | 71..=111
+    )
+}
+
+fn decode_contract_proto(raw: &[u8]) -> Result<ContractSpec, DecodeError> {
+    let mut c = ContractSpec::default();
+    for (f, v) in parse_proto_fields(raw)? {
+        match f {
+            1 => c.con_id = Some(pb_as_i32(v, "Contract.conId")?),
+            2 => c.symbol = Some(pb_as_str(v, "Contract.symbol")?.to_owned()),
+            3 => c.sec_type = Some(pb_as_str(v, "Contract.secType")?.to_owned()),
+            4 => {
+                c.last_trade_date_or_contract_month =
+                    Some(pb_as_str(v, "Contract.lastTradeDateOrContractMonth")?.to_owned())
+            }
+            5 => {
+                let d = pb_as_f64(v, "Contract.strike")?;
+                c.strike = Some(f64_to_exact_decimal_string(d, "Contract.strike")?);
+            }
+            6 => c.right = Some(pb_as_str(v, "Contract.right")?.to_owned()),
+            7 => match v {
+                ProtoVal::Fixed64(bits) => {
+                    let d = f64::from_bits(bits);
+                    c.multiplier = Some(f64_to_exact_decimal_string(d, "Contract.multiplier")?);
+                }
+                ProtoVal::Bytes(b) => {
+                    c.multiplier = Some(proto_utf8("tws", b)?);
+                }
+                ProtoVal::Varint(_) | ProtoVal::Fixed32 => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        "tws",
+                        "Contract.multiplier unexpected wire type",
+                    ));
+                }
+            },
+            8 => c.exchange = Some(pb_as_str(v, "Contract.exchange")?.to_owned()),
+            9 => c.primary_exch = Some(pb_as_str(v, "Contract.primaryExch")?.to_owned()),
+            10 => c.currency = Some(pb_as_str(v, "Contract.currency")?.to_owned()),
+            11 => c.local_symbol = Some(pb_as_str(v, "Contract.localSymbol")?.to_owned()),
+            12 => c.trading_class = Some(pb_as_str(v, "Contract.tradingClass")?.to_owned()),
+            18 => c.include_expired = pb_as_bool(v, "Contract.includeExpired")?,
+            _ => {}
+        }
+    }
+    Ok(c)
+}
+
+fn decode_order_proto(raw: &[u8]) -> Result<OrderMsg, DecodeError> {
+    let mut o = OrderMsg::default();
+    for (f, v) in parse_proto_fields(raw)? {
+        match f {
+            1 => o.client_id = Some(pb_as_i32(v, "Order.clientId")?),
+            2 => o.order_id = Some(pb_as_i32(v, "Order.orderId")?),
+            3 => o.perm_id = Some(pb_as_i64(v, "Order.permId")?),
+            5 => o.action = Some(pb_as_str(v, "Order.action")?.to_owned()),
+            6 => o.total_quantity = Some(pb_as_str(v, "Order.totalQuantity")?.to_owned()),
+            8 => o.order_type = Some(pb_as_str(v, "Order.orderType")?.to_owned()),
+            9 => {
+                let d = pb_as_f64(v, "Order.lmtPrice")?;
+                o.limit_price = Some(f64_to_exact_decimal_string(d, "Order.lmtPrice")?);
+            }
+            11 => o.tif = Some(pb_as_str(v, "Order.tif")?.to_owned()),
+            12 => o.account = Some(pb_as_str(v, "Order.account")?.to_owned()),
+            28 => o.order_ref = Some(pb_as_str(v, "Order.orderRef")?.to_owned()),
+            65 => o.what_if = pb_as_bool(v, "Order.whatIf")?,
+            _ => {}
+        }
+    }
+    Ok(o)
+}
+
+fn decode_order_state_proto(raw: &[u8]) -> Result<OrderStateMsg, DecodeError> {
+    let mut s = OrderStateMsg::default();
+    for (f, v) in parse_proto_fields(raw)? {
+        match f {
+            1 => s.status = Some(pb_as_str(v, "OrderState.status")?.to_owned()),
+            2 => {
+                s.init_margin_before = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.initMarginBefore")?,
+                    "OrderState.initMarginBefore",
+                )?)
+            }
+            3 => {
+                s.maint_margin_before = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.maintMarginBefore")?,
+                    "OrderState.maintMarginBefore",
+                )?)
+            }
+            4 => {
+                s.equity_with_loan_before = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.equityWithLoanBefore")?,
+                    "OrderState.equityWithLoanBefore",
+                )?)
+            }
+            5 => {
+                s.init_margin_change = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.initMarginChange")?,
+                    "OrderState.initMarginChange",
+                )?)
+            }
+            6 => {
+                s.maint_margin_change = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.maintMarginChange")?,
+                    "OrderState.maintMarginChange",
+                )?)
+            }
+            7 => {
+                s.equity_with_loan_change = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.equityWithLoanChange")?,
+                    "OrderState.equityWithLoanChange",
+                )?)
+            }
+            8 => {
+                s.init_margin_after = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.initMarginAfter")?,
+                    "OrderState.initMarginAfter",
+                )?)
+            }
+            9 => {
+                s.maint_margin_after = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.maintMarginAfter")?,
+                    "OrderState.maintMarginAfter",
+                )?)
+            }
+            10 => {
+                s.equity_with_loan_after = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.equityWithLoanAfter")?,
+                    "OrderState.equityWithLoanAfter",
+                )?)
+            }
+            11 => {
+                s.commission_and_fees = Some(f64_to_exact_decimal_string(
+                    pb_as_f64(v, "OrderState.commissionAndFees")?,
+                    "OrderState.commissionAndFees",
+                )?)
+            }
+            14 => {
+                s.commission_currency =
+                    Some(pb_as_str(v, "OrderState.commissionAndFeesCurrency")?.to_owned())
+            }
+            30 => {
+                s.completed_status = Some(pb_as_str(v, "OrderState.completedStatus")?.to_owned())
+            }
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+/// Strictly decode one `v226..228` TWS protobuf inbound payload (`[u32_be wire_msg_id][protobuf]`).
+pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
+    if payload.len() < 4 {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            "TWS v228 frame shorter than 4-byte wire message ID",
+        ));
+    }
+    let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let Some(canonical_id) = wire_id.checked_sub(PROTOBUF_MSG_ID_OFFSET) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("expected wire_msg_id > {PROTOBUF_MSG_ID_OFFSET}, got {wire_id}"),
+        ));
+    };
+    if canonical_id == 0 {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            "invalid canonical_id 0 in TWS v228 frame",
+        ));
+    }
+    let body = &payload[4..];
+    match canonical_id {
+        15 => {
+            let mut accounts = Vec::new();
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    for acct in pb_as_str(v, "ManagedAccounts.accountsList")?.split(',') {
+                        let t = acct.trim();
+                        if !t.is_empty() {
+                            accounts.push(t.to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(TwsMessage::ManagedAccounts { accounts })
+        }
+        9 => {
+            let mut order_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    order_id = Some(pb_as_i32(v, "NextValidId.orderId")?);
+                }
+            }
+            Ok(TwsMessage::NextValidId {
+                order_id: order_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "NextValidId missing orderId")
+                })?,
+            })
+        }
+        4 => {
+            let mut id = None;
+            let mut error_time = None;
+            let mut error_code = None;
+            let mut error_msg = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => id = Some(pb_as_i32(v, "ErrorMessage.id")?),
+                    2 => error_time = Some(pb_as_i64(v, "ErrorMessage.errorTime")?),
+                    3 => error_code = Some(pb_as_i32(v, "ErrorMessage.errorCode")?),
+                    4 => error_msg = Some(pb_as_str(v, "ErrorMessage.errorMsg")?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::ErrorMessage {
+                id,
+                error_time,
+                error_code,
+                error_msg,
+            })
+        }
+        1 => {
+            let mut req_id = None;
+            let mut tick_type = None;
+            let mut price = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "TickPrice.reqId")?),
+                    2 => tick_type = Some(pb_as_i32(v, "TickPrice.tickType")?),
+                    3 => {
+                        let d = pb_as_f64(v, "TickPrice.price")?;
+                        price = Some(f64_to_exact_decimal_string(d, "TickPrice.price")?);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::TickPrice {
+                req_id: req_id
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickPrice missing reqId"))?,
+                tick_type: tick_type.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "TickPrice missing tickType")
+                })?,
+                price,
+            })
+        }
+        2 => {
+            let mut req_id = None;
+            let mut tick_type = None;
+            let mut size = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "TickSize.reqId")?),
+                    2 => tick_type = Some(pb_as_i32(v, "TickSize.tickType")?),
+                    3 => size = Some(pb_as_str(v, "TickSize.size")?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::TickSize {
+                req_id: req_id
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickSize missing reqId"))?,
+                tick_type: tick_type
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickSize missing tickType"))?,
+                size,
+            })
+        }
+        45 => {
+            let mut req_id = None;
+            let mut tick_type = None;
+            let mut value = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "TickGeneric.reqId")?),
+                    2 => tick_type = Some(pb_as_i32(v, "TickGeneric.tickType")?),
+                    3 => {
+                        let d = pb_as_f64(v, "TickGeneric.value")?;
+                        value = Some(f64_to_exact_decimal_string(d, "TickGeneric.value")?);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::TickGeneric {
+                req_id: req_id
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickGeneric missing reqId"))?,
+                tick_type: tick_type.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "TickGeneric missing tickType")
+                })?,
+                value,
+            })
+        }
+        46 => {
+            let mut req_id = None;
+            let mut tick_type = None;
+            let mut value = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "TickString.reqId")?),
+                    2 => tick_type = Some(pb_as_i32(v, "TickString.tickType")?),
+                    3 => value = Some(pb_as_str(v, "TickString.value")?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::TickString {
+                req_id: req_id
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickString missing reqId"))?,
+                tick_type: tick_type.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "TickString missing tickType")
+                })?,
+                value,
+            })
+        }
+        57 => {
+            let mut req_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = Some(pb_as_i32(v, "TickSnapshotEnd.reqId")?);
+                }
+            }
+            Ok(TwsMessage::TickSnapshotEnd {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "TickSnapshotEnd missing reqId")
+                })?,
+            })
+        }
+        58 => {
+            let mut req_id = None;
+            let mut mdt = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "MarketDataType.reqId")?),
+                    2 => mdt = Some(pb_as_i32(v, "MarketDataType.marketDataType")?),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::MarketDataType {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "MarketDataType missing reqId")
+                })?,
+                market_data_type: MarketDataType::from_i32(mdt.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "MarketDataType missing marketDataType")
+                })?)?,
+            })
+        }
+        12 | 13 => {
+            let mut req_id = None;
+            let mut position = None;
+            let mut operation = None;
+            let mut side = None;
+            let mut price = None;
+            let mut size = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "MarketDepth.reqId")?),
+                    2 => {
+                        for (df, dv) in parse_proto_fields(pb_as_bytes(v, "MarketDepth.data")?)? {
+                            match df {
+                                1 => position = Some(pb_as_i32(dv, "MarketDepthData.position")?),
+                                2 => operation = Some(pb_as_i32(dv, "MarketDepthData.operation")?),
+                                3 => side = Some(pb_as_i32(dv, "MarketDepthData.side")?),
+                                4 => {
+                                    let d = pb_as_f64(dv, "MarketDepthData.price")?;
+                                    price =
+                                        Some(f64_to_exact_decimal_string(d, "MarketDepthData.price")?);
+                                }
+                                5 => size = Some(pb_as_str(dv, "MarketDepthData.size")?.to_owned()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::MarketDepth {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "MarketDepth missing reqId")
+                })?,
+                is_l2: canonical_id == 13,
+                position,
+                operation,
+                side,
+                price,
+                size,
+            })
+        }
+        3 => {
+            let mut order_id = None;
+            let mut status = None;
+            let mut filled = None;
+            let mut remaining = None;
+            let mut avg_fill_price = None;
+            let mut perm_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => order_id = Some(pb_as_i32(v, "OrderStatus.orderId")?),
+                    2 => status = Some(pb_as_str(v, "OrderStatus.status")?.to_owned()),
+                    3 => filled = Some(pb_as_str(v, "OrderStatus.filled")?.to_owned()),
+                    4 => remaining = Some(pb_as_str(v, "OrderStatus.remaining")?.to_owned()),
+                    5 => {
+                        let d = pb_as_f64(v, "OrderStatus.avgFillPrice")?;
+                        avg_fill_price =
+                            Some(f64_to_exact_decimal_string(d, "OrderStatus.avgFillPrice")?);
+                    }
+                    6 => perm_id = Some(pb_as_i64(v, "OrderStatus.permId")?),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::OrderStatus {
+                order_id,
+                status,
+                filled,
+                remaining,
+                avg_fill_price,
+                perm_id,
+            })
+        }
+        5 | 101 => {
+            let mut order_id = None;
+            let mut contract = ContractSpec::default();
+            let mut order = OrderMsg::default();
+            let mut order_state = OrderStateMsg::default();
+            for (f, v) in parse_proto_fields(body)? {
+                let field = if canonical_id == 101 { f + 1 } else { f };
+                match field {
+                    1 => order_id = Some(pb_as_i32(v, "OpenOrder.orderId")?),
+                    2 => contract = decode_contract_proto(pb_as_bytes(v, "OpenOrder.contract")?)?,
+                    3 => order = decode_order_proto(pb_as_bytes(v, "OpenOrder.order")?)?,
+                    4 => {
+                        order_state =
+                            decode_order_state_proto(pb_as_bytes(v, "OpenOrder.orderState")?)?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::OpenOrder(Box::new(OpenOrderMsg {
+                order_id,
+                contract,
+                order,
+                order_state,
+                is_completed: canonical_id == 101,
+            })))
+        }
+        6 => {
+            let mut key = None;
+            let mut value = None;
+            let mut currency = None;
+            let mut account = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => key = Some(pb_as_str(v, "AccountValue.key")?.to_owned()),
+                    2 => value = Some(pb_as_str(v, "AccountValue.value")?.to_owned()),
+                    3 => currency = Some(pb_as_str(v, "AccountValue.currency")?.to_owned()),
+                    4 => account = Some(pb_as_str(v, "AccountValue.accountName")?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::AccountValue {
+                key,
+                value,
+                currency,
+                account,
+            })
+        }
+        7 => {
+            let mut account = None;
+            let mut contract = ContractSpec::default();
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => contract = decode_contract_proto(pb_as_bytes(v, "PortfolioValue.contract")?)?,
+                    8 => account = Some(pb_as_str(v, "PortfolioValue.accountName")?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::PortfolioValue { account, contract })
+        }
+        8 => {
+            let mut timestamp = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    timestamp = Some(pb_as_str(v, "AccountUpdateTime.timeStamp")?.to_owned());
+                }
+            }
+            Ok(TwsMessage::AccountUpdateTime { timestamp })
+        }
+        10 | 18 => {
+            let mut req_id = None;
+            let mut contract = ContractSpec::default();
+            let mut min_tick = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "ContractData.reqId")?),
+                    2 => contract = decode_contract_proto(pb_as_bytes(v, "ContractData.contract")?)?,
+                    3 => {
+                        for (df, dv) in
+                            parse_proto_fields(pb_as_bytes(v, "ContractData.contractDetails")?)?
+                        {
+                            if df == 2 {
+                                match dv {
+                                    ProtoVal::Fixed64(bits) => {
+                                        min_tick = Some(f64_to_exact_decimal_string(
+                                            f64::from_bits(bits),
+                                            "ContractDetails.minTick",
+                                        )?);
+                                    }
+                                    ProtoVal::Bytes(b) => {
+                                        min_tick = Some(proto_utf8("tws", b)?);
+                                    }
+                                    ProtoVal::Varint(_) | ProtoVal::Fixed32 => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::ContractData {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "ContractData missing reqId")
+                })?,
+                contract,
+                min_tick,
+            })
+        }
+        11 => {
+            let mut msg = ExecutionDetailsMsg::default();
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => msg.req_id = Some(pb_as_i32(v, "ExecutionDetails.reqId")?),
+                    2 => {
+                        msg.contract =
+                            decode_contract_proto(pb_as_bytes(v, "ExecutionDetails.contract")?)?
+                    }
+                    3 => {
+                        for (ef, ev) in
+                            parse_proto_fields(pb_as_bytes(v, "ExecutionDetails.execution")?)?
+                        {
+                            match ef {
+                                1 => msg.order_id = Some(pb_as_i32(ev, "Execution.orderId")?),
+                                2 => {
+                                    msg.exec_id = Some(pb_as_str(ev, "Execution.execId")?.to_owned())
+                                }
+                                3 => msg.time = Some(pb_as_str(ev, "Execution.time")?.to_owned()),
+                                4 => {
+                                    msg.account =
+                                        Some(pb_as_str(ev, "Execution.acctNumber")?.to_owned())
+                                }
+                                5 => {
+                                    msg.exec_exchange =
+                                        Some(pb_as_str(ev, "Execution.exchange")?.to_owned())
+                                }
+                                6 => msg.side = Some(pb_as_str(ev, "Execution.side")?.to_owned()),
+                                7 => {
+                                    msg.shares = Some(pb_as_str(ev, "Execution.shares")?.to_owned())
+                                }
+                                8 => {
+                                    let d = pb_as_f64(ev, "Execution.price")?;
+                                    msg.price =
+                                        Some(f64_to_exact_decimal_string(d, "Execution.price")?);
+                                }
+                                9 => msg.perm_id = Some(pb_as_i64(ev, "Execution.permId")?),
+                                10 => msg.client_id = Some(pb_as_i32(ev, "Execution.clientId")?),
+                                12 => {
+                                    msg.cum_qty = Some(pb_as_str(ev, "Execution.cumQty")?.to_owned())
+                                }
+                                13 => {
+                                    let d = pb_as_f64(ev, "Execution.avgPrice")?;
+                                    msg.avg_price =
+                                        Some(f64_to_exact_decimal_string(d, "Execution.avgPrice")?);
+                                }
+                                14 => {
+                                    msg.order_ref =
+                                        Some(pb_as_str(ev, "Execution.orderRef")?.to_owned())
+                                }
+                                18 => {
+                                    msg.last_liquidity =
+                                        Some(pb_as_i32(ev, "Execution.lastLiquidity")?)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::ExecutionDetails(Box::new(msg)))
+        }
+        59 => {
+            let mut exec_id = None;
+            let mut commission_and_fees = None;
+            let mut currency = None;
+            let mut realized_pnl = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => exec_id = Some(pb_as_str(v, "CommissionAndFeesReport.execId")?.to_owned()),
+                    2 => {
+                        let d = pb_as_f64(v, "CommissionAndFeesReport.commissionAndFees")?;
+                        commission_and_fees = Some(f64_to_exact_decimal_string(
+                            d,
+                            "CommissionAndFeesReport.commissionAndFees",
+                        )?);
+                    }
+                    3 => {
+                        currency =
+                            Some(pb_as_str(v, "CommissionAndFeesReport.currency")?.to_owned())
+                    }
+                    4 => {
+                        let d = pb_as_f64(v, "CommissionAndFeesReport.realizedPNL")?;
+                        realized_pnl = Some(f64_to_exact_decimal_string(
+                            d,
+                            "CommissionAndFeesReport.realizedPNL",
+                        )?);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::CommissionReport {
+                exec_id,
+                commission_and_fees,
+                currency,
+                realized_pnl,
+            })
+        }
+        61 => {
+            let mut account = None;
+            let mut contract = ContractSpec::default();
+            let mut position = None;
+            let mut avg_cost = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => account = Some(pb_as_str(v, "Position.account")?.to_owned()),
+                    2 => contract = decode_contract_proto(pb_as_bytes(v, "Position.contract")?)?,
+                    3 => position = Some(pb_as_str(v, "Position.position")?.to_owned()),
+                    4 => {
+                        let d = pb_as_f64(v, "Position.avgCost")?;
+                        avg_cost = Some(f64_to_exact_decimal_string(d, "Position.avgCost")?);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::Position {
+                account,
+                contract,
+                position,
+                avg_cost,
+            })
+        }
+        62 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(TwsMessage::PositionEnd)
+        }
+        53 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(TwsMessage::OpenOrdersEnd)
+        }
+        102 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(TwsMessage::CompletedOrdersEnd)
+        }
+        63 => {
+            let mut req_id = None;
+            let mut account = None;
+            let mut tag = None;
+            let mut value = None;
+            let mut currency = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "AccountSummary.reqId")?),
+                    2 => account = Some(pb_as_str(v, "AccountSummary.account")?.to_owned()),
+                    3 => tag = Some(pb_as_str(v, "AccountSummary.tag")?.to_owned()),
+                    4 => value = Some(pb_as_str(v, "AccountSummary.value")?.to_owned()),
+                    5 => currency = Some(pb_as_str(v, "AccountSummary.currency")?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::AccountSummary {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "AccountSummary missing reqId")
+                })?,
+                account,
+                tag,
+                value,
+                currency,
+            })
+        }
+        64 => {
+            let mut req_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = Some(pb_as_i32(v, "AccountSummaryEnd.reqId")?);
+                }
+            }
+            Ok(TwsMessage::AccountSummaryEnd {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "AccountSummaryEnd missing reqId")
+                })?,
+            })
+        }
+        52 => {
+            let mut req_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = Some(pb_as_i32(v, "ContractDataEnd.reqId")?);
+                }
+            }
+            Ok(TwsMessage::ContractDataEnd {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "ContractDataEnd missing reqId")
+                })?,
+            })
+        }
+        54 => {
+            let mut account_name = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    account_name = Some(pb_as_str(v, "AccountDataEnd.accountName")?.to_owned());
+                }
+            }
+            Ok(TwsMessage::AccountDataEnd { account_name })
+        }
+        55 => {
+            let mut req_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = Some(pb_as_i32(v, "ExecutionDetailsEnd.reqId")?);
+                }
+            }
+            Ok(TwsMessage::ExecutionDetailsEnd {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "ExecutionDetailsEnd missing reqId")
+                })?,
+            })
+        }
+        75 => {
+            let mut req_id = None;
+            let mut underlying_con_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "SecDefOptParameter.reqId")?),
+                    3 => {
+                        underlying_con_id =
+                            Some(pb_as_i32(v, "SecDefOptParameter.underlyingConId")?)
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::SecDefOptParameter {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "SecDefOptParameter missing reqId")
+                })?,
+                underlying_con_id,
+            })
+        }
+        76 => {
+            let mut req_id = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = Some(pb_as_i32(v, "SecDefOptParameterEnd.reqId")?);
+                }
+            }
+            Ok(TwsMessage::SecDefOptParameterEnd {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "SecDefOptParameterEnd missing reqId")
+                })?,
+            })
+        }
+        49 => {
+            let mut current_time = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    current_time = Some(pb_as_i64(v, "CurrentTime.currentTime")?);
+                }
+            }
+            Ok(TwsMessage::CurrentTime { current_time })
+        }
+        109 => {
+            let mut current_time_in_millis = None;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    current_time_in_millis =
+                        Some(pb_as_i64(v, "CurrentTimeInMillis.currentTimeInMillis")?);
+                }
+            }
+            Ok(TwsMessage::CurrentTimeInMillis {
+                current_time_in_millis,
+            })
+        }
+        110 => {
+            let mut req_id = None;
+            let mut read_only_api = None;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = Some(pb_as_i32(v, "ConfigResponse.reqId")?),
+                    2 => {
+                        for (cf, cv) in parse_proto_fields(pb_as_bytes(v, "ConfigResponse.api")?)? {
+                            if cf == 1 {
+                                for (sf, sv) in
+                                    parse_proto_fields(pb_as_bytes(cv, "ApiConfig.settings")?)?
+                                {
+                                    if sf == 1 {
+                                        read_only_api =
+                                            Some(pb_as_bool(sv, "ApiSettingsConfig.readOnlyApi")?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsMessage::ConfigResponse {
+                req_id: req_id.ok_or_else(|| {
+                    DecodeError::new(ORIGIN, "tws", "ConfigResponse missing reqId")
+                })?,
+                read_only_api,
+            })
+        }
+        other if is_documented_canonical_id(other) => {
+            let _ = parse_proto_fields(body)?;
+            Ok(TwsMessage::OtherDocumented {
+                canonical_id: other,
+            })
+        }
+        unknown => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("unhandled IBKR TWS v228 canonical msg_id {unknown}"),
+        )),
+    }
+}
+
+/// Strictly decode one legacy `v100..187` NUL-delimited ASCII TWS frame.
+pub fn decode_v187_text(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
+    let fields = split_nul_fields(payload)?;
+    if fields.is_empty() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws/v187",
+            "empty NUL-delimited TWS text frame",
+        ));
+    }
+    let msg_id = fields[0].parse::<u32>().map_err(|_| {
+        DecodeError::new(
+            ORIGIN,
+            "tws/v187",
+            format!("non-numeric TWS text msgId {:?}", fields[0]),
+        )
+    })?;
+    match msg_id {
+        15 => {
+            if fields.len() < 3 {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    "tws/v187",
+                    "ManagedAccounts text frame truncated",
+                ));
+            }
+            let accounts = fields[2]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Ok(TwsMessage::ManagedAccounts { accounts })
+        }
+        9 => {
+            if fields.len() < 3 {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    "tws/v187",
+                    "NextValidId text frame truncated",
+                ));
+            }
+            let order_id = fields[2].parse::<i32>().map_err(|_| {
+                DecodeError::new(
+                    ORIGIN,
+                    "tws/v187",
+                    format!("invalid NextValidId {:?}", fields[2]),
+                )
+            })?;
+            Ok(TwsMessage::NextValidId { order_id })
+        }
+        4 => {
+            if fields.len() < 5 {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    "tws/v187",
+                    "ErrorMessage text frame truncated",
+                ));
+            }
+            let id = fields[2].parse::<i32>().map_err(|_| {
+                DecodeError::new(ORIGIN, "tws/v187", format!("invalid Error.id {:?}", fields[2]))
+            })?;
+            let error_code = fields[3].parse::<i32>().map_err(|_| {
+                DecodeError::new(
+                    ORIGIN,
+                    "tws/v187",
+                    format!("invalid Error.code {:?}", fields[3]),
+                )
+            })?;
+            Ok(TwsMessage::ErrorMessage {
+                id: Some(id),
+                error_time: None,
+                error_code: Some(error_code),
+                error_msg: Some(fields[4].to_owned()),
+            })
+        }
+        other if is_documented_canonical_id(other) => Ok(TwsMessage::OtherDocumented {
+            canonical_id: other,
+        }),
+        unknown => Err(DecodeError::new(
+            ORIGIN,
+            "tws/v187",
+            format!("unhandled IBKR TWS v187 msg_id {unknown}"),
+        )),
+    }
+}
+
+/// Inspect the 4-byte message ID and control fields of a TWS v228 frame for the live worker.
 pub fn inspect_control(payload: &[u8]) -> Result<TwsControl, DecodeError> {
     if payload.len() < 4 {
         return Err(DecodeError::new(
@@ -54,204 +2065,660 @@ pub fn inspect_control(payload: &[u8]) -> Result<TwsControl, DecodeError> {
             "TWS frame shorter than 4 bytes",
         ));
     }
-    let msg_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let body = &payload[4..];
-    match msg_id {
-        MSG_NEXT_VALID_ID => {
-            let mut order_id: u64 = 0;
-            for (field, val) in parse_proto_fields(body)? {
-                if field == 1 {
-                    if let ProtoVal::Varint(v) = val {
-                        order_id = v;
-                    }
-                }
-            }
-            Ok(TwsControl::NextValidId(order_id))
+    let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    match decode_v228(payload)? {
+        TwsMessage::NextValidId { order_id } => {
+            let oid = u64::try_from(order_id).map_err(|_| {
+                DecodeError::new(ORIGIN, "tws", format!("negative NextValidId {order_id}"))
+            })?;
+            Ok(TwsControl::NextValidId(oid))
         }
-        MSG_MANAGED_ACCOUNTS => {
-            let mut accounts = String::new();
-            for (field, val) in parse_proto_fields(body)? {
-                if field == 1 {
-                    if let ProtoVal::Bytes(b) = val {
-                        accounts = proto_utf8("tws", b)?;
-                    }
-                }
-            }
-            Ok(TwsControl::ManagedAccounts(accounts))
+        TwsMessage::ManagedAccounts { accounts } => Ok(TwsControl::ManagedAccounts(accounts.join(","))),
+        TwsMessage::AccountSummaryEnd { req_id } => {
+            let rid = u64::try_from(req_id).map_err(|_| {
+                DecodeError::new(ORIGIN, "tws", format!("negative AccountSummaryEnd {req_id}"))
+            })?;
+            Ok(TwsControl::AccountSummaryEnd(rid))
         }
-        MSG_ACCOUNT_SUMMARY_END => {
-            let mut req_id: u64 = 0;
-            for (field, val) in parse_proto_fields(body)? {
-                if field == 1 {
-                    if let ProtoVal::Varint(v) = val {
-                        req_id = v;
-                    }
-                }
-            }
-            Ok(TwsControl::AccountSummaryEnd(req_id))
-        }
-        MSG_POSITION_END => {
-            let _ = parse_proto_fields(body)?;
-            Ok(TwsControl::PositionEnd)
-        }
-        MSG_ERROR => {
-            let mut code: u64 = 0;
+        TwsMessage::PositionEnd => Ok(TwsControl::PositionEnd),
+        TwsMessage::ErrorMessage {
+            error_code,
+            error_msg,
+            ..
+        } => {
+            let code = match error_code {
+                Some(c) if c >= 0 => u64::try_from(c).expect("non-negative i32 fits u64"),
+                _ => 0,
+            };
             let mut message = String::new();
-            for (field, val) in parse_proto_fields(body)? {
-                match (field, val) {
-                    (3, ProtoVal::Varint(v)) => code = v,
-                    (4, ProtoVal::Bytes(b)) => message = proto_utf8("tws", b)?,
-                    _ => {}
-                }
+            if let Some(m) = error_msg {
+                message = m;
             }
             Ok(TwsControl::Error { code, message })
         }
-        MSG_ACCOUNT_SUMMARY
-        | MSG_POSITION
-        | MSG_OPEN_ORDER_END
-        | MSG_EXECUTION_DATA_END
-        | MSG_COMPLETED_ORDERS_END => {
-            let _ = parse_proto_fields(body)?;
-            Ok(TwsControl::DataMessage(msg_id))
-        }
-        other => Err(DecodeError::new(
-            ORIGIN,
-            "tws",
-            format!("unhandled TWS v228 message ID {other}"),
-        )),
+        TwsMessage::TickPrice { .. }
+        | TwsMessage::TickSize { .. }
+        | TwsMessage::TickString { .. }
+        | TwsMessage::TickGeneric { .. }
+        | TwsMessage::TickSnapshotEnd { .. }
+        | TwsMessage::MarketDataType { .. }
+        | TwsMessage::MarketDepth { .. }
+        | TwsMessage::OrderStatus { .. }
+        | TwsMessage::OpenOrder(_)
+        | TwsMessage::AccountValue { .. }
+        | TwsMessage::PortfolioValue { .. }
+        | TwsMessage::AccountUpdateTime { .. }
+        | TwsMessage::AccountDataEnd { .. }
+        | TwsMessage::ContractData { .. }
+        | TwsMessage::ContractDataEnd { .. }
+        | TwsMessage::ExecutionDetails(_)
+        | TwsMessage::ExecutionDetailsEnd { .. }
+        | TwsMessage::CommissionReport { .. }
+        | TwsMessage::Position { .. }
+        | TwsMessage::OpenOrdersEnd
+        | TwsMessage::CompletedOrdersEnd
+        | TwsMessage::AccountSummary { .. }
+        | TwsMessage::SecDefOptParameter { .. }
+        | TwsMessage::SecDefOptParameterEnd { .. }
+        | TwsMessage::CurrentTime { .. }
+        | TwsMessage::CurrentTimeInMillis { .. }
+        | TwsMessage::ConfigResponse { .. }
+        | TwsMessage::OtherDocumented { .. } => Ok(TwsControl::DataMessage(wire_id)),
     }
 }
 
-/// Encode a TWS v228 `ReqAccountSummary` (msg_id = 62 + 200 = 262) protobuf frame requesting
-/// AvailableFunds, NetLiquidation, and TotalCashValue.
-pub fn encode_req_account_summary(req_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&(62u32 + 200).to_be_bytes());
-    out.push(0x08); // field 1: reqId (varint)
-    encode_varint(u64::from(req_id), &mut out);
-    encode_str_field(2, "All", &mut out);
-    encode_str_field(3, "AvailableFunds,NetLiquidation,TotalCashValue", &mut out);
-    out
+fn listing_agreement(code: &str) -> Agreement {
+    Agreement::of(Scoped::of(b"ibkr", code.as_bytes()))
 }
 
-/// Encode a TWS v228 `CancelAccountSummary` (msg_id = 63 + 200 = 263) protobuf frame to release
-/// a previous subscription before re-requesting (preventing IBKR Error 322).
-pub fn encode_cancel_account_summary(req_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    out.extend_from_slice(&(63u32 + 200).to_be_bytes());
-    out.push(0x08); // field 1: reqId (varint)
-    encode_varint(u64::from(req_id), &mut out);
-    out
+fn term_quantity(code: &str) -> Quantity {
+    Quantity::of(Scoped::of(b"term", code.as_bytes()))
 }
 
-/// Encode a TWS v228 `ReqPositions` (msg_id = 61 + 200 = 261) frame.
-pub fn encode_req_positions() -> Vec<u8> {
-    (61u32 + 200).to_be_bytes().to_vec()
+fn param_sym(key: &str, val: &str) -> Param {
+    Param {
+        quantity: term_quantity(key),
+        value: ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(key.as_bytes(), val.as_bytes())),
+        },
+    }
 }
 
-pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
-    if payload.len() < 4 {
+fn contract_to_listing_event(
+    contract: &ContractSpec,
+    min_tick: Option<&str>,
+    channel: &str,
+) -> Result<Option<Event>, DecodeError> {
+    let Some(code) = contract.listing_code() else {
+        return Ok(None);
+    };
+    let mut params = Vec::new();
+    if let Some(ref exch) = contract.exchange {
+        if !exch.is_empty() {
+            params.push(param_sym("exchange", exch));
+        }
+    }
+    if let Some(ref st) = contract.sec_type {
+        if !st.is_empty() {
+            params.push(param_sym("sec_type", st));
+        }
+    }
+    if let Some(ref sym) = contract.symbol {
+        if !sym.is_empty() {
+            params.push(param_sym("symbol", sym));
+        }
+    }
+    if let Some(ref right) = contract.right {
+        if !right.is_empty() {
+            params.push(param_sym("right", right));
+        }
+    }
+    if let Some(ref ccy) = contract.currency {
+        if !ccy.is_empty() {
+            params.push(Param {
+                quantity: term_quantity("quote_currency"),
+                value: ParamValue::Asset { asset: asset(ccy) },
+            });
+        }
+    }
+    if let Some(ref mult) = contract.multiplier {
+        if !mult.is_empty() {
+            let mult_q = parse_q_str(ORIGIN, channel, "Contract.multiplier", mult)?;
+            if mult_q.is_positive() {
+                params.push(Param {
+                    quantity: term_quantity("contract_size"),
+                    value: ParamValue::Scalar { value: mult_q },
+                });
+            }
+        }
+    }
+    if let Some(mt) = min_tick {
+        if !mt.is_empty() {
+            let tick_q = parse_q_str(ORIGIN, channel, "ContractDetails.minTick", mt)?;
+            if tick_q.is_positive() {
+                params.push(Param {
+                    quantity: term_quantity("price_tick"),
+                    value: ParamValue::Scalar { value: tick_q },
+                });
+            }
+        }
+    }
+    Ok(Some(Event::ListingDeclared {
+        listing: listing_agreement(&code),
+        constituting_source: Source::of(Scoped::of(b"ibkr", b"tws")),
+        params,
+        legs: Vec::new(),
+    }))
+}
+
+/// Parse an IBKR UTC execution timestamp (`"YYYYMMDD HH:MM:SS UTC"` or `"YYYYMMDD-HH:MM:SS"`)
+/// into an exact [`UtcInstant`].
+pub fn parse_ibkr_utc_timestamp(text: &str) -> Option<UtcInstant> {
+    let trimmed = text.trim();
+    if !trimmed.is_ascii() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 17 {
+        return None;
+    }
+    let sep = bytes[8];
+    if sep != b' ' && sep != b'-' {
+        return None;
+    }
+    let y = &trimmed[0..4];
+    let mo = &trimmed[4..6];
+    let d = &trimmed[6..8];
+    let time_part = &trimmed[9..17];
+    let rest = trimmed[17..].trim();
+    if !rest.is_empty() && rest != "UTC" && rest != "GMT" {
+        return None;
+    }
+    let rfc = format!("{y}-{mo}-{d}T{time_part}Z");
+    parse_rfc3339("ibkr", &rfc)
+}
+
+fn decode_balance_tag(
+    channel: &str,
+    acct: String,
+    tag: &str,
+    value_str: &str,
+    currency: &str,
+) -> Result<Vec<Event>, DecodeError> {
+    if value_str.is_empty() || currency.is_empty() {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
-            "TWS frame shorter than 4-byte message ID",
+            format!("IBKR balance tag {tag:?} missing value or currency"),
         ));
     }
-    let msg_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let body = &payload[4..];
-    match msg_id {
-        MSG_ACCOUNT_SUMMARY => {
-            let mut acct = account.to_owned();
-            let mut tag = String::new();
-            let mut value_str = String::new();
-            let mut currency = String::new();
-            for (field, val) in parse_proto_fields(body)? {
-                match (field, val) {
-                    (2, ProtoVal::Bytes(b)) => acct = proto_utf8(channel, b)?,
-                    (3, ProtoVal::Bytes(b)) => tag = proto_utf8(channel, b)?,
-                    (4, ProtoVal::Bytes(b)) => value_str = proto_utf8(channel, b)?,
-                    (5, ProtoVal::Bytes(b)) => currency = proto_utf8(channel, b)?,
-                    _ => {}
-                }
-            }
-            if value_str.is_empty() || currency.is_empty() {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    format!("AccountSummary tag {tag:?} missing value or currency"),
-                ));
-            }
-            let amount = parse_q_str(ORIGIN, channel, &tag, &value_str)?;
-            // Map each IBKR accounting coordinate orthogonally — never conflate AvailableFunds
-            // with TotalCashValue, NetLiquidation, or BuyingPower.
-            match tag.as_str() {
-                "AvailableFunds" => Ok(vec![Event::BalanceAttested {
-                    origin: ORIGIN.to_owned(),
-                    account: acct,
-                    asset: asset(&currency),
-                    total_cash: None,
-                    available: Some(amount),
-                    hold: None,
-                    net_liquidation: None,
-                }]),
-                "TotalCashValue" => Ok(vec![Event::BalanceAttested {
-                    origin: ORIGIN.to_owned(),
-                    account: acct,
-                    asset: asset(&currency),
-                    total_cash: Some(amount),
-                    available: None,
-                    hold: None,
-                    net_liquidation: None,
-                }]),
-                "NetLiquidation" => Ok(vec![Event::BalanceAttested {
-                    origin: ORIGIN.to_owned(),
-                    account: acct,
-                    asset: asset(&currency),
-                    total_cash: None,
-                    available: None,
-                    hold: None,
-                    net_liquidation: Some(amount),
-                }]),
-                "BuyingPower" => Ok(vec![Event::Report {
-                    party: Party::of(Scoped::of(b"party", b"ibkr")),
-                    quantity: Quantity::of(Scoped::of(b"ibkr account_summary", b"BuyingPower")),
-                    period: format!("{acct}:{currency}"),
-                    value: amount,
-                    unit: usd_unit(),
-                    valid_at: None,
-                }]),
-                other => Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    format!("unhandled IBKR AccountSummary tag {other:?}"),
-                )),
-            }
-        }
-        MSG_ERROR
-        | MSG_NEXT_VALID_ID
-        | MSG_MANAGED_ACCOUNTS
-        | MSG_OPEN_ORDER_END
-        | MSG_EXECUTION_DATA_END
-        | MSG_POSITION
-        | MSG_POSITION_END
-        | MSG_ACCOUNT_SUMMARY_END
-        | MSG_COMPLETED_ORDERS_END => {
-            let _ = parse_proto_fields(body)?;
-            Ok(Vec::new())
-        }
+    let amount = parse_q_str(ORIGIN, channel, tag, value_str)?;
+    match tag {
+        "AvailableFunds" => Ok(vec![Event::BalanceAttested {
+            origin: ORIGIN.to_owned(),
+            account: acct,
+            asset: asset(currency),
+            total_cash: None,
+            available: Some(amount),
+            hold: None,
+            net_liquidation: None,
+        }]),
+        "TotalCashValue" => Ok(vec![Event::BalanceAttested {
+            origin: ORIGIN.to_owned(),
+            account: acct,
+            asset: asset(currency),
+            total_cash: Some(amount),
+            available: None,
+            hold: None,
+            net_liquidation: None,
+        }]),
+        "NetLiquidation" => Ok(vec![Event::BalanceAttested {
+            origin: ORIGIN.to_owned(),
+            account: acct,
+            asset: asset(currency),
+            total_cash: None,
+            available: None,
+            hold: None,
+            net_liquidation: Some(amount),
+        }]),
+        "BuyingPower" | "SettledCash" => Ok(vec![Event::Report {
+            party: Party::of(Scoped::of(b"party", b"ibkr")),
+            quantity: Quantity::of(Scoped::of(b"ibkr account_summary", tag.as_bytes())),
+            period: format!("{acct}:{currency}"),
+            value: amount,
+            unit: usd_unit(),
+            valid_at: None,
+        }]),
         other => Err(DecodeError::new(
             ORIGIN,
             channel,
-            format!("unhandled IBKR TWS v228 msg_id {other}"),
+            format!("unhandled IBKR account balance tag {other:?}"),
         )),
     }
 }
+
+/// Decode one IBKR TWS v228 protobuf frame into canonical [`view::Event`]s.
+pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+    match decode_v228(payload)? {
+        TwsMessage::AccountSummary {
+            account: msg_acct,
+            tag,
+            value,
+            currency,
+            ..
+        } => {
+            let acct = match msg_acct {
+                Some(a) if !a.is_empty() => a,
+                _ => account.to_owned(),
+            };
+            let tag_s = tag.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "AccountSummary missing tag")
+            })?;
+            let val_s = value.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "AccountSummary missing value")
+            })?;
+            let ccy_s = currency.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "AccountSummary missing currency")
+            })?;
+            decode_balance_tag(channel, acct, tag_s, val_s, ccy_s)
+        }
+        TwsMessage::AccountValue {
+            key,
+            value,
+            currency,
+            account: msg_acct,
+        } => {
+            let acct = match msg_acct {
+                Some(a) if !a.is_empty() => a,
+                _ => account.to_owned(),
+            };
+            let key_s = key.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "AccountValue missing key")
+            })?;
+            let val_s = value.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "AccountValue missing value")
+            })?;
+            let ccy_s = match currency.as_deref() {
+                Some(c) if !c.is_empty() => c,
+                _ => return Ok(Vec::new()),
+            };
+            match key_s {
+                "AvailableFunds" | "TotalCashValue" | "NetLiquidation" | "BuyingPower"
+                | "SettledCash" => decode_balance_tag(channel, acct, key_s, val_s, ccy_s),
+                _ => Ok(Vec::new()),
+            }
+        }
+        TwsMessage::ContractData {
+            contract, min_tick, ..
+        } => match contract_to_listing_event(&contract, min_tick.as_deref(), channel)? {
+            Some(ev) => Ok(vec![ev]),
+            None => Ok(Vec::new()),
+        },
+        TwsMessage::OpenOrder(oo_box) => {
+            let OpenOrderMsg {
+                order_id,
+                contract,
+                order,
+                order_state,
+                is_completed,
+            } = *oo_box;
+            let mut evs = Vec::new();
+            if let Some(ev) = contract_to_listing_event(&contract, None, channel)? {
+                evs.push(ev);
+            }
+            // `whatIf` previews declare the contract terms without creating a live order record!
+            if order.what_if {
+                return Ok(evs);
+            }
+            let oid = order_id
+                .or(order.order_id)
+                .map(|id| id.to_string())
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OpenOrder missing orderId"))?;
+            let acct = match order.account {
+                Some(a) if !a.is_empty() => a,
+                _ => account.to_owned(),
+            };
+            let code = contract.listing_code().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "OpenOrder missing contract identifier")
+            })?;
+            let side = match order.action.as_deref() {
+                Some(a) => OrderAction::from_str_strict(a)?.to_side(),
+                None => return Err(DecodeError::new(ORIGIN, channel, "OpenOrder missing action")),
+            };
+            let qty = match order.total_quantity.as_deref() {
+                Some(q) => parse_q_str(ORIGIN, channel, "Order.totalQuantity", q)?,
+                None => Q::zero(),
+            };
+            let limit = match order.limit_price.as_deref() {
+                Some(p) => parse_q_str(ORIGIN, channel, "Order.lmtPrice", p)?,
+                None => Q::zero(),
+            };
+            let status = match order_state.status.or(order_state.completed_status) {
+                Some(s) => s,
+                None => "Submitted".to_owned(),
+            };
+            let terminal = is_completed
+                || matches!(
+                    status.as_str(),
+                    "Filled" | "Cancelled" | "ApiCancelled" | "Inactive"
+                );
+            let mut client_order_id = String::new();
+            if let Some(r) = order.order_ref {
+                client_order_id = r;
+            }
+            let ccy = match contract.currency.as_deref() {
+                Some(c) if !c.is_empty() => asset(c),
+                _ => usd_asset(),
+            };
+            evs.push(Event::OrderState {
+                origin: ORIGIN.to_owned(),
+                account: acct,
+                asset: ccy,
+                listing: listing_agreement(&code),
+                order_id: oid,
+                client_order_id,
+                side,
+                limit,
+                qty,
+                filled: None,
+                terminal,
+                status,
+            });
+            Ok(evs)
+        }
+        TwsMessage::OrderStatus {
+            order_id,
+            status,
+            filled,
+            remaining,
+            avg_fill_price,
+            ..
+        } => {
+            let oid = order_id
+                .map(|id| id.to_string())
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OrderStatus missing orderId"))?;
+            let status_s = status.ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "OrderStatus missing status")
+            })?;
+            let filled_q = match filled.as_deref() {
+                Some(s) if !s.is_empty() => Some(parse_q_str(ORIGIN, channel, "OrderStatus.filled", s)?),
+                _ => None,
+            };
+            let rem_q = match remaining.as_deref() {
+                Some(s) if !s.is_empty() => {
+                    Some(parse_q_str(ORIGIN, channel, "OrderStatus.remaining", s)?)
+                }
+                _ => None,
+            };
+            let qty = match (&filled_q, &rem_q) {
+                (Some(f), Some(r)) => f.add(r),
+                (Some(f), None) => f.clone(),
+                (None, Some(r)) => r.clone(),
+                (None, None) => Q::zero(),
+            };
+            let limit = match avg_fill_price.as_deref() {
+                Some(p) if !p.is_empty() => parse_q_str(ORIGIN, channel, "OrderStatus.avgFillPrice", p)?,
+                _ => Q::zero(),
+            };
+            let terminal = matches!(
+                status_s.as_str(),
+                "Filled" | "Cancelled" | "ApiCancelled" | "Inactive"
+            );
+            Ok(vec![Event::OrderState {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                listing: listing_agreement(""),
+                order_id: oid,
+                client_order_id: String::new(),
+                side: Side::Buy,
+                limit,
+                qty,
+                filled: filled_q,
+                terminal,
+                status: status_s,
+            }])
+        }
+        TwsMessage::ExecutionDetails(exec_box) => {
+            let exec = *exec_box;
+            let mut evs = Vec::new();
+            if let Some(ev) = contract_to_listing_event(&exec.contract, None, channel)? {
+                evs.push(ev);
+            }
+            let code = exec.contract.listing_code().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing contract identifier")
+            })?;
+            let exec_id = exec.exec_id.ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing execId")
+            })?;
+            let order_id = exec
+                .order_id
+                .map(|id| id.to_string())
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ExecutionDetails missing orderId"))?;
+            let acct = match exec.account {
+                Some(a) if !a.is_empty() => a,
+                _ => account.to_owned(),
+            };
+            let side_s = exec.side.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing side")
+            })?;
+            let side = OrderAction::from_str_strict(side_s)?.to_side();
+            let shares_s = exec.shares.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing shares")
+            })?;
+            let qty = parse_q_str(ORIGIN, channel, "Execution.shares", shares_s)?;
+            let price_s = exec.price.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing price")
+            })?;
+            let price = parse_q_str(ORIGIN, channel, "Execution.price", price_s)?;
+            let _effective_at = exec.time.as_deref().and_then(parse_ibkr_utc_timestamp);
+            let ccy = match exec.contract.currency.as_deref() {
+                Some(c) if !c.is_empty() => asset(c),
+                _ => usd_asset(),
+            };
+            evs.push(Event::Fill {
+                origin: ORIGIN.to_owned(),
+                account: acct,
+                asset: ccy,
+                listing: listing_agreement(&code),
+                order_id,
+                trade_id: exec_id,
+                side,
+                price,
+                qty,
+                fee: Q::zero(),
+            });
+            Ok(evs)
+        }
+        TwsMessage::CommissionReport {
+            exec_id,
+            commission_and_fees,
+            currency,
+            ..
+        } => {
+            let eid = exec_id.ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "CommissionReport missing execId")
+            })?;
+            let comm_s = commission_and_fees.as_deref().ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "CommissionReport missing commissionAndFees")
+            })?;
+            let comm = parse_q_str(ORIGIN, channel, "CommissionReport.commissionAndFees", comm_s)?;
+            let ccy = match currency.as_deref() {
+                Some(c) if !c.is_empty() => asset(c),
+                _ => usd_asset(),
+            };
+            Ok(vec![Event::CashPosting {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: ccy,
+                posting_id: format!("comm:{eid}"),
+                amount: comm.neg(),
+                kind: "commission".to_owned(),
+                effective_at: None,
+            }])
+        }
+        TwsMessage::Position {
+            account: msg_acct,
+            contract,
+            position,
+            ..
+        } => {
+            let mut evs = Vec::new();
+            if let Some(ev) = contract_to_listing_event(&contract, None, channel)? {
+                evs.push(ev);
+            }
+            if let (Some(code), Some(pos_s)) = (contract.listing_code(), position.as_deref()) {
+                let acct = match msg_acct {
+                    Some(a) if !a.is_empty() => a,
+                    _ => account.to_owned(),
+                };
+                let qty = parse_q_str(ORIGIN, channel, "Position.position", pos_s)?;
+                evs.push(Event::Report {
+                    party: Party::of(Scoped::of(b"party", b"ibkr")),
+                    quantity: Quantity::of(Scoped::of(b"ibkr position", code.as_bytes())),
+                    period: acct,
+                    value: qty,
+                    unit: pure_unit(),
+                    valid_at: None,
+                });
+            }
+            Ok(evs)
+        }
+        TwsMessage::CurrentTime {
+            current_time: Some(secs),
+        } => {
+            let _ = unix_secs_instant("ibkr", secs);
+            Ok(Vec::new())
+        }
+        TwsMessage::CurrentTimeInMillis {
+            current_time_in_millis: Some(ms),
+        } => {
+            let _ = unix_millis_instant("ibkr", ms);
+            Ok(Vec::new())
+        }
+        TwsMessage::ManagedAccounts { .. }
+        | TwsMessage::NextValidId { .. }
+        | TwsMessage::ErrorMessage { .. }
+        | TwsMessage::TickPrice { .. }
+        | TwsMessage::TickSize { .. }
+        | TwsMessage::TickString { .. }
+        | TwsMessage::TickGeneric { .. }
+        | TwsMessage::TickSnapshotEnd { .. }
+        | TwsMessage::MarketDataType { .. }
+        | TwsMessage::MarketDepth { .. }
+        | TwsMessage::PortfolioValue { .. }
+        | TwsMessage::AccountUpdateTime { .. }
+        | TwsMessage::AccountDataEnd { .. }
+        | TwsMessage::ContractDataEnd { .. }
+        | TwsMessage::ExecutionDetailsEnd { .. }
+        | TwsMessage::PositionEnd
+        | TwsMessage::OpenOrdersEnd
+        | TwsMessage::CompletedOrdersEnd
+        | TwsMessage::AccountSummaryEnd { .. }
+        | TwsMessage::SecDefOptParameter { .. }
+        | TwsMessage::SecDefOptParameterEnd { .. }
+        | TwsMessage::CurrentTime { current_time: None }
+        | TwsMessage::CurrentTimeInMillis {
+            current_time_in_millis: None,
+        }
+        | TwsMessage::ConfigResponse { .. }
+        | TwsMessage::OtherDocumented { .. } => Ok(Vec::new()),
+    }
+}
+
+// --- Zero-unsafe protobuf wire encoder / decoder ------------------------------------------------
 
 enum ProtoVal<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
-    Fixed64,
+    Fixed64(u64),
     Fixed32,
+}
+
+fn proto_utf8(channel: &str, bytes: &[u8]) -> Result<String, DecodeError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|err| DecodeError::new(ORIGIN, channel, format!("invalid UTF-8 in TWS field: {err}")))
+}
+
+fn pb_as_i32(val: ProtoVal<'_>, field: &str) -> Result<i32, DecodeError> {
+    match val {
+        ProtoVal::Varint(v) => {
+            let signed = i64::from_le_bytes(v.to_le_bytes());
+            i32::try_from(signed).map_err(|_| {
+                DecodeError::new(ORIGIN, "tws", format!("int32 overflow in {field}: {signed}"))
+            })
+        }
+        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
+            Err(DecodeError::new(ORIGIN, "tws", format!("expected varint in {field}")))
+        }
+    }
+}
+
+fn pb_as_i64(val: ProtoVal<'_>, field: &str) -> Result<i64, DecodeError> {
+    match val {
+        ProtoVal::Varint(v) => Ok(i64::from_le_bytes(v.to_le_bytes())),
+        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
+            Err(DecodeError::new(ORIGIN, "tws", format!("expected varint in {field}")))
+        }
+    }
+}
+
+fn pb_as_bool(val: ProtoVal<'_>, field: &str) -> Result<bool, DecodeError> {
+    match val {
+        ProtoVal::Varint(0) => Ok(false),
+        ProtoVal::Varint(1) => Ok(true),
+        ProtoVal::Varint(v) => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("invalid bool varint {v} in {field}"),
+        )),
+        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
+            Err(DecodeError::new(ORIGIN, "tws", format!("expected bool varint in {field}")))
+        }
+    }
+}
+
+fn pb_as_f64(val: ProtoVal<'_>, field: &str) -> Result<f64, DecodeError> {
+    match val {
+        ProtoVal::Fixed64(bits) => Ok(f64::from_bits(bits)),
+        ProtoVal::Varint(_) | ProtoVal::Bytes(_) | ProtoVal::Fixed32 => {
+            Err(DecodeError::new(ORIGIN, "tws", format!("expected fixed64 in {field}")))
+        }
+    }
+}
+
+fn pb_as_bytes<'a>(val: ProtoVal<'a>, field: &str) -> Result<&'a [u8], DecodeError> {
+    match val {
+        ProtoVal::Bytes(b) => Ok(b),
+        ProtoVal::Varint(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
+            Err(DecodeError::new(ORIGIN, "tws", format!("expected bytes in {field}")))
+        }
+    }
+}
+
+fn pb_as_str<'a>(val: ProtoVal<'a>, field: &str) -> Result<&'a str, DecodeError> {
+    let b = pb_as_bytes(val, field)?;
+    std::str::from_utf8(b)
+        .map_err(|err| DecodeError::new(ORIGIN, "tws", format!("invalid UTF-8 in {field}: {err}")))
+}
+
+fn split_nul_fields(payload: &[u8]) -> Result<Vec<&str>, DecodeError> {
+    if payload.last() != Some(&0) {
+        return Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            "TWS text frame missing trailing NUL",
+        ));
+    }
+    let body = &payload[..payload.len() - 1];
+    let mut fields = Vec::new();
+    for seg in body.split(|&b| b == 0) {
+        let s = std::str::from_utf8(seg)
+            .map_err(|err| DecodeError::new(ORIGIN, "tws", format!("invalid UTF-8 in text field: {err}")))?;
+        fields.push(s);
+    }
+    Ok(fields)
 }
 
 fn parse_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoVal<'_>)>, DecodeError> {
@@ -272,8 +2739,11 @@ fn parse_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoVal<'_>)>, Decod
                 if data.len() < 8 {
                     return Err(DecodeError::new(ORIGIN, "tws", "truncated fixed64"));
                 }
+                let bits = u64::from_le_bytes([
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ]);
                 data = &data[8..];
-                out.push((field_num, ProtoVal::Fixed64));
+                out.push((field_num, ProtoVal::Fixed64(bits)));
             }
             2 => {
                 let (len, rest) = read_varint(data)?;
@@ -324,7 +2794,7 @@ fn read_varint(data: &[u8]) -> Result<(u64, &[u8]), DecodeError> {
     Err(DecodeError::new(ORIGIN, "tws", "truncated varint"))
 }
 
-fn encode_varint(mut val: u64, out: &mut Vec<u8>) {
+fn pb_put_varint(out: &mut Vec<u8>, mut val: u64) {
     loop {
         let low = u8::try_from(val & 0x7F).expect("7 bits fit u8");
         val >>= 7;
@@ -336,9 +2806,253 @@ fn encode_varint(mut val: u64, out: &mut Vec<u8>) {
     }
 }
 
-fn encode_str_field(field_num: u32, text: &str, out: &mut Vec<u8>) {
-    let tag = (u64::from(field_num) << 3) | 2;
-    encode_varint(tag, out);
-    encode_varint(u64::try_from(text.len()).expect("len fits u64"), out);
-    out.extend_from_slice(text.as_bytes());
+fn pb_put_tag(out: &mut Vec<u8>, field_num: u32, wire_type: u8) {
+    let tag = (u64::from(field_num) << 3) | u64::from(wire_type);
+    pb_put_varint(out, tag);
+}
+
+fn pb_put_int32(out: &mut Vec<u8>, field_num: u32, value: i32) {
+    pb_put_tag(out, field_num, 0);
+    let raw = u64::from_le_bytes(i64::from(value).to_le_bytes());
+    pb_put_varint(out, raw);
+}
+
+fn pb_put_bool(out: &mut Vec<u8>, field_num: u32, value: bool) {
+    pb_put_tag(out, field_num, 0);
+    pb_put_varint(out, u64::from(value));
+}
+
+fn pb_put_double(out: &mut Vec<u8>, field_num: u32, value: f64) {
+    pb_put_tag(out, field_num, 1);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn pb_put_bytes(out: &mut Vec<u8>, field_num: u32, bytes: &[u8]) {
+    pb_put_tag(out, field_num, 2);
+    pb_put_varint(out, u64::try_from(bytes.len()).expect("len fits u64"));
+    out.extend_from_slice(bytes);
+}
+
+fn pb_put_str(out: &mut Vec<u8>, field_num: u32, text: &str) {
+    pb_put_bytes(out, field_num, text.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn decode_b64(input: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+                other => panic!("invalid base64 byte {other}"),
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(u8::try_from((buf >> bits) & 0xFF).expect("byte"));
+            }
+        }
+        out
+    }
+
+    fn decode_hex(input: &str) -> Vec<u8> {
+        let bytes = input.as_bytes();
+        assert_eq!(bytes.len() % 2, 0);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let nib = |b: u8| -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                other => panic!("invalid hex byte {other}"),
+            }
+        };
+        let mut i = 0;
+        while i < bytes.len() {
+            out.push((nib(bytes[i]) << 4) | nib(bytes[i + 1]));
+            i += 2;
+        }
+        out
+    }
+
+    #[test]
+    fn ported_ibkr_tws_grammar_decodes_all_21_archived_fixtures_and_roundtrips_requests() {
+        let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/fixtures/ibkr");
+
+        // 1. Handshake encode + decode (v187 & v228)
+        let hs_wire = encode_handshake(228, 228, true).expect("handshake");
+        assert_eq!(&hs_wire[..4], b"API\0");
+        assert_eq!(&hs_wire[8..], b"v228..228 +PACEAPI");
+        for (name, ver) in [
+            ("tws_v187_handshake.json", 187u32),
+            ("tws_v228_handshake.json", 228u32),
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_slice(&fs::read(fixtures_root.join(name)).expect(name))
+                    .expect("json");
+            let raw = decode_b64(v["payload_b64"].as_str().expect("b64"));
+            let reply = decode_handshake(&raw).expect("decode handshake");
+            assert_eq!(reply.server_version, ver);
+            assert!(!reply.connection_time.is_empty());
+        }
+
+        // 2. Legacy v187 NUL-delimited text frames
+        for name in [
+            "tws_v187_frame_0.json",
+            "tws_v187_frame_1.json",
+            "tws_v187_frame_2.json",
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_slice(&fs::read(fixtures_root.join(name)).expect(name))
+                    .expect("json");
+            let raw = decode_b64(v["payload_b64"].as_str().expect("b64"));
+            let _ = decode_v187_text(&raw).expect("decode v187 text");
+        }
+
+        // 3. All v228 protobuf fixtures (live market depth, whatIfOrder, ticks, mdt, account, fills, positions)
+        let proto_fixtures = [
+            "tws_v228_frame_0.json",
+            "tws_v228_frame_1.json",
+            "tws_v228_frame_2.json",
+            "tws_v228_mdt_delayed.json",
+            "tws_v228_mdt_live.json",
+            "tws_v228_mkt_depth.json",
+            "tws_v228_open_order_whatif.json",
+            "tws_v228_tick_price.json",
+            "tws_v228_tick_size.json",
+            "tws_v228_tick_string.json",
+            "account/tws_v228_account_summary.json",
+            "account/tws_v228_account_value.json",
+            "account/tws_v228_execution_details.json",
+            "account/tws_v228_order_status.json",
+            "account/tws_v228_position.json",
+        ];
+        for rel in proto_fixtures {
+            let v: serde_json::Value =
+                serde_json::from_slice(&fs::read(fixtures_root.join(rel)).expect(rel))
+                    .expect("json");
+            let raw = decode_b64(v["payload_b64"].as_str().expect("b64"));
+            let msg = decode_v228(&raw).expect(rel);
+            let evs = decode("ibkr/tws-api", "DUR416015", &raw).expect(rel);
+            match rel {
+                "tws_v228_open_order_whatif.json" => {
+                    let TwsMessage::OpenOrder(oo) = msg else {
+                        panic!("expected OpenOrder");
+                    };
+                    let OpenOrderMsg {
+                        order_id,
+                        contract,
+                        order,
+                        order_state,
+                        ..
+                    } = *oo;
+                    assert_eq!(order_id, Some(18));
+                    assert_eq!(contract.exchange.as_deref(), Some("FORECASTX"));
+                    assert_eq!(
+                        contract.local_symbol.as_deref(),
+                        Some("CFBTC_12072616_46500_YES")
+                    );
+                    assert_eq!(order.action.as_deref(), Some("BUY"));
+                    assert_eq!(order.total_quantity.as_deref(), Some("10"));
+                    assert_eq!(order.limit_price.as_deref(), Some("0.5"));
+                    assert!(order.what_if);
+                    assert_eq!(order_state.commission_and_fees.as_deref(), Some("0.1"));
+                    assert_eq!(evs.len(), 1, "whatIf emits ListingDeclared without live order");
+                }
+                "tws_v228_mkt_depth.json" => {
+                    let TwsMessage::MarketDepth {
+                        req_id,
+                        price,
+                        size,
+                        ..
+                    } = msg
+                    else {
+                        panic!("expected MarketDepth");
+                    };
+                    assert_eq!(req_id, 16);
+                    assert_eq!(price.as_deref(), Some("0.53"));
+                    assert_eq!(size.as_deref(), Some("900"));
+                }
+                "account/tws_v228_execution_details.json" => {
+                    assert_eq!(evs.len(), 2, "ExecutionDetails emits ListingDeclared + Fill");
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Live captured history_window.json (all sent & received frames decode cleanly!)
+        let hw: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixtures_root.join("account/tws_v228_history_window.json")).expect("hw"),
+        )
+        .expect("json");
+        let frames = hw["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 22);
+        for f in frames {
+            let kind = f["kind"].as_str().expect("kind");
+            let raw = decode_hex(f["hex"].as_str().expect("hex"));
+            match kind {
+                "client_opening" => assert_eq!(&raw[..4], b"API\0"),
+                "handshake" => {
+                    let hs = decode_handshake(&raw).expect("hw handshake");
+                    assert_eq!(hs.server_version, 228);
+                }
+                "session_unit" | "sent" => {
+                    let _ = decode_sent_v228(&raw).expect("decode sent frame");
+                }
+                "received" => {
+                    let _ = decode_v228(&raw).expect("decode received frame");
+                    let _ = decode("ibkr/tws-api", "U00000000", &raw).expect("fold received");
+                }
+                other => panic!("unexpected frame kind {other}"),
+            }
+        }
+
+        // 5. Outbound PlaceOrder & CancelOrder round-trip exact equality
+        let place = Request::PlaceOrder {
+            order_id: 18,
+            contract: ContractSpec {
+                con_id: Some(953_021_561),
+                symbol: Some("CFBTC".to_owned()),
+                sec_type: Some("OPT".to_owned()),
+                last_trade_date_or_contract_month: Some("20261207".to_owned()),
+                strike: Some("46500".to_owned()),
+                right: Some("C".to_owned()),
+                multiplier: Some("1".to_owned()),
+                exchange: Some("FORECASTX".to_owned()),
+                primary_exch: None,
+                currency: Some("USD".to_owned()),
+                local_symbol: Some("CFBTC_12072616_46500_YES".to_owned()),
+                trading_class: Some("CFBTC".to_owned()),
+                include_expired: false,
+            },
+            action: OrderAction::Buy,
+            order_type: "LMT".to_owned(),
+            total_quantity_decimal: "10".to_owned(),
+            limit_price_decimal: Some("0.5".to_owned()),
+            tif: "DAY".to_owned(),
+            account: Some("DUR416015".to_owned()),
+            what_if: false,
+        };
+        assert_eq!(place.operation_kind(), OperationKind::CreateOrder);
+        let wire = place.to_v228_payload().expect("encode PlaceOrder");
+        assert_eq!(decode_sent_v228(&wire).expect("decode PlaceOrder"), place);
+
+        let cancel = Request::CancelOrder { order_id: 18 };
+        assert_eq!(cancel.operation_kind(), OperationKind::CancelOrder);
+        let cwire = cancel.to_v228_payload().expect("encode CancelOrder");
+        assert_eq!(decode_sent_v228(&cwire).expect("decode CancelOrder"), cancel);
+    }
 }

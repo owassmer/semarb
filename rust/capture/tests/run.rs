@@ -1331,12 +1331,24 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     .expect("coinbase buy");
     assert!(cb_buy == q_dec("1009"));
 
-    // 4. Unlisted venue whose wire format isn't declared MUST be refused (zero caller-trusted bypass):
+    // 4. IBKR (now declared in rows/sources/ibkr.json) refuses non-allowlisted endpoints;
+    //    genuinely unlisted venues whose wire format isn't declared MUST be refused (zero bypass):
     assert!(matches!(
         recompute_wire_order_bounds_with_view(
             Some(&view),
             "ibkr",
             "ibkr-acct",
+            "POST",
+            "/v1/orders",
+            Some(&json!({ "symbol": "EC-SPX", "qty": "5" })),
+        ),
+        Err("endpoint_not_allowlisted")
+    ));
+    assert!(matches!(
+        recompute_wire_order_bounds_with_view(
+            Some(&view),
+            "unlisted-venue",
+            "acct",
             "POST",
             "/v1/orders",
             Some(&json!({ "symbol": "EC-SPX", "qty": "5" })),

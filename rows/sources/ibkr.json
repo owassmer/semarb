@@ -1,0 +1,251 @@
+{
+  "schema_version": 1,
+  "origin": "ibkr",
+  "terms": [
+    {
+      "id": "ibkr.forecastex_taker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        },
+        {
+          "doc_key": "ibkr_commissions_fees",
+          "sha256": "ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3",
+          "file": "sources/ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3.html",
+          "from": "Prediction Markets Commissions",
+          "through": "USD 0.01</span> per contract"
+        }
+      ],
+      "why": "ForecastEx event contracts traded through IBKR charge a flat $0.01 per contract execution fee on each side (verified against live Paper DUR416015 whatIfOrder commissionAndFees=$0.10 on 10 CFBTC contracts).",
+      "scope": {
+        "role": "taker",
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": { "source": "const", "value": "0.01" },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        }
+      ],
+      "why": "ForecastEx charges the same $0.01 per contract fee to each side at execution (both liquidity-adding and liquidity-taking bids).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "per_contract",
+        "rate": { "source": "const", "value": "0.01" },
+        "rounding": "up",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.order_fee_fold",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution.",
+          "through": "ForecastEx uses a simple, explicit transaction fee: $0.01 per contract, charged to each side at execution."
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_Execution",
+          "sha256": "23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b",
+          "file": "sources/23c892542aba3c3548cfb8fc5dcf3a5b8a18db6295f3b8a253c03fad6673408b.proto",
+          "from": "Each partial fill has a separate ExecId.",
+          "through": "Each partial fill has a separate ExecId."
+        }
+      ],
+      "why": "IBKR reports commissions per execution (`CommissionAndFeesReport` keyed by `execId`) and ForecastEx charges its $0.01/contract fee independently on each execution.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "per_fill"
+      }
+    },
+    {
+      "id": "ibkr.balance_precision",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(h) The minimum Bid increment for each Forecast Contract is $0.01.",
+          "through": "(h) The minimum Bid increment for each Forecast Contract is $0.01."
+        }
+      ],
+      "why": "USD cash postings for IBKR ForecastEx contracts settle and debit in whole cents ($0.01, verified against live AccountSummary $59.00 and whatIfOrder equityWithLoanChange -$5.10).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_least_fill",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(f) The minimum unit of trading is one Forecast Contract.",
+          "through": "(f) The minimum unit of trading is one Forecast Contract."
+        }
+      ],
+      "why": "ForecastEx Rule 401(f) establishes whole-contract trading with a minimum unit of 1 Forecast Contract.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "least_fill",
+        "quantum": "1"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_price_tick",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(h) The minimum Bid increment for each Forecast Contract is $0.01.",
+          "through": "(h) The minimum Bid increment for each Forecast Contract is $0.01."
+        }
+      ],
+      "why": "ForecastEx Rule 401(h) fixes the minimum bid price increment at $0.01 (matches live IBKR reqMarketRule 32 increment=0.01 across FORECASTX contracts when ContractDetails minTick is not carried on OpenOrder frames).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "price_tick",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "ibkr.forecastex_contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "Settlement Value of $1.00 per",
+          "through": "Settlement Value of $1.00 per"
+        },
+        {
+          "doc_key": "forecastex_faq_html",
+          "sha256": "a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5",
+          "file": "sources/a0a5373ead9857c309361ec153e1d51463df5d6eac3592cf6d78cbc21f5df5b5.html",
+          "from": "At the contract&#x27;s expiration, it will settle at either $1.00",
+          "through": "or $0 if the contract&#x27;s answer is not correct."
+        }
+      ],
+      "why": "ForecastEx Rule 603(a) & Rule 401(i) define fully collateralized binary contracts settling at $1.00 or $0.00 (multiplier=1).",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false
+      }
+    },
+    {
+      "id": "ibkr.order_endpoints",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_PlaceOrderRequest",
+          "sha256": "6800802fc62086c053ee322d6bc1213efdb7b8910d629545fe73d2b7ad92ac85",
+          "file": "sources/6800802fc62086c053ee322d6bc1213efdb7b8910d629545fe73d2b7ad92ac85.proto",
+          "from": "message PlaceOrderRequest {",
+          "through": "optional Order order = 3;"
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_CancelOrderRequest",
+          "sha256": "437ec6f15e0ebccc4640eaaee5ebd65937beacf614b8b54e3f1532b9500d3acf",
+          "file": "sources/437ec6f15e0ebccc4640eaaee5ebd65937beacf614b8b54e3f1532b9500d3acf.proto",
+          "from": "message CancelOrderRequest {",
+          "through": "optional int32 orderId = 1;"
+        }
+      ],
+      "why": "Logical custodian allowlist targets for IBKR TWS protobuf PlaceOrder (canonical msgId=3, wire=203) and CancelOrder (canonical msgId=4, wire=204); note native TWS dispatch is TCP protobuf rather than HTTP.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "order_endpoints",
+        "endpoints": [
+          {
+            "method": "POST",
+            "path": "/tws/orders",
+            "is_cancel": false,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "DELETE",
+            "path": "/tws/orders/{id}",
+            "is_cancel": true,
+            "allowed_query_keys": []
+          }
+        ]
+      }
+    }
+  ]
+}
