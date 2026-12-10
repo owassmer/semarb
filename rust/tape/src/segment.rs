@@ -1,6 +1,7 @@
-//! Zstd-compressed append-only segment files with built-in `xxHash64` checksums and `F_FULLFSYNC`.
+//! Zstd-compressed append-only segment files with built-in `xxHash64` checksums, `F_FULLFSYNC`,
+//! and atomic torn-tail prefix recovery.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -13,18 +14,18 @@ const ZSTD_LEVEL: i32 = 3;
 
 /// Flush the underlying file descriptor all the way to non-volatile storage (`F_FULLFSYNC` on
 /// macOS, `fsync` on Linux). Used exclusively on money-moving `OrderIntent`, `Word`, `OrderOutcome`,
-/// and `Forecast` commits.
+/// `Forecast`, and durable retention/archival commits.
 pub fn flush_drive(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Fast OS-level metadata/data sync (`fsync`) used at segment roll and clean close.
+/// Fast OS-level metadata/data sync (`fsync`) used at segment roll, causal barriers, and clean close.
 pub fn flush_process(file: &File) -> io::Result<()> {
     rustix::fs::fsync(file).map_err(io::Error::from)
 }
 
-/// Sync the parent directory of `path` so a newly created segment directory entry survives power
-/// loss.
+/// Sync the parent directory of `path` so a newly created, renamed, or unlinked segment directory
+/// entry survives power loss.
 pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -41,6 +42,22 @@ fn new_encoder(file: File) -> io::Result<zstd::stream::write::Encoder<'static, F
     Ok(encoder)
 }
 
+/// Frame one raw body with its 4-byte little-endian length prefix.
+fn frame_raw_body(body: &[u8]) -> io::Result<Vec<u8>> {
+    if body.len() > MAX_ENVELOPE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "raw body exceeds MAX_ENVELOPE_BYTES",
+        ));
+    }
+    let len = u32::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "raw body exceeds u32"))?;
+    let mut framed = Vec::with_capacity(4 + body.len());
+    framed.extend_from_slice(&len.to_le_bytes());
+    framed.extend_from_slice(body);
+    Ok(framed)
+}
+
 /// Writer for a single zstd-compressed segment file. Each appended record is framed inside a
 /// checksummed zstd stream; calling `flush()` emits complete zstd blocks so concurrent tailing
 /// readers see every record immediately, while `append_durable_frame()` closes the zstd frame
@@ -49,6 +66,7 @@ fn new_encoder(file: File) -> io::Result<zstd::stream::write::Encoder<'static, F
 pub struct SegmentWriter {
     encoder: Option<zstd::stream::write::Encoder<'static, File>>,
     uncompressed_bytes: u64,
+    dirty_unsealed: bool,
 }
 
 impl SegmentWriter {
@@ -62,22 +80,52 @@ impl SegmentWriter {
         Ok(Self {
             encoder: Some(encoder),
             uncompressed_bytes: 0,
+            dirty_unsealed: false,
+        })
+    }
+
+    /// Open an existing closed zstd file for concatenating fresh checksummed zstd frames (used
+    /// for append-only `retention.zst`). Creates the file if absent.
+    pub fn open_append(path: &Path) -> io::Result<Self> {
+        let existed = path.exists();
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        if !existed {
+            sync_parent_dir(path)?;
+        }
+        let encoder = new_encoder(file)?;
+        Ok(Self {
+            encoder: Some(encoder),
+            uncompressed_bytes: 0,
+            dirty_unsealed: false,
         })
     }
 
     pub fn append(&mut self, env: &Envelope) -> io::Result<usize> {
         let bytes = encode_envelope(env)?;
+        self.write_framed(&bytes)
+    }
+
+    pub fn append_raw(&mut self, body: &[u8]) -> io::Result<usize> {
+        let bytes = frame_raw_body(body)?;
+        self.write_framed(&bytes)
+    }
+
+    fn write_framed(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let enc = self
             .encoder
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
-        enc.write_all(&bytes)?;
+        enc.write_all(bytes)?;
         let written = u64::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "byte length overflow"))?;
         self.uncompressed_bytes = self
             .uncompressed_bytes
             .checked_add(written)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "segment byte overflow"))?;
+        self.dirty_unsealed = true;
         Ok(bytes.len())
     }
 
@@ -89,11 +137,42 @@ impl SegmentWriter {
         enc.flush()
     }
 
+    /// Seal the active zstd frame (`xxHash64` trailer), `fsync` to OS storage, and open a fresh
+    /// concatenated zstd frame if any unsealed records were written since the last seal. Used as
+    /// the causal durability barrier on the rolling market store before committing a durable
+    /// custody/forecast/retention record to the permanent store.
+    pub fn seal_frame_sync(&mut self) -> io::Result<()> {
+        if !self.dirty_unsealed {
+            return Ok(());
+        }
+        let enc = self
+            .encoder
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
+        let file = enc.finish()?;
+        flush_process(&file)?;
+        self.encoder = Some(new_encoder(file)?);
+        self.dirty_unsealed = false;
+        Ok(())
+    }
+
     /// Append one durable WAL record, close its checksummed zstd frame (`xxHash64` trailer),
     /// force all bytes to non-volatile storage (`F_FULLFSYNC`), and open a fresh concatenated
     /// zstd frame on the same file for subsequent records.
     pub fn append_durable_frame(&mut self, env: &Envelope) -> io::Result<usize> {
         let len = self.append(env)?;
+        self.finish_durable_and_reopen()?;
+        Ok(len)
+    }
+
+    /// Append one durable raw body inside its own `xxHash64`-checksummed zstd frame + `F_FULLFSYNC`.
+    pub fn append_raw_durable_frame(&mut self, body: &[u8]) -> io::Result<usize> {
+        let len = self.append_raw(body)?;
+        self.finish_durable_and_reopen()?;
+        Ok(len)
+    }
+
+    fn finish_durable_and_reopen(&mut self) -> io::Result<()> {
         let enc = self
             .encoder
             .take()
@@ -101,7 +180,8 @@ impl SegmentWriter {
         let file = enc.finish()?;
         flush_drive(&file)?;
         self.encoder = Some(new_encoder(file)?);
-        Ok(len)
+        self.dirty_unsealed = false;
+        Ok(())
     }
 
     /// Uncompressed bytes written to this segment so far.
@@ -114,6 +194,7 @@ impl SegmentWriter {
         if let Some(enc) = self.encoder.take() {
             let file = enc.finish()?;
             flush_process(&file)?;
+            self.dirty_unsealed = false;
         }
         Ok(())
     }
@@ -133,14 +214,16 @@ impl Drop for SegmentWriter {
 ///
 /// Uses raw zstd streaming decompression directly over `File` so hitting EOF on a live growing
 /// segment never poisons the decoder: newly flushed zstd blocks and concatenated WAL frames are
-/// seamlessly picked up on the next `next_envelope()` call, while completed frames verify
-/// `xxHash64` checksums and `zdss_flush` buffers >64 KiB are drained completely.
+/// seamlessly picked up on the next `next_envelope()` / `next_raw_body()` call, while completed
+/// frames verify `xxHash64` checksums and `zstd_flush` buffers >64 KiB are drained completely.
 pub struct SegmentReader {
     file: File,
     decoder: RawDecoder<'static>,
     compressed: Vec<u8>,
     comp_pos: usize,
     pending_flush: bool,
+    in_open_frame: bool,
+    deferred_err: Option<io::Error>,
     plain: Vec<u8>,
     plain_pos: usize,
 }
@@ -155,15 +238,31 @@ impl SegmentReader {
             compressed: Vec::with_capacity(64 * 1024),
             comp_pos: 0,
             pending_flush: false,
+            in_open_frame: false,
+            deferred_err: None,
             plain: Vec::with_capacity(64 * 1024),
             plain_pos: 0,
         })
     }
 
+    /// Whether unread trailing bytes, an unclosed zstd frame, or a deferred decode error remain
+    /// after hitting EOF.
+    pub fn has_incomplete_tail(&self) -> bool {
+        self.deferred_err.is_some()
+            || self.in_open_frame
+            || self.pending_flush
+            || self.comp_pos < self.compressed.len()
+            || self.plain_pos < self.plain.len()
+    }
+
     /// Pull any newly available compressed bytes from `self.file` and decompress them into
     /// `self.plain`, draining zstd's internal flush buffer completely even for >64 KiB blocks.
     fn pump(&mut self) -> io::Result<bool> {
+        if let Some(err) = self.deferred_err.take() {
+            return Err(err);
+        }
         let mut progressed = false;
+        let mut produced_plain = false;
 
         if self.comp_pos > 0 {
             if self.comp_pos == self.compressed.len() {
@@ -195,22 +294,36 @@ impl SegmentReader {
         while self.comp_pos < self.compressed.len() || self.pending_flush {
             let mut in_buf = InBuffer::around(&self.compressed[self.comp_pos..]);
             let mut out_buf = OutBuffer::around(&mut out_chunk[..]);
-            let status = self.decoder.run(&mut in_buf, &mut out_buf)?;
+            let status = match self.decoder.run(&mut in_buf, &mut out_buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    if produced_plain || self.plain_pos < self.plain.len() {
+                        self.deferred_err = Some(err);
+                        return Ok(true);
+                    }
+                    return Err(err);
+                }
+            };
             let consumed = in_buf.pos();
             let produced = out_buf.pos();
             self.comp_pos += consumed;
             if produced > 0 {
                 self.plain.extend_from_slice(&out_chunk[..produced]);
                 progressed = true;
+                produced_plain = true;
             }
             if status == 0 {
                 // End of a zstd frame (xxHash64 verified). Reinit for any concatenated frame.
                 self.decoder.reinit()?;
                 self.pending_flush = false;
+                self.in_open_frame = false;
                 if self.comp_pos < self.compressed.len() {
                     continue;
                 }
                 break;
+            }
+            if consumed > 0 || produced > 0 {
+                self.in_open_frame = true;
             }
             self.pending_flush = produced == out_chunk.len();
             if consumed == 0 && produced == 0 {
@@ -221,8 +334,8 @@ impl SegmentReader {
         Ok(progressed)
     }
 
-    /// Read the next complete envelope, or `Ok(None)` when caught up to EOF / incomplete live tail.
-    pub fn next_envelope(&mut self) -> io::Result<Option<Envelope>> {
+    /// Read the next complete raw body, or `Ok(None)` when caught up to EOF / incomplete live tail.
+    pub fn next_raw_body(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             let avail = self.plain.len() - self.plain_pos;
             if avail >= 4 {
@@ -243,7 +356,7 @@ impl SegmentReader {
                 if avail >= frame_len {
                     let body_start = self.plain_pos + 4;
                     let body_end = self.plain_pos + frame_len;
-                    let env = decode_body(&self.plain[body_start..body_end])?;
+                    let body = self.plain[body_start..body_end].to_vec();
                     self.plain_pos = body_end;
                     if self.plain_pos == self.plain.len() {
                         self.plain.clear();
@@ -252,7 +365,7 @@ impl SegmentReader {
                         self.plain.drain(..self.plain_pos);
                         self.plain_pos = 0;
                     }
-                    return Ok(Some(env));
+                    return Ok(Some(body));
                 }
             }
             if !self.pump()? {
@@ -260,4 +373,120 @@ impl SegmentReader {
             }
         }
     }
+
+    /// Read the next complete envelope, or `Ok(None)` when caught up to EOF / incomplete live tail.
+    pub fn next_envelope(&mut self) -> io::Result<Option<Envelope>> {
+        match self.next_raw_body()? {
+            Some(body) => Ok(Some(decode_body(&body)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Outcome of scanning and (if torn/unclosed) atomically repairing a final segment file.
+pub struct SegmentRecovery<T> {
+    pub items: Vec<T>,
+    pub had_torn_tail: bool,
+    pub removed_empty: bool,
+}
+
+/// Strictly verify a closed (non-final) segment file: every zstd frame must close cleanly with
+/// verified `xxHash64` checksum and zero trailing unparsed bytes.
+pub fn verify_closed_raw_segment<T, F>(path: &Path, mut decode: F) -> io::Result<Vec<T>>
+where
+    F: FnMut(&[u8]) -> io::Result<T>,
+{
+    let mut reader = SegmentReader::open(path)?;
+    let mut items = Vec::new();
+    while let Some(body) = reader.next_raw_body()? {
+        items.push(decode(&body)?);
+    }
+    if reader.has_incomplete_tail() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "closed segment {} has incomplete or unclosed zstd tail",
+                path.display()
+            ),
+        ));
+    }
+    Ok(items)
+}
+
+/// Scan a final segment file and, if a crash left a torn/corrupt/unclosed tail, atomically
+/// rewrite ONLY the valid decoded prefix into a sealed `xxHash64`-checksummed zstd segment via
+/// `<path>.repaired.tmp` -> `fsync` -> `rename` -> `sync_parent_dir` (or unlink if 0 valid
+/// records survived).
+pub fn recover_raw_segment_tail<T, F>(
+    path: &Path,
+    mut decode: F,
+) -> io::Result<SegmentRecovery<T>>
+where
+    F: FnMut(&[u8]) -> io::Result<T>,
+{
+    let mut valid_bodies: Vec<Vec<u8>> = Vec::new();
+    let mut items: Vec<T> = Vec::new();
+    let mut saw_error = false;
+    let incomplete_tail;
+    {
+        let mut reader = SegmentReader::open(path)?;
+        loop {
+            match reader.next_raw_body() {
+                Ok(Some(body)) => match decode(&body) {
+                    Ok(item) => {
+                        valid_bodies.push(body);
+                        items.push(item);
+                    }
+                    Err(_) => {
+                        saw_error = true;
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+        incomplete_tail = reader.has_incomplete_tail();
+    }
+
+    let had_torn_tail = saw_error || incomplete_tail;
+    if !had_torn_tail {
+        return Ok(SegmentRecovery {
+            items,
+            had_torn_tail: false,
+            removed_empty: false,
+        });
+    }
+
+    if valid_bodies.is_empty() {
+        fs::remove_file(path)?;
+        sync_parent_dir(path)?;
+        return Ok(SegmentRecovery {
+            items,
+            had_torn_tail: true,
+            removed_empty: true,
+        });
+    }
+
+    let tmp_path = path.with_extension("zst.repaired.tmp");
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    {
+        let mut w = SegmentWriter::create(&tmp_path)?;
+        for body in &valid_bodies {
+            w.append_raw(body)?;
+        }
+        w.finish()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    sync_parent_dir(path)?;
+    Ok(SegmentRecovery {
+        items,
+        had_torn_tail: true,
+        removed_empty: false,
+    })
 }

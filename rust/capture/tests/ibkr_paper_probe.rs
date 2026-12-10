@@ -568,6 +568,7 @@ fn live_ibkr_paper_custodian_order_drill() {
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
         retain_closed_segments: None,
+        archive_dir: None,
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: false,

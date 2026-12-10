@@ -212,6 +212,7 @@ pub struct CaptureConfig {
     pub stop_file: Option<PathBuf>,
     pub disk_floor_bytes: u64,
     pub retain_closed_segments: Option<usize>,
+    pub archive_dir: Option<PathBuf>,
     pub word_path: Option<PathBuf>,
     pub trust: Arc<TrustStore>,
     /// Whether to launch background venue/NTP network workers (`true` in production; `false` in
@@ -275,6 +276,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     let tape_cfg = TapeConfig {
         max_segment_bytes: 64 * 1024 * 1024,
         retain_closed_segments: config.retain_closed_segments,
+        archive_dir: config.archive_dir.clone(),
     };
     let writer = Arc::new(
         TapeWriter::open(&config.directory, tape_cfg)

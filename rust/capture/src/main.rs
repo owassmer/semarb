@@ -20,7 +20,7 @@ use wire::tls::TrustStore;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--stop-file PATH] \
-                     [--floor BYTES] [--retain-segments N] [--word PATH]";
+                     [--floor BYTES] [--retain-segments N] [--archive-dir PATH] [--word PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -38,6 +38,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut stop_file = None;
     let mut disk_floor_bytes = DEFAULT_FLOOR;
     let mut retain_closed_segments = None;
+    let mut archive_dir = None;
     let mut word_path = None;
 
     while let Some(flag) = args.next() {
@@ -112,6 +113,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
                     .map_err(|_| format!("--retain-segments {val:?} is not an integer"))?;
                 retain_closed_segments = Some(n);
             }
+            "--archive-dir" => archive_dir = Some(PathBuf::from(val)),
             "--word" => word_path = Some(PathBuf::from(val)),
             other => return Err(format!("unknown flag {other:?}; {USAGE}")),
         }
@@ -147,6 +149,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         stop_file,
         disk_floor_bytes,
         retain_closed_segments,
+        archive_dir,
         word_path,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: true,

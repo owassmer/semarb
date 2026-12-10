@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use codec::FRAME_KIND_HISTORY_COMPLETE;
 use serde_json::{json, Value};
 use tape::record::{Direction, Record};
+use tape::retention::StorageClass;
 use tape::store::TapeWriter;
 use wire::credentials::Credentials;
 use wire::http1::{HttpConnection, Response};
@@ -126,7 +127,27 @@ fn sign_headers(
 }
 
 fn append_or_stop(writer: &TapeWriter, stop: &StopSignal, record: Record) -> bool {
-    match writer.append(record) {
+    let class = match &record {
+        Record::Frame {
+            origin,
+            channel,
+            account,
+            direction: Direction::In,
+            kind,
+            payload,
+            ..
+        } if codec::frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
+            StorageClass::Rolling
+        }
+        Record::Began { .. }
+        | Record::Stopped { .. }
+        | Record::Word { .. }
+        | Record::OrderIntent { .. }
+        | Record::OrderOutcome { .. }
+        | Record::Forecast { .. }
+        | Record::Frame { .. } => StorageClass::Permanent,
+    };
+    match writer.append_with_class(record, class) {
         Ok(_) => true,
         Err(err) => {
             eprintln!("capture: fatal tape write error: {err}");

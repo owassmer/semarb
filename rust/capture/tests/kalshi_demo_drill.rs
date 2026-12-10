@@ -1105,6 +1105,7 @@ fn live_kalshi_demo_order_drill() {
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
         retain_closed_segments: None,
+        archive_dir: None,
         word_path: Some(word_file),
         trust: Arc::clone(&trust),
         enable_feeds: false,

@@ -233,3 +233,37 @@ pub enum Event {
 pub fn scoped_key(id: &Scoped) -> (Vec<u8>, Vec<u8>) {
     (id.registry().to_vec(), id.code().to_vec())
 }
+
+impl Event {
+    /// Whether this domain event carries permanent account, custody, provenance, determination,
+    /// settlement, lifecycle, or authoritative observation state that MUST never be dropped by
+    /// rolling market-data retention.
+    ///
+    /// Only transient order-book snapshots/deltas (`BookSnapshot`, `BookUpdates`) and public trade
+    /// prints (`TradePrint`) are rolling-eligible, and even those are promoted verbatim if pinned
+    /// as evidence by any permanent decision, forecast, or order.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. } => false,
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::Report { .. }
+            | Event::BalanceAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::HistoryWindow { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => true,
+        }
+    }
+}

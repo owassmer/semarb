@@ -81,6 +81,37 @@ pub fn decode_frame(
     }
 }
 
+/// Classify whether an inbound wire frame is strictly pure transient market data eligible for
+/// rolling retention (`true`), or must be stored permanently on the unpruned ledger (`false`).
+///
+/// Uses the single canonical [`decode_frame`] parser and [`view::Event::is_permanent`] so mixed
+/// WebSocket channels (e.g. Kalshi `ws/v2` carrying both `orderbook_delta` and
+/// `market_lifecycle_v2`/`cfbenchmarks_value`/`milestone_updated`, or PMUS `ws/markets` carrying
+/// `EVENT_TIER_1` settlement candidates) route every permanent, mixed, history-completion, or
+/// unrecognized/error frame to permanent storage with its exact original bytes and identity.
+pub fn frame_is_rolling_market_data(
+    origin: &str,
+    channel: &str,
+    account: &str,
+    kind: u16,
+    payload: &[u8],
+) -> bool {
+    if kind == FRAME_KIND_HISTORY_COMPLETE {
+        return false;
+    }
+    let is_market_ws = matches!(
+        (origin, channel),
+        ("kalshi", "ws/v2") | ("polymarket-us", "ws/markets") | ("coinbase", "ws/advanced")
+    );
+    if !is_market_ws {
+        return false;
+    }
+    match decode_frame(origin, channel, account, 0, payload) {
+        Ok(events) => events.iter().all(|ev| !ev.is_permanent()),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +301,49 @@ mod tests {
             pmus_ev.as_slice(),
             [Event::TradePrint { side: Some(Side::Sell), price, qty, trade_id, .. }]
             if *price == q("0.1000") && *qty == q("5.0000") && trade_id == "E7S9RMRG7688"
+        ));
+    }
+
+    #[test]
+    fn mixed_channel_classification_keeps_permanent_and_error_frames_out_of_rolling_store() {
+        // Pure L2 / ticker / trade on WS channels -> rolling-eligible
+        let k_delta = br#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KX-1","price_dollars":"0.45","delta_fp":"10","side":"yes"}}"#;
+        assert!(frame_is_rolling_market_data("kalshi", "ws/v2", "", 1, k_delta));
+        let cb_l2 = br#"{"channel":"l2_data","sequence_num":42,"events":[{"type":"update","product_id":"BTC-USD","updates":[{"side":"bid","price_level":"94000.00","new_quantity":"1.25"}]}]}"#;
+        assert!(frame_is_rolling_market_data("coinbase", "ws/advanced", "", 1, cb_l2));
+        let pmus_tr = br#"{"requestId":"tr-sub-1","subscriptionType":"SUBSCRIPTION_TYPE_TRADE","trade":{"marketSlug":"tec-mls-winner-2026-11-07-stl","price":{"value":"0.1000","currency":"USD"},"quantity":{"value":"5.0000","currency":"USD"},"tradeTime":"2026-12-10T01:06:44.450587083Z","maker":{"side":"ORDER_SIDE_BUY"},"taker":{"side":"ORDER_SIDE_SELL"},"id":"E7S9RMRG7688","state":"TRADE_STATE_NEW"}}"#;
+        assert!(frame_is_rolling_market_data(
+            "polymarket-us",
+            "ws/markets",
+            "",
+            1,
+            pmus_tr
+        ));
+
+        // Permanent domain events arriving on the SAME WS channel -> MUST stay permanent!
+        let k_lifecycle = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"determined","market_ticker":"KXBTC-1","result":"yes","settlement_value":"1.0000"}}"#;
+        assert!(!frame_is_rolling_market_data("kalshi", "ws/v2", "", 1, k_lifecycle));
+        let k_cfb = br#"{"type":"cfbenchmarks_value","msg":{"index_id":"BRTI","value_usd":"94123.45","source_ts_ms":1796155200500}}"#;
+        assert!(!frame_is_rolling_market_data("kalshi", "ws/v2", "", 1, k_cfb));
+        let k_ev = br#"{"type":"event_lifecycle","sid":5,"seq":8,"msg":{"event_ticker":"KXQUICK-26DEC09","series_ticker":"KXQUICK","collateral_return_type":"MECNET"}}"#;
+        assert!(!frame_is_rolling_market_data("kalshi", "ws/v2", "", 1, k_ev));
+        // Error / unrecognized WS frames -> fail-closed Permanent!
+        let k_err = br#"{"type":"error","msg":{"code":6,"msg":"Already subscribed"}}"#;
+        assert!(!frame_is_rolling_market_data("kalshi", "ws/v2", "", 1, k_err));
+        // REST / account / series / IBKR / NTP / history-complete -> ALWAYS Permanent!
+        assert!(!frame_is_rolling_market_data(
+            "kalshi",
+            "rest/series",
+            "",
+            200,
+            b"{}"
+        ));
+        assert!(!frame_is_rolling_market_data(
+            "kalshi",
+            "ws/v2",
+            "",
+            FRAME_KIND_HISTORY_COMPLETE,
+            k_delta
         ));
     }
 }

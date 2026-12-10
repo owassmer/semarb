@@ -10,17 +10,19 @@
 //!   and `NetLiquidation` (`$59.00` each) and report `CashCheck::Unestablished` (zero fabricated
 //!   opening balance)
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use codec::FRAME_KIND_HISTORY_COMPLETE;
+use codec::{frame_is_rolling_market_data, FRAME_KIND_HISTORY_COMPLETE};
 use exact::cumulative::Cumulative;
 use exact::fees::CashCheck;
 use exact::num::{Mag, PosMag, Sign, Q};
 use intake::Fold;
 use serde_json::Value;
 use tape::record::{Direction, DispatchStatus, Record, Seq};
-use tape::store::{TapeConfig, TapeReader, TapeWriter};
+use tape::retention::StorageClass;
+use tape::store::{list_ledger_segments, list_segments, TapeConfig, TapeReader, TapeWriter};
 use view::{Event, ReconciliationWindow};
 
 fn evidence() -> PathBuf {
@@ -725,6 +727,583 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
     assert_eq!(lv.open_reserves().len(), 1);
     assert_eq!(lv.listings().len(), rv.listings().len());
+}
+
+/// Move 1 Commit 1 real-data acceptance test:
+/// Proves that the same retained real 4-venue history produces the exact same account state,
+/// reconciled balances (`$0.000000` residual), cumulative order/fill state, outstanding custody
+/// exposure, authorization (`Word`) usage, applicable provenance (listings/series/determinations),
+/// and pinned evidence in exact `Seq` order before and after:
+/// 1. Aggressive rolling market-data pruning (`retain_closed_segments = Some(1)`),
+/// 2. Abrupt crash + corrupt torn tails on BOTH the final permanent `ledger` and final rolling
+///    `seg` segments,
+/// 3. Restart & post-restart appends,
+/// 4. Local replay (`TapeReader::open`), SHA-256-verified archival replay
+///    (`TapeReader::open_with_archive`), and unreceipted tamper rejection.
+#[test]
+fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_four_venue_data() {
+    let dir = scratch("dual-store-real");
+    let arch = scratch("dual-store-arch");
+    let cfg = TapeConfig {
+        max_segment_bytes: 32 * 1024,
+        retain_closed_segments: Some(1),
+        archive_dir: Some(arch.clone()),
+    };
+
+    let mut live_fold = Fold::new();
+    live_fold
+        .load_default_venue_terms()
+        .expect("load venue terms");
+    let mut live_envelopes = Vec::new();
+
+    // Helper: route frames through canonical `codec::frame_is_rolling_market_data` exactly as
+    // production `capture::feeds::append_or_stop` does!
+    fn push_classified(
+        writer: &TapeWriter,
+        live_fold: &mut Fold,
+        live_envelopes: &mut Vec<tape::record::Envelope>,
+        rec: Record,
+    ) -> Seq {
+        let class = match &rec {
+            Record::Frame {
+                origin,
+                channel,
+                account,
+                direction: Direction::In,
+                kind,
+                payload,
+                ..
+            } if frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
+                StorageClass::Rolling
+            }
+            Record::Began { .. }
+            | Record::Stopped { .. }
+            | Record::Word { .. }
+            | Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::Frame { .. } => StorageClass::Permanent,
+        };
+        let env = writer.append_with_class(rec, class).expect("append");
+        let out = live_fold.take(&env);
+        assert!(
+            out.decode_error.is_none(),
+            "live decode error seq={}: {:?}",
+            env.seq.0,
+            out.decode_error
+        );
+        let s = env.seq;
+        live_envelopes.push(env);
+        s
+    }
+
+    // === RUN 1: Real 4-venue inception/retained histories interleaved with rolling L2 ticks ===
+    let pinned_book_seq: Seq;
+    {
+        let writer = TapeWriter::open(&dir, cfg.clone()).expect("open run 1");
+
+        let began = writer
+            .append_durable(Record::Began {
+                run_id: 101,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x11u8; 32],
+            })
+            .expect("began");
+        let _ = live_fold.take(&began);
+        live_envelopes.push(began);
+
+        // 1. Real PMUS 71-page genesis activity traversal + balance ($155.4499, $0 residual).
+        let cap = "20261205T073848Z";
+        let manifest: Value =
+            serde_json::from_slice(&evidence::read(&format!("{cap}/manifest.json"))).expect("json");
+        let entries = manifest["entries"].as_array().expect("entries");
+        let last_act = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["path"].as_str() == Some("/v1/portfolio/activities"))
+            .map(|(i, _)| i)
+            .next_back()
+            .expect("pmus activities");
+        for (idx, entry) in entries.iter().enumerate() {
+            let path = entry["path"].as_str().expect("path");
+            let ch = match path {
+                "/v1/account/balances" => "rest/balances",
+                "/v1/portfolio/activities" => "rest/activities",
+                _ => continue,
+            };
+            let kind = if idx == last_act {
+                FRAME_KIND_HISTORY_COMPLETE
+            } else {
+                200
+            };
+            push_classified(
+                &writer,
+                &mut live_fold,
+                &mut live_envelopes,
+                Record::Frame {
+                    stream_id: 2,
+                    origin: "polymarket-us".to_owned(),
+                    channel: ch.to_owned(),
+                    account: "pmus-acct".to_owned(),
+                    direction: Direction::In,
+                    kind,
+                    payload: evidence::read(&format!("{cap}/{}", entry["file"].as_str().expect("f"))),
+                },
+            );
+        }
+
+        // 2. Rolling L2 orderbook snapshot that will be PINNED by OrderIntent & Forecast below!
+        pinned_book_seq = push_classified(
+            &writer,
+            &mut live_fold,
+            &mut live_envelopes,
+            Record::Frame {
+                stream_id: 10,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: br#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC-PINNED","yes_dollars_fp":[["0.42","100.00"]],"no_dollars_fp":[["0.56","100.00"]]}}"#.to_vec(),
+            },
+        );
+
+        // 3. Mixed Kalshi ws/v2 frames: lifecycle + determination + CFB benchmark MUST stay Permanent
+        //    even though they arrive on the exact same `ws/v2` channel as rolling L2 deltas!
+        push_classified(
+            &writer,
+            &mut live_fold,
+            &mut live_envelopes,
+            Record::Frame {
+                stream_id: 10,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: br#"{"type":"event_lifecycle","sid":5,"seq":8,"msg":{"event_ticker":"KXPINNED-EV","series_ticker":"KXPINNED","collateral_return_type":"MECNET"}}"#.to_vec(),
+            },
+        );
+        push_classified(
+            &writer,
+            &mut live_fold,
+            &mut live_envelopes,
+            Record::Frame {
+                stream_id: 10,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: br#"{"type":"market_lifecycle_v2","msg":{"event_type":"determined","market_ticker":"KXBTC-DET","result":"yes","settlement_value":"1.0000"}}"#.to_vec(),
+            },
+        );
+
+        // 4. Real Kalshi balance + order + fills.
+        push_classified(
+            &writer,
+            &mut live_fold,
+            &mut live_envelopes,
+            Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/balance".to_owned(),
+                account: "kalshi-member".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: evidence::read("20261205T073848Z/kalshi/portfolio_balance.json"),
+            },
+        );
+        push_classified(
+            &writer,
+            &mut live_fold,
+            &mut live_envelopes,
+            Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/order".to_owned(),
+                account: "kalshi-member".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: evidence::read(
+                    "20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json",
+                ),
+            },
+        );
+        push_classified(
+            &writer,
+            &mut live_fold,
+            &mut live_envelopes,
+            Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/fills".to_owned(),
+                account: "kalshi-member".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: evidence::read("20261205T0700Z/kalshi/portfolio_fills_p1.json"),
+            },
+        );
+
+        // 5. Real Coinbase full USD transactions + fills ($0.16029, $0 residual).
+        let cb_doc: Value = serde_json::from_slice(
+            &fs::read(evidence().join("fixtures/coinbase/account/usd_order_settlement.json"))
+                .expect("cb doc"),
+        )
+        .expect("cb json");
+        let cb_ex = cb_doc["exchanges"].as_array().expect("exchanges");
+        let last_tx = cb_ex
+            .iter()
+            .enumerate()
+            .filter(|(_, ex)| {
+                let t = ex["target"].as_str().expect("t");
+                let mut s = t.split('/');
+                matches!((s.next(), s.next(), s.next()), (Some(""), Some("v2"), Some("accounts")))
+            })
+            .map(|(i, _)| i)
+            .next_back()
+            .expect("cb tx");
+        let last_fills = cb_ex
+            .iter()
+            .enumerate()
+            .filter(|(_, ex)| {
+                ex["target"].as_str() == Some("/api/v3/brokerage/orders/historical/fills")
+            })
+            .map(|(i, _)| i)
+            .next_back()
+            .expect("cb fills");
+        for (i, ex) in cb_ex.iter().enumerate() {
+            let target = ex["target"].as_str().expect("target");
+            let mut segs = target.split('/');
+            let is_v2_tx = matches!(
+                (segs.next(), segs.next(), segs.next()),
+                (Some(""), Some("v2"), Some("accounts"))
+            );
+            let ch = match target {
+                "/api/v3/brokerage/accounts" => "rest/accounts",
+                "/api/v3/brokerage/orders/historical/fills" => "rest/fills",
+                "/api/v3/brokerage/market/products/USDT-USD" => "rest/product",
+                _ if is_v2_tx => "rest/transactions",
+                _ => continue,
+            };
+            let kind = if i == last_tx || i == last_fills {
+                FRAME_KIND_HISTORY_COMPLETE
+            } else {
+                200
+            };
+            push_classified(
+                &writer,
+                &mut live_fold,
+                &mut live_envelopes,
+                Record::Frame {
+                    stream_id: 3,
+                    origin: "coinbase".to_owned(),
+                    channel: ch.to_owned(),
+                    account: "cb-acct".to_owned(),
+                    direction: Direction::In,
+                    kind,
+                    payload: serde_json::to_vec(&ex["body"]).expect("body"),
+                },
+            );
+        }
+
+        // 6. Real IBKR TWS v228 AccountSummary ($59.00) + positions.
+        let ib_doc: Value = serde_json::from_slice(
+            &fs::read(evidence().join("fixtures/ibkr/account/tws_v228_history_window.json"))
+                .expect("ibkr hw"),
+        )
+        .expect("ibkr json");
+        for fr in ib_doc["frames"].as_array().expect("frames") {
+            if fr["kind"].as_str() == Some("received") {
+                push_classified(
+                    &writer,
+                    &mut live_fold,
+                    &mut live_envelopes,
+                    Record::Frame {
+                        stream_id: 4,
+                        origin: "ibkr".to_owned(),
+                        channel: "ibkr/tws-api".to_owned(),
+                        account: "U00000000".to_owned(),
+                        direction: Direction::In,
+                        kind: 0,
+                        payload: decode_hex(fr["hex"].as_str().expect("hex")),
+                    },
+                );
+            }
+        }
+
+        // 7. Durable Word + OrderIntent (pinning `pinned_book_seq`) + WireUncertain OrderOutcome +
+        //    prospective Forecast (pinning `pinned_book_seq`).
+        let word_env = writer
+            .append_durable(Record::Word {
+                said: "commit1-real".to_owned(),
+                at: "2026-12-10T18:00:00Z".to_owned(),
+                given_in: "gate".to_owned(),
+                bound_asset: "USD".to_owned(),
+                bound_loss: "25.00".to_owned(),
+                acting: vec![
+                    "kalshi".to_owned(),
+                    "polymarket-us".to_owned(),
+                    "coinbase".to_owned(),
+                    "ibkr".to_owned(),
+                ],
+            })
+            .expect("word");
+        let _ = live_fold.take(&word_env);
+        live_envelopes.push(word_env);
+
+        let intent_env = writer
+            .append_durable_with_deps(
+                Record::OrderIntent {
+                    client_order_id: "c1-ord-1".to_owned(),
+                    origin: "kalshi".to_owned(),
+                    account: "kalshi-member".to_owned(),
+                    asset: "USD".to_owned(),
+                    worst_debit: "4.20".to_owned(),
+                    worst_loss: "4.20".to_owned(),
+                    deadline_monotonic_ns: 999_999_999,
+                    payload: b"{\"ticker\":\"KXBTC-PINNED\"}".to_vec(),
+                },
+                &[pinned_book_seq],
+            )
+            .expect("intent");
+        let _ = live_fold.take(&intent_env);
+        live_envelopes.push(intent_env);
+
+        let out_env = writer
+            .append_durable(Record::OrderOutcome {
+                client_order_id: "c1-ord-1".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "kalshi-member".to_owned(),
+                status: DispatchStatus::WireUncertain,
+                detail: "simulated_timeout".to_owned(),
+            })
+            .expect("outcome");
+        let _ = live_fold.take(&out_env);
+        live_envelopes.push(out_env);
+
+        let fc_env = writer
+            .append_durable_with_deps(
+                Record::Forecast {
+                    cut: pinned_book_seq,
+                    model_training_cut: Seq(0),
+                    listing_registry: "kalshi".to_owned(),
+                    listing_code: "KXBTC-PINNED".to_owned(),
+                    probabilities: vec!["0.45".to_owned(), "0.55".to_owned()],
+                    weights_sha256: [0x22u8; 32],
+                },
+                &[pinned_book_seq],
+            )
+            .expect("forecast");
+        let _ = live_fold.take(&fc_env);
+        live_envelopes.push(fc_env);
+
+        // 8. Stream enough rolling L2 deltas to rotate and prune multiple rolling segments
+        //    (including `seg_00000000.zst` which originally held `pinned_book_seq`!).
+        for seq_num in 2u64..=900 {
+            let payload = format!(
+                "{{\"type\":\"orderbook_delta\",\"sid\":1,\"seq\":{seq_num},\"msg\":{{\"market_ticker\":\"KXBTC-NOISE-{}\",\"price_dollars\":\"0.50\",\"delta_fp\":\"1.00\",\"side\":\"yes\"}}}}",
+                seq_num % 17
+            )
+            .into_bytes();
+            push_classified(
+                &writer,
+                &mut live_fold,
+                &mut live_envelopes,
+                Record::Frame {
+                    stream_id: 10,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload,
+                },
+            );
+        }
+
+        // Verify pruning actually fired on rolling segments while permanent ledger stayed intact!
+        assert!(
+            !dir.join("seg_00000000.zst").exists(),
+            "seg_00000000.zst should have been archived and pruned locally"
+        );
+        assert!(
+            arch.join("seg_00000000.zst").exists(),
+            "seg_00000000.zst should be durably archived"
+        );
+        assert!(
+            dir.join("ledger_00000000.zst").exists(),
+            "permanent ledger segment 0 must never be pruned"
+        );
+
+        // Simulate abrupt crash without close()!
+        drop(writer);
+    }
+
+    // Corrupt torn tails on BOTH the final permanent ledger segment and final rolling segment!
+    let (_, last_ledger) = list_ledger_segments(&dir)
+        .expect("ledger segs")
+        .pop()
+        .expect("has ledger");
+    let (_, last_market) = list_segments(&dir)
+        .expect("market segs")
+        .pop()
+        .expect("has market");
+    {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&last_ledger)
+            .expect("open ledger");
+        f.write_all(&[0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xde, 0xad, 0xbe])
+            .expect("corrupt ledger tail");
+    }
+    {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&last_market)
+            .expect("open market");
+        f.write_all(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xca, 0xfe])
+            .expect("corrupt market tail");
+    }
+
+    // === RUN 2: Recover from torn tails, restart cleanly, append post-restart records ===
+    {
+        let expected_next = Seq(u64::try_from(live_envelopes.len()).expect("len"));
+        let writer2 = TapeWriter::open(&dir, cfg).expect("reopen and recover torn tails");
+        assert_eq!(writer2.next_seq(), expected_next);
+        let began2 = writer2
+            .append_durable(Record::Began {
+                run_id: 102,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x11u8; 32],
+            })
+            .expect("began2");
+        let _ = live_fold.take(&began2);
+        live_envelopes.push(began2);
+        writer2.close("clean_shutdown").expect("close run 2");
+    }
+
+    // === Cold local replay (after pruning + torn-tail crash recovery + restart) ===
+    let mut local_fold = Fold::new();
+    local_fold
+        .load_default_venue_terms()
+        .expect("load venue terms");
+    let mut local_reader = TapeReader::open(&dir).expect("open local reader");
+    let mut saw_pinned_at_exact_seq = false;
+    let mut local_count = 0usize;
+    while let Some(env) = local_reader.read_next().expect("local read") {
+        if env.seq == pinned_book_seq {
+            saw_pinned_at_exact_seq = true;
+        }
+        let out = local_fold.take(&env);
+        assert!(
+            out.decode_error.is_none(),
+            "local replay decode error seq={}: {:?}",
+            env.seq.0,
+            out.decode_error
+        );
+        local_count += 1;
+    }
+    assert!(
+        saw_pinned_at_exact_seq,
+        "pinned rolling L2 book seq={} must be promoted verbatim in exact Seq order",
+        pinned_book_seq.0
+    );
+    assert!(
+        local_count < live_envelopes.len(),
+        "local replay must have actually pruned transient unpinned rolling ticks"
+    );
+
+    let lv = live_fold.view();
+    let rv = local_fold.view();
+    assert_eq!(lv.accounts().len(), rv.accounts().len());
+    assert!(lv.accounts().len() >= 4);
+    for (k, la) in lv.accounts() {
+        let ra = rv.accounts().get(k).expect("matching replay account");
+        assert!(la.attested_available == ra.attested_available);
+        assert!(la.attested_total_cash == ra.attested_total_cash);
+        assert!(la.attested_net_liquidation == ra.attested_net_liquidation);
+        assert_eq!(la.postings.len(), ra.postings.len());
+        assert_eq!(la.fills.len(), ra.fills.len());
+        assert_eq!(la.orders.len(), ra.orders.len());
+        assert!(la.reconcile() == ra.reconcile());
+    }
+    // Verify PMUS $155.4499 and Coinbase $0.16029 still reconcile to exact $0.000000 residual!
+    let usd = exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
+    let pmus_ledger = rv
+        .account("polymarket-us", "pmus-acct", &usd)
+        .expect("pmus account");
+    assert!(
+        matches!(pmus_ledger.reconcile(), CashCheck::Reconciled { balance, postings: 2676 } if balance == q(1_554_499, 10_000)),
+        "PMUS inception conservation broke after pruning+restart: {}",
+        describe_check(&pmus_ledger.reconcile())
+    );
+    let cb_ledger = rv.account("coinbase", "cb-acct", &usd).expect("cb account");
+    assert!(
+        matches!(cb_ledger.reconcile(), CashCheck::Reconciled { balance, postings: 23 } if balance == q(16_029, 100_000)),
+        "Coinbase inception conservation broke after pruning+restart: {}",
+        describe_check(&cb_ledger.reconcile())
+    );
+    // Verify custody exposure, Word authorization, forecasts, listings, determinations & pinned book!
+    assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
+    assert_eq!(rv.open_reserves().len(), 1);
+    assert_eq!(lv.forecasts().len(), rv.forecasts().len());
+    assert_eq!(rv.forecasts().len(), 1);
+    assert_eq!(lv.listings().len(), rv.listings().len());
+    assert_eq!(lv.payout_fixes().len(), rv.payout_fixes().len());
+    assert!(
+        !rv.payout_fixes().is_empty(),
+        "mixed-channel Kalshi ws/v2 determination must survive rolling pruning"
+    );
+    let pinned_ag =
+        exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXBTC-PINNED"));
+    let live_book = lv
+        .book("kalshi", &pinned_ag)
+        .expect("live View must hold pinned rolling L2 book");
+    let replay_book = rv
+        .book("kalshi", &pinned_ag)
+        .expect("pinned rolling L2 book must remain present in replayed View after seg_0 pruning");
+    assert_eq!(live_book.cut, pinned_book_seq.0);
+    assert_eq!(replay_book.cut, pinned_book_seq.0);
+    assert_eq!(live_book.bids.len(), replay_book.bids.len());
+    assert_eq!(live_book.asks.len(), replay_book.asks.len());
+
+    // === SHA-256 archival replay rehydrates 100% of pruned rolling records byte-identically ===
+    let mut arch_reader = TapeReader::open_with_archive(&dir, &arch).expect("open archive reader");
+    let mut arch_envs = Vec::new();
+    while let Some(env) = arch_reader.read_next().expect("archive read") {
+        if !matches!(env.record, Record::Stopped { .. }) {
+            arch_envs.push(env);
+        }
+    }
+    assert_eq!(
+        arch_envs, live_envelopes,
+        "archival replay must reproduce every single envelope byte-for-byte in exact Seq order"
+    );
+
+    // === Negative control: unreceipted deletion of a surviving rolling segment MUST fail closed ===
+    let surviving = list_segments(&dir).expect("surviving");
+    let (_, victim) = surviving.last().expect("surviving market segment");
+    fs::remove_file(victim).expect("tamper unlink");
+    let mut tamper_reader = TapeReader::open(&dir).expect("open tamper reader");
+    let mut rejected = false;
+    loop {
+        match tamper_reader.read_next() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                rejected = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        rejected,
+        "unreceipted deletion of surviving rolling segment MUST fail closed"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&arch);
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

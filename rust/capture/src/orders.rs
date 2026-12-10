@@ -38,7 +38,7 @@ use exact::schema::Side;
 use intake::Fold;
 use serde_json::{json, Value};
 use tape::clock;
-use tape::record::{Direction, DispatchStatus, Record};
+use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::store::{TapeReader, TapeWriter};
 use tape::submission::{PendingSubmission, Submissions};
 use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
@@ -1200,7 +1200,43 @@ fn handle_order(
             None
         };
 
-    // 1. Write-ahead F_FULLFSYNC durable typed intent BEFORE touching the wire!
+    // Collect explicit evidence dependencies cited by the caller (if any) so rolling retention
+    // preserves the exact frames supporting this order decision verbatim.
+    let mut evidence_seqs: Vec<Seq> = Vec::new();
+    if let Some(raw_deps) = req.get("evidence_seqs") {
+        let Some(arr) = raw_deps.as_array() else {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "invalid_evidence_seqs",
+            );
+            return;
+        };
+        for item in arr {
+            let Some(n) = item.as_u64() else {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    "invalid_evidence_seqs",
+                );
+                return;
+            };
+            let s = Seq(n);
+            if !evidence_seqs.contains(&s) {
+                evidence_seqs.push(s);
+            }
+        }
+    }
+
+    // 1. Write-ahead F_FULLFSYNC durable typed intent (plus evidence pins) BEFORE touching wire!
     let intent_meta = json!({
         "method": method,
         "target": target,
@@ -1218,7 +1254,7 @@ fn handle_order(
         deadline_monotonic_ns: deadline_mono,
         payload: intent_meta,
     };
-    if let Err(err) = writer.append_durable(intent) {
+    if let Err(err) = writer.append_durable_with_deps(intent, &evidence_seqs) {
         eprintln!("capture: WAL OrderIntent F_FULLFSYNC failed: {err}");
         let _ = pending.reply(false, "wal_fsync_failed");
         stop.trigger("wal_fsync_failed");
