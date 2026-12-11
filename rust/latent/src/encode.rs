@@ -505,6 +505,18 @@ pub(crate) fn event(
             b.q(qty);
             b.finish()
         }
+        Event::RfqSignal {
+            side, qty, price, ..
+        } => {
+            let mut b = Builder::new(Kind::TradePrint, subject, since_ns);
+            match side {
+                Some(s) => b.extend(&side_bits(*s)),
+                None => b.extend(&[0.0, 0.0]),
+            }
+            b.opt_q(price.as_ref());
+            b.opt_q(qty.as_ref());
+            b.finish()
+        }
         Event::Determination {
             value,
             unit,
@@ -580,6 +592,18 @@ pub(crate) fn event(
             b.opt_q(available.as_ref());
             b.opt_q(hold.as_ref());
             b.opt_q(net_liquidation.as_ref());
+            b.finish()
+        }
+        Event::PositionAttested {
+            qty,
+            cost_basis,
+            realized_pnl,
+            ..
+        } => {
+            let mut b = Builder::new(Kind::BalanceAttested, subject, since_ns);
+            b.q(qty);
+            b.opt_q(cost_basis.as_ref());
+            b.opt_q(realized_pnl.as_ref());
             b.finish()
         }
         Event::CashPosting {

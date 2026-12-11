@@ -30,10 +30,9 @@ fn parse_args() -> Result<CaptureConfig, String> {
 
     let mut public_origins = Vec::new();
     let mut credentials = Credentials::new();
-    let mut kalshi_rest_host = "external-api.kalshi.com".to_owned();
-    let mut kalshi_ws_hosts = Vec::new();
     let mut host_overrides: BTreeMap<String, String> = BTreeMap::new();
-    let mut ibkr_addr: Option<String> = None;
+    let mut server_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut tws_addr: Option<String> = None;
     let mut tws_params: Option<(String, u32, u32)> = None;
     let mut stop_file = None;
     let mut disk_floor_bytes = DEFAULT_FLOOR;
@@ -69,23 +68,23 @@ fn parse_args() -> Result<CaptureConfig, String> {
                 if origin.is_empty() || host.is_empty() {
                     return Err(format!("--host {val} requires non-empty ORIGIN and HOST"));
                 }
-                if origin == "kalshi" {
-                    kalshi_rest_host = host.to_owned();
-                }
                 host_overrides.insert(origin.to_owned(), host.to_owned());
             }
             "--server" => {
                 let Some((channel, host)) = val.rsplit_once('=') else {
                     return Err(format!("--server {val} is not CHANNEL=HOST"));
                 };
-                match channel {
-                    "kalshi/trade-api/ws/v2" => kalshi_ws_hosts.push(host.to_owned()),
-                    "ibkr/tws-api" => ibkr_addr = Some(host.to_owned()),
-                    other => {
-                        return Err(format!(
-                            "unrecognized --server channel {other:?} (supported: \"kalshi/trade-api/ws/v2\", \"ibkr/tws-api\")"
-                        ))
-                    }
+                if channel.is_empty() || host.is_empty() {
+                    return Err(format!("--server {val} requires non-empty CHANNEL and HOST"));
+                }
+                server_overrides
+                    .entry(channel.to_owned())
+                    .or_default()
+                    .push(host.to_owned());
+                let ch_b = channel.as_bytes();
+                let tws_suf = b"/tws-api";
+                if ch_b.len() >= tws_suf.len() && &ch_b[ch_b.len() - tws_suf.len()..] == tws_suf {
+                    tws_addr = Some(host.to_owned());
                 }
             }
             "--tws" => {
@@ -119,7 +118,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         }
     }
 
-    let tws = match (ibkr_addr, tws_params) {
+    let tws = match (tws_addr, tws_params) {
         (Some(addr), Some((versions, minimum, client_id))) => Some(TwsConfig {
             addr,
             versions,
@@ -133,7 +132,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
             client_id: 11,
         }),
         (None, Some(_)) => {
-            return Err("--tws requires --server ibkr/tws-api=HOST:PORT".to_owned());
+            return Err("--tws requires --server <origin>/tws-api=HOST:PORT".to_owned());
         }
         (None, None) => None,
     };
@@ -142,9 +141,8 @@ fn parse_args() -> Result<CaptureConfig, String> {
         directory,
         public_origins,
         credentials: Arc::new(credentials),
-        kalshi_rest_host,
-        kalshi_ws_hosts,
         host_overrides,
+        server_overrides,
         tws,
         stop_file,
         disk_floor_bytes,

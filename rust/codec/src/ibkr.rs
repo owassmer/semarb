@@ -12,16 +12,17 @@
 //! - Canonical [`view::Event`] folding (`decode`) emitting orthogonal `BalanceAttested`,
 //!   `ListingDeclared`, `OrderState`, `Fill`, `CashPosted`, `PositionAttested`, and `Report`.
 
+use std::collections::BTreeMap;
+
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Party, Quantity, Scoped, Source};
 use exact::num::Q;
-use exact::schema::{Param, ParamValue, Side};
+use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use view::Event;
 
 use crate::num::{
-    asset, parse_q_str, parse_rfc3339, pure_unit, unix_millis_instant, unix_secs_instant,
-    usd_asset, usd_unit,
+    asset, parse_q_str, parse_rfc3339, unix_millis_instant, unix_secs_instant, usd_asset, usd_unit,
 };
 use crate::DecodeError;
 
@@ -116,6 +117,16 @@ impl MarketDataType {
     }
 }
 
+/// One leg inside an atomic IBKR `BAG` combination contract (`ComboLeg.proto`, field 20 on `Contract`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComboLegSpec {
+    pub con_id: i32,
+    pub ratio: i32,
+    pub action: String,
+    pub exchange: String,
+    pub open_close: i32,
+}
+
 /// Typed IBKR contract descriptor (zero `f64` at API boundary: strike & multiplier are exact
 /// decimal strings validated before TWS protobuf encoding).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,6 +144,7 @@ pub struct ContractSpec {
     pub local_symbol: Option<String>,
     pub trading_class: Option<String>,
     pub include_expired: bool,
+    pub combo_legs: Vec<ComboLegSpec>,
 }
 
 impl ContractSpec {
@@ -480,7 +492,10 @@ pub enum TwsMessage {
     },
     SecDefOptParameter {
         req_id: i32,
+        exchange: Option<String>,
         underlying_con_id: Option<i32>,
+        trading_class: Option<String>,
+        expirations: Vec<String>,
     },
     SecDefOptParameterEnd {
         req_id: i32,
@@ -648,6 +663,21 @@ fn encode_contract_proto(c: &ContractSpec) -> Result<Vec<u8>, DecodeError> {
     }
     if c.include_expired {
         pb_put_bool(&mut buf, 18, true);
+    }
+    for leg in &c.combo_legs {
+        let mut lb = Vec::new();
+        pb_put_int32(&mut lb, 1, leg.con_id);
+        pb_put_int32(&mut lb, 2, leg.ratio);
+        if !leg.action.is_empty() {
+            pb_put_str(&mut lb, 3, &leg.action);
+        }
+        if !leg.exchange.is_empty() {
+            pb_put_str(&mut lb, 4, &leg.exchange);
+        }
+        if leg.open_close != 0 {
+            pb_put_int32(&mut lb, 5, leg.open_close);
+        }
+        pb_put_bytes(&mut buf, 20, &lb);
     }
     Ok(buf)
 }
@@ -944,6 +974,149 @@ pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
     };
     let body = &payload[4..];
     match canonical_id {
+        1 => {
+            let mut req_id = 0i32;
+            let mut contract = ContractSpec::default();
+            let mut generic_tick_list = String::new();
+            let mut snapshot = false;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "MarketDataRequest.reqId")?,
+                    2 => {
+                        contract =
+                            decode_contract_proto(pb_as_bytes(v, "MarketDataRequest.contract")?)?
+                    }
+                    3 => {
+                        generic_tick_list =
+                            pb_as_str(v, "MarketDataRequest.genericTickList")?.to_owned()
+                    }
+                    4 => snapshot = pb_as_bool(v, "MarketDataRequest.snapshot")?,
+                    _ => {}
+                }
+            }
+            Ok(Request::ReqMktData {
+                req_id,
+                contract,
+                generic_tick_list,
+                snapshot,
+            })
+        }
+        2 => {
+            let mut req_id = 0i32;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = pb_as_i32(v, "CancelMarketData.reqId")?;
+                }
+            }
+            Ok(Request::CancelMktData { req_id })
+        }
+        9 => {
+            let mut req_id = 0i32;
+            let mut contract = ContractSpec::default();
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "ContractDataRequest.reqId")?,
+                    2 => {
+                        contract =
+                            decode_contract_proto(pb_as_bytes(v, "ContractDataRequest.contract")?)?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Request::ReqContractData { req_id, contract })
+        }
+        10 => {
+            let mut req_id = 0i32;
+            let mut contract = ContractSpec::default();
+            let mut num_rows = 0i32;
+            let mut is_smart_depth = false;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "MarketDepthRequest.reqId")?,
+                    2 => {
+                        contract =
+                            decode_contract_proto(pb_as_bytes(v, "MarketDepthRequest.contract")?)?
+                    }
+                    3 => num_rows = pb_as_i32(v, "MarketDepthRequest.numRows")?,
+                    4 => is_smart_depth = pb_as_bool(v, "MarketDepthRequest.isSmartDepth")?,
+                    _ => {}
+                }
+            }
+            Ok(Request::ReqMktDepth {
+                req_id,
+                contract,
+                num_rows,
+                is_smart_depth,
+            })
+        }
+        11 => {
+            let mut req_id = 0i32;
+            let mut is_smart_depth = false;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "CancelMarketDepth.reqId")?,
+                    2 => is_smart_depth = pb_as_bool(v, "CancelMarketDepth.isSmartDepth")?,
+                    _ => {}
+                }
+            }
+            Ok(Request::CancelMktDepth {
+                req_id,
+                is_smart_depth,
+            })
+        }
+        49 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(Request::ReqCurrentTime)
+        }
+        78 => {
+            let mut req_id = 0i32;
+            let mut underlying_symbol = String::new();
+            let mut fut_fop_exchange = String::new();
+            let mut underlying_sec_type = String::new();
+            let mut underlying_con_id = 0i32;
+            for (f, v) in parse_proto_fields(body)? {
+                match f {
+                    1 => req_id = pb_as_i32(v, "SecDefOptParamsRequest.reqId")?,
+                    2 => {
+                        underlying_symbol =
+                            pb_as_str(v, "SecDefOptParamsRequest.underlyingSymbol")?.to_owned()
+                    }
+                    3 => {
+                        fut_fop_exchange =
+                            pb_as_str(v, "SecDefOptParamsRequest.futFopExchange")?.to_owned()
+                    }
+                    4 => {
+                        underlying_sec_type =
+                            pb_as_str(v, "SecDefOptParamsRequest.underlyingSecType")?.to_owned()
+                    }
+                    5 => {
+                        underlying_con_id =
+                            pb_as_i32(v, "SecDefOptParamsRequest.underlyingConId")?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Request::ReqSecDefOptParams {
+                req_id,
+                underlying_symbol,
+                fut_fop_exchange,
+                underlying_sec_type,
+                underlying_con_id,
+            })
+        }
+        105 => {
+            let _ = parse_proto_fields(body)?;
+            Ok(Request::ReqCurrentTimeInMillis)
+        }
+        106 => {
+            let mut req_id = 0i32;
+            for (f, v) in parse_proto_fields(body)? {
+                if f == 1 {
+                    req_id = pb_as_i32(v, "CancelContractData.reqId")?;
+                }
+            }
+            Ok(Request::CancelContractData { req_id })
+        }
         71 => {
             let mut client_id = 0i32;
             let mut optional_capabilities = String::new();
@@ -1309,6 +1482,21 @@ fn decode_contract_proto(raw: &[u8]) -> Result<ContractSpec, DecodeError> {
             11 => c.local_symbol = Some(pb_as_str(v, "Contract.localSymbol")?.to_owned()),
             12 => c.trading_class = Some(pb_as_str(v, "Contract.tradingClass")?.to_owned()),
             18 => c.include_expired = pb_as_bool(v, "Contract.includeExpired")?,
+            20 => {
+                let raw_leg = pb_as_bytes(v, "Contract.comboLegs")?;
+                let mut leg = ComboLegSpec::default();
+                for (lf, lv) in parse_proto_fields(raw_leg)? {
+                    match lf {
+                        1 => leg.con_id = pb_as_i32(lv, "ComboLeg.conId")?,
+                        2 => leg.ratio = pb_as_i32(lv, "ComboLeg.ratio")?,
+                        3 => leg.action = pb_as_str(lv, "ComboLeg.action")?.to_owned(),
+                        4 => leg.exchange = pb_as_str(lv, "ComboLeg.exchange")?.to_owned(),
+                        5 => leg.open_close = pb_as_i32(lv, "ComboLeg.openClose")?,
+                        _ => {}
+                    }
+                }
+                c.combo_legs.push(leg);
+            }
             _ => {}
         }
     }
@@ -2002,14 +2190,24 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
         }
         75 => {
             let mut req_id = None;
+            let mut exchange = None;
             let mut underlying_con_id = None;
+            let mut trading_class = None;
+            let mut expirations = Vec::new();
             for (f, v) in parse_proto_fields(body)? {
                 match f {
                     1 => req_id = Some(pb_as_i32(v, "SecDefOptParameter.reqId")?),
+                    2 => exchange = Some(pb_as_str(v, "SecDefOptParameter.exchange")?.to_owned()),
                     3 => {
                         underlying_con_id =
                             Some(pb_as_i32(v, "SecDefOptParameter.underlyingConId")?)
                     }
+                    4 => {
+                        trading_class =
+                            Some(pb_as_str(v, "SecDefOptParameter.tradingClass")?.to_owned())
+                    }
+                    6 => expirations
+                        .push(pb_as_str(v, "SecDefOptParameter.expirations")?.to_owned()),
                     _ => {}
                 }
             }
@@ -2017,7 +2215,10 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                 req_id: req_id.ok_or_else(|| {
                     DecodeError::new(ORIGIN, "tws", "SecDefOptParameter missing reqId")
                 })?,
+                exchange,
                 underlying_con_id,
+                trading_class,
+                expirations,
             })
         }
         76 => {
@@ -2505,8 +2706,47 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             if let Some(ev) = contract_to_listing_event(&contract, None, channel)? {
                 evs.push(ev);
             }
-            // `whatIf` previews declare the contract terms without creating a live order record!
+            // `whatIf` previews declare contract terms + keeper-attested funding/margin parameters
+            // without creating a live order record.
             if order.what_if {
+                if let Some(code) = contract.listing_code() {
+                    let mut margin_params = Vec::new();
+                    for (raw_opt, param_key) in [
+                        (
+                            order_state.init_margin_change.as_deref(),
+                            b"whatif_init_margin_change".as_slice(),
+                        ),
+                        (
+                            order_state.maint_margin_change.as_deref(),
+                            b"whatif_maint_margin_change".as_slice(),
+                        ),
+                        (
+                            order_state.equity_with_loan_change.as_deref(),
+                            b"whatif_equity_with_loan_change".as_slice(),
+                        ),
+                        (
+                            order_state.commission_and_fees.as_deref(),
+                            b"whatif_commission_and_fees".as_slice(),
+                        ),
+                    ] {
+                        if let Some(s) = raw_opt {
+                            if !s.is_empty() && !is_ibkr_unset_sentinel(s) {
+                                if let Ok(q) = parse_q_str(ORIGIN, channel, "whatIf", s) {
+                                    margin_params.push(Param {
+                                        quantity: Quantity::of(Scoped::of(b"term", param_key)),
+                                        value: ParamValue::Scalar { value: q },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !margin_params.is_empty() {
+                        evs.push(Event::AgreementTerms {
+                            agreement: listing_agreement(&code),
+                            params: margin_params,
+                        });
+                    }
+                }
                 return Ok(evs);
             }
             let oid = order_id
@@ -2705,7 +2945,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             account: msg_acct,
             contract,
             position,
-            ..
+            avg_cost,
         } => {
             let mut evs = Vec::new();
             if let Some(ev) = contract_to_listing_event(&contract, None, channel)? {
@@ -2717,29 +2957,44 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     _ => account.to_owned(),
                 };
                 let qty = parse_q_str(ORIGIN, channel, "Position.position", pos_s)?;
-                evs.push(Event::StreamTick {
-                    party: Party::of(Scoped::of(b"party", b"ibkr")),
-                    quantity: Quantity::of(Scoped::of(b"ibkr position", code.as_bytes())),
-                    stream_label: acct,
-                    value: qty,
-                    unit: pure_unit(),
-                    valid_at: None,
+                let cost_basis = match avg_cost.as_deref() {
+                    Some(c) if !c.is_empty() && !is_ibkr_unset_sentinel(c) => {
+                        Some(parse_q_str(ORIGIN, channel, "Position.avgCost", c)?)
+                    }
+                    _ => None,
+                };
+                let ccy = match contract.currency.as_deref() {
+                    Some(c) if !c.is_empty() => asset(c),
+                    _ => usd_asset(),
+                };
+                evs.push(Event::PositionAttested {
+                    origin: ORIGIN.to_owned(),
+                    account: acct,
+                    asset: ccy,
+                    listing: listing_agreement(&code),
+                    qty,
+                    cost_basis,
+                    realized_pnl: None,
                 });
             }
             Ok(evs)
         }
         TwsMessage::CurrentTime {
             current_time: Some(secs),
-        } => {
-            let _ = unix_secs_instant("ibkr", secs);
-            Ok(Vec::new())
-        }
+        } => Ok(vec![Event::ClockReading {
+            authority: Party::of(Scoped::of(b"party", b"ibkr")),
+            server_utc: unix_secs_instant("ibkr", secs),
+            offset_ns: None,
+            uncertainty_ns: None,
+        }]),
         TwsMessage::CurrentTimeInMillis {
             current_time_in_millis: Some(ms),
-        } => {
-            let _ = unix_millis_instant("ibkr", ms);
-            Ok(Vec::new())
-        }
+        } => Ok(vec![Event::ClockReading {
+            authority: Party::of(Scoped::of(b"party", b"ibkr")),
+            server_utc: unix_millis_instant("ibkr", ms),
+            offset_ns: None,
+            uncertainty_ns: None,
+        }]),
         TwsMessage::ManagedAccounts { .. }
         | TwsMessage::NextValidId { .. }
         | TwsMessage::ErrorMessage { .. }
@@ -2767,6 +3022,436 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
         }
         | TwsMessage::ConfigResponse { .. }
         | TwsMessage::OtherDocumented { .. } => Ok(Vec::new()),
+    }
+}
+
+/// Returns `true` when an IBKR string represents `UNSET_DOUBLE` (`1.7976931348623157e308`) or
+/// `UNSET_INTEGER` sentinel values that IBKR emits for unavailable fields.
+fn is_ibkr_unset_sentinel(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 12
+        && &bytes[..8] == b"1.797693"
+        && bytes.iter().any(|&b| b == b'e' || b == b'E')
+}
+
+/// Returns `true` when an inbound IBKR TWS v228 frame is strictly transient market data
+/// (`MarketDepth`, `TickPrice`, `TickSize`, `TickString`, `TickGeneric`, `TickSnapshotEnd`)
+/// eligible for rolling retention, keeping account summaries, positions, executions, commissions,
+/// contract declarations, open/completed orders, clocks, errors, and all outbound requests
+/// strictly permanent.
+pub fn is_rolling_v228_frame(payload: &[u8]) -> bool {
+    if payload.len() < 4 {
+        return false;
+    }
+    let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    matches!(
+        wire_id,
+        MSG_TICK_PRICE
+            | MSG_TICK_SIZE
+            | MSG_MARKET_DEPTH
+            | MSG_MARKET_DEPTH_L2
+            | MSG_TICK_GENERIC
+            | MSG_TICK_STRING
+            | MSG_TICK_SNAPSHOT_END
+    )
+}
+
+#[derive(Clone)]
+struct DepthSubState {
+    listing_code: String,
+    bids_by_pos: BTreeMap<i32, BookLevel>,
+    asks_by_pos: BTreeMap<i32, BookLevel>,
+}
+
+#[derive(Clone)]
+struct TopSubState {
+    listing_code: String,
+    bid_px: Option<Q>,
+    bid_sz: Option<Q>,
+    ask_px: Option<Q>,
+    ask_sz: Option<Q>,
+}
+
+/// Pure wire-protocol session decoder for TWS v228 request-scoped streams (`req_id -> listing`
+/// and positional `MarketDepth` / `TickPrice` / `TickSize` / `RTVolume` reconstruction).
+///
+/// Emits raw contract-scoped `BookSnapshot` / `TradePrint` events with ZERO domain mirror logic:
+/// shared-liquidity deduplication across complementary listings happens exclusively in `view::View`
+/// when licensed by a provenance-cited `SharedBookMirrorRule`.
+#[derive(Default)]
+pub struct IbkrSessionFold {
+    depth_subs: BTreeMap<(u64, i32), DepthSubState>,
+    top_subs: BTreeMap<(u64, i32), TopSubState>,
+    managed_accounts: BTreeMap<u64, String>,
+    order_accounts: BTreeMap<(u64, i32), String>,
+    exec_accounts: BTreeMap<(u64, String), String>,
+}
+
+impl IbkrSessionFold {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe an outbound (`Direction::Out`) TWS v228 request frame to bind `(stream_id, req_id)`
+    /// to its exact `ContractSpec`.
+    pub fn on_outbound(&mut self, stream_id: u64, payload: &[u8]) {
+        let Ok(req) = decode_sent_v228(payload) else {
+            return;
+        };
+        match req {
+            Request::ReqMktDepth {
+                req_id, contract, ..
+            } => {
+                if let Some(listing_code) = contract.listing_code() {
+                    self.depth_subs.insert(
+                        (stream_id, req_id),
+                        DepthSubState {
+                            listing_code,
+                            bids_by_pos: BTreeMap::new(),
+                            asks_by_pos: BTreeMap::new(),
+                        },
+                    );
+                }
+            }
+            Request::CancelMktDepth { req_id, .. } => {
+                self.depth_subs.remove(&(stream_id, req_id));
+            }
+            Request::ReqMktData {
+                req_id, contract, ..
+            } => {
+                if let Some(listing_code) = contract.listing_code() {
+                    self.top_subs.insert(
+                        (stream_id, req_id),
+                        TopSubState {
+                            listing_code,
+                            bid_px: None,
+                            bid_sz: None,
+                            ask_px: None,
+                            ask_sz: None,
+                        },
+                    );
+                }
+            }
+            Request::CancelMktData { req_id } => {
+                self.top_subs.remove(&(stream_id, req_id));
+            }
+            Request::StartApi { .. }
+            | Request::ReqMarketDataType { .. }
+            | Request::ReqContractData { .. }
+            | Request::CancelContractData { .. }
+            | Request::ReqSecDefOptParams { .. }
+            | Request::ReqCurrentTime
+            | Request::ReqCurrentTimeInMillis
+            | Request::ReqPositions
+            | Request::CancelPositions
+            | Request::ReqAccountSummary { .. }
+            | Request::CancelAccountSummary { .. }
+            | Request::ReqAccountData { .. }
+            | Request::ReqExecutions { .. }
+            | Request::ReqConfig { .. }
+            | Request::ReqOpenOrders
+            | Request::ReqAllOpenOrders
+            | Request::ReqCompletedOrders { .. }
+            | Request::PlaceOrder { .. }
+            | Request::CancelOrder { .. } => {}
+        }
+    }
+
+    /// Decode an inbound (`Direction::In`) TWS v228 frame using the session's active `req_id`
+    /// bindings for `MarketDepth`, `TickPrice`, `TickSize`, and `TickString` (`RTVolume`), and
+    /// delegating all stateless frames to [`decode`].
+    pub fn decode_inbound(
+        &mut self,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        payload: &[u8],
+    ) -> Result<Vec<Event>, DecodeError> {
+        let msg = decode_v228(payload)?;
+        match msg {
+            TwsMessage::MarketDepth {
+                req_id,
+                position: Some(pos),
+                operation: Some(op),
+                side: Some(tws_side),
+                price,
+                size,
+                ..
+            } => {
+                let Some(sub) = self.depth_subs.get_mut(&(stream_id, req_id)) else {
+                    return Ok(Vec::new());
+                };
+                let ladder = match tws_side {
+                    1 => &mut sub.bids_by_pos,
+                    0 => &mut sub.asks_by_pos,
+                    _ => return Ok(Vec::new()),
+                };
+                match op {
+                    0 | 1 => {
+                        if let (Some(px_s), Some(sz_s)) = (price.as_deref(), size.as_deref()) {
+                            let px = parse_q_str(ORIGIN, channel, "MarketDepth.price", px_s)?;
+                            let qty = parse_q_str(ORIGIN, channel, "MarketDepth.size", sz_s)?;
+                            if !px.is_positive() || !qty.is_positive() {
+                                ladder.remove(&pos);
+                            } else {
+                                ladder.insert(pos, BookLevel { price: px, qty });
+                            }
+                        }
+                    }
+                    2 => {
+                        ladder.remove(&pos);
+                    }
+                    _ => {}
+                }
+                let bids: Vec<BookLevel> = sub.bids_by_pos.values().cloned().collect();
+                let asks: Vec<BookLevel> = sub.asks_by_pos.values().cloned().collect();
+                Ok(vec![Event::BookSnapshot {
+                    origin: ORIGIN.to_owned(),
+                    stream_id,
+                    listing: listing_agreement(&sub.listing_code),
+                    extent: BookExtent::Full,
+                    bids,
+                    asks,
+                    sequence: None,
+                }])
+            }
+            TwsMessage::TickPrice {
+                req_id,
+                tick_type,
+                price: Some(px_s),
+            } => {
+                let Some(sub) = self.top_subs.get_mut(&(stream_id, req_id)) else {
+                    return Ok(Vec::new());
+                };
+                if px_s.is_empty() || is_ibkr_unset_sentinel(&px_s) {
+                    return Ok(Vec::new());
+                }
+                let px = parse_q_str(ORIGIN, channel, "TickPrice.price", &px_s)?;
+                if !px.is_positive() {
+                    return Ok(Vec::new());
+                }
+                match tick_type {
+                    1 | 66 => sub.bid_px = Some(px),
+                    2 | 67 => sub.ask_px = Some(px),
+                    _ => return Ok(Vec::new()),
+                }
+                let bids = match (&sub.bid_px, &sub.bid_sz) {
+                    (Some(p), Some(q)) if q.is_positive() => vec![BookLevel {
+                        price: p.clone(),
+                        qty: q.clone(),
+                    }],
+                    _ => Vec::new(),
+                };
+                let asks = match (&sub.ask_px, &sub.ask_sz) {
+                    (Some(p), Some(q)) if q.is_positive() => vec![BookLevel {
+                        price: p.clone(),
+                        qty: q.clone(),
+                    }],
+                    _ => Vec::new(),
+                };
+                if bids.is_empty() && asks.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![Event::BookSnapshot {
+                    origin: ORIGIN.to_owned(),
+                    stream_id,
+                    listing: listing_agreement(&sub.listing_code),
+                    extent: BookExtent::Top,
+                    bids,
+                    asks,
+                    sequence: None,
+                }])
+            }
+            TwsMessage::TickSize {
+                req_id,
+                tick_type,
+                size: Some(sz_s),
+            } => {
+                let Some(sub) = self.top_subs.get_mut(&(stream_id, req_id)) else {
+                    return Ok(Vec::new());
+                };
+                if sz_s.is_empty() || is_ibkr_unset_sentinel(&sz_s) {
+                    return Ok(Vec::new());
+                }
+                let qty = parse_q_str(ORIGIN, channel, "TickSize.size", &sz_s)?;
+                match tick_type {
+                    0 | 69 => sub.bid_sz = Some(qty),
+                    3 | 70 => sub.ask_sz = Some(qty),
+                    _ => return Ok(Vec::new()),
+                }
+                let bids = match (&sub.bid_px, &sub.bid_sz) {
+                    (Some(p), Some(q)) if q.is_positive() => vec![BookLevel {
+                        price: p.clone(),
+                        qty: q.clone(),
+                    }],
+                    _ => Vec::new(),
+                };
+                let asks = match (&sub.ask_px, &sub.ask_sz) {
+                    (Some(p), Some(q)) if q.is_positive() => vec![BookLevel {
+                        price: p.clone(),
+                        qty: q.clone(),
+                    }],
+                    _ => Vec::new(),
+                };
+                if bids.is_empty() && asks.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![Event::BookSnapshot {
+                    origin: ORIGIN.to_owned(),
+                    stream_id,
+                    listing: listing_agreement(&sub.listing_code),
+                    extent: BookExtent::Top,
+                    bids,
+                    asks,
+                    sequence: None,
+                }])
+            }
+            TwsMessage::TickString {
+                req_id,
+                tick_type: 48 | 77,
+                value: Some(rt),
+            } => {
+                let Some(sub) = self.top_subs.get(&(stream_id, req_id)) else {
+                    return Ok(Vec::new());
+                };
+                let mut parts = rt.split(';');
+                let (Some(px_s), Some(sz_s)) = (parts.next(), parts.next()) else {
+                    return Ok(Vec::new());
+                };
+                let mut ts_s = "";
+                if let Some(t) = parts.next() {
+                    ts_s = t;
+                }
+                if px_s.is_empty() || sz_s.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let price = parse_q_str(ORIGIN, channel, "RTVolume.price", px_s)?;
+                let qty = parse_q_str(ORIGIN, channel, "RTVolume.size", sz_s)?;
+                if !price.is_positive() || !qty.is_positive() {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![Event::TradePrint {
+                    origin: ORIGIN.to_owned(),
+                    listing: listing_agreement(&sub.listing_code),
+                    side: None,
+                    price,
+                    qty,
+                    trade_id: format!("ibkr:{req_id}:{ts_s}"),
+                }])
+            }
+            TwsMessage::ManagedAccounts { accounts } => {
+                if let Some(first) = accounts.first() {
+                    if !first.is_empty() {
+                        self.managed_accounts.insert(stream_id, first.clone());
+                    }
+                }
+                decode(channel, account, payload)
+            }
+            TwsMessage::OpenOrder(ref oo) => {
+                let mut eff = account;
+                if let Some(ref a) = oo.order.account {
+                    if !a.is_empty() {
+                        if let Some(oid) = oo.order_id.or(oo.order.order_id) {
+                            self.order_accounts.insert((stream_id, oid), a.clone());
+                        }
+                        eff = a.as_str();
+                    }
+                }
+                if eff.is_empty() {
+                    if let Some(m) = self.managed_accounts.get(&stream_id) {
+                        eff = m.as_str();
+                    }
+                }
+                decode(channel, eff, payload)
+            }
+            TwsMessage::OrderStatus { order_id, .. } => {
+                let mut eff = account;
+                if eff.is_empty() {
+                    if let Some(oid) = order_id {
+                        if let Some(a) = self.order_accounts.get(&(stream_id, oid)) {
+                            eff = a.as_str();
+                        }
+                    }
+                }
+                if eff.is_empty() {
+                    if let Some(m) = self.managed_accounts.get(&stream_id) {
+                        eff = m.as_str();
+                    }
+                }
+                decode(channel, eff, payload)
+            }
+            TwsMessage::ExecutionDetails(ref exec) => {
+                let mut eff = account;
+                if let Some(ref a) = exec.account {
+                    if !a.is_empty() {
+                        if let Some(ref eid) = exec.exec_id {
+                            self.exec_accounts.insert((stream_id, eid.clone()), a.clone());
+                        }
+                        eff = a.as_str();
+                    }
+                }
+                if eff.is_empty() {
+                    if let Some(m) = self.managed_accounts.get(&stream_id) {
+                        eff = m.as_str();
+                    }
+                }
+                decode(channel, eff, payload)
+            }
+            TwsMessage::CommissionReport { ref exec_id, .. } => {
+                let mut eff = account;
+                if eff.is_empty() {
+                    if let Some(eid) = exec_id {
+                        if let Some(a) = self.exec_accounts.get(&(stream_id, eid.clone())) {
+                            eff = a.as_str();
+                        }
+                    }
+                }
+                if eff.is_empty() {
+                    if let Some(m) = self.managed_accounts.get(&stream_id) {
+                        eff = m.as_str();
+                    }
+                }
+                decode(channel, eff, payload)
+            }
+            TwsMessage::NextValidId { .. }
+            | TwsMessage::ErrorMessage { .. }
+            | TwsMessage::TickPrice { .. }
+            | TwsMessage::TickSize { .. }
+            | TwsMessage::TickString { .. }
+            | TwsMessage::TickGeneric { .. }
+            | TwsMessage::TickSnapshotEnd { .. }
+            | TwsMessage::MarketDataType { .. }
+            | TwsMessage::MarketDepth { .. }
+            | TwsMessage::AccountValue { .. }
+            | TwsMessage::PortfolioValue { .. }
+            | TwsMessage::AccountUpdateTime { .. }
+            | TwsMessage::AccountDataEnd { .. }
+            | TwsMessage::ContractData { .. }
+            | TwsMessage::ContractDataEnd { .. }
+            | TwsMessage::ExecutionDetailsEnd { .. }
+            | TwsMessage::Position { .. }
+            | TwsMessage::PositionEnd
+            | TwsMessage::OpenOrdersEnd
+            | TwsMessage::CompletedOrdersEnd
+            | TwsMessage::AccountSummary { .. }
+            | TwsMessage::AccountSummaryEnd { .. }
+            | TwsMessage::SecDefOptParameter { .. }
+            | TwsMessage::SecDefOptParameterEnd { .. }
+            | TwsMessage::CurrentTime { .. }
+            | TwsMessage::CurrentTimeInMillis { .. }
+            | TwsMessage::ConfigResponse { .. }
+            | TwsMessage::OtherDocumented { .. } => {
+                let eff = if account.is_empty() {
+                    match self.managed_accounts.get(&stream_id) {
+                        Some(m) => m.as_str(),
+                        None => account,
+                    }
+                } else {
+                    account
+                };
+                decode(channel, eff, payload)
+            }
+        }
     }
 }
 
@@ -3114,7 +3799,13 @@ mod tests {
                     assert_eq!(order.limit_price.as_deref(), Some("0.5"));
                     assert!(order.what_if);
                     assert_eq!(order_state.commission_and_fees.as_deref(), Some("0.1"));
-                    assert_eq!(evs.len(), 1, "whatIf emits ListingDeclared without live order");
+                    assert_eq!(
+                        evs.len(),
+                        2,
+                        "whatIf emits ListingDeclared + keeper margin AgreementTerms without live OrderState"
+                    );
+                    assert!(matches!(evs[0], Event::ListingDeclared { .. }));
+                    assert!(matches!(evs[1], Event::AgreementTerms { .. }));
                 }
                 "tws_v228_mkt_depth.json" => {
                     let TwsMessage::MarketDepth {
@@ -3181,6 +3872,7 @@ mod tests {
                 local_symbol: Some("CFBTC_12072616_46500_YES".to_owned()),
                 trading_class: Some("CFBTC".to_owned()),
                 include_expired: false,
+                combo_legs: Vec::new(),
             },
             action: OrderAction::Buy,
             order_type: "LMT".to_owned(),

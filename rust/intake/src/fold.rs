@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codec::{decode_frame, terms, DecodeError, FRAME_KIND_HISTORY_COMPLETE};
+use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::Q;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
+use view::terms::utc_from_wall_ns;
 use view::{DispatchOutcome, Event, ReconciliationWindow, Stamp, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
@@ -40,10 +41,11 @@ pub struct FoldOutcome {
     pub decode_error: Option<DecodeError>,
 }
 
-/// The single fold composing `tape` → `codec` → `view::View` + `Count`.
+/// The single venue-agnostic fold composing `tape` → `codec::SessionDecoder` → `view::View` + `Count`.
 pub struct Fold {
     view: View,
     count: Count,
+    decoder: SessionDecoder,
 }
 
 impl Default for Fold {
@@ -61,26 +63,30 @@ fn map_dispatch_status(status: DispatchStatus) -> DispatchOutcome {
     }
 }
 
-/// Authoritative required balance-affecting history streams per venue whose cursor-to-EOF
-/// traversal establishes `ReconciliationWindow::CompleteFromGenesis`.
-///
-/// Only venues whose live APIs return complete lifetime cash histories from genesis belong here
-/// (PMUS `rest/activities`, Coinbase `rest/transactions` + `rest/fills`). Venues with rolling
-/// historical archival cutoffs (Kalshi `/portfolio/{fills,settlements}`) or point-in-time balance
-/// summaries (IBKR TWS) reconcile strictly via `ReconciliationWindow::FromWitnessedOpening`.
-fn required_cash_streams(origin: &str, channel: &str) -> Result<Vec<String>, DecodeError> {
-    match (origin, channel) {
-        ("polymarket-us", "rest/activities") => Ok(vec!["rest/activities".to_owned()]),
-        ("coinbase", "rest/transactions" | "rest/fills") => Ok(vec![
-            "rest/transactions".to_owned(),
-            "rest/fills".to_owned(),
-        ]),
-        _ => Err(DecodeError::new(
+/// Resolve required balance-affecting genesis streams strictly from declarative
+/// `VenueTermRule::CashHistoryStreams` data folded into `view` (zero hardcoded venue names).
+fn required_cash_streams(
+    view: &View,
+    origin: &str,
+    channel: &str,
+    stamp: Stamp,
+) -> Result<Vec<String>, DecodeError> {
+    let at = utc_from_wall_ns(stamp.wall_ns);
+    let Some(spec) = view.cash_history_spec(origin, &at) else {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            "missing declarative cash_history_streams term for origin",
+        ));
+    };
+    if !spec.supports_genesis_from_api || !spec.required_streams.iter().any(|s| s == channel) {
+        return Err(DecodeError::new(
             origin,
             channel,
             "FRAME_KIND_HISTORY_COMPLETE set on channel that does not establish genesis coverage",
-        )),
+        ));
     }
+    Ok(spec.required_streams.clone())
 }
 
 impl Fold {
@@ -88,6 +94,7 @@ impl Fold {
         Self {
             view: View::new(),
             count: Count::default(),
+            decoder: SessionDecoder::new(),
         }
     }
 
@@ -177,18 +184,24 @@ impl Fold {
                 match direction {
                     Direction::Out => {
                         stats.frames_out += 1;
+                        self.decoder
+                            .observe_outbound(origin, channel, *stream_id, payload);
                         self.view.advance(cut, stamp);
                     }
                     Direction::In => {
                         stats.frames_in += 1;
-                        match decode_frame(origin, channel, account, *stream_id, payload) {
+                        match self
+                            .decoder
+                            .decode_inbound(origin, channel, account, *stream_id, payload)
+                        {
                             Ok(mut decoded) => {
                                 if *kind == FRAME_KIND_HISTORY_COMPLETE {
                                     // A complete cursor-to-EOF pass starting at page 1 establishes
                                     // this stream's coverage of `CompleteFromGenesis` for every
                                     // asset posted in the history (and USD for primary cash
                                     // endpoints whose final page had zero additional postings).
-                                    match required_cash_streams(origin, channel) {
+                                    match required_cash_streams(&self.view, origin, channel, stamp)
+                                    {
                                         Ok(required_streams) => {
                                             let mut seen_assets: Vec<Asset> = Vec::new();
                                             for ev in &decoded {
@@ -205,6 +218,7 @@ impl Fold {
                                                     | Event::BookSnapshot { .. }
                                                     | Event::BookUpdates { .. }
                                                     | Event::TradePrint { .. }
+                                                    | Event::RfqSignal { .. }
                                                     | Event::Determination { .. }
                                                     | Event::SettlementFinalized { .. }
                                                     | Event::StreamTick { .. }
@@ -212,6 +226,7 @@ impl Fold {
                                                     | Event::LifecycleSignal { .. }
                                                     | Event::ClockReading { .. }
                                                     | Event::BalanceAttested { .. }
+                                                    | Event::PositionAttested { .. }
                                                     | Event::HistoryWindow { .. }
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }

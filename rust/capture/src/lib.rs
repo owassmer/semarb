@@ -33,8 +33,10 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::statvfs;
 use tape::clock;
-use tape::record::Record;
+use tape::record::{Direction, Record};
+use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeWriter};
+use view::{FeedManifestSpec, VenueTermRule, WsAuthMode};
 use wire::credentials::Credentials;
 use wire::poll::{WakeHandle, WakeablePoll};
 use wire::sign::sha256;
@@ -207,9 +209,8 @@ pub struct CaptureConfig {
     pub directory: PathBuf,
     pub public_origins: Vec<String>,
     pub credentials: Arc<Credentials>,
-    pub kalshi_rest_host: String,
-    pub kalshi_ws_hosts: Vec<String>,
     pub host_overrides: BTreeMap<String, String>,
+    pub server_overrides: BTreeMap<String, Vec<String>>,
     pub tws: Option<TwsConfig>,
     pub stop_file: Option<PathBuf>,
     pub disk_floor_bytes: u64,
@@ -298,6 +299,60 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let stream_alloc = Arc::new(AtomicU64::new(1));
     let rate_governor = Arc::new(governor::RateGovernor::new());
+    let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
+    if let Some(sources_dir) = codec::terms::locate_sources_dir() {
+        if let Ok(entries) = fs::read_dir(&sources_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| match e {
+                    Ok(ent) => Some(ent.path()),
+                    Err(_) => None,
+                })
+                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            paths.sort();
+            let terms_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+            for path in paths {
+                if let Ok(raw_bytes) = fs::read(&path) {
+                    match codec::terms::decode_venue_terms(&raw_bytes) {
+                        Ok(term_events) => {
+                            let _ = rate_governor.configure_from_term_events(&term_events);
+                            let mut file_origin: Option<String> = None;
+                            for ev in &term_events {
+                                if let view::Event::VenueTermDeclared(rec) = ev {
+                                    if file_origin.is_none() {
+                                        file_origin = Some(rec.origin.clone());
+                                    }
+                                    if let VenueTermRule::FeedManifest(mf) = &rec.rule {
+                                        manifests.insert(rec.origin.clone(), mf.clone());
+                                    }
+                                }
+                            }
+                            if let Some(origin) = file_origin {
+                                let _ = writer.append_with_class(
+                                    Record::Frame {
+                                        stream_id: terms_stream,
+                                        origin,
+                                        channel: "venue/terms".to_owned(),
+                                        account: String::new(),
+                                        direction: Direction::In,
+                                        kind: 200,
+                                        payload: raw_bytes,
+                                    },
+                                    StorageClass::Permanent,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "capture: venue terms load warning ({}): {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Dedicated immediate governing-artifact acquisition worker (isolated from L2/order hot paths).
     let (gov_poll, gov_wake) = match WakeablePoll::new() {
@@ -361,13 +416,14 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
         let mut host_overrides = config.host_overrides.clone();
-        if !config.kalshi_rest_host.is_empty() && !host_overrides.contains_key("kalshi") {
-            host_overrides.insert("kalshi".to_owned(), config.kalshi_rest_host.clone());
-        }
         if let Some(ref tws) = config.tws {
-            host_overrides
-                .entry("ibkr".to_owned())
-                .or_insert_with(|| tws.addr.clone());
+            for (origin, mf) in &manifests {
+                if mf.brokerage_session.is_some() {
+                    host_overrides
+                        .entry(origin.clone())
+                        .or_insert_with(|| tws.addr.clone());
+                }
+            }
         }
         let tws_cfg = config.tws.clone();
         let gov = Arc::clone(&rate_governor);
@@ -397,233 +453,162 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     }
 
-    let enabled = |origin: &str| {
+    let enabled = |origin: &str, has_brokerage: bool| {
         config.enable_feeds
             && (config.credentials.get(origin).is_some()
-                || config.public_origins.iter().any(|o| o == origin))
+                || config.public_origins.iter().any(|o| o == origin)
+                || (has_brokerage && config.tws.is_some()))
     };
 
-    // Kalshi REST + wakeable dual WebSocket feeds
-    if enabled("kalshi") {
-        let tickers: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
-        let ws_hosts = if config.kalshi_ws_hosts.is_empty() {
-            vec![
-                "external-api-ws.kalshi.com".to_owned(),
-                "api.elections.kalshi.com".to_owned(),
-            ]
-        } else {
-            config.kalshi_ws_hosts.clone()
-        };
+    let host_overrides = config.host_overrides.clone();
+    let server_overrides = config.server_overrides.clone();
 
-        let mut ws_polls: Vec<(String, WakeablePoll)> = Vec::with_capacity(ws_hosts.len());
-        let mut ws_wakes: Vec<WakeHandle> = Vec::with_capacity(ws_hosts.len());
-        for ws_host in ws_hosts {
-            let (poll, wake) = match WakeablePoll::new() {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return Err(cleanup_on_startup_error(
-                        handles,
-                        &stop,
-                        &writer,
-                        format!("kalshi wake pipe: {err}"),
-                    ))
-                }
-            };
-            ws_wakes.push(wake);
-            ws_polls.push((ws_host, poll));
+    // Spawn every enabled origin declaratively from its loaded `FeedManifestSpec` (ZERO venue-named
+    // spawn blocks!).
+    for (origin, manifest) in manifests {
+        if !enabled(&origin, manifest.brokerage_session.is_some()) {
+            continue;
         }
+        let discovered_symbols: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
+        let mut rest_ws_wakes: Vec<WakeHandle> = Vec::new();
+        let has_creds = config.credentials.get(&origin).is_some();
 
-        let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        let host = config.kalshi_rest_host.clone();
-        let tk = Arc::clone(&tickers);
-        let rest_wakes = ws_wakes.clone();
-        let gov = Arc::clone(&rate_governor);
-        let gq = Arc::clone(&governing_queue);
-        match thread::Builder::new()
-            .name("kalshi-rest".to_owned())
-            .spawn(move || {
-                feeds::run_kalshi_rest(rest_stream, host, w, c, t, tk, rest_wakes, gov, gq, s)
-            })
-        {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn kalshi-rest: {err}"),
-                ))
+        // 1. Spawn declared WebSocket streams (creating wake pipes first so REST wakes them).
+        for ws_spec in &manifest.ws_streams {
+            if !has_creds
+                && matches!(
+                    ws_spec.auth_mode,
+                    WsAuthMode::RequiredHeader | WsAuthMode::RequiredPerMessageJwt
+                )
+            {
+                continue;
+            }
+            let hosts: Vec<String> = match ws_spec
+                .server_override_key
+                .as_deref()
+                .and_then(|k| server_overrides.get(k))
+            {
+                Some(override_hosts) if !override_hosts.is_empty() => override_hosts.clone(),
+                _ => ws_spec.default_hosts.clone(),
+            };
+            let shards = ws_spec.shards.max(1);
+            for (h_idx, ws_host) in hosts.into_iter().enumerate() {
+                for shard_idx in 0..shards {
+                    let (poll, wake) = match WakeablePoll::new() {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            return Err(cleanup_on_startup_error(
+                                handles,
+                                &stop,
+                                &writer,
+                                format!("{origin} ws wake pipe: {err}"),
+                            ))
+                        }
+                    };
+                    if ws_spec.uses_discovered_symbols {
+                        rest_ws_wakes.push(wake.clone());
+                    }
+                    let orig = origin.clone();
+                    let sp = ws_spec.clone();
+                    let h = ws_host.clone();
+                    let alloc = Arc::clone(&stream_alloc);
+                    let w = Arc::clone(&writer);
+                    let c = Arc::clone(&config.credentials);
+                    let t = Arc::clone(&config.trust);
+                    let syms = Arc::clone(&discovered_symbols);
+                    let s = stop.clone();
+                    match thread::Builder::new()
+                        .name(format!("{origin}-ws-{h_idx}-{shard_idx}"))
+                        .spawn(move || {
+                            feeds::run_sharded_ws_worker(
+                                orig, sp, h, shard_idx, alloc, w, c, t, syms, poll, wake, s,
+                            )
+                        }) {
+                        Ok(jh) => handles.push(jh),
+                        Err(err) => {
+                            return Err(cleanup_on_startup_error(
+                                handles,
+                                &stop,
+                                &writer,
+                                format!("spawn {origin}-ws-{h_idx}-{shard_idx}: {err}"),
+                            ))
+                        }
+                    }
+                }
             }
         }
 
-        for (idx, ((ws_host, poll), wake)) in ws_polls.into_iter().zip(ws_wakes).enumerate() {
-            let alloc = Arc::clone(&stream_alloc);
+        // 2. Spawn declared REST poller (waking all symbol-driven WS shards immediately).
+        if !manifest.rest_endpoints.is_empty() {
+            let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+            let orig = origin.clone();
+            let mf = manifest.clone();
+            let host_ov = host_overrides.get(&origin).cloned();
             let w = Arc::clone(&writer);
             let c = Arc::clone(&config.credentials);
             let t = Arc::clone(&config.trust);
+            let syms = Arc::clone(&discovered_symbols);
+            let gov = Arc::clone(&rate_governor);
+            let gq = Arc::clone(&governing_queue);
             let s = stop.clone();
-            let tk = Arc::clone(&tickers);
             match thread::Builder::new()
-                .name(format!("kalshi-ws-{idx}"))
-                .spawn(move || feeds::run_kalshi_ws(alloc, ws_host, w, c, t, tk, poll, wake, s))
-            {
-                Ok(h) => handles.push(h),
+                .name(format!("{origin}-rest"))
+                .spawn(move || {
+                    feeds::run_rest_manifest_poller(
+                        orig,
+                        rest_stream,
+                        mf,
+                        host_ov,
+                        w,
+                        c,
+                        t,
+                        syms,
+                        rest_ws_wakes,
+                        gov,
+                        gq,
+                        s,
+                    )
+                }) {
+                Ok(jh) => handles.push(jh),
                 Err(err) => {
                     return Err(cleanup_on_startup_error(
                         handles,
                         &stop,
                         &writer,
-                        format!("spawn kalshi-ws-{idx}: {err}"),
+                        format!("spawn {origin}-rest: {err}"),
                     ))
                 }
             }
         }
-    }
 
-    // Polymarket US REST + wakeable WebSocket feeds
-    if enabled("polymarket-us") {
-        let slugs: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
-        let (pmus_poll, pmus_wake) = match WakeablePoll::new() {
-            Ok(pair) => pair,
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("pmus wake pipe: {err}"),
-                ))
-            }
-        };
-
-        let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        let sl = Arc::clone(&slugs);
-        let rest_wake = pmus_wake.clone();
-        let gov = Arc::clone(&rate_governor);
-        let gq = Arc::clone(&governing_queue);
-        match thread::Builder::new()
-            .name("pmus-rest".to_owned())
-            .spawn(move || feeds::run_pmus_rest(rest_stream, w, c, t, sl, rest_wake, gov, gq, s))
+        // 3. Spawn declared stateful brokerage session worker when configured.
+        if let (Some(bs_spec), Some(tws)) = (manifest.brokerage_session.clone(), config.tws.clone())
         {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn pmus-rest: {err}"),
-                ))
-            }
-        }
-
-        let alloc = Arc::clone(&stream_alloc);
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        let sl = Arc::clone(&slugs);
-        match thread::Builder::new()
-            .name("pmus-ws".to_owned())
-            .spawn(move || feeds::run_pmus_ws(alloc, w, c, t, sl, pmus_poll, pmus_wake, s))
-        {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn pmus-ws: {err}"),
-                ))
-            }
-        }
-    }
-
-    // IBKR TWS v228 feed
-    if let Some(tws) = config.tws.clone() {
-        let alloc = Arc::clone(&stream_alloc);
-        let w = Arc::clone(&writer);
-        let s = stop.clone();
-        match thread::Builder::new()
-            .name("ibkr-tws".to_owned())
-            .spawn(move || feeds::run_ibkr_tws(alloc, tws, w, s))
-        {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn ibkr-tws: {err}"),
-                ))
-            }
-        }
-    }
-
-    // Coinbase REST + WebSocket feeds
-    if enabled("coinbase") {
-        let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        let gov = Arc::clone(&rate_governor);
-        let gq = Arc::clone(&governing_queue);
-        match thread::Builder::new()
-            .name("coinbase-rest".to_owned())
-            .spawn(move || feeds::run_coinbase_rest(rest_stream, w, c, t, gov, gq, s))
-        {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn coinbase-rest: {err}"),
-                ))
-            }
-        }
-
-        let (cb_poll, cb_wake) = match WakeablePoll::new() {
-            Ok(pair) => pair,
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("coinbase wake pipe: {err}"),
-                ))
-            }
-        };
-        let alloc = Arc::clone(&stream_alloc);
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        match thread::Builder::new()
-            .name("coinbase-ws".to_owned())
-            .spawn(move || feeds::run_coinbase_ws(alloc, w, c, t, cb_poll, cb_wake, s))
-        {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn coinbase-ws: {err}"),
-                ))
+            let orig = origin.clone();
+            let alloc = Arc::clone(&stream_alloc);
+            let w = Arc::clone(&writer);
+            let gov = Arc::clone(&rate_governor);
+            let s = stop.clone();
+            match thread::Builder::new()
+                .name(format!("{origin}-session"))
+                .spawn(move || {
+                    feeds::run_brokerage_session_worker(orig, bs_spec, alloc, tws, w, gov, s)
+                }) {
+                Ok(jh) => handles.push(jh),
+                Err(err) => {
+                    return Err(cleanup_on_startup_error(
+                        handles,
+                        &stop,
+                        &writer,
+                        format!("spawn {origin}-session: {err}"),
+                    ))
+                }
             }
         }
     }
 
     // Cloudflare NTPv4 clock grounding
-    if enabled("cloudflare_ntp") {
+    if enabled("cloudflare_ntp", false) {
         let ntp_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
         let w = Arc::clone(&writer);
         let s = stop.clone();

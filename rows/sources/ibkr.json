@@ -258,6 +258,244 @@
           }
         ]
       }
+    },
+    {
+      "id": "ibkr.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_market_depth",
+          "sha256": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
+          "file": "sources/94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94.html",
+          "from": "amount of active depth requests is related to the amount of market data lines, with a minimum of three and maximum of 60:",
+          "through": "<td>0 - 399</td><td>3 </td>"
+        }
+      ],
+      "why": "IBKR TWS API outbound pacing budget (40 msg/s inside the 50 msg/s TWS client ceiling with +PACEAPI enabled, reserving 10 emergency cancel/order tokens; concurrent reqMktDepth subscriptions capped at 3 on 0-399 market data lines).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 40,
+        "burst": 45,
+        "cancel_reserve": 10
+      }
+    },
+    {
+      "id": "ibkr.forecastex_shared_book_mirror",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "forecastex_rulebook_pdf",
+          "sha256": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+          "file": "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf",
+          "from": "(d) Inverse Pricing.",
+          "through": "Market Participants Bid prices between $0.01 and $0.99."
+        }
+      ],
+      "why": "ForecastEx Rule 401(d) Inverse Pricing explicitly establishes shared-liquidity matching between paired *_YES and *_NO orderbooks (a bid on *_NO at $p is the identical resting order as an ask on *_YES at $1 - p). Separate from payoff complementarity (A + B = $1), this source-backed matching-engine rule authorizes View to deduplicate mirrored *_NO depth onto canonical *_YES without double-counting executable capacity.",
+      "scope": {
+        "role": null,
+        "when": [
+          { "term": "exchange", "in": ["FORECASTX"] }
+        ]
+      },
+      "rule": {
+        "kind": "shared_book_mirror",
+        "canonical_suffix": "_YES",
+        "mirror_suffix": "_NO",
+        "full_payout": "1"
+      }
+    },
+    {
+      "id": "ibkr.cash_history_streams",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_accounts_summary",
+          "sha256": "775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e",
+          "file": "sources/775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e.md",
+          "from": "AvailableFunds",
+          "through": "NetLiquidation"
+        }
+      ],
+      "why": "Live TWS v228 AccountSummary attests orthogonal live balances without full-inception cash postings; complete inception tie-out requires Flex/statement ingestion rather than TWS stream EOF.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "cash_history_streams",
+        "supports_genesis_from_api": false,
+        "required_streams": []
+      }
+    },
+    {
+      "id": "ibkr.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_market_depth",
+          "sha256": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
+          "file": "sources/94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94.html",
+          "from": "amount of active depth requests is related to the amount of market data lines, with a minimum of three and maximum of 60:",
+          "through": "<td>0 - 399</td><td>3 </td>"
+        },
+        {
+          "doc_key": "ibkr_tws_market_data_type",
+          "sha256": "cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7",
+          "file": "sources/cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7.html",
+          "from": "Delayed",
+          "through": "reqMarketDataType"
+        }
+      ],
+      "why": "Declarative IBKR TWS v228 brokerage session configuration driving contract discovery, full L2 depth (up to 3 concurrent streams on 0-399 lines), L1 RTVolume quotes, and read-only whatIfOrder funding/margin inquiries across ForecastEx, CME Event Contracts, and OPRA/XSP atomic BAG verticals purely from data.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": {
+          "channel": "tws/v228",
+          "max_depth_subs": 3,
+          "max_top_subs": 30,
+          "market_data_type": 3,
+          "account_summary_tags": "AvailableFunds,TotalCashValue,NetLiquidation,BuyingPower",
+          "execution_lookback_days": 7,
+          "refresh_interval_secs": 60,
+          "discovery_queries": [
+            {
+              "symbol": "FF",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "CPIY",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "UNR",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "PREMP",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECNFP",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECBT",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "ECNQ",
+              "sec_type": "OPT",
+              "exchange": "CME",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": false
+            },
+            {
+              "symbol": "XSP",
+              "sec_type": "IND",
+              "exchange": "CBOE",
+              "currency": "USD",
+              "right": null,
+              "expand_options": true,
+              "canonical_suffix_filter": null,
+              "subscribe_depth": false,
+              "subscribe_top": true,
+              "whatif_preview": false,
+              "whatif_bag_spread": true
+            },
+            {
+              "symbol": "CFBTC",
+              "sec_type": "OPT",
+              "exchange": "FORECASTX",
+              "currency": "USD",
+              "right": "C",
+              "expand_options": false,
+              "canonical_suffix_filter": "_YES",
+              "subscribe_depth": true,
+              "subscribe_top": true,
+              "whatif_preview": true,
+              "whatif_bag_spread": false
+            }
+          ]
+        }
+      }
     }
   ]
 }

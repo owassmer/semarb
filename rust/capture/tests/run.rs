@@ -156,9 +156,8 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: Arc::new(Credentials::new()),
-        kalshi_rest_host: "external-api.kalshi.com".to_owned(),
-        kalshi_ws_hosts: Vec::new(),
         host_overrides: BTreeMap::new(),
+        server_overrides: BTreeMap::new(),
         tws: None,
         stop_file: None,
         disk_floor_bytes: 1_024,
@@ -254,9 +253,8 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: Arc::new(Credentials::new()),
-        kalshi_rest_host: "external-api.kalshi.com".to_owned(),
-        kalshi_ws_hosts: Vec::new(),
         host_overrides: BTreeMap::new(),
+        server_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
@@ -682,13 +680,14 @@ fn loopback_order_boundary_fault_injection_drill() {
         }
     });
 
+    let mut host_overrides = BTreeMap::new();
+    host_overrides.insert("kalshi".to_owned(), format!("localhost:{port}"));
     let cfg = CaptureConfig {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: Arc::clone(&creds),
-        kalshi_rest_host: format!("localhost:{port}"),
-        kalshi_ws_hosts: Vec::new(),
-        host_overrides: BTreeMap::new(),
+        host_overrides,
+        server_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
@@ -1004,13 +1003,14 @@ fn loopback_order_boundary_fault_injection_drill() {
         .expect("json"),
     )
     .expect("write weaker word");
+    let mut host_overrides2 = BTreeMap::new();
+    host_overrides2.insert("kalshi".to_owned(), format!("localhost:{port}"));
     let cfg2 = CaptureConfig {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: creds,
-        kalshi_rest_host: format!("localhost:{port}"),
-        kalshi_ws_hosts: Vec::new(),
-        host_overrides: BTreeMap::new(),
+        host_overrides: host_overrides2,
+        server_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,

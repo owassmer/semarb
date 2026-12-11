@@ -169,6 +169,242 @@ pub struct OrderEndpointConfig {
     pub endpoints: Vec<OrderEndpointRule>,
 }
 
+/// Declarative per-origin published rate-limit quota parameters loaded from venue documentation
+/// into [`crate::View`] and adapted dynamically by live venue headers and limit endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateQuotaSpec {
+    pub permits_per_sec: u32,
+    pub burst: u32,
+    pub cancel_reserve: u32,
+}
+
+/// Source-attributed shared-liquidity mirror-book equivalence rule.
+///
+/// Strictly distinct from complementary payoff structure (`A + B = F` / `Conduct.convert`):
+/// complementary claims MAY have independent orderbooks, so [`crate::View`] NEVER deduplicates
+/// books from payoff complementarity alone. Deduplication activates ONLY when a venue's governing
+/// rulebook explicitly establishes that two listing books expose the SAME underlying matching-engine
+/// order capacity (e.g. ForecastEx Rule 401(d) Inverse Pricing: a bid on `*_NO` at `p` is the
+/// exact same resting order as an offer on `*_YES` at `full_payout - p`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharedBookMirrorRule {
+    pub canonical_suffix: String,
+    pub mirror_suffix: String,
+    pub full_payout: Q,
+}
+
+/// Declarative per-origin balance-affecting cash history specification establishing which live
+/// endpoints must complete cursor-to-EOF traversal from inception to license
+/// `ReconciliationWindow::CompleteFromGenesis`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CashHistorySpec {
+    pub supports_genesis_from_api: bool,
+    pub required_streams: Vec<String>,
+}
+
+/// Request priority tier declared on a feed endpoint (mapped directly onto `RateGovernor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedPriority {
+    LiveDiscovery,
+    HistoryBackfill,
+}
+
+/// Which declared host on [`FeedManifestSpec`] a REST endpoint targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestHostKind {
+    Primary,
+    Public,
+}
+
+/// Declarative pagination grammar for one REST endpoint (driven by the generic REST poller with
+/// cycle-safe cursor tracking and zero arbitrary page cap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaginationSpec {
+    Single,
+    Cursor {
+        cursor_param: String,
+        cursor_field: String,
+        limit: u32,
+        /// Optional boolean EOF field (e.g. PMUS `"eof"`).
+        eof_field: Option<String>,
+        /// Optional boolean has-next guard (e.g. Coinbase `"has_next"`).
+        has_next_field: Option<String>,
+        /// If `true`, walk all pages once at startup (then page 1 incrementally); otherwise walk
+        /// all pages every scheduled cycle.
+        full_walk_once: bool,
+        /// If `true`, stamp `FRAME_KIND_HISTORY_COMPLETE` on the final EOF page of the unbroken
+        /// genesis walk.
+        stamp_genesis: bool,
+    },
+    Offset {
+        limit: usize,
+        array_field: String,
+    },
+    PageToken {
+        token_param: String,
+        token_field: String,
+    },
+    /// Traverse every wallet UUID extracted from `account_channel` using `path_template`
+    /// (containing `{uuid}`) and nested cursor path (e.g. `["pagination", "next_starting_after"]`).
+    PerAccountWallet {
+        path_template: String,
+        cursor_param: String,
+        cursor_path: Vec<String>,
+        limit: u32,
+        stamp_genesis: bool,
+    },
+}
+
+/// Declarative symbol-list extractor feeding discovered tradable symbols from REST responses
+/// directly into sharded WebSocket workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymbolExtractSpec {
+    /// Nested array of markets inside events: `events[].markets[].<field>` (e.g. Kalshi `ticker`,
+    /// PMUS `slug`).
+    NestedEventMarkets {
+        events_field: String,
+        markets_field: String,
+        symbol_field: String,
+    },
+    /// Flat products array filtered by online/tradable status & optional quote currencies
+    /// (e.g. Coinbase `SPOT` + `FUTURE`).
+    OnlineProducts {
+        array_field: String,
+        symbol_field: String,
+        status_field: String,
+        online_value: String,
+        disabled_field: Option<String>,
+        allowed_quotes: Vec<String>,
+    },
+}
+
+/// Declarative REST endpoint entry inside [`FeedManifestSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestEndpointSpec {
+    pub channel: String,
+    pub path: String,
+    pub host_kind: RestHostKind,
+    pub require_auth: bool,
+    pub auth_only: bool,
+    pub priority: FeedPriority,
+    pub pagination: PaginationSpec,
+    /// Run when `cycle % every_n_cycles == phase_offset` (`1` = every cycle).
+    pub every_n_cycles: u32,
+    pub phase_offset: u32,
+    /// Additional non-200 HTTP statuses explicitly licensed by publisher schema (e.g. `[403]`).
+    pub accept_statuses: Vec<u16>,
+    pub extract_governing_urls: bool,
+    pub extract_symbols: Option<SymbolExtractSpec>,
+    /// Extract wallet UUIDs from `accounts[].uuid` into the poller's wallet set.
+    pub extract_wallet_uuids: bool,
+    /// JSON integer field carrying a live sustained read rate-limit override (requests/sec).
+    pub live_rate_limit_field: Option<String>,
+}
+
+/// Authentication mechanism for a WebSocket stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsAuthMode {
+    None,
+    OptionalHeader,
+    RequiredHeader,
+    PerMessageJwt,
+    RequiredPerMessageJwt,
+}
+
+/// Protocol-level subscription wire grammar for a WebSocket stream (pure wire envelope syntax,
+/// zero venue identities or channel strings in Rust).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsSubscribeGrammar {
+    /// JSON command/params envelope:
+    /// `{"id": N, "cmd": "subscribe", "params": {"channels": [...], "<symbol_field>": [...]}}`
+    /// with optional `update_subscription` deletion via tracked `sid`.
+    JsonCmdParams {
+        symbol_field: String,
+        symbol_channels: Vec<String>,
+        symbol_requires_auth: bool,
+        delete_action: Option<String>,
+    },
+    /// Nested subscribe envelope:
+    /// `{"subscribe": {"requestId": "...", "<type_field>": ch, "<symbol_field>"?: [...]}}`.
+    NestedSubscribeObject {
+        type_field: String,
+        symbol_field: String,
+        symbol_channels: Vec<String>,
+        empty_symbol_channels: Vec<String>,
+    },
+    /// Flat typed-channel envelope:
+    /// `{"type": "subscribe", "channel": ch, "<symbol_field>"?: [...], "jwt"?: "..."}`.
+    TypedChannelEnvelope {
+        symbol_field: String,
+        symbol_channels: Vec<String>,
+    },
+}
+
+/// Declarative WebSocket stream entry inside [`FeedManifestSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsStreamSpec {
+    pub channel: String,
+    pub default_hosts: Vec<String>,
+    pub server_override_key: Option<String>,
+    pub path: String,
+    pub auth_mode: WsAuthMode,
+    pub shards: usize,
+    pub chunk_size: usize,
+    pub grammar: WsSubscribeGrammar,
+    pub global_channels: Vec<String>,
+    pub authed_channels: Vec<String>,
+    pub uses_discovered_symbols: bool,
+    /// When `true`, wait for REST discovery to populate at least one symbol for this shard before
+    /// dialing the WebSocket connection (prevents idle disconnects on symbol-only endpoints).
+    pub wait_for_symbols: bool,
+}
+
+/// Declarative contract-discovery and market-data query seed for a request-scoped brokerage
+/// session (e.g. TWS protobuf). Zero hardcoded symbols or exchanges live in Rust!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractDiscoveryQuery {
+    pub symbol: String,
+    pub sec_type: String,
+    pub exchange: String,
+    pub currency: String,
+    pub right: Option<String>,
+    /// If `true`, on discovering an index/underlying contract, also expand option chain params
+    /// and option contract details.
+    pub expand_options: bool,
+    /// Optional local_symbol suffix filter for L2 depth / `whatIf` preview (e.g. `"_YES"`).
+    pub canonical_suffix_filter: Option<String>,
+    pub subscribe_depth: bool,
+    pub subscribe_top: bool,
+    pub whatif_preview: bool,
+    /// If `true`, assemble one read-only atomic 2-leg `BAG` spread `whatIfOrder` preview across
+    /// two distinct strikes of the same expiry.
+    pub whatif_bag_spread: bool,
+}
+
+/// Declarative session specification for a stateful request-scoped brokerage protocol (e.g. TWS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerageSessionSpec {
+    pub channel: String,
+    pub max_depth_subs: usize,
+    pub max_top_subs: usize,
+    pub market_data_type: u8,
+    pub account_summary_tags: String,
+    pub execution_lookback_days: i32,
+    pub refresh_interval_secs: u64,
+    pub discovery_queries: Vec<ContractDiscoveryQuery>,
+}
+
+/// Complete declarative venue feed & discovery manifest loaded from `rows/sources/<origin>.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedManifestSpec {
+    pub rest_host: Option<String>,
+    pub public_rest_host: Option<String>,
+    pub poll_interval_secs: u64,
+    pub rest_endpoints: Vec<RestEndpointSpec>,
+    pub ws_streams: Vec<WsStreamSpec>,
+    pub brokerage_session: Option<BrokerageSessionSpec>,
+}
+
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum VenueTermRule {
@@ -180,6 +416,10 @@ pub enum VenueTermRule {
     PriceTick { quantum: PosQ },
     ContractSpec(ContractSpecRule),
     OrderEndpoints(OrderEndpointConfig),
+    RateQuota(RateQuotaSpec),
+    SharedBookMirror(SharedBookMirrorRule),
+    CashHistoryStreams(CashHistorySpec),
+    FeedManifest(FeedManifestSpec),
 }
 
 /// One source-attributed, effective-dated venue term record folded into [`crate::View`].

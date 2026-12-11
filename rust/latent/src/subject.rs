@@ -44,6 +44,7 @@ impl Subject {
             | Event::BookSnapshot { listing, .. }
             | Event::BookUpdates { listing, .. }
             | Event::TradePrint { listing, .. }
+            | Event::RfqSignal { listing, .. }
             | Event::Determination { listing, .. }
             | Event::SettlementFinalized { listing } => {
                 vec![Subject::Agreement(listing.clone())]
@@ -62,6 +63,12 @@ impl Subject {
             Event::LifecycleSignal { target, .. } => vec![Subject::Agreement(target.clone())],
             Event::ClockReading { .. } => vec![Subject::Desk],
             Event::BalanceAttested {
+                origin,
+                account,
+                asset,
+                ..
+            }
+            | Event::PositionAttested {
                 origin,
                 account,
                 asset,

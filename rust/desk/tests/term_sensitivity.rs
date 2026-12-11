@@ -1421,7 +1421,7 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             assert!(declared_ids.insert(rec.id), "duplicate term id");
         }
     }
-    assert_eq!(declared_ids.len(), 30, "expected 30 declared venue terms across 4 venues");
+    assert_eq!(declared_ids.len(), 43, "expected 43 declared venue terms across 4 venues");
 
     let pmus_fix = load_pmus_fixture();
     let kalshi_fix = load_kalshi_fixture();
@@ -1743,6 +1743,184 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             t["rule"]["endpoints"] = json!([]);
         });
         record_row("ibkr", "ibkr.order_endpoints", "remove TWS PlaceOrder", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+    }
+
+    // --- RATE QUOTAS (4 venues: verify View::rate_quota moves on JSON mutation & restores cleanly) ---
+    for (origin, term_id, raw) in [
+        ("polymarket-us", "pmus.rate_quota", &pmus_raw),
+        ("kalshi", "kalshi.rate_quota", &kalshi_raw),
+        ("coinbase", "coinbase.rate_quota", &cb_raw),
+        ("ibkr", "ibkr.rate_quota", &ibkr_raw),
+    ] {
+        let eval_quota = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            match view.rate_quota(origin, &today) {
+                Some(q) => EvalSnapshot {
+                    replay_failures: 0,
+                    replay_detail: format!("quota={}/{}/{}", q.permits_per_sec, q.burst, q.cancel_reserve),
+                    scanner_metric: format!("pps={}", q.permits_per_sec),
+                },
+                None => EvalSnapshot {
+                    replay_failures: 1,
+                    replay_detail: "missing_quota".to_owned(),
+                    scanner_metric: "pps=none".to_owned(),
+                },
+            }
+        };
+        let base_q = eval_quota(raw);
+        let mutated = mutate_term(raw, term_id, |t| {
+            t["rule"]["permits_per_sec"] = json!(1);
+        });
+        let dropped = drop_term(raw, term_id);
+        let mut_snap = eval_quota(&mutated);
+        let drop_snap = eval_quota(&dropped);
+        assert_eq!(drop_snap.replay_failures, 1, "{term_id} drop must surface missing_quota");
+        record_row(
+            origin,
+            term_id,
+            "permits_per_sec -> 1",
+            &base_q,
+            &mut_snap,
+            &eval_quota(raw),
+            false,
+            true,
+        );
+    }
+
+    // --- CASH HISTORY STREAMS (4 venues: verify supports_genesis_from_api & required_streams move) ---
+    for (origin, term_id, raw) in [
+        ("polymarket-us", "pmus.cash_history_streams", &pmus_raw),
+        ("kalshi", "kalshi.cash_history_streams", &kalshi_raw),
+        ("coinbase", "coinbase.cash_history_streams", &cb_raw),
+        ("ibkr", "ibkr.cash_history_streams", &ibkr_raw),
+    ] {
+        let eval_ch = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            match view.cash_history_spec(origin, &today) {
+                Some(spec) => EvalSnapshot {
+                    replay_failures: 0,
+                    replay_detail: format!("genesis={} n={}", spec.supports_genesis_from_api, spec.required_streams.len()),
+                    scanner_metric: format!("genesis={}:{}", spec.supports_genesis_from_api, spec.required_streams.join(",")),
+                },
+                None => EvalSnapshot {
+                    replay_failures: 1,
+                    replay_detail: "missing_cash_history".to_owned(),
+                    scanner_metric: "none".to_owned(),
+                },
+            }
+        };
+        let base_c = eval_ch(raw);
+        let mutated = mutate_term(raw, term_id, |t| {
+            let cur = t["rule"]["supports_genesis_from_api"].as_bool() == Some(true);
+            t["rule"]["supports_genesis_from_api"] = json!(!cur);
+        });
+        assert_eq!(eval_ch(&drop_term(raw, term_id)).replay_failures, 1);
+        record_row(
+            origin,
+            term_id,
+            "flip supports_genesis_from_api",
+            &base_c,
+            &eval_ch(&mutated),
+            &eval_ch(raw),
+            false,
+            true,
+        );
+    }
+
+    // --- FEED MANIFESTS (4 venues: verify declarative endpoints/streams/queries move on mutation) ---
+    for (origin, term_id, raw) in [
+        ("polymarket-us", "pmus.feed_manifest", &pmus_raw),
+        ("kalshi", "kalshi.feed_manifest", &kalshi_raw),
+        ("coinbase", "coinbase.feed_manifest", &cb_raw),
+        ("ibkr", "ibkr.feed_manifest", &ibkr_raw),
+    ] {
+        let eval_mf = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            match view.feed_manifest(origin, &today) {
+                Some(mf) => {
+                    let bq = match &mf.brokerage_session {
+                        Some(bs) => bs.discovery_queries.len(),
+                        None => 0,
+                    };
+                    EvalSnapshot {
+                        replay_failures: 0,
+                        replay_detail: format!("poll={} rest={} ws={} bq={}", mf.poll_interval_secs, mf.rest_endpoints.len(), mf.ws_streams.len(), bq),
+                        scanner_metric: format!("poll={}", mf.poll_interval_secs),
+                    }
+                }
+                None => EvalSnapshot {
+                    replay_failures: 1,
+                    replay_detail: "missing_manifest".to_owned(),
+                    scanner_metric: "none".to_owned(),
+                },
+            }
+        };
+        let base_m = eval_mf(raw);
+        let mutated = mutate_term(raw, term_id, |t| {
+            t["rule"]["poll_interval_secs"] = json!(99);
+        });
+        assert_eq!(eval_mf(&drop_term(raw, term_id)).replay_failures, 1);
+        record_row(
+            origin,
+            term_id,
+            "poll_interval_secs -> 99",
+            &base_m,
+            &eval_mf(&mutated),
+            &eval_mf(raw),
+            false,
+            true,
+        );
+    }
+
+    // --- SHARED BOOK MIRROR (IBKR ForecastEx Rule 401(d): verify View mirror dedup turns on/off) ---
+    {
+        let eval_mirror = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            let no_ag = Agreement::of(Scoped::of(b"ibkr contract", b"CFBTC_12102616_46000_NO"));
+            view.apply(
+                1,
+                stamp(1),
+                &Event::ListingDeclared {
+                    listing: no_ag.clone(),
+                    constituting_source: exact::name::Source::of(Scoped::of(b"ibkr source", b"ibkr_tws_api")),
+                    params: vec![exact::schema::Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"exchange")),
+                        value: exact::schema::ParamValue::Quantity {
+                            quantity: exact::name::Quantity::of(Scoped::of(b"ibkr exchange", b"FORECASTX")),
+                        },
+                    }],
+                    legs: Vec::new(),
+                },
+            );
+            match view.shared_book_mirror("ibkr", &no_ag, &today) {
+                Some((canon, fp)) => EvalSnapshot {
+                    replay_failures: 0,
+                    replay_detail: format!("mirror->{}:{}", String::from_utf8_lossy(canon.id().code()), fmt_q(&fp)),
+                    scanner_metric: format!("mirror={}", String::from_utf8_lossy(canon.id().code())),
+                },
+                None => EvalSnapshot {
+                    replay_failures: 1,
+                    replay_detail: "independent_books".to_owned(),
+                    scanner_metric: "mirror=none".to_owned(),
+                },
+            }
+        };
+        let base_mir = eval_mirror(&ibkr_raw);
+        let dropped = drop_term(&ibkr_raw, "ibkr.forecastex_shared_book_mirror");
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_shared_book_mirror",
+            "remove shared_book_mirror (independent books)",
+            &base_mir,
+            &eval_mirror(&dropped),
+            &eval_mirror(&ibkr_raw),
+            true,
+            true,
+        );
     }
 
     // Mechanical completeness guard: EVERY term in rows/sources/{polymarket-us,kalshi,coinbase,ibkr}.json MUST be tested!

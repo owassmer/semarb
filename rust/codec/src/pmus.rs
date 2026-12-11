@@ -16,7 +16,7 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::Event;
+use view::{Event, LifecycleKind, RfqAction};
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 use crate::DecodeError;
@@ -45,7 +45,10 @@ pub fn decode(
         "rest/events" | "rest/markets" => decode_events_or_markets(channel, &val),
         "rest/book" => decode_rest_book(channel, stream_id, &val),
         "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
+        "rest/positions" => decode_positions(channel, account, &val),
+        "rest/incentives" => decode_incentives(channel, &val),
         "ws/markets" => decode_ws_markets(channel, stream_id, &val),
+        "ws/private" => decode_ws_private(channel, account, &val),
         other => Err(DecodeError::new(
             ORIGIN,
             other,
@@ -618,6 +621,147 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
     Ok(events)
 }
 
+fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let mut events = Vec::new();
+    if let Some(pos_map) = val.get("positions").and_then(Value::as_object) {
+        for (slug, pos) in pos_map {
+            let net_v = pos
+                .get("netPositionDecimal")
+                .or_else(|| pos.get("netPosition"))
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "position missing netPositionDecimal")
+                })?;
+            let qty = parse_q_value(ORIGIN, channel, "netPositionDecimal", net_v)?;
+            let cost_basis = match pos
+                .get("cost")
+                .and_then(|c| c.get("value"))
+                .filter(|v| !v.is_null())
+            {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "cost.value", v)?),
+                None => None,
+            };
+            let realized_pnl = match pos
+                .get("realized")
+                .and_then(|c| c.get("value"))
+                .filter(|v| !v.is_null())
+            {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "realized.value", v)?),
+                None => None,
+            };
+            events.push(Event::PositionAttested {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                listing: listing(slug),
+                qty,
+                cost_basis,
+                realized_pnl,
+            });
+        }
+        return Ok(events);
+    }
+    if let Some(pos_arr) = val.get("positions").and_then(Value::as_array) {
+        for pos in pos_arr {
+            let slug = pos
+                .get("marketSlug")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "position missing marketSlug"))?;
+            let net_v = pos
+                .get("netPositionDecimal")
+                .or_else(|| pos.get("netPosition"))
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "position missing netPositionDecimal")
+                })?;
+            let qty = parse_q_value(ORIGIN, channel, "netPositionDecimal", net_v)?;
+            let cost_basis = match pos
+                .get("cost")
+                .and_then(|c| c.get("value"))
+                .filter(|v| !v.is_null())
+            {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "cost.value", v)?),
+                None => None,
+            };
+            events.push(Event::PositionAttested {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                listing: listing(slug),
+                qty,
+                cost_basis,
+                realized_pnl: None,
+            });
+        }
+        return Ok(events);
+    }
+    Err(DecodeError::new(
+        ORIGIN,
+        channel,
+        "missing positions object or array",
+    ))
+}
+
+fn decode_incentives(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(progs) = val.get("programs").and_then(Value::as_array) else {
+        return Err(DecodeError::new(ORIGIN, channel, "missing programs array"));
+    };
+    let mut events = Vec::new();
+    for prog in progs {
+        let Some(slug) = prog.get("marketSlug").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(periods) = prog.get("timePeriods").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut active_pool = Q::zero();
+        let mut target_size: Option<Q> = None;
+        let mut max_spread: Option<Q> = None;
+        let mut any_active = false;
+        for tp in periods {
+            if tp.get("status").and_then(Value::as_str) != Some("active") {
+                continue;
+            }
+            any_active = true;
+            if let Some(rp) = tp.get("rewardPool").filter(|v| !v.is_null()) {
+                let q = parse_q_value(ORIGIN, channel, "rewardPool", rp)?;
+                active_pool = active_pool.add(&q);
+            }
+            if target_size.is_none() {
+                if let Some(ts) = tp.get("targetSize").filter(|v| !v.is_null()) {
+                    target_size = Some(parse_q_value(ORIGIN, channel, "targetSize", ts)?);
+                }
+            }
+            if max_spread.is_none() {
+                if let Some(ms) = tp.get("maxSpread").filter(|v| !v.is_null()) {
+                    max_spread = Some(parse_q_value(ORIGIN, channel, "maxSpread", ms)?);
+                }
+            }
+        }
+        if any_active {
+            let mut params = vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"incentive_reward_pool_usd")),
+                value: ParamValue::Scalar { value: active_pool },
+            }];
+            if let Some(ts) = target_size {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"incentive_target_size")),
+                    value: ParamValue::Scalar { value: ts },
+                });
+            }
+            if let Some(ms) = max_spread {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"incentive_max_spread")),
+                    value: ParamValue::Scalar { value: ms },
+                });
+            }
+            events.push(Event::AgreementTerms {
+                agreement: listing(slug),
+                params,
+            });
+        }
+    }
+    Ok(events)
+}
+
 fn decode_ws_markets(
     channel: &str,
     stream_id: u64,
@@ -634,7 +778,7 @@ fn decode_ws_markets(
             .get("sequence")
             .or_else(|| val.get("sequence"))
             .and_then(Value::as_u64);
-        return Ok(vec![Event::BookSnapshot {
+        let mut events = vec![Event::BookSnapshot {
             origin: ORIGIN.to_owned(),
             stream_id,
             listing: listing(slug),
@@ -642,7 +786,28 @@ fn decode_ws_markets(
             bids,
             asks,
             sequence: seq,
-        }]);
+        }];
+        if let Some(state_s) = md.get("state").and_then(Value::as_str) {
+            let lifecycle = match state_s {
+                "MARKET_STATE_SUSPENDED" | "MARKET_STATE_HALTED" => Some(LifecycleKind::Halted),
+                "MARKET_STATE_EXPIRED" | "MARKET_STATE_TERMINATED" => Some(LifecycleKind::Closed),
+                _ => None,
+            };
+            if let Some(kind) = lifecycle {
+                let effective_at = md
+                    .get("transactTime")
+                    .and_then(Value::as_str)
+                    .and_then(|t| parse_rfc3339("polymarket-us", t));
+                events.push(Event::LifecycleSignal {
+                    origin: ORIGIN.to_owned(),
+                    target: listing(slug),
+                    kind,
+                    detail: state_s.to_owned(),
+                    effective_at,
+                });
+            }
+        }
+        return Ok(events);
     }
     if let Some(mdl) = val.get("marketDataLite") {
         let slug = mdl
@@ -733,5 +898,238 @@ fn decode_ws_markets(
         ORIGIN,
         channel,
         format!("unhandled PMUS WS message: {val}"),
+    ))
+}
+
+fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    if let Some(err) = val.get("error") {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("PMUS private WS error frame: {err}"),
+        ));
+    }
+    if let Some(snap) = val.get("orderSubscriptionSnapshot") {
+        if snap.get("orders").is_some() {
+            return decode_orders(channel, account, snap);
+        }
+        return Ok(Vec::new());
+    }
+    if let Some(upd) = val.get("orderSubscriptionUpdate") {
+        let mut events = Vec::new();
+        if let Some(exec) = upd.get("execution") {
+            if let Some(ord) = exec.get("order").filter(|o| o.is_object()) {
+                let mut ord_events = decode_orders(
+                    channel,
+                    account,
+                    &serde_json::json!({ "order": ord }),
+                )?;
+                events.append(&mut ord_events);
+                let ex_type = exec.get("type").and_then(Value::as_str);
+                if matches!(
+                    ex_type,
+                    Some("EXECUTION_TYPE_FILL" | "EXECUTION_TYPE_PARTIAL_FILL")
+                ) {
+                    if let (Some(ex_id), Some(oid), Some(slug), Some(sh_v), Some(px_v)) = (
+                        exec.get("id").and_then(Value::as_str),
+                        ord.get("id").and_then(Value::as_str),
+                        ord.get("marketSlug").and_then(Value::as_str),
+                        exec.get("lastShares").filter(|v| !v.is_null()),
+                        exec.get("lastPx")
+                            .and_then(|p| p.get("value"))
+                            .or_else(|| exec.get("lastPx"))
+                            .filter(|v| !v.is_null()),
+                    ) {
+                        let side = match ord.get("intent").and_then(Value::as_str) {
+                            Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_SELL_SHORT") => Side::Buy,
+                            Some("ORDER_INTENT_SELL_LONG" | "ORDER_INTENT_BUY_SHORT") => Side::Sell,
+                            _ => Side::Buy,
+                        };
+                        let qty = parse_q_value(ORIGIN, channel, "lastShares", sh_v)?;
+                        let price = parse_q_value(ORIGIN, channel, "lastPx", px_v)?;
+                        let fee = match exec
+                            .get("commissionNotionalCollected")
+                            .and_then(|c| c.get("value"))
+                            .filter(|v| !v.is_null())
+                        {
+                            Some(fv) => parse_q_value(ORIGIN, channel, "commission", fv)?,
+                            None => Q::zero(),
+                        };
+                        events.push(Event::Fill {
+                            origin: ORIGIN.to_owned(),
+                            account: account.to_owned(),
+                            asset: usd_asset(),
+                            listing: listing(slug),
+                            order_id: oid.to_owned(),
+                            trade_id: ex_id.to_owned(),
+                            side,
+                            price,
+                            qty,
+                            fee,
+                        });
+                    }
+                }
+            }
+        }
+        return Ok(events);
+    }
+    if let Some(pos_sub) = val.get("positionSubscription") {
+        let slug = pos_sub
+            .get("marketSlug")
+            .or_else(|| pos_sub.get("afterPosition").and_then(|p| p.get("marketSlug")))
+            .and_then(Value::as_str);
+        if let (Some(slug), Some(after)) = (slug, pos_sub.get("afterPosition")) {
+            let net_v = after
+                .get("netPositionDecimal")
+                .or_else(|| after.get("netPosition"))
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "positionSubscription missing netPosition")
+                })?;
+            let qty = parse_q_value(ORIGIN, channel, "afterPosition.netPosition", net_v)?;
+            let cost_basis = match after
+                .get("cost")
+                .and_then(|c| c.get("value"))
+                .filter(|v| !v.is_null())
+            {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "afterPosition.cost", v)?),
+                None => None,
+            };
+            return Ok(vec![Event::PositionAttested {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                listing: listing(slug),
+                qty,
+                cost_basis,
+                realized_pnl: None,
+            }]);
+        }
+        return Ok(Vec::new());
+    }
+    if let Some(snap) = val.get("accountBalancesSnapshot") {
+        return decode_balances(channel, account, snap);
+    }
+    if let Some(upd) = val.get("accountBalanceUpdate") {
+        if upd.get("balances").is_some() {
+            return decode_balances(channel, account, upd);
+        }
+        if let Some(b) = upd.get("balance").filter(|v| v.is_object()) {
+            return decode_balances(channel, account, &serde_json::json!({ "balances": [b] }));
+        }
+        return Ok(Vec::new());
+    }
+    if let Some(rfq_ev) = val.get("rfqEvent") {
+        if let Some(rt) = rfq_ev.get("rfqTrade").and_then(|x| x.get("trade")) {
+            let slug = rt
+                .get("symbol")
+                .or_else(|| rt.get("marketSlug"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "rfqTrade missing symbol"))?;
+            let px_v = rt
+                .get("price")
+                .and_then(|p| p.get("value"))
+                .or_else(|| rt.get("price"))
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "rfqTrade missing price"))?;
+            let qty_v = rt
+                .get("qtyDecimal")
+                .or_else(|| rt.get("quantity"))
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "rfqTrade missing qtyDecimal"))?;
+            let price = parse_q_value(ORIGIN, channel, "rfqTrade.price", px_v)?;
+            let qty = parse_q_value(ORIGIN, channel, "rfqTrade.qtyDecimal", qty_v)?;
+            let trade_id = match rt.get("tradeId").and_then(Value::as_str) {
+                Some(s) => s.to_owned(),
+                None => String::new(),
+            };
+            let side = match rt.get("aggressorSide").and_then(Value::as_str) {
+                Some("SIDE_BUY" | "ORDER_SIDE_BUY" | "BUY") => Some(Side::Buy),
+                Some("SIDE_SELL" | "ORDER_SIDE_SELL" | "SELL") => Some(Side::Sell),
+                _ => None,
+            };
+            return Ok(vec![Event::TradePrint {
+                origin: ORIGIN.to_owned(),
+                listing: listing(slug),
+                side,
+                price,
+                qty,
+                trade_id,
+            }]);
+        }
+        for (key, action) in [
+            ("rfqCreated", RfqAction::Created),
+            ("rfqClosed", RfqAction::Deleted),
+            ("rfqExpired", RfqAction::Deleted),
+            ("rfqCanceled", RfqAction::Deleted),
+            ("quoteCreated", RfqAction::QuoteCreated),
+            ("rfqQuoteCreated", RfqAction::QuoteCreated),
+            ("quoteAccepted", RfqAction::QuoteAccepted),
+            ("rfqExecuted", RfqAction::QuoteExecuted),
+        ] {
+            if let Some(obj) = rfq_ev.get(key) {
+                let inner = match obj
+                    .get("rfq")
+                    .or_else(|| obj.get("quote"))
+                    .filter(|v| v.is_object())
+                {
+                    Some(v) => v,
+                    None => obj,
+                };
+                let rfq_id = match inner
+                    .get("rfqId")
+                    .or_else(|| inner.get("id"))
+                    .or_else(|| obj.get("rfqId"))
+                    .and_then(Value::as_str)
+                {
+                    Some(s) => s.to_owned(),
+                    None => String::new(),
+                };
+                let mut slug = "";
+                if let Some(s) = inner
+                    .get("symbol")
+                    .or_else(|| inner.get("marketSlug"))
+                    .and_then(Value::as_str)
+                {
+                    slug = s;
+                }
+                let qty = match inner
+                    .get("qtyDecimal")
+                    .or_else(|| inner.get("quantity"))
+                    .filter(|v| !v.is_null())
+                {
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.qty", v)?),
+                    None => None,
+                };
+                let price = match inner
+                    .get("price")
+                    .and_then(|p| p.get("value"))
+                    .or_else(|| inner.get("price"))
+                    .filter(|v| !v.is_null())
+                {
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.price", v)?),
+                    None => None,
+                };
+                return Ok(vec![Event::RfqSignal {
+                    origin: ORIGIN.to_owned(),
+                    listing: listing(slug),
+                    rfq_id,
+                    action,
+                    side: None,
+                    qty,
+                    price,
+                }]);
+            }
+        }
+        return Ok(Vec::new());
+    }
+    if val.get("heartbeat").is_some()
+        || val.get("subscription").is_some()
+        || val.get("subscribed").is_some()
+        || val.get("requestId").is_some()
+    {
+        return Ok(Vec::new());
+    }
+    Err(DecodeError::new(
+        ORIGIN,
+        channel,
+        format!("unhandled PMUS private WS message: {val}"),
     ))
 }

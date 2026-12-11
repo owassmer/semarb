@@ -220,6 +220,217 @@
           { "method": "POST", "path": "/v1/order/{id}/cancel", "is_cancel": true }
         ]
       }
+    },
+    {
+      "id": "pmus.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_rate_limits",
+          "sha256": "cb80260e5ebb37b4773ba2c93eb765d897c28f7888d0c8a7ff49ad0d0ebd5c7b",
+          "file": "sources/cb80260e5ebb37b4773ba2c93eb765d897c28f7888d0c8a7ff49ad0d0ebd5c7b.md",
+          "from": "The Retail API has a general limit of **25 requests/s**",
+          "through": "shared across endpoints except quote creation and deletion."
+        }
+      ],
+      "why": "Published Polymarket US Retail API general rate limit is 25 requests/s per source IP (reserving 6 burst tokens exclusively for CancelHedge and OrderSubmit, adapted dynamically on HTTP 429).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 25,
+        "burst": 25,
+        "cancel_reserve": 6
+      }
+    },
+    {
+      "id": "pmus.cash_history_streams",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_changelog",
+          "sha256": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+          "file": "sources/528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f.md",
+          "from": "eof: true",
+          "through": "eof: true"
+        }
+      ],
+      "why": "Unbroken cursor-to-EOF pagination of /v1/portfolio/activities (`eof: true`) supplies complete lifetime cash postings (trades, fees, rebates, resolutions, deposits, withdrawals) from account inception.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "cash_history_streams",
+        "supports_genesis_from_api": true,
+        "required_streams": ["rest/activities"]
+      }
+    },
+    {
+      "id": "pmus.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_ws_markets",
+          "sha256": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "file": "sources/e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0.md",
+          "from": "wss://api.polymarket.us/v1/ws/markets",
+          "through": "maximum of 100 markets per subscription"
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        }
+      ],
+      "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": "api.polymarket.us",
+        "public_rest_host": "gateway.polymarket.us",
+        "poll_interval_secs": 30,
+        "rest_endpoints": [
+          {
+            "channel": "rest/events",
+            "path": "/v1/events?active=true&closed=false",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events" },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+          },
+          {
+            "channel": "rest/balances",
+            "path": "/v1/account/balances",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/orders",
+            "path": "/v2/orders/open",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/positions",
+            "path": "/v1/portfolio/positions",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/activities",
+            "path": "/v1/portfolio/activities",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "nextCursor", "limit": 100, "eof_field": "eof", "full_walk_once": true, "stamp_genesis": true },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/incentives",
+            "path": "/v1/incentives?page_size=100&statuses=active&instrument_states=INSTRUMENT_STATE_OPEN",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "page_token", "token_param": "page_token", "token_field": "nextPageToken" },
+            "every_n_cycles": 10,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/events",
+            "path": "/v1/events?active=false&closed=true",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events" },
+            "every_n_cycles": 20,
+            "phase_offset": 1,
+            "extract_governing_urls": true
+          }
+        ],
+        "ws_streams": [
+          {
+            "channel": "ws/markets",
+            "default_hosts": ["api.polymarket.us"],
+            "server_override_key": null,
+            "path": "/v1/ws/markets",
+            "auth_mode": "optional_header",
+            "shards": 4,
+            "chunk_size": 100,
+            "grammar": {
+              "kind": "nested_subscribe_object",
+              "type_field": "subscriptionType",
+              "symbol_field": "marketSlugs",
+              "symbol_channels": ["SUBSCRIPTION_TYPE_MARKET_DATA", "SUBSCRIPTION_TYPE_TRADE"],
+              "empty_symbol_channels": []
+            },
+            "global_channels": [],
+            "authed_channels": [],
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": true
+          },
+          {
+            "channel": "ws/private",
+            "default_hosts": ["api.polymarket.us"],
+            "server_override_key": null,
+            "path": "/v1/ws/private",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 100,
+            "grammar": {
+              "kind": "nested_subscribe_object",
+              "type_field": "subscriptionType",
+              "symbol_field": "marketSlugs",
+              "symbol_channels": [],
+              "empty_symbol_channels": ["SUBSCRIPTION_TYPE_ORDER", "SUBSCRIPTION_TYPE_POSITION"]
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "SUBSCRIPTION_TYPE_ORDER",
+              "SUBSCRIPTION_TYPE_POSITION",
+              "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
+              "SUBSCRIPTION_TYPE_RFQ"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          }
+        ],
+        "brokerage_session": null
+      }
     }
   ]
 }
