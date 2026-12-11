@@ -25,31 +25,45 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use crate::blob::BlobStore;
 use crate::clock::now;
-use crate::record::{decode_body, Envelope, Record, Seq};
+use crate::record::{Envelope, Record, Seq};
 use crate::retention::{
     decode_retention_body, encode_retention_body, RetentionRecord, RetentionState, SeqRun, SeqRuns,
     StorageClass, StoreKind,
 };
 use crate::segment::{
-    flush_process, recover_raw_segment_tail, sync_parent_dir, verify_closed_raw_segment,
-    SegmentReader, SegmentWriter, ZSTD_LEVEL_ROLLING,
+    compact_segment_file, compact_segment_to_tmp, flush_process, recover_envelopes_tail,
+    recover_raw_segment_tail, sync_parent_dir, verify_closed_envelopes, SegmentReader,
+    SegmentWriter, ZSTD_LEVEL_COMPACT, ZSTD_LEVEL_ROLLING,
 };
 use crate::sha256::hash_file;
 
-/// Default rotation threshold per segment (64 MiB uncompressed ≈ 6–10 MiB compressed).
+/// Default rotation threshold for permanent ledger segments (`64 MiB` uncompressed).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// Default rotation threshold for compacted rolling market-data segments (`1 GiB` uncompressed
+/// ≈ 85–90s of live multi-venue traffic → ~15–25 MiB after `SACOL001` columnar compaction).
+pub const DEFAULT_ROLLING_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
 
 const RETENTION_FILE: &str = "retention.zst";
+const ROLLING_FLUSH_BYTES: usize = 512 * 1024;
+const ROLLING_FLUSH_MAX_AGE: Duration = Duration::from_millis(250);
 
 /// Configuration for opening a [`TapeWriter`].
 #[derive(Debug, Clone)]
 pub struct TapeConfig {
     pub max_segment_bytes: u64,
+    /// Optional separate rotation threshold for rolling `seg_*` segments (defaults to
+    /// `max_segment_bytes` when `None`).
+    pub rolling_segment_bytes: Option<u64>,
+    /// When `true`, closed rolling `seg_*` segments are compacted asynchronously in the background
+    /// into verified 100% bit-exact `SACOL001` columnar segments without blocking the hot path.
+    pub compact_rolling: bool,
     /// When `Some(n)`, retain at most the latest `n` closed rolling market-data segments (`seg_*`)
     /// locally. Permanent `ledger_*` segments and `retention.zst` are NEVER pruned.
     pub retain_closed_segments: Option<usize>,
@@ -65,6 +79,8 @@ impl TapeConfig {
     pub fn unbounded() -> Self {
         Self {
             max_segment_bytes: DEFAULT_SEGMENT_BYTES,
+            rolling_segment_bytes: None,
+            compact_rolling: false,
             retain_closed_segments: None,
             archive_dir: None,
             blob_dir: None,
@@ -74,6 +90,8 @@ impl TapeConfig {
     pub fn bounded(retain_closed_segments: usize) -> Self {
         Self {
             max_segment_bytes: DEFAULT_SEGMENT_BYTES,
+            rolling_segment_bytes: None,
+            compact_rolling: false,
             retain_closed_segments: Some(retain_closed_segments),
             archive_dir: None,
             blob_dir: None,
@@ -88,6 +106,19 @@ impl TapeConfig {
     pub fn with_blob_dir(mut self, blob_dir: PathBuf) -> Self {
         self.blob_dir = Some(blob_dir);
         self
+    }
+
+    pub fn with_rolling_compaction(mut self, rolling_segment_bytes: u64) -> Self {
+        self.rolling_segment_bytes = Some(rolling_segment_bytes);
+        self.compact_rolling = true;
+        self
+    }
+
+    fn rolling_max_bytes(&self) -> u64 {
+        match self.rolling_segment_bytes {
+            Some(v) => v,
+            None => self.max_segment_bytes,
+        }
     }
 }
 
@@ -151,7 +182,10 @@ fn cleanup_stale_temp_files(dir: &Path) -> io::Result<()> {
         let entry = entry?;
         if let Some(name) = entry.file_name().to_str() {
             let nb = name.as_bytes();
-            if has_byte_suffix(nb, b".repaired.tmp") || has_byte_suffix(nb, b".archive.tmp") {
+            if has_byte_suffix(nb, b".repaired.tmp")
+                || has_byte_suffix(nb, b".archive.tmp")
+                || has_byte_suffix(nb, b".compact.tmp")
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -287,14 +321,14 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             }
         }
         let envs = if is_last {
-            let recov = recover_raw_segment_tail(path, decode_body)?;
+            let recov = recover_envelopes_tail(path)?;
             if !recov.removed_empty {
                 max_ledger_idx = Some(*idx);
             }
             recov.items
         } else {
             max_ledger_idx = Some(*idx);
-            verify_closed_raw_segment(path, decode_body)?
+            verify_closed_envelopes(path)?
         };
         let mut prev_in_seg: Option<Seq> = None;
         for env in envs {
@@ -357,8 +391,47 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             }
         }
         let is_last = Some(pos) == market_last_pos;
+        if !is_last {
+            if let Some((_sha256, expected_bytes, sealed_runs)) =
+                retention.sealed_markets.get(idx)
+            {
+                let meta = fs::metadata(path)?;
+                if !meta.is_file() || meta.len() != *expected_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "sealed rolling seg_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                            expected_bytes,
+                            meta.len()
+                        ),
+                    ));
+                }
+                let mut seg_runs = SeqRuns::new();
+                for &run in sealed_runs {
+                    seg_runs.insert_run(run);
+                }
+                if market_runs.intersects(&seg_runs) || ledger_runs.intersects(&seg_runs) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate seq in sealed receipt for seg_{idx:08}.zst"),
+                    ));
+                }
+                for &run in sealed_runs {
+                    market_runs.insert_run(run);
+                }
+                if !seg_runs.is_empty() {
+                    closed_market_runs.insert(*idx, seg_runs);
+                }
+                last_surviving_market_idx = Some(*idx);
+                max_market_idx = Some(match max_market_idx {
+                    Some(m) => m.max(*idx),
+                    None => *idx,
+                });
+                continue;
+            }
+        }
         let envs = if is_last {
-            let recov = recover_raw_segment_tail(path, decode_body)?;
+            let recov = recover_envelopes_tail(path)?;
             let last_surviving_seq = recov.items.last().map(|e| e.seq);
             if recov.had_torn_tail {
                 market_tail_repaired = Some((*idx, last_surviving_seq));
@@ -377,7 +450,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                 Some(m) => m.max(*idx),
                 None => *idx,
             });
-            verify_closed_raw_segment(path, decode_body)?
+            verify_closed_envelopes(path)?
         };
         let mut seg_runs = SeqRuns::new();
         let mut prev_in_seg: Option<Seq> = None;
@@ -560,6 +633,11 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
     })
 }
 
+struct CompactJob {
+    segment_index: u64,
+    path: PathBuf,
+}
+
 struct Inner {
     dir: PathBuf,
     config: TapeConfig,
@@ -574,9 +652,19 @@ struct Inner {
     closed_market_runs: BTreeMap<u64, SeqRuns>,
     retention: RetentionState,
     subscribers: Vec<mpsc::SyncSender<Envelope>>,
+    compactor_tx: Option<mpsc::SyncSender<CompactJob>>,
+    compactor_handle: Option<thread::JoinHandle<()>>,
+    compactor_stop: Arc<AtomicBool>,
     needs_recovery: bool,
     closed: bool,
     lock: Option<DirLock>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.compactor_stop.store(true, Ordering::Release);
+        let _ = self.compactor_tx.take();
+    }
 }
 
 /// Thread-safe append-only dual-store writer for a tape directory.
@@ -593,26 +681,99 @@ impl TapeWriter {
         fs::create_dir_all(dir)?;
         let lock = DirLock::acquire(dir)?;
         let recov = scan_and_recover_dir(dir)?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Inner {
-                dir: dir.to_path_buf(),
-                config,
-                next_seq: recov.next_seq,
-                ledger_segment_index: recov.next_ledger_index,
-                market_segment_index: recov.next_market_index,
-                ledger_writer: None,
-                market_writer: None,
-                retention_writer: None,
-                open_ledger_runs: SeqRuns::new(),
-                open_market_runs: SeqRuns::new(),
-                closed_market_runs: recov.closed_market_runs,
-                retention: recov.retention,
-                subscribers: Vec::new(),
-                needs_recovery: false,
-                closed: false,
-                lock: Some(lock),
-            })),
-        })
+        let enable_compactor = config.compact_rolling;
+        let compactor_stop = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(Mutex::new(Inner {
+            dir: dir.to_path_buf(),
+            config,
+            next_seq: recov.next_seq,
+            ledger_segment_index: recov.next_ledger_index,
+            market_segment_index: recov.next_market_index,
+            ledger_writer: None,
+            market_writer: None,
+            retention_writer: None,
+            open_ledger_runs: SeqRuns::new(),
+            open_market_runs: SeqRuns::new(),
+            closed_market_runs: recov.closed_market_runs,
+            retention: recov.retention,
+            subscribers: Vec::new(),
+            compactor_tx: None,
+            compactor_handle: None,
+            compactor_stop: Arc::clone(&compactor_stop),
+            needs_recovery: false,
+            closed: false,
+            lock: Some(lock),
+        }));
+        if enable_compactor {
+            let (tx, rx) = mpsc::sync_channel::<CompactJob>(16);
+            let weak_inner = Arc::downgrade(&inner);
+            let stop_flag = Arc::clone(&compactor_stop);
+            let jh = thread::Builder::new()
+                .name("tape-compactor".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let (tmp_opt, outcome) =
+                            match compact_segment_to_tmp(&job.path, ZSTD_LEVEL_COMPACT) {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    eprintln!(
+                                        "tape-compactor: failed compacting {}: {err}",
+                                        job.path.display()
+                                    );
+                                    continue;
+                                }
+                            };
+                        let Some(tmp_path) = tmp_opt else {
+                            continue;
+                        };
+                        let Some(arc) = weak_inner.upgrade() else {
+                            let _ = fs::remove_file(&tmp_path);
+                            break;
+                        };
+                        let mut guard = arc.lock().expect("tape mutex poisoned");
+                        if guard.closed
+                            || guard.retention.pruned_segments.contains(&job.segment_index)
+                            || !job.path.exists()
+                        {
+                            let _ = fs::remove_file(&tmp_path);
+                            continue;
+                        }
+                        if let Err(err) = fs::rename(&tmp_path, &job.path)
+                            .and_then(|()| sync_parent_dir(&job.path))
+                        {
+                            eprintln!(
+                                "tape-compactor: atomic swap failed for {}: {err}",
+                                job.path.display()
+                            );
+                            let _ = fs::remove_file(&tmp_path);
+                            continue;
+                        }
+                        let rec = RetentionRecord::MarketSegmentSealed {
+                            segment_index: job.segment_index,
+                            file_sha256: outcome.file_sha256,
+                            file_bytes: outcome.compact_bytes,
+                            seq_runs: outcome.seq_runs,
+                        };
+                        let dir = guard.dir.clone();
+                        if let Err(err) =
+                            append_retention_durable(&dir, &mut guard.retention_writer, &rec)
+                                .and_then(|()| guard.retention.apply(rec))
+                        {
+                            eprintln!(
+                                "tape-compactor: receipt commit failed for seg_{:08}.zst: {err}",
+                                job.segment_index
+                            );
+                        }
+                    }
+                })?;
+            let mut guard = inner.lock().expect("tape mutex poisoned");
+            guard.compactor_tx = Some(tx);
+            guard.compactor_handle = Some(jh);
+        }
+        Ok(Self { inner })
     }
 
     /// Content-addressed blob store for immutable governing documents attached to this writer.
@@ -733,6 +894,7 @@ impl TapeWriter {
         }
 
         let max_segment_bytes = guard.config.max_segment_bytes;
+        let rolling_max_bytes = guard.config.rolling_max_bytes();
         let mut ledger_dirty = false;
         let mut market_dirty = false;
         let mut written_count: usize = 0;
@@ -773,7 +935,7 @@ impl TapeWriter {
                     market_dirty = true;
                     writer
                         .append(&env)
-                        .map(|_| writer.uncompressed_bytes() >= max_segment_bytes)
+                        .map(|_| writer.uncompressed_bytes() >= rolling_max_bytes)
                 }
             };
             let should_rotate = match write_res {
@@ -837,7 +999,7 @@ impl TapeWriter {
         }
         if market_dirty {
             if let Some(mw) = guard.market_writer.as_mut() {
-                if let Err(err) = mw.flush() {
+                if let Err(err) = mw.flush_if_due(ROLLING_FLUSH_BYTES, ROLLING_FLUSH_MAX_AGE) {
                     guard.needs_recovery = true;
                     let _ = guard.market_writer.take();
                     return Err(err);
@@ -976,6 +1138,7 @@ impl TapeWriter {
         }
 
         let max_segment_bytes = guard.config.max_segment_bytes;
+        let rolling_max_bytes = guard.config.rolling_max_bytes();
         let write_res: io::Result<bool> = match class {
             StorageClass::Permanent => {
                 if guard.ledger_writer.is_none() {
@@ -1006,7 +1169,7 @@ impl TapeWriter {
                     io::Error::new(io::ErrorKind::BrokenPipe, "no open market segment")
                 })?;
                 let res = writer.append(&env).and_then(|_| writer.flush());
-                res.map(|()| writer.uncompressed_bytes() >= max_segment_bytes)
+                res.map(|()| writer.uncompressed_bytes() >= rolling_max_bytes)
             }
         };
 
@@ -1087,13 +1250,39 @@ impl TapeWriter {
         Ok(())
     }
 
+    fn seal_market_receipt_locked(
+        guard: &mut Inner,
+        closed_idx: u64,
+        finished_runs: &SeqRuns,
+    ) -> io::Result<()> {
+        if finished_runs.is_empty() {
+            return Ok(());
+        }
+        let path = guard.dir.join(market_segment_name(closed_idx));
+        let (file_sha256, file_bytes) = hash_file(&path)?;
+        let rec = RetentionRecord::MarketSegmentSealed {
+            segment_index: closed_idx,
+            file_sha256,
+            file_bytes,
+            seq_runs: finished_runs.to_vec(),
+        };
+        let dir = guard.dir.clone();
+        append_retention_durable(&dir, &mut guard.retention_writer, &rec)?;
+        guard.retention.apply(rec)?;
+        Ok(())
+    }
+
     fn rotate_market_locked(guard: &mut Inner) -> io::Result<()> {
         let closed_idx = guard.market_segment_index;
+        let closed_path = guard.dir.join(market_segment_name(closed_idx));
+        let mut was_written = false;
         if let Some(writer) = guard.market_writer.take() {
             writer.finish()?;
+            was_written = true;
         }
         let finished_runs = std::mem::take(&mut guard.open_market_runs);
-        if !finished_runs.is_empty() {
+        if was_written && !finished_runs.is_empty() {
+            Self::seal_market_receipt_locked(guard, closed_idx, &finished_runs)?;
             guard.closed_market_runs.insert(closed_idx, finished_runs);
         }
         guard.market_segment_index = guard
@@ -1112,6 +1301,15 @@ impl TapeWriter {
                 for (old_idx, old_path) in closed.into_iter().take(drop_count) {
                     Self::archive_promote_and_prune_locked(guard, old_idx, &old_path)?;
                 }
+            }
+        }
+
+        if was_written && !guard.retention.pruned_segments.contains(&closed_idx) {
+            if let Some(ref tx) = guard.compactor_tx {
+                let _ = tx.try_send(CompactJob {
+                    segment_index: closed_idx,
+                    path: closed_path,
+                });
             }
         }
         Ok(())
@@ -1162,7 +1360,7 @@ impl TapeWriter {
 
         let dir = guard.dir.clone();
         let unpinned_runs = if needs_scan_for_pins {
-            let envs = verify_closed_raw_segment(seg_path, decode_body)?;
+            let envs = verify_closed_envelopes(seg_path)?;
             let mut unpinned = SeqRuns::new();
             for env in envs {
                 if guard.retention.pinned_seqs.contains(&env.seq) {
@@ -1243,9 +1441,22 @@ impl TapeWriter {
         guard.config.retain_closed_segments
     }
 
-    /// Append a permanent durable `Stopped` record, seal both active zstd segments cleanly, and
-    /// release the tape lock.
+    /// Append a permanent durable `Stopped` record, seal both active zstd segments cleanly, wait
+    /// for any single in-flight background compaction to finish safely, and release the tape lock.
     pub fn close(&self, reason: impl Into<String>) -> io::Result<Seq> {
+        let (tx, jh) = {
+            let mut guard = self.inner.lock().expect("tape mutex poisoned");
+            if guard.closed {
+                return Ok(guard.next_seq);
+            }
+            guard.compactor_stop.store(true, Ordering::Release);
+            (guard.compactor_tx.take(), guard.compactor_handle.take())
+        };
+        drop(tx);
+        if let Some(handle) = jh {
+            let _ = handle.join();
+        }
+
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
         if guard.closed {
             return Ok(guard.next_seq);
@@ -1254,7 +1465,13 @@ impl TapeWriter {
             Self::recover_locked(&mut guard)?;
         }
         if let Some(mw) = guard.market_writer.take() {
+            let closed_idx = guard.market_segment_index;
             mw.finish()?;
+            let finished_runs = std::mem::take(&mut guard.open_market_runs);
+            if !finished_runs.is_empty() {
+                Self::seal_market_receipt_locked(&mut guard, closed_idx, &finished_runs)?;
+                guard.closed_market_runs.insert(closed_idx, finished_runs);
+            }
         }
         let env = Envelope {
             seq: guard.next_seq,
@@ -1288,6 +1505,62 @@ impl TapeWriter {
         guard.lock = None;
         Ok(env.seq)
     }
+}
+
+/// Summary of compacting all uncompacted rolling segments in a closed tape directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TapeCompactionSummary {
+    pub segments_compacted: usize,
+    pub segments_already_columnar: usize,
+    pub orig_bytes: u64,
+    pub compact_bytes: u64,
+    pub total_records: usize,
+}
+
+/// Compact every surviving rolling `seg_*.zst` in a closed tape directory into verified 100%
+/// bit-exact `SACOL001` columnar form under `DirLock`, updating `MarketSegmentSealed` receipts in
+/// `retention.zst` so subsequent restarts remain `O(1)`.
+pub fn compact_tape_dir(dir: &Path, zstd_level: i32) -> io::Result<TapeCompactionSummary> {
+    let _lock = DirLock::acquire(dir)?;
+    let mut recov = scan_and_recover_dir(dir)?;
+    let market_segs = list_segments(dir)?;
+    let mut retention_writer: Option<SegmentWriter> = None;
+    let mut summary = TapeCompactionSummary::default();
+    for (idx, path) in market_segs {
+        if recov.retention.pruned_segments.contains(&idx) {
+            continue;
+        }
+        let outcome = compact_segment_file(&path, zstd_level)?;
+        summary.orig_bytes = summary
+            .orig_bytes
+            .checked_add(outcome.orig_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "orig bytes overflow"))?;
+        summary.compact_bytes = summary
+            .compact_bytes
+            .checked_add(outcome.compact_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "compact bytes overflow"))?;
+        summary.total_records = summary
+            .total_records
+            .checked_add(outcome.record_count)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "record count overflow"))?;
+        if outcome.already_columnar {
+            summary.segments_already_columnar += 1;
+        } else {
+            summary.segments_compacted += 1;
+            let rec = RetentionRecord::MarketSegmentSealed {
+                segment_index: idx,
+                file_sha256: outcome.file_sha256,
+                file_bytes: outcome.compact_bytes,
+                seq_runs: outcome.seq_runs,
+            };
+            append_retention_durable(dir, &mut retention_writer, &rec)?;
+            recov.retention.apply(rec)?;
+        }
+    }
+    if let Some(rw) = retention_writer {
+        rw.finish()?;
+    }
+    Ok(summary)
 }
 
 struct StoreCursor {
@@ -1768,6 +2041,8 @@ mod tests {
         let dir = fresh_dir("roundtrip");
         let config = TapeConfig {
             max_segment_bytes: 512 * 1024,
+            rolling_segment_bytes: None,
+            compact_rolling: false,
             retain_closed_segments: None,
             archive_dir: None,
             blob_dir: None,
@@ -1929,6 +2204,8 @@ mod tests {
         let arch = fresh_dir("dual-arch");
         let config = TapeConfig {
             max_segment_bytes: 16 * 1024,
+            rolling_segment_bytes: None,
+            compact_rolling: false,
             retain_closed_segments: Some(1),
             archive_dir: Some(arch.clone()),
             blob_dir: None,
@@ -2105,10 +2382,10 @@ mod tests {
 
         // Every closed segment on disk must pass strict verify_closed_raw_segment!
         for (_, p) in list_ledger_segments(&dir).expect("list ledger") {
-            let _ = verify_closed_raw_segment(&p, decode_body).expect("ledger clean-room valid");
+            let _ = verify_closed_envelopes(&p).expect("ledger clean-room valid");
         }
         for (_, p) in list_segments(&dir).expect("list market") {
-            let _ = verify_closed_raw_segment(&p, decode_body).expect("market clean-room valid");
+            let _ = verify_closed_envelopes(&p).expect("market clean-room valid");
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -2149,10 +2426,10 @@ mod tests {
             assert_eq!(&got[idx].record, exp);
         }
         for (_, p) in list_ledger_segments(&dir).expect("list ledger") {
-            let _ = verify_closed_raw_segment(&p, decode_body).expect("ledger clean-room valid");
+            let _ = verify_closed_envelopes(&p).expect("ledger clean-room valid");
         }
         for (_, p) in list_segments(&dir).expect("list market") {
-            let _ = verify_closed_raw_segment(&p, decode_body).expect("market clean-room valid");
+            let _ = verify_closed_envelopes(&p).expect("market clean-room valid");
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -2191,6 +2468,8 @@ mod tests {
         let dir = fresh_dir("sealed-ledger-o1");
         let cfg = TapeConfig {
             max_segment_bytes: 256,
+            rolling_segment_bytes: None,
+            compact_rolling: false,
             retain_closed_segments: None,
             archive_dir: None,
             blob_dir: None,
@@ -2247,6 +2526,563 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sbe_t2(
+        sid: u64,
+        sseq: u64,
+        send_ms: i64,
+        clk: u64,
+        muuid: [u8; 16],
+        px: u16,
+        qty: i64,
+        side: u8,
+        upd_ms: i64,
+        ticker: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&75u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&sid.to_le_bytes());
+        p.extend_from_slice(&sseq.to_le_bytes());
+        p.extend_from_slice(&send_ms.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&clk.to_le_bytes());
+        p.extend_from_slice(&muuid);
+        p.extend_from_slice(&px.to_le_bytes());
+        p.extend_from_slice(&qty.to_le_bytes());
+        p.push(side);
+        p.extend_from_slice(&upd_ms.to_le_bytes());
+        p.extend_from_slice(&u32::try_from(ticker.len()).expect("len").to_le_bytes());
+        p.extend_from_slice(ticker);
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sbe_t5(
+        sid: u64,
+        sseq: u64,
+        send_ms: i64,
+        muuid: [u8; 16],
+        vol: i64,
+        bpx: u16,
+        apx: u16,
+        ticker: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&118u16.to_le_bytes());
+        p.extend_from_slice(&5u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&sid.to_le_bytes());
+        p.extend_from_slice(&sseq.to_le_bytes());
+        p.extend_from_slice(&send_ms.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&muuid);
+        for v in [vol, 1000, vol * 10, 500, 200, 300, 10, send_ms - 5] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&bpx.to_le_bytes());
+        p.extend_from_slice(&bpx.to_le_bytes());
+        p.extend_from_slice(&apx.to_le_bytes());
+        p.extend_from_slice(&u32::try_from(ticker.len()).expect("len").to_le_bytes());
+        p.extend_from_slice(ticker);
+        p
+    }
+
+    fn build_sbe_t4(
+        sid: u64,
+        sseq: u64,
+        send_ms: i64,
+        qty: i64,
+        px: u16,
+        tuuid: [u8; 16],
+        ticker: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&68u16.to_le_bytes());
+        p.extend_from_slice(&4u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&sid.to_le_bytes());
+        p.extend_from_slice(&sseq.to_le_bytes());
+        p.extend_from_slice(&send_ms.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&qty.to_le_bytes());
+        p.extend_from_slice(&(send_ms - 1).to_le_bytes());
+        p.extend_from_slice(&px.to_le_bytes());
+        p.push(1);
+        p.push(0);
+        p.extend_from_slice(&tuuid);
+        p.extend_from_slice(&u32::try_from(ticker.len()).expect("len").to_le_bytes());
+        p.extend_from_slice(ticker);
+        p
+    }
+
+    fn push_sbe_str_test(p: &mut Vec<u8>, s: &[u8]) {
+        p.extend_from_slice(&u32::try_from(s.len()).expect("len").to_le_bytes());
+        p.extend_from_slice(s);
+    }
+
+    fn build_sbe_t16(
+        sid: u64,
+        sseq: u64,
+        send_ms: i64,
+        chash: [u8; 32],
+        rfq_id: &[u8],
+        mt: &[u8],
+        et: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&95u16.to_le_bytes());
+        p.extend_from_slice(&16u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&sid.to_le_bytes());
+        p.extend_from_slice(&sseq.to_le_bytes());
+        p.extend_from_slice(&send_ms.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&chash);
+        p.extend_from_slice(&(send_ms / 1000).to_le_bytes());
+        p.extend_from_slice(&123_456_789u32.to_le_bytes());
+        p.push(1);
+        p.extend_from_slice(&500i64.to_le_bytes());
+        p.push(1);
+        p.extend_from_slice(&4500i64.to_le_bytes());
+        p.push(0);
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&2u32.to_le_bytes());
+        push_sbe_str_test(&mut p, b"EV-LEG1");
+        push_sbe_str_test(&mut p, b"MK-LEG1");
+        push_sbe_str_test(&mut p, b"EV-LEG2");
+        push_sbe_str_test(&mut p, b"MK-LEG2");
+        push_sbe_str_test(&mut p, rfq_id);
+        push_sbe_str_test(&mut p, mt);
+        push_sbe_str_test(&mut p, et);
+        push_sbe_str_test(&mut p, b"KXMVE-COLL");
+        push_sbe_str_test(&mut p, b"");
+        p
+    }
+
+    fn build_sbe_t17(
+        sid: u64,
+        sseq: u64,
+        send_ms: i64,
+        chash: [u8; 32],
+        rfq_id: &[u8],
+        mt: &[u8],
+        et: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&94u16.to_le_bytes());
+        p.extend_from_slice(&17u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&sid.to_le_bytes());
+        p.extend_from_slice(&sseq.to_le_bytes());
+        p.extend_from_slice(&send_ms.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&chash);
+        p.extend_from_slice(&(send_ms / 1000).to_le_bytes());
+        p.extend_from_slice(&987_654_321u32.to_le_bytes());
+        p.push(1);
+        p.extend_from_slice(&500i64.to_le_bytes());
+        p.push(1);
+        p.extend_from_slice(&4500i64.to_le_bytes());
+        push_sbe_str_test(&mut p, rfq_id);
+        push_sbe_str_test(&mut p, mt);
+        push_sbe_str_test(&mut p, et);
+        push_sbe_str_test(&mut p, b"");
+        p
+    }
+
+    #[test]
+    fn columnar_compaction_is_bit_exact_across_all_wire_classes_o1_reopen_and_rejects_tamper() {
+        let dir = fresh_dir("columnar-full");
+        let cfg = TapeConfig {
+            max_segment_bytes: 64 * 1024,
+            rolling_segment_bytes: Some(24 * 1024),
+            compact_rolling: true,
+            retain_closed_segments: None,
+            archive_dir: None,
+            blob_dir: None,
+        };
+        let writer = TapeWriter::open(&dir, cfg.clone()).expect("open");
+        let mut expected: Vec<Envelope> = Vec::new();
+
+        expected.push(
+            writer
+                .append_durable(Record::Began {
+                    run_id: 777,
+                    monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: [5u8; 32],
+                })
+                .expect("began"),
+        );
+
+        let m1 = [0x11u8; 16];
+        let m2 = [0x22u8; 16];
+        let c1 = [0xABu8; 32];
+        let c2 = [0xCDu8; 32];
+        let rfq1 = b"01234567-89ab-cdef-0123-456789abcdef";
+        let rfq_unmatched = b"fedcba98-7654-3210-fedc-ba9876543210";
+        let rfq_upper_fallback = b"01234567-89AB-CDEF-0123-456789ABCDEF";
+        let base_ms: i64 = 1_765_480_000_000;
+
+        let mut batch = Vec::new();
+        let stamp = crate::clock::Stamp {
+            wall_ns: 1_765_480_000_000_000_000,
+            monotonic_ns: 9_000_000_000,
+        };
+        for i in 0..80u64 {
+            let m = if i % 2 == 0 { m1 } else { m2 };
+            let t = if i % 2 == 0 {
+                b"KXBTC15M-26DEC11-B99000".as_slice()
+            } else {
+                b"KXETH15M-26DEC11-B3500".as_slice()
+            };
+            let px = u16::try_from(4800 + (i % 7) * 100).expect("px");
+            batch.push((
+                stamp,
+                Record::Frame {
+                    stream_id: 10,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: "acct-uuid".to_owned(),
+                    direction: Direction::In,
+                    kind: 2,
+                    payload: build_sbe_t2(
+                        1,
+                        i + 1,
+                        base_ms + i64::try_from(i).expect("i"),
+                        1000 + i,
+                        m,
+                        px,
+                        100,
+                        1,
+                        base_ms + i64::try_from(i).expect("i"),
+                        t,
+                    ),
+                },
+                StorageClass::Rolling,
+            ));
+            if i % 5 == 0 {
+                batch.push((
+                    stamp,
+                    Record::Frame {
+                        stream_id: 11,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: "acct-uuid".to_owned(),
+                        direction: Direction::In,
+                        kind: 2,
+                        payload: build_sbe_t5(
+                            2,
+                            i / 5 + 1,
+                            base_ms + i64::try_from(i).expect("i"),
+                            m,
+                            10_000 + i64::try_from(i).expect("i") * 5,
+                            px,
+                            px + 100,
+                            t,
+                        ),
+                    },
+                    StorageClass::Rolling,
+                ));
+                batch.push((
+                    stamp,
+                    Record::Frame {
+                        stream_id: 12,
+                        origin: "polymarket-us".to_owned(),
+                        channel: "ws/markets".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!(
+                            "{{\"requestId\":\"req-{i}\",\"marketData\":{{\"marketSlug\":\"btc-up-5m\",\"bids\":[{{\"px\":\"0.48\",\"sz\":\"100\"}},{{\"px\":\"0.47\",\"sz\":\"250\"}}]}}}}"
+                        )
+                        .into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                ));
+                batch.push((
+                    stamp,
+                    Record::Frame {
+                        stream_id: 13,
+                        origin: "coinbase".to_owned(),
+                        channel: "ws/advanced".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!(
+                            "{{\"channel\":\"l2_data\",\"events\":[{{\"product_id\":\"BTC-USD\",\"updates\":[{{\"price_level\":\"99100.{i}\",\"new_quantity\":\"0.5\"}}]}}]}}"
+                        )
+                        .into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                ));
+            }
+        }
+        // Add T=4 trade, T=16 create, matched T=17 delete, unmatched T=17, uppercase-UUID fallback,
+        // and unknown future SBE schema template fallback.
+        batch.push((
+            stamp,
+            Record::Frame {
+                stream_id: 10,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "acct-uuid".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: build_sbe_t4(3, 1, base_ms, 250, 5100, [0x77u8; 16], b"KXBTC15M-26DEC11-B99000"),
+            },
+            StorageClass::Rolling,
+        ));
+        batch.push((
+            stamp,
+            Record::Frame {
+                stream_id: 14,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "acct-uuid".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: build_sbe_t16(4, 1, base_ms, c1, rfq1, b"MVE-MKT-1", b"MVE-EV-1"),
+            },
+            StorageClass::Rolling,
+        ));
+        batch.push((
+            stamp,
+            Record::Frame {
+                stream_id: 14,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "acct-uuid".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: build_sbe_t17(4, 2, base_ms + 9000, c1, rfq1, b"MVE-MKT-1", b"MVE-EV-1"),
+            },
+            StorageClass::Rolling,
+        ));
+        batch.push((
+            stamp,
+            Record::Frame {
+                stream_id: 14,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "acct-uuid".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: build_sbe_t17(4, 3, base_ms + 9500, c2, rfq_unmatched, b"MVE-MKT-2", b"MVE-EV-2"),
+            },
+            StorageClass::Rolling,
+        ));
+        batch.push((
+            stamp,
+            Record::Frame {
+                stream_id: 14,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "acct-uuid".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: build_sbe_t16(4, 4, base_ms + 9600, c1, rfq_upper_fallback, b"MVE-MKT-3", b"MVE-EV-3"),
+            },
+            StorageClass::Rolling,
+        ));
+        batch.push((
+            stamp,
+            Record::Frame {
+                stream_id: 15,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "acct-uuid".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: vec![99, 0, 250, 0, 2, 0, 1, 0, 1, 2, 3, 4, 5],
+            },
+            StorageClass::Rolling,
+        ));
+
+        for (seq_cursor, (st, rec, _)) in (1u64..).zip(batch.iter()) {
+            expected.push(Envelope {
+                seq: Seq(seq_cursor),
+                stamp: *st,
+                record: rec.clone(),
+            });
+        }
+        writer.append_batch_stamped(batch).expect("batch");
+        // Pin an envelope inside seg_00000000 to verify pinned promotion works through columnar segments.
+        expected.push(
+            writer
+                .append_durable_with_deps(
+                    Record::Forecast {
+                        cut: Seq(5),
+                        model_training_cut: Seq(0),
+                        listing_registry: "kalshi".to_owned(),
+                        listing_code: "KXBTC15M-26DEC11-B99000".to_owned(),
+                        probabilities: vec!["0.52".to_owned(), "0.48".to_owned()],
+                        weights_sha256: [3u8; 32],
+                    },
+                    &[Seq(2)],
+                )
+                .expect("pin forecast"),
+        );
+        let stop_seq = writer.close("columnar-done").expect("close");
+        assert_eq!(stop_seq.0, u64::try_from(expected.len()).expect("len"));
+
+        // Offline compact_tape_dir compacts any remaining final uncompacted rolling segment too.
+        let sum = compact_tape_dir(&dir, ZSTD_LEVEL_COMPACT).expect("compact_tape_dir");
+        assert!(sum.segments_compacted + sum.segments_already_columnar >= 2);
+        for (_, p) in list_segments(&dir).expect("list segs") {
+            assert!(
+                crate::segment::is_segment_columnar(&p).expect("is_columnar"),
+                "expected {} to be SACOL001 columnar",
+                p.display()
+            );
+        }
+
+        // Exact 100% bit-identical replay through TapeReader over compacted SACOL001 segments!
+        let mut reader = TapeReader::open(&dir).expect("open reader");
+        let mut got = Vec::new();
+        while let Some(env) = reader.read_next().expect("read") {
+            got.push(env);
+        }
+        assert_eq!(got.len(), expected.len() + 1);
+        for (idx, exp) in expected.iter().enumerate() {
+            assert_eq!(&got[idx], exp, "bit-exact mismatch at seq {idx}");
+        }
+
+        // O(1) reopen via MarketSegmentSealed receipts preserves exact next_seq, and pruning a
+        // compacted SACOL001 segment promotes pinned Seq(2) verbatim and archives cleanly.
+        let arch = fresh_dir("columnar-arch");
+        let cfg_prune = TapeConfig {
+            max_segment_bytes: 64 * 1024,
+            rolling_segment_bytes: Some(8 * 1024),
+            compact_rolling: true,
+            retain_closed_segments: Some(1),
+            archive_dir: Some(arch.clone()),
+            blob_dir: None,
+        };
+        let writer2 = TapeWriter::open(&dir, cfg_prune.clone()).expect("o1 reopen");
+        assert_eq!(
+            writer2.next_seq().0,
+            u64::try_from(expected.len() + 1).expect("next")
+        );
+        // Append enough rolling frames to force rotation + pruning of compacted seg_00000000.zst.
+        let mut extra = Vec::new();
+        for k in 0..40u64 {
+            extra.push((
+                stamp,
+                rolling_frame(&format!("post-reopen-{k}"), 400),
+                StorageClass::Rolling,
+            ));
+        }
+        writer2.append_batch_stamped(extra).expect("post-reopen batch");
+        writer2.close("reopen-close").expect("close2");
+
+        // Replaying with archive MUST reconstruct every single record from Seq(0) bit-for-bit,
+        // and local replay without archive MUST still carry promoted pinned Seq(2)!
+        let mut arch_reader = TapeReader::open_with_archive(&dir, &arch).expect("archive reader");
+        let mut arch_count = 0u64;
+        while let Some(env) = arch_reader.read_next().expect("arch read") {
+            if let Some(exp) = expected.get(usize::try_from(arch_count).expect("idx")) {
+                assert_eq!(&env, exp, "archived columnar mismatch at seq {arch_count}");
+            }
+            assert_eq!(env.seq, Seq(arch_count));
+            arch_count += 1;
+        }
+        assert!(arch_count > u64::try_from(expected.len() + 40).expect("count"));
+
+        let mut local_reader = TapeReader::open(&dir).expect("local reader");
+        let mut saw_promoted_seq2 = false;
+        while let Some(env) = local_reader.read_next().expect("local read") {
+            if env.seq == Seq(2) {
+                assert_eq!(env, expected[2]);
+                saw_promoted_seq2 = true;
+            }
+        }
+        assert!(
+            saw_promoted_seq2,
+            "pinned Seq(2) must be promoted verbatim before pruning compacted SACOL001 segment"
+        );
+
+        // Adversarial control 1: corrupting a byte inside a compacted SACOL001 segment MUST fail
+        // closed on verify_closed_envelopes.
+        let corrupt_path = dir.join("corrupt_columnar.zst");
+        let arch_seg0 = arch.join("seg_00000000.zst");
+        assert!(
+            crate::segment::is_segment_columnar(&arch_seg0).expect("archived seg0 columnar"),
+            "archived seg_00000000.zst must be SACOL001 columnar"
+        );
+        let mut raw_col = fs::read(&arch_seg0).expect("read arch seg0");
+        let mid = raw_col.len() / 2;
+        raw_col[mid] ^= 0xff;
+        fs::write(&corrupt_path, &raw_col).expect("write corrupt");
+        assert!(
+            verify_closed_envelopes(&corrupt_path).is_err(),
+            "corrupted SACOL001 segment must fail verification"
+        );
+        let _ = fs::remove_file(&corrupt_path);
+
+        // Adversarial control 2: tampering size of a surviving sealed non-final rolling segment
+        // MUST fail closed on TapeWriter::open.
+        let surviving = list_segments(&dir).expect("list surviving");
+        assert!(surviving.len() >= 2, "expected >=2 surviving rolling segments");
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&surviving[0].1)
+                .expect("open surviving seg 0");
+            f.write_all(b"tamper").expect("tamper");
+        }
+        let err = match TapeWriter::open(&dir, cfg_prune) {
+            Ok(_) => panic!("tampered sealed compacted market segment must fail TapeWriter::open"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&arch);
+
+        // Adversarial control 2: conflicting seq_runs in duplicate MarketSegmentSealed MUST fail closed.
+        let mut rs = RetentionState::default();
+        rs.apply(RetentionRecord::MarketSegmentSealed {
+            segment_index: 0,
+            file_sha256: [1u8; 32],
+            file_bytes: 100,
+            seq_runs: vec![SeqRun {
+                start: 1,
+                end_inclusive: 10,
+            }],
+        })
+        .expect("first seal");
+        // Same seq_runs with updated compacted hash/size succeeds.
+        rs.apply(RetentionRecord::MarketSegmentSealed {
+            segment_index: 0,
+            file_sha256: [2u8; 32],
+            file_bytes: 20,
+            seq_runs: vec![SeqRun {
+                start: 1,
+                end_inclusive: 10,
+            }],
+        })
+        .expect("compacted receipt update");
+        // Different seq_runs MUST fail closed!
+        let conflict = rs.apply(RetentionRecord::MarketSegmentSealed {
+            segment_index: 0,
+            file_sha256: [3u8; 32],
+            file_bytes: 20,
+            seq_runs: vec![SeqRun {
+                start: 1,
+                end_inclusive: 9,
+            }],
+        });
+        assert!(conflict.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

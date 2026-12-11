@@ -2106,6 +2106,7 @@ fn process_ws_payload(
     account: &str,
     stream_id: u64,
     frame_kind: u16,
+    stamp: tape::clock::Stamp,
     ob_sid: &mut Option<u64>,
     seen_first_in: &mut bool,
     sink: &AsyncTapeSink,
@@ -2113,7 +2114,6 @@ fn process_ws_payload(
     stop: &StopSignal,
     payload: Vec<u8>,
 ) -> WsFrameAction {
-    let stamp = clock::now();
     let mut should_reconnect = false;
     if frame_kind == 1 {
         if ob_sid.is_none() {
@@ -2393,52 +2393,55 @@ pub fn run_dynamic_ws_pool(
                     Ok(()) => {
                         if !msg_buf.is_empty() {
                             c.last_activity = Instant::now();
-                        }
-                        for msg in msg_buf.drain(..) {
-                            match msg {
-                                WsMessage::Text(payload) => match process_ws_payload(
-                                    &origin,
-                                    &spec,
-                                    &account,
-                                    c.stream_id,
-                                    1,
-                                    &mut c.ob_sid,
-                                    &mut c.seen_first_in,
-                                    &sink,
-                                    &governing,
-                                    &stop,
-                                    payload,
-                                ) {
-                                    WsFrameAction::Continue => {}
-                                    WsFrameAction::Reconnect => {
+                            let batch_stamp = clock::now();
+                            for msg in msg_buf.drain(..) {
+                                match msg {
+                                    WsMessage::Text(payload) => match process_ws_payload(
+                                        &origin,
+                                        &spec,
+                                        &account,
+                                        c.stream_id,
+                                        1,
+                                        batch_stamp,
+                                        &mut c.ob_sid,
+                                        &mut c.seen_first_in,
+                                        &sink,
+                                        &governing,
+                                        &stop,
+                                        payload,
+                                    ) {
+                                        WsFrameAction::Continue => {}
+                                        WsFrameAction::Reconnect => {
+                                            drop_conn = true;
+                                            break;
+                                        }
+                                        WsFrameAction::Stop => return,
+                                    },
+                                    WsMessage::Binary(payload) => match process_ws_payload(
+                                        &origin,
+                                        &spec,
+                                        &account,
+                                        c.stream_id,
+                                        2,
+                                        batch_stamp,
+                                        &mut c.ob_sid,
+                                        &mut c.seen_first_in,
+                                        &sink,
+                                        &governing,
+                                        &stop,
+                                        payload,
+                                    ) {
+                                        WsFrameAction::Continue => {}
+                                        WsFrameAction::Reconnect => {
+                                            drop_conn = true;
+                                            break;
+                                        }
+                                        WsFrameAction::Stop => return,
+                                    },
+                                    WsMessage::Close(_) => {
                                         drop_conn = true;
                                         break;
                                     }
-                                    WsFrameAction::Stop => return,
-                                },
-                                WsMessage::Binary(payload) => match process_ws_payload(
-                                    &origin,
-                                    &spec,
-                                    &account,
-                                    c.stream_id,
-                                    2,
-                                    &mut c.ob_sid,
-                                    &mut c.seen_first_in,
-                                    &sink,
-                                    &governing,
-                                    &stop,
-                                    payload,
-                                ) {
-                                    WsFrameAction::Continue => {}
-                                    WsFrameAction::Reconnect => {
-                                        drop_conn = true;
-                                        break;
-                                    }
-                                    WsFrameAction::Stop => return,
-                                },
-                                WsMessage::Close(_) => {
-                                    drop_conn = true;
-                                    break;
                                 }
                             }
                         }
@@ -2591,55 +2594,58 @@ pub fn run_sharded_ws_worker(
                 msg_buf.clear();
                 match conn.ws.drain_available(&mut msg_buf) {
                     Ok(()) => {
+                        let mut closed = false;
                         if !msg_buf.is_empty() {
                             conn.last_activity = Instant::now();
-                        }
-                        let mut closed = false;
-                        for msg in msg_buf.drain(..) {
-                            match msg {
-                                WsMessage::Text(payload) => match process_ws_payload(
-                                    &origin,
-                                    &spec,
-                                    &account,
-                                    conn.stream_id,
-                                    1,
-                                    &mut conn.ob_sid,
-                                    &mut conn.seen_first_in,
-                                    &sink,
-                                    &governing,
-                                    &stop,
-                                    payload,
-                                ) {
-                                    WsFrameAction::Continue => {}
-                                    WsFrameAction::Reconnect => {
+                            let batch_stamp = clock::now();
+                            for msg in msg_buf.drain(..) {
+                                match msg {
+                                    WsMessage::Text(payload) => match process_ws_payload(
+                                        &origin,
+                                        &spec,
+                                        &account,
+                                        conn.stream_id,
+                                        1,
+                                        batch_stamp,
+                                        &mut conn.ob_sid,
+                                        &mut conn.seen_first_in,
+                                        &sink,
+                                        &governing,
+                                        &stop,
+                                        payload,
+                                    ) {
+                                        WsFrameAction::Continue => {}
+                                        WsFrameAction::Reconnect => {
+                                            closed = true;
+                                            break;
+                                        }
+                                        WsFrameAction::Stop => return,
+                                    },
+                                    WsMessage::Binary(payload) => match process_ws_payload(
+                                        &origin,
+                                        &spec,
+                                        &account,
+                                        conn.stream_id,
+                                        2,
+                                        batch_stamp,
+                                        &mut conn.ob_sid,
+                                        &mut conn.seen_first_in,
+                                        &sink,
+                                        &governing,
+                                        &stop,
+                                        payload,
+                                    ) {
+                                        WsFrameAction::Continue => {}
+                                        WsFrameAction::Reconnect => {
+                                            closed = true;
+                                            break;
+                                        }
+                                        WsFrameAction::Stop => return,
+                                    },
+                                    WsMessage::Close(_) => {
                                         closed = true;
                                         break;
                                     }
-                                    WsFrameAction::Stop => return,
-                                },
-                                WsMessage::Binary(payload) => match process_ws_payload(
-                                    &origin,
-                                    &spec,
-                                    &account,
-                                    conn.stream_id,
-                                    2,
-                                    &mut conn.ob_sid,
-                                    &mut conn.seen_first_in,
-                                    &sink,
-                                    &governing,
-                                    &stop,
-                                    payload,
-                                ) {
-                                    WsFrameAction::Continue => {}
-                                    WsFrameAction::Reconnect => {
-                                        closed = true;
-                                        break;
-                                    }
-                                    WsFrameAction::Stop => return,
-                                },
-                                WsMessage::Close(_) => {
-                                    closed = true;
-                                    break;
                                 }
                             }
                         }

@@ -1,19 +1,28 @@
 //! Zstd-compressed append-only segment files with built-in `xxHash64` checksums, `F_FULLFSYNC`,
 //! and atomic torn-tail prefix recovery.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use zstd::stream::raw::{Decoder as RawDecoder, InBuffer, Operation, OutBuffer};
 
+use crate::columnar::{
+    decode_columnar_block, encode_columnar_block, ColumnarStats, COLUMNAR_MAGIC_LEN,
+};
 use crate::record::{decode_body, encode_envelope, Envelope, MAX_ENVELOPE_BYTES};
+use crate::retention::{SeqRun, SeqRuns};
+use crate::sha256::{hash_file, Sha256};
 
 /// Zstd compression level 1 for permanent ledger segments (`xxHash64` checksummed, lossless).
 pub const ZSTD_LEVEL: i32 = 1;
 /// Zstd fast mode (`-1`) for high-rate rolling market-data segments (>600 MB/s single-core
 /// lossless throughput with `xxHash64` checksums, preventing hot-path compression backpressure).
 pub const ZSTD_LEVEL_ROLLING: i32 = -1;
+/// Default zstd compression level for background lossless `SACOL001` columnar compaction.
+pub const ZSTD_LEVEL_COMPACT: i32 = 6;
 
 /// Flush the underlying file descriptor all the way to non-volatile storage (`F_FULLFSYNC` on
 /// macOS, `fsync` on Linux). Used exclusively on money-moving `OrderIntent`, `Word`, `OrderOutcome`,
@@ -70,6 +79,8 @@ pub struct SegmentWriter {
     encoder: Option<zstd::stream::write::Encoder<'static, File>>,
     level: i32,
     uncompressed_bytes: u64,
+    unflushed_bytes: usize,
+    last_flush: Instant,
     dirty_unsealed: bool,
 }
 
@@ -99,6 +110,8 @@ impl SegmentWriter {
             encoder: Some(encoder),
             level,
             uncompressed_bytes: 0,
+            unflushed_bytes: 0,
+            last_flush: Instant::now(),
             dirty_unsealed: false,
         })
     }
@@ -119,6 +132,8 @@ impl SegmentWriter {
             encoder: Some(encoder),
             level: ZSTD_LEVEL,
             uncompressed_bytes: 0,
+            unflushed_bytes: 0,
+            last_flush: Instant::now(),
             dirty_unsealed: false,
         })
     }
@@ -145,6 +160,10 @@ impl SegmentWriter {
             .uncompressed_bytes
             .checked_add(written)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "segment byte overflow"))?;
+        self.unflushed_bytes = self
+            .unflushed_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unflushed byte overflow"))?;
         self.dirty_unsealed = true;
         Ok(bytes.len())
     }
@@ -154,7 +173,21 @@ impl SegmentWriter {
             .encoder
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
-        enc.flush()
+        enc.flush()?;
+        self.unflushed_bytes = 0;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    /// Coalesced flush for high-rate rolling segments: avoids fragmenting zstd blocks on tiny
+    /// per-recv batches while guaranteeing bounded visibility latency for cold tailing readers.
+    pub fn flush_if_due(&mut self, min_bytes: usize, max_age: Duration) -> io::Result<()> {
+        if self.unflushed_bytes >= min_bytes
+            || (self.unflushed_bytes > 0 && self.last_flush.elapsed() >= max_age)
+        {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     /// Seal the active zstd frame (`xxHash64` trailer), `fsync` to OS storage, and open a fresh
@@ -172,6 +205,8 @@ impl SegmentWriter {
         let file = enc.finish()?;
         flush_process(&file)?;
         self.encoder = Some(new_encoder(file, self.level)?);
+        self.unflushed_bytes = 0;
+        self.last_flush = Instant::now();
         self.dirty_unsealed = false;
         Ok(())
     }
@@ -200,6 +235,8 @@ impl SegmentWriter {
         let file = enc.finish()?;
         flush_drive(&file)?;
         self.encoder = Some(new_encoder(file, self.level)?);
+        self.unflushed_bytes = 0;
+        self.last_flush = Instant::now();
         self.dirty_unsealed = false;
         Ok(())
     }
@@ -246,6 +283,8 @@ pub struct SegmentReader {
     deferred_err: Option<io::Error>,
     plain: Vec<u8>,
     plain_pos: usize,
+    col_queue: VecDeque<Envelope>,
+    saw_columnar: bool,
 }
 
 impl SegmentReader {
@@ -262,6 +301,8 @@ impl SegmentReader {
             deferred_err: None,
             plain: Vec::with_capacity(64 * 1024),
             plain_pos: 0,
+            col_queue: VecDeque::new(),
+            saw_columnar: false,
         })
     }
 
@@ -273,6 +314,12 @@ impl SegmentReader {
             || self.pending_flush
             || self.comp_pos < self.compressed.len()
             || self.plain_pos < self.plain.len()
+            || !self.col_queue.is_empty()
+    }
+
+    /// Whether this reader has observed a `SACOL001` columnar block in the segment.
+    pub fn is_columnar(&self) -> bool {
+        self.saw_columnar
     }
 
     /// Pull any newly available compressed bytes from `self.file` and decompress them into
@@ -394,13 +441,458 @@ impl SegmentReader {
         }
     }
 
-    /// Read the next complete envelope, or `Ok(None)` when caught up to EOF / incomplete live tail.
+    /// Read the next complete envelope (seamlessly supporting both legacy row-framed segments and
+    /// `SACOL001` lossless columnar segments), or `Ok(None)` when caught up to EOF.
     pub fn next_envelope(&mut self) -> io::Result<Option<Envelope>> {
-        match self.next_raw_body()? {
-            Some(body) => Ok(Some(decode_body(&body)?)),
-            None => Ok(None),
+        if let Some(env) = self.col_queue.pop_front() {
+            return Ok(Some(env));
+        }
+        loop {
+            let avail = self.plain.len() - self.plain_pos;
+            if avail >= 4 {
+                let b = &self.plain[self.plain_pos..self.plain_pos + 4];
+                let raw_len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if raw_len == COLUMNAR_MAGIC_LEN {
+                    self.plain_pos += 4;
+                    self.saw_columnar = true;
+                    let envs = {
+                        let mut pr = PlainReader { inner: self };
+                        decode_columnar_block(&mut pr)?
+                    };
+                    self.col_queue.extend(envs);
+                    if let Some(env) = self.col_queue.pop_front() {
+                        return Ok(Some(env));
+                    }
+                    continue;
+                }
+                let body_len = usize::try_from(raw_len).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "record length overflow")
+                })?;
+                if body_len > MAX_ENVELOPE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "record length exceeds MAX_ENVELOPE_BYTES",
+                    ));
+                }
+                let frame_len = 4usize.checked_add(body_len).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "frame length overflow")
+                })?;
+                if avail >= frame_len {
+                    let body_start = self.plain_pos + 4;
+                    let body_end = self.plain_pos + frame_len;
+                    let env = decode_body(&self.plain[body_start..body_end])?;
+                    self.plain_pos = body_end;
+                    if self.plain_pos == self.plain.len() {
+                        self.plain.clear();
+                        self.plain_pos = 0;
+                    } else if self.plain_pos >= 64 * 1024 {
+                        self.plain.drain(..self.plain_pos);
+                        self.plain_pos = 0;
+                    }
+                    return Ok(Some(env));
+                }
+            }
+            if !self.pump()? {
+                return Ok(None);
+            }
         }
     }
+
+    fn peek_is_columnar(&mut self) -> io::Result<bool> {
+        loop {
+            let avail = self.plain.len() - self.plain_pos;
+            if avail >= 4 {
+                let b = &self.plain[self.plain_pos..self.plain_pos + 4];
+                return Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == COLUMNAR_MAGIC_LEN);
+            }
+            if !self.pump()? {
+                return Ok(false);
+            }
+        }
+    }
+}
+
+struct PlainReader<'a> {
+    inner: &'a mut SegmentReader,
+}
+
+impl Read for PlainReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let avail = self.inner.plain.len() - self.inner.plain_pos;
+            if avail > 0 {
+                let take = avail.min(buf.len());
+                buf[..take].copy_from_slice(
+                    &self.inner.plain[self.inner.plain_pos..self.inner.plain_pos + take],
+                );
+                self.inner.plain_pos += take;
+                if self.inner.plain_pos == self.inner.plain.len() {
+                    self.inner.plain.clear();
+                    self.inner.plain_pos = 0;
+                } else if self.inner.plain_pos >= 64 * 1024 {
+                    self.inner.plain.drain(..self.inner.plain_pos);
+                    self.inner.plain_pos = 0;
+                }
+                return Ok(take);
+            }
+            if !self.inner.pump()? {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Fast `O(1)` header check returning whether `path` is already encoded in `SACOL001` columnar form.
+pub fn is_segment_columnar(path: &Path) -> io::Result<bool> {
+    let mut reader = SegmentReader::open(path)?;
+    reader.peek_is_columnar()
+}
+
+/// Strictly verify a closed (non-final) envelope segment file (legacy row or `SACOL001` columnar):
+/// every zstd frame must close cleanly with verified `xxHash64` checksum and zero trailing bytes.
+pub fn verify_closed_envelopes(path: &Path) -> io::Result<Vec<Envelope>> {
+    let mut reader = SegmentReader::open(path)?;
+    let mut items = Vec::new();
+    while let Some(env) = reader.next_envelope()? {
+        items.push(env);
+    }
+    if reader.has_incomplete_tail() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "closed segment {} has incomplete or unclosed zstd tail",
+                path.display()
+            ),
+        ));
+    }
+    Ok(items)
+}
+
+/// Scan a final envelope segment file (supporting both row and `SACOL001` columnar segments) and
+/// atomically repair any crash-torn tail into a clean sealed zstd segment.
+pub fn recover_envelopes_tail(path: &Path) -> io::Result<SegmentRecovery<Envelope>> {
+    let mut items: Vec<Envelope> = Vec::new();
+    let mut saw_error = false;
+    let incomplete_tail;
+    {
+        let mut reader = SegmentReader::open(path)?;
+        loop {
+            match reader.next_envelope() {
+                Ok(Some(env)) => items.push(env),
+                Ok(None) => break,
+                Err(_) => {
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+        incomplete_tail = reader.has_incomplete_tail();
+    }
+
+    let had_torn_tail = saw_error || incomplete_tail;
+    if !had_torn_tail {
+        return Ok(SegmentRecovery {
+            items,
+            had_torn_tail: false,
+            removed_empty: false,
+        });
+    }
+
+    if items.is_empty() {
+        fs::remove_file(path)?;
+        sync_parent_dir(path)?;
+        return Ok(SegmentRecovery {
+            items,
+            had_torn_tail: true,
+            removed_empty: true,
+        });
+    }
+
+    let tmp_path = path.with_extension("zst.repaired.tmp");
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    {
+        let mut w = SegmentWriter::create(&tmp_path)?;
+        for env in &items {
+            w.append(env)?;
+        }
+        w.finish()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    sync_parent_dir(path)?;
+    Ok(SegmentRecovery {
+        items,
+        had_torn_tail: true,
+        removed_empty: false,
+    })
+}
+
+/// Result of compacting one closed rolling segment file into bit-exact `SACOL001` columnar form.
+#[derive(Debug, Clone)]
+pub struct CompactSegmentOutcome {
+    pub already_columnar: bool,
+    pub orig_bytes: u64,
+    pub compact_bytes: u64,
+    pub record_count: usize,
+    pub seq_runs: Vec<SeqRun>,
+    pub file_sha256: [u8; 32],
+    pub stats: ColumnarStats,
+}
+
+/// Compact one closed segment file at `path` into a verified 100% bit-exact `SACOL001` columnar
+/// zstd file at `<path>.compact.tmp`, verifying exact SHA-256 identity over every reconstructed
+/// envelope BEFORE returning `(tmp_path, outcome)` so callers can atomically swap under lock.
+///
+/// Returns `Ok((None, outcome))` when `path` is already columnar.
+pub fn compact_segment_to_tmp(
+    path: &Path,
+    zstd_level: i32,
+) -> io::Result<(Option<std::path::PathBuf>, CompactSegmentOutcome)> {
+    let orig_bytes = fs::metadata(path)?.len();
+    if is_segment_columnar(path)? {
+        let envs = verify_closed_envelopes(path)?;
+        let mut runs = SeqRuns::new();
+        for env in &envs {
+            runs.insert_seq(env.seq);
+        }
+        let (file_sha256, file_bytes) = hash_file(path)?;
+        return Ok((
+            None,
+            CompactSegmentOutcome {
+                already_columnar: true,
+                orig_bytes,
+                compact_bytes: file_bytes,
+                record_count: envs.len(),
+                seq_runs: runs.to_vec(),
+                file_sha256,
+                stats: ColumnarStats {
+                    total_records: envs.len(),
+                    ..ColumnarStats::default()
+                },
+            },
+        ));
+    }
+
+    let envs = verify_closed_envelopes(path)?;
+    let mut runs = SeqRuns::new();
+    let mut orig_hasher = Sha256::new();
+    for env in &envs {
+        runs.insert_seq(env.seq);
+        let raw_framed = encode_envelope(env)?;
+        orig_hasher.update(&raw_framed);
+    }
+    let orig_digest = orig_hasher.finalize();
+
+    let tmp_path = path.with_extension("zst.compact.tmp");
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let stats = {
+        let tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        let mut enc = zstd::stream::write::Encoder::new(tmp_file, zstd_level)?;
+        enc.include_checksum(true)?;
+        // 16 MiB sliding window captures cross-symbol and cross-minute matches cleanly.
+        let _ = enc.window_log(24);
+        let st = match encode_columnar_block(&mut enc, &envs) {
+            Ok(st) => st,
+            Err(err) => {
+                drop(enc);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        let file = match enc.finish() {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        if let Err(err) = flush_process(&file) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        st
+    };
+
+    // Mandatory 100% bit-exact round-trip SHA-256 verification before replacing the source segment.
+    let decoded = match verify_closed_envelopes(&tmp_path) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    let mut verify_hasher = Sha256::new();
+    for env in &decoded {
+        let raw_framed = encode_envelope(env)?;
+        verify_hasher.update(&raw_framed);
+    }
+    let verify_digest = verify_hasher.finalize();
+    if decoded.len() != envs.len() || verify_digest != orig_digest {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "columnar round-trip SHA-256 mismatch on {}: orig_count={} decoded_count={}",
+                path.display(),
+                envs.len(),
+                decoded.len()
+            ),
+        ));
+    }
+
+    let (file_sha256, compact_bytes) = hash_file(&tmp_path)?;
+    Ok((
+        Some(tmp_path),
+        CompactSegmentOutcome {
+            already_columnar: false,
+            orig_bytes,
+            compact_bytes,
+            record_count: envs.len(),
+            seq_runs: runs.to_vec(),
+            file_sha256,
+            stats,
+        },
+    ))
+}
+
+/// Compact one closed segment file at `path` in-place into verified 100% bit-exact `SACOL001`
+/// columnar zstd form (`tmp -> SHA-256 round-trip verify -> fsync -> rename -> sync_parent_dir`).
+pub fn compact_segment_file(path: &Path, zstd_level: i32) -> io::Result<CompactSegmentOutcome> {
+    let (tmp_opt, outcome) = compact_segment_to_tmp(path, zstd_level)?;
+    if let Some(tmp_path) = tmp_opt {
+        fs::rename(&tmp_path, path)?;
+        sync_parent_dir(path)?;
+    }
+    Ok(outcome)
+}
+
+/// Read-only multi-segment columnar compression benchmark result (verified 100% bit-exact SHA-256).
+#[derive(Debug, Clone)]
+pub struct ColumnarBenchmarkResult {
+    pub segments_read: usize,
+    pub total_records: usize,
+    pub raw_envelope_bytes: u64,
+    pub current_disk_bytes: u64,
+    pub columnar_zst_bytes: u64,
+    pub span_ns: u64,
+    pub load_ms: u64,
+    pub encode_ms: u64,
+    pub decode_verify_ms: u64,
+    pub stats: ColumnarStats,
+}
+
+/// Read-only compiled-Rust benchmark over `paths`: loads all envelopes, encodes them as one
+/// `SACOL001` columnar block at `zstd_level`, verifies 100% bit-exact SHA-256 round-trip, and
+/// reports exact byte counts, span, and timings without mutating any source file.
+pub fn benchmark_columnar_segments(
+    paths: &[std::path::PathBuf],
+    zstd_level: i32,
+) -> io::Result<ColumnarBenchmarkResult> {
+    let t_load = Instant::now();
+    let mut envs: Vec<Envelope> = Vec::new();
+    let mut current_disk_bytes: u64 = 0;
+    let mut raw_envelope_bytes: u64 = 0;
+    let mut orig_hasher = Sha256::new();
+    for p in paths {
+        current_disk_bytes = current_disk_bytes
+            .checked_add(fs::metadata(p)?.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "disk bytes overflow"))?;
+        let seg_envs = verify_closed_envelopes(p)?;
+        for env in seg_envs {
+            let framed = encode_envelope(&env)?;
+            let flen = u64::try_from(framed.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame len overflow"))?;
+            raw_envelope_bytes = raw_envelope_bytes
+                .checked_add(flen)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "raw bytes overflow"))?;
+            orig_hasher.update(&framed);
+            envs.push(env);
+        }
+    }
+    let orig_digest = orig_hasher.finalize();
+    let load_ms = u64::try_from(t_load.elapsed().as_millis()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "elapsed ms overflow")
+    })?;
+
+    let span_ns = match (envs.first(), envs.last()) {
+        (Some(first), Some(last)) if last.stamp.wall_ns >= first.stamp.wall_ns => {
+            last.stamp.wall_ns - first.stamp.wall_ns
+        }
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => 0,
+    };
+
+    let t_enc = Instant::now();
+    let mut zst_buf: Vec<u8> = Vec::new();
+    let stats = {
+        let mut enc = zstd::stream::write::Encoder::new(&mut zst_buf, zstd_level)?;
+        enc.include_checksum(true)?;
+        let _ = enc.window_log(24);
+        let st = encode_columnar_block(&mut enc, &envs)?;
+        let _ = enc.finish()?;
+        st
+    };
+    let encode_ms = u64::try_from(t_enc.elapsed().as_millis()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "elapsed ms overflow")
+    })?;
+    let columnar_zst_bytes = u64::try_from(zst_buf.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "zst buf len overflow"))?;
+
+    let t_dec = Instant::now();
+    let mut dec = zstd::stream::read::Decoder::new(zst_buf.as_slice())?;
+    let mut magic_len_buf = [0u8; 4];
+    dec.read_exact(&mut magic_len_buf)?;
+    if u32::from_le_bytes(magic_len_buf) != COLUMNAR_MAGIC_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "benchmark output missing columnar magic sentinel",
+        ));
+    }
+    let decoded = decode_columnar_block(&mut dec)?;
+    let mut trail = [0u8; 1];
+    if dec.read(&mut trail)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "benchmark output has trailing bytes",
+        ));
+    }
+    let mut verify_hasher = Sha256::new();
+    for env in &decoded {
+        let framed = encode_envelope(env)?;
+        verify_hasher.update(&framed);
+    }
+    if decoded.len() != envs.len() || verify_hasher.finalize() != orig_digest {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "benchmark columnar round-trip SHA-256 verification failed",
+        ));
+    }
+    let decode_verify_ms = u64::try_from(t_dec.elapsed().as_millis()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "elapsed ms overflow")
+    })?;
+
+    Ok(ColumnarBenchmarkResult {
+        segments_read: paths.len(),
+        total_records: envs.len(),
+        raw_envelope_bytes,
+        current_disk_bytes,
+        columnar_zst_bytes,
+        span_ns,
+        load_ms,
+        encode_ms,
+        decode_verify_ms,
+        stats,
+    })
 }
 
 /// Outcome of scanning and (if torn/unclosed) atomically repairing a final segment file.

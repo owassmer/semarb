@@ -204,6 +204,15 @@ pub enum RetentionRecord {
         file_bytes: u64,
         seq_runs: Vec<SeqRun>,
     },
+    /// Durable receipt committed when rolling `seg_{segment_index:08}.zst` is sealed cleanly (and
+    /// updated atomically upon lossless in-place columnar compaction strictly preserving `seq_runs`),
+    /// enabling `O(1)` restart recovery across thousands of retained rolling segments.
+    MarketSegmentSealed {
+        segment_index: u64,
+        file_sha256: [u8; 32],
+        file_bytes: u64,
+        seq_runs: Vec<SeqRun>,
+    },
 }
 
 /// Reconstructed in-memory view of `retention.zst`.
@@ -217,6 +226,7 @@ pub struct RetentionState {
     pub pruned_runs: SeqRuns,
     pub torn_runs: SeqRuns,
     pub sealed_ledgers: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
+    pub sealed_markets: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
 }
 
 impl RetentionState {
@@ -337,6 +347,36 @@ impl RetentionState {
                         .insert(segment_index, (file_sha256, file_bytes, seq_runs));
                 }
             }
+            RetentionRecord::MarketSegmentSealed {
+                segment_index,
+                file_sha256,
+                file_bytes,
+                seq_runs,
+            } => {
+                for run in &seq_runs {
+                    if run.start > run.end_inclusive {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid sealed market seq run {}..={} for seg_{segment_index:08}.zst",
+                                run.start, run.end_inclusive
+                            ),
+                        ));
+                    }
+                }
+                if let Some((_, _, prev_runs)) = self.sealed_markets.get(&segment_index) {
+                    if prev_runs != &seq_runs {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting seq_runs in MarketSegmentSealed receipt for seg_{segment_index:08}.zst"
+                            ),
+                        ));
+                    }
+                }
+                self.sealed_markets
+                    .insert(segment_index, (file_sha256, file_bytes, seq_runs));
+            }
         }
         Ok(())
     }
@@ -374,6 +414,7 @@ const RTAG_PROMOTED_ENVELOPE: u8 = 2;
 const RTAG_SEGMENT_PRUNED: u8 = 3;
 const RTAG_TORN_TAIL_DROPPED: u8 = 4;
 const RTAG_LEDGER_SEGMENT_SEALED: u8 = 5;
+const RTAG_MARKET_SEGMENT_SEALED: u8 = 6;
 
 const MAX_PIN_SEQS: usize = 1_048_576;
 const MAX_SEQ_RUNS: usize = 1_048_576;
@@ -491,6 +532,12 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             file_sha256,
             file_bytes,
             seq_runs,
+        }
+        | RetentionRecord::MarketSegmentSealed {
+            segment_index,
+            file_sha256,
+            file_bytes,
+            seq_runs,
         } => {
             if seq_runs.len() > MAX_SEQ_RUNS {
                 return Err(io::Error::new(
@@ -498,7 +545,15 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
                     "seq_runs exceeds MAX_SEQ_RUNS",
                 ));
             }
-            body.push(RTAG_LEDGER_SEGMENT_SEALED);
+            let rtag = match rec {
+                RetentionRecord::LedgerSegmentSealed { .. } => RTAG_LEDGER_SEGMENT_SEALED,
+                RetentionRecord::MarketSegmentSealed { .. } => RTAG_MARKET_SEGMENT_SEALED,
+                RetentionRecord::EvidencePin { .. }
+                | RetentionRecord::PromotedEnvelope(_)
+                | RetentionRecord::SegmentPruned { .. }
+                | RetentionRecord::TornTailDropped { .. } => unreachable!(),
+            };
+            body.push(rtag);
             put_u64(&mut body, *segment_index);
             body.extend_from_slice(file_sha256);
             put_u64(&mut body, *file_bytes);
@@ -718,7 +773,7 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                 seq_runs,
             }
         }
-        RTAG_LEDGER_SEGMENT_SEALED => {
+        RTAG_LEDGER_SEGMENT_SEALED | RTAG_MARKET_SEGMENT_SEALED => {
             let segment_index = cur.u64()?;
             let mut file_sha256 = [0u8; 32];
             file_sha256.copy_from_slice(cur.take(32)?);
@@ -749,11 +804,20 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                     end_inclusive,
                 });
             }
-            RetentionRecord::LedgerSegmentSealed {
-                segment_index,
-                file_sha256,
-                file_bytes,
-                seq_runs,
+            if tag == RTAG_LEDGER_SEGMENT_SEALED {
+                RetentionRecord::LedgerSegmentSealed {
+                    segment_index,
+                    file_sha256,
+                    file_bytes,
+                    seq_runs,
+                }
+            } else {
+                RetentionRecord::MarketSegmentSealed {
+                    segment_index,
+                    file_sha256,
+                    file_bytes,
+                    seq_runs,
+                }
             }
         }
         other => {

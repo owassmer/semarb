@@ -748,6 +748,8 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
     let arch = scratch("dual-store-arch");
     let cfg = TapeConfig {
         max_segment_bytes: 32 * 1024,
+        rolling_segment_bytes: None,
+        compact_rolling: false,
         retain_closed_segments: Some(1),
         archive_dir: Some(arch.clone()),
         blob_dir: None,

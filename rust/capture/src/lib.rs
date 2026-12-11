@@ -37,7 +37,7 @@ use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 use tape::clock;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
-use tape::store::{TapeConfig, TapeWriter};
+use tape::store::{TapeConfig, TapeWriter, DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
 use view::{FeedManifestSpec, VenueTermRule, WsAuthMode, WsSubscribeGrammar};
 use wire::credentials::Credentials;
 use wire::poll::{WakeHandle, WakeablePoll};
@@ -268,11 +268,40 @@ impl AsyncTapeSink {
             .spawn(move || {
                 let mut batch: Vec<(clock::Stamp, Record, StorageClass)> =
                     Vec::with_capacity(ASYNC_TAPE_MAX_BATCH);
-                while let Ok(first) = rx.recv() {
+                let mut market_unflushed = false;
+                loop {
+                    let first = if market_unflushed {
+                        match rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(item) => item,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if let Err(err) = writer.flush() {
+                                    eprintln!("capture: fatal tape flush error: {err}");
+                                    stop.trigger("tape_write_error");
+                                    break;
+                                }
+                                market_unflushed = false;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(item) => item,
+                            Err(mpsc::RecvError) => break,
+                        }
+                    };
+                    if first.2 == StorageClass::Rolling {
+                        market_unflushed = true;
+                    }
                     batch.push(first);
                     while batch.len() < ASYNC_TAPE_MAX_BATCH {
                         match rx.try_recv() {
-                            Ok(item) => batch.push(item),
+                            Ok(item) => {
+                                if item.2 == StorageClass::Rolling {
+                                    market_unflushed = true;
+                                }
+                                batch.push(item);
+                            }
                             Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
                                 break;
                             }
@@ -374,7 +403,13 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     let tape_cfg = TapeConfig {
-        max_segment_bytes: 64 * 1024 * 1024,
+        max_segment_bytes: DEFAULT_SEGMENT_BYTES,
+        rolling_segment_bytes: if config.enable_feeds {
+            Some(DEFAULT_ROLLING_SEGMENT_BYTES)
+        } else {
+            None
+        },
+        compact_rolling: config.enable_feeds,
         retain_closed_segments: config.retain_closed_segments,
         archive_dir: config.archive_dir.clone(),
         blob_dir: config.blob_dir.clone(),

@@ -27,7 +27,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|compact|bench-compact> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--blob-dir PATH]";
 
 fn format_mag(m: &Mag) -> String {
     if m.is_zero() {
@@ -81,6 +81,8 @@ fn run() -> Result<(), String> {
     let mut max_scopes: Option<usize> = None;
     let mut max_records: Option<u64> = None;
     let mut max_rolling: Option<u64> = None;
+    let mut segments_arg: Option<usize> = None;
+    let mut level_arg: i32 = tape::segment::ZSTD_LEVEL_COMPACT;
     let mut blob_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -112,6 +114,24 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("invalid --max-rolling {raw:?}: {err}"))?;
                 max_rolling = Some(parsed);
             }
+            "--segments" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--segments requires an integer argument".to_owned())?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|err| format!("invalid --segments {raw:?}: {err}"))?;
+                segments_arg = Some(parsed);
+            }
+            "--level" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--level requires an integer argument".to_owned())?;
+                let parsed = raw
+                    .parse::<i32>()
+                    .map_err(|err| format!("invalid --level {raw:?}: {err}"))?;
+                level_arg = parsed;
+            }
             "--blob-dir" => {
                 let raw = args
                     .next()
@@ -122,6 +142,65 @@ fn run() -> Result<(), String> {
         }
     }
     let tape_dir = Path::new(&tape_arg);
+
+    if cmd == "compact" {
+        let sum = tape::store::compact_tape_dir(tape_dir, level_arg)
+            .map_err(|err| format!("compact {}: {err}", tape_dir.display()))?;
+        println!(
+            "compacted={} already_columnar={} records={} orig_bytes={} compact_bytes={}",
+            sum.segments_compacted,
+            sum.segments_already_columnar,
+            sum.total_records,
+            sum.orig_bytes,
+            sum.compact_bytes
+        );
+        return Ok(());
+    }
+    if cmd == "bench-compact" {
+        let segs = tape::store::list_segments(tape_dir)
+            .map_err(|err| format!("list segments {}: {err}", tape_dir.display()))?;
+        // Skip the very last (possibly open) segment when > 1 segment exists.
+        let closed_count = if segs.len() > 1 {
+            segs.len() - 1
+        } else {
+            segs.len()
+        };
+        let take_n = match segments_arg {
+            Some(n) => n.min(closed_count),
+            None => 15usize.min(closed_count),
+        };
+        let start = closed_count - take_n;
+        let paths: Vec<PathBuf> = segs[start..closed_count]
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect();
+        let res = tape::segment::benchmark_columnar_segments(&paths, level_arg)
+            .map_err(|err| format!("bench-compact {}: {err}", tape_dir.display()))?;
+        println!(
+            "segments={} records={} span_ms={} raw_bytes={} cur_zst_bytes={} columnar_zst_bytes={} load_ms={} encode_ms={} decode_verify_ms={} t2={} t5={} t4={} t16={} t17_matched={} t17_full={} raw_grouped={} mkts={} creators={} strs={} groups={}",
+            res.segments_read,
+            res.total_records,
+            res.span_ns / 1_000_000,
+            res.raw_envelope_bytes,
+            res.current_disk_bytes,
+            res.columnar_zst_bytes,
+            res.load_ms,
+            res.encode_ms,
+            res.decode_verify_ms,
+            res.stats.kalshi_t2_frames,
+            res.stats.kalshi_t5_frames,
+            res.stats.kalshi_t4_frames,
+            res.stats.kalshi_t16_frames,
+            res.stats.kalshi_t17_matched_frames,
+            res.stats.kalshi_t17_full_frames,
+            res.stats.raw_grouped_frames,
+            res.stats.unique_markets,
+            res.stats.unique_creators,
+            res.stats.unique_strings,
+            res.stats.raw_groups
+        );
+        return Ok(());
+    }
 
     let mut desk = if cmd == "decide" && with_latent {
         Desk::open(tape_dir, Latent::new(0)).map_err(|err| format!("open desk: {err}"))?
