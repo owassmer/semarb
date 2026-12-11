@@ -238,7 +238,7 @@ impl SourceTables {
             "scope":{"role":binding.term.scope.role.map(|r|format!("{r:?}")),"when":binding.term.scope.when.iter().map(|w|json!({"term":w.term,"values":w.values})).collect::<Vec<_>>()},
             "canonical_suffix":rule.canonical_suffix,"mirror_suffix":rule.mirror_suffix,"full_payout":qs(&rule.full_payout),
             "records":records,
-            "citations":binding.term.provenance.iter().map(|p|json!({"source":p.doc_key,"digest":p.sha256.bytes(),"file":p.file,"from":p.from,"through":p.through})).collect::<Vec<_>>()});
+            "citations":binding.term.provenance.iter().map(|p|json!({"source":p.doc_key,"digest":p.sha256.bytes(),"from":p.from,"through":p.through})).collect::<Vec<_>>()});
         let key = value.to_string();
         match self.mirrors.get(&key) {
             Some(&id) => id,
@@ -717,6 +717,125 @@ mod tests {
         let mut wrong_order = valid;
         wrong_order["fields"][1] = json!("source");
         assert!(decoded_routes(&wrong_order).is_err());
+    }
+
+    #[test]
+    fn publisher_mirror_identity_is_independent_of_the_archive_locator() {
+        use exact::name::{Quantity, Scoped, Source};
+        use exact::schema::{Param, ParamValue};
+        use view::{Event, RetainedSourceDocument, Stamp, VenueTermRecord, View};
+
+        let publisher_bytes = include_bytes!(
+            "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+        );
+        let mut declared = intake::Fold::new();
+        declared
+            .load_venue_terms_bytes(include_bytes!("../../../rows/sources/ibkr.json"))
+            .expect("actual dated venue declarations");
+        let original = declared
+            .view()
+            .venue_terms()
+            .values()
+            .find(|term| {
+                matches!(term.rule, VenueTermRule::SharedBookMirror(_))
+                    && term
+                        .provenance
+                        .iter()
+                        .any(|citation| citation.doc_key == "forecastex_rulebook_pdf")
+            })
+            .expect("actual inverse matching rule")
+            .clone();
+        let listing = Agreement::of(Scoped::of(b"ibkr", b"CFBTC_12102616_46000_NO"));
+        let source = Source::of(Scoped::of(
+            b"governing-document",
+            b"forecastex_rulebook_pdf",
+        ));
+        let stamp = Stamp {
+            wall_ns: 1_796_880_000_000_000_000,
+            monotonic_ns: 1,
+        };
+        let binding = |term: &VenueTermRecord, corrupt: bool| {
+            let mut view = View::new();
+            view.apply(0, stamp, &Event::VenueTermDeclared(term.clone()));
+            view.apply(
+                1,
+                stamp,
+                &Event::ListingDeclared {
+                    listing: listing.clone(),
+                    constituting_source: Source::of(Scoped::of(b"ibkr", b"tws/v228")),
+                    params: vec![Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"exchange")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"exchange", b"FORECASTX")),
+                        },
+                    }],
+                    legs: vec![],
+                },
+            );
+            let mut event =
+                RetainedSourceDocument::from_bytes(source.clone(), publisher_bytes.to_vec())
+                    .into_event();
+            if corrupt {
+                let Event::SourceServed {
+                    body: Some(bytes), ..
+                } = &mut event
+                else {
+                    panic!("original publisher bytes");
+                };
+                bytes[0] ^= 1;
+            }
+            view.apply(2, stamp, &event);
+            view.shared_book_mirror_binding(
+                "ibkr",
+                &listing,
+                &view::terms::utc_from_wall_ns(stamp.wall_ns),
+            )
+        };
+        let encode = |binding: &SharedBookMirrorBinding| {
+            let mut tables = SourceTables::default();
+            assert_eq!(tables.mirror(binding), 1);
+            serde_json::to_vec(&tables.mirror_rows).expect("canonical source identity")
+        };
+        let baseline = binding(&original, false)
+            .expect("actual named source")
+            .expect("actual native mirror route");
+        let canonical = encode(&baseline);
+        let decoded: Value = serde_json::from_slice(&canonical).expect("independent JSON reader");
+        let citation = &decoded[0]["rule"]["citations"][0];
+        assert!(citation.get("file").is_none());
+        assert_eq!(citation["source"], original.provenance[0].doc_key);
+        assert_eq!(
+            citation["digest"],
+            json!(original.provenance[0].sha256.bytes())
+        );
+        assert_eq!(citation["from"], original.provenance[0].from);
+        assert_eq!(citation["through"], original.provenance[0].through);
+        for locator in ["", "/relocated/immutable/archive/publisher.pdf"] {
+            let mut relocated = original.clone();
+            for citation in &mut relocated.provenance {
+                citation.file = locator.to_owned();
+            }
+            let relocated = binding(&relocated, false)
+                .expect("archive location is not publisher authority")
+                .expect("same native matching law");
+            assert_eq!(encode(&relocated), canonical);
+        }
+        let mut wrong_source = original.clone();
+        wrong_source.provenance[0].doc_key = "unrelated-publisher-document".to_owned();
+        assert!(binding(&wrong_source, false).is_err());
+        let mut wrong_digest = original.clone();
+        let mut digest = wrong_digest.provenance[0].sha256.bytes().to_vec();
+        digest[0] ^= 1;
+        wrong_digest.provenance[0].sha256 =
+            exact::schema::Digest::from_bytes(&digest).expect("different full digest");
+        assert!(binding(&wrong_digest, false).is_err());
+        assert!(binding(&original, true).is_err());
+        let mut empty_anchor = original.clone();
+        empty_anchor.provenance[0].from.clear();
+        assert!(binding(&empty_anchor, false).is_err());
+        let mut changed_anchor = baseline;
+        changed_anchor.term.provenance[0].from.push_str(" changed");
+        assert_ne!(encode(&changed_anchor), canonical);
     }
 
     #[test]

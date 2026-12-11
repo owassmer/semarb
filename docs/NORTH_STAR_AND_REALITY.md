@@ -6,7 +6,7 @@ This document holds the full intended mechanism of SemArb and both sides of wher
 
 ---
 
-## Economic integration with `779d81d` — 11 December 2026 UTC
+## Economic integration with `806137a` — 11 December 2026 UTC
 
 The production decision path now compiles the canonical View into one sparse joint static
 portfolio problem per declared native currency and sends its witnesses through the exact

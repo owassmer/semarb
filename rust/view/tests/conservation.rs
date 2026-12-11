@@ -193,6 +193,8 @@ fn account_with_source(retain_body: bool) -> View {
                 supersedes: None,
                 content_type: None,
                 body: None,
+                body_len: None,
+                body_stored: false,
             },
         );
     }

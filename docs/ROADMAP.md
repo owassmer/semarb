@@ -8,7 +8,7 @@ It stands alongside [`ACCEPTANCE.md`](ACCEPTANCE.md), [`AGENTS.md`](../AGENTS.md
 
 ---
 
-## Current integration with `779d81d`
+## Current integration with `806137a`
 
 The economic path now consumes the canonical View, compiles a sparse joint static allocation,
 and verifies its numerical witnesses in the extracted exact kernel. Shared-liquidity admission

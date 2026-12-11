@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use crate::blob::BlobStore;
 use crate::clock::now;
 use crate::record::{decode_body, Envelope, Record, Seq};
 use crate::retention::{
@@ -55,6 +56,9 @@ pub struct TapeConfig {
     /// Optional durable archive directory where closed rolling segments are atomically copied and
     /// SHA-256 verified before local pruning.
     pub archive_dir: Option<PathBuf>,
+    /// Optional content-addressed blob directory for immutable governing documents (defaults to
+    /// `<tape_dir>/blobs` when `None`).
+    pub blob_dir: Option<PathBuf>,
 }
 
 impl TapeConfig {
@@ -63,6 +67,7 @@ impl TapeConfig {
             max_segment_bytes: DEFAULT_SEGMENT_BYTES,
             retain_closed_segments: None,
             archive_dir: None,
+            blob_dir: None,
         }
     }
 
@@ -71,11 +76,17 @@ impl TapeConfig {
             max_segment_bytes: DEFAULT_SEGMENT_BYTES,
             retain_closed_segments: Some(retain_closed_segments),
             archive_dir: None,
+            blob_dir: None,
         }
     }
 
     pub fn with_archive_dir(mut self, archive_dir: PathBuf) -> Self {
         self.archive_dir = Some(archive_dir);
+        self
+    }
+
+    pub fn with_blob_dir(mut self, blob_dir: PathBuf) -> Self {
+        self.blob_dir = Some(blob_dir);
         self
     }
 }
@@ -567,6 +578,15 @@ impl TapeWriter {
                 lock: Some(lock),
             })),
         })
+    }
+
+    /// Content-addressed blob store for immutable governing documents attached to this writer.
+    pub fn blob_store(&self) -> BlobStore {
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        match &guard.config.blob_dir {
+            Some(dir) => BlobStore::new(dir.clone()),
+            None => BlobStore::for_tape_dir(&guard.dir),
+        }
     }
 
     /// Explicitly recover after an uncertain write/flush/sync error by closing damaged handles,
@@ -1366,6 +1386,7 @@ pub struct RetentionSummary {
 pub struct TapeReader {
     dir: PathBuf,
     archive_dir: Option<PathBuf>,
+    blob_dir: Option<PathBuf>,
     ledger: StoreCursor,
     market: StoreCursor,
     retention_reader: Option<SegmentReader>,
@@ -1398,6 +1419,25 @@ impl TapeReader {
         Self::open_inner(dir, Some(archive_dir.to_path_buf()), None)
     }
 
+    /// Override the content-addressed blob directory used when reading governing bodies.
+    pub fn with_blob_dir(mut self, blob_dir: PathBuf) -> Self {
+        self.blob_dir = Some(blob_dir);
+        self
+    }
+
+    /// Update the content-addressed blob directory in place.
+    pub fn set_blob_dir(&mut self, blob_dir: PathBuf) {
+        self.blob_dir = Some(blob_dir);
+    }
+
+    /// Content-addressed blob store associated with this tape directory (or explicit `--blob-dir`).
+    pub fn blob_store(&self) -> BlobStore {
+        match &self.blob_dir {
+            Some(dir) => BlobStore::new(dir.clone()),
+            None => BlobStore::for_tape_dir(&self.dir),
+        }
+    }
+
     fn open_inner(
         dir: &Path,
         archive_dir: Option<PathBuf>,
@@ -1406,6 +1446,7 @@ impl TapeReader {
         let mut reader = Self {
             dir: dir.to_path_buf(),
             archive_dir: archive_dir.clone(),
+            blob_dir: None,
             ledger: StoreCursor::new(dir.to_path_buf(), b"ledger_", None),
             market: StoreCursor::new(dir.to_path_buf(), b"seg_", archive_dir),
             retention_reader: None,
@@ -1669,6 +1710,7 @@ mod tests {
             max_segment_bytes: 512 * 1024,
             retain_closed_segments: None,
             archive_dir: None,
+            blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, config).expect("open tape");
         let mut reader = TapeReader::open(&dir).expect("live reader");
@@ -1832,6 +1874,7 @@ mod tests {
             max_segment_bytes: 16 * 1024,
             retain_closed_segments: Some(1),
             archive_dir: Some(arch.clone()),
+            blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, config.clone()).expect("open");
         let live_rx = writer.subscribe(64);

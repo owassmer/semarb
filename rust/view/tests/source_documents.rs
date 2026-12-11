@@ -55,6 +55,8 @@ fn a_digest_observation_does_not_establish_document_retention() {
             supersedes: None,
             content_type: None,
             body: None,
+            body_len: None,
+            body_stored: false,
         },
     );
     assert!(!view.has_retained_source(document.version()));

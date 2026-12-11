@@ -587,7 +587,7 @@ pub fn serve_order_boundary(
             return;
         }
     };
-    let mut fold = Fold::new();
+    let mut fold = Fold::with_blob_store(writer.blob_store());
     if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
         eprintln!("capture: {err}");
         stop.trigger("order_boundary_replay_failed");

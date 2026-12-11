@@ -385,8 +385,8 @@ fn reference_order(left: &Reference, right: &Reference) -> Ordering {
 }
 
 impl Corpus {
-    /// Build a [`Corpus`] populated with every fetched governing artifact body currently active in
-    /// `view.source_lineages()` (eliminating empty `Corpus::default()` reads).
+    /// Build a [`Corpus`] populated with every inline governing artifact body currently active in
+    /// `view.source_lineages()`.
     pub fn from_view(view: &View) -> Self {
         let mut corpus = Self::default();
         for lineage in view.source_lineages().values() {
@@ -400,6 +400,49 @@ impl Corpus {
             }
         }
         corpus
+    }
+
+    /// Build a [`Corpus`] from `view.source_lineages()`, loading content-addressed blobs lazily
+    /// through `load_blob` whenever a revision is stored out-of-band (`body_stored == true`).
+    ///
+    /// Fails closed if any blob marked `body_stored` fails to load or fails cryptographic SHA-256
+    /// verification against `active.version.digest` inside [`Document::of`].
+    pub fn from_view_with_loader<F, E>(view: &View, mut load_blob: F) -> Result<Self, String>
+    where
+        F: FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+        E: fmt::Display,
+    {
+        let mut corpus = Self::default();
+        for lineage in view.source_lineages().values() {
+            let Some(active) = lineage.revisions.get(lineage.active_index) else {
+                continue;
+            };
+            let bytes: Arc<[u8]> = if let Some(ref inline) = active.body {
+                Arc::from(inline.bytes())
+            } else if active.body_stored {
+                let raw = active.version.digest.bytes();
+                if raw.len() != 32 {
+                    return Err("invalid digest length in active source revision".to_owned());
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(raw);
+                let loaded = load_blob(&arr).map_err(|err| format!("blob load failed: {err}"))?;
+                Arc::from(loaded)
+            } else {
+                continue;
+            };
+            if active.body_len.is_some_and(
+                |length| !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length),
+            ) {
+                return Err(
+                    "document byte length differs from its recorded source header".to_owned(),
+                );
+            }
+            let doc = Document::of(active.version.clone(), bytes)
+                .map_err(|err| format!("document digest verification failed: {err}"))?;
+            let _ = corpus.receive(doc);
+        }
+        Ok(corpus)
     }
 
     /// A body arrived. An existing reading of the same bytes remains valid.
@@ -728,5 +771,60 @@ impl Corpus {
             }
         }
         scope
+    }
+}
+
+#[cfg(test)]
+mod retained_blob_tests {
+    use super::*;
+    use exact::name::Scoped;
+    use view::{Event, Stamp};
+
+    #[test]
+    fn blob_loader_checks_the_complete_recorded_document_length() {
+        let bytes = include_bytes!(
+            "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+        );
+        let source = Source::of(Scoped::of(
+            b"governing-document",
+            b"forecastex_rulebook_pdf",
+        ));
+        let digest = view::source::sha256_digest(bytes);
+        let length = u64::try_from(bytes.len()).expect("publisher document length");
+        for declared_length in [length, length + 1] {
+            let mut view = View::new();
+            view.apply(
+                0,
+                Stamp {
+                    wall_ns: 1,
+                    monotonic_ns: 1,
+                },
+                &Event::SourceServed {
+                    source: source.clone(),
+                    digest: digest.clone(),
+                    version_tag: None,
+                    published_at: None,
+                    effective_at: None,
+                    supersedes: None,
+                    content_type: Some("application/pdf".to_owned()),
+                    body: None,
+                    body_len: Some(declared_length),
+                    body_stored: true,
+                },
+            );
+            let result = Corpus::from_view_with_loader(&view, |requested| {
+                assert_eq!(requested.as_slice(), digest.bytes());
+                Ok::<_, &'static str>(bytes.to_vec())
+            });
+            if declared_length == length {
+                let corpus = result.expect("complete publisher bytes");
+                let closure = corpus.close(std::slice::from_ref(&source));
+                assert_eq!(closure.documents.len(), 1);
+                assert_eq!(closure.documents[0].bytes(), bytes.as_slice());
+            } else {
+                assert!(matches!(result, Err(ref reason)
+                    if reason == "document byte length differs from its recorded source header"));
+            }
+        }
     }
 }

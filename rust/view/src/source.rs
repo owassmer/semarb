@@ -29,6 +29,7 @@ impl RetainedSourceDocument {
 
     /// Represent this retained version through the canonical issuer revision event.
     pub fn into_event(self) -> crate::event::Event {
+        let body_len = u64::try_from(self.bytes.len()).expect("retained body length fits u64");
         crate::event::Event::SourceServed {
             source: self.version.source,
             digest: self.version.digest,
@@ -38,6 +39,8 @@ impl RetainedSourceDocument {
             supersedes: None,
             content_type: None,
             body: Some(self.bytes),
+            body_len: Some(body_len),
+            body_stored: false,
         }
     }
 

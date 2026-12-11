@@ -176,6 +176,19 @@ checkout-local rules or documents at an artificial sequence zero. Historical pos
 still resolve their exact named older source revision; a newer document does not erase the
 bytes needed to reproduce an older posting.
 
+Governing HTTP captures use compact permanent headers and a SHA-256 blob archive. The fold
+verifies both content digest and declared length and retains the original bytes at the header's
+recorded cut. It also reads older inline `body_b64` captures with the same byte verification;
+the sealed `779d81d` tape contains 40 such publisher captures. A missing or corrupt newer body
+leaves that revision observed, emits an error and cannot reactivate an older revision.
+`body_stored` alone provides no source authority. Local archive paths likewise do not enter
+mirror authority or the canonical economic identity.
+
+Both custody and desk readers use the configured blob archive. `--blob-dir PATH` selects a
+separately restored archive, including for `verify-economic`; otherwise readers use
+`TAPE/blobs`. `--archive PATH` restores rolling segments separately. Replaying a compact
+header requires its matching blob, whether the segments are local or restored.
+
 `capture` exposes a separate mode-0600 `decisions` Unix socket in read-only operation. This
 endpoint durably records the output and pins referenced evidence before acknowledging it.
 It has no order-dispatch capability. The order endpoint retains its separate authorization

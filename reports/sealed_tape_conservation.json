@@ -100,7 +100,9 @@
   "evaluation_basis": {
     "claim_scope": "The posting-law counts include subsequently supplied source evidence; they are not tape-alone results at the original cut.",
     "current_production_reader": "Starts from an empty fold. New source evidence must be recorded at a later cut.",
-    "original_tape_governing_document_frames": 0,
+    "original_tape_governing_document_namespace_frames": 0,
+    "original_tape_issuer_http_governing_frames": 40,
+    "original_tape_issuer_http_governing_sha256_verified": 40,
     "original_tape_modified": false,
     "original_tape_posting_formula_declarations": 0,
     "runtime_source_mode": "historical diagnostic with explicitly supplied checkout declarations and retained publisher documents",

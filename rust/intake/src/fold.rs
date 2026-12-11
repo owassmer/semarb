@@ -6,6 +6,7 @@ use std::path::Path;
 use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::Q;
+use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
 use view::{DispatchOutcome, Event, ReconciliationWindow, Stamp, View};
@@ -48,6 +49,7 @@ pub struct Fold {
     count: Count,
     decoder: SessionDecoder,
     history: crate::history::HistoryCompiler,
+    blob_store: Option<BlobStore>,
 }
 
 impl Default for Fold {
@@ -63,6 +65,52 @@ fn map_dispatch_status(status: DispatchStatus) -> DispatchOutcome {
         DispatchStatus::VenueRejected => DispatchOutcome::VenueRejected,
         DispatchStatus::WireUncertain => DispatchOutcome::WireUncertain,
     }
+}
+
+/// Compact headers promise a body of a particular length. Keep the observed revision even
+/// when that body cannot be obtained, but never let a storage assertion stand in for its bytes.
+fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Result<(), String> {
+    let Event::SourceServed {
+        digest,
+        body,
+        body_len,
+        body_stored,
+        ..
+    } = event
+    else {
+        return Ok(());
+    };
+    if body.is_some() || body_len.is_none() {
+        return Ok(());
+    }
+    *body_stored = false;
+    let expected_len = body_len.expect("compact header has a declared length");
+    let bytes = digest.bytes();
+    let mut address = [0u8; 32];
+    address.copy_from_slice(bytes);
+    let unavailable = |reason: &str| {
+        format!(
+            "governing body unavailable: sha256={} expected_bytes={expected_len} reason={reason}",
+            tape::blob::digest_hex(&address)
+        )
+    };
+    let store = store.ok_or_else(|| unavailable("archive_not_attached"))?;
+    let verified = store.get_verified(&address).map_err(|error| {
+        let reason = if error.kind() == std::io::ErrorKind::NotFound {
+            "missing".to_owned()
+        } else if error.kind() == std::io::ErrorKind::InvalidData {
+            "digest_mismatch".to_owned()
+        } else {
+            format!("io_{:?}", error.kind())
+        };
+        unavailable(&reason)
+    })?;
+    if u64::try_from(verified.len()).map_err(|_| unavailable("length_overflow"))? != expected_len {
+        return Err(unavailable("length_mismatch"));
+    }
+    *body = Some(verified);
+    *body_stored = true;
+    Ok(())
 }
 
 /// Resolve required balance-affecting genesis streams strictly from declarative
@@ -100,7 +148,21 @@ impl Fold {
             count: Count::default(),
             decoder: SessionDecoder::new(),
             history: crate::history::HistoryCompiler::default(),
+            blob_store: None,
         }
+    }
+
+    /// Construct a fold that verifies and retains each named governing body at its recorded cut.
+    /// Storage paths do not enter the source identity or the reconstructed economic state.
+    pub fn with_blob_store(blob_store: BlobStore) -> Self {
+        let mut fold = Self::new();
+        fold.blob_store = Some(blob_store);
+        fold
+    }
+
+    /// Attach or replace the content-addressed [`BlobStore`] checked on governing headers.
+    pub fn set_blob_store(&mut self, blob_store: BlobStore) {
+        self.blob_store = Some(blob_store);
     }
 
     pub fn view(&self) -> &View {
@@ -300,6 +362,15 @@ impl Fold {
                                             | Event::SourceServed { .. }
                                     )
                                 });
+                                for event in &mut decoded {
+                                    if let Err(reason) =
+                                        hydrate_source(event, self.blob_store.as_ref())
+                                    {
+                                        stats.errors += 1;
+                                        decode_error =
+                                            Some(DecodeError::new(origin, channel, &reason));
+                                    }
+                                }
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 if decoded.is_empty() {
                                     self.view.advance(cut, stamp);

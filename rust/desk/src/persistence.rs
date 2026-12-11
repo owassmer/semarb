@@ -299,12 +299,20 @@ impl ReplayReport {
     }
 }
 
-fn open_desk(tape_dir: &Path, archive: Option<&Path>) -> Result<Desk, String> {
-    match archive {
+fn open_desk(
+    tape_dir: &Path,
+    archive: Option<&Path>,
+    blob_dir: Option<&Path>,
+) -> Result<Desk, String> {
+    let mut desk = match archive {
         Some(path) => Desk::open_view_only_with_archive(tape_dir, path),
         None => Desk::open_view_only(tape_dir),
     }
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Some(path) = blob_dir {
+        desk.set_blob_dir(path.to_path_buf());
+    }
+    Ok(desk)
 }
 
 /// Verify every decision from original records. The scan and reconstruction have independent
@@ -312,12 +320,22 @@ fn open_desk(tape_dir: &Path, archive: Option<&Path>) -> Result<Desk, String> {
 /// the entire exact prefix and zero decode errors, including when a retention receipt permits
 /// a reader to jump a missing rolling range for ordinary monitoring.
 pub fn verify_tape(tape_dir: &Path, archive: Option<&Path>) -> Result<ReplayReport, String> {
+    verify_tape_with_blob_dir(tape_dir, archive, None)
+}
+
+/// Replay with a separately restored content-addressed body archive. Relocation changes only
+/// the reader's I/O source; original publisher identities, digests and cuts remain unchanged.
+pub fn verify_tape_with_blob_dir(
+    tape_dir: &Path,
+    archive: Option<&Path>,
+    blob_dir: Option<&Path>,
+) -> Result<ReplayReport, String> {
     let mut records = match archive {
         Some(path) => TapeReader::open_with_archive(tape_dir, path),
         None => TapeReader::open(tape_dir),
     }
     .map_err(|e| e.to_string())?;
-    let mut desk = open_desk(tape_dir, archive)?;
+    let mut desk = open_desk(tape_dir, archive, blob_dir)?;
     // Only sequences actually read establish prefix continuity. Neither the compiler nor this
     // reader imports local declarations or source documents outside the recorded prefix.
     let mut replayed_cut = 0;
@@ -328,7 +346,7 @@ pub fn verify_tape(tape_dir: &Path, archive: Option<&Path>) -> Result<ReplayRepo
         };
         report.decisions += 1;
         if replayed_cut > cut.0 {
-            desk = open_desk(tape_dir, archive)?;
+            desk = open_desk(tape_dir, archive, blob_dir)?;
             replayed_cut = 0;
         }
         while replayed_cut < cut.0 {

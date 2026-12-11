@@ -15,7 +15,7 @@
 
 use std::env;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -30,7 +30,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--economic-output PATH] [--persist-economic] [--archive PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--economic-output PATH] [--persist-economic] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -95,6 +95,7 @@ fn run() -> Result<(), String> {
     let mut economic_output: Option<String> = None;
     let mut persist_economic = false;
     let mut archive: Option<String> = None;
+    let mut blob_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--persist-economic" => persist_economic = true,
@@ -138,13 +139,23 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("invalid --max-rolling {raw:?}: {err}"))?;
                 max_rolling = Some(parsed);
             }
+            "--blob-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--blob-dir requires a path argument".to_owned())?;
+                blob_dir = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unrecognized flag {other:?}; {USAGE}")),
         }
     }
     let tape_dir = Path::new(&tape_arg);
 
     if cmd == "verify-economic" {
-        let report = desk::persistence::verify_tape(tape_dir, archive.as_deref().map(Path::new))?;
+        let report = desk::persistence::verify_tape_with_blob_dir(
+            tape_dir,
+            archive.as_deref().map(Path::new),
+            blob_dir.as_deref(),
+        )?;
         println!("{}", report.to_json());
         if report.decisions == 0 {
             return Err("tape contains no economic decisions to verify".to_owned());
@@ -168,6 +179,9 @@ fn run() -> Result<(), String> {
     } else {
         Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?
     };
+    if let Some(dir) = blob_dir {
+        desk.set_blob_dir(dir);
+    }
 
     match cmd.as_str() {
         "count" => {
@@ -317,6 +331,12 @@ fn run() -> Result<(), String> {
         }
         "decide" => {
             desk.catch_up().map_err(|err| err.to_string())?;
+            if desk.counts().decode_errors != 0 {
+                return Err(format!(
+                    "decision evidence contains {} decode errors",
+                    desk.counts().decode_errors
+                ));
+            }
             let corpus = Corpus::from_view(desk.view());
             let config = DecideConfig {
                 max_scopes,

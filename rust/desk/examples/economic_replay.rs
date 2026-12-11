@@ -45,13 +45,32 @@ fn profile_stage(stage: &str, started: &Instant) {
     );
 }
 
+fn copy_archive(original: &Path, copy: &Path) -> Result<(), String> {
+    fs::create_dir_all(copy).map_err(|e| format!("create archive copy: {e}"))?;
+    for entry in fs::read_dir(original).map_err(|e| format!("read sealed archive: {e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let target = copy.join(entry.file_name());
+        if kind.is_file() {
+            fs::copy(entry.path(), target).map_err(|e| format!("copy sealed archive: {e}"))?;
+        } else if kind.is_dir() {
+            copy_archive(&entry.path(), &target)?;
+        } else {
+            return Err("sealed archive contains a non-file, non-directory entry".to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let profile_started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [original, copy, sources] = args.as_slice() else {
-        return Err(
-            "usage: economic_replay SEALED_TAPE NEW_COPY_DIRECTORY SOURCES_DIRECTORY".to_owned(),
-        );
+    let (original, copy, sources, external_blobs) = match args.as_slice() {
+        [original, copy, sources] => (original, copy, sources, None),
+        [original, copy, sources, blobs] => (original, copy, sources, Some(blobs)),
+        _ => return Err(
+            "usage: economic_replay SEALED_TAPE NEW_COPY_DIRECTORY SOURCES_DIRECTORY [BLOB_DIRECTORY]".to_owned(),
+        ),
     };
     let original = Path::new(original);
     let copy = Path::new(copy);
@@ -62,14 +81,16 @@ fn run() -> Result<(), String> {
     if decision_path.exists() {
         return Err("decision output must not already exist".to_owned());
     }
-    fs::create_dir_all(copy).map_err(|e| format!("create copy: {e}"))?;
-    for entry in fs::read_dir(original).map_err(|e| format!("read sealed tape: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
-            return Err("sealed tape must contain only regular files".to_owned());
+    copy_archive(original, copy)?;
+    if let Some(path) = external_blobs {
+        let target = copy.join(tape::blob::DEFAULT_BLOBS_SUBDIR);
+        if target.exists() {
+            return Err(
+                "choose the tape's attached blob archive or an external archive, not both"
+                    .to_owned(),
+            );
         }
-        fs::copy(entry.path(), copy.join(entry.file_name()))
-            .map_err(|e| format!("copy sealed tape: {e}"))?;
+        copy_archive(Path::new(path), &target)?;
     }
     let writer = TapeWriter::open(copy, TapeConfig::unbounded()).map_err(|e| e.to_string())?;
     let original_cut = writer.next_seq().0;

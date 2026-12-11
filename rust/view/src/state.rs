@@ -752,6 +752,16 @@ pub struct SourceRevision {
     pub supersedes: Option<Digest>,
     pub content_type: Option<String>,
     pub body: Option<crate::source::RetainedSourceDocument>,
+    pub body_len: Option<u64>,
+    pub body_stored: bool,
+}
+
+impl SourceRevision {
+    /// Source admission uses only bytes whose digest and recorded length were checked. The
+    /// blob-storage flag records physical availability; it does not replace retained evidence.
+    pub fn has_body(&self) -> bool {
+        self.body.is_some()
+    }
 }
 
 /// Genuine normative conflict where two or more distinct digests compete for the same source
@@ -853,6 +863,12 @@ impl SourceLineage {
             if existing.body.is_none() {
                 existing.body = incoming.body;
             }
+            if existing.body_len.is_none() {
+                existing.body_len = incoming.body_len;
+            }
+            if incoming.body_stored {
+                existing.body_stored = true;
+            }
             return;
         }
 
@@ -917,7 +933,7 @@ impl SourceLineage {
             return SourceResolution::Active {
                 version: active.version.clone(),
                 record: active.record.clone(),
-                has_body: active.body.is_some(),
+                has_body: active.has_body(),
                 revision_count: self.revisions.len(),
             };
         }
@@ -2115,6 +2131,8 @@ impl View {
                 supersedes,
                 content_type,
                 body,
+                body_len,
+                body_stored,
             } => {
                 let key = scoped_key(source.id());
                 let rev = SourceRevision {
@@ -2131,12 +2149,19 @@ impl View {
                     supersedes: supersedes.clone(),
                     content_type: content_type.clone(),
                     body: body.as_ref().and_then(|bytes| {
+                        if body_len.is_some_and(|length| {
+                            !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length)
+                        }) {
+                            return None;
+                        }
                         let document = crate::source::RetainedSourceDocument::from_bytes(
                             source.clone(),
                             bytes.clone(),
                         );
                         (document.version().digest == *digest).then_some(document)
                     }),
+                    body_len: *body_len,
+                    body_stored: *body_stored,
                 };
                 match self.source_lineages.get_mut(&key) {
                     Some(lineage) => lineage.record_revision(rev),
@@ -4105,7 +4130,6 @@ impl View {
         if record.provenance.is_empty()
             || record.provenance.iter().any(|citation| {
                 citation.doc_key.is_empty()
-                    || citation.file.is_empty()
                     || citation.from.is_empty()
                     || citation.through.is_empty()
                     || citation.sha256.bytes().iter().all(|byte| *byte == 0)
@@ -4838,6 +4862,59 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_source_requires_original_bytes_despite_blob_storage_flag() {
+        let bytes = include_bytes!(
+            "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+        );
+        let source = Source::of(Scoped::of(
+            b"governing-document",
+            b"forecastex_rulebook_pdf",
+        ));
+        let digest = crate::source::sha256_digest(bytes);
+        let length = u64::try_from(bytes.len()).expect("retained publisher document length");
+        let mut corrupt = bytes.to_vec();
+        corrupt[0] ^= 1;
+        for (body, declared_length, established) in [
+            (Some(bytes.to_vec()), length, true),
+            (None, length, false),
+            (Some(corrupt), length, false),
+            (Some(bytes.to_vec()), length + 1, false),
+        ] {
+            let mut view = View::new();
+            view.apply(
+                0,
+                Stamp {
+                    wall_ns: 1,
+                    monotonic_ns: 1,
+                },
+                &Event::SourceServed {
+                    source: source.clone(),
+                    digest: digest.clone(),
+                    version_tag: None,
+                    published_at: None,
+                    effective_at: None,
+                    supersedes: None,
+                    content_type: Some("application/pdf".to_owned()),
+                    body,
+                    body_len: Some(declared_length),
+                    body_stored: true,
+                },
+            );
+            let SourceResolution::Active { has_body, .. } = view.source_resolution(&source) else {
+                panic!("the recorded source header remains available");
+            };
+            assert_eq!(has_body, established);
+            let revision = view.source_lineage(&source).expect("source identity");
+            let revision = revision.active().expect("recorded revision");
+            assert!(revision.body_stored, "physical storage remains diagnostic");
+            if let Some(document) = &revision.body {
+                assert_eq!(document.bytes(), bytes.as_slice());
+                assert!(document.version().digest == digest);
+            }
+        }
+    }
     use exact::name::Scoped;
     use exact::num::{PosMag, PosQ, Sign};
     use exact::schema::Digest;
@@ -5427,6 +5504,8 @@ mod tests {
                 supersedes: None,
                 content_type: Some("application/pdf".to_owned()),
                 body: None,
+                body_len: None,
+                body_stored: false,
             },
         );
         assert!(matches!(
@@ -5456,6 +5535,8 @@ mod tests {
                 supersedes: Some(d1),
                 content_type: Some("application/pdf".to_owned()),
                 body: Some(b"amended rulebook v2".to_vec()),
+                body_len: Some(19),
+                body_stored: false,
             },
         );
         assert!(matches!(
@@ -5478,6 +5559,8 @@ mod tests {
                 supersedes: None,
                 content_type: Some("application/pdf".to_owned()),
                 body: Some(b"historic v0".to_vec()),
+                body_len: Some(11),
+                body_stored: false,
             },
         );
         assert!(matches!(
@@ -5500,6 +5583,8 @@ mod tests {
                 supersedes: None,
                 content_type: Some("application/pdf".to_owned()),
                 body: Some(b"conflicting v2".to_vec()),
+                body_len: Some(14),
+                body_stored: false,
             },
         );
         assert!(matches!(
