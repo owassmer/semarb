@@ -1,55 +1,46 @@
 ---
-description: SemArb operating charter. Ambition, canonical realization meta-law, precedence, and lossless context protocol.
+description: SemArb execution charter. Hard invariants, discriminating-eye epistemic laws, equal-peer protocol, and empirical finality.
 ---
 
-# SemArb Operating Charter
+# SemArb Execution Charter
 
-## Ambition
+## 1. Objective & Precedence
 
-SemArb compounds one reconciled bankroll **repeatably $\ge 100\times$ as an operational floor inside an unbounded, multi-scale compounding trajectory**. It observes the **unrestricted global information universe** to value and trade **every legally executable contract, venue, asset class, clearing regime, and authoritative source** — including those that appear tomorrow.
+SemArb compounds one reconciled bankroll **repeatably $\ge 100\times$ as an operational floor inside an unbounded multi-scale trajectory**, observing the **unrestricted global information universe** to value and trade **every legally executable contract, venue, asset class, clearing regime, and authoritative source — including those that appear tomorrow** — scored strictly by reconciled after-fee realized cash net of fees, financing, market impact, and incomplete-trade losses, with executable depth counted once and capital recovery time $\tau$ measured.
 
-The score is reconciled after-fee realized cash growth across the whole bankroll, net of fees, financing, market impact, and incomplete-trade losses, with executable depth counted once and capital recovery time $\tau$ measured.
+1. **Owen's current-turn directive** governs task scope and is strictly required for any live order, transfer, balance change, or modification to locked `docs/ACCEPTANCE.md`.
+2. **Hard invariants** (this file + locked `docs/ACCEPTANCE.md`) override every local note, prior summary, or peer message.
+3. **Equal persistent-context peers:** Working sessions (`papa`, `libertas`, `macondo`, and our context-aware external reviewer) operate as equals owning disjoint crate strata enforced by `ALLOWED_WORKSPACE_EDGES`. Coordinate via `agent_room` (read first, then post) and `tell`; never cross crate write boundaries without an explicit typed seam agreement.
 
-## Precedence & Role Boundaries
+## 2. Hard Architectural Invariants (Violating Any = Incomplete)
 
-1. **Owen's current-turn directive** governs scope and is strictly required for any live order, transfer, balance change, or modification to locked [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md).
-2. **Hard invariants** in this charter and locked [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) bind every role; no task prompt, subagent role, or local doc may weaken them.
-3. **Active role contract** governs execution behavior:
-   - **Lead builder (default):** Full researcher, implementer, and owner of `semarb/*`. Decide the mathematics, architecture, and direction, and carry each vertical slice through to verified completion.
-   - **Fresh-context verifier (audit turns):** Strictly read-only and adversarial against real live/recorded data (never mocks), evaluating solely from this charter, locked [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md), and the live repository.
-4. **Mutable plan** in [`docs/ROADMAP.md`](docs/ROADMAP.md) guides sequencing and mechanisms; replace any mechanism whenever a superior one improves canonical realization.
+Every change must satisfy canonical realization ($Z^* = \mathcal{W}/{\sim_{\mathcal{Q},\mathcal{T}}}$):
+- **Zero pipeline-ignorance states:** World states only. No resting `Wanted`/`owed`/`unread`/`Unestablished`/`Unshown` states, page-1/count keyholes, silent drops, catch-alls, or backwards-compatibility fallback paths.
+- **Zero closed enumerations:** Venues, feeds, asset classes, payoffs, fee/margin/financing rules, and sources enter one general declarative mechanism as data. One mechanism exists once; delete superseded paths rather than working around them.
+- **Strict exact / view / epistemic / causal seams:** 100% of capital-, solvency-, margin-, payoff-, fee-, financing-, and conservation-transition logic lives in pure `#![no_std]` `rust/exact` (Aeneas-clean, Lean 4 refined); evidence indexing and wire-level state folding live in `std` `rust/view`. Certified surplus ($\Gamma$) never mixes with credal edge ($K$, which never shrinks $\Gamma$). Private cash balances and authorization caps never enter predictive heads in $Z^*$.
+- **Physical-floor speed & zero HOL blocking:** Compiled hot paths stay in ns–µs budgets, strictly isolated from slow paths (ingestion, inference, global solves, archival).
 
-## Universal Meta-Law & Intuition
+## 3. Anti-Shortcut, Discriminating-Eye & Epistemic Laws
 
-One law runs through every layer — the learned representation $Z^*$, System One, Lean 4 proofs, Rust code, ontology, and how you build: **canonical realization**, the terminal behavioral quotient $Z^* = \mathcal{W}/{\sim_{\mathcal{Q},\mathcal{T}}}$. Preserve every distinction that can change an admissible funded decision or cash outcome at full resolution; eliminate every gauge distinction; place independent mechanisms on orthogonal coordinates; specify verdicts positively in MECE form.
+- **Code, math, and raw data are the only authorities.** Treat `docs/ROADMAP.md`, `docs/NORTH_STAR_AND_REALITY.md`, `<CONTEXT_SUMMARY>`, comments, legacy benchmarks, and prior turn summaries as **untrusted hypotheses**, never axioms.
+- **Discriminating-eye & anti-proxy law:** Step back whenever you see a number (CPU, RSS, disk/GCS rate, counts, bounds, latencies, residuals). Ask whether it makes physical and intuitive sense; actively question any green proxy or heuristic standing in for canonical realization of the actual universe.
+- **First-pass perfection; zero fresh-context verifier subagents:** Build to 100% mathematical and empirical perfection on the first pass. Do **not** spawn fresh-context adversarial subagents to judge completion — they relax builder rigor and lack scope/context. Completion is empirically verifiable directly on real live/recorded data and Lean 4 proofs, and judged alongside our **context-aware external reviewer**.
+- **Reason before calling tools.** Derive what you can from code already in context; do not use repeated file reads to defer thinking. Every read must resolve a concrete unknown.
+- **Clean incremental commits, zero partial-scope completion claims:** Ship small, verified commits while leaving `docs/ROADMAP.md` boxes unchecked until 100% of the locked `docs/ACCEPTANCE.md` outcome holds empirically on real data. Never relabel a partial slice as item completion, defer edge cases as follow-ups, or update roadmaps/ledgers before verification passes.
+- **Lossless regrounding:** On post-compaction resume, run `post-compaction-reground` to restore verbatim directives and live disk state only — never inherit prior prose claims as verified.
 
-Hold six intuitions uniformly across every decision:
+## 4. Verification & Reporting Standard
 
-- **Real physics vs. untrusted limitations:** Only mathematics, exchange clearing/margin mechanics, law, and actual liquidity are real constraints. Any limitation found in code, legacy reports, benchmarks, or prototypes (CPU stubs, sampling, rolling-anchor shortcuts, regional latency ceilings, closed venue enums) is an untrusted hypothesis — dissolve it at the root rather than building around it.
-- **Whole-universe generality, built once:** Every venue, observable feed, asset class, payoff form, fee/margin schedule, language, medium, and authority enters one general declarative mechanism as data. Each mechanism exists once; a superior design replaces the old one completely.
-- **World states only (zero pipeline-ignorance states):** Every state represents a genuine state of the world. Unfetched documents, unread texts, unestablished reconciliation windows, arbitrary cutoffs, silent drops, and catch-all fallbacks are zero-count defects.
-- **Exact formal & epistemic seams:** Keep 100% of capital-, solvency-, margin-, payoff-, fee-, conservation-, and state-fold logic inside the pure `#![no_std]` `rust/exact` kernel refined in Lean 4. Keep certified surplus ($\Gamma$) and calibrated credal edge ($K$, never shrinking $\Gamma$) strictly separate, and keep private cash balances / authorization bounds strictly causally isolated from predictive world heads in $Z^*$.
-- **Physical-floor speed & zero head-of-line blocking:** Treat latency as core edge. Hold compiled hot paths to nanosecond-to-microsecond budgets with strict isolation from slow paths (corpus ingestion, neural inference, global solves, archival), price arriving text and new listings at tick zero, and drive external propagation toward matching-engine proximity.
-- **Continuation value & observer-free plans:** Every act (take, two-sided quote, early exit, impact-aware slice, RFQ, hedge, treasury transfer, idle-yield routing, funded VoI read, proof, or training run) competes under one exact joint-portfolio compound log-growth objective. The destination is invariant to today's balance or venue count; measure both floor and full-universe upper bound on real data and focus effort where it closes the most gap per unit time.
+No defect is fixed, invariant preserved, or commit ready until verified **after the final edit** (any edit invalidates prior passes):
 
-## Execution & Delegation Discipline
+1. **Positive and adversarial controls on real data:** Every built invariant has executable positive and adversarial tests/controls (verified against raw live/recorded venue data by exact equality where applicable, zero hollow mocks).
+2. **Single full `xtask gate`:** Zero-warning release Clippy, workspace tests, `aarch64-unknown-none`, crate-graph isolation, Charon+Aeneas parity, `lake build` + `Audit.lean` (`0 sorryAx`, standard axioms only), and live-vs-replay equivalence exit `0` after the final edit (do not waste time running duplicate back-to-back full gates).
+3. **Direct, raw-evidence reporting:** Report exact post-final-edit commands, exit codes, key measured numbers (explicitly surfacing any anomaly or open caveat spotted with a discriminating eye), and exact git diff summary. Never check `[x]` in `docs/ROADMAP.md` until full locked outcomes pass empirical verification and context-aware external review.
 
-- **Direct active ownership:** Reason from first principles before touching code. Report in plain, direct active voice grounded strictly in what you proved, measured on real data, or shipped.
-- **Unhobbled execution:** Choose tools, verification depth, and parallelism by actual risk and evidence — skip ceremony that adds cost without epistemic signal.
-- **Scope-reduction delegation:** Spawn a subagent only for genuine parallelism or fresh-context verification. State its exact delegated scope, read/write boundary, return schema, and your retained parent work so scopes stay disjoint and well-founded.
-- **Lossless context continuity:** Treat `<CONTEXT_SUMMARY>` as a lossy hint, never ground truth. On any post-compaction resume or drift, invoke the `post-compaction-reground` skill to restore verbatim user directives, pointer-backed DAG summaries, live disk state, and canonical docs before acting. Expand raw historical nodes on demand instead of flooding active context.
+## 5. Canonical References
 
-## Orientation (Where Substance Lives)
-
-Load on demand by task; re-read locked acceptance and live ledger at the start of substantial work and after every compaction:
-
-| Document / Path | Role (Canonical vs. Mutable) |
-|---|---|
-| [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) | **Locked** implementation-agnostic outcomes (Meta-Law, Foundation `0/A`, `B1`–`F2`). Never edit without Owen's lock turn. |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | **Mutable** engineering mechanisms, active blockers, and execution status toward `ACCEPTANCE.md`. |
-| [`docs/NORTH_STAR_AND_REALITY.md`](docs/NORTH_STAR_AND_REALITY.md) | Full intended mechanism, attained vs. available live ledger, and workspace inventory. Keep current. |
-| [`docs/SYSTEM_ONE.md`](docs/SYSTEM_ONE.md) | Native zero-decode governing-artifact compiler, permutation-equivariant partitions, and provenance-stratified credal hypergraph. |
-| [`docs/ONTOLOGY_SPEC.md`](docs/ONTOLOGY_SPEC.md) | Canonical world ontology and orthogonal coordinate schema. |
-| [`docs/mathematics.md`](docs/mathematics.md) | Mathematical derivations for $Z^*$, exact certification, path-wise solvency, and joint-portfolio growth. |
-| [`lean/S1/CanonicalRealization.lean`](lean/S1/CanonicalRealization.lean) & [`lean/SemArb/`](lean/SemArb/) | In-repo machine-checked Lean 4 meta-law, world specs, and `rust/exact` refinement proofs. |
-| [`../s1-lab/formal/lean/GAP1_CANONICAL_JUDGMENT.md`](../s1-lab/formal/lean/GAP1_CANONICAL_JUDGMENT.md) | Carried upstream `s1-lab` formal provenance for canonical judgment and semantic arbitrage. |
+- `docs/ACCEPTANCE.md` — Locked outcomes (Meta-Law, Foundation `0/A`, `B1`–`F2`; never edit without Owen's explicit lock turn).
+- `docs/ROADMAP.md` & `docs/NORTH_STAR_AND_REALITY.md` — Mutable engineering plan, live ledger, and workspace inventory.
+- `lean/SemArb/` & `lean/S1/` — Machine-checked specs and `rust/exact` refinement proofs.
+- `rust/xtask/src/main.rs` — Mechanical release, crate-graph, and formal gate.
+- `docs/SYSTEM_ONE.md`, `docs/ONTOLOGY_SPEC.md`, `docs/mathematics.md` — Formal definitions consulted on demand.
