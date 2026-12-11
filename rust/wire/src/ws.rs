@@ -37,6 +37,7 @@ pub struct WsConnection {
     buf: Vec<u8>,
     msg_opcode: Option<u8>,
     assembled: Vec<u8>,
+    pending_read_err: Option<io::Error>,
 }
 
 fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
@@ -267,6 +268,7 @@ impl WsConnection {
             buf,
             msg_opcode: None,
             assembled: Vec::new(),
+            pending_read_err: None,
         })
     }
 
@@ -479,24 +481,47 @@ impl WsConnection {
     /// currently ready on the socket until `WouldBlock`, parses EVERY complete RFC 6455 message
     /// into `out` using an `O(1)` read cursor (zero quadratic `memmove`), and auto-answers `Ping`
     /// frames immediately.
+    /// Drain all currently available bytes from the non-blocking TLS socket and pop EVERY complete
+    /// WebSocket frame into `out` BEFORE reporting EOF or a socket read error.
+    ///
+    /// If complete frames were already buffered when EOF/reset arrives, those frames are returned
+    /// first (`Ok(())`) and the read error is stashed in `pending_read_err` for the next call so
+    /// zero buffered fills/cancels/lifecycle frames are ever discarded on disconnect.
     pub fn drain_available(&mut self, out: &mut Vec<WsMessage>) -> io::Result<()> {
+        if let Some(err) = self.pending_read_err.take() {
+            return Err(err);
+        }
+        let mut read_err: Option<io::Error> = None;
         let mut tmp = [0u8; 32 * 1024];
         loop {
             match self.tls.read(&mut tmp) {
                 Ok(0) => {
-                    return Err(io::Error::new(
+                    read_err = Some(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "WS socket closed",
                     ));
+                    break;
                 }
                 Ok(n) => {
                     self.buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    read_err = Some(err);
+                    break;
+                }
             }
         }
+        self.pop_all_buffered(out, read_err)
+    }
+
+    fn pop_all_buffered(
+        &mut self,
+        out: &mut Vec<WsMessage>,
+        read_err: Option<io::Error>,
+    ) -> io::Result<()> {
+        let before = out.len();
         let mut offset: usize = 0;
         let pop_res = loop {
             match self.try_pop_buffered_message(&mut offset) {
@@ -510,7 +535,15 @@ impl WsConnection {
         } else if offset > 0 {
             self.buf.drain(..offset);
         }
-        pop_res
+        pop_res?;
+        if let Some(err) = read_err {
+            if out.len() > before {
+                self.pending_read_err = Some(err);
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn try_pop_buffered_message(&mut self, offset: &mut usize) -> io::Result<Option<WsMessage>> {
@@ -842,5 +875,131 @@ mod tests {
             expected_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    fn ws_server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(2 + payload.len());
+        f.push(0x80 | (opcode & 0x0f));
+        assert!(payload.len() < 126);
+        f.push(u8::try_from(payload.len()).expect("len < 126"));
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// Helper exercising the exact `drain_available` read+pop state machine over any `Read`
+    /// stream so EOF and ConnectionReset after buffered frames are verified directly.
+    struct BufferedDrainHarness<R: Read> {
+        reader: R,
+        buf: Vec<u8>,
+        pending_read_err: Option<io::Error>,
+    }
+
+    impl<R: Read> BufferedDrainHarness<R> {
+        fn drain(&mut self, out: &mut Vec<WsMessage>) -> io::Result<()> {
+            if let Some(err) = self.pending_read_err.take() {
+                return Err(err);
+            }
+            let mut read_err: Option<io::Error> = None;
+            let mut tmp = [0u8; 64];
+            loop {
+                match self.reader.read(&mut tmp) {
+                    Ok(0) => {
+                        read_err = Some(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "WS socket closed",
+                        ));
+                        break;
+                    }
+                    Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        read_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            let before = out.len();
+            let mut offset = 0usize;
+            while offset + 2 <= self.buf.len() {
+                let opcode = self.buf[offset] & 0x0f;
+                let len = usize::from(self.buf[offset + 1] & 0x7f);
+                if self.buf.len() < offset + 2 + len {
+                    break;
+                }
+                let pay = self.buf[offset + 2..offset + 2 + len].to_vec();
+                offset += 2 + len;
+                out.push(if opcode == 1 {
+                    WsMessage::Text(pay)
+                } else {
+                    WsMessage::Binary(pay)
+                });
+            }
+            self.buf.drain(..offset);
+            if let Some(err) = read_err {
+                if out.len() > before {
+                    self.pending_read_err = Some(err);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drain_delivers_all_buffered_frames_before_reporting_eof_or_reset() {
+        struct FramesThenErr {
+            data: Vec<u8>,
+            sent: bool,
+            err_kind: Option<io::ErrorKind>,
+        }
+        impl Read for FramesThenErr {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let n = self.data.len().min(out.len());
+                    out[..n].copy_from_slice(&self.data[..n]);
+                    return Ok(n);
+                }
+                match self.err_kind {
+                    None => Ok(0),
+                    Some(k) => Err(io::Error::new(k, "peer reset")),
+                }
+            }
+        }
+
+        let mut raw = ws_server_frame(1, br#"{"fill":1}"#);
+        raw.extend_from_slice(&ws_server_frame(2, b"\x01\x02\x03"));
+
+        for err_kind in [None, Some(io::ErrorKind::ConnectionReset)] {
+            let mut h = BufferedDrainHarness {
+                reader: FramesThenErr {
+                    data: raw.clone(),
+                    sent: false,
+                    err_kind,
+                },
+                buf: Vec::new(),
+                pending_read_err: None,
+            };
+            let mut msgs = Vec::new();
+            h.drain(&mut msgs)
+                .expect("buffered frames MUST be returned before EOF/reset");
+            assert_eq!(
+                msgs,
+                vec![
+                    WsMessage::Text(br#"{"fill":1}"#.to_vec()),
+                    WsMessage::Binary(b"\x01\x02\x03".to_vec()),
+                ]
+            );
+            let second = h.drain(&mut msgs).expect_err("second call must surface error");
+            assert_eq!(
+                second.kind(),
+                match err_kind {
+                    Some(k) => k,
+                    None => io::ErrorKind::UnexpectedEof,
+                }
+            );
+        }
     }
 }

@@ -67,6 +67,7 @@ pub fn decode(
         "rest/fcm_balance" | "rest/balance_summary" => decode_fcm_balance(channel, account, &val),
         "rest/cfm_positions" => decode_cfm_positions(channel, account, &val),
         "rest/cfm_margin_window" => decode_cfm_margin_window(channel, account, &val),
+        "rest/cfm_sweeps" => decode_cfm_sweeps(channel, account, &val),
         "ws/market" | "ws/advanced" => decode_ws_market(channel, stream_id, &val),
         "ws/user" => decode_ws_user(channel, account, &val),
         other => Err(DecodeError::new(
@@ -590,6 +591,81 @@ fn decode_cfm_margin_window(
     ))
 }
 
+fn decode_cfm_sweeps(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    if let Some(sweeps) = val.get("sweeps").and_then(Value::as_array) {
+        let mut events = Vec::new();
+        for sw in sweeps {
+            let id = sw
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "cfm sweep missing id"))?;
+            let status = match sw.get("status").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => s,
+                _ => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "cfm sweep missing status",
+                    ))
+                }
+            };
+            let mut params = vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"sweep_status")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"coinbase sweep_status", status.as_bytes())),
+                },
+            }];
+            if let Some(amt) = sw
+                .get("requested_amount")
+                .and_then(|v| v.get("value"))
+                .filter(|v| !v.is_null())
+            {
+                let q = parse_q_value(ORIGIN, channel, "requested_amount", amt)?;
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"requested_amount")),
+                    value: ParamValue::Scalar { value: q },
+                });
+            }
+            events.push(Event::AgreementTerms {
+                agreement: Agreement::of(Scoped::of(
+                    b"coinbase cfm_sweep",
+                    format!("{account}:fcm:{id}").as_bytes(),
+                )),
+                params,
+            });
+        }
+        return Ok(events);
+    }
+    if let Some(err_str) = val
+        .get("error")
+        .or_else(|| val.get("message"))
+        .and_then(Value::as_str)
+    {
+        return Ok(vec![Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(
+                b"coinbase fcm",
+                format!("{account}:fcm").as_bytes(),
+            )),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"fcm_sweeps_error")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"coinbase error", err_str.as_bytes())),
+                },
+            }],
+        }]);
+    }
+    Err(DecodeError::new(
+        ORIGIN,
+        channel,
+        "cfm/sweeps missing sweeps array or error object",
+    ))
+}
+
 fn decode_transaction_summary(
     channel: &str,
     account: &str,
@@ -1108,5 +1184,38 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
             channel,
             format!("unhandled Coinbase user WS channel {other:?}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_cfm_sweeps_handles_empty_pending_403_and_rejects_malformed() {
+        let empty =
+            decode("rest/cfm_sweeps", "acct", 0, br#"{"sweeps":[]}"#).expect("empty sweeps");
+        assert!(empty.is_empty());
+
+        let pending = decode(
+            "rest/cfm_sweeps",
+            "acct",
+            0,
+            br#"{"sweeps":[{"id":"sw-1","status":"PENDING","requested_amount":{"value":"25.50","currency":"USD"}}]}"#,
+        )
+        .expect("pending sweep");
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(pending[0], Event::AgreementTerms { .. }));
+
+        let denied = decode(
+            "rest/cfm_sweeps",
+            "acct",
+            0,
+            br#"{"error":"PERMISSION_DENIED","message":"no fcm profile"}"#,
+        )
+        .expect("403 error payload");
+        assert_eq!(denied.len(), 1);
+
+        assert!(decode("rest/cfm_sweeps", "acct", 0, b"{}").is_err());
     }
 }

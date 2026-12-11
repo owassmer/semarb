@@ -2675,8 +2675,12 @@ fn decode_balance_tag(
     }
 }
 
-/// Decode one IBKR TWS v228 protobuf frame into canonical [`view::Event`]s.
+/// Decode one IBKR TWS v228 protobuf frame or Flex Web Service XML statement into canonical
+/// [`view::Event`]s.
 pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+    if channel == "flex/statement" {
+        return decode_flex_statement(channel, account, payload);
+    }
     match decode_v228(payload)? {
         TwsMessage::AccountSummary {
             account: msg_acct,
@@ -3811,6 +3815,435 @@ fn pb_put_str(out: &mut Vec<u8>, field_num: u32, text: &str) {
     pb_put_bytes(out, field_num, text.as_bytes());
 }
 
+fn xml_unescape_attr(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Extract attributes from one XML start/self-closing tag body (everything between `<TagName` and `>`).
+fn parse_xml_attrs(body: &str) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &body[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if !name.is_empty() && i <= bytes.len() {
+            attrs.insert(name.to_owned(), xml_unescape_attr(&body[val_start..i]));
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    attrs
+}
+
+/// Parse an IBKR Flex `dateTime` (`YYYYMMDD;HHMMSS[ TZ]` or `YYYYMMDD`) into a `UtcInstant`.
+fn parse_flex_datetime(raw: &str) -> Option<UtcInstant> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 8 {
+        return None;
+    }
+    let y = trimmed.get(0..4)?;
+    let mo = trimmed.get(4..6)?;
+    let d = trimmed.get(6..8)?;
+    let (h, mi, s) = if trimmed.as_bytes().get(8) == Some(&b';') && trimmed.len() >= 15 {
+        (trimmed.get(9..11)?, trimmed.get(11..13)?, trimmed.get(13..15)?)
+    } else {
+        ("00", "00", "00")
+    };
+    let rfc = format!("{y}-{mo}-{d}T{h}:{mi}:{s}Z");
+    parse_rfc3339("ibkr", &rfc)
+}
+
+/// Zero-dependency structural XML decoder for IBKR Flex Web Service Activity Statements
+/// (`channel == "flex/statement"`). Emits exact `CashPosting`s, `Fill`s, and a truthful
+/// `HistoryWindow` (`CompleteFromGenesis` strictly when `period == "Inception"`, else
+/// `CompleteTraversal` so bounded YTD/365d statements never fabricate inception coverage).
+fn decode_flex_statement(
+    channel: &str,
+    default_account: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| DecodeError::new(ORIGIN, channel, "flex statement is not valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.as_bytes().first() != Some(&b'<') {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "flex statement does not begin with XML tag",
+        ));
+    }
+
+    let mut events: Vec<Event> = Vec::new();
+    let mut saw_statement = false;
+    let mut cur_account = default_account.to_owned();
+    let mut cur_period = String::new();
+    let mut cur_currencies: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut row_seq: u64 = 0;
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt + 1;
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip comments, XML declarations, closing tags.
+        if bytes[i] == b'!' || bytes[i] == b'?' || bytes[i] == b'/' {
+            if let Some(rel_gt) = bytes[i..].iter().position(|&b| b == b'>') {
+                i += rel_gt + 1;
+                continue;
+            }
+            break;
+        }
+        // Find end of tag (respecting quoted attribute values).
+        let tag_start = i;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match in_quote {
+                Some(q) if b == q => in_quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => in_quote = Some(b),
+                None if b == b'>' => break,
+                None => {}
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(DecodeError::new(ORIGIN, channel, "unterminated XML tag"));
+        }
+        let tag_slice = &trimmed[tag_start..i];
+        i += 1;
+
+        let name_end = match tag_slice
+            .as_bytes()
+            .iter()
+            .position(|&b| b.is_ascii_whitespace() || b == b'/')
+        {
+            Some(pos) => pos,
+            None => tag_slice.len(),
+        };
+        let tag_name = &tag_slice[..name_end];
+        let attr_body = &tag_slice[name_end..];
+
+        match tag_name {
+            "Status" => {
+                // Structural check of `<Status>Fail</Status>` / `<Status>Warn</Status>` body.
+                if let Some(rel_end) = bytes[i..].iter().position(|&b| b == b'<') {
+                    let status_val = trimmed[i..i + rel_end].trim();
+                    if status_val == "Fail" || status_val == "Warn" {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            format!("IBKR Flex statement response reported {status_val} status"),
+                        ));
+                    }
+                }
+            }
+            "FlexStatement" => {
+                saw_statement = true;
+                let attrs = parse_xml_attrs(attr_body);
+                if let Some(acct) = attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    cur_account = acct.clone();
+                }
+                cur_period = match attrs.get("period") {
+                    Some(p) => p.clone(),
+                    None => String::new(),
+                };
+                cur_currencies.clear();
+            }
+            "AccountInformation" => {
+                let attrs = parse_xml_attrs(attr_body);
+                if let Some(ccy) = attrs.get("currency").filter(|s| !s.is_empty()) {
+                    cur_currencies.insert(ccy.clone());
+                }
+            }
+            "CashTransaction" => {
+                row_seq += 1;
+                let attrs = parse_xml_attrs(attr_body);
+                if attrs
+                    .get("levelOfDetail")
+                    .is_some_and(|l| !l.is_empty() && l != "DETAIL")
+                {
+                    continue;
+                }
+                let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    Some(a) => a.as_str(),
+                    None => &cur_account,
+                };
+                let ccy = attrs
+                    .get("currency")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "CashTransaction missing currency")
+                    })?;
+                let amt_str = attrs
+                    .get("amount")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "CashTransaction missing amount")
+                    })?;
+                let amount = parse_q_str(ORIGIN, channel, "amount", amt_str)?;
+                let tx_id = attrs
+                    .get("transactionID")
+                    .or_else(|| attrs.get("actionID"))
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str);
+                let dt_tag = match attrs.get("dateTime") {
+                    Some(d) => d.as_str(),
+                    None => "",
+                };
+                let posting_id = match tx_id {
+                    Some(id) => format!("flex:cash:{id}"),
+                    None => format!("flex:cash:{dt_tag}:{amt_str}:{row_seq}"),
+                };
+                let kind = match attrs.get("type").filter(|s| !s.is_empty()) {
+                    Some(t) => t.clone(),
+                    None => "cash_transaction".to_owned(),
+                };
+                let effective_at = attrs
+                    .get("dateTime")
+                    .or_else(|| attrs.get("settleDate"))
+                    .or_else(|| attrs.get("reportDate"))
+                    .and_then(|s| parse_flex_datetime(s));
+                cur_currencies.insert(ccy.to_owned());
+                events.push(Event::CashPosting {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    posting_id,
+                    amount,
+                    kind,
+                    effective_at,
+                });
+            }
+            "Trade" => {
+                row_seq += 1;
+                let attrs = parse_xml_attrs(attr_body);
+                if attrs
+                    .get("levelOfDetail")
+                    .is_some_and(|l| !l.is_empty() && l != "EXECUTION")
+                {
+                    continue;
+                }
+                let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    Some(a) => a.as_str(),
+                    None => &cur_account,
+                };
+                let ccy = attrs
+                    .get("currency")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "Trade missing currency"))?;
+                let comm_ccy = match attrs.get("ibCommissionCurrency").filter(|s| !s.is_empty()) {
+                    Some(c) => c.as_str(),
+                    None => ccy,
+                };
+                let tx_id = attrs
+                    .get("tradeID")
+                    .or_else(|| attrs.get("transactionID"))
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str);
+                let id_stem = match tx_id {
+                    Some(id) => id.to_owned(),
+                    None => format!("row-{row_seq}"),
+                };
+                let effective_at = attrs
+                    .get("dateTime")
+                    .or_else(|| attrs.get("tradeDate"))
+                    .and_then(|s| parse_flex_datetime(s));
+                cur_currencies.insert(ccy.to_owned());
+                cur_currencies.insert(comm_ccy.to_owned());
+                if ccy == comm_ccy {
+                    if let Some(nc) = attrs.get("netCash").filter(|s| !s.is_empty()) {
+                        let amount = parse_q_str(ORIGIN, channel, "netCash", nc)?;
+                        events.push(Event::CashPosting {
+                            origin: ORIGIN.to_owned(),
+                            account: acct.to_owned(),
+                            asset: asset(ccy),
+                            posting_id: format!("flex:trade:{id_stem}"),
+                            amount,
+                            kind: "trade_net_cash".to_owned(),
+                            effective_at,
+                        });
+                    }
+                } else {
+                    if let Some(pr) = attrs.get("proceeds").filter(|s| !s.is_empty()) {
+                        let amount = parse_q_str(ORIGIN, channel, "proceeds", pr)?;
+                        events.push(Event::CashPosting {
+                            origin: ORIGIN.to_owned(),
+                            account: acct.to_owned(),
+                            asset: asset(ccy),
+                            posting_id: format!("flex:trade_proceeds:{id_stem}"),
+                            amount,
+                            kind: "trade_proceeds".to_owned(),
+                            effective_at: effective_at.clone(),
+                        });
+                    }
+                    if let Some(cm) = attrs.get("ibCommission").filter(|s| !s.is_empty()) {
+                        let amount = parse_q_str(ORIGIN, channel, "ibCommission", cm)?;
+                        if !amount.is_zero() {
+                            events.push(Event::CashPosting {
+                                origin: ORIGIN.to_owned(),
+                                account: acct.to_owned(),
+                                asset: asset(comm_ccy),
+                                posting_id: format!("flex:trade_comm:{id_stem}"),
+                                amount,
+                                kind: "trade_commission".to_owned(),
+                                effective_at,
+                            });
+                        }
+                    }
+                }
+            }
+            "Transfer" => {
+                row_seq += 1;
+                let attrs = parse_xml_attrs(attr_body);
+                let Some(cash_str) = attrs.get("cashTransfer").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let amount = parse_q_str(ORIGIN, channel, "cashTransfer", cash_str)?;
+                if amount.is_zero() {
+                    continue;
+                }
+                let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    Some(a) => a.as_str(),
+                    None => &cur_account,
+                };
+                let ccy = attrs
+                    .get("currency")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "Transfer missing currency"))?;
+                let tx_id = attrs
+                    .get("transactionID")
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str);
+                let posting_id = match tx_id {
+                    Some(id) => format!("flex:transfer:{id}"),
+                    None => format!("flex:transfer:row-{row_seq}"),
+                };
+                cur_currencies.insert(ccy.to_owned());
+                events.push(Event::CashPosting {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    posting_id,
+                    amount,
+                    kind: "transfer".to_owned(),
+                    effective_at: attrs
+                        .get("dateTime")
+                        .or_else(|| attrs.get("date"))
+                        .and_then(|s| parse_flex_datetime(s)),
+                });
+            }
+            "InterestAccrual" => {
+                row_seq += 1;
+                let attrs = parse_xml_attrs(attr_body);
+                let Some(int_str) = attrs
+                    .get("interestAccrued")
+                    .or_else(|| attrs.get("totalInterest"))
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let amount = parse_q_str(ORIGIN, channel, "interestAccrued", int_str)?;
+                if amount.is_zero() {
+                    continue;
+                }
+                let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    Some(a) => a.as_str(),
+                    None => &cur_account,
+                };
+                let ccy = attrs
+                    .get("currency")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "InterestAccrual missing currency")
+                    })?;
+                cur_currencies.insert(ccy.to_owned());
+                events.push(Event::CashPosting {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    posting_id: format!("flex:interest:{row_seq}"),
+                    amount,
+                    kind: "interest_accrual".to_owned(),
+                    effective_at: attrs.get("toDate").and_then(|s| parse_flex_datetime(s)),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_statement {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "IBKR Flex XML missing FlexStatement element",
+        ));
+    }
+
+    if cur_currencies.is_empty() {
+        cur_currencies.insert("USD".to_owned());
+    }
+    let window = if cur_period.eq_ignore_ascii_case("Inception") {
+        view::ReconciliationWindow::CompleteFromGenesis
+    } else {
+        view::ReconciliationWindow::CompleteTraversal
+    };
+    for ccy in cur_currencies {
+        events.push(Event::HistoryWindow {
+            origin: ORIGIN.to_owned(),
+            account: cur_account.clone(),
+            asset: asset(&ccy),
+            stream: "flex/statement".to_owned(),
+            required_streams: vec!["flex/statement".to_owned()],
+            window: window.clone(),
+        });
+    }
+    Ok(events)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4075,5 +4508,90 @@ mod tests {
             decode_sent_v228(&cwire).expect("decode CancelOrder"),
             cancel
         );
+    }
+
+    #[test]
+    fn decode_flex_statement_reproduces_live_ibkr_59_usd_and_rejects_fail_xml() {
+        let live_shaped = br#"<FlexQueryResponse queryName="SemArbInception" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate" whenGenerated="20261211;174402">
+<Trades />
+<CashTransactions>
+<CashTransaction currency="USD" amount="10" type="Deposits/Withdrawals" description="ADJUSTMENT: PROMOTION" dateTime="20261204;230919" transactionID="44698300649" />
+<CashTransaction currency="USD" amount="49" type="Deposits/Withdrawals" description="CASH RECEIPTS / ELECTRONIC FUND TRANSFERS" dateTime="20261204;232056" transactionID="44700162376" />
+</CashTransactions>
+<InterestAccruals />
+<Transfers />
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>"#;
+        let evs = decode("flex/statement", "", live_shaped).expect("decode flex xml");
+        let mut sum = Q::zero();
+        let mut saw_traversal_window = false;
+        for ev in &evs {
+            match ev {
+                Event::CashPosting {
+                    account,
+                    amount,
+                    posting_id,
+                    ..
+                } => {
+                    assert_eq!(account, "U30490765");
+                    assert!(
+                        posting_id == "flex:cash:44698300649"
+                            || posting_id == "flex:cash:44700162376"
+                    );
+                    sum = sum.add(amount);
+                }
+                Event::HistoryWindow {
+                    account, window, ..
+                } => {
+                    assert_eq!(account, "U30490765");
+                    // YearToDate MUST NOT fabricate CompleteFromGenesis!
+                    assert!(matches!(
+                        window,
+                        view::ReconciliationWindow::CompleteTraversal
+                    ));
+                    saw_traversal_window = true;
+                }
+                Event::ListingDeclared { .. }
+                | Event::AgreementTerms { .. }
+                | Event::VenueTermDeclared(_)
+                | Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::Determination { .. }
+                | Event::SettlementFinalized { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::LifecycleSignal { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::Fill { .. }
+                | Event::OrderState { .. }
+                | Event::SourceServed { .. }
+                | Event::SourceUnavailable { .. }
+                | Event::Maintenance { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. }
+                | Event::ForecastIssued { .. } => {}
+            }
+        }
+        assert!(sum == Q::from_u64(59));
+        assert!(saw_traversal_window);
+
+        // Adversarial controls: Fail status and non-Flex XML MUST fail closed!
+        assert!(decode(
+            "flex/statement",
+            "",
+            b"<FlexStatementResponse><Status>Fail</Status><ErrorCode>1012</ErrorCode></FlexStatementResponse>"
+        )
+        .is_err());
+        assert!(decode("flex/statement", "", b"<OtherXml />").is_err());
     }
 }

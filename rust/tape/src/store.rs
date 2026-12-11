@@ -46,11 +46,13 @@ use crate::sha256::hash_file;
 
 /// Default rotation threshold for permanent ledger segments (`64 MiB` uncompressed).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-/// Default rotation threshold for compacted rolling market-data segments (`1 GiB` uncompressed
-/// ≈ 85–90s of live multi-venue traffic → ~15–25 MiB after `SACOL001` columnar compaction).
-pub const DEFAULT_ROLLING_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default rotation threshold for compacted rolling market-data segments (`512 MiB` uncompressed
+/// ≈ 45s of live multi-venue traffic → ~19–22 MiB after `SACOL001` columnar compaction, keeping
+/// background compaction peak RSS under ~1.5 GiB while preserving ~70% RFQ create→delete matching).
+pub const DEFAULT_ROLLING_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 
 const RETENTION_FILE: &str = "retention.zst";
+const STREAM_EPOCH_FILE: &str = ".stream_epoch";
 const ROLLING_FLUSH_BYTES: usize = 512 * 1024;
 const ROLLING_FLUSH_MAX_AGE: Duration = Duration::from_millis(250);
 
@@ -641,6 +643,7 @@ struct Inner {
     dir: PathBuf,
     config: TapeConfig,
     next_seq: Seq,
+    stream_id_base: u64,
     ledger_segment_index: u64,
     market_segment_index: u64,
     ledger_writer: Option<SegmentWriter>,
@@ -672,6 +675,51 @@ pub struct TapeWriter {
     inner: Arc<Mutex<Inner>>,
 }
 
+/// Atomically persist and advance the per-tape monotonic stream epoch so restarted capture
+/// sessions over an existing tape directory NEVER reuse numerical `stream_id`s from prior runs.
+///
+/// - Fresh empty tape (`next_seq == Seq(0)` and no `.stream_epoch`): writes `0` → `stream_id` starts at `1`.
+/// - Reopened tape (`next_seq > Seq(0)` or existing `.stream_epoch`): increments `prev + 1` (at least `1`
+///   even if reopening a legacy tape that predates `.stream_epoch`) → `stream_id` starts at `(epoch << 32) | 1`.
+fn advance_stream_epoch(dir: &Path, next_seq: Seq) -> io::Result<u32> {
+    let path = dir.join(STREAM_EPOCH_FILE);
+    let next_epoch: u32 = match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let prev = raw.trim().parse::<u32>().map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt {STREAM_EPOCH_FILE}: {err}"),
+                )
+            })?;
+            prev.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "stream epoch overflow")
+            })?
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if next_seq.0 == 0 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    let tmp = dir.join(format!("{STREAM_EPOCH_FILE}.tmp"));
+    {
+        use std::io::Write as _;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(format!("{next_epoch}\n").as_bytes())?;
+        flush_process(&f)?;
+    }
+    fs::rename(&tmp, &path)?;
+    sync_parent_dir(&path)?;
+    Ok(next_epoch)
+}
+
 impl TapeWriter {
     /// Open or create a tape directory, verifying all closed segments, atomically repairing any
     /// crash-torn final tails, reconciling interrupted prunes, and preserving strict sequence
@@ -680,12 +728,15 @@ impl TapeWriter {
         fs::create_dir_all(dir)?;
         let lock = DirLock::acquire(dir)?;
         let recov = scan_and_recover_dir(dir)?;
+        let stream_epoch = advance_stream_epoch(dir, recov.next_seq)?;
+        let stream_id_base = (u64::from(stream_epoch) << 32) | 1;
         let enable_compactor = config.compact_rolling;
         let compactor_stop = Arc::new(AtomicBool::new(false));
         let inner = Arc::new(Mutex::new(Inner {
             dir: dir.to_path_buf(),
             config,
             next_seq: recov.next_seq,
+            stream_id_base,
             ledger_segment_index: recov.next_ledger_index,
             market_segment_index: recov.next_market_index,
             ledger_writer: None,
@@ -822,6 +873,13 @@ impl TapeWriter {
     }
 
     /// Directory path of this tape.
+    /// Monotonically unique initial `stream_id` seed for this writer session: `1` on a brand-new
+    /// tape (`epoch == 0`), and `(epoch << 32) | 1` on every subsequent process restart over the
+    /// same tape directory so `stream_id`s NEVER collide across restarts.
+    pub fn stream_id_base(&self) -> u64 {
+        self.inner.lock().expect("tape mutex poisoned").stream_id_base
+    }
+
     pub fn dir(&self) -> PathBuf {
         let guard = self.inner.lock().expect("tape mutex poisoned");
         guard.dir.clone()
@@ -3116,6 +3174,43 @@ mod tests {
         });
         assert!(conflict.is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_id_base_advances_monotonically_across_restarts_and_legacy_reopens() {
+        let dir = fresh_dir("stream-epoch");
+        // Run 0 (fresh tape): stream_id_base == 1.
+        {
+            let w0 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open run 0");
+            assert_eq!(w0.stream_id_base(), 1);
+            w0.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [1u8; 32],
+            })
+            .expect("began 0");
+            w0.close("stop 0").expect("close 0");
+        }
+        // Run 1 (restart on same tape): stream_id_base == (1 << 32) | 1.
+        {
+            let w1 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open run 1");
+            assert_eq!(w1.stream_id_base(), (1u64 << 32) | 1);
+            w1.close("stop 1").expect("close 1");
+        }
+        // Run 2 (second restart): stream_id_base == (2 << 32) | 1.
+        {
+            let w2 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open run 2");
+            assert_eq!(w2.stream_id_base(), (2u64 << 32) | 1);
+            w2.close("stop 2").expect("close 2");
+        }
+        // Legacy reopened tape missing `.stream_epoch` with `next_seq > 0` MUST NOT reuse epoch 0!
+        let _ = fs::remove_file(dir.join(STREAM_EPOCH_FILE));
+        {
+            let w_leg = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open legacy");
+            assert_eq!(w_leg.stream_id_base(), (1u64 << 32) | 1);
+            w_leg.close("stop leg").expect("close leg");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

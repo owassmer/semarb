@@ -132,6 +132,8 @@ fn gunzip_strict(resp: Response) -> Result<(u16, Vec<u8>), String> {
 pub struct SymbolBus {
     symbols: RwLock<Vec<String>>,
     index: RwLock<BTreeSet<String>>,
+    sources: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    live_declared: Mutex<BTreeSet<String>>,
     version: AtomicU64,
     wakes: Mutex<Vec<WakeHandle>>,
 }
@@ -147,6 +149,8 @@ impl SymbolBus {
         Self {
             symbols: RwLock::new(Vec::new()),
             index: RwLock::new(BTreeSet::new()),
+            sources: Mutex::new(BTreeMap::new()),
+            live_declared: Mutex::new(BTreeSet::new()),
             version: AtomicU64::new(0),
             wakes: Mutex::new(Vec::new()),
         }
@@ -202,17 +206,36 @@ impl SymbolBus {
         }
     }
 
-    /// Atomically reconcile the active symbol list after an unbroken full walk to EOF, preserving
-    /// stable slot indices for surviving symbols and pruning only genuinely delisted/closed ones.
-    pub fn publish_complete(&self, complete: &[String]) {
-        if complete.is_empty() {
+    /// Atomically reconcile one named REST discovery source (e.g., `rest/events_open` vs
+    /// `rest/events_unopened`) after an unbroken walk to EOF. The active symbol list is the exact
+    /// union across ALL declared REST sources plus any live WS-announced symbols, preserving
+    /// stable slot indices for surviving symbols and pruning only symbols absent everywhere.
+    pub fn publish_source_complete(&self, source_key: &str, complete: &[String]) {
+        let mut union: BTreeSet<String> = BTreeSet::new();
+        let src_set: BTreeSet<String> = complete
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        if let Ok(mut sources) = self.sources.lock() {
+            sources.insert(source_key.to_owned(), src_set);
+            for s in sources.values() {
+                union.extend(s.iter().cloned());
+            }
+        }
+        if let Ok(mut live) = self.live_declared.lock() {
+            // Once a REST source adopts a live-declared symbol, retire it from `live_declared` so
+            // its lifecycle is governed by REST reconciliation without unbounded set growth.
+            live.retain(|sym| !union.contains(sym));
+            union.extend(live.iter().cloned());
+        }
+        if union.is_empty() {
             return;
         }
-        let complete_set: BTreeSet<&str> = complete.iter().map(String::as_str).collect();
         let mut changed = false;
         if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
             let old_len = syms.len();
-            syms.retain(|s| complete_set.contains(s.as_str()));
+            syms.retain(|s| union.contains(s.as_str()));
             if syms.len() != old_len {
                 idx.clear();
                 for s in syms.iter() {
@@ -226,11 +249,77 @@ impl SymbolBus {
                     changed = true;
                 }
             }
+            for s in &union {
+                if idx.insert(s.clone()) {
+                    syms.push(s.clone());
+                    changed = true;
+                }
+            }
         }
         if changed {
             self.version.fetch_add(1, Ordering::Release);
             self.wake_all();
         }
+    }
+
+    /// Immediately admit a newly declared/activated symbol arriving on a live WebSocket lifecycle
+    /// stream and wake every dynamic/sharded WS worker in sub-millisecond time.
+    pub fn publish_live_declared(&self, symbol: &str) {
+        if symbol.is_empty() {
+            return;
+        }
+        if let Ok(mut live) = self.live_declared.lock() {
+            live.insert(symbol.to_owned());
+        }
+        let mut changed = false;
+        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
+            if idx.insert(symbol.to_owned()) {
+                syms.push(symbol.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.version.fetch_add(1, Ordering::Release);
+            self.wake_all();
+        }
+    }
+
+    /// Retire a closed/finalized symbol from `live_declared` (if no active REST source holds it).
+    pub fn retire_live_declared(&self, symbol: &str) {
+        if symbol.is_empty() {
+            return;
+        }
+        let removed_live = match self.live_declared.lock() {
+            Ok(mut live) => live.remove(symbol),
+            Err(_) => false,
+        };
+        if !removed_live {
+            return;
+        }
+        let held_by_rest = match self.sources.lock() {
+            Ok(sources) => sources.values().any(|s| s.contains(symbol)),
+            Err(_) => false,
+        };
+        if held_by_rest {
+            return;
+        }
+        let mut changed = false;
+        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
+            if idx.remove(symbol) {
+                syms.retain(|s| s != symbol);
+                changed = true;
+            }
+        }
+        if changed {
+            self.version.fetch_add(1, Ordering::Release);
+            self.wake_all();
+        }
+    }
+
+    /// Atomically reconcile the active symbol list after an unbroken full walk to EOF, preserving
+    /// stable slot indices for surviving symbols and pruning only genuinely delisted/closed ones.
+    pub fn publish_complete(&self, complete: &[String]) {
+        self.publish_source_complete("default", complete);
     }
 
     /// Copy only the subset of symbols owned by `assignment` into a `BTreeSet`.
@@ -1046,16 +1135,12 @@ pub fn run_rest_manifest_poller(
     }
     let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
     let mut wallet_genesis_done: BTreeSet<String> = BTreeSet::new();
+    let mut fetched_historical_tickers: BTreeSet<String> = BTreeSet::new();
     let mut page_dedup = SemanticPageDedup::new();
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut cycle: u64 = 0;
 
     while !stop.is_stopped() {
-        let mut cycle_symbols: Vec<String> = Vec::new();
-        let mut cycle_seen_symbols: BTreeSet<String> = BTreeSet::new();
-        let mut extracted_any_symbols = false;
-        let mut all_symbol_walks_complete = true;
-
         for (ep_idx, ep) in manifest.rest_endpoints.iter().enumerate() {
             if stop.is_stopped() {
                 return;
@@ -1083,9 +1168,15 @@ pub fn run_rest_manifest_poller(
                 origin.clone()
             };
 
-            if ep.extract_symbols.is_some() {
-                extracted_any_symbols = true;
-            }
+            let mut ep_symbols: Vec<String> = Vec::new();
+            let mut ep_seen_symbols: BTreeSet<String> = BTreeSet::new();
+            let mut ep_walk_completed = false;
+            let mut ep_historical_tickers: Vec<String> = Vec::new();
+            let collect_hist_tickers = origin == "kalshi"
+                && matches!(
+                    ep.channel.as_str(),
+                    "rest/historical_fills" | "rest/historical_positions"
+                );
 
             let mut handle_page = |body: &[u8], val: &Value, page_num: usize| {
                 if ep.extract_governing_urls {
@@ -1100,17 +1191,35 @@ pub fn run_rest_manifest_poller(
                     );
                 }
                 if let Some(ref sym_spec) = ep.extract_symbols {
-                    let prev_len = cycle_symbols.len();
+                    let prev_len = ep_symbols.len();
                     extract_symbols_from_page(
                         sym_spec,
                         val,
-                        &mut cycle_symbols,
-                        &mut cycle_seen_symbols,
+                        &mut ep_symbols,
+                        &mut ep_seen_symbols,
                     );
-                    if cycle_symbols.len() > prev_len
-                        && ((page_num == 1 && symbol_bus.is_empty()) || page_num % 10 == 0)
+                    if ep_symbols.len() > prev_len
+                        && (page_num == 1 || page_num % 10 == 0)
                     {
-                        symbol_bus.publish_merge(&cycle_symbols);
+                        symbol_bus.publish_merge(&ep_symbols);
+                    }
+                }
+                if collect_hist_tickers {
+                    for arr_key in ["fills", "market_positions", "positions"] {
+                        if let Some(arr) = val.get(arr_key).and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(t) = item
+                                    .get("ticker")
+                                    .or_else(|| item.get("market_ticker"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !fetched_historical_tickers.contains(t) {
+                                        ep_historical_tickers.push(t.to_owned());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if ep.extract_wallet_uuids {
@@ -1140,17 +1249,11 @@ pub fn run_rest_manifest_poller(
                     let Ok(hdrs) =
                         sign_headers(&creds, &origin, "GET", host, &ep.path, ep.require_auth)
                     else {
-                        if ep.extract_symbols.is_some() {
-                            all_symbol_walks_complete = false;
-                        }
                         continue;
                     };
                     let Ok(resp) = pool.get(
                         &rate_key, priority, &governor, host, 443, &ep.path, &hdrs, &trust, &stop,
                     ) else {
-                        if ep.extract_symbols.is_some() {
-                            all_symbol_walks_complete = false;
-                        }
                         continue;
                     };
                     let status = resp.status;
@@ -1162,9 +1265,6 @@ pub fn run_rest_manifest_poller(
                             status,
                             &ep.path,
                         );
-                        if ep.extract_symbols.is_some() {
-                            all_symbol_walks_complete = false;
-                        }
                         continue;
                     }
                     let Ok((_, body)) = gunzip_strict(resp) else {
@@ -1172,6 +1272,7 @@ pub fn run_rest_manifest_poller(
                     };
                     if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                         handle_page(&body, &val, 1);
+                        ep_walk_completed = true;
                     }
                     let pk = format!("{ep_idx}:single");
                     if page_dedup.should_record_page(
@@ -1344,9 +1445,7 @@ pub fn run_rest_manifest_poller(
                             _ => break,
                         }
                     }
-                    if ep.extract_symbols.is_some() && !walk_completed_cleanly {
-                        all_symbol_walks_complete = false;
-                    }
+                    ep_walk_completed = walk_completed_cleanly;
                 }
                 PaginationSpec::Offset {
                     limit,
@@ -1435,9 +1534,7 @@ pub fn run_rest_manifest_poller(
                         };
                         offset = next_off;
                     }
-                    if ep.extract_symbols.is_some() && !walk_completed_cleanly {
-                        all_symbol_walks_complete = false;
-                    }
+                    ep_walk_completed = walk_completed_cleanly;
                 }
                 PaginationSpec::PageToken {
                     token_param,
@@ -1656,13 +1753,64 @@ pub fn run_rest_manifest_poller(
                     }
                 }
             }
-        }
 
-        if extracted_any_symbols && !cycle_symbols.is_empty() {
-            if all_symbol_walks_complete {
-                symbol_bus.publish_complete(&cycle_symbols);
-            } else {
-                symbol_bus.publish_merge(&cycle_symbols);
+            if ep.extract_symbols.is_some() {
+                if ep_walk_completed {
+                    symbol_bus.publish_source_complete(&ep.channel, &ep_symbols);
+                } else if !ep_symbols.is_empty() {
+                    symbol_bus.publish_merge(&ep_symbols);
+                }
+            }
+
+            // Close pre-cutoff historical market settlement results (`B2` Kalshi inception):
+            // batch-fetch `/trade-api/v2/historical/markets?tickers=...` for every newly seen
+            // pre-cutoff ticker from `rest/historical_fills` / `rest/historical_positions`.
+            if !ep_historical_tickers.is_empty() {
+                let mut novel: Vec<String> = Vec::new();
+                for t in ep_historical_tickers {
+                    if fetched_historical_tickers.insert(t.clone()) {
+                        novel.push(t);
+                    }
+                }
+                for chunk in novel.chunks(50) {
+                    if stop.is_stopped() {
+                        return;
+                    }
+                    let csv = chunk.join(",");
+                    let path = format!(
+                        "/trade-api/v2/historical/markets?tickers={}",
+                        percent_encode_query(&csv)
+                    );
+                    let Ok(hdrs) = sign_headers(&creds, &origin, "GET", host, &path, false) else {
+                        continue;
+                    };
+                    let Ok(resp) = pool.get(
+                        &rate_key, priority, &governor, host, 443, &path, &hdrs, &trust, &stop,
+                    ) else {
+                        continue;
+                    };
+                    if resp.status != 200 {
+                        for t in chunk {
+                            fetched_historical_tickers.remove(t);
+                        }
+                        continue;
+                    }
+                    let Ok((_, body)) = gunzip_strict(resp) else {
+                        continue;
+                    };
+                    if !record_http_body(
+                        &writer,
+                        &stop,
+                        stream_id,
+                        &origin,
+                        "rest/historical_markets",
+                        &account,
+                        200,
+                        body,
+                    ) {
+                        return;
+                    }
+                }
             }
         }
 
@@ -2137,6 +2285,85 @@ enum WsFrameAction {
     Stop,
 }
 
+/// Feed newly declared or activated listings directly from live non-rolling WebSocket lifecycle
+/// frames into the origin's [`SymbolBus`] so dynamic/sharded orderbook pools subscribe in
+/// sub-millisecond time instead of waiting for the next full REST catalog walk.
+///
+/// Synthetic ephemeral multi-leg RFQ combo chatter (`multivariate_market_lifecycle`, 100k+/hr
+/// zero-depth RFQ legs) is excluded so orderbook pools stay focused on active orderbook listings.
+fn publish_ws_lifecycle_symbols(
+    origin: &str,
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+    symbol_bus: &SymbolBus,
+) {
+    if payload
+        .windows(31)
+        .any(|w| w == b"\"multivariate_market_lifecycle\"")
+    {
+        return;
+    }
+    let Ok(events) = codec::decode_frame(origin, channel, account, stream_id, payload) else {
+        return;
+    };
+    for ev in &events {
+        match ev {
+            view::Event::ListingDeclared { listing, .. } => {
+                if let Ok(code) = std::str::from_utf8(listing.id().code()) {
+                    symbol_bus.publish_live_declared(code);
+                }
+            }
+            view::Event::LifecycleSignal { target, kind, .. } => {
+                if let Ok(code) = std::str::from_utf8(target.id().code()) {
+                    match kind {
+                        view::LifecycleKind::Created
+                        | view::LifecycleKind::Activated
+                        | view::LifecycleKind::Resumed => {
+                            symbol_bus.publish_live_declared(code);
+                        }
+                        view::LifecycleKind::Closed | view::LifecycleKind::Finalized => {
+                            symbol_bus.retire_live_declared(code);
+                        }
+                        view::LifecycleKind::Halted | view::LifecycleKind::CorporateAction => {}
+                    }
+                }
+            }
+            view::Event::SettlementFinalized { listing } => {
+                if let Ok(code) = std::str::from_utf8(listing.id().code()) {
+                    symbol_bus.retire_live_declared(code);
+                }
+            }
+            view::Event::AgreementTerms { .. }
+            | view::Event::VenueTermDeclared(_)
+            | view::Event::BookSnapshot { .. }
+            | view::Event::BookUpdates { .. }
+            | view::Event::TradePrint { .. }
+            | view::Event::RfqSignal { .. }
+            | view::Event::Determination { .. }
+            | view::Event::StreamTick { .. }
+            | view::Event::OfficialRelease { .. }
+            | view::Event::ClockReading { .. }
+            | view::Event::BalanceAttested { .. }
+            | view::Event::PositionAttested { .. }
+            | view::Event::CashPosting { .. }
+            | view::Event::HistoryWindow { .. }
+            | view::Event::AccountEvidence { .. }
+            | view::Event::PositionEvidence { .. }
+            | view::Event::Fill { .. }
+            | view::Event::OrderState { .. }
+            | view::Event::SourceServed { .. }
+            | view::Event::SourceUnavailable { .. }
+            | view::Event::Maintenance { .. }
+            | view::Event::WordStated { .. }
+            | view::Event::OrderSubmitted { .. }
+            | view::Event::OrderDispatched { .. }
+            | view::Event::ForecastIssued { .. } => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_ws_payload(
     origin: &str,
@@ -2148,6 +2375,7 @@ fn process_ws_payload(
     ob_sid: &mut Option<u64>,
     seen_first_in: &mut bool,
     sink: &AsyncTapeSink,
+    symbol_bus: &SymbolBus,
     governing: &GoverningQueue,
     stop: &StopSignal,
     payload: Vec<u8>,
@@ -2190,16 +2418,19 @@ fn process_ws_payload(
             frame_kind,
             &payload,
         );
-    if !is_rolling && frame_kind == 1 && payload.windows(4).any(|w| w == b"http") {
-        enqueue_governing_from_frame(
-            governing,
-            origin,
-            &spec.channel,
-            account,
-            stream_id,
-            &payload,
-            None,
-        );
+    if !is_rolling && frame_kind == 1 {
+        if payload.windows(4).any(|w| w == b"http") {
+            enqueue_governing_from_frame(
+                governing,
+                origin,
+                &spec.channel,
+                account,
+                stream_id,
+                &payload,
+                None,
+            );
+        }
+        publish_ws_lifecycle_symbols(origin, &spec.channel, account, stream_id, &payload, symbol_bus);
     }
     let storage_class = if is_rolling {
         StorageClass::Rolling
@@ -2453,6 +2684,7 @@ pub fn run_dynamic_ws_pool(
                                         &mut c.ob_sid,
                                         &mut c.seen_first_in,
                                         &sink,
+                                        &symbol_bus,
                                         &governing,
                                         &stop,
                                         payload,
@@ -2474,6 +2706,7 @@ pub fn run_dynamic_ws_pool(
                                         &mut c.ob_sid,
                                         &mut c.seen_first_in,
                                         &sink,
+                                        &symbol_bus,
                                         &governing,
                                         &stop,
                                         payload,
@@ -2657,6 +2890,7 @@ pub fn run_sharded_ws_worker(
                                         &mut conn.ob_sid,
                                         &mut conn.seen_first_in,
                                         &sink,
+                                        &symbol_bus,
                                         &governing,
                                         &stop,
                                         payload,
@@ -2678,6 +2912,7 @@ pub fn run_sharded_ws_worker(
                                         &mut conn.ob_sid,
                                         &mut conn.seen_first_in,
                                         &sink,
+                                        &symbol_bus,
                                         &governing,
                                         &stop,
                                         payload,
@@ -3490,6 +3725,134 @@ pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<AsyncTapeSink>, stop: Stop
     }
 }
 
+fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let xml_bytes = xml.as_bytes();
+    let open_bytes = open.as_bytes();
+    let close_bytes = close.as_bytes();
+    let start = xml_bytes
+        .windows(open_bytes.len())
+        .position(|w| w == open_bytes)?
+        + open_bytes.len();
+    let rel_end = xml_bytes[start..]
+        .windows(close_bytes.len())
+        .position(|w| w == close_bytes)?;
+    let val = xml[start..start + rel_end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+/// Dedicated isolated IBKR Flex Web Service statement poller (`SendRequest` -> `GetStatement`),
+/// recording raw Activity Flex XML statements verbatim onto permanent `ledger_*` as
+/// `channel = "flex/statement"` whenever `IBKR_FLEX_TOKEN` and `IBKR_FLEX_QUERY_ID` are set.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ibkr_flex_worker(
+    origin: String,
+    stream_id: u64,
+    token: String,
+    query_id: String,
+    writer: Arc<AsyncTapeSink>,
+    trust: Arc<TrustStore>,
+    governor: Arc<RateGovernor>,
+    stop: StopSignal,
+) {
+    let mut pool = KeepAlivePool::new();
+    let headers = vec![Header::plain("User-Agent", "SemArb/1.0")];
+    let mut last_sha256: Option<[u8; 32]> = None;
+
+    while !stop.is_stopped() {
+        let send_path = format!(
+            "/AccountManagement/FlexWebService/SendRequest?t={}&q={}&v=3",
+            percent_encode_query(&token),
+            percent_encode_query(&query_id),
+        );
+        if let Ok(resp1) = pool.get(
+            &origin,
+            Priority::HistoryBackfill,
+            &governor,
+            "ndcdyn.interactivebrokers.com",
+            443,
+            &send_path,
+            &headers,
+            &trust,
+            &stop,
+        ) {
+            if resp1.status == 200 {
+                if let Ok((_, body1)) = gunzip_strict(resp1) {
+                    if let Ok(xml1) = std::str::from_utf8(&body1) {
+                        if extract_xml_tag_text(xml1, "Status") == Some("Success") {
+                            if let Some(ref_code) = extract_xml_tag_text(xml1, "ReferenceCode") {
+                                let (get_host, get_base) = match extract_xml_tag_text(xml1, "Url")
+                                    .and_then(|u| u.split_once("://"))
+                                    .filter(|(scheme, _)| *scheme == "https")
+                                    .and_then(|(_, rest)| rest.split_once('/'))
+                                {
+                                    Some((h, p)) => (h.to_owned(), format!("/{p}")),
+                                    None => (
+                                        "ndcdyn.interactivebrokers.com".to_owned(),
+                                        "/AccountManagement/FlexWebService/GetStatement".to_owned(),
+                                    ),
+                                };
+                                // IBKR recommends a brief pause while the statement generates.
+                                stop.sleep_interruptible(Duration::from_secs(2));
+                                if stop.is_stopped() {
+                                    return;
+                                }
+                                let get_path = format!(
+                                    "{get_base}?q={}&t={}&v=3",
+                                    percent_encode_query(ref_code),
+                                    percent_encode_query(&token),
+                                );
+                                if let Ok(resp2) = pool.get(
+                                    &origin,
+                                    Priority::HistoryBackfill,
+                                    &governor,
+                                    &get_host,
+                                    443,
+                                    &get_path,
+                                    &headers,
+                                    &trust,
+                                    &stop,
+                                ) {
+                                    if resp2.status == 200 {
+                                        if let Ok((_, body2)) = gunzip_strict(resp2) {
+                                            if codec::ibkr::decode("flex/statement", "", &body2)
+                                                .is_ok()
+                                            {
+                                                let digest = sha256(&body2);
+                                                if last_sha256 != Some(digest) {
+                                                    if !record_http_body(
+                                                        &writer,
+                                                        &stop,
+                                                        stream_id,
+                                                        &origin,
+                                                        "flex/statement",
+                                                        "",
+                                                        200,
+                                                        body2,
+                                                    ) {
+                                                        return;
+                                                    }
+                                                    last_sha256 = Some(digest);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stop.sleep_interruptible(Duration::from_secs(3600));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{append_query_param, ends_with_bytes, shard_of_symbol, substitute_uuid_template};
@@ -3692,5 +4055,56 @@ mod tests {
             "2:single-b".to_owned(),
             bal2,
         ));
+    }
+
+    #[test]
+    fn symbol_bus_multi_source_union_and_ws_lifecycle_tick_zero_push() {
+        let bus = super::SymbolBus::new();
+        // 1. Pre-open source discovers upcoming 15m contracts BEFORE open.
+        bus.publish_source_complete(
+            "rest/events_unopened",
+            &[
+                "KXBTC15M-26DEC111430-30".to_owned(),
+                "KXETH15M-26DEC111430-30".to_owned(),
+            ],
+        );
+        // 2. Open source completes WITHOUT wiping the pre-open source's tickers!
+        bus.publish_source_complete("rest/events_open", &["KXOPEN-1".to_owned()]);
+        let all = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 100,
+        });
+        assert!(all.contains("KXBTC15M-26DEC111430-30"));
+        assert!(all.contains("KXETH15M-26DEC111430-30"));
+        assert!(all.contains("KXOPEN-1"));
+
+        // 3. Live WS `market_lifecycle_v2` `created` pushes immediately into SymbolBus.
+        let created_frame = br#"{"type":"market_lifecycle_v2","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-LIVE-NEW","event_type":"created","open_ts":1797028800,"close_ts":1797029700}}"#;
+        super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, created_frame, &bus);
+        let after_ws = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 100,
+        });
+        assert!(after_ws.contains("KXBTC15M-LIVE-NEW"));
+
+        // 4. Adversarial control: ephemeral synthetic MVE combo `multivariate_market_lifecycle`
+        //    MUST NOT pollute orderbook SymbolBus!
+        let mve_frame = br#"{"type":"multivariate_market_lifecycle","sid":2,"seq":14,"msg":{"market_ticker":"KXMVECROSSCATEGORY-EPHEMERAL","event_type":"created","open_ts":1797016334}}"#;
+        super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 2, mve_frame, &bus);
+        let after_mve = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 100,
+        });
+        assert!(!after_mve.contains("KXMVECROSSCATEGORY-EPHEMERAL"));
+
+        // 5. Settlement/finalization retires a live-only symbol cleanly.
+        let settled_frame = br#"{"type":"market_lifecycle_v2","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-LIVE-NEW","event_type":"settled"}}"#;
+        super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 1, settled_frame, &bus);
+        let after_settle = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 100,
+        });
+        assert!(!after_settle.contains("KXBTC15M-LIVE-NEW"));
+        assert!(after_settle.contains("KXOPEN-1"));
     }
 }

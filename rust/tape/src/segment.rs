@@ -682,6 +682,7 @@ pub fn compact_segment_to_tmp(
         let _ = fs::remove_file(&tmp_path);
     }
 
+    let orig_count = envs.len();
     let stats = {
         let tmp_file = OpenOptions::new()
             .create_new(true)
@@ -714,10 +715,20 @@ pub fn compact_segment_to_tmp(
         st
     };
 
-    // Mandatory 100% exact field-and-byte round-trip equality check streamed against `envs`
-    // (dropping each verified envelope as we go so compaction never holds 2x decoded Vec<Envelope>
-    // simultaneously in RAM!).
+    // Release the entire `Vec<Envelope>` immediately BEFORE verification; the untouched source
+    // file `path` stays on disk until atomic rename, so we stream-verify disk-to-disk in O(1) RAM!
+    drop(envs);
+
+    // Mandatory 100% exact field-and-byte round-trip equality check streamed lockstep from the
+    // untouched source file `path` against the newly written compacted file `tmp_path`.
     {
+        let mut orig_reader = match SegmentReader::open(path) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
         let mut verify_reader = match SegmentReader::open(&tmp_path) {
             Ok(r) => r,
             Err(err) => {
@@ -725,14 +736,27 @@ pub fn compact_segment_to_tmp(
                 return Err(err);
             }
         };
-        let orig_count = envs.len();
         let mut verified_count = 0usize;
-        for orig in envs {
-            match verify_reader.next_envelope() {
-                Ok(Some(got)) if got == orig => {
+        loop {
+            let orig_opt = match orig_reader.next_envelope() {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
+            let got_opt = match verify_reader.next_envelope() {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
+            match (orig_opt, got_opt) {
+                (Some(orig), Some(got)) if got == orig => {
                     verified_count += 1;
                 }
-                Ok(Some(_)) => {
+                (Some(_), Some(_)) => {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -742,7 +766,7 @@ pub fn compact_segment_to_tmp(
                         ),
                     ));
                 }
-                Ok(None) => {
+                (Some(_), None) => {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -752,27 +776,32 @@ pub fn compact_segment_to_tmp(
                         ),
                     ));
                 }
-                Err(err) => {
+                (None, Some(_)) => {
                     let _ = fs::remove_file(&tmp_path);
-                    return Err(err);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "columnar round-trip trailing records on {} after {verified_count}",
+                            path.display()
+                        ),
+                    ));
                 }
-            }
-        }
-        match verify_reader.next_envelope() {
-            Ok(None) if !verify_reader.has_incomplete_tail() => {}
-            Ok(Some(_)) | Ok(None) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "columnar round-trip trailing records or incomplete tail on {}",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
+                (None, None) => {
+                    if orig_reader.has_incomplete_tail()
+                        || verify_reader.has_incomplete_tail()
+                        || verified_count != orig_count
+                    {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "columnar round-trip count/tail mismatch on {}: orig_count={orig_count} verified={verified_count}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    break;
+                }
             }
         }
     }

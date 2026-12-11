@@ -455,6 +455,20 @@
             "phase_offset": 0
           },
           {
+            "channel": "rest/events_unopened",
+            "path": "/trade-api/v2/events?status=unopened&with_nested_markets=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
+          },
+          {
             "channel": "rest/events_open",
             "path": "/trade-api/v2/events?status=open&with_nested_markets=true",
             "host_kind": "primary",
@@ -476,19 +490,6 @@
             "auth_only": false,
             "priority": "live_discovery",
             "pagination": { "kind": "single" },
-            "every_n_cycles": 10,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/events_unopened",
-            "path": "/trade-api/v2/events?status=unopened&with_nested_markets=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "extract_governing_urls": true,

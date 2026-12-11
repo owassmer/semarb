@@ -434,7 +434,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let (tape_sink, sink_handle) = AsyncTapeSink::spawn(Arc::clone(&writer), stop.clone())?;
-    let stream_alloc = Arc::new(AtomicU64::new(1));
+    let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
     if let Some(sources_dir) = codec::terms::locate_sources_dir() {
@@ -1136,6 +1136,38 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                             &writer,
                             format!("spawn {origin}-session: {err}"),
                         ))
+                    }
+                }
+                if origin == "ibkr" {
+                    if let (Ok(tok), Ok(qid)) = (
+                        std::env::var("IBKR_FLEX_TOKEN"),
+                        std::env::var("IBKR_FLEX_QUERY_ID"),
+                    ) {
+                        if !tok.trim().is_empty() && !qid.trim().is_empty() {
+                            let flex_sid = stream_alloc.fetch_add(1, Ordering::Relaxed);
+                            let orig_flex = origin.clone();
+                            let sink_flex = Arc::clone(&tape_sink);
+                            let trust_flex = Arc::clone(&config.trust);
+                            let gov_flex = Arc::clone(&rate_governor);
+                            let stop_flex = stop.clone();
+                            if let Ok(jh) = thread::Builder::new()
+                                .name("ibkr-flex".to_owned())
+                                .spawn(move || {
+                                    feeds::run_ibkr_flex_worker(
+                                        orig_flex,
+                                        flex_sid,
+                                        tok.trim().to_owned(),
+                                        qid.trim().to_owned(),
+                                        sink_flex,
+                                        trust_flex,
+                                        gov_flex,
+                                        stop_flex,
+                                    )
+                                })
+                            {
+                                handles.push(jh);
+                            }
+                        }
                     }
                 }
             }

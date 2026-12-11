@@ -362,6 +362,18 @@
             "accept_statuses": [403]
           },
           {
+            "channel": "rest/cfm_sweeps",
+            "path": "/api/v3/brokerage/cfm/sweeps",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 5,
+            "phase_offset": 0,
+            "accept_statuses": [403]
+          },
+          {
             "channel": "rest/transaction_summary",
             "path": "/api/v3/brokerage/transaction_summary",
             "host_kind": "primary",
