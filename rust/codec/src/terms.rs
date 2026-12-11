@@ -1746,6 +1746,22 @@ fn parse_feed_manifest(
                                 ),
                             ));
                         }
+                        let attachment_path_prefixes = match r.get("attachment_path_prefixes") {
+                            None | Some(Value::Null) => Vec::new(),
+                            Some(v) => {
+                                let arr = parse_str_array(origin, "attachment_path_prefixes", Some(v))?;
+                                if arr.iter().any(|p| p.as_bytes().first() != Some(&b'/')) {
+                                    return Err(DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        format!(
+                                            "governing_root {name}: attachment_path_prefixes must start with '/'"
+                                        ),
+                                    ));
+                                }
+                                arr
+                            }
+                        };
                         let max_depth = u8::try_from(
                             r.get("max_depth").and_then(Value::as_u64).ok_or_else(|| {
                                 DecodeError::new(
@@ -1766,6 +1782,7 @@ fn parse_feed_manifest(
                             index_url,
                             allowed_hosts,
                             allowed_path_prefixes,
+                            attachment_path_prefixes,
                             max_depth,
                         }
                     }

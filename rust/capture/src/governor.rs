@@ -634,6 +634,7 @@ mod tests {
         assert_eq!(gov.origin_quota("ibkr").map(|q| q.permits_per_sec), Some(40));
         assert_eq!(gov.origin_quota("ludlow").map(|q| q.permits_per_sec), Some(5));
         assert_eq!(gov.origin_quota("cme").map(|q| q.permits_per_sec), Some(1));
+        assert_eq!(gov.origin_quota("cftc").map(|q| q.permits_per_sec), Some(4));
 
         // Live venue limit update overrides sustained rate cleanly while keeping emergency headroom.
         gov.update_live_permits_per_sec("kalshi", 35);
