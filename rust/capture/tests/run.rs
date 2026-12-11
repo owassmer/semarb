@@ -1439,3 +1439,236 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         Err("unsupported_order_origin")
     ));
 }
+
+#[test]
+fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket_pre_write() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = scratch("order-keepalive");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let word_file = dir.join("word.json");
+    fs::write(
+        &word_file,
+        serde_json::to_vec(&json!({
+            "said": "Keep-alive order pool drill",
+            "at": "2026-12-11T03:00:00Z",
+            "given_in": "keepalive-test",
+            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "50.00" },
+            "acting": ["kalshi"]
+        }))
+        .expect("json"),
+    )
+    .expect("write word");
+
+    {
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed tape");
+        let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let kalshi_terms = fs::read(sources_dir.join("kalshi.json")).expect("read kalshi.json");
+        writer
+            .append(Record::Frame {
+                stream_id: 0,
+                origin: "kalshi".to_owned(),
+                channel: "venue/terms".to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: kalshi_terms,
+            })
+            .expect("seed terms");
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/balance".to_owned(),
+                account: "drill-key".to_owned(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: br#"{"balance":10000,"portfolio_value":0}"#.to_vec(),
+            })
+            .expect("seed balance");
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/series".to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: br#"{"series":{"ticker":"S-KA","fee_type":"quadratic","fee_multiplier":1}}"#
+                    .to_vec(),
+            })
+            .expect("seed series");
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/events".to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: br#"{"events":[{"event_ticker":"EV-KA","series_ticker":"S-KA","markets":[{"ticker":"KXKA","event_ticker":"EV-KA","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
+            })
+            .expect("seed market");
+        writer.close("seed").expect("close seed");
+    }
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let server_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server tls"),
+    );
+    let trust = Arc::new(TrustStore::from_der_roots(&[cert.der().to_vec()]).expect("trust"));
+    let mut creds = Credentials::new();
+    creds
+        .add_origin(
+            "kalshi",
+            "drill-key",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .expect("add creds");
+    let creds = Arc::new(creds);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let requests_srv = Arc::clone(&requests);
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_stop_srv = Arc::clone(&server_stop);
+
+    // Keep-alive TLS server:
+    // - Connection #1 serves 2 consecutive requests over ONE persistent TLS connection (`Connection: keep-alive`),
+    //   then cleanly shuts down the socket while idle (simulating a venue idle timeout FIN).
+    // - Connection #2 serves request #3 cleanly after `OrderHttpPool::check_idle_alive()` detects the FIN pre-write!
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).expect("nb");
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while !server_stop_srv.load(Ordering::SeqCst) && Instant::now() < give_up {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let conn_num = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            stream.set_nonblocking(false).expect("blocking");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+            let mut tls = StreamOwned::new(conn, stream);
+            let max_reqs = if conn_num == 1 { 2 } else { 1 };
+            for _ in 0..max_reqs {
+                let Some((_method, _target, body)) = read_request(&mut tls) else {
+                    break;
+                };
+                let req_idx = requests_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let cid = serde_json::from_slice::<serde_json::Value>(&body)
+                    .expect("json body")["client_order_id"]
+                    .as_str()
+                    .expect("cid")
+                    .to_owned();
+                let payload = format!(
+                    r#"{{"order_id":"ex-ka-{req_idx}","client_order_id":"{cid}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = tls.write_all(resp.as_bytes());
+                let _ = tls.flush();
+            }
+            // Send clean TLS close_notify + TCP FIN while idle after serving `max_reqs`.
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+
+    let mut host_overrides = BTreeMap::new();
+    host_overrides.insert("kalshi".to_owned(), format!("localhost:{port}"));
+    let stop_file = dir.join("stop");
+    let cfg = CaptureConfig {
+        directory: dir.clone(),
+        public_origins: Vec::new(),
+        credentials: Arc::clone(&creds),
+        host_overrides,
+        server_overrides: BTreeMap::new(),
+        tws: None,
+        stop_file: Some(stop_file.clone()),
+        disk_floor_bytes: 1024,
+        retain_closed_segments: None,
+        archive_dir: None,
+        word_path: Some(word_file),
+        trust,
+        enable_feeds: false,
+    };
+    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let sock = dir.join(SOCKET_NAME);
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "socket did not bind");
+
+    let submitter = Submitter::new(&dir);
+    let send_order = |cid: &str| {
+        let now = tape::clock::now().monotonic_ns;
+        submitter.send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": cid,
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/events/orders",
+                "worst_debit": "3.00",
+                "worst_loss": "3.00",
+                "deadline_monotonic_ns": now + 5_000_000_000u64,
+                "body": {
+                    "client_order_id": cid,
+                    "ticker": "KXKA",
+                    "side": "bid",
+                    "count": "5.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
+                }
+            }))
+            .expect("json"),
+        )
+    };
+
+    // Orders 1 & 2 MUST share ONE pre-warmed persistent TLS socket (`accepts == 1`, `requests == 2`).
+    assert_eq!(send_order("ka-1").expect("ka-1"), "http 201");
+    assert_eq!(send_order("ka-2").expect("ka-2"), "http 201");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "orders 1 and 2 must reuse one persistent pre-warmed TLS connection"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // Wait briefly so the server's close_notify + FIN arrives on the idle pooled socket, then send
+    // order #3: `check_idle_alive()` MUST replace the socket pre-write so order #3 succeeds cleanly!
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(send_order("ka-3").expect("ka-3"), "http 201");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "stale idle socket must be replaced cleanly pre-write on order 3"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+    fs::write(&stop_file, b"stop").expect("stop file");
+    let _ = runner.join().expect("runner join").expect("clean exit");
+    server_stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    let _ = fs::remove_dir_all(&dir);
+}

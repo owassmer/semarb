@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,7 +51,127 @@ use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
 
 use crate::governor::{Priority, RateGovernor};
-use crate::{StopSignal, TwsConfig};
+use crate::{HandleGuard, StopSignal, TwsConfig};
+
+const ORDER_HTTP_IDLE_MAX: Duration = Duration::from_secs(45);
+
+/// Persistent pre-warmed HTTP/1.1 TLS connection pool exclusively for hot-path order submission
+/// and cancellation (`B3` / `C3`), eliminating cold TCP+TLS handshakes per order while strictly
+/// preventing double-sends on stale sockets.
+struct OrderHttpPool {
+    conns: BTreeMap<(String, u16), (HttpConnection, HandleGuard, Instant)>,
+}
+
+impl OrderHttpPool {
+    fn new() -> Self {
+        Self {
+            conns: BTreeMap::new(),
+        }
+    }
+
+    /// Best-effort pre-warming of persistent TLS order connections for acting HTTP origins at
+    /// boundary startup so even the first order or cancel pays zero handshake latency.
+    fn prewarm(
+        &mut self,
+        view: &View,
+        host_overrides: &BTreeMap<String, String>,
+        trust: &TrustStore,
+        stop: &StopSignal,
+    ) {
+        let Some(word) = view.word() else {
+            return;
+        };
+        let now_utc = utc_from_wall_ns(clock::now().wall_ns);
+        for origin in &word.acting {
+            if stop.is_stopped() {
+                return;
+            }
+            let Some(ep_cfg) = view.order_endpoint_config(origin, &now_utc) else {
+                continue;
+            };
+            if !matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
+                continue;
+            }
+            let resolved = match host_overrides.get(origin) {
+                Some(h) if !h.is_empty() => h.as_str(),
+                _ => ep_cfg.default_host.as_str(),
+            };
+            if resolved.is_empty() {
+                continue;
+            }
+            let (host, port) = split_host_port(resolved, 443);
+            let key = (host.to_owned(), port);
+            if self.conns.contains_key(&key) {
+                continue;
+            }
+            let mut guard = None;
+            if let Ok(conn) = HttpConnection::connect_interruptible(
+                host,
+                port,
+                trust,
+                Duration::from_secs(3),
+                Some(Duration::from_secs(10)),
+                stop.flag(),
+                |sock| {
+                    guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                    Ok(())
+                },
+            ) {
+                if let Some(g) = guard {
+                    self.conns.insert(key, (conn, g, Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// Acquire a live, verified-idle keep-alive connection for `(host, port)`, or establish a
+    /// fresh TLS connection before a single byte of the order is written.
+    fn take_or_connect(
+        &mut self,
+        host: &str,
+        port: u16,
+        trust: &TrustStore,
+        connect_timeout: Duration,
+        stop: &StopSignal,
+    ) -> io::Result<(HttpConnection, HandleGuard)> {
+        let key = (host.to_owned(), port);
+        if let Some((mut conn, guard, last_used)) = self.conns.remove(&key) {
+            if last_used.elapsed() < ORDER_HTTP_IDLE_MAX && conn.check_idle_alive() {
+                return Ok((conn, guard));
+            }
+            drop(guard);
+            drop(conn);
+        }
+        let mut handle_guard = None;
+        let conn = HttpConnection::connect_interruptible(
+            host,
+            port,
+            trust,
+            connect_timeout,
+            Some(Duration::from_secs(10)),
+            stop.flag(),
+            |sock| {
+                handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                Ok(())
+            },
+        )?;
+        let guard = handle_guard.ok_or_else(|| {
+            io::Error::other("missing shutdown handle registration on order HTTP connect")
+        })?;
+        Ok((conn, guard))
+    }
+
+    /// Return a cleanly completed reusable HTTP/1.1 connection to the pool for zero-RTT reuse.
+    fn put_back(&mut self, host: &str, port: u16, conn: HttpConnection, guard: HandleGuard) {
+        if conn.is_reusable() {
+            self.conns
+                .insert((host.to_owned(), port), (conn, guard, Instant::now()));
+        } else {
+            drop(guard);
+            drop(conn);
+        }
+    }
+}
 
 /// Parsed operator authorization word (`--word PATH`).
 #[derive(Clone)]
@@ -470,6 +591,8 @@ pub fn serve_order_boundary(
     }
 
     let mut tws_sessions: BTreeMap<String, TwsOrderSession> = BTreeMap::new();
+    let mut http_pool = OrderHttpPool::new();
+    http_pool.prewarm(fold.view(), &host_overrides, &trust, &stop);
 
     while !stop.is_stopped() {
         match submissions.try_accept() {
@@ -490,6 +613,7 @@ pub fn serve_order_boundary(
                     &host_overrides,
                     tws_cfg.as_ref(),
                     &mut tws_sessions,
+                    &mut http_pool,
                     &governor,
                     &stop,
                 );
@@ -556,6 +680,7 @@ fn handle_order(
     host_overrides: &BTreeMap<String, String>,
     tws_cfg: Option<&TwsConfig>,
     tws_sessions: &mut BTreeMap<String, TwsOrderSession>,
+    http_pool: &mut OrderHttpPool,
     governor: &RateGovernor,
     stop: &StopSignal,
 ) {
@@ -1350,21 +1475,14 @@ fn handle_order(
             };
             headers.push(Header::plain("Content-Type", "application/json"));
 
-            let mut handle_guard = None;
-            let conn_res = HttpConnection::connect_interruptible(
+            let (mut conn, handle_guard) = match http_pool.take_or_connect(
                 connect_host,
                 connect_port,
                 trust,
                 connect_rem.min(Duration::from_secs(5)),
-                Some(Duration::from_secs(10)),
-                stop.flag(),
-                |sock| {
-                    handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
-                    Ok(())
-                },
-            );
-            let mut conn = match conn_res {
-                Ok(c) => c,
+                stop,
+            ) {
+                Ok(pair) => pair,
                 Err(err) => {
                     refuse_pre_send(
                         pending,
@@ -1391,7 +1509,12 @@ fn handle_order(
                 stop.flag(),
                 Some(deadline_instant),
             );
-            drop(handle_guard);
+            if resp_res.is_ok() {
+                http_pool.put_back(connect_host, connect_port, conn, handle_guard);
+            } else {
+                drop(handle_guard);
+                drop(conn);
+            }
 
             match (written_to_wire, resp_res) {
                 (false, Err(err)) => (

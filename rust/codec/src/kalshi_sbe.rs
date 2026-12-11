@@ -46,6 +46,35 @@ const T_CFBENCHMARKS_VALUE: u16 = 32;
 const T_CFBENCHMARKS_VALUE_5HZ: u16 = 33;
 const T_PYTH_VALUE: u16 = 34;
 
+/// Authoritative `(template_id, min_block_length)` schema table for Kalshi Predictions SBE v1,
+/// verified automatically against the archived SBE XML schema (`bc790e31...xml`) in `cargo test`.
+pub const KALSHI_SBE_SCHEMA_TABLE: &[(u16, usize)] = &[
+    (T_ORDERBOOK_SNAPSHOT, 57),
+    (T_ORDERBOOK_DELTA, 75),
+    (T_OWNER_ORDERBOOK_DELTA, 83),
+    (T_TRADE, 68),
+    (T_TICKER, 118),
+    (T_FILL, 121),
+    (T_USER_ORDER, 173),
+    (T_MARKET_POSITION, 105),
+    (T_ORDER_GROUP_UPDATES, 50),
+    (T_RFQ_CREATED, 95),
+    (T_RFQ_DELETED, 94),
+    (T_QUOTE_CREATED, 160),
+    (T_QUOTE_ACCEPTED, 158),
+    (T_QUOTE_EXECUTED, 117),
+    (T_RFQ_BATCH_CREATED, 77),
+    (T_RFQ_BATCH_DELETED, 76),
+    (T_BATCH_QUOTE_CREATED, 85),
+    (T_RFQ_BATCH_BEST_QUOTES, 63),
+    (T_BATCH_QUOTE_ACCEPTED, 118),
+    (T_RFQ_BATCH_EXECUTED, 85),
+    (T_BATCH_QUOTE_EXECUTED, 85),
+    (T_CFBENCHMARKS_VALUE, 78),
+    (T_CFBENCHMARKS_VALUE_5HZ, 57),
+    (T_PYTH_VALUE, 57),
+];
+
 /// 1-nanosecond zero-allocation storage-class classifier for Kalshi Predictions SBE v1 frames.
 ///
 /// Inspects only the 8-byte little-endian SBE header (`blockLength`, `templateId`, `schemaId`,
@@ -308,6 +337,17 @@ impl<'a> SbeCursor<'a> {
     fn skip_hash32(&mut self) -> Result<(), DecodeError> {
         self.skip(32)
     }
+
+    fn expect_eof(&self) -> Result<(), DecodeError> {
+        if self.pos != self.buf.len() {
+            return Err(self.err(format!(
+                "sbe trailing unconsumed bytes: consumed {} of {}",
+                self.pos,
+                self.buf.len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn read_delivery_header(cur: &mut SbeCursor<'_>) -> Result<(u64, Option<u64>, i64), DecodeError> {
@@ -363,19 +403,33 @@ pub fn decode_sbe(
     }
     let block_start = cur.pos;
 
-    match template_id {
+    let events = match template_id {
         T_ORDERBOOK_SNAPSHOT => {
             let (sid, seq_opt, _) = read_delivery_header(&mut cur)?;
             let _clock = cur.u64()?;
-            let _market_id_present = cur.u8()?;
+            let market_id_present = cur.u8()?;
+            if market_id_present > 1 {
+                return Err(cur.err(format!(
+                    "sbe orderbook snapshot invalid marketIdPresent {market_id_present}"
+                )));
+            }
             let _market_id = cur.uuid()?;
             advance_block_tail(&mut cur, block_start, block_len, 57)?;
 
             let (yes_bl, yes_n) = cur.group_header()?;
+            if yes_n > 0 && yes_bl < 10 {
+                return Err(cur.err(format!(
+                    "sbe yesLevels blockLength {yes_bl} < 10 for {yes_n} entries"
+                )));
+            }
             let mut bids = Vec::with_capacity(yes_n);
             for _ in 0..yes_n {
                 let gstart = cur.pos;
-                let px = q_centicents_u16(cur.u16()?);
+                let px_raw = cur.u16()?;
+                if px_raw > 10_000 {
+                    return Err(cur.err(format!("sbe yesLevels priceCenticents {px_raw} > 10000")));
+                }
+                let px = q_centicents_u16(px_raw);
                 let qty = q_scaled_i64(cur.i64()?, 100);
                 advance_block_tail(&mut cur, gstart, yes_bl, 10)?;
                 if qty.is_positive() {
@@ -383,10 +437,21 @@ pub fn decode_sbe(
                 }
             }
             let (no_bl, no_n) = cur.group_header()?;
+            if no_n > 0 && no_bl < 10 {
+                return Err(cur.err(format!(
+                    "sbe noLevels blockLength {no_bl} < 10 for {no_n} entries"
+                )));
+            }
             let mut asks = Vec::with_capacity(no_n);
             for _ in 0..no_n {
                 let gstart = cur.pos;
-                let no_px = q_centicents_u16(cur.u16()?);
+                let no_px_raw = cur.u16()?;
+                if no_px_raw > 10_000 {
+                    return Err(
+                        cur.err(format!("sbe noLevels priceCenticents {no_px_raw} > 10000"))
+                    );
+                }
+                let no_px = q_centicents_u16(no_px_raw);
                 let qty = q_scaled_i64(cur.i64()?, 100);
                 advance_block_tail(&mut cur, gstart, no_bl, 10)?;
                 if qty.is_positive() {
@@ -1203,12 +1268,16 @@ pub fn decode_sbe(
                 valid_at,
             }])
         }
-        other => Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            format!("unhandled Kalshi SBE templateId {other}"),
-        )),
-    }
+        other => {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                format!("unhandled Kalshi SBE templateId {other}"),
+            ))
+        }
+    }?;
+    cur.expect_eof()?;
+    Ok(events)
 }
 
 #[cfg(test)]
@@ -1305,5 +1374,44 @@ mod tests {
         let mut bad = cfb.clone();
         bad[4] = 99;
         assert!(decode_sbe("ws/v2", "k", 9, &bad).is_err());
+
+        // Trailing garbage bytes fail explicitly (`expect_eof` recovered from 6750c65~1)
+        let mut trailing = cfb.clone();
+        trailing.push(0x00);
+        assert!(decode_sbe("ws/v2", "k", 9, &trailing).is_err());
+    }
+
+    #[test]
+    fn sbe_schema_table_matches_archived_kalshi_xml_bijectively() {
+        let xml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("rows/evidence/sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml");
+        let xml = std::fs::read_to_string(&xml_path).expect("read archived Kalshi SBE XML schema");
+        let mut xml_entries: Vec<(u16, usize)> = Vec::new();
+        for line in xml.lines() {
+            let trimmed = line.trim();
+            let mut toks = trimmed.split_whitespace();
+            if toks.next() != Some("<sbe:message") {
+                continue;
+            }
+            let mut tid: Option<u16> = None;
+            let mut bl: Option<usize> = None;
+            for tok in toks {
+                if let Some((k, rest)) = tok.split_once('=') {
+                    if let Some(val) = rest.split('"').nth(1) {
+                        if k == "id" {
+                            tid = Some(val.parse().expect("xml message id"));
+                        } else if k == "blockLength" {
+                            bl = Some(val.parse().expect("xml blockLength"));
+                        }
+                    }
+                }
+            }
+            xml_entries.push((tid.expect("sbe:message id"), bl.expect("sbe:message blockLength")));
+        }
+        assert_eq!(
+            xml_entries, KALSHI_SBE_SCHEMA_TABLE,
+            "KALSHI_SBE_SCHEMA_TABLE must match archived kalshi-predictions-sbe-v1.xml 100% bijectively"
+        );
     }
 }

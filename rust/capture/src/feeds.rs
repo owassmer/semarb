@@ -371,22 +371,23 @@ impl KeepAlivePool {
             ));
         }
         if let Some((mut conn, guard)) = self.conns.remove(host) {
-            match conn.request("GET", target, headers, None, stop.flag()) {
-                Ok(resp) => {
-                    governor.observe_response(origin, &resp);
-                    let closing = resp
-                        .header("connection")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("close"));
-                    if !closing {
-                        self.conns.insert(host.to_owned(), (conn, guard));
+            if conn.check_idle_alive() {
+                match conn.request("GET", target, headers, None, stop.flag()) {
+                    Ok(resp) => {
+                        governor.observe_response(origin, &resp);
+                        if conn.is_reusable() {
+                            self.conns.insert(host.to_owned(), (conn, guard));
+                        }
+                        return Ok(resp);
                     }
-                    return Ok(resp);
+                    Err(_) if !stop.is_stopped() => {
+                        drop(guard);
+                        // Peer closed keep-alive socket concurrently: reconnect once below.
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(_) if !stop.is_stopped() => {
-                    drop(guard);
-                    // Peer closed idle keep-alive socket: transparently reconnect once below.
-                }
-                Err(err) => return Err(err),
+            } else {
+                drop(guard);
             }
         }
         let mut guard = None;
@@ -404,10 +405,7 @@ impl KeepAlivePool {
         )?;
         let resp = conn.request("GET", target, headers, None, stop.flag())?;
         governor.observe_response(origin, &resp);
-        let closing = resp
-            .header("connection")
-            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
-        if !closing {
+        if conn.is_reusable() {
             if let Some(g) = guard {
                 self.conns.insert(host.to_owned(), (conn, g));
             }

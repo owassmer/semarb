@@ -681,8 +681,8 @@
         "ws_streams": [
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
-            "server_override_key": "kalshi/ws/primary",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "optional_header",
@@ -705,8 +705,8 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
-            "server_override_key": "kalshi/ws/primary",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "required_header",
@@ -731,8 +731,8 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
-            "server_override_key": "kalshi/ws/primary",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "required_header",
@@ -757,8 +757,8 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
-            "server_override_key": "kalshi/ws/primary",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": null,
             "auth_mode": "optional_header",
@@ -784,8 +784,8 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
-            "server_override_key": "kalshi/ws/primary",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "required_header",
@@ -811,8 +811,8 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
-            "server_override_key": "kalshi/ws/primary",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "required_header",
@@ -835,7 +835,7 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["api.elections.kalshi.com"],
+            "default_hosts": ["external-api-ws.kalshi.com"],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
