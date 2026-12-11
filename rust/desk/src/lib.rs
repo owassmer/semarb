@@ -15,12 +15,13 @@ pub use proposer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use exact::num::Mag;
 use intake::Fold;
 use latent::{Latent, LatentError, LatentState};
 use serde_json::Value;
+use tape::blob::BlobStore;
 use tape::record::{Direction, Record};
 use tape::store::TapeReader;
 use view::{Stamp, View};
@@ -107,7 +108,7 @@ impl Desk {
     /// Open a desk with both exact `View` folding and `Latent` stepping enabled.
     pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let mut fold = Fold::new();
+        let mut fold = Fold::with_blob_store(reader.blob_store());
         let _ = fold.load_default_venue_terms();
         Ok(Self {
             reader,
@@ -121,7 +122,7 @@ impl Desk {
     /// Open a pure exact `View` desk without instantiating or stepping `Latent` weights.
     pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let mut fold = Fold::new();
+        let mut fold = Fold::with_blob_store(reader.blob_store());
         let _ = fold.load_default_venue_terms();
         Ok(Self {
             reader,
@@ -140,7 +141,7 @@ impl Desk {
     ) -> Result<Self, DeskError> {
         let reader = TapeReader::open_with_rolling_limit(tape_dir, max_rolling)
             .map_err(DeskError::Tape)?;
-        let mut fold = Fold::new();
+        let mut fold = Fold::with_blob_store(reader.blob_store());
         let _ = fold.load_default_venue_terms();
         Ok(Self {
             reader,
@@ -149,6 +150,18 @@ impl Desk {
             counts: DeskCounts::default(),
             stopped_reason: None,
         })
+    }
+
+    /// Override the content-addressed blob directory checked during folding and lazy document loads.
+    pub fn set_blob_dir(&mut self, blob_dir: PathBuf) {
+        let store = BlobStore::new(blob_dir.clone());
+        self.reader.set_blob_dir(blob_dir);
+        self.fold.set_blob_store(store);
+    }
+
+    /// Content-addressed blob store bound to this desk.
+    pub fn blob_store(&self) -> BlobStore {
+        self.reader.blob_store()
     }
 
     /// Load venue term JSON files from `dir` directly into this desk's `View`.

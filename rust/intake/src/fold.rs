@@ -6,6 +6,7 @@ use std::path::Path;
 use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::Q;
+use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
 use view::{DispatchOutcome, Event, ReconciliationWindow, Stamp, View};
@@ -46,6 +47,7 @@ pub struct Fold {
     view: View,
     count: Count,
     decoder: SessionDecoder,
+    blob_store: Option<BlobStore>,
 }
 
 impl Default for Fold {
@@ -95,7 +97,25 @@ impl Fold {
             view: View::new(),
             count: Count::default(),
             decoder: SessionDecoder::new(),
+            blob_store: None,
         }
+    }
+
+    /// Construct a fold bound to a content-addressed [`BlobStore`] so governing SHA-256 headers
+    /// confirm physical blob presence (`body_stored = true`) strictly when the immutable blob file
+    /// exists on disk with exact declared length.
+    pub fn with_blob_store(blob_store: BlobStore) -> Self {
+        Self {
+            view: View::new(),
+            count: Count::default(),
+            decoder: SessionDecoder::new(),
+            blob_store: Some(blob_store),
+        }
+    }
+
+    /// Attach or replace the content-addressed [`BlobStore`] checked on governing headers.
+    pub fn set_blob_store(&mut self, blob_store: BlobStore) {
+        self.blob_store = Some(blob_store);
     }
 
     pub fn view(&self) -> &View {
@@ -266,6 +286,29 @@ impl Fold {
                                         Err(err) => {
                                             stats.errors += 1;
                                             decode_error = Some(err);
+                                        }
+                                    }
+                                }
+                                if let Some(store) = &self.blob_store {
+                                    for ev in &mut decoded {
+                                        if let Event::SourceServed {
+                                            digest,
+                                            body,
+                                            body_len,
+                                            body_stored,
+                                            ..
+                                        } = ev
+                                        {
+                                            if body.is_none() && !*body_stored {
+                                                let bytes = digest.bytes();
+                                                if bytes.len() == 32 {
+                                                    let mut arr = [0u8; 32];
+                                                    arr.copy_from_slice(bytes);
+                                                    if store.has_blob(&arr, *body_len) {
+                                                        *body_stored = true;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

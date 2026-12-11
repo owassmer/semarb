@@ -750,6 +750,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         max_segment_bytes: 32 * 1024,
         retain_closed_segments: Some(1),
         archive_dir: Some(arch.clone()),
+        blob_dir: None,
     };
 
     let mut live_fold = Fold::new();

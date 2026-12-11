@@ -12,7 +12,7 @@
 //! ```
 
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -27,7 +27,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--blob-dir PATH]";
 
 fn format_mag(m: &Mag) -> String {
     if m.is_zero() {
@@ -81,6 +81,7 @@ fn run() -> Result<(), String> {
     let mut max_scopes: Option<usize> = None;
     let mut max_records: Option<u64> = None;
     let mut max_rolling: Option<u64> = None;
+    let mut blob_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--with-latent" => with_latent = true,
@@ -111,6 +112,12 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("invalid --max-rolling {raw:?}: {err}"))?;
                 max_rolling = Some(parsed);
             }
+            "--blob-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--blob-dir requires a path argument".to_owned())?;
+                blob_dir = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unrecognized flag {other:?}; {USAGE}")),
         }
     }
@@ -124,6 +131,9 @@ fn run() -> Result<(), String> {
     } else {
         Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?
     };
+    if let Some(dir) = blob_dir {
+        desk.set_blob_dir(dir);
+    }
 
     match cmd.as_str() {
         "count" => {
@@ -264,7 +274,9 @@ fn run() -> Result<(), String> {
         }
         "rulebooks" => {
             desk.catch_up().map_err(|err| err.to_string())?;
-            let corpus = Corpus::from_view(desk.view());
+            let blobs = desk.blob_store();
+            let corpus =
+                Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
             let compiled = Compiled::at(desk.view(), &corpus);
             println!(
                 "declarations={} shared_values={} supplied_documents={}",
@@ -275,7 +287,9 @@ fn run() -> Result<(), String> {
         }
         "decide" => {
             desk.catch_up().map_err(|err| err.to_string())?;
-            let corpus = Corpus::from_view(desk.view());
+            let blobs = desk.blob_store();
+            let corpus =
+                Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
             let config = DecideConfig {
                 max_scopes,
                 ..DecideConfig::default()

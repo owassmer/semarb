@@ -568,6 +568,16 @@ pub struct SourceRevision {
     pub supersedes: Option<Digest>,
     pub content_type: Option<String>,
     pub body: Option<Vec<u8>>,
+    pub body_len: Option<u64>,
+    pub body_stored: bool,
+}
+
+impl SourceRevision {
+    /// True strictly when verified document bytes are available either inline or in the attached
+    /// content-addressed `BlobStore` under `self.version.digest`.
+    pub fn has_body(&self) -> bool {
+        self.body.is_some() || self.body_stored
+    }
 }
 
 /// Genuine normative conflict where two or more distinct digests compete for the same source
@@ -669,6 +679,12 @@ impl SourceLineage {
             if existing.body.is_none() {
                 existing.body = incoming.body;
             }
+            if existing.body_len.is_none() {
+                existing.body_len = incoming.body_len;
+            }
+            if incoming.body_stored {
+                existing.body_stored = true;
+            }
             return;
         }
 
@@ -733,7 +749,7 @@ impl SourceLineage {
             return SourceResolution::Active {
                 version: active.version.clone(),
                 record: active.record.clone(),
-                has_body: active.body.is_some(),
+                has_body: active.has_body(),
                 revision_count: self.revisions.len(),
             };
         }
@@ -1843,6 +1859,8 @@ impl View {
                 supersedes,
                 content_type,
                 body,
+                body_len,
+                body_stored,
             } => {
                 let key = scoped_key(source.id());
                 let rev = SourceRevision {
@@ -1859,6 +1877,8 @@ impl View {
                     supersedes: supersedes.clone(),
                     content_type: content_type.clone(),
                     body: body.clone(),
+                    body_len: *body_len,
+                    body_stored: *body_stored,
                 };
                 match self.source_lineages.get_mut(&key) {
                     Some(lineage) => lineage.record_revision(rev),
@@ -3916,6 +3936,8 @@ mod tests {
                 supersedes: None,
                 content_type: Some("application/pdf".to_owned()),
                 body: None,
+                body_len: None,
+                body_stored: false,
             },
         );
         assert!(matches!(
@@ -3938,6 +3960,8 @@ mod tests {
                 supersedes: Some(d1),
                 content_type: Some("application/pdf".to_owned()),
                 body: Some(b"amended rulebook v2".to_vec()),
+                body_len: Some(19),
+                body_stored: false,
             },
         );
         assert!(matches!(
@@ -3960,6 +3984,8 @@ mod tests {
                 supersedes: None,
                 content_type: Some("application/pdf".to_owned()),
                 body: Some(b"historic v0".to_vec()),
+                body_len: Some(11),
+                body_stored: false,
             },
         );
         assert!(matches!(
@@ -3982,6 +4008,8 @@ mod tests {
                 supersedes: None,
                 content_type: Some("application/pdf".to_owned()),
                 body: Some(b"conflicting v2".to_vec()),
+                body_len: Some(14),
+                body_stored: false,
             },
         );
         assert!(matches!(

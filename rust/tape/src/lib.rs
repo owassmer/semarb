@@ -11,6 +11,7 @@
 //!   ever losing account inception history, custody WAL, or pinned evidence.
 //! - Live in-process feed and mode-0600 Unix-socket submission boundary between `desk` and `capture`.
 
+pub mod blob;
 pub mod clock;
 pub mod record;
 pub mod retention;

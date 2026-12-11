@@ -9,18 +9,19 @@
 //! self-contained permanent provenance envelope (`origin = "issuer"`, `channel = "http/governing"`)
 //! onto the unpruned `ledger_*` tape store.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tape::blob::digest_hex;
 use tape::clock;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use tape::store::TapeWriter;
 use wire::http1::{HttpConnection, Response};
 use wire::poll::{WakeHandle, WakeablePoll};
-use wire::sign::{sha256, Header};
+use wire::sign::Header;
 use wire::tls::{ShutdownHandle, TrustStore};
 
 use crate::governor::{Priority, RateGovernor};
@@ -244,43 +245,6 @@ fn gunzip_strict_body(resp: &Response) -> Result<Vec<u8>, String> {
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
-    }
-    out
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let has1 = i + 1 < input.len();
-        let has2 = i + 2 < input.len();
-        let b1 = if has1 { input[i + 1] } else { 0 };
-        let b2 = if has2 { input[i + 2] } else { 0 };
-        out.push(char::from(TABLE[usize::from(b0 >> 2)]));
-        out.push(char::from(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))]));
-        if has1 {
-            out.push(char::from(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))]));
-        } else {
-            out.push('=');
-        }
-        if has2 {
-            out.push(char::from(TABLE[usize::from(b2 & 0x3f)]));
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
-
 /// Parse an RFC 7231 IMF-fixdate (`"Wed, 09 Dec 2026 12:00:00 GMT"`) into Unix nanoseconds.
 pub fn parse_http_date_unix_ns(raw: &str) -> Option<u64> {
     let parts: Vec<&str> = raw.split_whitespace().collect();
@@ -350,7 +314,9 @@ pub fn parse_http_date_unix_ns(raw: &str) -> Option<u64> {
 }
 
 /// Fetch one governing artifact URL (following up to `MAX_REDIRECTS` HTTPS redirects under
-/// `governor`) and commit its immutable SHA-256 provenance envelope permanently onto `writer`.
+/// `governor`), atomically persist its immutable bytes into `writer.blob_store()`, and commit a
+/// compact SHA-256 provenance header (`origin = "issuer"`, `channel = "http/governing"`) onto the
+/// permanent `ledger_*` store.
 pub fn fetch_and_record_governing_url(
     stream_id: u64,
     source_url: &str,
@@ -359,7 +325,32 @@ pub fn fetch_and_record_governing_url(
     trust: &TrustStore,
     stop: &StopSignal,
 ) -> Result<(), String> {
+    let mut pool = BTreeMap::new();
+    fetch_and_record_governing_url_pooled(
+        stream_id,
+        source_url,
+        writer,
+        governor,
+        trust,
+        &mut pool,
+        stop,
+    )
+}
+
+fn fetch_and_record_governing_url_pooled(
+    stream_id: u64,
+    source_url: &str,
+    writer: &TapeWriter,
+    governor: &RateGovernor,
+    trust: &TrustStore,
+    pool: &mut BTreeMap<(String, u16), HttpConnection>,
+    stop: &StopSignal,
+) -> Result<(), String> {
     let mut current_url = source_url.to_owned();
+    let hdrs = vec![
+        Header::plain("User-Agent", "SemArb/1.0"),
+        Header::plain("Accept-Encoding", "gzip"),
+    ];
     for _hop in 0..=MAX_REDIRECTS {
         if stop.is_stopped() {
             return Err("stopped".to_owned());
@@ -370,29 +361,59 @@ pub fn fetch_and_record_governing_url(
             .acquire("issuer", Priority::GoverningFetch, stop, None)
             .map_err(|_| "governor_aborted".to_owned())?;
 
-        let mut handle_guard = None;
-        let mut conn = HttpConnection::connect_interruptible(
-            &parsed.host,
-            parsed.port,
-            trust,
-            FETCH_TIMEOUT,
-            Some(FETCH_TIMEOUT),
-            stop.flag(),
-            |sock| {
-                handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
-                Ok(())
-            },
-        )
-        .map_err(|e| format!("connect {}:{}: {e}", parsed.host, parsed.port))?;
-
-        let hdrs = vec![
-            Header::plain("User-Agent", "SemArb/1.0"),
-            Header::plain("Accept-Encoding", "gzip"),
-        ];
-        let resp = conn
-            .request("GET", &parsed.target, &hdrs, None, stop.flag())
-            .map_err(|e| format!("GET {current_url}: {e}"))?;
-        drop(handle_guard);
+        let host_key = (parsed.host.clone(), parsed.port);
+        let mut pooled = match pool.remove(&host_key) {
+            Some(mut c) => {
+                if c.is_reusable() && c.check_idle_alive() {
+                    Some(c)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let resp = loop {
+            let was_pooled = pooled.is_some();
+            let mut handle_guard = None;
+            let mut conn = match pooled.take() {
+                Some(c) => {
+                    if let Ok(sh) = c.shutdown_handle() {
+                        handle_guard = Some(stop.register(sh));
+                    }
+                    c
+                }
+                None => HttpConnection::connect_interruptible(
+                    &parsed.host,
+                    parsed.port,
+                    trust,
+                    FETCH_TIMEOUT,
+                    Some(FETCH_TIMEOUT),
+                    stop.flag(),
+                    |sock| {
+                        handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                        Ok(())
+                    },
+                )
+                .map_err(|e| format!("connect {}:{}: {e}", parsed.host, parsed.port))?,
+            };
+            match conn.request("GET", &parsed.target, &hdrs, None, stop.flag()) {
+                Ok(resp) => {
+                    drop(handle_guard);
+                    if conn.is_reusable() && pool.len() < 32 {
+                        pool.insert(host_key.clone(), conn);
+                    }
+                    break resp;
+                }
+                Err(_) if was_pooled && !stop.is_stopped() => {
+                    drop(handle_guard);
+                    continue;
+                }
+                Err(e) => {
+                    drop(handle_guard);
+                    return Err(format!("GET {current_url}: {e}"));
+                }
+            }
+        };
         governor.observe_response("issuer", &resp);
 
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
@@ -443,7 +464,14 @@ pub fn fetch_and_record_governing_url(
         }
 
         let body = gunzip_strict_body(&resp)?;
-        let digest = sha256(&body);
+        let body_len = u64::try_from(body.len())
+            .map_err(|_| format!("governing body length exceeds u64 for {current_url}"))?;
+        // Persist immutable content-addressed blob atomically (fsync + rename) BEFORE recording
+        // its SHA-256 header onto permanent `ledger_*.zst`.
+        let digest = writer
+            .blob_store()
+            .put(&body)
+            .map_err(|e| format!("blob store put for {current_url}: {e}"))?;
         let etag = resp.header("ETag").map(str::to_owned);
         let content_type = resp.header("Content-Type").map(str::to_owned);
         let published_unix_ns = resp
@@ -454,9 +482,9 @@ pub fn fetch_and_record_governing_url(
         obj.insert("source_url".to_owned(), json!(source_url));
         obj.insert("final_url".to_owned(), json!(current_url));
         obj.insert("status".to_owned(), json!(200u16));
-        obj.insert("sha256_hex".to_owned(), json!(hex_lower(&digest)));
+        obj.insert("sha256_hex".to_owned(), json!(digest_hex(&digest)));
+        obj.insert("body_len".to_owned(), json!(body_len));
         obj.insert("observed_unix_ns".to_owned(), json!(observed_unix_ns));
-        obj.insert("body_b64".to_owned(), json!(encode_base64(&body)));
         if let Some(tag) = etag {
             obj.insert("etag".to_owned(), json!(tag));
         }
@@ -487,7 +515,8 @@ pub fn fetch_and_record_governing_url(
     Err(format!("too many redirects fetching {source_url}"))
 }
 
-/// Isolated background worker draining [`GoverningQueue`] immediately on wake.
+/// Isolated background worker draining [`GoverningQueue`] immediately on wake using persistent
+/// per-host TLS 1.3 keep-alive connections.
 #[allow(clippy::too_many_arguments)]
 pub fn run_governing_fetcher(
     stream_id: u64,
@@ -500,14 +529,15 @@ pub fn run_governing_fetcher(
     stop: StopSignal,
 ) {
     let _wake_guard = stop.register_wake(wake);
+    let mut pool: BTreeMap<(String, u16), HttpConnection> = BTreeMap::new();
     while !stop.is_stopped() {
         while let Some(url) = queue.pop_next() {
             if stop.is_stopped() {
                 return;
             }
-            if let Err(err) =
-                fetch_and_record_governing_url(stream_id, &url, &writer, &governor, &trust, &stop)
-            {
+            if let Err(err) = fetch_and_record_governing_url_pooled(
+                stream_id, &url, &writer, &governor, &trust, &mut pool, &stop,
+            ) {
                 if err == "stopped" || stop.is_stopped() {
                     return;
                 }
@@ -657,29 +687,36 @@ mod tests {
         srv.join().expect("join srv");
         writer.close("test_done").expect("close");
 
-        // Fold tape into View with a listing referencing `url_ok` and verify zero gaps + ordered
-        // 2-revision lineage (NO false normative conflict!) and explicit 404 unavailability!
-        let mut fold = Fold::new();
+        // Fold tape into View with its attached BlobStore and verify:
+        // 1. ledger_*.zst headers carry NO `body_b64` and stay compact (<512 B);
+        // 2. 0 unfetched governing sources, 0 missing bodies, 0 normative conflicts, 2 ordered
+        //    revisions with v2 active and exact bytes verified in BlobStore;
+        // 3. Adversarial controls: replay without BlobStore reports missing body; deleting the
+        //    blob file reports missing body; flipping 1 bit in the blob fails SHA-256 verification.
+        let mut reader = TapeReader::open(&dir).expect("open reader");
+        let blobs = reader.blob_store();
+        let mut fold = Fold::with_blob_store(blobs.clone());
         let mkt = Agreement::of(Scoped::of(b"kalshi market", b"KXCPI-26DEC"));
         let src_ok = Source::of(Scoped::of(b"url", url_ok.as_bytes()));
         let src_404 = Source::of(Scoped::of(b"url", url_404.as_bytes()));
+        let listing_ev = Event::ListingDeclared {
+            listing: mkt.clone(),
+            constituting_source: src_ok.clone(),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"quantity", b"contract_terms_url")),
+                value: ParamValue::Source {
+                    source: src_ok.clone(),
+                },
+            }],
+            legs: Vec::new(),
+        };
         fold.view_mut().apply(
             0,
             Stamp {
                 wall_ns: 1,
                 monotonic_ns: 1,
             },
-            &Event::ListingDeclared {
-                listing: mkt.clone(),
-                constituting_source: src_ok.clone(),
-                params: vec![Param {
-                    quantity: Quantity::of(Scoped::of(b"quantity", b"contract_terms_url")),
-                    value: ParamValue::Source {
-                        source: src_ok.clone(),
-                    },
-                }],
-                legs: Vec::new(),
-            },
+            &listing_ev,
         );
         // Before replaying fetched governing records, obligation is explicitly identified.
         assert_eq!(
@@ -689,18 +726,38 @@ mod tests {
             1
         );
 
-        let mut reader = TapeReader::open(&dir).expect("open reader");
+        let mut envelopes = Vec::new();
         while let Some(env) = reader.read_next().expect("read") {
+            if let Record::Frame {
+                origin, payload, ..
+            } = &env.record
+            {
+                if origin == "issuer" {
+                    assert!(
+                        payload.len() < 512,
+                        "ledger governing header must stay compact, got {} bytes",
+                        payload.len()
+                    );
+                    let hdr: Value = serde_json::from_slice(payload).expect("governing json hdr");
+                    assert!(
+                        hdr.get("body_b64").is_none(),
+                        "ledger governing header must not embed inline body_b64"
+                    );
+                    if hdr.get("status").and_then(Value::as_u64) == Some(200) {
+                        assert!(hdr.get("sha256_hex").and_then(Value::as_str).is_some());
+                        assert!(hdr.get("body_len").and_then(Value::as_u64).is_some());
+                    }
+                }
+            }
             let out = fold.take(&env);
             assert!(
                 out.decode_error.is_none(),
                 "decode error: {:?}",
                 out.decode_error
             );
+            envelopes.push(env);
         }
 
-        // After replay: 0 unfetched governing sources, 0 missing bodies, 0 normative conflicts,
-        // 2 ordered revisions with v2 active!
         let gaps = fold.view().acquisition_gap_summary();
         assert_eq!(gaps.governing_sources_unfetched, 0);
         assert_eq!(gaps.governing_bodies_missing, 0);
@@ -714,14 +771,74 @@ mod tests {
             }
         ));
         let lineage = fold.view().source_lineage(&src_ok).expect("lineage");
+        let active = lineage.active().expect("active");
+        assert!(active.body.is_none(), "View must not retain PDF bytes inline in RAM");
+        assert!(active.body_stored);
+        let mut active_sha = [0u8; 32];
+        active_sha.copy_from_slice(active.version.digest.bytes());
         assert_eq!(
-            lineage.active().expect("active").body.as_deref(),
-            Some(b"Kalshi CPI Official Rulebook v2 Amended".as_slice())
+            blobs.get_verified(&active_sha).expect("verified v2 blob"),
+            b"Kalshi CPI Official Rulebook v2 Amended"
         );
         assert!(matches!(
             fold.view().source_resolution(&src_404),
             SourceResolution::Unavailable { status_code: 404, .. }
         ));
+
+        // Adversarial control 1: replaying without an attached BlobStore MUST surface missing body.
+        let mut fold_no_blobs = Fold::new();
+        fold_no_blobs.view_mut().apply(
+            0,
+            Stamp {
+                wall_ns: 1,
+                monotonic_ns: 1,
+            },
+            &listing_ev,
+        );
+        for env in &envelopes {
+            let out = fold_no_blobs.take(env);
+            assert!(out.decode_error.is_none());
+        }
+        assert_eq!(
+            fold_no_blobs
+                .view()
+                .acquisition_gap_summary()
+                .governing_bodies_missing,
+            1
+        );
+
+        // Adversarial control 2: 1-bit corruption in blob file (same length) MUST fail SHA-256.
+        let blob_path = blobs.path_for(&active_sha);
+        let mut corrupted = std::fs::read(&blob_path).expect("read blob");
+        corrupted[0] ^= 0x01;
+        std::fs::write(&blob_path, &corrupted).expect("corrupt blob");
+        let err = blobs
+            .get_verified(&active_sha)
+            .expect_err("corrupted blob must fail SHA-256 verification");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Adversarial control 3: deleting the blob file makes Fold fail closed on body_missing.
+        std::fs::remove_file(&blob_path).expect("delete blob");
+        let mut fold_missing_blob = Fold::with_blob_store(blobs);
+        fold_missing_blob.view_mut().apply(
+            0,
+            Stamp {
+                wall_ns: 1,
+                monotonic_ns: 1,
+            },
+            &listing_ev,
+        );
+        for env in &envelopes {
+            let out = fold_missing_blob.take(env);
+            assert!(out.decode_error.is_none());
+        }
+        assert_eq!(
+            fold_missing_blob
+                .view()
+                .acquisition_gap_summary()
+                .governing_bodies_missing,
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

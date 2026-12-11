@@ -281,6 +281,11 @@ pub enum Event {
         supersedes: Option<Digest>,
         content_type: Option<String>,
         body: Option<Vec<u8>>,
+        /// Declared byte length of an immutable content-addressed blob stored under `digest`.
+        body_len: Option<u64>,
+        /// True strictly once the fold confirms the content-addressed blob file exists in the
+        /// attached `BlobStore` with exact `body_len` (false until verified on disk).
+        body_stored: bool,
     },
     /// Genuine external-world unavailability explicitly returned by an issuer archive (e.g. HTTP
     /// 404/410), kept strictly distinct from unfetched pipeline obligations.

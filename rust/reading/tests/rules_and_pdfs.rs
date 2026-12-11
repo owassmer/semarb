@@ -155,6 +155,8 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
             supersedes: None,
             content_type: Some("application/pdf".to_owned()),
             body: None,
+            body_len: None,
+            body_stored: false,
         },
     );
 
@@ -192,6 +194,8 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
             supersedes: None,
             content_type: Some("text/plain".to_owned()),
             body: None,
+            body_len: None,
+            body_stored: false,
         },
     );
 
@@ -228,6 +232,8 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
             supersedes: None,
             content_type: Some("text/plain".to_owned()),
             body: None,
+            body_len: None,
+            body_stored: false,
         },
     );
     let rb = Rulebook::listing(&view, &m25).expect("rulebook");
@@ -265,4 +271,64 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
         compiled.shared_values[0].cash.as_ref().expect("cash cells").len(),
         5
     );
+}
+
+#[test]
+fn corpus_from_view_with_loader_verifies_blob_digests_and_rejects_tampering() {
+    let mut view = View::new();
+    let pdf_src = Source::of(Scoped::of(b"url", b"https://kalshi.com/rules/kxcpi.pdf"));
+    let real_bytes = b"Kalshi CPI Official Rulebook Canonical PDF Bytes".to_vec();
+    let digest_arr: [u8; 32] = Sha256::digest(&real_bytes)
+        .as_slice()
+        .try_into()
+        .expect("32 bytes");
+    let digest = Digest::from_bytes(&digest_arr).expect("digest");
+
+    view.apply(
+        1,
+        stamp(1),
+        &Event::SourceServed {
+            source: pdf_src.clone(),
+            digest,
+            version_tag: Some("v1".to_owned()),
+            published_at: None,
+            effective_at: None,
+            supersedes: None,
+            content_type: Some("application/pdf".to_owned()),
+            body: None,
+            body_len: Some(u64::try_from(real_bytes.len()).expect("len")),
+            body_stored: true,
+        },
+    );
+
+    // Positive control: loader returns exact bytes matching SHA-256 -> Corpus loads cleanly.
+    let loaded = Corpus::from_view_with_loader(&view, |sha| -> Result<Vec<u8>, &'static str> {
+        assert_eq!(sha, &digest_arr);
+        Ok(real_bytes.clone())
+    })
+    .expect("verified blob load");
+    let cl = loaded.close(std::slice::from_ref(&pdf_src));
+    assert_eq!(cl.documents.len(), 1);
+    assert_eq!(cl.documents[0].bytes(), real_bytes.as_slice());
+
+    // Adversarial control 1: tampered bytes (1-bit flip) MUST fail closed on SHA-256 verification.
+    let mut tampered = real_bytes.clone();
+    tampered[0] ^= 0x01;
+    match Corpus::from_view_with_loader(&view, |_| -> Result<Vec<u8>, &'static str> {
+        Ok(tampered.clone())
+    }) {
+        Ok(_) => panic!("tampered blob must be rejected"),
+        Err(err) => assert_eq!(
+            err,
+            "document digest verification failed: the bytes differ from the source version's digest"
+        ),
+    }
+
+    // Adversarial control 2: missing blob loader error MUST propagate fail-closed.
+    match Corpus::from_view_with_loader(&view, |_| -> Result<Vec<u8>, &'static str> {
+        Err("blob not found")
+    }) {
+        Ok(_) => panic!("missing blob must fail closed"),
+        Err(err) => assert_eq!(err, "blob load failed: blob not found"),
+    }
 }

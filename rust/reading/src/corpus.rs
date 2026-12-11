@@ -385,8 +385,8 @@ fn reference_order(left: &Reference, right: &Reference) -> Ordering {
 }
 
 impl Corpus {
-    /// Build a [`Corpus`] populated with every fetched governing artifact body currently active in
-    /// `view.source_lineages()` (eliminating empty `Corpus::default()` reads).
+    /// Build a [`Corpus`] populated with every inline governing artifact body currently active in
+    /// `view.source_lineages()`.
     pub fn from_view(view: &View) -> Self {
         let mut corpus = Self::default();
         for lineage in view.source_lineages().values() {
@@ -401,6 +401,42 @@ impl Corpus {
             }
         }
         corpus
+    }
+
+    /// Build a [`Corpus`] from `view.source_lineages()`, loading content-addressed blobs lazily
+    /// through `load_blob` whenever a revision is stored out-of-band (`body_stored == true`).
+    ///
+    /// Fails closed if any blob marked `body_stored` fails to load or fails cryptographic SHA-256
+    /// verification against `active.version.digest` inside [`Document::of`].
+    pub fn from_view_with_loader<F, E>(view: &View, mut load_blob: F) -> Result<Self, String>
+    where
+        F: FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+        E: fmt::Display,
+    {
+        let mut corpus = Self::default();
+        for lineage in view.source_lineages().values() {
+            let Some(active) = lineage.revisions.get(lineage.active_index) else {
+                continue;
+            };
+            let bytes: Arc<[u8]> = if let Some(ref inline) = active.body {
+                Arc::from(inline.as_slice())
+            } else if active.body_stored {
+                let raw = active.version.digest.bytes();
+                if raw.len() != 32 {
+                    return Err("invalid digest length in active source revision".to_owned());
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(raw);
+                let loaded = load_blob(&arr).map_err(|err| format!("blob load failed: {err}"))?;
+                Arc::from(loaded)
+            } else {
+                continue;
+            };
+            let doc = Document::of(active.version.clone(), bytes)
+                .map_err(|err| format!("document digest verification failed: {err}"))?;
+            let _ = corpus.receive(doc);
+        }
+        Ok(corpus)
     }
 
     /// A body arrived. An existing reading of the same bytes remains valid.
