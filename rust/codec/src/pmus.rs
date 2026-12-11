@@ -16,7 +16,7 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::Event;
+use view::{Event, PositionFact};
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 use crate::DecodeError;
@@ -42,6 +42,7 @@ pub fn decode(
     match channel {
         "rest/balances" => decode_balances(channel, account, &val),
         "rest/activities" => decode_activities(channel, account, &val),
+        "rest/positions" => decode_positions(channel, account, &val),
         "rest/events" | "rest/markets" => decode_events_or_markets(channel, &val),
         "rest/book" => decode_rest_book(channel, stream_id, &val),
         "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
@@ -52,6 +53,26 @@ pub fn decode(
             format!("unsupported PMUS channel {other:?}"),
         )),
     }
+}
+
+/// Per-position attestations are facts of each page. A terminal page alone is deliberately not
+/// promoted to a complete inventory: acquisition must establish the entire pagination scope.
+fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let positions = val.get("positions").and_then(Value::as_object)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing positions map"))?;
+    let mut events = Vec::new();
+    for (slug, position) in positions {
+        let raw = position.get("netPositionDecimal")
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing netPositionDecimal"))?;
+        events.push(Event::PositionEvidence {
+            origin: ORIGIN.to_owned(), account: account.to_owned(),
+            fact: PositionFact::Attestation {
+                listing: listing(slug),
+                quantity: parse_q_value(ORIGIN, channel, "netPositionDecimal", raw)?,
+            },
+        });
+    }
+    Ok(events)
 }
 
 fn decode_balances(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
@@ -221,8 +242,15 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     trade_id: ex_id.to_owned(),
                     side,
                     price,
-                    qty,
+                    qty: qty.clone(),
                     fee,
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(), account: account.to_owned(),
+                    fact: PositionFact::Posting {
+                        listing: listing(slug), posting_id: format!("position:{ex_id}"),
+                        quantity: match side { Side::Buy => qty, Side::Sell => qty.neg() },
+                    },
                 });
             }
             "ACTIVITY_TYPE_POSITION_RESOLUTION" => {
@@ -278,6 +306,13 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     basis: None,
                     label: "resolved".to_owned(),
                     preliminary: false,
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(), account: account.to_owned(),
+                    fact: PositionFact::Posting {
+                        listing: listing(slug), posting_id: format!("resolution:{slug}"),
+                        quantity: net.neg(),
+                    },
                 });
             }
             "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"

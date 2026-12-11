@@ -26,6 +26,15 @@ establish the support of every admissible world. The theorems below make those c
 | Joint portfolio certificates in the canonical world model | [PortfolioCertificates.lean](../lean/SemArb/World/PortfolioCertificates.lean) | `generated_payoff_certifies_floor`, `credal_lp_log_lower`, `robust_lp_log_upper`, `credal_portfolio_epsilon_certificate` |
 | Real probability laws checked with rational certificates | [RealGrowthCertificates.lean](../lean/SemArb/World/RealGrowthCertificates.lean) | Mixed-field duality and real-law robust growth certificates |
 | A fully instantiated nonlinear certificate | [PortfolioCertificateControl.lean](../lean/SemArb/World/PortfolioCertificateControl.lean) | Exact lower and upper bounds; `epsilon_optimal` for every feasible quantity |
+| Shared execution capacity and redundant quote representations | [LiquidityRepresentation.lean](../lean/SemArb/World/LiquidityRepresentation.lean) | `one_resource_one_capacity`, `cash_aggregate_of_unit_conversion`, `representatives_preserve_prefix_solvency`, `attainable_objective_iff`, `objective_bounds_iff` |
+
+The executable refinement chains are documented in
+[ECONOMIC_CERTIFICATES.md](ECONOMIC_CERTIFICATES.md). They connect actual extracted Rust
+entry points to source-bound conservation, exact rational log intervals, a two-LP nonlinear
+portfolio bracket, and a cash-derived, time-normalized policy bracket. The policy chain
+includes every-prefix funding, posting and term identity, fixed-law information consistency,
+and the initial/final bias terms in the finite-horizon result. Its production source and
+scope compilation obligations remain explicit.
 
 The existing theorem library remains part of the foundation. In particular,
 `AsynchronousExecution`, `CollateralNetwork`, `FundedGrowth`, `EndogenousGrowth`,

@@ -1,6 +1,6 @@
 # Canonical idiomatic `std` world state (`View`) and domain `Event`s.
-# Depends solely on `#![no_std]` `exact` so `reading`, `latent`, `codec`, `intake`, `desk`, and
-# `capture` all share one canonical state without touching `tape`, `wire`, or Aeneas constraints.
+# Shares the pure `exact` domain and hashes retained source bytes on ingestion; callers do not
+# depend on `tape`, `wire`, or Aeneas constraints to read the canonical state.
 [package]
 name = "view"
 version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 exact = { path = "../exact" }
+sha2 = "0.10"
 
 [lints]
 workspace = true

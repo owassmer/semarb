@@ -6,13 +6,14 @@
 //! orthogonal streams/official releases/lifecycle signals/clock truths, and `--word` reserves.
 
 pub mod event;
+pub mod source;
 pub mod state;
 pub mod terms;
 
 pub use event::{
-    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind, ReconciliationWindow,
-    Stamp,
+    scoped_key, AccountFact, PositionFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind, ReconciliationWindow, Stamp,
 };
+pub use source::RetainedSourceDocument;
 pub use state::{
     AccountKey, AccountLedger, AcquisitionGapSummary, AcquisitionObligation, Book, BookKey,
     ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing, NormativeConflict,

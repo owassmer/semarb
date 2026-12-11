@@ -12,6 +12,15 @@ It stands alongside [`ACCEPTANCE.md`](ACCEPTANCE.md), [`AGENTS.md`](../AGENTS.md
 
 *Facts observed directly on the repository and live tapes; open defects and legacy prototype bottlenecks are logged as work to eliminate, never as permanent constraints.*
 
+The economic-certificate contribution on `5ffedcd` adds later, component-scoped results in
+[ECONOMIC_CERTIFICATES.md](ECONOMIC_CERTIFICATES.md) and its linked verification receipt:
+actual Rust-to-Lean conservation admission, exact two-LP nonlinear growth, cash-derived
+time-normalized policy admission, and a general shared-liquidity representation theorem.
+The policy checks share occurrence/term uniqueness with conservation. The current production
+evidence producer and desk do not yet supply or consume the complete certified model, and
+the state fold is not fully refined. The contribution does not complete B2, C1, C2, or F1;
+the historical measurements below retain their stated commit and scope.
+
 - **Realized strategy cash (Rust desk):** `$0.00` across `0` fills and `0` live orders (strictly read-only capture; live `--word` execution remains off until `B1`–`B3` and `C1`–`C3` satisfy locked [`ACCEPTANCE.md`](ACCEPTANCE.md) and Owen authorizes a live turn).
 - **Reconciled accounts (retained tie-outs vs. live gap):** `$183.128451` tied out on 2026-12-07 retained fixtures (PMUS `$155.4499`, Kalshi `$22.6911`, Coinbase `$4.987451` [`$0.16029` USD + `$4.827161` USDC]; plus IBKR `$59.00` separately attested — `$242.13` combined; all four retained fixtures pass in [`rust/intake/tests/accounts.rs`](../rust/intake/tests/accounts.rs)). On live rolling tape `/Volumes/SemArbTape/tape_20261210T011341Z-qu69pfkc`, `B2` is **not yet met**: rolling `--retain-segments 32` pruned one-shot genesis pages after ~10 minutes, Kalshi/IBKR did not reconcile live, and the overlapping review caught a PMUS `BUY_SHORT`/`SELL_SHORT` `$1.00/ct` cash-flow bug, Kalshi balance-basis/pair-netting mismatches, and Coinbase commission/FCM/CDE defects. **Root fix (no shortcuts):** Permanently decouple the non-pruned account/custody/provenance ledger from rolling market-data segment retention so live reconciliation holds strictly **from account inception (`0` opening)** across restarts forever — never downgrading to rolling-anchor delta reconciliation.
 - **Codebase footprint:** `51,941` lines of workspace Rust across 13 crates (`52,101`L including `160`L `xtask/controls`, down `−59.4%` from `127,997`L): `exact` `11,413`L (`−73.8%` from `43,500`L), `view` `2,273`L, `tape` `1,717`L (`−78.4%`), `wire` `2,655`L (`−64.8%`), `codec` `4,277`L (`−84.1%`), `intake` `907`L (`−85.2%`), `capture` `3,718`L, `desk` `2,950`L, `latent` `4,098`L (`−44.2%`), `proposer` `10,358`L, `reading` `5,658`L, `judge` `210`L, `xtask` `1,707`L (+ `160`L controls).

@@ -20,7 +20,7 @@ use exact::schema::{Param, ParamValue, Side};
 use view::Event;
 
 use crate::num::{
-    asset, parse_q_str, parse_rfc3339, pure_unit, unix_millis_instant, unix_secs_instant,
+    asset, parse_q_str, parse_rfc3339, unix_millis_instant, unix_secs_instant,
     usd_asset, usd_unit,
 };
 use crate::DecodeError;
@@ -2717,13 +2717,12 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     _ => account.to_owned(),
                 };
                 let qty = parse_q_str(ORIGIN, channel, "Position.position", pos_s)?;
-                evs.push(Event::StreamTick {
-                    party: Party::of(Scoped::of(b"party", b"ibkr")),
-                    quantity: Quantity::of(Scoped::of(b"ibkr position", code.as_bytes())),
-                    stream_label: acct,
-                    value: qty,
-                    unit: pure_unit(),
-                    valid_at: None,
+                evs.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: acct,
+                    fact: view::PositionFact::Attestation {
+                        listing: listing_agreement(&code), quantity: qty,
+                    },
                 });
             }
             Ok(evs)
@@ -3132,6 +3131,20 @@ mod tests {
                 }
                 "account/tws_v228_execution_details.json" => {
                     assert_eq!(evs.len(), 2, "ExecutionDetails emits ListingDeclared + Fill");
+                }
+                "account/tws_v228_position.json" => {
+                    let TwsMessage::Position { contract, position, .. } = msg else {
+                        panic!("expected Position");
+                    };
+                    assert!(contract.currency.is_none(), "retained native position has no quote currency");
+                    assert_eq!(position.as_deref(), Some("5"), "retained native quantity");
+                    let expected = parse_q_str(ORIGIN, "ibkr/tws-api", "Position.position",
+                        position.as_deref().expect("native position quantity")).expect("exact native quantity");
+                    assert!(evs.iter().any(|event| matches!(event, Event::PositionEvidence {
+                        fact: view::PositionFact::Attestation { quantity, .. }, ..
+                    } if quantity == &expected)));
+                    assert!(!evs.iter().any(|event| matches!(event, Event::StreamTick { .. } | Event::OfficialRelease { .. })),
+                        "private native holdings never become predictive reports");
                 }
                 _ => {}
             }

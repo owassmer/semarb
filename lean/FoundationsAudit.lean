@@ -3,6 +3,11 @@ import SemArb.World.RealGrowthCertificates
 import SemArb.World.PiecewisePayoff
 import SemArb.World.NumeraireBounds
 import SemArb.World.PortfolioCertificateControl
+import SemArb.World.Conservation
+import SemArb.World.GrowthCertificate
+import SemArb.World.PolicyCertificate
+import SemArb.World.PolicyFinite
+import SemArb.World.LiquidityRepresentation
 import SemArb.CapacityComboVoI
 import SemArb.CombinatorialDealership
 import S1.CorpusClosure
@@ -29,7 +34,10 @@ open Lean in
     "SemArb.World.PiecewisePayoff", "SemArb.World.NumeraireBounds",
     "SemArb.World.LinearCertificates", "SemArb.World.CredalConditioning",
     "SemArb.World.LogGrowthBounds", "SemArb.World.PortfolioCertificates",
-    "SemArb.World.RealGrowthCertificates", "SemArb.World.PortfolioCertificateControl"]
+    "SemArb.World.RealGrowthCertificates", "SemArb.World.PortfolioCertificateControl",
+    "SemArb.World.Conservation", "SemArb.World.GrowthCertificate",
+    "SemArb.World.PolicyCertificate", "SemArb.World.PolicyFinite",
+    "SemArb.World.LiquidityRepresentation"]
   let mut audited : List String := []
   let mut theorems := 0
   let mut definitions := 0

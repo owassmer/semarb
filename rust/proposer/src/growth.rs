@@ -199,7 +199,9 @@ pub fn marshall_olkin_renewal_rate(
 //           `exploit_endogenous_two_office_teleportation`)
 // =================================================================================================
 
-/// One feasible action `(s, a)` in a finite Semi-Markov funding-state model.
+/// One action `(s, a)` in the rational LP used to propose a semi-Markov witness.
+/// Supplied gains are solver inputs; economic admission uses `solve_certified_policy`, which
+/// derives them from the exact model's occurrence-bound, after-cost cash paths.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SemiMarkovAction {
     pub name: String,
@@ -333,6 +335,178 @@ pub fn solve_semi_markov_log_growth(
         optimal_growth_rho,
         bias_potential_h,
     })
+}
+
+/// A common information-consistent policy and its independently checked time-normalized bracket.
+/// The gap concerns the supplied whole-law model, including all its declared economic outcomes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CertifiedPolicySolution {
+    pub witness: exact::policy_certificate::PolicyWitness,
+    pub checked: exact::policy_certificate::CheckedPolicy,
+}
+
+fn policy_lp_optimum(lp: &StandardFormLp) -> Result<Vec<Q>, ProposerError> {
+    let solution = solve_standard_form(lp)?;
+    verify_lp_solution(lp, &solution)?;
+    match solution {
+        LpSolution::Optimal { primal, dual: _, objective: _, basis: _, pivots: _ } => Ok(primal),
+        LpSolution::Infeasible { farkas_ray: _, from_structural_reduction: _ }
+        | LpSolution::Unbounded { point: _, ray: _ } => Err(ProposerError::VerificationFailed(
+            "fixed-policy flow or Bellman problem has no bounded feasible witness".to_owned(),
+        )),
+    }
+}
+
+/// Solve flow and the all-state lower Bellman inequalities for one *fixed* policy and law.
+/// Every other law is evaluated with the same policy, rather than optimized independently.
+fn fixed_policy_witness(
+    model: &exact::policy_certificate::PolicyModel,
+    moments: &[exact::policy_certificate::PolicyActionMoments],
+    policy: &[Q],
+) -> Result<(Vec<Q>, Q, Vec<Q>), ProposerError> {
+    let states = model.states.len();
+    let mut transition = vec![vec![Q::zero(); states]; states];
+    let mut duration = vec![Q::zero(); states];
+    let mut gain = vec![Q::zero(); states];
+    for (a, action) in model.actions.iter().enumerate() {
+        let state = action.from_state;
+        duration[state] = duration[state].add(&policy[a].mul(&moments[a].duration));
+        gain[state] = gain[state].add(&policy[a].mul(&moments[a].gain_lower));
+        for next in 0..states {
+            transition[state][next] = transition[state][next]
+                .add(&policy[a].mul(&moments[a].next_state_probability[next]));
+        }
+    }
+    let mut flow_matrix = Vec::new();
+    let mut flow_rhs = Vec::new();
+    for target in 0..states {
+        let mut row = Vec::new();
+        for (source, transitions) in transition.iter().enumerate() {
+            let outgoing = if source == target { Q::one() } else { Q::zero() };
+            row.push(outgoing.sub(&transitions[target]));
+        }
+        flow_matrix.push(row);
+        flow_rhs.push(Q::zero());
+    }
+    flow_matrix.push(duration.clone());
+    flow_rhs.push(Q::one());
+    let state_occupancy = policy_lp_optimum(&StandardFormLp::build(
+        flow_matrix, flow_rhs, vec![Q::zero(); states],
+    )?)?;
+    let occupancy = model.actions.iter().enumerate()
+        .map(|(a, action)| state_occupancy[action.from_state].mul(&policy[a]))
+        .collect();
+
+    // tau*rho + (I-P)h + slack = gain. Split free rho and h into positive/negative
+    // coordinates, minimize -rho, and retain a lower inequality for *every* state.
+    let width = 2 + 3 * states;
+    let mut matrix = Vec::new();
+    for state in 0..states {
+        let mut row = vec![Q::zero(); width];
+        row[0] = duration[state].clone();
+        row[1] = duration[state].neg();
+        for next in 0..states {
+            let own = if state == next { Q::one() } else { Q::zero() };
+            let coefficient = own.sub(&transition[state][next]);
+            row[2 + next] = coefficient.clone();
+            row[2 + states + next] = coefficient.neg();
+        }
+        row[2 + 2 * states + state] = Q::one();
+        matrix.push(row);
+    }
+    let mut objective = vec![Q::zero(); width];
+    objective[0] = Q::one().neg();
+    objective[1] = Q::one();
+    let primal = policy_lp_optimum(&StandardFormLp::build(matrix, gain, objective)?)?;
+    let rate = primal[0].sub(&primal[1]);
+    let bias = (0..states).map(|s| primal[2 + s].sub(&primal[2 + states + s])).collect();
+    Ok((occupancy, rate, bias))
+}
+
+fn moments_as_actions(
+    model: &exact::policy_certificate::PolicyModel,
+    moments: &[exact::policy_certificate::PolicyActionMoments],
+    upper: bool,
+) -> Result<Vec<SemiMarkovAction>, ProposerError> {
+    model.actions.iter().enumerate().map(|(a, action)| {
+        Ok(SemiMarkovAction {
+            name: action.decision_id.to_string(),
+            from_state: action.from_state,
+            expected_log_gain: if upper { moments[a].gain_upper.clone() } else { moments[a].gain_lower.clone() },
+            duration_tau: q_pos_from_q(&moments[a].duration)?,
+            next_state_law: DiscreteLaw::of(moments[a].next_state_probability.clone())?,
+        })
+    }).collect()
+}
+
+/// Produce an executable exact policy certificate from occurrence-bound economic outcomes.
+/// Candidate search uses the existing semi-Markov LP, then a shared policy is evaluated under
+/// every whole law. A favorable recurrent class never stands in for the initial-state guarantee.
+/// An all-action upper witness comes from one actual member of the family. Failure to close the
+/// requested gap is returned as the exact kernel counterexample, not an optimizer success flag.
+pub fn solve_certified_policy(
+    model: &exact::policy_certificate::PolicyModel,
+    log_terms: u64,
+    maximum_gap: &Q,
+) -> Result<CertifiedPolicySolution, ProposerError> {
+    use exact::policy_certificate::{check_policy_certificate, derive_policy_moments, PolicyWitness};
+    use crate::qmath::verdict_to_result;
+
+    let moments = verdict_to_result(derive_policy_moments(model, log_terms))?;
+    let proposal = solve_semi_markov_log_growth(model.states.len(), &moments_as_actions(model, &moments[0], false)?)?;
+    let mut policy = vec![Q::zero(); model.actions.len()];
+    for state in 0..model.states.len() {
+        let representative = model.states.iter().position(|s| s.information_class == model.states[state].information_class)
+            .ok_or_else(|| ProposerError::InvalidInput("information class has no state".to_owned()))?;
+        let mut mass = Q::zero();
+        let mut first = None;
+        for (a, action) in model.actions.iter().enumerate() {
+            if action.from_state == representative {
+                mass = mass.add(&proposal.occupancy_mu[a]);
+                if first.is_none() { first = Some(action.decision_id); }
+            }
+        }
+        let first = first.ok_or_else(|| ProposerError::InvalidInput("state has no available action".to_owned()))?;
+        for (a, action) in model.actions.iter().enumerate() {
+            if action.from_state == state {
+                let reference = model.actions.iter().position(|candidate|
+                    candidate.from_state == representative && candidate.decision_id == action.decision_id)
+                    .ok_or(ProposerError::Rejected(exact::certificate::RejectReason::PolicyInformationMismatch))?;
+                policy[a] = if mass.is_zero() {
+                    if action.decision_id == first { Q::one() } else { Q::zero() }
+                } else {
+                    q_div(&proposal.occupancy_mu[reference], &mass)?
+                };
+            }
+        }
+    }
+    let mut occupancy = Vec::new();
+    let mut lower_bias = Vec::new();
+    let mut lower_rate: Option<Q> = None;
+    let mut upper_rate: Option<Q> = None;
+    let mut upper_bias = Vec::new();
+    let mut upper_law = 0;
+    for (law, law_moments) in moments.iter().enumerate() {
+        let (mu, rate, bias) = fixed_policy_witness(model, law_moments, &policy)?;
+        if lower_rate.as_ref().is_none_or(|current| q_lt(&rate, current)) {
+            lower_rate = Some(rate);
+        }
+        occupancy.push(mu);
+        lower_bias.push(bias);
+        let upper = solve_semi_markov_log_growth(model.states.len(), &moments_as_actions(model, law_moments, true)?)?;
+        if upper_rate.as_ref().is_none_or(|current| q_lt(&upper.optimal_growth_rho, current)) {
+            upper_rate = Some(upper.optimal_growth_rho);
+            upper_bias = upper.bias_potential_h;
+            upper_law = law;
+        }
+    }
+    let witness = PolicyWitness {
+        action_probability: policy, occupancy, lower_bias, upper_law, upper_bias,
+        lower_rate: lower_rate.ok_or(ProposerError::EmptyWorldSet)?,
+        upper_rate: upper_rate.ok_or(ProposerError::EmptyWorldSet)?, maximum_gap: maximum_gap.clone(),
+    };
+    let checked = verdict_to_result(check_policy_certificate(model, &witness, log_terms))?;
+    Ok(CertifiedPolicySolution { witness, checked })
 }
 
 /// **Exact Davis-Norman Endogenous Transfer Wedge Check (`endogenous_transfer_wedge_iff`):**
@@ -613,17 +787,21 @@ pub fn solve_unified_fill_collateral_lp(
 //           `counterexample_linear_ev_vs_kelly_log_growth`)
 // =================================================================================================
 
-/// Self-witnessing exact rational Credal Kelly log-growth allocation over `M` candidate strategies
-/// and `S` outcomes across a family of credal probability anchors `anchors` (zero floats!).
+/// Exact-core checked candidate and nonlinear objective bracket over the convex hull of the
+/// supplied joint laws. The candidate is proposed by a secant LP; its returned nonlinear gap
+/// states the achieved precision.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CredalKellyAllocation {
-    /// Optimal fractional sizes `f_i >= 0` (`sum f_i <= max_total_fraction`).
+    /// Fractional sizes `0 <= f_i <= max_fractions[i]`.
     pub fractions: Vec<Q>,
     /// Terminal wealth multiplier `W(s) = 1 + sum_i f_i * r_i(s)` in every outcome `s`.
     pub terminal_wealth_by_state: Vec<Q>,
-    /// Provably sound exact rational worst-anchor expected log-growth LOWER bound
-    /// (`<= min_{P in anchors} E_P[ln W(s)]`, computed via `q_ln_bracket`!).
+    /// Checked lower bound for every real law in the convex hull of the supplied joint laws.
     pub certified_log_growth_lower_bound: Q,
+    /// Independently checked tangent upper bound on every feasible portfolio guarantee.
+    pub certified_log_growth_upper_bound: Q,
+    /// The actual nonlinear certificate gap. This is not the secant LP's solver gap.
+    pub certified_log_growth_gap: Q,
 }
 
 /// **Pillar 4 Exact Rational Concave-Log Credal Kelly Hypograph LP:**
@@ -635,6 +813,11 @@ pub struct CredalKellyAllocation {
 /// Maximizes the exact concave piecewise-linear secant lower envelope of `min_{P in anchors} E_P[ln W]`
 /// (using `q_ln_bracket(u_k).0 <= ln(u_k)` at every knot!) subject to `W(s) >= u_0 > 0` (ruin
 /// impossible!) and `0 <= f_i <= max_fractions[i]`.
+///
+/// Returns a separately checked nonlinear lower/upper bracket. The declared return vectors must
+/// include all charges and remain affine throughout the declared position range. Rounded,
+/// ticket, tiered and path-dependent charges require a representation that resolves those
+/// branches before this affine interface is used; a quote-time per-unit estimate does not do so.
 pub fn solve_credal_kelly_log_growth_lp(
     anchors: &[DiscreteLaw],
     strategy_returns: &[Vec<Q>],
@@ -775,14 +958,14 @@ pub fn solve_credal_kelly_log_growth_lp(
     let sol = solve_standard_form(&lp)?;
     verify_lp_solution(&lp, &sol)?;
 
-    let (primal, obj) = match sol {
+    let primal = match sol {
         LpSolution::Optimal {
             primal,
             dual: _,
-            objective,
+            objective: _,
             basis: _,
             pivots: _,
-        } => (primal, objective),
+        } => primal,
         LpSolution::Infeasible {
             farkas_ray: _,
             from_structural_reduction: _,
@@ -823,11 +1006,105 @@ pub fn solve_credal_kelly_log_growth_lp(
         ));
     }
 
+    let checked = certify_credal_kelly_candidate(
+        anchors, strategy_returns, max_fractions, &fractions,
+        &terminal_wealth_by_state, ln_series_terms,
+    )?;
     Ok(CredalKellyAllocation {
         fractions,
-        terminal_wealth_by_state,
-        certified_log_growth_lower_bound: obj.neg(),
+        terminal_wealth_by_state: checked.candidate_wealth,
+        certified_log_growth_lower_bound: checked.lower,
+        certified_log_growth_upper_bound: checked.upper,
+        certified_log_growth_gap: checked.gap,
     })
+}
+
+/// Propose witnesses for the exact static checker. The credal domain is the convex hull of the
+/// caller's complete joint laws, represented by mixture coordinates, not by independent marginals.
+/// All economic arithmetic below is a witness proposal; `check_growth` independently recomputes it.
+fn certify_credal_kelly_candidate(
+    anchors: &[DiscreteLaw],
+    returns: &[Vec<Q>],
+    caps: &[Q],
+    fractions: &[Q],
+    wealth: &[Q],
+    terms: u64,
+) -> Result<exact::growth_certificate::CheckedGrowth, ProposerError> {
+    use exact::growth_certificate::{check_growth, GrowthCertificate, GrowthProblem, ProjectedCredalDomain};
+    let n = wealth.len();
+    let strategies = fractions.len();
+    let columns = 2 * strategies;
+    let mut lower_values = Vec::with_capacity(n);
+    let mut upper_values = Vec::with_capacity(n);
+    for value in wealth {
+        // Witnesses must use exactly the series order carried by this certificate.
+        let interval = match exact::logarithm::log_interval(value, terms) {
+            exact::opt::Opt::Some { value } => value,
+            exact::opt::Opt::None => return Err(ProposerError::InvalidInput(
+                "Credal Kelly candidate wealth must be positive".to_owned(),
+            )),
+        };
+        lower_values.push(interval.lower);
+        upper_values.push(interval.upper);
+    }
+    let mut adverse = 0usize;
+    let mut lower = Q::zero();
+    for (index, anchor) in anchors.iter().enumerate() {
+        let mut value = Q::zero();
+        for (p, log_lower) in anchor.probs().iter().zip(&lower_values) {
+            value = value.add(&p.mul(log_lower));
+        }
+        if index == 0 || q_lt(&value, &lower) { lower = value; adverse = index; }
+    }
+    let law = anchors[adverse].probs();
+    let mut projection = Vec::with_capacity(n);
+    let mut cash_flow = Vec::with_capacity(n);
+    for (w, _) in wealth.iter().enumerate() {
+        projection.push(anchors.iter().map(|anchor| anchor.probs()[w].clone()).collect());
+        let mut row = vec![Q::zero(); columns];
+        for j in 0..strategies { row[j] = returns[j][w].clone(); }
+        cash_flow.push(row);
+    }
+    let mut portfolio_a = Vec::with_capacity(strategies);
+    let mut candidate = fractions.to_vec();
+    for j in 0..strategies {
+        let mut row = vec![Q::zero(); columns];
+        row[j] = Q::one(); row[strategies + j] = Q::one();
+        portfolio_a.push(row);
+        candidate.push(caps[j].sub(&fractions[j]));
+    }
+    let mut constant = Q::zero();
+    for w in 0..n {
+        let correction = q_div(&Q::one().sub(&wealth[w]), &wealth[w])?;
+        constant = constant.add(&law[w].mul(&upper_values[w].add(&correction)));
+    }
+    let mut portfolio_dual = Vec::with_capacity(strategies);
+    let mut upper = constant;
+    for j in 0..strategies {
+        let mut coefficient = Q::zero();
+        for w in 0..n {
+            coefficient = coefficient.add(&q_div(&law[w].mul(&returns[j][w]), &wealth[w])?);
+        }
+        let dual = Q::zero().min(&coefficient.neg());
+        upper = upper.sub(&caps[j].mul(&dual));
+        portfolio_dual.push(dual);
+    }
+    let mut adverse_lift = vec![Q::zero(); anchors.len()];
+    adverse_lift[adverse] = Q::one();
+    let problem = GrowthProblem {
+        portfolio_a, portfolio_b: caps.to_vec(),
+        credal: ProjectedCredalDomain {
+            a: vec![vec![Q::one(); anchors.len()]], b: vec![Q::one()], projection,
+        },
+        bankroll: PosQ::one(), base_cash: vec![Q::one(); n], fixed_cost: vec![Q::zero(); n],
+        cash_flow, unit_cost: vec![vec![Q::zero(); columns]; n], continuation: vec![Q::zero(); n],
+    };
+    let certificate = GrowthCertificate {
+        candidate, reference: wealth.to_vec(), probability_dual: vec![lower.clone()],
+        adverse_lifts: vec![adverse_lift], mixture: vec![Q::one()], portfolio_dual,
+        log_terms: terms, maximum_gap: upper.sub(&lower),
+    };
+    crate::qmath::verdict_to_result(check_growth(&problem, &certificate))
 }
 
 // =================================================================================================

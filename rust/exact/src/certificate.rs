@@ -20,6 +20,8 @@ use crate::opt::Opt;
 pub enum WitnessLoc {
     Index { index: usize },
     Pair { primary: usize, secondary: usize },
+    Triple { primary: usize, secondary: usize, tertiary: usize },
+    PolicyPath { action: usize, outcome: usize, pool: usize, prefix: usize },
     Pool { pool_id: u64 },
 }
 
@@ -55,6 +57,22 @@ pub enum WitnessKind {
     LpUnboundedRayNegative,
     LpUnboundedRayEquality,
     LpUnboundedObjective,
+    CashResidual,
+    PositionResidual,
+    PostingTermMismatch,
+    ReserveTransition,
+    NonPositiveWealth,
+    InvalidProbabilityProjection,
+    PolicyProbabilityNegative,
+    PolicyProbabilityMass,
+    PolicyOccupancyNegative,
+    PolicyStationarity,
+    PolicyTimeNormalization,
+    PolicyActionWeight,
+    PolicyBellmanLower,
+    PolicyBellmanUpper,
+    PolicyGrowthGap,
+    PolicySuccessorAllocation,
 }
 
 /// Positive MECE reason a certificate submission was structurally rejected.
@@ -102,6 +120,23 @@ pub enum RejectReason {
     VoiExceedsGap,
     VoiNotExceedingCost,
     InvalidFeeSchedule,
+    IncompleteHistory,
+    AccountConflict,
+    AttestationMissing,
+    PostingTermMissing,
+    DuplicatePosting,
+    InvalidContinuation,
+    LogDomain,
+    GrowthGapTooWide,
+    InvalidProjection,
+    PolicyInformationMismatch,
+    PolicyModelMismatch,
+    PolicyDurationNonPositive,
+    PolicyWealthNonPositive,
+    PolicyLawUncovered,
+    PolicyScalingUnestablished,
+    PolicyTermConflict,
+    PolicyOccurrenceConflict,
 }
 
 /// Exact kernel verdict for any submitted economic claim.
@@ -184,7 +219,8 @@ fn zero_flags(n: usize) -> Vec<u8> {
     out
 }
 
-fn dot_q(a: &[Q], b: &[Q]) -> Opt<Q> {
+/// Exact dot product; unequal dimensions have no value.
+pub fn dot_q(a: &[Q], b: &[Q]) -> Opt<Q> {
     if a.len() != b.len() {
         return Opt::None;
     }
@@ -1968,6 +2004,8 @@ fn unwrap_witness_index(loc: WitnessLoc) -> usize {
     match loc {
         WitnessLoc::Index { index } => index,
         WitnessLoc::Pair { secondary, .. } => secondary,
+        WitnessLoc::Triple { tertiary, .. } => tertiary,
+        WitnessLoc::PolicyPath { prefix, .. } => prefix,
         WitnessLoc::Pool { .. } => 0,
     }
 }
@@ -3675,6 +3713,29 @@ fn check_lp_dual_feasible(a: &[Vec<Q>], c: &[Q], dual: &[Q]) -> Verdict<bool> {
         col += 1;
     }
     Verdict::Established { checked: true }
+}
+
+/// Check the feasible point of `A x = b, x >= 0` independently of an objective.
+/// This is the same primal check used by the complete LP witness verifier.
+pub fn check_lp_primal(a: &[Vec<Q>], b: &[Q], primal: &[Q]) -> Verdict<bool> {
+    match validate_lp_dims(a, b, primal) {
+        Check::Ok { .. } => {}
+        Check::Err { reason } => return Verdict::Rejected { reason },
+    }
+    match check_lp_primal_nonneg(primal) {
+        Verdict::Established { .. } => check_lp_primal_eq(a, b, primal),
+        Verdict::Refuted { kind, loc, violation } => Verdict::Refuted { kind, loc, violation },
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+    }
+}
+
+/// Check `A^T y <= c`; the free dual variables need not be nonnegative.
+/// Dimensions are checked before the shared column evaluator is called.
+pub fn check_lp_dual(a: &[Vec<Q>], c: &[Q], dual: &[Q]) -> Verdict<bool> {
+    match validate_lp_dims(a, dual, c) {
+        Check::Ok { .. } => check_lp_dual_feasible(a, c, dual),
+        Check::Err { reason } => Verdict::Rejected { reason },
+    }
 }
 
 fn check_lp_optimal(

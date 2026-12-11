@@ -1,9 +1,10 @@
 //! Canonical domain events emitted by typed venue/source decoders and folded into [`crate::View`].
 
 use exact::instant::UtcInstant;
+use exact::conservation::{CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm};
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
 use exact::num::Q;
-use exact::schema::{BookExtent, BookLevel, Digest, FixBasis, Leg, Param, Side};
+use exact::schema::{BookExtent, BookLevel, Digest, FixBasis, Leg, Param, Side, SourceVersion};
 use exact::unit::UnitSpec;
 
 use crate::terms::VenueTermRecord;
@@ -71,6 +72,61 @@ pub enum ReconciliationWindow {
         opening: Q,
         effective_from: Option<UtcInstant>,
     },
+}
+
+/// Positive account evidence consumed by the exact conservation kernel. Acquisition progress is
+/// not a world fact: only the completed, source-supported coverage assertion enters here.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AccountFact {
+    InceptionCoverage {
+        /// Stable identity of this completed acquisition, scoped to `(origin, account, asset)`.
+        /// The acquisition retains this identity across retries and restart; redelivery must
+        /// never allocate a new identity from its receipt cut.
+        completion_id: u64,
+        required: Vec<CoverageRequirement>,
+        observed: Vec<HistoryCoverage>,
+        /// Tape cut of the keeper attestation whose history this coverage establishes.
+        attestation_cut: u64,
+    },
+    /// An occurrence is recorded independently of the keeper amount it is later compared with.
+    Occurrence { occurrence: Occurrence },
+    /// Original published term, independently bound to its immutable governing source.
+    PostingTerm {
+        term: PostingTerm,
+        source: SourceVersion,
+    },
+    /// The keeper cash posting's references to its cause and applicable published term.
+    PostingCause {
+        posting_id: String,
+        occurrence_id: u64,
+        term_id: u64,
+        order_id: Option<String>,
+    },
+    /// A keeper's complete settlement record for an order: all its posting IDs and the remaining
+    /// continuation requirement. A terminal order status alone must never emit this event.
+    OrderPostingClosure {
+        client_order_id: String,
+        posting_ids: Vec<String>,
+        remaining_debit: Q,
+    },
+}
+
+/// Native instrument quantities belong to an account and instrument, independent of cash currency.
+/// The inventory pins every constituent attestation by tape cut; coverage separately binds the
+/// completed history to that inventory. An EOF packet alone establishes neither assertion.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PositionFact {
+    Posting { listing: Agreement, posting_id: String, quantity: Q },
+    Attestation { listing: Agreement, quantity: Q },
+    Inventory { attestations: Vec<(Agreement, u64)> },
+    InceptionCoverage {
+        required: Vec<CoverageRequirement>,
+        observed: Vec<HistoryCoverage>,
+        inventory_cut: u64,
+    },
+    Occurrence { occurrence: Occurrence },
+    PostingTerm { term: PostingTerm, source: SourceVersion },
+    PostingCause { listing: Agreement, posting_id: String, occurrence_id: u64, term_id: u64 },
 }
 
 /// One typed domain occurrence across every connected venue, external primary source, and desk act.
@@ -196,6 +252,16 @@ pub enum Event {
         kind: String,
         effective_at: Option<UtcInstant>,
     },
+    /// Account evidence retained on the same logical timeline as postings and attestations.
+    AccountEvidence {
+        origin: String,
+        account: String,
+        asset: Asset,
+        fact: AccountFact,
+    },
+    /// Private native position evidence. No cash quote currency is inferred or required.
+    PositionEvidence { origin: String, account: String, fact: PositionFact },
+
     /// Establishes one balance-affecting stream's coverage of a reconciliation window (e.g.
     /// cursor-to-EOF genesis traversal or witnessed opening) for `(origin, account, asset)`.
     /// Reconciliation activates only once EVERY stream in `required_streams` has completed for the
@@ -321,6 +387,8 @@ impl Event {
             | Event::ClockReading { .. }
             | Event::BalanceAttested { .. }
             | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
             | Event::HistoryWindow { .. }
             | Event::Fill { .. }
             | Event::OrderState { .. }

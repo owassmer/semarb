@@ -660,7 +660,7 @@ mod tests {
         ));
         let lineage = fold.view().source_lineage(&src_ok).expect("lineage");
         assert_eq!(
-            lineage.active().expect("active").body.as_deref(),
+            lineage.active().expect("active").body.as_ref().map(view::RetainedSourceDocument::bytes),
             Some(b"Kalshi CPI Official Rulebook v2 Amended".as_slice())
         );
         assert!(matches!(

@@ -18,7 +18,7 @@ use crate::number::{count_of, integer, offset, positive, rational, since, NUMBER
 use crate::subject::Subject;
 
 /// Number of distinct encoded record kinds (19 `view::Event` variants + `Owed`).
-pub(crate) const KINDS: usize = 20;
+pub(crate) const KINDS: usize = 21;
 /// Width of each record feature row.
 pub(crate) const WIDTH: usize = 64;
 /// Number of exact-sum set channels (`Bids`, `Asks`, `Params`, `Legs`).
@@ -50,6 +50,7 @@ pub(crate) enum Kind {
     OrderDispatched,
     ForecastIssued,
     Owed,
+    AccountEvidence,
 }
 
 impl Kind {
@@ -75,6 +76,7 @@ impl Kind {
             Kind::OrderDispatched => 17,
             Kind::ForecastIssued => 18,
             Kind::Owed => 19,
+            Kind::AccountEvidence => 20,
         }
     }
 }
@@ -590,6 +592,12 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::CashPosting, subject, since_ns);
             b.q(amount);
             b.opt_instant(effective_at.as_ref(), &wall);
+            b.finish()
+        }
+        Event::AccountEvidence { .. } | Event::PositionEvidence { .. } => {
+            // Authoritative accounting evidence stays in the exact account fold and has no
+            // predictive subject (Subject::of_event returns an empty set for this variant).
+            let b = Builder::new(Kind::AccountEvidence, subject, since_ns);
             b.finish()
         }
         Event::HistoryWindow {

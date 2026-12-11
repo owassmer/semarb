@@ -70,7 +70,7 @@ pub fn decode_frame(
         "polymarket-us" => pmus::decode(channel, account, stream_id, payload),
         "coinbase" => coinbase::decode(channel, account, stream_id, payload),
         "ibkr" => ibkr::decode(channel, account, payload),
-        "cloudflare_ntp" | "nws" | "bls" | "sec_edgar" | "issuer" => {
+        "cloudflare_ntp" | "nws" | "bls" | "sec_edgar" | "issuer" | "issuer_document" => {
             sources::decode(origin, channel, payload)
         }
         other => Err(DecodeError::new(

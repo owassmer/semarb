@@ -194,6 +194,7 @@ impl Fold {
                                             for ev in &decoded {
                                                 match ev {
                                                     Event::CashPosting { asset, .. }
+                                                    | Event::AccountEvidence { asset, .. }
                                                     | Event::Fill { asset, .. } => {
                                                         if !seen_assets.contains(asset) {
                                                             seen_assets.push(asset.clone());
@@ -215,6 +216,7 @@ impl Fold {
                                                     | Event::HistoryWindow { .. }
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }
+                                                    | Event::PositionEvidence { .. }
                                                     | Event::SourceUnavailable { .. }
                                                     | Event::Maintenance { .. }
                                                     | Event::WordStated { .. }
