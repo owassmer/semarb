@@ -42,7 +42,9 @@ pub fn decode(
     match channel {
         "rest/balances" => decode_balances(channel, account, &val),
         "rest/activities" => decode_activities(channel, account, &val),
-        "rest/events" | "rest/markets" => decode_events_or_markets(channel, &val),
+        "rest/events" | "rest/events_open" | "rest/events_closed" | "rest/markets" => {
+            decode_events_or_markets(channel, &val)
+        }
         "rest/book" => decode_rest_book(channel, stream_id, &val),
         "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
         "rest/positions" => decode_positions(channel, account, &val),

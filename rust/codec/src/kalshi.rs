@@ -132,6 +132,10 @@ pub fn decode(
         "rest/markets"
         | "rest/historical_markets"
         | "rest/events"
+        | "rest/events_open"
+        | "rest/events_unopened"
+        | "rest/events_closed"
+        | "rest/events_settled"
         | "rest/event"
         | "rest/multivariate_events" => decode_markets_or_events(channel, &val),
         "rest/series" => decode_series(channel, account, &val, payload),
@@ -1627,8 +1631,34 @@ fn push_market(
         params,
         legs: Vec::new(),
     });
-    // Emit determination if the market object itself states an official settled/determined value.
+    // Emit venue lifecycle signal and (when payout value is present) determination.
+    // Even finalized/settled markets with null `settlement_value_dollars` MUST emit their
+    // `LifecycleSignal` carrying `result` and `settlement_ts` so downstream D4 denominators and
+    // book-retirement invariants see every finalized listing without holes.
     let status = m.get("status").and_then(Value::as_str);
+    let result_label = match m.get("result").and_then(Value::as_str) {
+        Some(r) => r.to_owned(),
+        None => String::new(),
+    };
+    let settlement_ts = m
+        .get("settlement_ts")
+        .and_then(Value::as_str)
+        .and_then(|raw| parse_rfc3339("kalshi", raw));
+    let lifecycle_kind = match status {
+        Some("finalized" | "settled") => Some(LifecycleKind::Finalized),
+        Some("closed") => Some(LifecycleKind::Closed),
+        Some("halted" | "paused") => Some(LifecycleKind::Halted),
+        _ => None,
+    };
+    if let Some(kind) = lifecycle_kind {
+        events.push(Event::LifecycleSignal {
+            origin: ORIGIN.to_owned(),
+            target: listing(ticker),
+            kind,
+            detail: result_label.clone(),
+            effective_at: settlement_ts,
+        });
+    }
     if matches!(status, Some("determined" | "finalized" | "settled")) {
         if let Some(sv) = m
             .get("settlement_value_dollars")
@@ -1636,16 +1666,12 @@ fn push_market(
         {
             if !sv.is_null() {
                 let payout = parse_q_value(ORIGIN, channel, "settlement_value", sv)?;
-                let label = match m.get("result").and_then(Value::as_str) {
-                    Some(r) => r.to_owned(),
-                    None => String::new(),
-                };
                 events.push(Event::Determination {
                     listing: listing(ticker),
                     value: payout,
                     unit: usd_per_contract(),
                     basis: None,
-                    label,
+                    label: result_label,
                     preliminary: status == Some("determined"),
                     stated_underlying: parse_stated_underlying(m),
                 });

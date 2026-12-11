@@ -262,6 +262,33 @@ fn decode_governing_envelope(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    if let Some(ref_url) = val.get("referred_by_url") {
+        if !ref_url.is_null() {
+            let s = ref_url.as_str().ok_or_else(|| {
+                DecodeError::new(origin, channel, "governing referred_by_url must be string")
+            })?;
+            if s.is_empty() {
+                return Err(DecodeError::new(
+                    origin,
+                    channel,
+                    "governing referred_by_url must be non-empty",
+                ));
+            }
+        }
+    }
+    if let Some(ref_sha) = val.get("referred_by_sha256_hex") {
+        if !ref_sha.is_null() {
+            let hex = ref_sha.as_str().ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    channel,
+                    "governing referred_by_sha256_hex must be string",
+                )
+            })?;
+            let _ = parse_hex_32(origin, channel, hex)?;
+        }
+    }
+
     Ok(vec![Event::SourceServed {
         source,
         digest,
@@ -726,6 +753,86 @@ pub fn parse_s3_list_v2_xml(xml: &[u8]) -> Result<S3ListPage, DecodeError> {
     })
 }
 
+fn is_rfc3986_path_safe(b: u8) -> bool {
+    is_rfc3986_unreserved(b)
+        || matches!(
+            b,
+            b'/' | b':'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+/// Percent-encode raw illegal URI path bytes (e.g. spaces in `<a href="/media/14916/CME 11-12-26 ...">`)
+/// while preserving valid path separators and existing `%XX` escapes without double-encoding.
+pub fn encode_uri_path_preserving_escapes(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            out.push('%');
+            out.push(char::from(bytes[i + 1]));
+            out.push(char::from(bytes[i + 2]));
+            i += 3;
+            continue;
+        }
+        if is_rfc3986_path_safe(b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(UPPER_HEX[usize::from(b >> 4)]));
+            out.push(char::from(UPPER_HEX[usize::from(b & 0x0f)]));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Strip `<script ...>...</script>` elements from HTML bytes solely for semantic content-change
+/// fingerprinting (so per-request CDN/analytics script nonces never fabricate false revisions,
+/// while genuine document/status text changes always trigger a new stored revision of raw bytes).
+pub fn strip_html_scripts(html: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        if html[i] == b'<'
+            && bytes_match_ascii_ci(html, i, b"<script")
+            && html
+                .get(i + 7)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            let mut j = i + 7;
+            while j < html.len() {
+                if bytes_match_ascii_ci(html, j, b"</script>") {
+                    j += 9;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        out.push(html[i]);
+        i += 1;
+    }
+    out
+}
+
 fn normalize_url_path(path: &str) -> String {
     let trailing_slash = path.len() > 1 && path.as_bytes().last() == Some(&b'/');
     let mut segs: Vec<&str> = Vec::new();
@@ -783,14 +890,39 @@ fn resolve_relative_https_url(base_url: &str, raw_href: &str) -> Option<String> 
 
     if let Some((scheme, rest)) = without_frag.split_once("://") {
         if scheme.eq_ignore_ascii_case("https") && !rest.is_empty() {
-            return Some(format!("https://{rest}"));
+            let (auth, tail) = match rest.split_once('/') {
+                Some((a, t)) => (a, format!("/{t}")),
+                None => (rest, "/".to_owned()),
+            };
+            let (p, q) = match tail.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (tail.as_str(), None),
+            };
+            let enc = encode_uri_path_preserving_escapes(&normalize_url_path(p));
+            return Some(match q {
+                Some(qs) => format!("https://{auth}{enc}?{qs}"),
+                None => format!("https://{auth}{enc}"),
+            });
         }
         return None;
     }
 
     let wb = without_frag.as_bytes();
     if wb.len() >= 2 && wb[0] == b'/' && wb[1] == b'/' {
-        return Some(format!("https:{without_frag}"));
+        let rest = &without_frag[2..];
+        let (auth, tail) = match rest.split_once('/') {
+            Some((a, t)) => (a, format!("/{t}")),
+            None => (rest, "/".to_owned()),
+        };
+        let (p, q) = match tail.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (tail.as_str(), None),
+        };
+        let enc = encode_uri_path_preserving_escapes(&normalize_url_path(p));
+        return Some(match q {
+            Some(qs) => format!("https://{auth}{enc}?{qs}"),
+            None => format!("https://{auth}{enc}"),
+        });
     }
 
     // Reject non-HTTP URI schemes (`mailto:`, `javascript:`, `tel:`, `data:`, etc.).
@@ -808,7 +940,7 @@ fn resolve_relative_https_url(base_url: &str, raw_href: &str) -> Option<String> 
             Some((p, q)) => (p, Some(q)),
             None => (without_frag, None),
         };
-        let norm = normalize_url_path(p);
+        let norm = encode_uri_path_preserving_escapes(&normalize_url_path(p));
         return Some(match q {
             Some(qs) => format!("https://{base_authority}{norm}?{qs}"),
             None => format!("https://{base_authority}{norm}"),
@@ -816,7 +948,8 @@ fn resolve_relative_https_url(base_url: &str, raw_href: &str) -> Option<String> 
     }
 
     if wb[0] == b'?' {
-        return Some(format!("https://{base_authority}{base_path}{without_frag}"));
+        let norm_base = encode_uri_path_preserving_escapes(base_path);
+        return Some(format!("https://{base_authority}{norm_base}{without_frag}"));
     }
 
     let base_dir = match base_path.rsplit_once('/') {
@@ -828,7 +961,7 @@ fn resolve_relative_https_url(base_url: &str, raw_href: &str) -> Option<String> 
         None => (without_frag, None),
     };
     let joined = format!("{base_dir}{rel_p}");
-    let norm = normalize_url_path(&joined);
+    let norm = encode_uri_path_preserving_escapes(&normalize_url_path(&joined));
     Some(match q {
         Some(qs) => format!("https://{base_authority}{norm}?{qs}"),
         None => format!("https://{base_authority}{norm}"),
@@ -1178,7 +1311,7 @@ mod tests {
         }
 
         // Verify both new declarative governing-root manifests decode cleanly and cite real files on disk.
-        for fname in ["ludlow.json", "cme.json"] {
+        for fname in ["ludlow.json", "cme.json", "cftc.json"] {
             let evs =
                 crate::terms::load_venue_terms_file(&repo_root.join("rows/sources").join(fname))
                     .expect("decode manifest");
@@ -1199,5 +1332,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn html_href_encodes_spaces_without_double_encoding_and_script_strip_detects_real_status_change()
+    {
+        let html = br#"<html><body>
+            <a href="/media/14916/CME 11-12-26 PLN POLSTR IRS Submission/download">Download</a>
+            <a href="/filings/ptc/already%20encoded.xlsx">Exhibit</a>
+        </body></html>"#;
+        let urls = extract_html_href_urls(
+            "https://www.cftc.gov/IndustryOversight/IndustryFilings/ClearingOrganizationProducts/67767",
+            html,
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://www.cftc.gov/media/14916/CME%2011-12-26%20PLN%20POLSTR%20IRS%20Submission/download",
+                "https://www.cftc.gov/filings/ptc/already%20encoded.xlsx",
+            ]
+        );
+
+        let page_v1a = br#"<html><body><p>Status: Certified</p><script>window.__CF={r:'aaa'}</script></body></html>"#;
+        let page_v1b = br#"<html><body><p>Status: Certified</p><script>window.__CF={r:'bbb'}</script></body></html>"#;
+        let page_v2 = br#"<html><body><p>Status: Stayed</p><script>window.__CF={r:'ccc'}</script></body></html>"#;
+        assert_eq!(strip_html_scripts(page_v1a), strip_html_scripts(page_v1b));
+        assert_ne!(strip_html_scripts(page_v1a), strip_html_scripts(page_v2));
+
+        // Referrer validation in `http/governing` envelope (valid accepted, bad hex rejected).
+        let ok_env = br#"{"source_url":"https://www.cftc.gov/filings/ptc/ex.xlsx","status":200,"sha256_hex":"0000000000000000000000000000000000000000000000000000000000000001","body_len":42,"referred_by_url":"https://www.cftc.gov/IndustryOversight/IndustryFilings/TradingOrganizationProducts/69864","referred_by_sha256_hex":"0000000000000000000000000000000000000000000000000000000000000002"}"#;
+        assert_eq!(
+            decode_governing_envelope("issuer", "http/governing", ok_env)
+                .expect("valid referrer")
+                .len(),
+            1
+        );
+        let bad_env = br#"{"source_url":"https://www.cftc.gov/filings/ptc/ex.xlsx","status":200,"sha256_hex":"0000000000000000000000000000000000000000000000000000000000000001","body_len":42,"referred_by_sha256_hex":"not-hex"}"#;
+        assert!(decode_governing_envelope("issuer", "http/governing", bad_env).is_err());
     }
 }

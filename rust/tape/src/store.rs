@@ -255,6 +255,38 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             ));
         }
         let is_last = Some(pos) == ledger_last_pos;
+        if !is_last {
+            if let Some((_sha256, expected_bytes, sealed_runs)) =
+                retention.sealed_ledgers.get(idx)
+            {
+                let meta = fs::metadata(path)?;
+                if !meta.is_file() || meta.len() != *expected_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "sealed permanent ledger_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                            expected_bytes,
+                            meta.len()
+                        ),
+                    ));
+                }
+                let mut seg_runs = SeqRuns::new();
+                for &run in sealed_runs {
+                    seg_runs.insert_run(run);
+                }
+                if ledger_runs.intersects(&seg_runs) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate ledger seq in sealed receipt for ledger_{idx:08}.zst"),
+                    ));
+                }
+                for &run in sealed_runs {
+                    ledger_runs.insert_run(run);
+                }
+                max_ledger_idx = Some(*idx);
+                continue;
+            }
+        }
         let envs = if is_last {
             let recov = recover_raw_segment_tail(path, decode_body)?;
             if !recov.removed_empty {
@@ -536,6 +568,7 @@ struct Inner {
     ledger_writer: Option<SegmentWriter>,
     market_writer: Option<SegmentWriter>,
     retention_writer: Option<SegmentWriter>,
+    open_ledger_runs: SeqRuns,
     open_market_runs: SeqRuns,
     closed_market_runs: BTreeMap<u64, SeqRuns>,
     retention: RetentionState,
@@ -569,6 +602,7 @@ impl TapeWriter {
                 ledger_writer: None,
                 market_writer: None,
                 retention_writer: None,
+                open_ledger_runs: SeqRuns::new(),
                 open_market_runs: SeqRuns::new(),
                 closed_market_runs: recov.closed_market_runs,
                 retention: recov.retention,
@@ -616,6 +650,7 @@ impl TapeWriter {
         guard.next_seq = recov.next_seq;
         guard.ledger_segment_index = recov.next_ledger_index;
         guard.market_segment_index = recov.next_market_index;
+        guard.open_ledger_runs = SeqRuns::new();
         guard.open_market_runs = SeqRuns::new();
         guard.closed_market_runs = recov.closed_market_runs;
         guard.retention = recov.retention;
@@ -757,8 +792,9 @@ impl TapeWriter {
                 }
             };
             guard.next_seq = env.seq.next();
-            if class == StorageClass::Rolling {
-                guard.open_market_runs.insert_seq(env.seq);
+            match class {
+                StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
+                StorageClass::Rolling => guard.open_market_runs.insert_seq(env.seq),
             }
             written_count += 1;
 
@@ -994,8 +1030,9 @@ impl TapeWriter {
 
         // Advance sequence strictly AFTER write/flush/fsync succeeds.
         guard.next_seq = env.seq.next();
-        if class == StorageClass::Rolling {
-            guard.open_market_runs.insert_seq(env.seq);
+        match class {
+            StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
+            StorageClass::Rolling => guard.open_market_runs.insert_seq(env.seq),
         }
 
         if should_rotate {
@@ -1022,9 +1059,30 @@ impl TapeWriter {
         Ok(env)
     }
 
+    fn seal_ledger_receipt_locked(guard: &mut Inner, closed_idx: u64) -> io::Result<()> {
+        let finished_runs = std::mem::take(&mut guard.open_ledger_runs);
+        if finished_runs.is_empty() {
+            return Ok(());
+        }
+        let path = guard.dir.join(ledger_segment_name(closed_idx));
+        let (file_sha256, file_bytes) = hash_file(&path)?;
+        let rec = RetentionRecord::LedgerSegmentSealed {
+            segment_index: closed_idx,
+            file_sha256,
+            file_bytes,
+            seq_runs: finished_runs.to_vec(),
+        };
+        let dir = guard.dir.clone();
+        append_retention_durable(&dir, &mut guard.retention_writer, &rec)?;
+        guard.retention.apply(rec)?;
+        Ok(())
+    }
+
     fn rotate_ledger_locked(guard: &mut Inner) -> io::Result<()> {
+        let closed_idx = guard.ledger_segment_index;
         if let Some(writer) = guard.ledger_writer.take() {
             writer.finish()?;
+            Self::seal_ledger_receipt_locked(guard, closed_idx)?;
         }
         guard.ledger_segment_index = guard
             .ledger_segment_index
@@ -1220,9 +1278,12 @@ impl TapeWriter {
             guard.ledger_writer = Some(SegmentWriter::create(&path)?);
         }
         if let Some(mut lw) = guard.ledger_writer.take() {
+            let closed_idx = guard.ledger_segment_index;
             lw.append(&env)?;
             lw.finish()?;
             guard.next_seq = env.seq.next();
+            guard.open_ledger_runs.insert_seq(env.seq);
+            Self::seal_ledger_receipt_locked(&mut guard, closed_idx)?;
             for sub in &guard.subscribers {
                 let _ = sub.try_send(env.clone());
             }
@@ -2134,6 +2195,71 @@ mod tests {
             seqs.push(env.seq.0);
         }
         assert_eq!(seqs, vec![0, 1, 2, 5, 6]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_segment_sealed_receipts_enable_o1_reopen_and_reject_size_tampering() {
+        let dir = fresh_dir("sealed-ledger-o1");
+        let cfg = TapeConfig {
+            max_segment_bytes: 256,
+            retain_closed_segments: None,
+            archive_dir: None,
+            blob_dir: None,
+        };
+        let writer = TapeWriter::open(&dir, cfg.clone()).expect("open");
+        for i in 0..8u64 {
+            let payload = vec![b'A' + u8::try_from(i).expect("small"); 200];
+            let _ = writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "rest/events_open".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("append ledger");
+        }
+        writer.close("sealed").expect("close");
+
+        let ledgers = list_ledger_segments(&dir).expect("list ledgers");
+        assert!(ledgers.len() >= 4, "expected multiple rotated ledger segments");
+
+        // Reopen uses O(1) LedgerSegmentSealed receipts for all non-final sealed segments and
+        // preserves exact next_seq = 9 (8 frames + 1 Stopped).
+        let writer2 = TapeWriter::open(&dir, cfg.clone()).expect("o1 reopen");
+        assert_eq!(writer2.next_seq(), Seq(9));
+        writer2.close("sealed2").expect("close2");
+
+        // Verify full TapeReader reads all 10 records cleanly.
+        let mut reader = TapeReader::open(&dir).expect("reader");
+        let mut count = 0u64;
+        while let Some(env) = reader.read_next().expect("read") {
+            assert_eq!(env.seq, Seq(count));
+            count += 1;
+        }
+        assert_eq!(count, 10);
+
+        // Adversarial control: mutating byte length of sealed non-final ledger_00000000.zst MUST
+        // be rejected immediately by TapeWriter::open!
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(dir.join("ledger_00000000.zst"))
+                .expect("open ledger 0");
+            f.write_all(b"tamper").expect("append tamper");
+        }
+        let err = match TapeWriter::open(&dir, cfg) {
+            Ok(_) => panic!("tampered sealed ledger must fail TapeWriter::open"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let _ = fs::remove_dir_all(&dir);
     }

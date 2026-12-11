@@ -475,12 +475,14 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     };
     let governing_queue = Arc::new(governing::GoverningQueue::new(gov_wake.clone()));
+    let governing_cache = Arc::new(governing::GoverningUrlCache::load(&writer.blob_store()));
     let gov_stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
     if config.enable_feeds {
         let q = Arc::clone(&governing_queue);
         let w = Arc::clone(&writer);
         let g = Arc::clone(&rate_governor);
         let t = Arc::clone(&config.trust);
+        let uc = Arc::clone(&governing_cache);
         let s = stop.clone();
         match thread::Builder::new()
             .name("governing-fetcher".to_owned())
@@ -491,6 +493,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     w,
                     g,
                     t,
+                    uc,
                     gov_poll,
                     gov_wake,
                     s,
@@ -1114,6 +1117,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 let w = Arc::clone(&writer);
                 let gov = Arc::clone(&rate_governor);
                 let t = Arc::clone(&config.trust);
+                let uc = Arc::clone(&governing_cache);
                 let s = stop.clone();
                 match thread::Builder::new().name(thread_name.clone()).spawn(move || {
                     governing::run_governing_root_worker(
@@ -1126,6 +1130,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                         w,
                         gov,
                         t,
+                        uc,
                         s,
                     );
                 }) {

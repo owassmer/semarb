@@ -11,12 +11,15 @@
 //! tape store. Replay verifies the archived bytes against that recorded digest and length.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tape::blob::digest_hex;
+use tape::blob::{digest_hex, sha256_bytes, BlobStore};
 use tape::clock;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
@@ -32,6 +35,233 @@ use crate::StopSignal;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REDIRECTS: usize = 5;
+const MAX_RATE_LIMIT_RETRIES: usize = 6;
+const DETAIL_REFRESH_NS: u64 = 6 * 3_600 * 1_000_000_000;
+const URL_CACHE_FILENAME: &str = "governing_url_cache.jsonl";
+
+/// One queued governing-artifact fetch job carrying optional referring-page provenance (`D1`) and
+/// shared host-wide rate-governor origin (`B3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoverningFetchJob {
+    pub url: String,
+    pub referred_by_url: Option<String>,
+    pub referred_by_sha256_hex: Option<String>,
+    pub governor_origin: Option<String>,
+    pub force_recheck: bool,
+}
+
+/// Verified local resumption metadata for one previously fetched governing URL.
+///
+/// Strictly a local performance/dedup cache verified against [`BlobStore::has_blob`] on every
+/// lookup — never an authority. If a blob is missing or wrong-sized on disk, lookup returns `None`
+/// and the worker re-fetches immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedUrlEntry {
+    pub sha256: [u8; 32],
+    pub sha256_hex: String,
+    pub body_len: u64,
+    pub content_hash_hex: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_type: Option<String>,
+    pub last_checked_unix_ns: u64,
+    pub referrers: BTreeSet<(String, String)>,
+}
+
+/// Thread-safe, `BlobStore`-verified URL cache persisted alongside `<blob_dir>` so restarts resume
+/// cleanly without re-downloading thousands of verified immutable blobs while mutable HTML pages
+/// still re-validate via HTTP Conditional GET (`If-None-Match` / `If-Modified-Since`).
+pub struct GoverningUrlCache {
+    path: PathBuf,
+    entries: Mutex<BTreeMap<String, CachedUrlEntry>>,
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(b[i * 2])?;
+        let lo = nibble(b[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+impl GoverningUrlCache {
+    /// Load cached URL metadata from `<blob_dir>/governing_url_cache.jsonl`, retaining ONLY
+    /// entries whose blob file currently exists in `blobs` with exact `body_len`.
+    pub fn load(blobs: &BlobStore) -> Self {
+        let path = blobs.root().join(URL_CACHE_FILENAME);
+        let mut map: BTreeMap<String, CachedUrlEntry> = BTreeMap::new();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            for line in raw.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let (
+                    Some(url),
+                    Some(sha_hex),
+                    Some(body_len),
+                    Some(content_hash_hex),
+                    Some(last_checked_unix_ns),
+                ) = (
+                    v.get("url").and_then(Value::as_str),
+                    v.get("sha256_hex").and_then(Value::as_str),
+                    v.get("body_len").and_then(Value::as_u64),
+                    v.get("content_hash_hex").and_then(Value::as_str),
+                    v.get("last_checked_unix_ns").and_then(Value::as_u64),
+                ) else {
+                    continue;
+                };
+                let Some(sha256) = decode_hex_32(sha_hex) else {
+                    continue;
+                };
+                if !blobs.has_blob(&sha256, Some(body_len)) {
+                    continue;
+                }
+                let etag = v.get("etag").and_then(Value::as_str).map(str::to_owned);
+                let last_modified = v
+                    .get("last_modified")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let content_type = v
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mut referrers = match map.get(url) {
+                    Some(prev) => prev.referrers.clone(),
+                    None => BTreeSet::new(),
+                };
+                if let (Some(ru), Some(rs)) = (
+                    v.get("referred_by_url").and_then(Value::as_str),
+                    v.get("referred_by_sha256_hex").and_then(Value::as_str),
+                ) {
+                    referrers.insert((ru.to_owned(), rs.to_owned()));
+                }
+                map.insert(
+                    url.to_owned(),
+                    CachedUrlEntry {
+                        sha256,
+                        sha256_hex: sha_hex.to_owned(),
+                        body_len,
+                        content_hash_hex: content_hash_hex.to_owned(),
+                        etag,
+                        last_modified,
+                        content_type,
+                        last_checked_unix_ns,
+                        referrers,
+                    },
+                );
+            }
+        }
+        Self {
+            path,
+            entries: Mutex::new(map),
+        }
+    }
+
+    /// Return the cached entry for `url` ONLY IF its content-addressed blob still exists on disk
+    /// with exact `body_len`.
+    pub fn get_verified(&self, url: &str, blobs: &BlobStore) -> Option<CachedUrlEntry> {
+        let guard = self.entries.lock().expect("url cache mutex");
+        let entry = guard.get(url)?;
+        if blobs.has_blob(&entry.sha256, Some(entry.body_len)) {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Record/update a verified entry in memory and append one compact line to disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        url: &str,
+        sha256: [u8; 32],
+        body_len: u64,
+        content_hash_hex: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        content_type: Option<String>,
+        last_checked_unix_ns: u64,
+        referred_by: Option<(&str, &str)>,
+    ) {
+        let sha_hex = digest_hex(&sha256);
+        let mut guard = self.entries.lock().expect("url cache mutex");
+        let mut referrers = match guard.get(url) {
+            Some(prev) => prev.referrers.clone(),
+            None => BTreeSet::new(),
+        };
+        if let Some((ru, rs)) = referred_by {
+            referrers.insert((ru.to_owned(), rs.to_owned()));
+        }
+        guard.insert(
+            url.to_owned(),
+            CachedUrlEntry {
+                sha256,
+                sha256_hex: sha_hex.clone(),
+                body_len,
+                content_hash_hex: content_hash_hex.clone(),
+                etag: etag.clone(),
+                last_modified: last_modified.clone(),
+                content_type: content_type.clone(),
+                last_checked_unix_ns,
+                referrers,
+            },
+        );
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("url".to_owned(), json!(url));
+        obj.insert("sha256_hex".to_owned(), json!(sha_hex));
+        obj.insert("body_len".to_owned(), json!(body_len));
+        obj.insert("content_hash_hex".to_owned(), json!(content_hash_hex));
+        obj.insert("last_checked_unix_ns".to_owned(), json!(last_checked_unix_ns));
+        if let Some(tag) = etag {
+            obj.insert("etag".to_owned(), json!(tag));
+        }
+        if let Some(lm) = last_modified {
+            obj.insert("last_modified".to_owned(), json!(lm));
+        }
+        if let Some(ct) = content_type {
+            obj.insert("content_type".to_owned(), json!(ct));
+        }
+        if let Some((ru, rs)) = referred_by {
+            obj.insert("referred_by_url".to_owned(), json!(ru));
+            obj.insert("referred_by_sha256_hex".to_owned(), json!(rs));
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Hold the mutex across a single atomic `write_all` buffer so concurrent governing root
+        // threads and `governing-fetcher` NEVER interleave JSON lines on disk.
+        let mut line = Value::Object(obj).to_string();
+        line.push('\n');
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+        drop(guard);
+    }
+
+    /// Update only `last_checked_unix_ns` in memory after a `304 Not Modified` validation.
+    pub fn touch_checked(&self, url: &str, now_ns: u64) {
+        let mut guard = self.entries.lock().expect("url cache mutex");
+        if let Some(entry) = guard.get_mut(url) {
+            entry.last_checked_unix_ns = now_ns;
+        }
+    }
+}
 
 /// Thread-safe deduplicated FIFO queue of governing URLs awaiting immediate acquisition.
 pub struct GoverningQueue {
@@ -40,8 +270,8 @@ pub struct GoverningQueue {
 }
 
 struct QueueInner {
-    pending: VecDeque<String>,
-    seen: BTreeSet<String>,
+    pending: VecDeque<GoverningFetchJob>,
+    seen: BTreeSet<(String, Option<String>)>,
 }
 
 impl GoverningQueue {
@@ -58,14 +288,43 @@ impl GoverningQueue {
     /// Enqueue `url` for immediate fetch if it is a valid `https://` URL and has not already been
     /// queued in this run. Wakes the fetcher immediately on insertion.
     pub fn enqueue_url(&self, url: &str) -> bool {
+        self.enqueue_url_with_referrer(url, None, None)
+    }
+
+    /// Enqueue `url` alongside its referring page's URL and verified SHA-256 hex digest (`D1`).
+    pub fn enqueue_url_with_referrer(
+        &self,
+        url: &str,
+        referred_by_url: Option<&str>,
+        referred_by_sha256_hex: Option<&str>,
+    ) -> bool {
+        self.enqueue_url_with_provenance(url, referred_by_url, referred_by_sha256_hex, None)
+    }
+
+    /// Enqueue `url` with referring-page provenance (`D1`) and explicit shared rate-governor
+    /// origin (`B3`) so root crawlers and attachment downloads share one host-wide quota budget.
+    pub fn enqueue_url_with_provenance(
+        &self,
+        url: &str,
+        referred_by_url: Option<&str>,
+        referred_by_sha256_hex: Option<&str>,
+        governor_origin: Option<&str>,
+    ) -> bool {
         let trimmed = url.trim();
         if parse_https_url(trimmed).is_none() {
             return false;
         }
+        let ref_key = referred_by_url.map(str::to_owned);
         let inserted = {
             let mut guard = self.inner.lock().expect("governing queue mutex");
-            if guard.seen.insert(trimmed.to_owned()) {
-                guard.pending.push_back(trimmed.to_owned());
+            if guard.seen.insert((trimmed.to_owned(), ref_key.clone())) {
+                guard.pending.push_back(GoverningFetchJob {
+                    url: trimmed.to_owned(),
+                    referred_by_url: ref_key,
+                    referred_by_sha256_hex: referred_by_sha256_hex.map(str::to_owned),
+                    governor_origin: governor_origin.map(str::to_owned),
+                    force_recheck: false,
+                });
                 true
             } else {
                 false
@@ -85,8 +344,14 @@ impl GoverningQueue {
         }
         {
             let mut guard = self.inner.lock().expect("governing queue mutex");
-            guard.seen.insert(trimmed.to_owned());
-            guard.pending.push_back(trimmed.to_owned());
+            guard.seen.insert((trimmed.to_owned(), None));
+            guard.pending.push_back(GoverningFetchJob {
+                url: trimmed.to_owned(),
+                referred_by_url: None,
+                referred_by_sha256_hex: None,
+                governor_origin: None,
+                force_recheck: true,
+            });
         }
         let _ = self.wake.wake();
         true
@@ -173,7 +438,7 @@ impl GoverningQueue {
         added
     }
 
-    fn pop_next(&self) -> Option<String> {
+    fn pop_next(&self) -> Option<GoverningFetchJob> {
         let mut guard = self.inner.lock().expect("governing queue mutex");
         guard.pending.pop_front()
     }
@@ -391,14 +656,30 @@ fn path_allowed(target: &str, allowed_path_prefixes: &[String]) -> bool {
         .any(|pfx| has_prefix_bytes(path.as_bytes(), pfx.as_bytes()))
 }
 
-fn is_document_artifact_target(target: &str) -> bool {
-    let path = match target.split_once('?') {
+fn target_path_without_query(target: &str) -> &str {
+    match target.split_once('?') {
         Some((p, _)) => p,
         None => target,
+    }
+}
+
+/// Extract an ascending numeric pagination key (`?page=N`, `?p=N`, `?offset=N`) from a same-path
+/// horizontal pagination link so reverse-chronological indexes walk monotonically `0 -> 1 -> 2 ...`
+/// (newest filings first) without jumping to `rel="last"`.
+fn extract_pagination_sort_key(target: &str) -> u64 {
+    let Some((_, qs)) = target.split_once('?') else {
+        return 0;
     };
-    [".pdf", ".csv", ".txt", ".xml", ".json", ".docx", ".xlsx", ".zip"]
-        .iter()
-        .any(|suf| has_ascii_suffix_ci(path, suf))
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if matches!(k, "page" | "p" | "offset") {
+                if let Ok(n) = v.parse::<u64>() {
+                    return n;
+                }
+            }
+        }
+    }
+    u64::MAX
 }
 
 fn sleep_interruptible(total_ms: u128, stop: &StopSignal) {
@@ -414,6 +695,7 @@ fn sleep_interruptible(total_ms: u128, stop: &StopSignal) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_https_pooled(
     initial_url: &str,
     governor_origin: &str,
@@ -421,14 +703,17 @@ fn fetch_https_pooled(
     trust: &TrustStore,
     pool: &mut BTreeMap<(String, u16), HttpConnection>,
     allowed_hosts: Option<&[String]>,
+    extra_headers: &[Header],
     stop: &StopSignal,
 ) -> Result<(String, Response), String> {
     let mut current_url = initial_url.to_owned();
-    let hdrs = vec![
-        Header::plain("User-Agent", "SemArb/1.0"),
-        Header::plain("Accept-Encoding", "gzip"),
-    ];
-    for _hop in 0..=MAX_REDIRECTS {
+    let mut hdrs = Vec::with_capacity(2 + extra_headers.len());
+    hdrs.push(Header::plain("User-Agent", "SemArb/1.0"));
+    hdrs.push(Header::plain("Accept-Encoding", "gzip"));
+    hdrs.extend(extra_headers.iter().cloned());
+    let mut rate_limit_retries = 0usize;
+    let mut redirects = 0usize;
+    loop {
         if stop.is_stopped() {
             return Err("stopped".to_owned());
         }
@@ -498,7 +783,18 @@ fn fetch_https_pooled(
         };
         governor.observe_response(governor_origin, &resp);
 
+        if resp.status == 429 && rate_limit_retries < MAX_RATE_LIMIT_RETRIES {
+            // Respectful rate-limit backoff: `observe_response` already applied Retry-After or
+            // origin `default_backoff_ms` to `governor`, so the next `acquire` waits politely.
+            rate_limit_retries += 1;
+            continue;
+        }
+
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if redirects >= MAX_REDIRECTS {
+                return Err(format!("too many redirects fetching {initial_url}"));
+            }
+            redirects += 1;
             if let Some(loc) = resp.header("Location") {
                 if parse_https_url(loc).is_some() {
                     current_url = loc.to_owned();
@@ -514,37 +810,42 @@ fn fetch_https_pooled(
         }
         return Ok((current_url, resp));
     }
-    Err(format!("too many redirects fetching {initial_url}"))
 }
 
-fn persist_blob_and_governing_header(
+fn conditional_headers_from_cache(cached: Option<&CachedUrlEntry>) -> Vec<Header> {
+    let mut out = Vec::new();
+    if let Some(c) = cached {
+        if let Some(ref etag) = c.etag {
+            out.push(Header::plain("If-None-Match", etag));
+        }
+        if let Some(ref lm) = c.last_modified {
+            out.push(Header::plain("If-Modified-Since", lm));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_governing_header_for_digest(
     stream_id: u64,
     source_url: &str,
     final_url: &str,
-    resp: &Response,
-    body: &[u8],
+    sha256: &[u8; 32],
+    body_len: u64,
+    etag: Option<&str>,
+    content_type: Option<&str>,
+    published_unix_ns: Option<u64>,
+    supersedes_sha256_hex: Option<&str>,
+    referred_by_url: Option<&str>,
+    referred_by_sha256_hex: Option<&str>,
     writer: &TapeWriter,
 ) -> Result<(), String> {
     let observed_unix_ns = clock::now().wall_ns;
-    let body_len = u64::try_from(body.len())
-        .map_err(|_| format!("governing body length exceeds u64 for {final_url}"))?;
-    // Persist immutable content-addressed blob atomically (fsync + rename) BEFORE recording
-    // its SHA-256 header onto permanent `ledger_*.zst`.
-    let digest = writer
-        .blob_store()
-        .put(body)
-        .map_err(|e| format!("blob store put for {final_url}: {e}"))?;
-    let etag = resp.header("ETag").map(str::to_owned);
-    let content_type = resp.header("Content-Type").map(str::to_owned);
-    let published_unix_ns = resp
-        .header("Last-Modified")
-        .and_then(parse_http_date_unix_ns);
-
     let mut obj = serde_json::Map::new();
     obj.insert("source_url".to_owned(), json!(source_url));
     obj.insert("final_url".to_owned(), json!(final_url));
     obj.insert("status".to_owned(), json!(200u16));
-    obj.insert("sha256_hex".to_owned(), json!(digest_hex(&digest)));
+    obj.insert("sha256_hex".to_owned(), json!(digest_hex(sha256)));
     obj.insert("body_len".to_owned(), json!(body_len));
     obj.insert("observed_unix_ns".to_owned(), json!(observed_unix_ns));
     if let Some(tag) = etag {
@@ -555,6 +856,15 @@ fn persist_blob_and_governing_header(
     }
     if let Some(pub_ns) = published_unix_ns {
         obj.insert("published_unix_ns".to_owned(), json!(pub_ns));
+    }
+    if let Some(sup) = supersedes_sha256_hex {
+        obj.insert("supersedes_sha256_hex".to_owned(), json!(sup));
+    }
+    if let Some(ru) = referred_by_url {
+        obj.insert("referred_by_url".to_owned(), json!(ru));
+    }
+    if let Some(rs) = referred_by_sha256_hex {
+        obj.insert("referred_by_sha256_hex".to_owned(), json!(rs));
     }
 
     let payload = Value::Object(obj).to_string().into_bytes();
@@ -575,29 +885,150 @@ fn persist_blob_and_governing_header(
     Ok(())
 }
 
-fn fetch_and_record_governing_url_pooled(
+#[allow(clippy::too_many_arguments)]
+fn persist_blob_and_governing_header(
     stream_id: u64,
     source_url: &str,
+    final_url: &str,
+    resp: &Response,
+    body: &[u8],
+    supersedes_sha256_hex: Option<&str>,
+    referred_by_url: Option<&str>,
+    referred_by_sha256_hex: Option<&str>,
+    writer: &TapeWriter,
+) -> Result<([u8; 32], u64), String> {
+    let body_len = u64::try_from(body.len())
+        .map_err(|_| format!("governing body length exceeds u64 for {final_url}"))?;
+    // Persist immutable content-addressed blob atomically (fsync + rename) BEFORE recording
+    // its SHA-256 header onto permanent `ledger_*.zst`.
+    let digest = writer
+        .blob_store()
+        .put(body)
+        .map_err(|e| format!("blob store put for {final_url}: {e}"))?;
+    let etag = resp.header("ETag");
+    let content_type = resp.header("Content-Type");
+    let published_unix_ns = resp
+        .header("Last-Modified")
+        .and_then(parse_http_date_unix_ns);
+
+    append_governing_header_for_digest(
+        stream_id,
+        source_url,
+        final_url,
+        &digest,
+        body_len,
+        etag,
+        content_type,
+        published_unix_ns,
+        supersedes_sha256_hex,
+        referred_by_url,
+        referred_by_sha256_hex,
+        writer,
+    )?;
+    Ok((digest, body_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_and_record_governing_job_pooled(
+    stream_id: u64,
+    job: &GoverningFetchJob,
     writer: &TapeWriter,
     governor: &RateGovernor,
     trust: &TrustStore,
     pool: &mut BTreeMap<(String, u16), HttpConnection>,
+    cache: Option<&GoverningUrlCache>,
     stop: &StopSignal,
 ) -> Result<(), String> {
-    let (current_url, resp) =
-        fetch_https_pooled(source_url, "issuer", governor, trust, pool, None, stop)?;
+    let cached = cache.and_then(|c| c.get_verified(&job.url, &writer.blob_store()));
+    if !job.force_recheck {
+        if let Some(ref entry) = cached {
+            match (
+                job.referred_by_url.as_deref(),
+                job.referred_by_sha256_hex.as_deref(),
+            ) {
+                (Some(ru), Some(rs)) => {
+                    if !entry.referrers.contains(&(ru.to_owned(), rs.to_owned())) {
+                        // Record the new referring-page edge against the already-verified blob
+                        // with zero redundant network transfer.
+                        append_governing_header_for_digest(
+                            stream_id,
+                            &job.url,
+                            &job.url,
+                            &entry.sha256,
+                            entry.body_len,
+                            entry.etag.as_deref(),
+                            entry.content_type.as_deref(),
+                            entry
+                                .last_modified
+                                .as_deref()
+                                .and_then(parse_http_date_unix_ns),
+                            None,
+                            Some(ru),
+                            Some(rs),
+                            writer,
+                        )?;
+                        if let Some(c) = cache {
+                            c.record(
+                                &job.url,
+                                entry.sha256,
+                                entry.body_len,
+                                entry.content_hash_hex.clone(),
+                                entry.etag.clone(),
+                                entry.last_modified.clone(),
+                                entry.content_type.clone(),
+                                clock::now().wall_ns,
+                                Some((ru, rs)),
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    let extra_headers = if job.force_recheck {
+        Vec::new()
+    } else {
+        conditional_headers_from_cache(cached.as_ref())
+    };
+    let gov_origin = match job.governor_origin.as_deref() {
+        Some(o) if !o.is_empty() => o,
+        _ => "issuer",
+    };
+    let (current_url, resp) = fetch_https_pooled(
+        &job.url,
+        gov_origin,
+        governor,
+        trust,
+        pool,
+        None,
+        &extra_headers,
+        stop,
+    )?;
+
+    if resp.status == 304 {
+        if let Some(c) = cache {
+            c.touch_checked(&job.url, clock::now().wall_ns);
+        }
+        return Ok(());
+    }
 
     let observed_unix_ns = clock::now().wall_ns;
     if resp.status == 404 || resp.status == 410 {
-        let envelope = json!({
-            "source_url": source_url,
-            "final_url": current_url,
-            "status": resp.status,
-            "detail": format!("HTTP {}", resp.status),
-            "observed_unix_ns": observed_unix_ns,
-        })
-        .to_string()
-        .into_bytes();
+        let mut obj = serde_json::Map::new();
+        obj.insert("source_url".to_owned(), json!(job.url));
+        obj.insert("final_url".to_owned(), json!(current_url));
+        obj.insert("status".to_owned(), json!(resp.status));
+        obj.insert("detail".to_owned(), json!(format!("HTTP {}", resp.status)));
+        obj.insert("observed_unix_ns".to_owned(), json!(observed_unix_ns));
+        if let Some(ref ru) = job.referred_by_url {
+            obj.insert("referred_by_url".to_owned(), json!(ru));
+        }
+        if let Some(ref rs) = job.referred_by_sha256_hex {
+            obj.insert("referred_by_sha256_hex".to_owned(), json!(rs));
+        }
         writer
             .append_with_class(
                 Record::Frame {
@@ -607,7 +1038,7 @@ fn fetch_and_record_governing_url_pooled(
                     account: String::new(),
                     direction: Direction::In,
                     kind: resp.status,
-                    payload: envelope,
+                    payload: Value::Object(obj).to_string().into_bytes(),
                 },
                 StorageClass::Permanent,
             )
@@ -620,7 +1051,63 @@ fn fetch_and_record_governing_url_pooled(
     }
 
     let body = gunzip_strict_body(&resp)?;
-    persist_blob_and_governing_header(stream_id, source_url, &current_url, &resp, &body, writer)
+    let raw_sha = sha256_bytes(&body);
+    let raw_sha_hex = digest_hex(&raw_sha);
+    let supersedes = match cached.as_ref() {
+        Some(prev) if prev.sha256_hex != raw_sha_hex => Some(prev.sha256_hex.as_str()),
+        _ => None,
+    };
+    let (digest, body_len) = persist_blob_and_governing_header(
+        stream_id,
+        &job.url,
+        &current_url,
+        &resp,
+        &body,
+        supersedes,
+        job.referred_by_url.as_deref(),
+        job.referred_by_sha256_hex.as_deref(),
+        writer,
+    )?;
+    if let Some(c) = cache {
+        let ref_pair = match (
+            job.referred_by_url.as_deref(),
+            job.referred_by_sha256_hex.as_deref(),
+        ) {
+            (Some(ru), Some(rs)) => Some((ru, rs)),
+            _ => None,
+        };
+        c.record(
+            &job.url,
+            digest,
+            body_len,
+            raw_sha_hex,
+            resp.header("ETag").map(str::to_owned),
+            resp.header("Last-Modified").map(str::to_owned),
+            resp.header("Content-Type").map(str::to_owned),
+            observed_unix_ns,
+            ref_pair,
+        );
+    }
+    Ok(())
+}
+
+fn fetch_and_record_governing_url_pooled(
+    stream_id: u64,
+    source_url: &str,
+    writer: &TapeWriter,
+    governor: &RateGovernor,
+    trust: &TrustStore,
+    pool: &mut BTreeMap<(String, u16), HttpConnection>,
+    stop: &StopSignal,
+) -> Result<(), String> {
+    let job = GoverningFetchJob {
+        url: source_url.to_owned(),
+        referred_by_url: None,
+        referred_by_sha256_hex: None,
+        governor_origin: None,
+        force_recheck: true,
+    };
+    fetch_and_record_governing_job_pooled(stream_id, &job, writer, governor, trust, pool, None, stop)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,6 +1165,8 @@ fn run_governing_root_cycle(
     governor: &RateGovernor,
     trust: &TrustStore,
     pool: &mut BTreeMap<(String, u16), HttpConnection>,
+    cache: Option<&GoverningUrlCache>,
+    detail_refresh_ns: u64,
     stop: &StopSignal,
 ) -> Result<bool, String> {
     match &spec.kind {
@@ -710,11 +1199,16 @@ fn run_governing_root_cycle(
                     url.push_str(&codec::sources::percent_encode_query_value(tok));
                 }
                 let (final_url, resp) =
-                    fetch_https_pooled(&url, origin, governor, trust, pool, None, stop)?;
+                    fetch_https_pooled(&url, origin, governor, trust, pool, None, &[], stop)?;
                 pages += 1;
-                if resp.status == 403 || resp.status == 429 {
-                    let detail = format!("HTTP {} on {final_url} (access denied / rate gate)", resp.status);
-                    eprintln!("capture: governing root {origin}/{} blocked: {detail}", spec.name);
+                if resp.status == 403 {
+                    let detail = format!(
+                        "HTTP 403 on {final_url} (access denied / anti-bot gate)"
+                    );
+                    eprintln!(
+                        "capture: governing root {origin}/{} blocked: {detail}",
+                        spec.name
+                    );
                     record_governing_root_summary(
                         root_stream_id,
                         origin,
@@ -764,7 +1258,7 @@ fn run_governing_root_cycle(
                     let encoded = codec::sources::percent_encode_uri_path(key);
                     let doc_url = format!("https://{bucket_host}/{encoded}");
                     discovered += 1;
-                    if queue.enqueue_url(&doc_url) {
+                    if queue.enqueue_url_with_provenance(&doc_url, None, None, Some(origin)) {
                         enqueued += 1;
                     }
                 }
@@ -793,11 +1287,19 @@ fn run_governing_root_cycle(
             index_url,
             allowed_hosts,
             allowed_path_prefixes,
+            attachment_path_prefixes,
             max_depth,
         } => {
-            let mut bfs: VecDeque<(String, u8)> = VecDeque::new();
+            let index_base_path = parse_https_url(index_url)
+                .map(|p| target_path_without_query(&p.target).to_owned())
+                .ok_or_else(|| format!("invalid html_index url {index_url:?}"))?;
+
+            // Separate horizontal same-path pagination (depth 0, ascending page order so newest
+            // pages land first) from vertical child pages (depth 1..max_depth drained per page).
+            let mut index_pages: BTreeSet<(u64, String)> = BTreeSet::new();
+            let mut detail_queue: VecDeque<(String, u8)> = VecDeque::new();
             let mut visited: BTreeSet<String> = BTreeSet::new();
-            bfs.push_back((index_url.clone(), 0));
+            index_pages.insert((extract_pagination_sort_key(index_url), index_url.clone()));
             visited.insert(index_url.clone());
 
             let mut pages: u64 = 0;
@@ -805,16 +1307,41 @@ fn run_governing_root_cycle(
             let mut enqueued: u64 = 0;
             let mut last_status: u16 = 200;
 
-            while let Some((page_url, depth)) = bfs.pop_front() {
+            loop {
                 if stop.is_stopped() {
                     return Ok(false);
                 }
+                let next_item = match detail_queue.pop_front() {
+                    Some(item) => Some(item),
+                    None => index_pages
+                        .pop_first()
+                        .map(|(_, url)| (url, 0u8)),
+                };
+                let Some((page_url, depth)) = next_item else {
+                    break;
+                };
+
+                let cached = cache.and_then(|c| c.get_verified(&page_url, &writer.blob_store()));
+                let now_ns = clock::now().wall_ns;
+                // Recently validated detail pages (within `detail_refresh_ns`) skip redundant HTTP
+                // traffic across restarts while still re-validating on refresh schedules to catch
+                // mutable status changes (`Certified` -> `Stayed` / `Withdrawn`).
+                if depth > 0 && detail_refresh_ns > 0 {
+                    if let Some(ref entry) = cached {
+                        let age_ns = now_ns.checked_sub(entry.last_checked_unix_ns);
+                        if age_ns.is_some_and(|a| a < detail_refresh_ns) {
+                            continue;
+                        }
+                    }
+                }
+
                 if pages > 0 && spec.min_interval_ms > 0 {
                     sleep_interruptible(u128::from(spec.min_interval_ms), stop);
                     if stop.is_stopped() {
                         return Ok(false);
                     }
                 }
+                let cond_headers = conditional_headers_from_cache(cached.as_ref());
                 let (final_url, resp) = fetch_https_pooled(
                     &page_url,
                     origin,
@@ -822,16 +1349,19 @@ fn run_governing_root_cycle(
                     trust,
                     pool,
                     Some(allowed_hosts.as_slice()),
+                    &cond_headers,
                     stop,
                 )?;
                 pages += 1;
                 last_status = resp.status;
-                if resp.status == 403 || resp.status == 429 {
+                if resp.status == 403 {
                     let detail = format!(
-                        "HTTP {} on {final_url} (access denied / anti-bot or rate gate)",
-                        resp.status
+                        "HTTP 403 on {final_url} (access denied / anti-bot gate)"
                     );
-                    eprintln!("capture: governing root {origin}/{} blocked: {detail}", spec.name);
+                    eprintln!(
+                        "capture: governing root {origin}/{} blocked: {detail}",
+                        spec.name
+                    );
                     record_governing_root_summary(
                         root_stream_id,
                         origin,
@@ -850,7 +1380,83 @@ fn run_governing_root_cycle(
                 if resp.status == 404 || resp.status == 410 {
                     continue;
                 }
-                if resp.status != 200 {
+
+                let (body, page_sha_hex): (Vec<u8>, String) = if resp.status == 304 {
+                    if let Some(c) = cache {
+                        c.touch_checked(&page_url, clock::now().wall_ns);
+                    }
+                    if depth > 0 {
+                        // Mutable detail page unchanged since last validation.
+                        continue;
+                    }
+                    match cached {
+                        Some(ref entry) => match writer.blob_store().get_verified(&entry.sha256) {
+                            Ok(bytes) => (bytes, entry.sha256_hex.clone()),
+                            Err(_) => continue,
+                        },
+                        None => continue,
+                    }
+                } else if resp.status == 200 {
+                    let body = gunzip_strict_body(&resp)?;
+                    let stripped = codec::sources::strip_html_scripts(&body);
+                    let content_hash_hex = digest_hex(&sha256_bytes(&stripped));
+                    let unchanged_content = match cached.as_ref() {
+                        Some(prev) => prev.content_hash_hex == content_hash_hex,
+                        None => false,
+                    };
+                    let sha_hex = if unchanged_content {
+                        let prev = cached.as_ref().expect("cached present");
+                        if let Some(c) = cache {
+                            c.record(
+                                &page_url,
+                                prev.sha256,
+                                prev.body_len,
+                                content_hash_hex,
+                                resp.header("ETag")
+                                    .map(str::to_owned)
+                                    .or_else(|| prev.etag.clone()),
+                                resp.header("Last-Modified")
+                                    .map(str::to_owned)
+                                    .or_else(|| prev.last_modified.clone()),
+                                resp.header("Content-Type")
+                                    .map(str::to_owned)
+                                    .or_else(|| prev.content_type.clone()),
+                                clock::now().wall_ns,
+                                None,
+                            );
+                        }
+                        prev.sha256_hex.clone()
+                    } else {
+                        let supersedes = cached.as_ref().map(|prev| prev.sha256_hex.as_str());
+                        let (digest, body_len) = persist_blob_and_governing_header(
+                            gov_stream_id,
+                            &page_url,
+                            &final_url,
+                            &resp,
+                            &body,
+                            supersedes,
+                            None,
+                            None,
+                            writer,
+                        )?;
+                        let hex = digest_hex(&digest);
+                        if let Some(c) = cache {
+                            c.record(
+                                &page_url,
+                                digest,
+                                body_len,
+                                content_hash_hex,
+                                resp.header("ETag").map(str::to_owned),
+                                resp.header("Last-Modified").map(str::to_owned),
+                                resp.header("Content-Type").map(str::to_owned),
+                                clock::now().wall_ns,
+                                None,
+                            );
+                        }
+                        hex
+                    };
+                    (body, sha_hex)
+                } else {
                     let detail = format!("HTTP {} on {final_url}", resp.status);
                     record_governing_root_summary(
                         root_stream_id,
@@ -866,16 +1472,8 @@ fn run_governing_root_cycle(
                         writer,
                     )?;
                     return Err(detail);
-                }
-                let body = gunzip_strict_body(&resp)?;
-                persist_blob_and_governing_header(
-                    gov_stream_id,
-                    &page_url,
-                    &final_url,
-                    &resp,
-                    &body,
-                    writer,
-                )?;
+                };
+
                 let links = codec::sources::extract_html_href_urls(&final_url, &body);
                 for link in links {
                     let Some(parsed) = parse_https_url(&link) else {
@@ -886,20 +1484,32 @@ fn run_governing_root_cycle(
                     {
                         continue;
                     }
-                    if is_document_artifact_target(&parsed.target) {
-                        discovered += 1;
-                        if queue.enqueue_url(&link) {
-                            enqueued += 1;
-                        }
-                    } else if depth < *max_depth {
+                    let link_path = target_path_without_query(&parsed.target);
+                    if depth == 0 && link_path == index_base_path.as_str() {
+                        // Horizontal same-path pagination (e.g. `?page=1`, `?page=2`, ...) stays at
+                        // depth 0 in ascending order so full multi-hundred-page dockets close to EOF.
                         if visited.insert(link.clone()) {
-                            bfs.push_back((link, depth + 1));
+                            index_pages.insert((extract_pagination_sort_key(&parsed.target), link));
+                        }
+                        continue;
+                    }
+                    let is_attachment = !attachment_path_prefixes.is_empty()
+                        && path_allowed(&parsed.target, attachment_path_prefixes);
+                    if is_attachment || depth >= *max_depth {
+                        // Enqueue every attachment regardless of file extension or media type,
+                        // preserving the exact referring page URL, verified SHA-256 digest, and
+                        // shared host-wide rate-governor origin.
+                        discovered += 1;
+                        if queue.enqueue_url_with_provenance(
+                            &link,
+                            Some(&final_url),
+                            Some(&page_sha_hex),
+                            Some(origin),
+                        ) {
+                            enqueued += 1;
                         }
                     } else if visited.insert(link.clone()) {
-                        discovered += 1;
-                        if queue.enqueue_url(&link) {
-                            enqueued += 1;
-                        }
+                        detail_queue.push_back((link, depth + 1));
                     }
                 }
             }
@@ -937,6 +1547,7 @@ pub fn run_governing_root_worker(
     writer: Arc<TapeWriter>,
     governor: Arc<RateGovernor>,
     trust: Arc<TrustStore>,
+    cache: Arc<GoverningUrlCache>,
     stop: StopSignal,
 ) {
     let mut pool: BTreeMap<(String, u16), HttpConnection> = BTreeMap::new();
@@ -954,6 +1565,8 @@ pub fn run_governing_root_worker(
             &governor,
             &trust,
             &mut pool,
+            Some(&cache),
+            DETAIL_REFRESH_NS,
             &stop,
         ) {
             Ok(true) => {
@@ -984,6 +1597,7 @@ pub fn run_governing_fetcher(
     writer: Arc<TapeWriter>,
     governor: Arc<RateGovernor>,
     trust: Arc<TrustStore>,
+    cache: Arc<GoverningUrlCache>,
     poll: WakeablePoll,
     wake: WakeHandle,
     stop: StopSignal,
@@ -991,17 +1605,24 @@ pub fn run_governing_fetcher(
     let _wake_guard = stop.register_wake(wake);
     let mut pool: BTreeMap<(String, u16), HttpConnection> = BTreeMap::new();
     while !stop.is_stopped() {
-        while let Some(url) = queue.pop_next() {
+        while let Some(job) = queue.pop_next() {
             if stop.is_stopped() {
                 return;
             }
-            if let Err(err) = fetch_and_record_governing_url_pooled(
-                stream_id, &url, &writer, &governor, &trust, &mut pool, &stop,
+            if let Err(err) = fetch_and_record_governing_job_pooled(
+                stream_id,
+                &job,
+                &writer,
+                &governor,
+                &trust,
+                &mut pool,
+                Some(&cache),
+                &stop,
             ) {
                 if err == "stopped" || stop.is_stopped() {
                     return;
                 }
-                eprintln!("capture: governing fetch {url}: {err}");
+                eprintln!("capture: governing fetch {}: {err}", job.url);
             }
         }
         let _ = poll.wait_wake_only(Duration::from_millis(250));
@@ -1111,9 +1732,10 @@ mod tests {
         let q_bg = Arc::clone(&queue);
         let g_bg = Arc::clone(&gov);
         let t_bg = Arc::clone(&trust);
+        let c_bg = Arc::new(GoverningUrlCache::load(&writer.blob_store()));
         let s_bg = stop.clone();
         let worker = thread::spawn(move || {
-            run_governing_fetcher(99, q_bg, w_bg, g_bg, t_bg, poll, wake, s_bg);
+            run_governing_fetcher(99, q_bg, w_bg, g_bg, t_bg, c_bg, poll, wake, s_bg);
         });
 
         // 1. Trigger via venue JSON extraction (simulating Kalshi series declaration).
@@ -1430,13 +2052,15 @@ mod tests {
         let (poll, wake) = WakeablePoll::new().expect("wake pipe");
         let queue = Arc::new(GoverningQueue::new(wake.clone()));
 
+        let cache = Arc::new(GoverningUrlCache::load(&writer.blob_store()));
         let w_f = Arc::clone(&writer);
         let q_f = Arc::clone(&queue);
         let g_f = Arc::clone(&gov);
         let t_f = Arc::clone(&trust);
+        let c_f = Arc::clone(&cache);
         let s_f = stop.clone();
         let fetcher = thread::spawn(move || {
-            run_governing_fetcher(90, q_f, w_f, g_f, t_f, poll, wake, s_f);
+            run_governing_fetcher(90, q_f, w_f, g_f, t_f, c_f, poll, wake, s_f);
         });
 
         let spec = GoverningRootSpec {
@@ -1453,6 +2077,7 @@ mod tests {
         let q_r = Arc::clone(&queue);
         let g_r = Arc::clone(&gov);
         let t_r = Arc::clone(&trust);
+        let c_r = Arc::clone(&cache);
         let s_r = stop.clone();
         let root_worker = thread::spawn(move || {
             run_governing_root_worker(
@@ -1465,6 +2090,7 @@ mod tests {
                 w_r,
                 g_r,
                 t_r,
+                c_r,
                 s_r,
             );
         });
@@ -1598,13 +2224,15 @@ mod tests {
         let (poll, wake) = WakeablePoll::new().expect("wake pipe");
         let queue = Arc::new(GoverningQueue::new(wake.clone()));
 
+        let cache = Arc::new(GoverningUrlCache::load(&writer.blob_store()));
         let w_f = Arc::clone(&writer);
         let q_f = Arc::clone(&queue);
         let g_f = Arc::clone(&gov);
         let t_f = Arc::clone(&trust);
+        let c_f = Arc::clone(&cache);
         let s_f = stop.clone();
         let fetcher = thread::spawn(move || {
-            run_governing_fetcher(92, q_f, w_f, g_f, t_f, poll, wake, s_f);
+            run_governing_fetcher(92, q_f, w_f, g_f, t_f, c_f, poll, wake, s_f);
         });
 
         let spec = GoverningRootSpec {
@@ -1613,6 +2241,7 @@ mod tests {
                 index_url: format!("https://localhost:{port}/rulebook/CME/"),
                 allowed_hosts: vec!["localhost".to_owned()],
                 allowed_path_prefixes: vec!["/rulebook/".to_owned()],
+                attachment_path_prefixes: vec!["/rulebook/files/".to_owned()],
                 max_depth: 2,
             },
             every_n_cycles: 60,
@@ -1622,6 +2251,7 @@ mod tests {
         let q_r = Arc::clone(&queue);
         let g_r = Arc::clone(&gov);
         let t_r = Arc::clone(&trust);
+        let c_r = Arc::clone(&cache);
         let s_r = stop.clone();
         let root_worker = thread::spawn(move || {
             run_governing_root_worker(
@@ -1634,6 +2264,7 @@ mod tests {
                 w_r,
                 g_r,
                 t_r,
+                c_r,
                 s_r,
             );
         });
@@ -1739,11 +2370,13 @@ mod tests {
                 index_url: format!("https://localhost:{port}/rulebook/CME/"),
                 allowed_hosts: vec!["localhost".to_owned()],
                 allowed_path_prefixes: vec!["/rulebook/".to_owned()],
+                attachment_path_prefixes: vec!["/rulebook/files/".to_owned()],
                 max_depth: 2,
             },
             every_n_cycles: 1,
             min_interval_ms: 0,
         };
+        let cache = Arc::new(GoverningUrlCache::load(&writer.blob_store()));
         let w_r = Arc::clone(&writer);
         let q_r = Arc::clone(&queue);
         let g_r = Arc::clone(&gov);
@@ -1760,6 +2393,7 @@ mod tests {
                 w_r,
                 g_r,
                 t_r,
+                cache,
                 s_r,
             );
         });
@@ -1811,5 +2445,515 @@ mod tests {
         assert!(saw_blocked, "must persist explicit blocked=true summary on tape");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn governing_root_html_index_paginates_horizontally_preserves_referrers_and_tracks_mutable_status_revisions()
+    {
+        let cert = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key_der)
+                .expect("server tls"),
+        );
+        let trust = Arc::new(TrustStore::from_der_roots(&[cert_der]).expect("trust"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+
+        let phase = Arc::new(AtomicUsize::new(1));
+        let phase_srv = Arc::clone(&phase);
+        let request_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log_srv = Arc::clone(&request_log);
+        let srv_stop = StopSignal::new();
+        let srv_stop_bg = srv_stop.clone();
+
+        let srv = thread::spawn(move || {
+            let lm_v1 = "Fri, 11 Dec 2026 12:00:00 GMT";
+            let lm_v2 = "Fri, 11 Dec 2026 14:00:00 GMT";
+            while !srv_stop_bg.is_stopped() {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        let conn =
+                            ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+                        let mut tls = StreamOwned::new(conn, tcp);
+                        let mut buf = [0u8; 4096];
+                        let n = match tls.read(&mut buf) {
+                            Ok(n) if n > 0 => n,
+                            _ => continue,
+                        };
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let req_path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .expect("http request target")
+                            .to_owned();
+                        let has_ims_v1 = req_str.lines().any(|l| {
+                            l.trim()
+                                .eq_ignore_ascii_case(&format!("If-Modified-Since: {lm_v1}"))
+                        });
+                        req_log_srv.lock().expect("log").push(req_path.clone());
+                        let cur_phase = phase_srv.load(Ordering::SeqCst);
+
+                        let resp = match req_path.as_str() {
+                            // 3-page horizontal index (`page=0` also advertises `rel="last"` page=2
+                            // to verify monotonic ascending order 0 -> 1 -> 2, detail-first!).
+                            "/IndustryOversight/IndustryFilings/TradingOrganizationProducts" => {
+                                if cur_phase == 2 && has_ims_v1 {
+                                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                } else {
+                                    let ray = if cur_phase == 3 { "ray-3" } else { "ray-1" };
+                                    let body = format!(
+                                        concat!(
+                                            "<html><body>",
+                                            "<a href=\"/IndustryOversight/IndustryFilings/TradingOrganizationProducts/100\">F100</a>",
+                                            "<a href=\"?page=1\">Next</a>",
+                                            "<a href=\"?page=2\" rel=\"last\">Last</a>",
+                                            "<a href=\"/IndustryOversight/IndustryFilings/OtherIndex\">Nav</a>",
+                                            "<script>window.__CF='{}';</script></body></html>"
+                                        ),
+                                        ray
+                                    );
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                }
+                            }
+                            "/IndustryOversight/IndustryFilings/TradingOrganizationProducts?page=1" => {
+                                if cur_phase == 2 && has_ims_v1 {
+                                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                } else {
+                                    let body = "<html><body><a href=\"/IndustryOversight/IndustryFilings/TradingOrganizationProducts/101\">F101</a><a href=\"?page=2\">Next</a></body></html>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                }
+                            }
+                            "/IndustryOversight/IndustryFilings/TradingOrganizationProducts?page=2" => {
+                                if cur_phase == 2 && has_ims_v1 {
+                                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                } else {
+                                    let body = "<html><body><a href=\"/IndustryOversight/IndustryFilings/TradingOrganizationProducts/102\">F102</a></body></html>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                }
+                            }
+                            "/IndustryOversight/IndustryFilings/TradingOrganizationProducts/100" => {
+                                if cur_phase == 2 && has_ims_v1 {
+                                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                } else if cur_phase == 4 {
+                                    // Mutable status change: Certified -> Stayed + new stay order PDF!
+                                    let body = concat!(
+                                        "<html><body><p>Status: Stayed</p>",
+                                        "<a href=\"/media/14916/CME 11-12-26 Submission/download\">Download</a>",
+                                        "<a href=\"/filings/ptc/exhibit.xlsx\">Exhibit</a>",
+                                        "<a href=\"/filings/orgrules/stay_order.pdf\">Stay Order</a>",
+                                        "<script>window.__CF='ray-4';</script></body></html>"
+                                    );
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v2}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                } else {
+                                    let ray = if cur_phase == 3 { "ray-3" } else { "ray-1" };
+                                    let body = format!(
+                                        concat!(
+                                            "<html><body><p>Status: Certified</p>",
+                                            "<a href=\"/media/14916/CME 11-12-26 Submission/download\">Download</a>",
+                                            "<a href=\"/filings/ptc/exhibit.xlsx\">Exhibit</a>",
+                                            "<script>window.__CF='{}';</script></body></html>"
+                                        ),
+                                        ray
+                                    );
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                }
+                            }
+                            "/IndustryOversight/IndustryFilings/TradingOrganizationProducts/101" => {
+                                if cur_phase >= 2 && has_ims_v1 {
+                                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                } else {
+                                    let body = "<html><body><a href=\"/filings/ptc/f101.pdf\">F101</a></body></html>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                }
+                            }
+                            "/IndustryOversight/IndustryFilings/TradingOrganizationProducts/102" => {
+                                if cur_phase >= 2 && has_ims_v1 {
+                                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                } else {
+                                    let body = "<html><body><a href=\"/filings/ptc/f102.pdf\">F102</a></body></html>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLast-Modified: {lm_v1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                }
+                            }
+                            "/media/14916/CME%2011-12-26%20Submission/download" => {
+                                let body = "%PDF-1.4 DCO no-extension download with spaces";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/filings/ptc/exhibit.xlsx" => {
+                                let body = "PK-XLSX-EXHIBIT-BYTES";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/filings/ptc/f101.pdf" => {
+                                let body = "%PDF-1.4 F101";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/filings/ptc/f102.pdf" => {
+                                let body = "%PDF-1.4 F102";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/filings/orgrules/stay_order.pdf" => {
+                                let body = "%PDF-1.4 CFTC 40.11 STAY ORDER";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            other => panic!("unexpected CFTC-style target: {other}"),
+                        };
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-cftc-html-test-{}-{}",
+            std::process::id(),
+            clock::now().monotonic_ns
+        ));
+        let writer = Arc::new(TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open tape"));
+        let gov = Arc::new(RateGovernor::new());
+        let stop = StopSignal::new();
+        let (poll, wake) = WakeablePoll::new().expect("wake pipe");
+        let queue = Arc::new(GoverningQueue::new(wake.clone()));
+        let cache = Arc::new(GoverningUrlCache::load(&writer.blob_store()));
+
+        let w_f = Arc::clone(&writer);
+        let q_f = Arc::clone(&queue);
+        let g_f = Arc::clone(&gov);
+        let t_f = Arc::clone(&trust);
+        let c_f = Arc::clone(&cache);
+        let s_f = stop.clone();
+        let fetcher = thread::spawn(move || {
+            run_governing_fetcher(95, q_f, w_f, g_f, t_f, c_f, poll, wake, s_f);
+        });
+
+        let spec = GoverningRootSpec {
+            name: "dcm_products".to_owned(),
+            kind: GoverningRootKind::HtmlIndex {
+                index_url: format!(
+                    "https://localhost:{port}/IndustryOversight/IndustryFilings/TradingOrganizationProducts"
+                ),
+                allowed_hosts: vec!["localhost".to_owned()],
+                allowed_path_prefixes: vec![
+                    "/IndustryOversight/IndustryFilings/TradingOrganizationProducts".to_owned(),
+                    "/filings/".to_owned(),
+                    "/media/".to_owned(),
+                ],
+                attachment_path_prefixes: vec!["/filings/".to_owned(), "/media/".to_owned()],
+                max_depth: 1,
+            },
+            every_n_cycles: 60,
+            min_interval_ms: 0,
+        };
+        let mut pool = BTreeMap::new();
+
+        // Pass 1: initial full horizontal pagination (3 index pages + 3 detail pages + 4 attachments + 1 summary = 11 records).
+        assert!(
+            !run_governing_root_cycle(
+                "cftc", 96, 95, &spec, &queue, &writer, &gov, &trust, &mut pool, Some(&cache), 0, &stop
+            )
+            .expect("pass 1")
+        );
+        for _ in 0..100 {
+            if writer.next_seq().0 >= 11 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(writer.next_seq().0, 11);
+
+        // Verify monotonic detail-first horizontal order: page0 -> detail100 -> page1 -> detail101 -> page2 -> detail102!
+        {
+            let log = request_log.lock().expect("log");
+            let idx_p0 = log.iter().position(|p| p == "/IndustryOversight/IndustryFilings/TradingOrganizationProducts").expect("p0");
+            let idx_d100 = log.iter().position(|p| p == "/IndustryOversight/IndustryFilings/TradingOrganizationProducts/100").expect("d100");
+            let idx_p1 = log.iter().position(|p| p == "/IndustryOversight/IndustryFilings/TradingOrganizationProducts?page=1").expect("p1");
+            let idx_d101 = log.iter().position(|p| p == "/IndustryOversight/IndustryFilings/TradingOrganizationProducts/101").expect("d101");
+            let idx_p2 = log.iter().position(|p| p == "/IndustryOversight/IndustryFilings/TradingOrganizationProducts?page=2").expect("p2");
+            assert!(idx_p0 < idx_d100 && idx_d100 < idx_p1 && idx_p1 < idx_d101 && idx_d101 < idx_p2);
+        }
+
+        // Pass 2: Conditional GET 304 Not Modified -> ONLY 1 new summary frame (0 duplicate page/attachment frames!).
+        phase.store(2, Ordering::SeqCst);
+        assert!(
+            !run_governing_root_cycle(
+                "cftc", 96, 95, &spec, &queue, &writer, &gov, &trust, &mut pool, Some(&cache), 0, &stop
+            )
+            .expect("pass 2")
+        );
+        assert_eq!(writer.next_seq().0, 12, "304 pass must write only 1 root summary");
+
+        // Pass 3: Unconditional 200 with ONLY rotating `<script>` ray nonce changed -> 0 spurious revisions!
+        phase.store(3, Ordering::SeqCst);
+        assert!(
+            !run_governing_root_cycle(
+                "cftc", 96, 95, &spec, &queue, &writer, &gov, &trust, &mut pool, Some(&cache), 0, &stop
+            )
+            .expect("pass 3")
+        );
+        assert_eq!(writer.next_seq().0, 13, "script-only ray change must not emit spurious revisions");
+
+        // Pass 4: Mutable status flips Certified -> Stayed + new stay_order.pdf ->
+        // emits new detail revision (with supersedes_sha256_hex) + fetches stay_order.pdf + 1 summary = +3 records (total 16).
+        phase.store(4, Ordering::SeqCst);
+        assert!(
+            !run_governing_root_cycle(
+                "cftc", 96, 95, &spec, &queue, &writer, &gov, &trust, &mut pool, Some(&cache), 0, &stop
+            )
+            .expect("pass 4")
+        );
+        for _ in 0..100 {
+            if writer.next_seq().0 >= 16 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(writer.next_seq().0, 16);
+
+        stop.trigger("done");
+        fetcher.join().expect("join fetcher");
+        srv_stop.trigger("done");
+        srv.join().expect("join srv");
+        writer.close("test_done").expect("close");
+
+        // Verify exact referring-page provenance, non-PDF attachment blobs, and ordered 2-revision lineage in View!
+        let mut reader = TapeReader::open(&dir).expect("open reader");
+        let blobs = reader.blob_store();
+        let mut fold = Fold::with_blob_store(blobs.clone());
+        let d100_url = format!(
+            "https://localhost:{port}/IndustryOversight/IndustryFilings/TradingOrganizationProducts/100"
+        );
+        let xlsx_url = format!("https://localhost:{port}/filings/ptc/exhibit.xlsx");
+        let media_url = format!(
+            "https://localhost:{port}/media/14916/CME%2011-12-26%20Submission/download"
+        );
+        let stay_url = format!("https://localhost:{port}/filings/orgrules/stay_order.pdf");
+        let mut ref_by_url: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut d100_supersedes: Option<String> = None;
+
+        while let Some(env) = reader.read_next().expect("read") {
+            let out = fold.take(&env);
+            assert!(out.decode_error.is_none(), "decode err: {:?}", out.decode_error);
+            if let Record::Frame {
+                origin,
+                channel,
+                payload,
+                ..
+            } = &env.record
+            {
+                if origin == "issuer" && channel == "http/governing" {
+                    let v: Value = serde_json::from_slice(payload).expect("json");
+                    if let (Some(su), Some(ru), Some(rs)) = (
+                        v.get("source_url").and_then(Value::as_str),
+                        v.get("referred_by_url").and_then(Value::as_str),
+                        v.get("referred_by_sha256_hex").and_then(Value::as_str),
+                    ) {
+                        ref_by_url.insert(su.to_owned(), (ru.to_owned(), rs.to_owned()));
+                    }
+                    if v.get("source_url").and_then(Value::as_str) == Some(d100_url.as_str()) {
+                        if let Some(sup) = v.get("supersedes_sha256_hex").and_then(Value::as_str) {
+                            d100_supersedes = Some(sup.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Both non-PDF (.xlsx) and extensionless (/download with spaces) attachments preserved with exact referrer!
+        let d100_src = Source::of(Scoped::of(b"url", d100_url.as_bytes()));
+        let d100_lin = fold.view().source_lineage(&d100_src).expect("d100 lineage");
+        assert_eq!(
+            d100_lin.revisions.len(),
+            2,
+            "mutable detail page Certified -> Stayed must produce exact 2 ordered revisions"
+        );
+        let v1_hex = digest_hex(&{
+            let mut a = [0u8; 32];
+            a.copy_from_slice(d100_lin.revisions[0].version.digest.bytes());
+            a
+        });
+        let v2_hex = digest_hex(&{
+            let mut a = [0u8; 32];
+            a.copy_from_slice(d100_lin.revisions[1].version.digest.bytes());
+            a
+        });
+        assert_eq!(d100_supersedes.as_deref(), Some(v1_hex.as_str()));
+        assert_eq!(ref_by_url.get(&xlsx_url), Some(&(d100_url.clone(), v1_hex.clone())));
+        assert_eq!(ref_by_url.get(&media_url), Some(&(d100_url.clone(), v1_hex)));
+        assert_eq!(ref_by_url.get(&stay_url), Some(&(d100_url.clone(), v2_hex)));
+
+        // 2. Restart resumption control: reloading GoverningUrlCache from disk verifies blobs;
+        //    deleting one blob immediately invalidates its cache entry!
+        let reloaded = GoverningUrlCache::load(&blobs);
+        let xlsx_entry = reloaded
+            .get_verified(&xlsx_url, &blobs)
+            .expect("reloaded xlsx cached");
+        assert_eq!(
+            blobs.get_verified(&xlsx_entry.sha256).expect("xlsx bytes"),
+            b"PK-XLSX-EXHIBIT-BYTES"
+        );
+        std::fs::remove_file(blobs.path_for(&xlsx_entry.sha256)).expect("delete blob");
+        assert!(
+            reloaded.get_verified(&xlsx_url, &blobs).is_none(),
+            "deleting blob must immediately invalidate cache entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn governing_url_cache_concurrent_writes_stay_atomic_and_http_429_backs_off_cleanly() {
+        // 1. Concurrency control: 8 threads x 25 records -> 200 valid non-interleaved JSON lines.
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-cache-atomic-test-{}-{}",
+            std::process::id(),
+            clock::now().monotonic_ns
+        ));
+        let blobs = BlobStore::new(dir.join("blobs"));
+        let sha = blobs.put(b"atomic test blob").expect("put");
+        let cache = Arc::new(GoverningUrlCache::load(&blobs));
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let c = Arc::clone(&cache);
+            threads.push(thread::spawn(move || {
+                for j in 0..25usize {
+                    let url = format!("https://example.test/doc/{t}/{j}.pdf");
+                    c.record(
+                        &url,
+                        sha,
+                        16,
+                        digest_hex(&sha),
+                        None,
+                        None,
+                        Some("application/pdf".to_owned()),
+                        1000,
+                        Some(("https://example.test/idx", &digest_hex(&sha))),
+                    );
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("join");
+        }
+        let raw = fs::read_to_string(blobs.root().join(URL_CACHE_FILENAME)).expect("read cache");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let v: Value = serde_json::from_str(line).expect("zero interleaved JSON lines");
+            assert!(v.get("url").and_then(Value::as_str).is_some());
+        }
+
+        // 2. HTTP 429 control: Retry-After backs off politely and succeeds on retry (unlike 403).
+        let cert = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key_der)
+                .expect("server tls"),
+        );
+        let trust = Arc::new(TrustStore::from_der_roots(&[cert_der]).expect("trust"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().expect("accept");
+                let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 9\r\nConnection: close\r\n\r\nslow down".to_owned()
+                } else {
+                    let body = "%PDF-1.4 recovered after polite 429 backoff";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                tls.write_all(resp.as_bytes()).expect("write");
+                tls.flush().expect("flush");
+            }
+        });
+        let writer = TapeWriter::open(&dir.join("tape"), TapeConfig::unbounded()).expect("open");
+        let gov = RateGovernor::new();
+        let stop = StopSignal::new();
+        let mut pool = BTreeMap::new();
+        let job = GoverningFetchJob {
+            url: format!("https://localhost:{port}/filings/ptc/retry.pdf"),
+            referred_by_url: None,
+            referred_by_sha256_hex: None,
+            governor_origin: Some("cftc".to_owned()),
+            force_recheck: false,
+        };
+        fetch_and_record_governing_job_pooled(
+            77, &job, &writer, &gov, &trust, &mut pool, Some(&cache), &stop,
+        )
+        .expect("429 should back off and succeed on retry");
+        srv.join().expect("join srv");
+        writer.close("done").expect("close");
+        let entry = cache
+            .get_verified(&job.url, &writer.blob_store())
+            .expect("cached after 429 retry");
+        assert_eq!(
+            writer.blob_store().get_verified(&entry.sha256).expect("blob"),
+            b"%PDF-1.4 recovered after polite 429 backoff"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

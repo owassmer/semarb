@@ -505,13 +505,17 @@ pub enum GoverningRootKind {
         prefix: String,
         allowed_suffixes: Vec<String>,
     },
-    /// Polite, rate-governed HTML index crawl up to `max_depth` hops, persisting each fetched
-    /// index page into `BlobStore` + `http/governing` and enqueueing every extracted document link
-    /// matching `allowed_hosts` and `allowed_path_prefixes`. Fails closed on HTTP `403`/`429`.
+    /// Polite, rate-governed HTML index crawl separating horizontal same-path pagination (depth 0
+    /// to EOF) from vertical child link depth (`max_depth`), persisting each fetched index/detail
+    /// page via `BlobStore` + `http/governing` (with HTTP conditional GET `304` + ordered revision
+    /// lineage on content change) and enqueueing every attachment link matching
+    /// `attachment_path_prefixes` (regardless of file extension/media type) or reached at
+    /// `max_depth` with referring-page provenance. Fails closed on HTTP `403`/`429`.
     HtmlIndex {
         index_url: String,
         allowed_hosts: Vec<String>,
         allowed_path_prefixes: Vec<String>,
+        attachment_path_prefixes: Vec<String>,
         max_depth: u8,
     },
 }

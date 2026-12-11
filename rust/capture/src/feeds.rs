@@ -622,22 +622,359 @@ fn log_http_status_once(
     }
 }
 
-fn should_record_page(
-    dedup_unchanged: bool,
-    page_hashes: &mut BTreeMap<String, [u8; 32]>,
-    page_key: String,
-    body: &[u8],
-) -> bool {
-    if !dedup_unchanged {
-        return true;
+const MAX_PAGE_HASH_ENTRIES: usize = 4_096;
+const MAX_DECL_HASH_ENTRIES: usize = 1_200_000;
+
+/// Venue-agnostic declaration-level semantic deduplicator for `dedup_unchanged` REST catalog pages.
+///
+/// Prevents volatile live quotes, volumes, open interest, cursors, and `updated_time` timestamps
+/// from forcing redundant multi-megabyte full-catalog re-dumps onto permanent `ledger_*.zst`,
+/// while strictly preserving 100% of raw wire frames whenever ANY listing, agreement, rule text,
+/// determination, lifecycle signal, or non-catalog event is new or changed. Strictly bounded in
+/// memory (zero unbounded cursor-URL growth).
+#[derive(Default)]
+struct SemanticPageDedup {
+    page_hashes: BTreeMap<String, [u8; 32]>,
+    decl_hashes: BTreeMap<Vec<u8>, [u8; 32]>,
+}
+
+fn feed_bytes_len(h: &mut tape::sha256::Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).expect("len fits u64");
+    h.update(&len.to_le_bytes());
+    h.update(bytes);
+}
+
+fn feed_scoped(h: &mut tape::sha256::Sha256, scoped: &exact::name::Scoped) {
+    feed_bytes_len(h, scoped.registry());
+    feed_bytes_len(h, scoped.code());
+}
+
+fn feed_mag(h: &mut tape::sha256::Sha256, m: &exact::num::Mag) {
+    let n = m.limb_len();
+    let n_u64 = u64::try_from(n).expect("limbs fit u64");
+    h.update(&n_u64.to_le_bytes());
+    for i in 0..n {
+        h.update(&m.limb_at(i).to_le_bytes());
     }
-    let h = sha256(body);
-    match page_hashes.get(&page_key) {
-        Some(prev) if prev == &h => false,
-        _ => {
-            page_hashes.insert(page_key, h);
-            true
+}
+
+fn feed_sign(h: &mut tape::sha256::Sha256, s: exact::num::Sign) {
+    h.update(&[match s {
+        exact::num::Sign::Pos => 1u8,
+        exact::num::Sign::Neg => 2u8,
+    }]);
+}
+
+fn feed_pos_q(h: &mut tape::sha256::Sha256, pq: &exact::num::PosQ) {
+    feed_mag(h, pq.numer().as_mag());
+    feed_mag(h, pq.denom().as_mag());
+}
+
+fn feed_q(h: &mut tape::sha256::Sha256, q: &exact::num::Q) {
+    match q {
+        exact::num::Q::Zero => h.update(&[0u8]),
+        exact::num::Q::Of { sign, size } => {
+            h.update(&[1u8]);
+            feed_sign(h, *sign);
+            feed_pos_q(h, size);
         }
+    }
+}
+
+fn feed_int(h: &mut tape::sha256::Sha256, v: &exact::num::Int) {
+    match v {
+        exact::num::Int::Zero => h.update(&[0u8]),
+        exact::num::Int::Of { sign, mag } => {
+            h.update(&[1u8]);
+            feed_sign(h, *sign);
+            feed_mag(h, mag.as_mag());
+        }
+    }
+}
+
+fn feed_instant(h: &mut tape::sha256::Sha256, inst: &exact::instant::UtcInstant) {
+    feed_scoped(h, inst.clock().id());
+    feed_int(h, inst.ticks_ns());
+    feed_mag(h, inst.precision().step_ns().as_mag());
+}
+
+fn feed_dim(h: &mut tape::sha256::Sha256, d: &exact::unit::Dimension) {
+    match d {
+        exact::unit::Dimension::Asset { asset } => {
+            h.update(&[1u8]);
+            feed_scoped(h, asset.id());
+        }
+        exact::unit::Dimension::Nanoseconds => h.update(&[2u8]),
+        exact::unit::Dimension::Ratio => h.update(&[3u8]),
+        exact::unit::Dimension::Probability => h.update(&[4u8]),
+        exact::unit::Dimension::Count => h.update(&[5u8]),
+    }
+}
+
+fn feed_unit(h: &mut tape::sha256::Sha256, u: &exact::unit::UnitSpec) {
+    feed_dim(h, u.numerator());
+    match u.denominator() {
+        exact::unit::Denominator::One => h.update(&[0u8]),
+        exact::unit::Denominator::Of { dimension } => {
+            h.update(&[1u8]);
+            feed_dim(h, dimension);
+        }
+    }
+    feed_pos_q(h, u.scale());
+}
+
+fn feed_leg(h: &mut tape::sha256::Sha256, leg: &exact::schema::Leg) {
+    feed_scoped(h, leg.instrument.id());
+    feed_sign(h, leg.sign);
+    feed_pos_q(h, &leg.ratio);
+}
+
+fn feed_params(h: &mut tape::sha256::Sha256, params: &[exact::schema::Param]) {
+    let n = u64::try_from(params.len()).expect("params len fits u64");
+    h.update(&n.to_le_bytes());
+    for p in params {
+        feed_scoped(h, p.quantity.id());
+        match &p.value {
+            exact::schema::ParamValue::Scalar { value } => {
+                h.update(&[1u8]);
+                feed_q(h, value);
+            }
+            exact::schema::ParamValue::Instant { value } => {
+                h.update(&[2u8]);
+                feed_instant(h, value);
+            }
+            exact::schema::ParamValue::Asset { asset } => {
+                h.update(&[3u8]);
+                feed_scoped(h, asset.id());
+            }
+            exact::schema::ParamValue::Quantity { quantity } => {
+                h.update(&[4u8]);
+                feed_scoped(h, quantity.id());
+            }
+            exact::schema::ParamValue::Flag { value } => {
+                h.update(&[5u8, if *value { 1u8 } else { 0u8 }]);
+            }
+            exact::schema::ParamValue::Legs { items } => {
+                h.update(&[6u8]);
+                let ln = u64::try_from(items.len()).expect("legs len fits u64");
+                h.update(&ln.to_le_bytes());
+                for leg in items {
+                    feed_leg(h, leg);
+                }
+            }
+            exact::schema::ParamValue::Agreement { agreement } => {
+                h.update(&[7u8]);
+                feed_scoped(h, agreement.id());
+            }
+            exact::schema::ParamValue::Source { source } => {
+                h.update(&[8u8]);
+                feed_scoped(h, source.id());
+            }
+            exact::schema::ParamValue::Inline { source, text } => {
+                h.update(&[9u8]);
+                feed_scoped(h, source.id());
+                feed_bytes_len(h, text.bytes());
+            }
+        }
+    }
+}
+
+fn entity_key(tag: u8, scoped: &exact::name::Scoped) -> Vec<u8> {
+    let r = scoped.registry();
+    let c = scoped.code();
+    let mut out = Vec::with_capacity(2 + r.len() + c.len());
+    out.push(tag);
+    out.extend_from_slice(r);
+    out.push(0);
+    out.extend_from_slice(c);
+    out
+}
+
+/// Extract canonical `(entity_key, content_sha256)` for idempotent catalog/declaration events.
+/// Returns `None` for any financial, order, fill, book, trade, RFQ, or clock event so such pages
+/// are ALWAYS recorded verbatim.
+fn semantic_catalog_event_hash(ev: &view::Event) -> Option<(Vec<u8>, [u8; 32])> {
+    match ev {
+        view::Event::ListingDeclared {
+            listing,
+            constituting_source,
+            params,
+            legs,
+        } => {
+            let mut h = tape::sha256::Sha256::new();
+            h.update(b"LD");
+            feed_scoped(&mut h, constituting_source.id());
+            feed_params(&mut h, params);
+            let ln = u64::try_from(legs.len()).expect("legs len fits u64");
+            h.update(&ln.to_le_bytes());
+            for leg in legs {
+                feed_leg(&mut h, leg);
+            }
+            Some((entity_key(b'L', listing.id()), h.finalize()))
+        }
+        view::Event::AgreementTerms { agreement, params } => {
+            let mut h = tape::sha256::Sha256::new();
+            h.update(b"AT");
+            feed_params(&mut h, params);
+            Some((entity_key(b'A', agreement.id()), h.finalize()))
+        }
+        view::Event::Determination {
+            listing,
+            value,
+            unit,
+            basis,
+            label,
+            preliminary,
+            stated_underlying,
+        } => {
+            let mut h = tape::sha256::Sha256::new();
+            h.update(b"DT");
+            feed_q(&mut h, value);
+            feed_unit(&mut h, unit);
+            h.update(&[match basis {
+                None => 0u8,
+                Some(exact::schema::FixBasis::Nominal) => 1u8,
+                Some(exact::schema::FixBasis::Fallback) => 2u8,
+                Some(exact::schema::FixBasis::Review) => 3u8,
+            }]);
+            feed_bytes_len(&mut h, label.as_bytes());
+            h.update(&[if *preliminary { 1u8 } else { 0u8 }]);
+            match stated_underlying {
+                None => h.update(&[0u8]),
+                Some(sv) => {
+                    h.update(&[1u8]);
+                    feed_bytes_len(&mut h, sv.text.as_bytes());
+                    match &sv.value {
+                        None => h.update(&[0u8]),
+                        Some(q) => {
+                            h.update(&[1u8]);
+                            feed_q(&mut h, q);
+                        }
+                    }
+                }
+            }
+            Some((entity_key(b'D', listing.id()), h.finalize()))
+        }
+        view::Event::LifecycleSignal {
+            origin,
+            target,
+            kind,
+            detail,
+            effective_at,
+        } => {
+            let mut h = tape::sha256::Sha256::new();
+            h.update(b"LS");
+            feed_bytes_len(&mut h, origin.as_bytes());
+            h.update(&[match kind {
+                view::LifecycleKind::Created => 1u8,
+                view::LifecycleKind::Activated => 2u8,
+                view::LifecycleKind::Halted => 3u8,
+                view::LifecycleKind::Resumed => 4u8,
+                view::LifecycleKind::Closed => 5u8,
+                view::LifecycleKind::Finalized => 6u8,
+                view::LifecycleKind::CorporateAction => 7u8,
+            }]);
+            feed_bytes_len(&mut h, detail.as_bytes());
+            match effective_at {
+                None => h.update(&[0u8]),
+                Some(inst) => {
+                    h.update(&[1u8]);
+                    feed_instant(&mut h, inst);
+                }
+            }
+            Some((entity_key(b'S', target.id()), h.finalize()))
+        }
+        view::Event::VenueTermDeclared(_)
+        | view::Event::BookSnapshot { .. }
+        | view::Event::BookUpdates { .. }
+        | view::Event::TradePrint { .. }
+        | view::Event::RfqSignal { .. }
+        | view::Event::SettlementFinalized { .. }
+        | view::Event::StreamTick { .. }
+        | view::Event::OfficialRelease { .. }
+        | view::Event::ClockReading { .. }
+        | view::Event::BalanceAttested { .. }
+        | view::Event::PositionAttested { .. }
+        | view::Event::CashPosting { .. }
+        | view::Event::HistoryWindow { .. }
+        | view::Event::OrderState { .. }
+        | view::Event::Fill { .. }
+        | view::Event::SourceServed { .. }
+        | view::Event::SourceUnavailable { .. }
+        | view::Event::Maintenance { .. }
+        | view::Event::WordStated { .. }
+        | view::Event::OrderSubmitted { .. }
+        | view::Event::OrderDispatched { .. }
+        | view::Event::ForecastIssued { .. } => None,
+    }
+}
+
+impl SemanticPageDedup {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_record_page(
+        &mut self,
+        dedup_unchanged: bool,
+        origin: &str,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        page_key: String,
+        body: &[u8],
+    ) -> bool {
+        if !dedup_unchanged {
+            return true;
+        }
+        let raw_hash = sha256(body);
+        if self.page_hashes.get(&page_key) == Some(&raw_hash) {
+            return false;
+        }
+
+        // Semantic declaration-level dedup: decode canonical domain events and skip writing raw
+        // pages whose declarations, determinations, and lifecycle states are 100% unchanged even
+        // when volatile quotes, volumes, open interest, updated_time, or cursors mutated.
+        let must_record = match codec::decode_frame(origin, channel, account, stream_id, body) {
+            Ok(events) if !events.is_empty() => {
+                let mut novel_or_changed = false;
+                let mut has_non_catalog = false;
+                let mut updates: Vec<(Vec<u8>, [u8; 32])> = Vec::with_capacity(events.len());
+                for ev in &events {
+                    match semantic_catalog_event_hash(ev) {
+                        Some((key, digest)) => {
+                            if self.decl_hashes.get(&key) != Some(&digest) {
+                                novel_or_changed = true;
+                                updates.push((key, digest));
+                            }
+                        }
+                        None => {
+                            has_non_catalog = true;
+                            break;
+                        }
+                    }
+                }
+                if has_non_catalog {
+                    true
+                } else {
+                    if self.decl_hashes.len() + updates.len() > MAX_DECL_HASH_ENTRIES {
+                        self.decl_hashes.clear();
+                    }
+                    for (k, d) in updates {
+                        self.decl_hashes.insert(k, d);
+                    }
+                    novel_or_changed
+                }
+            }
+            Ok(_) | Err(_) => true,
+        };
+
+        if self.page_hashes.len() >= MAX_PAGE_HASH_ENTRIES {
+            self.page_hashes.clear();
+        }
+        self.page_hashes.insert(page_key, raw_hash);
+        must_record
     }
 }
 
@@ -709,7 +1046,7 @@ pub fn run_rest_manifest_poller(
     }
     let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
     let mut wallet_genesis_done: BTreeSet<String> = BTreeSet::new();
-    let mut page_hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut page_dedup = SemanticPageDedup::new();
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut cycle: u64 = 0;
 
@@ -838,8 +1175,15 @@ pub fn run_rest_manifest_poller(
                         handle_page(&body, &val, 1);
                     }
                     let pk = format!("{ep_idx}:single");
-                    if should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body)
-                        && !record_http_body(
+                    if page_dedup.should_record_page(
+                        ep.dedup_unchanged,
+                        &origin,
+                        &ep.channel,
+                        &account,
+                        stream_id,
+                        pk,
+                        &body,
+                    ) && !record_http_body(
                             &writer,
                             &stop,
                             stream_id,
@@ -963,7 +1307,15 @@ pub fn run_rest_manifest_poller(
                         let pk = format!("{ep_idx}:p{page_num}");
                         let must_record = *stamp_genesis
                             || reached_genesis
-                            || should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body);
+                            || page_dedup.should_record_page(
+                                ep.dedup_unchanged,
+                                &origin,
+                                &ep.channel,
+                                &account,
+                                stream_id,
+                                pk,
+                                &body,
+                            );
                         if must_record
                             && !record_http_body(
                                 &writer,
@@ -1048,8 +1400,15 @@ pub fn run_rest_manifest_poller(
                             handle_page(&body, &val, page_num);
                         }
                         let pk = format!("{ep_idx}:off{offset}");
-                        if should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body)
-                            && !record_http_body(
+                        if page_dedup.should_record_page(
+                            ep.dedup_unchanged,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            stream_id,
+                            pk,
+                            &body,
+                        ) && !record_http_body(
                                 &writer,
                                 &stop,
                                 stream_id,
@@ -1137,8 +1496,15 @@ pub fn run_rest_manifest_poller(
                             Err(_) => None,
                         };
                         let pk = format!("{ep_idx}:tok{page_num}");
-                        if should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body)
-                            && !record_http_body(
+                        if page_dedup.should_record_page(
+                            ep.dedup_unchanged,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            stream_id,
+                            pk,
+                            &body,
+                        ) && !record_http_body(
                                 &writer,
                                 &stop,
                                 stream_id,
@@ -3205,5 +3571,121 @@ mod tests {
         ]);
         assert_eq!(bus.version(), 3);
         assert_eq!(bus.len(), 4);
+    }
+
+    #[test]
+    fn semantic_declaration_dedup_skips_volatile_quotes_and_records_novel_or_amended_or_settled_pages()
+    {
+        let mut dedup = super::SemanticPageDedup::new();
+        let base_page = serde_json::json!({
+            "cursor": "cur-1",
+            "events": [{
+                "event_ticker": "KXBTC15M-26DEC111900",
+                "series_ticker": "KXBTC15M",
+                "title": "BTC 15m",
+                "mutually_exclusive": false,
+                "markets": [{
+                    "ticker": "KXBTC15M-26DEC111900-00",
+                    "event_ticker": "KXBTC15M-26DEC111900",
+                    "title": "BTC up?",
+                    "rules_primary": "If avg >= $90,000 then YES.",
+                    "status": "active",
+                    "yes_bid_dollars": "0.4900",
+                    "yes_ask_dollars": "0.5100",
+                    "volume_fp": "100.00",
+                    "open_interest_fp": "50.00",
+                    "updated_time": "2026-12-11T19:00:01Z"
+                }]
+            }]
+        });
+
+        // 1. First observation of listing MUST be recorded.
+        assert!(dedup.should_record_page(
+            true,
+            "kalshi",
+            "rest/events_open",
+            "",
+            1,
+            "0:p1".to_owned(),
+            base_page.to_string().as_bytes(),
+        ));
+
+        // 2. Volatile quote/volume/OI/updated_time/cursor mutations MUST NOT re-dump to ledger_*!
+        let mut volatile = base_page.clone();
+        volatile["cursor"] = serde_json::json!("cur-999-different");
+        volatile["events"][0]["markets"][0]["yes_bid_dollars"] = serde_json::json!("0.6100");
+        volatile["events"][0]["markets"][0]["volume_fp"] = serde_json::json!("99999.00");
+        volatile["events"][0]["markets"][0]["open_interest_fp"] = serde_json::json!("42000.00");
+        volatile["events"][0]["markets"][0]["updated_time"] =
+            serde_json::json!("2026-12-11T19:01:05Z");
+        assert!(
+            !dedup.should_record_page(
+                true,
+                "kalshi",
+                "rest/events_open",
+                "",
+                1,
+                "0:p2".to_owned(),
+                volatile.to_string().as_bytes(),
+            ),
+            "volatile quote/volume/cursor mutations must not trigger redundant permanent ledger dumps"
+        );
+
+        // 3. Amending rule text MUST immediately record!
+        let mut amended = volatile.clone();
+        amended["events"][0]["markets"][0]["rules_primary"] =
+            serde_json::json!("AMENDED: If avg >= $90,000 then YES.");
+        assert!(
+            dedup.should_record_page(
+                true,
+                "kalshi",
+                "rest/events_open",
+                "",
+                1,
+                "0:p3".to_owned(),
+                amended.to_string().as_bytes(),
+            ),
+            "rule text amendment must immediately record"
+        );
+
+        // 4. Market finalizing (even with null settlement_value_dollars!) MUST immediately record!
+        let mut finalized = amended.clone();
+        finalized["events"][0]["markets"][0]["status"] = serde_json::json!("finalized");
+        finalized["events"][0]["markets"][0]["result"] = serde_json::json!("no");
+        finalized["events"][0]["markets"][0]["settlement_value_dollars"] = serde_json::Value::Null;
+        assert!(
+            dedup.should_record_page(
+                true,
+                "kalshi",
+                "rest/events_settled",
+                "",
+                1,
+                "1:p1".to_owned(),
+                finalized.to_string().as_bytes(),
+            ),
+            "market finalization lifecycle transition must immediately record"
+        );
+
+        // 5. Financial / non-catalog frame (balance attestation) MUST NEVER be semantically dropped!
+        let bal1 = br#"{"balance": 2269, "portfolio_value": 0}"#;
+        let bal2 = br#"{"balance": 2269, "portfolio_value": 0, "ts": 2}"#;
+        assert!(dedup.should_record_page(
+            true,
+            "kalshi",
+            "rest/balance",
+            "acct",
+            1,
+            "2:single".to_owned(),
+            bal1,
+        ));
+        assert!(dedup.should_record_page(
+            true,
+            "kalshi",
+            "rest/balance",
+            "acct",
+            1,
+            "2:single-b".to_owned(),
+            bal2,
+        ));
     }
 }

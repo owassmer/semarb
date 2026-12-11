@@ -68,6 +68,7 @@
             "index_url": "https://www.cmegroup.com/rulebook/CME/",
             "allowed_hosts": ["www.cmegroup.com"],
             "allowed_path_prefixes": ["/rulebook/"],
+            "attachment_path_prefixes": ["/rulebook/files/"],
             "max_depth": 2,
             "every_n_cycles": 120,
             "min_interval_ms": 2000
