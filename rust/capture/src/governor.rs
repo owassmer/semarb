@@ -621,7 +621,10 @@ mod tests {
         let events = codec::terms::load_venue_terms_dir(&dir).expect("decode venue terms");
         let gov = RateGovernor::new();
         let count = gov.configure_from_term_events(&events);
-        assert_eq!(count, 4, "all 4 venues must declare a provenance-cited rate_quota");
+        assert!(
+            count >= 4,
+            "all connected venues + governing origins must declare provenance-cited rate_quota (got {count})"
+        );
         assert_eq!(gov.origin_quota("kalshi").map(|q| q.permits_per_sec), Some(20));
         assert_eq!(
             gov.origin_quota("polymarket-us").map(|q| q.permits_per_sec),
@@ -629,6 +632,8 @@ mod tests {
         );
         assert_eq!(gov.origin_quota("coinbase").map(|q| q.permits_per_sec), Some(15));
         assert_eq!(gov.origin_quota("ibkr").map(|q| q.permits_per_sec), Some(40));
+        assert_eq!(gov.origin_quota("ludlow").map(|q| q.permits_per_sec), Some(5));
+        assert_eq!(gov.origin_quota("cme").map(|q| q.permits_per_sec), Some(1));
 
         // Live venue limit update overrides sustained rate cleanly while keeping emergency headroom.
         gov.update_live_permits_per_sec("kalshi", 35);

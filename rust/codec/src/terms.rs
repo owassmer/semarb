@@ -14,11 +14,11 @@ use exact::schema::Digest;
 use serde_json::Value;
 use view::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, Event,
-    FeeFormulaSpec, FeedManifestSpec, FeedPriority, OrderEndpointConfig, OrderEndpointRule,
-    OrderFeeFoldSpec, OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec,
-    RateSource, RebateSpec, RebateTiming, RestEndpointSpec, RestHostKind, SharedBookMirrorRule,
-    SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
-    VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind, GoverningRootSpec,
+    OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec,
+    PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming, RestEndpointSpec,
+    RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole,
+    TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339};
@@ -1731,6 +1731,181 @@ fn parse_feed_manifest(
         }
     };
 
+    let mut governing_roots = Vec::new();
+    match obj.get("governing_roots") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(roots_arr)) => {
+            for r in roots_arr {
+                let name = r
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "governing_root missing non-empty name",
+                        )
+                    })?
+                    .to_owned();
+                let every_n_cycles = r
+                    .get("every_n_cycles")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            format!("governing_root {name}: missing every_n_cycles >= 1"),
+                        )
+                    })?;
+                let min_interval_ms = r
+                    .get("min_interval_ms")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            format!("governing_root {name}: missing min_interval_ms"),
+                        )
+                    })?;
+                let kind_str = r.get("kind").and_then(Value::as_str).ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("governing_root {name}: missing kind"),
+                    )
+                })?;
+                let kind = match kind_str {
+                    "s3_list_v2" => {
+                        let bucket_host = r
+                            .get("bucket_host")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    format!(
+                                        "governing_root {name}: s3_list_v2 missing bucket_host"
+                                    ),
+                                )
+                            })?
+                            .to_owned();
+                        let prefix = match r.get("prefix") {
+                            None | Some(Value::Null) => String::new(),
+                            Some(Value::String(s)) => s.clone(),
+                            Some(_) => {
+                                return Err(DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    format!("governing_root {name}: prefix must be string"),
+                                ))
+                            }
+                        };
+                        let allowed_suffixes = match r.get("allowed_suffixes") {
+                            None | Some(Value::Null) => Vec::new(),
+                            Some(v) => parse_str_array(origin, "allowed_suffixes", Some(v))?,
+                        };
+                        GoverningRootKind::S3ListV2 {
+                            bucket_host,
+                            prefix,
+                            allowed_suffixes,
+                        }
+                    }
+                    "html_index" => {
+                        let index_url = r
+                            .get("index_url")
+                            .and_then(Value::as_str)
+                            .filter(|s| match s.split_once("://") {
+                                Some(("https", rest)) => !rest.is_empty(),
+                                _ => false,
+                            })
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    format!(
+                                        "governing_root {name}: html_index missing https:// index_url"
+                                    ),
+                                )
+                            })?
+                            .to_owned();
+                        let allowed_hosts =
+                            parse_str_array(origin, "allowed_hosts", r.get("allowed_hosts"))?;
+                        if allowed_hosts.is_empty() {
+                            return Err(DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                format!("governing_root {name}: allowed_hosts must be non-empty"),
+                            ));
+                        }
+                        let allowed_path_prefixes = parse_str_array(
+                            origin,
+                            "allowed_path_prefixes",
+                            r.get("allowed_path_prefixes"),
+                        )?;
+                        if allowed_path_prefixes.is_empty()
+                            || allowed_path_prefixes
+                                .iter()
+                                .any(|p| p.as_bytes().first() != Some(&b'/'))
+                        {
+                            return Err(DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                format!(
+                                    "governing_root {name}: allowed_path_prefixes must be non-empty '/' paths"
+                                ),
+                            ));
+                        }
+                        let max_depth = u8::try_from(
+                            r.get("max_depth").and_then(Value::as_u64).ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    format!("governing_root {name}: html_index missing max_depth"),
+                                )
+                            })?,
+                        )
+                        .map_err(|_| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                format!("governing_root {name}: max_depth overflow"),
+                            )
+                        })?;
+                        GoverningRootKind::HtmlIndex {
+                            index_url,
+                            allowed_hosts,
+                            allowed_path_prefixes,
+                            max_depth,
+                        }
+                    }
+                    other => {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            format!("governing_root {name}: unsupported kind {other:?}"),
+                        ))
+                    }
+                };
+                governing_roots.push(GoverningRootSpec {
+                    name,
+                    kind,
+                    every_n_cycles,
+                    min_interval_ms,
+                });
+            }
+        }
+        Some(_) => {
+            return Err(DecodeError::new(
+                origin,
+                "venue/terms",
+                "governing_roots must be array",
+            ))
+        }
+    }
+
     Ok(FeedManifestSpec {
         rest_host,
         public_rest_host,
@@ -1738,6 +1913,7 @@ fn parse_feed_manifest(
         rest_endpoints,
         ws_streams,
         brokerage_session,
+        governing_roots,
     })
 }
 

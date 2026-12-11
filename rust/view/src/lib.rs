@@ -13,7 +13,7 @@ pub mod terms;
 
 pub use event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    PositionFact, ReconciliationWindow, RfqAction, Stamp,
+    PositionFact, ReconciliationWindow, RfqAction, Stamp, StatedValue,
 };
 pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
@@ -29,7 +29,8 @@ pub use state::{
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,
-    EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority, OrderEndpointConfig,
+    EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind,
+    GoverningRootSpec, OrderEndpointConfig,
     OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec, PostingFormulaSpec,
     RateQuotaSpec, RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec,
     RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole,

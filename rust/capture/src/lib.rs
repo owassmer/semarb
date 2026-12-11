@@ -475,8 +475,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     };
     let governing_queue = Arc::new(governing::GoverningQueue::new(gov_wake.clone()));
+    let gov_stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
     if config.enable_feeds {
-        let gov_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
         let q = Arc::clone(&governing_queue);
         let w = Arc::clone(&writer);
         let g = Arc::clone(&rate_governor);
@@ -485,7 +485,16 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         match thread::Builder::new()
             .name("governing-fetcher".to_owned())
             .spawn(move || {
-                governing::run_governing_fetcher(gov_stream, q, w, g, t, gov_poll, gov_wake, s);
+                governing::run_governing_fetcher(
+                    gov_stream_id,
+                    q,
+                    w,
+                    g,
+                    t,
+                    gov_poll,
+                    gov_wake,
+                    s,
+                );
             }) {
             Ok(h) => handles.push(h),
             Err(err) => {
@@ -655,6 +664,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             primary_stream_id: u64,
             tws: TwsConfig,
         },
+        GoverningRoot {
+            origin: String,
+            spec: view::GoverningRootSpec,
+            poll_interval_secs: u64,
+            stream_id: u64,
+        },
         Ntp {
             stream_id: u64,
         },
@@ -813,6 +828,24 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 spec: bs_spec,
                 primary_stream_id,
                 tws,
+            });
+        }
+
+        // 4. Plan declared external governing-document archive roots (`s3_list_v2` / `html_index`).
+        for root_spec in &manifest.governing_roots {
+            let root_stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
+            declared_streams.push(serde_json::json!({
+                "stream_id": root_stream_id,
+                "origin": origin,
+                "channel": "http/governing_root",
+                "kind": "governing_root",
+                "required": true
+            }));
+            planned.push(PlannedWorker::GoverningRoot {
+                origin: origin.clone(),
+                spec: root_spec.clone(),
+                poll_interval_secs: manifest.poll_interval_secs,
+                stream_id: root_stream_id,
             });
         }
     }
@@ -1064,6 +1097,46 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                             sink_handle,
                             &writer,
                             format!("spawn {origin}-session: {err}"),
+                        ))
+                    }
+                }
+            }
+            PlannedWorker::GoverningRoot {
+                origin,
+                spec,
+                poll_interval_secs,
+                stream_id,
+            } => {
+                let thread_name = format!("{origin}-govroot-{}", spec.name);
+                let orig = origin.clone();
+                let q = Arc::clone(&governing_queue);
+                let w = Arc::clone(&writer);
+                let gov = Arc::clone(&rate_governor);
+                let t = Arc::clone(&config.trust);
+                let s = stop.clone();
+                match thread::Builder::new().name(thread_name.clone()).spawn(move || {
+                    governing::run_governing_root_worker(
+                        orig,
+                        stream_id,
+                        gov_stream_id,
+                        spec,
+                        poll_interval_secs,
+                        q,
+                        w,
+                        gov,
+                        t,
+                        s,
+                    );
+                }) {
+                    Ok(h) => handles.push(h),
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("spawn {thread_name}: {err}"),
                         ))
                     }
                 }

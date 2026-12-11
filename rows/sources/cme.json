@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "origin": "cme",
+  "terms": [
+    {
+      "id": "cme.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_twsapi_order_cme_rule576",
+          "sha256": "14da7c1ad4fe93113b6cfce8efc93c63b5d6da5944d178d30a41c56a9fdac65f",
+          "file": "sources/14da7c1ad4fe93113b6cfce8efc93c63b5d6da5944d178d30a41c56a9fdac65f.proto",
+          "from": "https://www.cmegroup.com/rulebook/files/cme-group-Rule-576.pdf",
+          "through": "https://www.cmegroup.com/rulebook/files/cme-group-Rule-576.pdf"
+        }
+      ],
+      "why": "Strict polite request ceiling (1 req/s, 5 s backoff) for CME Group governing rulebook archive root; fails closed immediately on HTTP 403/429 without evasion.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 1,
+        "burst": 2,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 5000
+      }
+    },
+    {
+      "id": "cme.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_twsapi_order_cme_rule576",
+          "sha256": "14da7c1ad4fe93113b6cfce8efc93c63b5d6da5944d178d30a41c56a9fdac65f",
+          "file": "sources/14da7c1ad4fe93113b6cfce8efc93c63b5d6da5944d178d30a41c56a9fdac65f.proto",
+          "from": "https://www.cmegroup.com/rulebook/files/cme-group-Rule-576.pdf",
+          "through": "https://www.cmegroup.com/rulebook/files/cme-group-Rule-576.pdf"
+        },
+        {
+          "doc_key": "cme_ftp_event_contracts_20261204",
+          "sha256": "0df51fca0a2209667c98996f958864f643202a35c151592c97c26753768e292a",
+          "file": "sources/0df51fca0a2209667c98996f958864f643202a35c151592c97c26753768e292a.csv",
+          "from": "TradeDate,GenDate,Exch,MICCode,PFCode",
+          "through": "OOF,EVENT,EQTY,CASH"
+        }
+      ],
+      "why": "Declarative polite HTML index governing-document archive root for CME Group Rulebook chapters and product rule PDFs (fails closed cleanly if gated by HTTP 403).",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "governing_roots": [
+          {
+            "name": "rulebook",
+            "kind": "html_index",
+            "index_url": "https://www.cmegroup.com/rulebook/CME/",
+            "allowed_hosts": ["www.cmegroup.com"],
+            "allowed_path_prefixes": ["/rulebook/"],
+            "max_depth": 2,
+            "every_n_cycles": 120,
+            "min_interval_ms": 2000
+          }
+        ]
+      }
+    }
+  ]
+}

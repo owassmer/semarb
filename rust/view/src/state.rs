@@ -29,7 +29,7 @@ use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    PositionFact, ReconciliationWindow, RfqAction, Stamp,
+    PositionFact, ReconciliationWindow, RfqAction, Stamp, StatedValue,
 };
 use crate::source::{OccurrenceSource, PostingInputs};
 use crate::terms::{
@@ -347,6 +347,7 @@ pub struct PayoutFix {
     pub label: String,
     pub preliminary: bool,
     pub disputed: bool,
+    pub stated_underlying: Option<StatedValue>,
     pub record: Mag,
     pub stamp: Stamp,
 }
@@ -1486,15 +1487,21 @@ impl View {
                 basis,
                 label,
                 preliminary,
+                stated_underlying,
             } => {
                 let key = scoped_key(listing.id());
                 match self.payout_fixes.get_mut(&key) {
                     Some(existing) => {
                         if !existing.preliminary {
                             // Never let a preliminary determination overwrite a final settlement.
-                            if !*preliminary && (&existing.value != value || &existing.unit != unit)
-                            {
-                                existing.disputed = true;
+                            if !*preliminary {
+                                if &existing.value != value || &existing.unit != unit {
+                                    existing.disputed = true;
+                                } else if existing.stated_underlying.is_none()
+                                    && stated_underlying.is_some()
+                                {
+                                    existing.stated_underlying = stated_underlying.clone();
+                                }
                             }
                             return;
                         }
@@ -1503,6 +1510,9 @@ impl View {
                         existing.basis = *basis;
                         existing.label = label.clone();
                         existing.preliminary = *preliminary;
+                        if stated_underlying.is_some() {
+                            existing.stated_underlying = stated_underlying.clone();
+                        }
                         existing.record = rec_mag;
                         existing.stamp = stamp;
                     }
@@ -1517,6 +1527,7 @@ impl View {
                                 label: label.clone(),
                                 preliminary: *preliminary,
                                 disputed: false,
+                                stated_underlying: stated_underlying.clone(),
                                 record: rec_mag,
                                 stamp,
                             },
@@ -5604,6 +5615,7 @@ mod tests {
                 basis: None,
                 label: "yes".to_owned(),
                 preliminary: true,
+                stated_underlying: None,
             },
         );
         view.apply(
@@ -5623,6 +5635,7 @@ mod tests {
                 basis: None,
                 label: "no".to_owned(),
                 preliminary: true,
+                stated_underlying: None,
             },
         );
         assert!(view.payout_fix(&m).expect("fix").value == Q::one());

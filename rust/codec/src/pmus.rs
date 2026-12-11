@@ -401,6 +401,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     basis: None,
                     label: "resolved".to_owned(),
                     preliminary: false,
+                    stated_underlying: None,
                 });
                 events.push(Event::PositionEvidence {
                     origin: ORIGIN.to_owned(),

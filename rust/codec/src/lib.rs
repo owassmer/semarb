@@ -89,6 +89,9 @@ pub fn decode_frame(
     if channel == "venue/terms" {
         return terms::decode_venue_terms(payload);
     }
+    if channel == "http/governing_root" {
+        return sources::decode_governing_root_summary(origin, channel, payload);
+    }
     if origin == "capture" && channel == "runtime/streams" {
         return Ok(Vec::new());
     }
@@ -908,5 +911,294 @@ mod tests {
             limit_evs.as_slice(),
             [Event::AgreementTerms { params, .. }] if params.len() >= 4
         ));
+    }
+
+    #[test]
+    fn kalshi_push_market_lossless_constituting_terms_stated_underlying_and_non_leakage_invariance()
+    {
+        use exact::schema::ParamValue;
+        use view::{StatedValue, View};
+
+        // 1. Real-shaped settled numeric Kalshi market (KXDOGE15M with 7-digit yes_sub_title vs
+        //    truncated floor_strike, custom_strike.round_digits, timing fields, and unseen future
+        //    constituting field).
+        let open_market = serde_json::json!({
+            "markets": [{
+                "ticker": "KXDOGE15M-26DEC110315-15",
+                "event_ticker": "KXDOGE15M-26DEC110315",
+                "market_type": "binary",
+                "title": "Dogecoin price up in next 15 mins?",
+                "subtitle": "15-minute window",
+                "yes_sub_title": "Price to beat: $0.1681234",
+                "no_sub_title": "Below $0.1681234",
+                "rules_primary": "If the final average is at or above $0.1681234, YES resolves.",
+                "rules_secondary": "Fallback rules apply on feed outage.",
+                "early_close_condition": "Closes early if resolved prior to expiration.",
+                "strike_type": "greater_or_equal",
+                "functional_strike": "avg_60s >= 0.1681234",
+                "floor_strike": 0.1681,
+                "custom_strike": {
+                    "round_digits": 7,
+                    "benchmark": "CF_DOGEUSD_RTI"
+                },
+                "tick_size": 1,
+                "price_level_structure": "linear_cent",
+                "response_price_units": "usd_cent",
+                "can_close_early": true,
+                "settlement_timer_seconds": 300,
+                "created_time": "2026-12-11T03:00:00Z",
+                "open_time": "2026-12-11T03:00:00Z",
+                "close_time": "2026-12-11T03:15:00Z",
+                "expiration_time": "2026-12-11T03:20:00Z",
+                "expected_expiration_time": "2026-12-11T03:16:00Z",
+                "latest_expiration_time": "2026-12-18T03:15:00Z",
+                "occurrence_datetime": "2026-12-11T03:15:00Z",
+                "future_constituting_clause_2027": "preserved-losslessly",
+                "status": "active",
+                "yes_bid_dollars": "0.4800",
+                "yes_ask_dollars": "0.5200",
+                "volume_fp": "120.00",
+                "open_interest_fp": "50.00",
+                "updated_time": "2026-12-11T03:05:00Z"
+            }]
+        });
+
+        let mut settled_market = open_market.clone();
+        let obj = settled_market["markets"][0]
+            .as_object_mut()
+            .expect("market obj");
+        obj.insert("status".to_owned(), serde_json::json!("finalized"));
+        obj.insert("result".to_owned(), serde_json::json!("yes"));
+        obj.insert(
+            "settlement_value_dollars".to_owned(),
+            serde_json::json!("1.0000"),
+        );
+        obj.insert(
+            "settlement_ts".to_owned(),
+            serde_json::json!("2026-12-11T03:16:02Z"),
+        );
+        obj.insert("expiration_value".to_owned(), serde_json::json!("0.1682450"));
+        obj.insert("yes_bid_dollars".to_owned(), serde_json::json!("0.9900"));
+        obj.insert("yes_ask_dollars".to_owned(), serde_json::json!("1.0000"));
+        obj.insert("volume_fp".to_owned(), serde_json::json!("9999.00"));
+        obj.insert("open_interest_fp".to_owned(), serde_json::json!("0.00"));
+        obj.insert(
+            "liquidity_dollars".to_owned(),
+            serde_json::json!("12345.67"),
+        );
+        obj.insert(
+            "updated_time".to_owned(),
+            serde_json::json!("2026-12-11T03:16:05Z"),
+        );
+
+        let open_evs = decode_frame(
+            "kalshi",
+            "rest/markets",
+            "",
+            0,
+            open_market.to_string().as_bytes(),
+        )
+        .expect("decode open market");
+        let settled_evs = decode_frame(
+            "kalshi",
+            "rest/markets",
+            "",
+            0,
+            settled_market.to_string().as_bytes(),
+        )
+        .expect("decode settled market");
+
+        let open_decl = open_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::ListingDeclared { params, .. } = ev {
+                    Some(params)
+                } else {
+                    None
+                }
+            })
+            .expect("open ListingDeclared");
+        let settled_decl = settled_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::ListingDeclared { params, .. } = ev {
+                    Some(params)
+                } else {
+                    None
+                }
+            })
+            .expect("settled ListingDeclared");
+
+        // Adversarial non-leakage invariance control: mutating live quotes, volume, OI, status,
+        // result, settlement_value_dollars, and expiration_value MUST leave ListingDeclared
+        // constituting terms bit-identical!
+        assert!(
+            open_decl == settled_decl,
+            "ListingDeclared params must be strictly invariant to live quotes/status/outcomes"
+        );
+
+        // Positive lossless constituting-term controls:
+        let has_inline = |name: &[u8], expected: &str| {
+            open_decl.iter().any(|p| {
+                p.quantity.id().code() == name
+                    && matches!(&p.value, ParamValue::Inline { text, .. } if text.bytes() == expected.as_bytes())
+            })
+        };
+        assert!(has_inline(b"title", "Dogecoin price up in next 15 mins?"));
+        assert!(has_inline(b"yes_sub_title", "Price to beat: $0.1681234"));
+        assert!(has_inline(b"no_sub_title", "Below $0.1681234"));
+        assert!(has_inline(
+            b"early_close_condition",
+            "Closes early if resolved prior to expiration."
+        ));
+        assert!(has_inline(b"functional_strike", "avg_60s >= 0.1681234"));
+        assert!(has_inline(
+            b"custom_strike.benchmark",
+            "CF_DOGEUSD_RTI"
+        ));
+        assert!(has_inline(
+            b"future_constituting_clause_2027",
+            "preserved-losslessly"
+        ));
+        assert!(open_decl.iter().any(|p| {
+            p.quantity.id().code() == b"custom_strike.round_digits"
+                && matches!(&p.value, ParamValue::Scalar { value } if *value == q("7"))
+        }));
+        assert!(open_decl.iter().any(|p| {
+            p.quantity.id().code() == b"settlement_timer_seconds"
+                && matches!(&p.value, ParamValue::Scalar { value } if *value == q("300"))
+        }));
+        assert!(open_decl.iter().any(|p| {
+            p.quantity.id().code() == b"occurrence_datetime"
+                && matches!(&p.value, ParamValue::Instant { .. })
+        }));
+        assert!(open_decl.iter().any(|p| {
+            p.quantity.id().code() == b"expected_expiration_time"
+                && matches!(&p.value, ParamValue::Instant { .. })
+        }));
+
+        // Numeric expiration_value attaches to Event::Determination.stated_underlying (exact Q + verbatim text).
+        let num_det = settled_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::Determination {
+                    value,
+                    preliminary,
+                    stated_underlying,
+                    ..
+                } = ev
+                {
+                    Some((value, *preliminary, stated_underlying))
+                } else {
+                    None
+                }
+            })
+            .expect("settled numeric Determination");
+        assert!(*num_det.0 == q("1"));
+        assert!(!num_det.1);
+        assert!(
+            *num_det.2
+                == Some(StatedValue {
+                    text: "0.1682450".to_owned(),
+                    value: Some(q("0.168245")),
+                })
+        );
+
+        // 2. Categorical non-numeric expiration_value (sports / team name): verbatim text kept,
+        //    exact value = None (zero fabricated parse error or zero-default!).
+        let sports_market = serde_json::json!({
+            "markets": [{
+                "ticker": "KXNCAAMBGAME-26MAR20DUKE-DUKE",
+                "event_ticker": "KXNCAAMBGAME-26MAR20DUKE",
+                "title": "Will Duke win?",
+                "status": "finalized",
+                "result": "yes",
+                "settlement_value_dollars": "1.0000",
+                "expiration_value": "Duke Blue Devils"
+            }]
+        });
+        let sports_evs = decode_frame(
+            "kalshi",
+            "rest/markets",
+            "",
+            0,
+            sports_market.to_string().as_bytes(),
+        )
+        .expect("decode categorical settled market");
+        let cat_det = sports_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::Determination {
+                    stated_underlying, ..
+                } = ev
+                {
+                    Some(stated_underlying)
+                } else {
+                    None
+                }
+            })
+            .expect("categorical Determination");
+        assert!(
+            *cat_det
+                == Some(StatedValue {
+                    text: "Duke Blue Devils".to_owned(),
+                    value: None,
+                })
+        );
+
+        // 3. View finality + stated_underlying enrichment control:
+        //    a final settlement arriving before `expiration_value` gets enriched without losing
+        //    finality or falsely marking disputed, while a conflicting value still marks disputed.
+        let mut view = View::new();
+        let (listing, det_unit) = settled_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::Determination { listing, unit, .. } = ev {
+                    Some((listing.clone(), unit.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect("listing");
+        let bare_final = Event::Determination {
+            listing: listing.clone(),
+            value: q("1"),
+            unit: det_unit.clone(),
+            basis: None,
+            label: "yes".to_owned(),
+            preliminary: false,
+            stated_underlying: None,
+        };
+        let stamp = view::Stamp {
+            wall_ns: 100,
+            monotonic_ns: 100,
+        };
+        view.apply(1, stamp, &bare_final);
+        for ev in &settled_evs {
+            view.apply(2, stamp, ev);
+        }
+        let fix = view.payout_fix(&listing).expect("payout fix");
+        assert!(!fix.preliminary);
+        assert!(!fix.disputed);
+        assert!(
+            fix.stated_underlying
+                == Some(StatedValue {
+                    text: "0.1682450".to_owned(),
+                    value: Some(q("0.168245")),
+                })
+        );
+
+        // Conflicting final determination still marks disputed.
+        let conflict = Event::Determination {
+            listing: listing.clone(),
+            value: q("0"),
+            unit: det_unit,
+            basis: None,
+            label: "no".to_owned(),
+            preliminary: false,
+            stated_underlying: None,
+        };
+        view.apply(3, stamp, &conflict);
+        assert!(view.payout_fix(&listing).expect("fix").disputed);
     }
 }

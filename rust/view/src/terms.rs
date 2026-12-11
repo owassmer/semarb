@@ -431,6 +431,39 @@ pub struct BrokerageSessionSpec {
     pub discovery_queries: Vec<ContractDiscoveryQuery>,
 }
 
+/// Declarative protocol kind for an external public governing-document archive root (`B1` / `D1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoverningRootKind {
+    /// AWS S3 public `ListObjectsV2` XML bucket root (`https://<bucket_host>/?list-type=2...`),
+    /// paginating `IsTruncated`/`NextContinuationToken` to EOF and enqueueing matching objects
+    /// with RFC 3986 path encoding.
+    S3ListV2 {
+        bucket_host: String,
+        prefix: String,
+        allowed_suffixes: Vec<String>,
+    },
+    /// Polite, rate-governed HTML index crawl up to `max_depth` hops, persisting each fetched
+    /// index page into `BlobStore` + `http/governing` and enqueueing every extracted document link
+    /// matching `allowed_hosts` and `allowed_path_prefixes`. Fails closed on HTTP `403`/`429`.
+    HtmlIndex {
+        index_url: String,
+        allowed_hosts: Vec<String>,
+        allowed_path_prefixes: Vec<String>,
+        max_depth: u8,
+    },
+}
+
+/// Declarative governing-document archive root specification inside [`FeedManifestSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoverningRootSpec {
+    pub name: String,
+    pub kind: GoverningRootKind,
+    /// Recheck interval in poll cycles (`poll_interval_secs * every_n_cycles`; minimum 1).
+    pub every_n_cycles: u64,
+    /// Polite minimum pause in milliseconds between sequential page/index HTTP requests.
+    pub min_interval_ms: u64,
+}
+
 /// Complete declarative venue feed & discovery manifest loaded from `rows/sources/<origin>.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedManifestSpec {
@@ -440,6 +473,7 @@ pub struct FeedManifestSpec {
     pub rest_endpoints: Vec<RestEndpointSpec>,
     pub ws_streams: Vec<WsStreamSpec>,
     pub brokerage_session: Option<BrokerageSessionSpec>,
+    pub governing_roots: Vec<GoverningRootSpec>,
 }
 
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].

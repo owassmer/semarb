@@ -18,7 +18,7 @@ use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind, RfqAction};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind, RfqAction, StatedValue};
 
 use crate::num::{
     cents_to_q, parse_q_str, parse_q_value, parse_rfc3339, pure_unit, unix_micros_instant,
@@ -564,6 +564,7 @@ fn decode_settlements(
                     basis: None,
                     label,
                     preliminary: false,
+                    stated_underlying: None,
                 });
             }
         }
@@ -849,6 +850,151 @@ fn push_event_terms(channel: &str, events: &mut Vec<Event>, ev: &Value) -> Resul
     Ok(())
 }
 
+fn parse_stated_underlying(m: &Value) -> Option<StatedValue> {
+    let exponents = exact::decimal::Exponents::UpTo { greatest: 64 };
+    match m.get("expiration_value") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let value = exact::decimal::read(trimmed.as_bytes(), exponents);
+                Some(StatedValue {
+                    text: s.clone(),
+                    value,
+                })
+            }
+        }
+        Some(Value::Number(n)) => {
+            let text = n.to_string();
+            let value = exact::decimal::read(text.as_bytes(), exponents);
+            Some(StatedValue { text, value })
+        }
+        None
+        | Some(Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => None,
+    }
+}
+
+fn push_inline_text_param(
+    params: &mut Vec<Param>,
+    m: &Value,
+    field: &str,
+    param_name: &[u8],
+    source_reg: &[u8],
+    ticker: &str,
+) {
+    if let Some(text) = m.get(field).and_then(Value::as_str) {
+        if !text.is_empty() {
+            params.push(term_param(
+                param_name,
+                ParamValue::Inline {
+                    source: Source::of(Scoped::of(source_reg, ticker.as_bytes())),
+                    text: Text::from_bytes(text.as_bytes()),
+                },
+            ));
+        }
+    }
+}
+
+fn push_instant_param(params: &mut Vec<Param>, m: &Value, field: &str, param_name: &[u8]) {
+    if let Some(raw) = m.get(field).and_then(Value::as_str) {
+        if let Some(inst) = parse_rfc3339("kalshi", raw) {
+            params.push(term_param(param_name, ParamValue::Instant { value: inst }));
+        }
+    }
+}
+
+/// Fields on a Kalshi market object that represent live market state, mutable quotes/volume,
+/// lifecycle status, or post-settlement outcomes — strictly excluded from `ListingDeclared`
+/// constituting terms so declarations remain order-invariant before/after settlement and never
+/// leak outcomes or live prices into E3 declaration inputs.
+fn is_non_declaration_market_field(key: &str) -> bool {
+    matches!(
+        key,
+        "status"
+            | "result"
+            | "settlement_value"
+            | "settlement_value_dollars"
+            | "settlement_ts"
+            | "expiration_value"
+            | "yes_bid"
+            | "yes_ask"
+            | "yes_bid_dollars"
+            | "yes_ask_dollars"
+            | "yes_bid_size"
+            | "yes_ask_size"
+            | "yes_bid_size_fp"
+            | "yes_ask_size_fp"
+            | "no_bid"
+            | "no_ask"
+            | "no_bid_dollars"
+            | "no_ask_dollars"
+            | "no_bid_size"
+            | "no_ask_size"
+            | "no_bid_size_fp"
+            | "no_ask_size_fp"
+            | "last_price"
+            | "last_price_dollars"
+            | "previous_price"
+            | "previous_price_dollars"
+            | "previous_yes_bid"
+            | "previous_yes_bid_dollars"
+            | "previous_yes_ask"
+            | "previous_yes_ask_dollars"
+            | "volume"
+            | "volume_fp"
+            | "volume_24h"
+            | "volume_24h_fp"
+            | "open_interest"
+            | "open_interest_fp"
+            | "liquidity"
+            | "liquidity_dollars"
+            | "updated_time"
+    )
+}
+
+/// Constituting declaration fields explicitly decoded with canonical typed params above.
+fn is_explicit_declaration_market_field(key: &str) -> bool {
+    matches!(
+        key,
+        "ticker"
+            | "event_ticker"
+            | "exchange_index"
+            | "market_type"
+            | "settlement_bounds_type"
+            | "strike_type"
+            | "floor_strike"
+            | "cap_strike"
+            | "notional_value_dollars"
+            | "price_ranges"
+            | "fractional_trading_enabled"
+            | "close_time"
+            | "created_time"
+            | "open_time"
+            | "expiration_time"
+            | "expected_expiration_time"
+            | "latest_expiration_time"
+            | "occurrence_datetime"
+            | "fee_waiver_expiration_time"
+            | "rules_primary"
+            | "rules_secondary"
+            | "title"
+            | "subtitle"
+            | "yes_sub_title"
+            | "no_sub_title"
+            | "early_close_condition"
+            | "functional_strike"
+            | "can_close_early"
+            | "settlement_timer_seconds"
+            | "price_level_structure"
+            | "primary_participant_key"
+            | "tick_size"
+            | "response_price_units"
+            | "mve_collection_ticker"
+            | "custom_strike"
+    )
+}
+
 fn push_market(
     channel: &str,
     events: &mut Vec<Event>,
@@ -977,36 +1123,276 @@ fn push_market(
             // venue's documented `rows/sources/kalshi.json` term (failing closed if absent).
         }
     }
-    if let Some(close_time) = m.get("close_time").and_then(Value::as_str) {
-        if let Some(inst) = parse_rfc3339("kalshi", close_time) {
-            params.push(term_param(
-                b"close time",
-                ParamValue::Instant { value: inst },
-            ));
-        }
+    if let Some(can_close) = m.get("can_close_early").and_then(Value::as_bool) {
+        params.push(term_param(
+            b"can_close_early",
+            ParamValue::Flag { value: can_close },
+        ));
     }
-    if let Some(rules_p) = m.get("rules_primary").and_then(Value::as_str) {
-        if !rules_p.is_empty() {
+    if let Some(timer) = m.get("settlement_timer_seconds").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "settlement_timer_seconds", timer)?;
+        params.push(term_param(
+            b"settlement_timer_seconds",
+            ParamValue::Scalar { value: q },
+        ));
+    }
+    if let Some(pls) = m.get("price_level_structure").and_then(Value::as_str) {
+        if !pls.is_empty() {
             params.push(term_param(
-                b"primary rules",
-                ParamValue::Inline {
-                    source: Source::of(Scoped::of(b"kalshi rules_primary", ticker.as_bytes())),
-                    text: Text::from_bytes(rules_p.as_bytes()),
+                b"price_level_structure",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(
+                        b"kalshi price_level_structure",
+                        pls.as_bytes(),
+                    )),
                 },
             ));
         }
     }
-    if let Some(rules_s) = m.get("rules_secondary").and_then(Value::as_str) {
-        if !rules_s.is_empty() {
+    if let Some(rpu) = m.get("response_price_units").and_then(Value::as_str) {
+        if !rpu.is_empty() {
             params.push(term_param(
-                b"secondary rules",
-                ParamValue::Inline {
-                    source: Source::of(Scoped::of(b"kalshi rules_secondary", ticker.as_bytes())),
-                    text: Text::from_bytes(rules_s.as_bytes()),
+                b"response_price_units",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(
+                        b"kalshi response_price_units",
+                        rpu.as_bytes(),
+                    )),
                 },
             ));
         }
     }
+    if let Some(ts) = m.get("tick_size").filter(|v| !v.is_null()) {
+        let q = parse_q_value(ORIGIN, channel, "tick_size", ts)?;
+        params.push(term_param(b"tick_size", ParamValue::Scalar { value: q }));
+    }
+    if let Some(mve_coll) = m.get("mve_collection_ticker").and_then(Value::as_str) {
+        if !mve_coll.is_empty() {
+            params.push(term_param(
+                b"mve_collection_ticker",
+                ParamValue::Agreement {
+                    agreement: Agreement::of(Scoped::of(
+                        b"kalshi mve_collection",
+                        mve_coll.as_bytes(),
+                    )),
+                },
+            ));
+        }
+    }
+
+    // Constituting schedule instants.
+    push_instant_param(&mut params, m, "close_time", b"close time");
+    push_instant_param(&mut params, m, "created_time", b"created_time");
+    push_instant_param(&mut params, m, "open_time", b"open_time");
+    push_instant_param(&mut params, m, "expiration_time", b"expiration_time");
+    push_instant_param(
+        &mut params,
+        m,
+        "expected_expiration_time",
+        b"expected_expiration_time",
+    );
+    push_instant_param(
+        &mut params,
+        m,
+        "latest_expiration_time",
+        b"latest_expiration_time",
+    );
+    push_instant_param(
+        &mut params,
+        m,
+        "occurrence_datetime",
+        b"occurrence_datetime",
+    );
+    push_instant_param(
+        &mut params,
+        m,
+        "fee_waiver_expiration_time",
+        b"fee_waiver_expiration_time",
+    );
+
+    // Constituting governing texts (inline verbatim sources).
+    push_inline_text_param(
+        &mut params,
+        m,
+        "rules_primary",
+        b"primary rules",
+        b"kalshi rules_primary",
+        ticker,
+    );
+    push_inline_text_param(
+        &mut params,
+        m,
+        "rules_secondary",
+        b"secondary rules",
+        b"kalshi rules_secondary",
+        ticker,
+    );
+    push_inline_text_param(&mut params, m, "title", b"title", b"kalshi title", ticker);
+    push_inline_text_param(
+        &mut params,
+        m,
+        "subtitle",
+        b"subtitle",
+        b"kalshi subtitle",
+        ticker,
+    );
+    push_inline_text_param(
+        &mut params,
+        m,
+        "yes_sub_title",
+        b"yes_sub_title",
+        b"kalshi yes_sub_title",
+        ticker,
+    );
+    push_inline_text_param(
+        &mut params,
+        m,
+        "no_sub_title",
+        b"no_sub_title",
+        b"kalshi no_sub_title",
+        ticker,
+    );
+    push_inline_text_param(
+        &mut params,
+        m,
+        "early_close_condition",
+        b"early_close_condition",
+        b"kalshi early_close_condition",
+        ticker,
+    );
+    push_inline_text_param(
+        &mut params,
+        m,
+        "functional_strike",
+        b"functional_strike",
+        b"kalshi functional_strike",
+        ticker,
+    );
+    push_inline_text_param(
+        &mut params,
+        m,
+        "primary_participant_key",
+        b"primary_participant_key",
+        b"kalshi primary_participant_key",
+        ticker,
+    );
+
+    // Structured `custom_strike` parameters (e.g. `round_digits`, `front_month_contract`, etc.).
+    if let Some(cs) = m.get("custom_strike").filter(|v| !v.is_null()) {
+        if let Some(obj) = cs.as_object() {
+            for (ck, cv) in obj {
+                if cv.is_null() {
+                    continue;
+                }
+                let pname = format!("custom_strike.{ck}");
+                match cv {
+                    Value::Bool(b) => {
+                        params.push(term_param(pname.as_bytes(), ParamValue::Flag { value: *b }));
+                    }
+                    Value::Number(_) => {
+                        let q = parse_q_value(ORIGIN, channel, &pname, cv)?;
+                        params.push(term_param(pname.as_bytes(), ParamValue::Scalar { value: q }));
+                    }
+                    Value::String(s) if !s.is_empty() => {
+                        match parse_q_str(ORIGIN, channel, &pname, s) {
+                            Ok(q) => {
+                                params.push(term_param(
+                                    pname.as_bytes(),
+                                    ParamValue::Scalar { value: q },
+                                ));
+                            }
+                            Err(_) => {
+                                let reg = format!("kalshi {pname}");
+                                params.push(term_param(
+                                    pname.as_bytes(),
+                                    ParamValue::Inline {
+                                        source: Source::of(Scoped::of(
+                                            reg.as_bytes(),
+                                            ticker.as_bytes(),
+                                        )),
+                                        text: Text::from_bytes(s.as_bytes()),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    Value::Array(_) | Value::Object(_) => {
+                        let json_s = cv.to_string();
+                        let reg = format!("kalshi {pname}");
+                        params.push(term_param(
+                            pname.as_bytes(),
+                            ParamValue::Inline {
+                                source: Source::of(Scoped::of(reg.as_bytes(), ticker.as_bytes())),
+                                text: Text::from_bytes(json_s.as_bytes()),
+                            },
+                        ));
+                    }
+                    Value::String(_) | Value::Null => {}
+                }
+            }
+        } else {
+            let json_s = cs.to_string();
+            params.push(term_param(
+                b"custom_strike",
+                ParamValue::Inline {
+                    source: Source::of(Scoped::of(b"kalshi custom_strike", ticker.as_bytes())),
+                    text: Text::from_bytes(json_s.as_bytes()),
+                },
+            ));
+        }
+    }
+
+    // General lossless constituting-field walk: preserve EVERY additional non-null constituting
+    // field Kalshi publishes (including fields added tomorrow) while strictly excluding mutable
+    // quotes, volume/OI, lifecycle status, and post-settlement outcomes.
+    if let Some(obj) = m.as_object() {
+        for (k, v) in obj {
+            if v.is_null()
+                || is_explicit_declaration_market_field(k)
+                || is_non_declaration_market_field(k)
+            {
+                continue;
+            }
+            let reg = format!("kalshi market_field:{k}");
+            match v {
+                Value::Bool(b) => {
+                    params.push(term_param(k.as_bytes(), ParamValue::Flag { value: *b }));
+                }
+                Value::Number(_) => {
+                    let q = parse_q_value(ORIGIN, channel, k, v)?;
+                    params.push(term_param(k.as_bytes(), ParamValue::Scalar { value: q }));
+                }
+                Value::String(s) if !s.is_empty() => {
+                    if let Some(inst) = parse_rfc3339("kalshi", s) {
+                        params.push(term_param(
+                            k.as_bytes(),
+                            ParamValue::Instant { value: inst },
+                        ));
+                    } else {
+                        params.push(term_param(
+                            k.as_bytes(),
+                            ParamValue::Inline {
+                                source: Source::of(Scoped::of(reg.as_bytes(), ticker.as_bytes())),
+                                text: Text::from_bytes(s.as_bytes()),
+                            },
+                        ));
+                    }
+                }
+                Value::Array(_) | Value::Object(_) => {
+                    let json_s = v.to_string();
+                    params.push(term_param(
+                        k.as_bytes(),
+                        ParamValue::Inline {
+                            source: Source::of(Scoped::of(reg.as_bytes(), ticker.as_bytes())),
+                            text: Text::from_bytes(json_s.as_bytes()),
+                        },
+                    ));
+                }
+                Value::String(_) | Value::Null => {}
+            }
+        }
+    }
+
     events.push(Event::ListingDeclared {
         listing: listing(ticker),
         constituting_source: source("kalshi_rulebook"),
@@ -1033,6 +1419,7 @@ fn push_market(
                     basis: None,
                     label,
                     preliminary: status == Some("determined"),
+                    stated_underlying: parse_stated_underlying(m),
                 });
             }
         }
@@ -1882,6 +2269,7 @@ fn decode_ws(
                         basis: None,
                         label,
                         preliminary: true,
+                        stated_underlying: parse_stated_underlying(m),
                     }])
                 }
                 "settled" => {
@@ -1902,6 +2290,7 @@ fn decode_ws(
                                 basis: None,
                                 label,
                                 preliminary: false,
+                                stated_underlying: parse_stated_underlying(m),
                             }]);
                         }
                     }
