@@ -720,25 +720,67 @@ pub fn compact_segment_to_tmp(
         st
     };
 
-    // Mandatory 100% exact field-and-byte round-trip equality check before replacing source.
-    let decoded = match verify_closed_envelopes(&tmp_path) {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+    // Mandatory 100% exact field-and-byte round-trip equality check streamed against `envs`
+    // (dropping each verified envelope as we go so compaction never holds 2x decoded Vec<Envelope>
+    // simultaneously in RAM!).
+    {
+        let mut verify_reader = match SegmentReader::open(&tmp_path) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        let orig_count = envs.len();
+        let mut verified_count = 0usize;
+        for orig in envs {
+            match verify_reader.next_envelope() {
+                Ok(Some(got)) if got == orig => {
+                    verified_count += 1;
+                }
+                Ok(Some(_)) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "columnar round-trip equality mismatch on {} at record {verified_count}",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(None) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "columnar round-trip truncated on {}: orig_count={orig_count} decoded_count={verified_count}",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            }
         }
-    };
-    if decoded != envs {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "columnar round-trip equality mismatch on {}: orig_count={} decoded_count={}",
-                path.display(),
-                envs.len(),
-                decoded.len()
-            ),
-        ));
+        match verify_reader.next_envelope() {
+            Ok(None) if !verify_reader.has_incomplete_tail() => {}
+            Ok(Some(_)) | Ok(None) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "columnar round-trip trailing records or incomplete tail on {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
     }
 
     let (file_sha256, compact_bytes) = hash_file(&tmp_path)?;
@@ -748,7 +790,7 @@ pub fn compact_segment_to_tmp(
             already_columnar: false,
             orig_bytes,
             compact_bytes,
-            record_count: envs.len(),
+            record_count: stats.total_records,
             seq_runs: runs.to_vec(),
             file_sha256,
             stats,

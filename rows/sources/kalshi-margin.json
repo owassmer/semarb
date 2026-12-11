@@ -1,0 +1,211 @@
+{
+  "schema_version": 1,
+  "origin": "kalshi-margin",
+  "terms": [
+    {
+      "id": "kalshi-margin.contract_spec",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_margin_openapi",
+          "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
+          "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
+          "from": "/margin/markets:",
+          "through": "/margin/trades:"
+        }
+      ],
+      "why": "Kalshi US-regulated margin perpetual futures carry linear USD mark-to-market payoffs with per-contract contract_size, tick_size, minimum_quantity, funding_cap, and initial_margin_multiplier read directly from /margin/markets and /margin/risk_parameters.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": false,
+        "full_payout": null,
+        "contract_size": null,
+        "short_unbounded": true,
+        "admits_sell": true
+      }
+    },
+    {
+      "id": "kalshi-margin.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_margin_openapi",
+          "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
+          "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
+          "from": "/margin/markets:",
+          "through": "/margin/risk_parameters:"
+        }
+      ],
+      "why": "Conservative read budget for Kalshi Margin REST discovery alongside live binary kalshi.margin.sbe.v1 streaming.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 10,
+        "burst": 15,
+        "cancel_reserve": 4
+      }
+    },
+    {
+      "id": "kalshi-margin.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_margin_asyncapi",
+          "sha256": "1ae67126404ee4be83ea7cf6418e2df1adadb45528d0390dd23ee86566f59a61",
+          "file": "sources/1ae67126404ee4be83ea7cf6418e2df1adadb45528d0390dd23ee86566f59a61.yaml",
+          "from": "host: external-api-margin-ws.kalshi.com",
+          "through": "pathname: /trade-api/ws/v2/margin"
+        },
+        {
+          "doc_key": "kalshi_margin_sbe_xml",
+          "sha256": "938985b8bee22c3a11a67f95eda90184ef5664fc95292ab75320fa2aa1bb6d6c",
+          "file": "sources/938985b8bee22c3a11a67f95eda90184ef5664fc95292ab75320fa2aa1bb6d6c.xml",
+          "from": "package=\"kalshi.margin.sbe\"",
+          "through": "Margin Trade API WebSocket data for kalshi.margin.sbe.v1."
+        }
+      ],
+      "why": "Complete declarative Kalshi Margin Perpetuals REST discovery (/margin/{markets,risk_parameters,corporate_actions,exchange/status,funding_rates/historical,trades}) and native binary kalshi.margin.sbe.v1 WebSocket full-depth orderbooks, tickers (with marks and funding), trades, and JSON lifecycle/corporate-actions streams.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": "external-api.kalshi.com",
+        "public_rest_host": null,
+        "poll_interval_secs": 30,
+        "rest_endpoints": [
+          {
+            "channel": "rest/margin_markets",
+            "path": "/trade-api/v2/margin/markets",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 2,
+            "phase_offset": 0,
+            "dedup_unchanged": true,
+            "extract_symbols": {
+              "kind": "online_products",
+              "array_field": "markets",
+              "symbol_field": "ticker",
+              "status_field": "status",
+              "online_value": "active",
+              "disabled_field": null,
+              "allowed_quotes": []
+            }
+          },
+          {
+            "channel": "rest/margin_risk_parameters",
+            "path": "/trade-api/v2/margin/risk_parameters",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/margin_corporate_actions",
+            "path": "/trade-api/v2/margin/corporate_actions",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/margin_exchange_status",
+            "path": "/trade-api/v2/margin/exchange/status",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 4,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/margin_funding_historical",
+            "path": "/trade-api/v2/margin/funding_rates/historical",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          }
+        ],
+        "ws_streams": [
+          {
+            "channel": "ws/margin",
+            "default_hosts": ["external-api-margin-ws.kalshi.com"],
+            "server_override_key": "kalshi-margin/trade-api/ws/v2/margin",
+            "path": "/trade-api/ws/v2/margin",
+            "subprotocol": "kalshi.margin.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 200,
+            "max_symbols_per_connection": 5000,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": ["orderbook_delta"],
+              "symbol_requires_auth": true,
+              "delete_action": "delete_markets"
+            },
+            "global_channels": [],
+            "authed_channels": ["ticker", "trade"],
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": true
+          },
+          {
+            "channel": "ws/margin",
+            "default_hosts": ["external-api-margin-ws.kalshi.com"],
+            "server_override_key": "kalshi-margin/trade-api/ws/v2/margin",
+            "path": "/trade-api/ws/v2/margin",
+            "subprotocol": null,
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 200,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "market_lifecycle_v2",
+              "corporate_actions",
+              "exchange_status"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          }
+        ],
+        "brokerage_session": null
+      }
+    }
+  ]
+}

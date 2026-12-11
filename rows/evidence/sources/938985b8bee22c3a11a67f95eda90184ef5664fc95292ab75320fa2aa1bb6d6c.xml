@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="kalshi.margin.sbe" id="2" version="1" semanticVersion="1.0.0" byteOrder="littleEndian" description="Margin Trade API WebSocket data for kalshi.margin.sbe.v1. One SBE message per binary WebSocket message. All timestamps are UTC.">
+  <types>
+    <composite name="messageHeader">
+      <type name="blockLength" primitiveType="uint16" />
+      <type name="templateId" primitiveType="uint16" />
+      <type name="schemaId" primitiveType="uint16" />
+      <type name="version" primitiveType="uint16" />
+    </composite>
+    <composite name="groupSizeEncoding">
+      <type name="blockLength" primitiveType="uint16" />
+      <type name="numInGroup" primitiveType="uint32" maxValue="67108864" />
+    </composite>
+    <composite name="utf8Data">
+      <type name="length" primitiveType="uint32" maxValue="67108864" />
+      <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8" />
+    </composite>
+    <type name="uuidBytes" primitiveType="uint8" maxValue="255" length="16" description="UUID octets in RFC 9562 network order." />
+    <type name="requiredInt64" primitiveType="int64" minValue="-9223372036854775808" maxValue="9223372036854775807" />
+    <type name="optionalUint64" primitiveType="uint64" presence="optional" nullValue="0" minValue="1" maxValue="18446744073709551615" />
+    <enum name="booleanValue" encodingType="uint8">
+      <validValue name="False">0</validValue>
+      <validValue name="True">1</validValue>
+    </enum>
+    <composite name="optionalInteger" description="Integer. The presence flag preserves explicit zero and every signed mantissa. Absent values have a zero mantissa.">
+      <ref name="present" type="booleanValue" />
+      <type name="value" primitiveType="int64" minValue="-9223372036854775808" maxValue="9223372036854775807" />
+    </composite>
+    <enum name="orderUpdateReason" encodingType="uint8">
+      <validValue name="Decrease">1</validValue>
+      <validValue name="Amend">2</validValue>
+      <validValue name="MarginCancel">3</validValue>
+      <validValue name="SelfTradeCancel">4</validValue>
+      <validValue name="ExpiryCancel">5</validValue>
+      <validValue name="CloseCancel">6</validValue>
+      <validValue name="HaltCancel">7</validValue>
+      <validValue name="Trade">8</validValue>
+      <validValue name="PostOnlyCrossCancel">9</validValue>
+      <validValue name="ReduceOnlyCancel">10</validValue>
+      <validValue name="SettlementBoundsCancel">11</validValue>
+    </enum>
+    <enum name="orderSelfTradePrevention" encodingType="uint8">
+      <validValue name="TakerAtCross">1</validValue>
+      <validValue name="Maker">2</validValue>
+    </enum>
+    <enum name="groupUpdateKind" encodingType="uint8">
+      <validValue name="Created">1</validValue>
+      <validValue name="Triggered">2</validValue>
+      <validValue name="Reset">3</validValue>
+      <validValue name="Deleted">4</validValue>
+      <validValue name="LimitUpdated">5</validValue>
+    </enum>
+    <enum name="bookSide" encodingType="uint8">
+      <validValue name="Bid">1</validValue>
+      <validValue name="Ask">2</validValue>
+    </enum>
+    <enum name="subaccountType" encodingType="uint8">
+      <validValue name="Cross">1</validValue>
+      <validValue name="Isolated">2</validValue>
+      <validValue name="ManagedIsolated">3</validValue>
+    </enum>
+    <composite name="marginMicrodollars128" description="Signed two's-complement integer in millionths of a US dollar. Value = (high * 2^64 + low) * 10^-6 USD.">
+      <type name="low" primitiveType="uint64" minValue="0" maxValue="18446744073709551615" />
+      <type name="high" primitiveType="int64" minValue="-9223372036854775808" maxValue="9223372036854775807" />
+      <type name="exponent" primitiveType="int8" presence="constant">-6</type>
+    </composite>
+    <enum name="marginMarkKind" encodingType="uint8">
+      <validValue name="Reference">1</validValue>
+      <validValue name="Settlement">2</validValue>
+      <validValue name="Liquidation">3</validValue>
+    </enum>
+    <type name="marginFundingValue" primitiveType="double" presence="optional" nullValue="NaN" description="Funding rate as an IEEE-754 binary64 value. NaN represents the JSON null emitted for a nonfinite source rate." />
+    <enum name="marginOrderSource" encodingType="uint8">
+      <validValue name="User">1</validValue>
+      <validValue name="System">2</validValue>
+    </enum>
+  </types>
+  <sbe:message name="MarginOrderbookSnapshot" id="1" blockLength="32">
+    <field id="1" name="sid" type="uint64" />
+    <field id="2" name="seq" type="optionalUint64" />
+    <field id="3" name="sendingTsMs" type="requiredInt64" />
+    <field id="4" name="requestId" type="optionalUint64" />
+    <group id="5" name="bidLevels" dimensionType="groupSizeEncoding" blockLength="16">
+      <field id="6" name="priceCenticents" type="requiredInt64" description="Native bid or ask price, 10,000 units per USD." />
+      <field id="7" name="quantityCenticontracts" type="requiredInt64" description="100 units per contract." />
+    </group>
+    <group id="8" name="askLevels" dimensionType="groupSizeEncoding" blockLength="16">
+      <field id="9" name="priceCenticents" type="requiredInt64" description="Native bid or ask price, 10,000 units per USD." />
+      <field id="10" name="quantityCenticontracts" type="requiredInt64" description="100 units per contract." />
+    </group>
+    <data id="11" name="marketTicker" type="utf8Data" />
+  </sbe:message>
+  <sbe:message name="MarginOrderbookDelta" id="2" blockLength="58">
+    <field id="1" name="sid" type="uint64" />
+    <field id="2" name="seq" type="optionalUint64" />
+    <field id="3" name="sendingTsMs" type="requiredInt64" />
+    <field id="4" name="requestId" type="optionalUint64" />
+    <field id="5" name="priceCenticents" type="requiredInt64" description="Native bid or ask price, 10,000 units per USD." />
+    <field id="6" name="deltaCenticontracts" type="requiredInt64" description="Signed change, 100 units per contract." />
+    <field id="7" name="side" type="bookSide" />
+    <field id="8" name="updatedTsMs" type="optionalInteger" />
+    <data id="9" name="marketTicker" type="utf8Data" />
+  </sbe:message>
+  <sbe:message name="MarginOwnerOrderbookDelta" id="3" blockLength="69">
+    <field id="1" name="sid" type="uint64" />
+    <field id="2" name="seq" type="optionalUint64" />
+    <field id="3" name="sendingTsMs" type="requiredInt64" />
+    <field id="4" name="requestId" type="optionalUint64" />
+    <field id="5" name="priceCenticents" type="requiredInt64" description="Native bid or ask price, 10,000 units per USD." />
+    <field id="6" name="deltaCenticontracts" type="requiredInt64" description="Signed change, 100 units per contract." />
+    <field id="7" name="side" type="bookSide" />
+    <field id="8" name="updatedTsMs" type="optionalInteger" />
+    <field id="9" name="subaccount" type="optionalInteger" />
+    <field id="10" name="subaccountType" type="subaccountType" presence="optional" />
+    <field id="11" name="lastUpdateReason" type="orderUpdateReason" presence="optional" />
+    <data id="12" name="marketTicker" type="utf8Data" />
+    <data id="13" name="clientOrderId" type="utf8Data" description="Zero length when absent." />
+  </sbe:message>
+  <sbe:message name="MarginTrade" id="4" blockLength="74" description="A public perpetual trade. Quantities use 100 units per contract, prices use 10,000 units per US dollar.">
+    <field id="1" name="sid" type="uint64" />
+    <field id="2" name="seq" type="optionalUint64" />
+    <field id="3" name="sendingTsMs" type="requiredInt64" />
+    <field id="4" name="requestId" type="optionalUint64" />
+    <field id="5" name="quantityCenticontracts" type="requiredInt64" />
+    <field id="6" name="eventTsMs" type="requiredInt64" />
+    <field id="7" name="priceCenticents" type="requiredInt64" />
+    <field id="8" name="takerSide" type="bookSide" />
+    <field id="9" name="isBlockTrade" type="booleanValue" />
+    <field id="10" name="tradeId" type="uuidBytes" />
+    <data id="11" name="marketTicker" type="utf8Data" />
+  </sbe:message>
+  <sbe:message name="MarginTicker" id="5" blockLength="144" description="Public perpetual market statistics. Counts use 100 units per contract, prices use 10,000 units per US dollar.">
+    <field id="1" name="sid" type="uint64" />
+    <field id="2" name="seq" type="optionalUint64" />
+    <field id="3" name="sendingTsMs" type="requiredInt64" />
+    <field id="4" name="requestId" type="optionalUint64" />
+    <field id="5" name="volumeCenticontracts" type="requiredInt64" />
+    <field id="6" name="openInterestCenticontracts" type="requiredInt64" />
+    <field id="7" name="volume24hCenticontracts" type="requiredInt64" />
+    <field id="8" name="bidSizeCenticontracts" type="requiredInt64" />
+    <field id="9" name="askSizeCenticontracts" type="requiredInt64" />
+    <field id="10" name="lastTradeSizeCenticontracts" type="requiredInt64" />
+    <field id="11" name="priceCenticents" type="requiredInt64" />
+    <field id="12" name="bidCenticents" type="requiredInt64" />
+    <field id="13" name="askCenticents" type="requiredInt64" />
+    <field id="14" name="eventTsMs" type="requiredInt64" />
+    <field id="15" name="volumeNotional" type="marginMicrodollars128" />
+    <field id="16" name="openInterestNotional" type="marginMicrodollars128" />
+    <group id="17" name="marks" dimensionType="groupSizeEncoding" blockLength="17" description="Zero to three entries in kind order. An absent or zero mark price is omitted.">
+      <field id="18" name="kind" type="marginMarkKind" />
+      <field id="19" name="priceCenticents" type="requiredInt64" />
+      <field id="20" name="tsMs" type="requiredInt64" />
+    </group>
+    <group id="21" name="funding" dimensionType="groupSizeEncoding" blockLength="24" description="One entry when the public funding-rate object is present.">
+      <field id="22" name="rate" type="marginFundingValue" />
+      <field id="23" name="nextFundingTimeMs" type="requiredInt64" />
+      <field id="24" name="tsMs" type="requiredInt64" />
+    </group>
+    <data id="25" name="marketTicker" type="utf8Data" />
+    <data id="26" name="volume24hNotionalDollars" type="utf8Data" description="FixedPointDollars text from the rolling 24-hour volume source. An unset value is 0.000000." />
+  </sbe:message>
+  <sbe:message name="MarginFill" id="6" blockLength="117" description="Private, unsequenced margin fill. Only the eligible non-FCC recipient leg supplies the order, fee and position.">
+    <field name="sid" id="1" type="uint64" description="Subscriber SID." />
+    <field name="seq" id="2" type="optionalUint64" description="Subscription sequence when present." />
+    <field name="sendingTsMs" id="3" type="requiredInt64" description="Unix epoch milliseconds." />
+    <field name="requestId" id="4" type="optionalUint64" description="Originating request ID when present." />
+    <field name="tradeId" id="5" type="uuidBytes" description="Trade UUID in RFC 9562 network byte order." />
+    <field name="orderId" id="6" type="uuidBytes" description="Recipient order UUID in RFC 9562 network byte order." />
+    <field name="isTaker" id="7" type="booleanValue" description="True for the taker leg, false for the maker." />
+    <field name="side" id="8" type="bookSide" description="Recipient book side, bid for long exposure and ask for short." />
+    <field name="tsMs" id="9" type="requiredInt64" description="Trade timestamp in Unix milliseconds. Absent source time projects to the year-one zero time." />
+    <field name="priceCenticents" id="10" type="requiredInt64" description="Price in USD multiplied by 10,000." />
+    <field name="countCenticount" id="11" type="uint64" description="Filled contracts multiplied by 100." />
+    <field name="feeCostCenticents" id="12" type="requiredInt64" description="Recipient fee in USD multiplied by 10,000." />
+    <field name="postPositionCenticount" id="13" type="requiredInt64" description="Signed post-fill contracts multiplied by 100." />
+    <field name="subaccount" id="14" type="optionalInteger" description="Present zero is the primary subaccount; an absent value is omitted in JSON." />
+    <field name="subaccountType" id="15" type="subaccountType" description="Present when the subaccount is present, else omitted." presence="optional" />
+    <field name="orderSource" id="16" type="marginOrderSource" description="The projected user or system order source." />
+    <data name="marketTicker" id="17" type="utf8Data" description="Market ticker." />
+    <data name="clientOrderId" id="18" type="utf8Data" description="Empty for an omitted client order ID." />
+  </sbe:message>
+  <sbe:message name="MarginUserOrder" id="7" blockLength="129" description="Private, unsequenced margin order update. Recipient, locked subtrader, market filters and non-FCC eligibility are applied first.">
+    <field name="sid" id="1" type="uint64" description="Subscriber SID." />
+    <field name="seq" id="2" type="optionalUint64" description="Subscription sequence when present." />
+    <field name="sendingTsMs" id="3" type="requiredInt64" description="Unix epoch milliseconds." />
+    <field name="requestId" id="4" type="optionalUint64" description="Originating request ID when present." />
+    <field name="orderId" id="5" type="uuidBytes" description="Exchange order UUID in RFC 9562 network byte order." />
+    <field name="userId" id="6" type="uuidBytes" description="Authenticated owner UUID in RFC 9562 network byte order." />
+    <field name="side" id="7" type="bookSide" description="Order book side." />
+    <field name="priceCenticents" id="8" type="requiredInt64" description="Price in USD multiplied by 10,000." />
+    <field name="fillCountCenticount" id="9" type="uint64" description="Filled contracts multiplied by 100." />
+    <field name="remainingCountCenticount" id="10" type="uint64" description="Remaining contracts multiplied by 100." />
+    <field name="selfTradePreventionType" id="11" type="orderSelfTradePrevention" description="Absent means omitted." presence="optional" />
+    <field name="expirationTsMs" id="12" type="optionalInteger" description="Signed Unix epoch milliseconds. Absent means omitted." />
+    <field name="createdTsMs" id="13" type="optionalInteger" description="Signed Unix epoch milliseconds. Absent means required JSON null." />
+    <field name="lastUpdatedTsMs" id="14" type="optionalInteger" description="Signed Unix epoch milliseconds. Absent means omitted." />
+    <field name="lastUpdateReason" id="15" type="orderUpdateReason" description="Absent means omitted." presence="optional" />
+    <field name="subaccountNumber" id="16" type="optionalInteger" description="Present zero is the primary subaccount; absent means omitted." />
+    <field name="subaccountType" id="17" type="subaccountType" description="Present when the subaccount is present, else omitted." presence="optional" />
+    <field name="orderSource" id="18" type="marginOrderSource" description="The projected user or system order source." />
+    <data name="clientOrderId" id="19" type="utf8Data" description="Required, including the empty string." />
+    <data name="ticker" id="20" type="utf8Data" description="Market ticker." />
+    <data name="orderGroupId" id="21" type="utf8Data" description="Empty for an omitted order group ID." />
+  </sbe:message>
+  <sbe:message name="MarginOrderGroupUpdates" id="9" blockLength="50" description="Sequenced margin order-group lifecycle scoped to the authenticated user and locked subtrader.">
+    <field name="sid" id="1" type="uint64" description="Subscriber SID." />
+    <field name="seq" id="2" type="optionalUint64" description="Subscription sequence when present." />
+    <field name="sendingTsMs" id="3" type="requiredInt64" description="Unix epoch milliseconds." />
+    <field name="requestId" id="4" type="optionalUint64" description="Originating request ID when present." />
+    <field name="eventType" id="5" type="groupUpdateKind" description="Group lifecycle transition." />
+    <field name="contractsLimitCenticount" id="6" type="optionalInteger" description="Present for created and limit_updated, in hundredths of a contract." />
+    <field name="tsMs" id="7" type="requiredInt64" description="Unix epoch milliseconds. Absent source time projects to the year-one zero time." />
+    <data name="orderGroupId" id="8" type="utf8Data" description="Required order group identifier." />
+  </sbe:message>
+</sbe:messageSchema>

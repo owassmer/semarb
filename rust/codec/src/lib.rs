@@ -7,6 +7,7 @@ pub mod coinbase;
 pub mod gzip;
 pub mod ibkr;
 pub mod kalshi;
+pub mod kalshi_margin_sbe;
 pub mod kalshi_sbe;
 pub mod num;
 pub mod order_wire;
@@ -74,6 +75,7 @@ pub fn decode_frame(
     }
     match origin {
         "kalshi" => kalshi::decode(channel, account, stream_id, payload),
+        "kalshi-margin" => kalshi::decode_margin(channel, account, stream_id, payload),
         "polymarket-us" => pmus::decode(channel, account, stream_id, payload),
         "coinbase" => coinbase::decode(channel, account, stream_id, payload),
         "ibkr" => ibkr::decode(channel, account, payload),
@@ -150,9 +152,14 @@ pub fn frame_is_rolling_market_data(
     if channel == "tws/v228" {
         return ibkr::is_rolling_v228_frame(payload);
     }
-    // Pure transient public REST snapshots (open RFQ snapshots, active incentive snapshots)
-    // carry zero permanent accounting state when their decoded events are all non-permanent.
-    if matches!(channel, "rest/rfqs" | "rest/incentives") {
+    // Pure transient public REST snapshots (open RFQ snapshots, active incentive snapshots,
+    // public margin trade prints) carry zero permanent accounting state when their decoded events
+    // are all non-permanent. (Settlement-relevant StreamTicks such as rest/weather/*,
+    // rest/live_data_*, and rest/margin_funding_historical stay directly on the permanent ledger.)
+    if matches!(
+        channel,
+        "rest/rfqs" | "rest/incentives" | "rest/margin_trades"
+    ) {
         return match decode_frame(origin, channel, account, 0, payload) {
             Ok(events) => events.iter().all(|ev| !ev.is_permanent()),
             Err(_) => false,
@@ -225,6 +232,9 @@ fn scan_json_str_field<'a>(payload: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 /// `decode_frame` verification.
 fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
     if !payload.is_empty() && payload[0] != b'{' {
+        if channel == "ws/margin" {
+            return kalshi_margin_sbe::is_rolling_margin_sbe_frame(payload);
+        }
         return kalshi_sbe::is_rolling_sbe_frame(payload);
     }
     if bytes_contain(payload, b"\"error\"") {
@@ -265,21 +275,8 @@ fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
         }
         return Some(false);
     }
-    // Kalshi top-level `"type":"..."` messages.
+    // Kalshi (Predictions & Margin) top-level `"type":"..."` messages.
     if let Some(ty) = scan_json_str_field(payload, b"type") {
-        if ty == b"multivariate_market_lifecycle" {
-            // High-rate ephemeral synthetic MVE combo chatter (`created` / `close_date_updated`)
-            // flows to rolling storage (still 100% recorded & pinnable on demand), while every
-            // actual determination or settlement stays on the permanent ledger.
-            if bytes_contain(payload, b"\"determined\"")
-                || bytes_contain(payload, b"\"settled\"")
-                || bytes_contain(payload, b"\"determination_ts\"")
-                || bytes_contain(payload, b"\"settlement_value\"")
-            {
-                return Some(false);
-            }
-            return Some(true);
-        }
         return match ty {
             b"orderbook_snapshot"
             | b"orderbook_delta"
@@ -302,8 +299,11 @@ fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
             | b"pyth_value_underlying_list"
             | b"ebattle_scores_matchlist"
             | b"market_lifecycle_v2"
+            | b"multivariate_market_lifecycle"
             | b"cover_market_lifecycle"
             | b"event_lifecycle"
+            | b"corporate_actions"
+            | b"exchange_status"
             | b"milestone_updated"
             | b"cfbenchmarks_value"
             | b"cfbenchmarks_value_5hz"
@@ -325,8 +325,10 @@ fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
     if bytes_contain(payload, b"\"marketData\"") {
         if bytes_contain(payload, b"MARKET_STATE_SUSPENDED")
             || bytes_contain(payload, b"MARKET_STATE_HALTED")
+            || bytes_contain(payload, b"MARKET_STATE_CLOSED")
             || bytes_contain(payload, b"MARKET_STATE_EXPIRED")
             || bytes_contain(payload, b"MARKET_STATE_TERMINATED")
+            || bytes_contain(payload, b"settlementPrice")
         {
             return Some(false);
         }
@@ -1120,5 +1122,191 @@ mod tests {
         assert_eq!(doge_recs[0].kind, LifecycleKind::Finalized);
         assert_eq!(doge_recs[0].detail, "");
         assert!(doge_recs[0].effective_at.is_some());
+    }
+
+    #[test]
+    fn decodes_new_kalshi_predictions_and_margin_endpoints_and_manifest_provenance() {
+        // 1. Validate both updated kalshi.json and new kalshi-margin.json load & verify provenance!
+        let kalshi_json = std::fs::read(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/sources/kalshi.json"),
+        )
+        .expect("read kalshi.json");
+        let k_terms = terms::decode_venue_terms(&kalshi_json).expect("decode kalshi.json");
+        assert!(!k_terms.is_empty());
+
+        let margin_json = std::fs::read(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/sources/kalshi-margin.json"),
+        )
+        .expect("read kalshi-margin.json");
+        let m_terms = terms::decode_venue_terms(&margin_json).expect("decode kalshi-margin.json");
+        assert!(m_terms.len() >= 3);
+
+        // 2. MVE collections
+        let mve_evs = decode_frame(
+            "kalshi",
+            "rest/mve_collections",
+            "",
+            0,
+            br#"{"multivariate_contracts":[{"collection_ticker":"KXMVE-NFL-1","allowed_leg_misses":2,"title":"NFL SGP","associated_event_tickers":["KXNFLGAME-1","KXNFLTOTAL-1"],"is_unordered":true}]}"#,
+        )
+        .expect("mve_collections");
+        assert_eq!(mve_evs.len(), 1);
+        assert!(matches!(mve_evs[0], Event::AgreementTerms { .. }));
+
+        // 3. Series & event fee changes
+        let sfc = decode_frame(
+            "kalshi",
+            "rest/series_fee_changes",
+            "",
+            0,
+            br#"{"series_fee_change_arr":[{"id":"fc-1","series_ticker":"KXB200WS","fee_type":"quadratic_with_maker_fees","fee_multiplier":1,"scheduled_ts":"2026-09-03T18:35:23Z"}]}"#,
+        )
+        .expect("series_fee_changes");
+        assert_eq!(sfc.len(), 1);
+        let efc = decode_frame(
+            "kalshi",
+            "rest/event_fee_changes",
+            "",
+            0,
+            br#"{"cursor":"","event_fee_changes":[]}"#,
+        )
+        .expect("event_fee_changes");
+        assert!(efc.is_empty());
+
+        // 4. Milestones, structured_targets, weather index, incentive_schedules, dlp_programs
+        let ms = decode_frame(
+            "kalshi",
+            "rest/milestones",
+            "",
+            0,
+            br#"{"milestones":[{"id":"m1","type":"political_race","category":"Elections","title":"Test","primary_event_tickers":["EV-1"],"start_date":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .expect("milestones");
+        assert_eq!(ms.len(), 1);
+        let st = decode_frame(
+            "kalshi",
+            "rest/structured_targets",
+            "",
+            0,
+            br#"{"structured_targets":[{"id":"st1","name":"Target 1","type":"person","details":{"country_code":"US"}}]}"#,
+        )
+        .expect("structured_targets");
+        assert_eq!(st.len(), 1);
+        let wx_pay = br#"{"city":"nyc","config_version":"nyc-v1","timeseries":[{"contributors":8,"status":"normal","t":1796935860000,"v":47.98}]}"#;
+        let wx = decode_frame("kalshi", "rest/weather/nyc", "", 0, wx_pay).expect("weather");
+        assert_eq!(wx.len(), 1);
+        assert!(matches!(wx[0], Event::StreamTick { .. }));
+        // Settlement-relevant weather StreamTicks fail closed to Permanent storage.
+        assert!(!frame_is_rolling_market_data(
+            "kalshi",
+            "rest/weather/nyc",
+            "",
+            200,
+            wx_pay
+        ));
+        let inc = decode_frame(
+            "kalshi",
+            "rest/incentive_schedules",
+            "",
+            0,
+            br#"{"schedules":[{"event_ticker":"CONTROLS-2028","reward":1000000,"discount_factor_bps":5000,"ends":"2027-01-01T05:00:00Z"}]}"#,
+        )
+        .expect("incentive_schedules");
+        assert_eq!(inc.len(), 1);
+        let dlp = decode_frame(
+            "kalshi",
+            "rest/dlp_programs",
+            "",
+            0,
+            br#"{"bidding_periods":[],"incentivized_series":[]}"#,
+        )
+        .expect("dlp_programs");
+        assert!(dlp.is_empty());
+
+        // 5. Kalshi Margin REST & JSON WS channels
+        let mm = decode_frame(
+            "kalshi-margin",
+            "rest/margin_markets",
+            "",
+            1,
+            br#"{"markets":[{"ticker":"KXAAPLPERP","title":"AAPL","asset_class":"Equities","underlying_ticker":"AAPL","contract_size":"0.020000","tick_size":"0.0001","minimum_quantity":"0.01","bid":"6.7805","bid_size_fp":"3276.00","ask":"6.7816","ask_size_fp":"3782.45","reference_price":{"price":"6.7800","ts_ms":1797022456000},"status":"active"}]}"#,
+        )
+        .expect("margin_markets");
+        assert_eq!(mm.len(), 3); // ListingDeclared + Top snapshot + reference_mark
+        let mrp = decode_frame(
+            "kalshi-margin",
+            "rest/margin_risk_parameters",
+            "",
+            0,
+            br#"{"initial_margin_multiplier":{"KXAAPLPERP":1.3}}"#,
+        )
+        .expect("margin_risk_parameters");
+        assert_eq!(mrp.len(), 1);
+        let mfh = decode_frame(
+            "kalshi-margin",
+            "rest/margin_funding_historical",
+            "",
+            0,
+            br#"{"funding_rates":[{"market_ticker":"KXBRENTFUTURE","funding_rate":-0.000347,"funding_time":"2026-12-11T19:30:00Z","mark_price":"0.8408"}]}"#,
+        )
+        .expect("margin_funding_historical");
+        assert_eq!(mfh.len(), 2);
+        let mes = decode_frame(
+            "kalshi-margin",
+            "rest/margin_exchange_status",
+            "",
+            0,
+            br#"{"exchange_active":true,"trading_active":false}"#,
+        )
+        .expect("margin_exchange_status");
+        assert!(matches!(
+            &mes[0],
+            Event::Maintenance { origin, active } if origin == "kalshi-margin" && *active
+        ));
+        let mws = decode_frame(
+            "kalshi-margin",
+            "ws/margin",
+            "",
+            2,
+            br#"{"type":"market_lifecycle_v2","msg":{"market_ticker":"KXAAPLPERP","event_type":"halted"}}"#,
+        )
+        .expect("margin ws lifecycle");
+        assert!(matches!(
+            &mws[0],
+            Event::LifecycleSignal {
+                kind: view::LifecycleKind::Halted,
+                ..
+            }
+        ));
+
+        // Adversarial controls: malformed weather channel fails closed, WS error fails closed,
+        // and the exact 713-byte real Ashburn tape frame (Seq 175 of ashburn_20261211T1912Z_sealed,
+        // SHA-256 9daa0f7b7925e1e1f670c5da0113dcd54a8f06268d0a73821494cc0c9decbb1d) MUST decode
+        // to ListingDeclared (permanent) AND stay on the permanent ledger (never rolling) so
+        // ledger-only declaration planning is 100% complete!
+        assert!(decode_frame("kalshi", "rest/weather/nyc", "", 0, b"{}").is_err());
+        assert!(decode_frame("kalshi-margin", "ws/margin", "", 2, br#"{"type":"error","msg":{"code":11}}"#).is_err());
+        let seq175_real_frame = concat!(
+            r#"{"type":"multivariate_market_lifecycle","sid":2,"seq":14,"msg":{"market_ticker":"KXMVECROSSCATEGORY-S2026K5APFCXCY5MQOCSX-JEMBR77ZZ","exchange_index":1,"open_ts":1797016334,"close_ts":1797364800,"additional_metadata":{"name":"","title":"no 1st Half: Both Teams To Score,yes Manchester City,yes Manchester United,yes Over 1.5 goals scored,yes Barcelona,no Tie,yes Real Madrid,no 1st Half: Both Teams To Score,yes Tie","yes_sub_title":"","no_sub_title":"","rules_primary":"","rules_secondary":"","can_close_early":false,"event_ticker":"KXMVECROSSCATEGORY-S2026K5APFCXCY5MQOCSX","expected_expiration_ts":0},"event_type":"created","price_level_structure":"center_deci_edge_centi_cent"},"sending_ts_ms":1797016334767}"#,
+            "\n"
+        )
+        .as_bytes();
+        assert_eq!(seq175_real_frame.len(), 713);
+        let seq175_events =
+            decode_frame("kalshi", "ws/v2", "", 1, seq175_real_frame).expect("seq 175 decode");
+        assert!(
+            seq175_events
+                .iter()
+                .any(|ev| matches!(ev, Event::ListingDeclared { .. }) && ev.is_permanent())
+        );
+        assert!(!frame_is_rolling_market_data(
+            "kalshi",
+            "ws/v2",
+            "",
+            1,
+            seq175_real_frame,
+        ));
     }
 }

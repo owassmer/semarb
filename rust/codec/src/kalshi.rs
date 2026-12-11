@@ -62,6 +62,15 @@ pub fn decode(
         "rest/positions" | "rest/historical_positions" => decode_positions(channel, account, &val),
         "rest/historical_cutoff" => decode_historical_cutoff(channel, &val),
         "rest/incentives" => decode_incentives(channel, &val),
+        "rest/incentive_schedules" => decode_incentive_schedules(channel, &val),
+        "rest/dlp_programs" => decode_dlp_programs(channel, &val),
+        "rest/mve_collections" => decode_mve_collections(channel, &val),
+        "rest/series_fee_changes" => decode_series_fee_changes(channel, &val),
+        "rest/event_fee_changes" => decode_event_fee_changes(channel, &val),
+        "rest/milestones" => decode_milestones(channel, &val),
+        "rest/structured_targets" => decode_structured_targets(channel, &val),
+        "rest/live_data_batch" => decode_live_data_batch(channel, &val),
+        "rest/live_data_game_stats" => decode_live_data_game_stats(channel, &val),
         "rest/rfqs" => decode_rfqs(channel, &val),
         "rest/subaccount_balances" => decode_subaccount_balances(channel, account, &val),
         "rest/subaccount_transfers" => decode_subaccount_transfers(channel, account, &val),
@@ -78,16 +87,50 @@ pub fn decode(
         | "rest/multivariate_events" => decode_markets_or_events(channel, &val),
         "rest/series" => decode_series(channel, &val),
         "ws/v2" => decode_ws(channel, account, stream_id, &val),
-        other => match other.split_once(':') {
-            Some(("rest/orderbook", ticker)) if !ticker.is_empty() => {
-                decode_rest_orderbook(other, stream_id, ticker, &val)
+        other => {
+            if let Some(city) = strip_weather_channel_city(other) {
+                return decode_weather_index(other, city, &val);
             }
-            _ => Err(DecodeError::new(
-                ORIGIN,
-                other,
-                format!("unsupported Kalshi channel {other:?}"),
-            )),
-        },
+            match other.split_once(':') {
+                Some(("rest/orderbook", ticker)) if !ticker.is_empty() => {
+                    decode_rest_orderbook(other, stream_id, ticker, &val)
+                }
+                _ => Err(DecodeError::new(
+                    ORIGIN,
+                    other,
+                    format!("unsupported Kalshi channel {other:?}"),
+                )),
+            }
+        }
+    }
+}
+
+/// Decode one Kalshi Margin Perpetuals (`origin = "kalshi-margin"`) REST or WebSocket
+/// (native `kalshi.margin.sbe.v1` binary or JSON lifecycle/control) payload.
+pub fn decode_margin(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    if channel == "ws/margin" && !payload.is_empty() && payload[0] != b'{' {
+        return crate::kalshi_margin_sbe::decode_sbe(channel, account, stream_id, payload);
+    }
+    let val: Value = serde_json::from_slice(payload)
+        .map_err(|err| DecodeError::new("kalshi-margin", channel, format!("json: {err}")))?;
+    match channel {
+        "rest/margin_markets" => decode_margin_markets(channel, stream_id, &val),
+        "rest/margin_risk_parameters" => decode_margin_risk_parameters(channel, &val),
+        "rest/margin_corporate_actions" => decode_margin_corporate_actions(channel, &val),
+        "rest/margin_exchange_status" => decode_margin_exchange_status(channel, &val),
+        "rest/margin_funding_historical" => decode_margin_funding_historical(channel, &val),
+        "rest/margin_trades" => decode_margin_trades(channel, &val),
+        "ws/margin" => decode_margin_ws_json(channel, stream_id, &val),
+        other => Err(DecodeError::new(
+            "kalshi-margin",
+            other,
+            format!("unsupported Kalshi Margin channel {other:?}"),
+        )),
     }
 }
 
@@ -2963,6 +3006,925 @@ fn decode_ws(
             ORIGIN,
             channel,
             format!("unhandled Kalshi WS type {other:?}"),
+        )),
+    }
+}
+
+fn strip_weather_channel_city(channel: &str) -> Option<&str> {
+    let pfx = b"rest/weather/";
+    let cb = channel.as_bytes();
+    if cb.len() > pfx.len() && &cb[..pfx.len()] == pfx {
+        match std::str::from_utf8(&cb[pfx.len()..]) {
+            Ok(city) if !city.is_empty() => Some(city),
+            Ok(_) | Err(_) => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn inline_param(scope: &[u8], key: &[u8], code: &[u8], text: &str) -> Param {
+    Param {
+        quantity: Quantity::of(Scoped::of(scope, key)),
+        value: ParamValue::Inline {
+            source: Source::of(Scoped::of(scope, code)),
+            text: Text::from_bytes(text.as_bytes()),
+        },
+    }
+}
+
+fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(items) = val
+        .get("multivariate_contracts")
+        .and_then(Value::as_array)
+    else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing multivariate_contracts array",
+        ));
+    };
+    let mut events = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(ticker) = item.get("collection_ticker").and_then(Value::as_str) else {
+            continue;
+        };
+        if ticker.is_empty() {
+            continue;
+        }
+        let mut params = Vec::new();
+        if let Some(alm) = item.get("allowed_leg_misses").filter(|v| !v.is_null()) {
+            let q = parse_q_value(ORIGIN, channel, "allowed_leg_misses", alm)?;
+            params.push(term_param(
+                b"allowed_leg_misses",
+                ParamValue::Scalar { value: q },
+            ));
+        }
+        if let Some(title) = item.get("title").and_then(Value::as_str) {
+            if !title.is_empty() {
+                params.push(inline_param(
+                    b"kalshi mve_collection",
+                    b"title",
+                    ticker.as_bytes(),
+                    title,
+                ));
+            }
+        }
+        if let Some(desc) = item.get("description").and_then(Value::as_str) {
+            if !desc.is_empty() {
+                params.push(inline_param(
+                    b"kalshi mve_collection",
+                    b"description",
+                    ticker.as_bytes(),
+                    desc,
+                ));
+            }
+        }
+        if let Some(func) = item.get("functional_description").and_then(Value::as_str) {
+            if !func.is_empty() {
+                params.push(inline_param(
+                    b"kalshi mve_collection",
+                    b"functional_description",
+                    ticker.as_bytes(),
+                    func,
+                ));
+            }
+        }
+        if let Some(assoc) = item.get("associated_event_tickers").and_then(Value::as_array) {
+            for ev_t in assoc.iter().filter_map(Value::as_str) {
+                if !ev_t.is_empty() {
+                    params.push(term_param(
+                        b"associated_event",
+                        ParamValue::Agreement {
+                            agreement: Agreement::of(Scoped::of(b"kalshi event", ev_t.as_bytes())),
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some(is_unord) = item.get("is_unordered").and_then(Value::as_bool) {
+            params.push(term_param(
+                b"is_unordered",
+                ParamValue::Flag { value: is_unord },
+            ));
+        }
+        if let Some(sz_min) = item.get("size_min").filter(|v| !v.is_null()) {
+            let q = parse_q_value(ORIGIN, channel, "size_min", sz_min)?;
+            params.push(term_param(b"size_min", ParamValue::Scalar { value: q }));
+        }
+        if let Some(sz_max) = item.get("size_max").filter(|v| !v.is_null()) {
+            let q = parse_q_value(ORIGIN, channel, "size_max", sz_max)?;
+            params.push(term_param(b"size_max", ParamValue::Scalar { value: q }));
+        }
+        events.push(Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(b"kalshi mve_collection", ticker.as_bytes())),
+            params,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_series_fee_changes(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(items) = val.get("series_fee_change_arr").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing series_fee_change_arr",
+        ));
+    };
+    let mut events = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut params = Vec::new();
+        if let Some(st) = item.get("series_ticker").and_then(Value::as_str) {
+            params.push(term_param(
+                b"series",
+                ParamValue::Agreement {
+                    agreement: Agreement::of(Scoped::of(b"kalshi series", st.as_bytes())),
+                },
+            ));
+        }
+        if let Some(ft) = item.get("fee_type").and_then(Value::as_str) {
+            params.push(term_param(
+                b"fee_type",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi fee_type", ft.as_bytes())),
+                },
+            ));
+        }
+        if let Some(fm) = item.get("fee_multiplier").filter(|v| !v.is_null()) {
+            let q = parse_q_value(ORIGIN, channel, "fee_multiplier", fm)?;
+            params.push(term_param(
+                b"fee_multiplier",
+                ParamValue::Scalar { value: q },
+            ));
+        }
+        if let Some(ts) = item.get("scheduled_ts").and_then(Value::as_str) {
+            let inst = parse_rfc3339(ORIGIN, ts).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, format!("invalid scheduled_ts {ts:?}"))
+            })?;
+            params.push(term_param(
+                b"scheduled_ts",
+                ParamValue::Instant { value: inst },
+            ));
+        }
+        events.push(Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(b"kalshi series_fee_change", id.as_bytes())),
+            params,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_event_fee_changes(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(items) = val.get("event_fee_changes").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing event_fee_changes",
+        ));
+    };
+    let mut events = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut params = Vec::new();
+        if let Some(et) = item.get("event_ticker").and_then(Value::as_str) {
+            params.push(term_param(
+                b"event",
+                ParamValue::Agreement {
+                    agreement: Agreement::of(Scoped::of(b"kalshi event", et.as_bytes())),
+                },
+            ));
+        }
+        if let Some(ft) = item.get("fee_type").and_then(Value::as_str) {
+            params.push(term_param(
+                b"fee_type",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi fee_type", ft.as_bytes())),
+                },
+            ));
+        }
+        if let Some(fm) = item.get("fee_multiplier").filter(|v| !v.is_null()) {
+            let q = parse_q_value(ORIGIN, channel, "fee_multiplier", fm)?;
+            params.push(term_param(
+                b"fee_multiplier",
+                ParamValue::Scalar { value: q },
+            ));
+        }
+        if let Some(ts) = item.get("scheduled_ts").and_then(Value::as_str) {
+            let inst = parse_rfc3339(ORIGIN, ts).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, format!("invalid scheduled_ts {ts:?}"))
+            })?;
+            params.push(term_param(
+                b"scheduled_ts",
+                ParamValue::Instant { value: inst },
+            ));
+        }
+        events.push(Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(b"kalshi event_fee_change", id.as_bytes())),
+            params,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_milestones(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(items) = val.get("milestones").and_then(Value::as_array) else {
+        return Err(DecodeError::new(ORIGIN, channel, "missing milestones array"));
+    };
+    let mut events = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut params = Vec::new();
+        for key in ["type", "category", "title", "notification_message"] {
+            if let Some(s) = item.get(key).and_then(Value::as_str) {
+                if !s.is_empty() {
+                    params.push(inline_param(
+                        b"kalshi milestone",
+                        key.as_bytes(),
+                        id.as_bytes(),
+                        s,
+                    ));
+                }
+            }
+        }
+        for arr_key in ["primary_event_tickers", "related_event_tickers"] {
+            if let Some(arr) = item.get(arr_key).and_then(Value::as_array) {
+                for ev_t in arr.iter().filter_map(Value::as_str) {
+                    if !ev_t.is_empty() {
+                        params.push(term_param(
+                            arr_key.as_bytes(),
+                            ParamValue::Agreement {
+                                agreement: Agreement::of(Scoped::of(
+                                    b"kalshi event",
+                                    ev_t.as_bytes(),
+                                )),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for ts_key in ["start_date", "end_date"] {
+            if let Some(ts) = item.get(ts_key).and_then(Value::as_str) {
+                if !ts.is_empty() {
+                    if let Some(inst) = parse_rfc3339(ORIGIN, ts) {
+                        params.push(term_param(
+                            ts_key.as_bytes(),
+                            ParamValue::Instant { value: inst },
+                        ));
+                    }
+                }
+            }
+        }
+        events.push(Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(b"kalshi milestone", id.as_bytes())),
+            params,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_structured_targets(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(items) = val.get("structured_targets").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing structured_targets array",
+        ));
+    };
+    let mut events = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut params = Vec::new();
+        for key in ["name", "type"] {
+            if let Some(s) = item.get(key).and_then(Value::as_str) {
+                if !s.is_empty() {
+                    params.push(inline_param(
+                        b"kalshi structured_target",
+                        key.as_bytes(),
+                        id.as_bytes(),
+                        s,
+                    ));
+                }
+            }
+        }
+        if let Some(details) = item.get("details") {
+            if !details.is_null() {
+                let raw = details.to_string();
+                params.push(inline_param(
+                    b"kalshi structured_target",
+                    b"details_json",
+                    id.as_bytes(),
+                    &raw,
+                ));
+            }
+        }
+        events.push(Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(b"kalshi structured_target", id.as_bytes())),
+            params,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_live_data_batch(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let items = match val.get("live_datas") {
+        Some(Value::Array(arr)) => arr,
+        Some(Value::Null) | None => return Ok(Vec::new()),
+        Some(_) => {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                "live_datas must be array or null",
+            ))
+        }
+    };
+    let mut events = Vec::new();
+    let party = Party::of(Scoped::of(b"venue", b"kalshi"));
+    for item in items {
+        let Some(mid) = item.get("milestone_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(details) = item.get("details").and_then(Value::as_object) {
+            for (k, v) in details {
+                if let Ok(q) = parse_q_value(ORIGIN, channel, k, v) {
+                    let qname = format!("{mid}:{k}");
+                    events.push(Event::StreamTick {
+                        party: party.clone(),
+                        quantity: Quantity::of(Scoped::of(b"kalshi live_data", qname.as_bytes())),
+                        stream_label: k.clone(),
+                        value: q,
+                        unit: pure_unit(),
+                        valid_at: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(events)
+}
+
+fn decode_live_data_game_stats(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    if !val.is_object() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "game_stats payload must be a JSON object",
+        ));
+    }
+    Ok(Vec::new())
+}
+
+fn decode_weather_index(
+    channel: &str,
+    city: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let Some(series) = val.get("timeseries").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "weather index missing timeseries array",
+        ));
+    };
+    let label = match val.get("config_version").and_then(Value::as_str) {
+        Some(cv) if !cv.is_empty() => cv.to_owned(),
+        Some(_) | None => city.to_owned(),
+    };
+    let party = Party::of(Scoped::of(b"venue", b"kalshi"));
+    let quantity = Quantity::of(Scoped::of(b"kalshi weather_index", city.as_bytes()));
+    let mut events = Vec::with_capacity(series.len());
+    for pt in series {
+        let Some(v_raw) = pt.get("v").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let value = parse_q_value(ORIGIN, channel, "v", v_raw)?;
+        let valid_at = pt
+            .get("t")
+            .and_then(Value::as_i64)
+            .map(|ms| unix_millis_instant("kalshi", ms));
+        events.push(Event::StreamTick {
+            party: party.clone(),
+            quantity: quantity.clone(),
+            stream_label: label.clone(),
+            value,
+            unit: pure_unit(),
+            valid_at,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_incentive_schedules(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(items) = val.get("schedules").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing schedules array",
+        ));
+    };
+    let mut events = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let key_str = match (
+            item.get("event_ticker").and_then(Value::as_str),
+            item.get("series_ticker").and_then(Value::as_str),
+        ) {
+            (Some(ev), _) if !ev.is_empty() => format!("{ev}:{idx}"),
+            (_, Some(sr)) if !sr.is_empty() => format!("{sr}:{idx}"),
+            _ => format!("schedule:{idx}"),
+        };
+        let mut params = Vec::new();
+        if let Some(ev) = item.get("event_ticker").and_then(Value::as_str) {
+            if !ev.is_empty() {
+                params.push(term_param(
+                    b"event",
+                    ParamValue::Agreement {
+                        agreement: Agreement::of(Scoped::of(b"kalshi event", ev.as_bytes())),
+                    },
+                ));
+            }
+        }
+        for num_key in ["reward", "discount_factor_bps", "target_size_fp", "window_days"] {
+            if let Some(v) = item.get(num_key).filter(|v| !v.is_null()) {
+                let q = parse_q_value(ORIGIN, channel, num_key, v)?;
+                params.push(term_param(
+                    num_key.as_bytes(),
+                    ParamValue::Scalar { value: q },
+                ));
+            }
+        }
+        if let Some(ends) = item.get("ends").and_then(Value::as_str) {
+            if !ends.is_empty() {
+                let inst = parse_rfc3339(ORIGIN, ends).ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, format!("invalid ends {ends:?}"))
+                })?;
+                params.push(term_param(b"ends", ParamValue::Instant { value: inst }));
+            }
+        }
+        events.push(Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(
+                b"kalshi incentive_schedule",
+                key_str.as_bytes(),
+            )),
+            params,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_dlp_programs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    if !val.is_object() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "dlp_programs payload must be a JSON object",
+        ));
+    }
+    let mut events = Vec::new();
+    if let Some(arr) = val.get("incentivized_series").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let code = match item.get("series_ticker").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => s.to_owned(),
+                _ => format!("dlp:{idx}"),
+            };
+            let raw = item.to_string();
+            events.push(Event::AgreementTerms {
+                agreement: Agreement::of(Scoped::of(b"kalshi dlp_program", code.as_bytes())),
+                params: vec![inline_param(
+                    b"kalshi dlp_program",
+                    b"program_json",
+                    code.as_bytes(),
+                    &raw,
+                )],
+            });
+        }
+    }
+    Ok(events)
+}
+
+fn margin_listing(ticker: &str) -> Agreement {
+    Agreement::of(Scoped::of(b"kalshi-margin market", ticker.as_bytes()))
+}
+
+fn margin_source(code: &str) -> Source {
+    Source::of(Scoped::of(b"kalshi-margin source", code.as_bytes()))
+}
+
+fn decode_margin_markets(
+    channel: &str,
+    stream_id: u64,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let Some(markets) = val.get("markets").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            "missing markets array",
+        ));
+    };
+    let mut events = Vec::new();
+    let party = Party::of(Scoped::of(b"venue", b"kalshi-margin"));
+    for m in markets {
+        let Some(ticker) = m.get("ticker").and_then(Value::as_str) else {
+            continue;
+        };
+        if ticker.is_empty() {
+            continue;
+        }
+        let mut params = Vec::new();
+        for num_key in [
+            "contract_size",
+            "tick_size",
+            "minimum_quantity",
+            "underlying_multiplier",
+            "reporting_contract_size",
+            "funding_cap",
+            "funding_deadband",
+            "exchange_index",
+            "market_version",
+        ] {
+            if let Some(v) = m.get(num_key).filter(|v| !v.is_null()) {
+                let q = parse_q_value("kalshi-margin", channel, num_key, v)?;
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", num_key.as_bytes())),
+                    value: ParamValue::Scalar { value: q },
+                });
+            }
+        }
+        if let Some(frac) = m.get("fractional_trading_enabled").and_then(Value::as_bool) {
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"fractional_trading_enabled")),
+                value: ParamValue::Flag { value: frac },
+            });
+        }
+        for txt_key in [
+            "title",
+            "asset_class",
+            "underlying_ticker",
+            "market_id",
+            "funding_limit_unit",
+            "funding_invalid_premium_handling",
+        ] {
+            if let Some(s) = m.get(txt_key).and_then(Value::as_str) {
+                if !s.is_empty() {
+                    params.push(inline_param(
+                        b"kalshi-margin market",
+                        txt_key.as_bytes(),
+                        ticker.as_bytes(),
+                        s,
+                    ));
+                }
+            }
+        }
+        events.push(Event::ListingDeclared {
+            listing: margin_listing(ticker),
+            constituting_source: margin_source(ticker),
+            params,
+            legs: Vec::new(),
+        });
+
+        let mut bids = Vec::new();
+        let mut asks = Vec::new();
+        if let (Some(bpx), Some(bsz)) = (
+            m.get("bid").filter(|v| !v.is_null()),
+            m.get("bid_size_fp").filter(|v| !v.is_null()),
+        ) {
+            let price = parse_q_value("kalshi-margin", channel, "bid", bpx)?;
+            let qty = parse_q_value("kalshi-margin", channel, "bid_size_fp", bsz)?;
+            if qty.is_positive() {
+                bids.push(BookLevel { price, qty });
+            }
+        }
+        if let (Some(apx), Some(asz)) = (
+            m.get("ask").filter(|v| !v.is_null()),
+            m.get("ask_size_fp").filter(|v| !v.is_null()),
+        ) {
+            let price = parse_q_value("kalshi-margin", channel, "ask", apx)?;
+            let qty = parse_q_value("kalshi-margin", channel, "ask_size_fp", asz)?;
+            if qty.is_positive() {
+                asks.push(BookLevel { price, qty });
+            }
+        }
+        if !bids.is_empty() || !asks.is_empty() {
+            events.push(Event::BookSnapshot {
+                origin: "kalshi-margin".to_owned(),
+                stream_id,
+                listing: margin_listing(ticker),
+                extent: BookExtent::Top,
+                bids,
+                asks,
+                sequence: None,
+            });
+        }
+        for (field, label) in [
+            ("reference_price", "reference_mark"),
+            ("settlement_mark_price", "settlement_mark"),
+            ("liquidation_mark_price", "liquidation_mark"),
+        ] {
+            if let Some(obj) = m.get(field).and_then(Value::as_object) {
+                if let Some(pv) = obj.get("price").filter(|v| !v.is_null()) {
+                    let px = parse_q_value("kalshi-margin", channel, field, pv)?;
+                    let valid_at = obj
+                        .get("ts_ms")
+                        .and_then(Value::as_i64)
+                        .map(|ms| unix_millis_instant("kalshi-margin", ms));
+                    let qname = format!("{ticker}:{label}");
+                    events.push(Event::StreamTick {
+                        party: party.clone(),
+                        quantity: Quantity::of(Scoped::of(b"kalshi-margin mark", qname.as_bytes())),
+                        stream_label: label.to_owned(),
+                        value: px,
+                        unit: usd_per_contract(),
+                        valid_at,
+                    });
+                }
+            }
+        }
+    }
+    Ok(events)
+}
+
+fn decode_margin_risk_parameters(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(map) = val
+        .get("initial_margin_multiplier")
+        .and_then(Value::as_object)
+    else {
+        return Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            "missing initial_margin_multiplier map",
+        ));
+    };
+    let mut events = Vec::with_capacity(map.len());
+    for (ticker, mult_val) in map {
+        if mult_val.is_null() {
+            continue;
+        }
+        let mult = parse_q_value("kalshi-margin", channel, "initial_margin_multiplier", mult_val)?;
+        events.push(Event::AgreementTerms {
+            agreement: margin_listing(ticker),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"initial_margin_multiplier")),
+                value: ParamValue::Scalar { value: mult },
+            }],
+        });
+    }
+    Ok(events)
+}
+
+fn decode_margin_corporate_actions(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(actions) = val.get("corporate_actions").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            "missing corporate_actions array",
+        ));
+    };
+    let mut events = Vec::with_capacity(actions.len());
+    for act in actions {
+        let Some(ticker) = act
+            .get("market_ticker")
+            .or_else(|| act.get("ticker"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let detail = match act.get("action_type").and_then(Value::as_str) {
+            Some(s) => s.to_owned(),
+            None => "corporate_action".to_owned(),
+        };
+        let effective_at = act
+            .get("effective_ts")
+            .and_then(Value::as_str)
+            .and_then(|ts| parse_rfc3339("kalshi-margin", ts));
+        events.push(Event::LifecycleSignal {
+            origin: "kalshi-margin".to_owned(),
+            target: margin_listing(ticker),
+            kind: LifecycleKind::CorporateAction,
+            detail,
+            effective_at,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_margin_exchange_status(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let trading_active = val
+        .get("trading_active")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            DecodeError::new("kalshi-margin", channel, "missing trading_active boolean")
+        })?;
+    let exchange_active = val
+        .get("exchange_active")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            DecodeError::new("kalshi-margin", channel, "missing exchange_active boolean")
+        })?;
+    Ok(vec![Event::Maintenance {
+        origin: "kalshi-margin".to_owned(),
+        active: !(trading_active && exchange_active),
+    }])
+}
+
+fn decode_margin_funding_historical(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(rates) = val.get("funding_rates").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            "missing funding_rates array",
+        ));
+    };
+    let party = Party::of(Scoped::of(b"venue", b"kalshi-margin"));
+    let mut events = Vec::with_capacity(rates.len() * 2);
+    for r in rates {
+        let Some(ticker) = r.get("market_ticker").and_then(Value::as_str) else {
+            continue;
+        };
+        let valid_at = match r.get("funding_time").and_then(Value::as_str) {
+            Some(ts) => Some(parse_rfc3339("kalshi-margin", ts).ok_or_else(|| {
+                DecodeError::new("kalshi-margin", channel, format!("invalid funding_time {ts:?}"))
+            })?),
+            None => None,
+        };
+        if let Some(fr) = r.get("funding_rate").filter(|v| !v.is_null()) {
+            let value = parse_q_value("kalshi-margin", channel, "funding_rate", fr)?;
+            let qname = format!("{ticker}:funding_rate");
+            events.push(Event::StreamTick {
+                party: party.clone(),
+                quantity: Quantity::of(Scoped::of(b"kalshi-margin funding", qname.as_bytes())),
+                stream_label: "funding_rate".to_owned(),
+                value,
+                unit: pure_unit(),
+                valid_at: valid_at.clone(),
+            });
+        }
+        if let Some(mp) = r.get("mark_price").filter(|v| !v.is_null()) {
+            let value = parse_q_value("kalshi-margin", channel, "mark_price", mp)?;
+            let qname = format!("{ticker}:settlement_mark");
+            events.push(Event::StreamTick {
+                party: party.clone(),
+                quantity: Quantity::of(Scoped::of(b"kalshi-margin mark", qname.as_bytes())),
+                stream_label: "settlement_mark".to_owned(),
+                value,
+                unit: usd_per_contract(),
+                valid_at,
+            });
+        }
+    }
+    Ok(events)
+}
+
+fn decode_margin_trades(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(trades) = val.get("trades").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            "missing trades array",
+        ));
+    };
+    let mut events = Vec::with_capacity(trades.len());
+    for t in trades {
+        let Some(ticker) = t.get("ticker").and_then(Value::as_str) else {
+            continue;
+        };
+        let px = parse_q_value(
+            "kalshi-margin",
+            channel,
+            "price",
+            t.get("price")
+                .ok_or_else(|| DecodeError::new("kalshi-margin", channel, "trade missing price"))?,
+        )?;
+        let qty = parse_q_value(
+            "kalshi-margin",
+            channel,
+            "count",
+            t.get("count")
+                .ok_or_else(|| DecodeError::new("kalshi-margin", channel, "trade missing count"))?,
+        )?;
+        let side = match t.get("taker_side").and_then(Value::as_str) {
+            Some("bid") => Some(Side::Buy),
+            Some("ask") => Some(Side::Sell),
+            None => None,
+            Some(other) => {
+                return Err(DecodeError::new(
+                    "kalshi-margin",
+                    channel,
+                    format!("unexpected margin taker_side {other:?}"),
+                ))
+            }
+        };
+        let trade_id = match t.get("trade_id").and_then(Value::as_str) {
+            Some(s) => s.to_owned(),
+            None => String::new(),
+        };
+        events.push(Event::TradePrint {
+            origin: "kalshi-margin".to_owned(),
+            listing: margin_listing(ticker),
+            side,
+            price: px,
+            qty,
+            trade_id,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_margin_ws_json(
+    channel: &str,
+    _stream_id: u64,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let ty = val
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new("kalshi-margin", channel, "ws frame missing type"))?;
+    let msg = val.get("msg");
+    match ty {
+        "subscribed" | "unsubscribed" | "ok" | "list_subscriptions" => Ok(Vec::new()),
+        "exchange_status" => {
+            let m = msg
+                .ok_or_else(|| DecodeError::new("kalshi-margin", channel, "missing msg"))?;
+            decode_margin_exchange_status(channel, m)
+        }
+        "corporate_actions" => {
+            let m = msg
+                .ok_or_else(|| DecodeError::new("kalshi-margin", channel, "missing msg"))?;
+            let ticker = m
+                .get("market_ticker")
+                .or_else(|| m.get("ticker"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new("kalshi-margin", channel, "corporate_actions missing ticker")
+                })?;
+            let detail = match m.get("action_type").and_then(Value::as_str) {
+                Some(s) => s.to_owned(),
+                None => "corporate_action".to_owned(),
+            };
+            Ok(vec![Event::LifecycleSignal {
+                origin: "kalshi-margin".to_owned(),
+                target: margin_listing(ticker),
+                kind: LifecycleKind::CorporateAction,
+                detail,
+                effective_at: None,
+            }])
+        }
+        "market_lifecycle_v2" => {
+            let m = msg
+                .ok_or_else(|| DecodeError::new("kalshi-margin", channel, "missing msg"))?;
+            let ticker = m
+                .get("market_ticker")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new("kalshi-margin", channel, "lifecycle missing market_ticker")
+                })?;
+            let ev_type = m
+                .get("event_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new("kalshi-margin", channel, "lifecycle missing event_type")
+                })?;
+            let kind = match ev_type {
+                "created" => LifecycleKind::Created,
+                "activated" | "reopened" | "open" => LifecycleKind::Activated,
+                "deactivated" | "halted" | "paused" => LifecycleKind::Halted,
+                "resumed" => LifecycleKind::Resumed,
+                "close_date_updated" | "closed" => LifecycleKind::Closed,
+                "settled" | "determined" | "finalized" => LifecycleKind::Finalized,
+                other => {
+                    return Err(DecodeError::new(
+                        "kalshi-margin",
+                        channel,
+                        format!("unexpected margin lifecycle event_type {other:?}"),
+                    ))
+                }
+            };
+            Ok(vec![Event::LifecycleSignal {
+                origin: "kalshi-margin".to_owned(),
+                target: margin_listing(ticker),
+                kind,
+                detail: ev_type.to_owned(),
+                effective_at: None,
+            }])
+        }
+        "error" => Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            format!("Kalshi Margin WS error frame: {val}"),
+        )),
+        other => Err(DecodeError::new(
+            "kalshi-margin",
+            channel,
+            format!("unhandled Kalshi Margin WS type {other:?}"),
         )),
     }
 }

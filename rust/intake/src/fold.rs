@@ -167,7 +167,19 @@ impl Fold {
     }
 
     /// Fold one tape envelope into `self.view` and `self.count`, returning all emitted events.
+    /// Fold one envelope through the canonical session decoder and apply every decoded event to
+    /// [`View`]. Equivalent to `self.take_projected(env, |_| true)`.
     pub fn take(&mut self, env: &Envelope) -> FoldOutcome {
+        self.take_projected(env, |_| true)
+    }
+
+    /// Fold one envelope through the exact same canonical session decoder, cut/stamp advancement,
+    /// decode-error accounting, and returned `events` vector as [`Self::take`], applying only the
+    /// events accepted by `keep` into [`View`] (advancing the cut even when no event is kept).
+    pub fn take_projected<F>(&mut self, env: &Envelope, mut keep: F) -> FoldOutcome
+    where
+        F: FnMut(&Event) -> bool,
+    {
         let cut = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
@@ -313,14 +325,17 @@ impl Fold {
                                     }
                                 }
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
-                                if decoded.is_empty() {
-                                    self.view.advance(cut, stamp);
-                                } else {
-                                    for ev in &decoded {
+                                let mut applied_any = false;
+                                for ev in &decoded {
+                                    if keep(ev) {
                                         self.view.apply(cut, stamp, ev);
+                                        applied_any = true;
                                     }
-                                    events = decoded;
                                 }
+                                if !applied_any {
+                                    self.view.advance(cut, stamp);
+                                }
+                                events = decoded;
                             }
                             Err(err) => {
                                 stats.errors += 1;
@@ -345,7 +360,11 @@ impl Fold {
                             bound_loss: loss_q,
                             acting: acting.clone(),
                         };
-                        self.view.apply(cut, stamp, &ev);
+                        if keep(&ev) {
+                            self.view.apply(cut, stamp, &ev);
+                        } else {
+                            self.view.advance(cut, stamp);
+                        }
                         events.push(ev);
                     }
                     Err(err) => {
@@ -378,7 +397,11 @@ impl Fold {
                             worst_debit: debit_q,
                             worst_loss: loss_q,
                         };
-                        self.view.apply(cut, stamp, &ev);
+                        if keep(&ev) {
+                            self.view.apply(cut, stamp, &ev);
+                        } else {
+                            self.view.advance(cut, stamp);
+                        }
                         events.push(ev);
                     }
                     (Err(err), _) | (_, Err(err)) => {
@@ -401,7 +424,11 @@ impl Fold {
                     account: account.clone(),
                     outcome: map_dispatch_status(*status),
                 };
-                self.view.apply(cut, stamp, &ev);
+                if keep(&ev) {
+                    self.view.apply(cut, stamp, &ev);
+                } else {
+                    self.view.advance(cut, stamp);
+                }
                 events.push(ev);
             }
             Record::Forecast {
@@ -438,7 +465,11 @@ impl Fold {
                             )),
                             probabilities: probs,
                         };
-                        self.view.apply(cut, stamp, &ev);
+                        if keep(&ev) {
+                            self.view.apply(cut, stamp, &ev);
+                        } else {
+                            self.view.advance(cut, stamp);
+                        }
                         events.push(ev);
                     }
                     Err(err) => {
@@ -455,5 +486,91 @@ impl Fold {
             events,
             decode_error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tape::clock::Stamp;
+    use tape::record::{Direction, Envelope, Record, Seq};
+
+    #[test]
+    fn take_projected_matches_take_pointwise_and_advances_cut_when_filtered() {
+        let mut full = Fold::new();
+        let mut proj = Fold::new();
+        let st = Stamp {
+            wall_ns: 1_765_480_000_000_000_000,
+            monotonic_ns: 1000,
+        };
+        let e0 = Envelope {
+            seq: Seq(0),
+            stamp: st,
+            record: Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/events_open".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: br#"{"events":[{"event_ticker":"KXBTC15M-1","series_ticker":"KXBTC15M","markets":[{"ticker":"KXBTC15M-1-A","status":"active"},{"ticker":"KXOTHER-1-B","status":"active"}]}]}"#.to_vec(),
+            },
+        };
+        let e1 = Envelope {
+            seq: Seq(1),
+            stamp: st,
+            record: Record::Frame {
+                stream_id: 2,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: br#"{"type":"ticker","sid":1,"seq":1,"msg":{"market_ticker":"KXOTHER-1-B","yes_bid_dollars":"0.40","yes_bid_size_fp":"10","yes_ask_dollars":"0.45","yes_ask_size_fp":"10"}}"#.to_vec(),
+            },
+        };
+
+        let out_f0 = full.take(&e0);
+        let out_p0 = proj.take_projected(&e0, |ev| match ev {
+            Event::ListingDeclared { listing, .. } => listing.id().code() == b"KXBTC15M-1-A",
+            Event::AgreementTerms { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::HistoryWindow { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. }
+            | Event::CashPosting { .. }
+            | Event::Fill { .. } => false,
+        });
+        assert_eq!(out_f0.events.len(), out_p0.events.len());
+        assert_eq!(out_f0.cut, out_p0.cut);
+        assert_eq!(proj.view().listings().len(), 1);
+        assert_eq!(full.view().listings().len(), 2);
+
+        let out_f1 = full.take(&e1);
+        let out_p1 = proj.take_projected(&e1, |_| false);
+        assert_eq!(out_f1.events.len(), out_p1.events.len());
+        assert!(proj.view().cut() == full.view().cut());
+        assert!(proj.view().cut() == exact::num::Mag::from_u64(2));
+        assert_eq!(proj.view().top_quotes().len(), 0);
+        assert_eq!(full.view().top_quotes().len(), 1);
+        assert_eq!(full.count().records, proj.count().records);
     }
 }

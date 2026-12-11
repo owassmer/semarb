@@ -86,7 +86,9 @@ impl Credentials {
     ) -> Result<(), SignError> {
         let key = PrivateKey::parse_auto(key_raw)?;
         let signer = match origin {
-            "kalshi" => OriginSigner::Kalshi(TimestampMethodPathSigner::new(key_id, key)?),
+            "kalshi" | "kalshi-margin" => {
+                OriginSigner::Kalshi(TimestampMethodPathSigner::new(key_id, key)?)
+            }
             "polymarket-us" => {
                 OriginSigner::PolymarketUs(TimestampMethodPathSigner::new(key_id, key)?)
             }

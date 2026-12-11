@@ -617,7 +617,7 @@
           },
           {
             "channel": "rest/incentives",
-            "path": "/trade-api/v2/incentive_programs?status=active",
+            "path": "/trade-api/v2/incentive_programs?status=all",
             "host_kind": "primary",
             "require_auth": false,
             "auth_only": false,
@@ -627,6 +627,103 @@
             "phase_offset": 0,
             "dedup_unchanged": true
           },
+          {
+            "channel": "rest/incentive_schedules",
+            "path": "/trade-api/v2/incentive_schedules",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/dlp_programs",
+            "path": "/trade-api/v2/dlp_programs",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/mve_collections",
+            "path": "/trade-api/v2/multivariate_event_collections",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "every_n_cycles": 30,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/series_fee_changes",
+            "path": "/trade-api/v2/series/fee_changes?show_historical=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/event_fee_changes",
+            "path": "/trade-api/v2/events/fee_changes",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/milestones",
+            "path": "/trade-api/v2/milestones",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 500, "full_walk_once": true, "stamp_genesis": false },
+            "every_n_cycles": 30,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/structured_targets",
+            "path": "/trade-api/v2/structured_targets?page_size=2000",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 2000, "full_walk_once": true, "stamp_genesis": false },
+            "every_n_cycles": 60,
+            "phase_offset": 1,
+            "dedup_unchanged": true
+          },
+          { "channel": "rest/weather/miami", "path": "/trade-api/v2/live_data/weather/miami", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 0, "dedup_unchanged": true },
+          { "channel": "rest/weather/dfw", "path": "/trade-api/v2/live_data/weather/dfw", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 1, "dedup_unchanged": true },
+          { "channel": "rest/weather/houston", "path": "/trade-api/v2/live_data/weather/houston", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 2, "dedup_unchanged": true },
+          { "channel": "rest/weather/phl-delaware-valley", "path": "/trade-api/v2/live_data/weather/phl-delaware-valley", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 3, "dedup_unchanged": true },
+          { "channel": "rest/weather/puget-sound", "path": "/trade-api/v2/live_data/weather/puget-sound", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 4, "dedup_unchanged": true },
+          { "channel": "rest/weather/sf-bay", "path": "/trade-api/v2/live_data/weather/sf-bay", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 5, "dedup_unchanged": true },
+          { "channel": "rest/weather/greater-boston", "path": "/trade-api/v2/live_data/weather/greater-boston", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 6, "dedup_unchanged": true },
+          { "channel": "rest/weather/southeast-michigan", "path": "/trade-api/v2/live_data/weather/southeast-michigan", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 7, "dedup_unchanged": true },
+          { "channel": "rest/weather/kansas-city", "path": "/trade-api/v2/live_data/weather/kansas-city", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 8, "dedup_unchanged": true },
+          { "channel": "rest/weather/minneapolis-st-paul", "path": "/trade-api/v2/live_data/weather/minneapolis-st-paul", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 9, "dedup_unchanged": true },
+          { "channel": "rest/weather/nyc", "path": "/trade-api/v2/live_data/weather/nyc", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 0, "dedup_unchanged": true },
+          { "channel": "rest/weather/chicago", "path": "/trade-api/v2/live_data/weather/chicago", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 1, "dedup_unchanged": true },
+          { "channel": "rest/weather/la-coastal", "path": "/trade-api/v2/live_data/weather/la-coastal", "host_kind": "primary", "require_auth": false, "auth_only": false, "priority": "live_discovery", "pagination": { "kind": "single" }, "every_n_cycles": 10, "phase_offset": 2, "dedup_unchanged": true },
           {
             "channel": "rest/multivariate_events",
             "path": "/trade-api/v2/events/multivariate?with_nested_markets=true",
@@ -694,6 +791,30 @@
           },
           {
             "channel": "ws/v2",
+            "default_hosts": ["user-ws.kalshi.com"],
+            "server_override_key": "kalshi/user-ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "fill",
+              "user_orders"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
             "default_hosts": ["external-api-ws.kalshi.com"],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
@@ -710,9 +831,7 @@
             },
             "global_channels": [],
             "authed_channels": [
-              "fill",
               "market_positions",
-              "user_orders",
               "order_group_updates"
             ],
             "uses_discovered_symbols": false,
