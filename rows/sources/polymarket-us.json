@@ -335,7 +335,7 @@
             "phase_offset": 0
           },
           {
-            "channel": "rest/events",
+            "channel": "rest/events_open",
             "path": "/v1/events?active=true&closed=false",
             "host_kind": "public",
             "require_auth": false,
@@ -372,14 +372,14 @@
             "dedup_unchanged": true
           },
           {
-            "channel": "rest/events",
+            "channel": "rest/events_closed",
             "path": "/v1/events?active=false&closed=true",
             "host_kind": "public",
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
             "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": true },
-            "every_n_cycles": 20,
+            "every_n_cycles": 60,
             "phase_offset": 1,
             "extract_governing_urls": true,
             "dedup_unchanged": true

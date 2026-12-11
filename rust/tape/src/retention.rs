@@ -195,6 +195,15 @@ pub enum RetentionRecord {
         segment_index: u64,
         seq_runs: Vec<SeqRun>,
     },
+    /// Durable receipt committed when permanent `ledger_{segment_index:08}.zst` is sealed cleanly,
+    /// recording its exact SHA-256, compressed byte length, and covered sequence runs so restarts
+    /// recover in `O(1)` without decompressing every historical sealed permanent ledger segment.
+    LedgerSegmentSealed {
+        segment_index: u64,
+        file_sha256: [u8; 32],
+        file_bytes: u64,
+        seq_runs: Vec<SeqRun>,
+    },
 }
 
 /// Reconstructed in-memory view of `retention.zst`.
@@ -207,6 +216,7 @@ pub struct RetentionState {
     pub pruned_segment_info: BTreeMap<u64, ([u8; 32], u64, Option<String>)>,
     pub pruned_runs: SeqRuns,
     pub torn_runs: SeqRuns,
+    pub sealed_ledgers: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
 }
 
 impl RetentionState {
@@ -291,6 +301,42 @@ impl RetentionState {
                     self.torn_runs.insert_run(run);
                 }
             }
+            RetentionRecord::LedgerSegmentSealed {
+                segment_index,
+                file_sha256,
+                file_bytes,
+                seq_runs,
+            } => {
+                for run in &seq_runs {
+                    if run.start > run.end_inclusive {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid sealed ledger seq run {}..={} for ledger {segment_index}",
+                                run.start, run.end_inclusive
+                            ),
+                        ));
+                    }
+                }
+                if let Some((prev_sha, prev_bytes, prev_runs)) =
+                    self.sealed_ledgers.get(&segment_index)
+                {
+                    if prev_sha != &file_sha256
+                        || prev_bytes != &file_bytes
+                        || prev_runs != &seq_runs
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting LedgerSegmentSealed receipt for ledger_{segment_index:08}.zst"
+                            ),
+                        ));
+                    }
+                } else {
+                    self.sealed_ledgers
+                        .insert(segment_index, (file_sha256, file_bytes, seq_runs));
+                }
+            }
         }
         Ok(())
     }
@@ -327,6 +373,7 @@ const RTAG_EVIDENCE_PIN: u8 = 1;
 const RTAG_PROMOTED_ENVELOPE: u8 = 2;
 const RTAG_SEGMENT_PRUNED: u8 = 3;
 const RTAG_TORN_TAIL_DROPPED: u8 = 4;
+const RTAG_LEDGER_SEGMENT_SEALED: u8 = 5;
 
 const MAX_PIN_SEQS: usize = 1_048_576;
 const MAX_SEQ_RUNS: usize = 1_048_576;
@@ -430,6 +477,31 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
                 StoreKind::Market => 1,
             });
             put_u64(&mut body, *segment_index);
+            let n = u32::try_from(seq_runs.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "seq_runs count overflow")
+            })?;
+            put_u32(&mut body, n);
+            for run in seq_runs {
+                put_u64(&mut body, run.start);
+                put_u64(&mut body, run.end_inclusive);
+            }
+        }
+        RetentionRecord::LedgerSegmentSealed {
+            segment_index,
+            file_sha256,
+            file_bytes,
+            seq_runs,
+        } => {
+            if seq_runs.len() > MAX_SEQ_RUNS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "seq_runs exceeds MAX_SEQ_RUNS",
+                ));
+            }
+            body.push(RTAG_LEDGER_SEGMENT_SEALED);
+            put_u64(&mut body, *segment_index);
+            body.extend_from_slice(file_sha256);
+            put_u64(&mut body, *file_bytes);
             let n = u32::try_from(seq_runs.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "seq_runs count overflow")
             })?;
@@ -643,6 +715,44 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
             RetentionRecord::TornTailDropped {
                 store,
                 segment_index,
+                seq_runs,
+            }
+        }
+        RTAG_LEDGER_SEGMENT_SEALED => {
+            let segment_index = cur.u64()?;
+            let mut file_sha256 = [0u8; 32];
+            file_sha256.copy_from_slice(cur.take(32)?);
+            let file_bytes = cur.u64()?;
+            let count = usize::try_from(cur.u32()?)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "run count overflow"))?;
+            if count > MAX_SEQ_RUNS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "run count exceeds MAX_SEQ_RUNS",
+                ));
+            }
+            let min_bytes = count.checked_mul(16).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "run byte bound overflow")
+            })?;
+            if min_bytes > cur.remaining() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "run count exceeds remaining bytes",
+                ));
+            }
+            let mut seq_runs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let start = cur.u64()?;
+                let end_inclusive = cur.u64()?;
+                seq_runs.push(SeqRun {
+                    start,
+                    end_inclusive,
+                });
+            }
+            RetentionRecord::LedgerSegmentSealed {
+                segment_index,
+                file_sha256,
+                file_bytes,
                 seq_runs,
             }
         }

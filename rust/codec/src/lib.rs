@@ -1042,4 +1042,83 @@ mod tests {
         view.apply(3, stamp, &conflict);
         assert!(view.payout_fix(&listing).expect("fix").disputed);
     }
+
+    #[test]
+    fn kalshi_push_market_emits_lifecycle_signal_for_null_payout_finalized_markets() {
+        use view::{LifecycleKind, View};
+
+        // Real-shaped examples from Kalshi's settled tier (69 markets with null settlement_value_dollars):
+        // INX-24OCT25-T6174.99 (result="no") and KXDOGE-25DEC0517-T0.2349999 (result="").
+        let payload = serde_json::json!({
+            "markets": [
+                {
+                    "ticker": "INX-24OCT25-T6174.99",
+                    "event_ticker": "INX-24OCT25",
+                    "title": "S&P 500 above 6174.99?",
+                    "status": "finalized",
+                    "result": "no",
+                    "settlement_value_dollars": null,
+                    "settlement_ts": "2024-10-25T20:15:00Z"
+                },
+                {
+                    "ticker": "KXDOGE-25DEC0517-T0.2349999",
+                    "event_ticker": "KXDOGE-25DEC0517",
+                    "title": "Dogecoin above $0.2349999?",
+                    "status": "finalized",
+                    "result": "",
+                    "settlement_value_dollars": null,
+                    "settlement_ts": "2025-12-05T22:05:00Z"
+                }
+            ]
+        });
+
+        let evs = decode_frame(
+            "kalshi",
+            "rest/events_settled",
+            "",
+            0,
+            payload.to_string().as_bytes(),
+        )
+        .expect("decode null-payout finalized markets");
+
+        let mut view = View::new();
+        let stamp = view::Stamp {
+            wall_ns: 1_796_980_000_000_000_000,
+            monotonic_ns: 1_000,
+        };
+        for (i, ev) in evs.iter().enumerate() {
+            view.apply(u64::try_from(i).expect("idx"), stamp, ev);
+        }
+
+        // Neither emits a fabricated Determination when settlement_value_dollars is null,
+        // while BOTH reach View as LifecycleKind::Finalized with exact result & settlement_ts!
+        let inx = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"kalshi market",
+            b"INX-24OCT25-T6174.99",
+        ));
+        let doge = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"kalshi market",
+            b"KXDOGE-25DEC0517-T0.2349999",
+        ));
+        assert!(view.payout_fix(&inx).is_none());
+        assert!(view.payout_fix(&doge).is_none());
+
+        let inx_recs = view
+            .lifecycle_signals()
+            .get(&view::scoped_key(inx.id()))
+            .expect("INX lifecycle");
+        assert_eq!(inx_recs.len(), 1);
+        assert_eq!(inx_recs[0].kind, LifecycleKind::Finalized);
+        assert_eq!(inx_recs[0].detail, "no");
+        assert!(inx_recs[0].effective_at.is_some());
+
+        let doge_recs = view
+            .lifecycle_signals()
+            .get(&view::scoped_key(doge.id()))
+            .expect("DOGE lifecycle");
+        assert_eq!(doge_recs.len(), 1);
+        assert_eq!(doge_recs[0].kind, LifecycleKind::Finalized);
+        assert_eq!(doge_recs[0].detail, "");
+        assert!(doge_recs[0].effective_at.is_some());
+    }
 }

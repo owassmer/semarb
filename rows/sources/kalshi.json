@@ -455,7 +455,7 @@
             "phase_offset": 0
           },
           {
-            "channel": "rest/events",
+            "channel": "rest/events_open",
             "path": "/trade-api/v2/events?status=open&with_nested_markets=true",
             "host_kind": "primary",
             "require_auth": false,
@@ -482,7 +482,7 @@
             "dedup_unchanged": true
           },
           {
-            "channel": "rest/events",
+            "channel": "rest/events_unopened",
             "path": "/trade-api/v2/events?status=unopened&with_nested_markets=true",
             "host_kind": "primary",
             "require_auth": false,
@@ -493,17 +493,6 @@
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/rfqs",
-            "path": "/trade-api/v2/communications/rfqs?status=open",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
-            "every_n_cycles": 1,
-            "phase_offset": 0
           },
           {
             "channel": "rest/positions",
@@ -646,33 +635,33 @@
             "auth_only": false,
             "priority": "history_backfill",
             "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
-            "every_n_cycles": 10,
+            "every_n_cycles": 60,
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true
           },
           {
-            "channel": "rest/events",
+            "channel": "rest/events_closed",
             "path": "/trade-api/v2/events?status=closed&with_nested_markets=true",
             "host_kind": "primary",
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
             "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
-            "every_n_cycles": 20,
+            "every_n_cycles": 60,
             "phase_offset": 1,
             "extract_governing_urls": true,
             "dedup_unchanged": true
           },
           {
-            "channel": "rest/events",
+            "channel": "rest/events_settled",
             "path": "/trade-api/v2/events?status=settled&with_nested_markets=true",
             "host_kind": "primary",
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
             "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
-            "every_n_cycles": 20,
+            "every_n_cycles": 120,
             "phase_offset": 1,
             "extract_governing_urls": true,
             "dedup_unchanged": true
