@@ -135,7 +135,11 @@ fn run() -> Result<(), String> {
     profile_stage("decision_recomputed", &profile_started);
     let compile_ms = compile_started.elapsed().as_millis();
     let admitted = decision.admitted;
-    let prepared = prepare(live.view(), &decision)?;
+    let prepared = prepare(live.view(), &decision)?.archive_payload(&writer.blob_store())?;
+    let Record::EconomicDecision { payload, .. } = &prepared.record else {
+        return Err("prepared record is not an economic decision".to_owned());
+    };
+    let outcome_blob = tape::record::EconomicBlobRef::decode(payload).map_err(|e| e.to_string())?;
     profile_stage("decision_prepared", &profile_started);
     let receipt = writer
         .append_durable_with_deps(prepared.record, &prepared.dependencies)
@@ -167,6 +171,8 @@ fn run() -> Result<(), String> {
             "books": books,
             "decode_errors": 0,
             "decision_seq": receipt.seq.0,
+            "outcome_blob_bytes": outcome_blob.bytes,
+            "outcome_blob_sha256": tape::blob::digest_hex(&outcome_blob.sha256),
             "admitted": admitted,
             "fold_ms": fold_ms,
             "compile_and_check_ms": compile_ms,

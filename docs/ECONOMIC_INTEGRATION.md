@@ -161,6 +161,19 @@ Its payload includes the exact static and policy witnesses, native-domain scope,
 orders, resource use, funding, shadow prices and identified obligations. SHA-256 commits the
 complete canonical input identity; replay reconstructs that identity from original evidence.
 
+New production records use storage schema 2: a 40-byte reference containing the full outcome's
+SHA-256 digest and exact `u64` byte length. The complete canonical JSON is persisted in the
+same immutable blob archive before the header is eligible for a permanent ledger receipt.
+Schema-1 inline records remain readable. The 64 MiB tape and IPC frame bounds do not truncate
+the decision, its witnesses, or its acquisition obligations. The separate decision endpoint
+receives the compact reference, verifies the complete archived stream and matching cut, and
+synchronizes the body and its directory ancestry before committing the header and dependencies.
+
+Cold replay reads the complete outcome through a buffered, digest-checking reader and compares
+every byte with a fresh production result. The final digest/length check covers the actual bytes
+consumed, in addition to the initial archive check. The real PMUS control rejects a numerically
+forged outcome even when its replacement blob has a valid digest.
+
 The exported identity interns complete contract names, book observations, record ancestry and
 mirror rules. Explicitly labelled row tables retain every resource binding, native route,
 capacity and price level. Rational vectors and matrices retain their full dimensions and

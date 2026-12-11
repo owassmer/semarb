@@ -6,13 +6,14 @@
 //! as replacement market, account, or governing evidence.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 use exact::num::Mag;
 use reading::corpus::Corpus;
 use serde_json::{json, Value};
-use tape::record::{Record, Seq};
+use tape::blob::BlobStore;
+use tape::record::{EconomicBlobRef, Record, Seq, ECONOMIC_BLOB_SCHEMA, ECONOMIC_INLINE_SCHEMA};
 use tape::sha256::Sha256;
 use tape::store::TapeReader;
 use tape::submission::Submitter;
@@ -21,7 +22,7 @@ use view::View;
 use crate::economic::{compile_view, decide_input_owned, EconomicDecision};
 use crate::Desk;
 
-pub const ECONOMIC_SCHEMA: u16 = 1;
+pub const ECONOMIC_SCHEMA: u16 = ECONOMIC_INLINE_SCHEMA;
 
 struct InputDigest(Sha256);
 
@@ -130,6 +131,27 @@ pub struct PreparedDecision {
 }
 
 impl PreparedDecision {
+    /// Persist the complete canonical outcome before replacing its inline storage with an
+    /// immutable digest/length reference. This changes storage only, never the decision claim.
+    pub fn archive_payload(mut self, store: &BlobStore) -> Result<Self, String> {
+        let Record::EconomicDecision {
+            schema, payload, ..
+        } = &mut self.record
+        else {
+            return Err("prepared record is not an economic decision".to_owned());
+        };
+        if *schema != ECONOMIC_INLINE_SCHEMA {
+            return Err(format!("cannot archive economic schema {schema}"));
+        }
+        let bytes = u64::try_from(payload.len()).map_err(|_| "economic payload exceeds u64")?;
+        let sha256 = store
+            .put(payload)
+            .map_err(|e| format!("archive economic payload: {e}"))?;
+        *payload = EconomicBlobRef { sha256, bytes }.encode();
+        *schema = ECONOMIC_BLOB_SCHEMA;
+        Ok(self)
+    }
+
     pub fn submission_bytes(&self) -> Result<Vec<u8>, String> {
         let Record::EconomicDecision {
             cut,
@@ -139,12 +161,27 @@ impl PreparedDecision {
         else {
             return Err("prepared record is not an economic decision".to_owned());
         };
-        // Validate the embedded JSON without constructing a second copy of every witness and
-        // acquisition object. The receiver independently validates the submission boundary.
-        serde_json::from_slice::<serde::de::IgnoredAny>(payload).map_err(|e| e.to_string())?;
         let mut output = Vec::new();
-        write!(&mut output, "{{\"cut\":{},\"decision\":", cut.0).map_err(|e| e.to_string())?;
-        output.extend_from_slice(payload);
+        write!(&mut output, "{{\"cut\":{},", cut.0).map_err(|e| e.to_string())?;
+        match *schema {
+            ECONOMIC_INLINE_SCHEMA => {
+                // Validate without constructing a second copy of every witness and obligation.
+                serde_json::from_slice::<serde::de::IgnoredAny>(payload)
+                    .map_err(|e| e.to_string())?;
+                output.extend_from_slice(b"\"decision\":");
+                output.extend_from_slice(payload);
+            }
+            ECONOMIC_BLOB_SCHEMA => {
+                let reference = EconomicBlobRef::decode(payload).map_err(|e| e.to_string())?;
+                output.extend_from_slice(b"\"decision_blob\":");
+                serde_json::to_writer(
+                    &mut output,
+                    &json!({"sha256":reference.sha256,"bytes":reference.bytes}),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            unknown => return Err(format!("unsupported economic schema {unknown}")),
+        }
         output.extend_from_slice(b",\"evidence_seqs\":[");
         for (index, seq) in self.dependencies.iter().enumerate() {
             if index != 0 {
@@ -183,7 +220,17 @@ pub fn persist_live(
     view: &View,
     decision: &EconomicDecision,
 ) -> Result<Seq, String> {
-    let prepared = prepare(view, decision)?;
+    persist_live_with_blob_store(tape_dir, &BlobStore::for_tape_dir(tape_dir), view, decision)
+}
+
+/// Use the same explicitly configured archive as the evidence fold and recorder.
+pub fn persist_live_with_blob_store(
+    tape_dir: &Path,
+    store: &BlobStore,
+    view: &View,
+    decision: &EconomicDecision,
+) -> Result<Seq, String> {
+    let prepared = prepare(view, decision)?.archive_payload(store)?;
     let receipt = Submitter::decisions(tape_dir)
         .send(&prepared.submission_bytes()?)
         .map_err(|e| format!("persist economic decision: {e}"))?;
@@ -204,51 +251,64 @@ pub fn persist_live(
 
 /// Compare generated canonical bytes with the retained payload using constant extra space.
 /// Equality also establishes valid canonical JSON: the expected bytes come from the serializer.
-struct PayloadComparison<'a> {
-    recorded: &'a [u8],
+struct PayloadComparison<R: Read> {
+    recorded: R,
+    buffer: [u8; 8192],
     position: usize,
     first_mismatch: Option<usize>,
 }
 
-impl<'a> PayloadComparison<'a> {
-    fn new(recorded: &'a [u8]) -> Self {
+impl<R: Read> PayloadComparison<R> {
+    fn new(recorded: R) -> Self {
         Self {
             recorded,
+            buffer: [0u8; 8192],
             position: 0,
             first_mismatch: None,
         }
     }
 
-    fn finish(self) -> Result<(), String> {
-        let mismatch = self.first_mismatch.or_else(|| {
-            (self.position != self.recorded.len()).then_some(self.position.min(self.recorded.len()))
-        });
+    fn finish(mut self) -> Result<R, String> {
+        let mut trailing = [0u8; 1];
+        let extra = self
+            .recorded
+            .read(&mut trailing)
+            .map_err(|e| e.to_string())?;
+        let mismatch = self
+            .first_mismatch
+            .or_else(|| (extra != 0).then_some(self.position));
         match mismatch {
             Some(position) => Err(format!("economic replay mismatch at byte {position}")),
-            None => Ok(()),
+            None => Ok(self.recorded),
         }
     }
 }
 
-impl Write for PayloadComparison<'_> {
+impl<R: Read> Write for PayloadComparison<R> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let end = self
-            .position
-            .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("canonical payload length overflow"))?;
-        if self.first_mismatch.is_none() {
-            let retained = &self.recorded
-                [self.position.min(self.recorded.len())..end.min(self.recorded.len())];
-            self.first_mismatch = bytes
-                .iter()
-                .zip(retained)
-                .position(|(expected, actual)| expected != actual)
-                .map(|offset| self.position + offset)
-                .or_else(|| {
-                    (bytes.len() > retained.len()).then_some(self.position + retained.len())
-                });
+        for expected in bytes.chunks(self.buffer.len()) {
+            let mut filled = 0;
+            while filled < expected.len() {
+                match self.recorded.read(&mut self.buffer[filled..expected.len()]) {
+                    Ok(0) => break,
+                    Ok(count) => filled += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            if self.first_mismatch.is_none() {
+                self.first_mismatch = expected
+                    .iter()
+                    .zip(&self.buffer[..filled])
+                    .position(|(want, actual)| want != actual)
+                    .map(|offset| self.position + offset)
+                    .or_else(|| (filled != expected.len()).then_some(self.position + filled));
+            }
+            self.position = self
+                .position
+                .checked_add(expected.len())
+                .ok_or_else(|| std::io::Error::other("canonical payload length overflow"))?;
         }
-        self.position = end;
         Ok(bytes.len())
     }
 
@@ -257,8 +317,32 @@ impl Write for PayloadComparison<'_> {
     }
 }
 
-/// Compare the complete recorded claim with a newly reconstructed production result.
+fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<R, String> {
+    let decision = recompute(view)?;
+    let mut comparison = PayloadComparison::new(recorded);
+    write_canonical_payload(&decision, &mut comparison)?;
+    comparison.finish()
+}
+
+/// Compare a legacy inline claim with a newly reconstructed production result.
 pub fn compare_record(record: &Record, view: &View) -> Result<(), String> {
+    compare_record_inner(record, view, None)
+}
+
+/// Verify archived bytes and compare every canonical output byte with the production result.
+pub fn compare_record_with_blob_store(
+    record: &Record,
+    view: &View,
+    store: &BlobStore,
+) -> Result<(), String> {
+    compare_record_inner(record, view, Some(store))
+}
+
+fn compare_record_inner(
+    record: &Record,
+    view: &View,
+    store: Option<&BlobStore>,
+) -> Result<(), String> {
     let Record::EconomicDecision {
         cut,
         schema,
@@ -267,9 +351,6 @@ pub fn compare_record(record: &Record, view: &View) -> Result<(), String> {
     else {
         return Err("record is not an economic decision".to_owned());
     };
-    if *schema != ECONOMIC_SCHEMA {
-        return Err(format!("unsupported economic schema {schema}"));
-    }
     if cut.0 != view.cut_u64() {
         return Err(format!(
             "cut mismatch: record {}, replay {}",
@@ -277,10 +358,30 @@ pub fn compare_record(record: &Record, view: &View) -> Result<(), String> {
             view.cut_u64()
         ));
     }
-    let decision = recompute(view)?;
-    let mut comparison = PayloadComparison::new(payload);
-    write_canonical_payload(&decision, &mut comparison)?;
-    comparison.finish()
+    match *schema {
+        ECONOMIC_INLINE_SCHEMA => compare_payload(view, payload.as_slice()).map(|_| ()),
+        ECONOMIC_BLOB_SCHEMA => {
+            let reference = EconomicBlobRef::decode(payload).map_err(|e| e.to_string())?;
+            let store = store.ok_or("economic payload archive is not attached")?;
+            let unavailable = |error: std::io::Error| {
+                format!(
+                    "economic payload unavailable: sha256={} expected_bytes={} reason={:?}",
+                    tape::blob::digest_hex(&reference.sha256),
+                    reference.bytes,
+                    error.kind()
+                )
+            };
+            store
+                .verify_blob(&reference.sha256, Some(reference.bytes))
+                .map_err(unavailable)?;
+            let reader = store
+                .reader(reference.sha256, reference.bytes)
+                .map_err(unavailable)?;
+            let compared = compare_payload(view, BufReader::with_capacity(64 * 1024, reader))?;
+            compared.into_inner().finish().map_err(unavailable)
+        }
+        unknown => Err(format!("unsupported economic schema {unknown}")),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -368,7 +469,7 @@ pub fn verify_tape_with_blob_dir(
                 desk.counts().decode_errors
             ));
         }
-        compare_record(&envelope.record, desk.view())
+        compare_record_with_blob_store(&envelope.record, desk.view(), &desk.blob_store())
             .map_err(|e| format!("decision {}: {e}", envelope.seq.0))?;
         report.matched += 1;
         report.last_evidence_cut = Some(cut.0);
@@ -383,9 +484,9 @@ mod tests {
 
     fn compare_values(expected: &Value, recorded: &Value) -> Result<(), String> {
         let bytes = serde_json::to_vec(recorded).expect("record JSON");
-        let mut comparison = PayloadComparison::new(&bytes);
+        let mut comparison = PayloadComparison::new(bytes.as_slice());
         serde_json::to_writer(&mut comparison, expected).expect("stream expected JSON");
-        comparison.finish()
+        comparison.finish().map(|_| ())
     }
 
     #[test]
@@ -416,7 +517,7 @@ mod tests {
         }
         let mut longer = bytes.clone();
         longer.push(b' ');
-        let mut comparison = PayloadComparison::new(&longer);
+        let mut comparison = PayloadComparison::new(longer.as_slice());
         comparison.write_all(&bytes).expect("compare prefix");
         assert!(comparison.finish().is_err());
     }

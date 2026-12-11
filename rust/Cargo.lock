@@ -1188,6 +1188,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "tape",
  "view",

@@ -7,7 +7,8 @@ use std::path::Path;
 use std::process::Command;
 
 use desk::persistence::{
-    compare_record, prepare, recompute, verify_tape, verify_tape_with_blob_dir,
+    compare_record, compare_record_with_blob_store, prepare, recompute, verify_tape,
+    verify_tape_with_blob_dir,
 };
 use desk::Desk;
 use exact::name::{Scoped, Source};
@@ -16,7 +17,7 @@ use intake::Fold;
 use serde_json::{json, Value};
 use tape::blob::{digest_hex, BlobStore};
 use tape::clock::Stamp;
-use tape::record::{Direction, Record};
+use tape::record::{Direction, EconomicBlobRef, Record, ECONOMIC_BLOB_SCHEMA};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
 
@@ -233,6 +234,206 @@ fn replay_evidence_prefix(
     }
     assert_eq!(fold.view().cut_u64(), cut);
     (fold, errors)
+}
+
+#[test]
+fn complete_native_outcome_blob_replays_after_relocation_and_rejects_independent_forgeries() {
+    let root = std::env::temp_dir().join(format!(
+        "semarb-economic-outcome-replay-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let directory = root.join("tape");
+    let relocated = root.join("restored-outcome-blobs");
+    let writer = TapeWriter::open(&directory, TapeConfig::unbounded()).expect("writer");
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for source in intake::provenance::load_source_bundle(&sources)
+        .expect("recordable source bundle")
+        .frames
+    {
+        append_original_frame(&writer, &source.origin, &source.channel, "", source.payload);
+    }
+    for (channel, payload) in [
+        (
+            "rest/events",
+            public_payload("polymarket-us/catalog/rest_events_price_range.json"),
+        ),
+        (
+            "rest/book",
+            public_payload("polymarket-us/catalog/rest_market_book.json"),
+        ),
+        (
+            "rest/balances",
+            evidence::read("20261205T0700Z/pmus/account_balances.json"),
+        ),
+    ] {
+        append_original_frame(
+            &writer,
+            "polymarket-us",
+            channel,
+            "recorded-account",
+            payload,
+        );
+    }
+    writer.flush().expect("original evidence");
+    let mut live = Desk::open_view_only(&directory).expect("production desk");
+    live.catch_up().expect("actual native evidence fold");
+    assert_eq!(live.counts().decode_errors, 0);
+    let decision = recompute(live.view()).expect("actual native compiler and exact checker");
+    assert!(
+        decision.portfolio.is_some(),
+        "must exercise a verified portfolio"
+    );
+    assert!(decision.input_identity["native_domain"]["orders"]
+        .as_u64()
+        .is_some_and(|count| count > 0));
+    let inline = prepare(live.view(), &decision).expect("complete outcome");
+    let Record::EconomicDecision {
+        payload: original_payload,
+        ..
+    } = inline.record.clone()
+    else {
+        panic!("complete inline outcome");
+    };
+    let store = writer.blob_store();
+    let archived = inline
+        .archive_payload(&store)
+        .expect("immutable full outcome blob");
+    let Record::EconomicDecision {
+        cut,
+        schema,
+        payload,
+    } = &archived.record
+    else {
+        panic!("compact economic decision header");
+    };
+    assert_eq!(*schema, ECONOMIC_BLOB_SCHEMA);
+    assert_eq!(payload.len(), 40);
+    assert_eq!(cut.0, decision.cut);
+    let reference = EconomicBlobRef::decode(payload).expect("digest and exact byte length");
+    assert_eq!(
+        reference.bytes,
+        u64::try_from(original_payload.len()).expect("payload length")
+    );
+    assert_eq!(
+        store
+            .get_verified(&reference.sha256)
+            .expect("complete stored output"),
+        original_payload
+    );
+    compare_record_with_blob_store(&archived.record, live.view(), &store)
+        .expect("complete live outcome rechecked through its blob");
+    assert!(compare_record(&archived.record, live.view()).is_err());
+    let receipt = writer
+        .append_durable_with_deps(archived.record.clone(), &archived.dependencies)
+        .expect("durable digest and original evidence dependencies");
+    assert_eq!(receipt.seq.0, decision.cut);
+    writer
+        .close("complete_outcome_blob")
+        .expect("seal native tape");
+    drop(writer);
+    let initial = verify_tape(&directory, None).expect("cold full outcome replay");
+    assert_eq!((initial.decisions, initial.matched), (1, 1));
+    fs::rename(directory.join("blobs"), &relocated).expect("relocate immutable output archive");
+    let restored = BlobStore::new(relocated.clone());
+    let replay = verify_tape_with_blob_dir(&directory, None, Some(&relocated))
+        .expect("cold full outcome replay at a different physical path");
+    assert_eq!(replay.to_json(), initial.to_json());
+    assert!(
+        verify_tape(&directory, None).is_err(),
+        "the original blob path is gone"
+    );
+
+    let mut wrong_length = archived.record.clone();
+    let Record::EconomicDecision { payload, .. } = &mut wrong_length else {
+        unreachable!()
+    };
+    *payload = EconomicBlobRef {
+        sha256: reference.sha256,
+        bytes: reference.bytes + 1,
+    }
+    .encode();
+    assert!(compare_record_with_blob_store(&wrong_length, live.view(), &restored).is_err());
+
+    let blob_path = restored.path_for(&reference.sha256);
+    fs::remove_file(&blob_path).expect("remove complete output body");
+    assert!(verify_tape_with_blob_dir(&directory, None, Some(&relocated)).is_err());
+    assert_eq!(
+        restored
+            .put(&original_payload)
+            .expect("restore exact output"),
+        reference.sha256
+    );
+    let mut corrupt = original_payload.clone();
+    corrupt[0] ^= 1;
+    fs::write(&blob_path, &corrupt).expect("write same-length corruption");
+    assert_eq!(
+        fs::metadata(&blob_path).expect("corrupt body").len(),
+        reference.bytes
+    );
+    assert!(restored.get_verified(&reference.sha256).is_err());
+    assert!(verify_tape_with_blob_dir(&directory, None, Some(&relocated)).is_err());
+    assert_eq!(
+        restored
+            .put(&original_payload)
+            .expect("restore original bytes"),
+        reference.sha256
+    );
+
+    // This body is valid JSON, stored under its own correct SHA-256 and exact length. Only the
+    // independent numerical recomputation can distinguish it from the actual native outcome.
+    let mut claimed: Value =
+        serde_json::from_slice(&original_payload).expect("complete output JSON");
+    assert!(claimed["growth"]["lower"].is_string());
+    assert_ne!(claimed["growth"]["lower"], json!("123456789/17"));
+    claimed["growth"]["lower"] = json!("123456789/17");
+    let changed = serde_json::to_vec(&claimed).expect("numerical claim with canonical JSON");
+    let changed_sha = restored
+        .put(&changed)
+        .expect("well-hashed replacement output");
+    assert_eq!(
+        restored
+            .get_verified(&changed_sha)
+            .expect("valid content hash"),
+        changed
+    );
+    let mut forged = archived.record;
+    let Record::EconomicDecision { payload, .. } = &mut forged else {
+        unreachable!()
+    };
+    *payload = EconomicBlobRef {
+        sha256: changed_sha,
+        bytes: u64::try_from(changed.len()).expect("replacement length"),
+    }
+    .encode();
+    let mismatch = compare_record_with_blob_store(&forged, live.view(), &restored)
+        .expect_err("a valid content hash does not establish the changed numerical claim");
+    let changed_byte = original_payload
+        .iter()
+        .zip(&changed)
+        .position(|(original, replacement)| original != replacement)
+        .expect("the numerical claim changed the retained bytes");
+    assert_eq!(
+        mismatch,
+        format!("economic replay mismatch at byte {changed_byte}")
+    );
+    let writer = TapeWriter::open(
+        &directory,
+        TapeConfig::unbounded().with_blob_dir(relocated.clone()),
+    )
+    .expect("append independent forged claim");
+    let forged_receipt = writer.append_durable(forged).expect("retain forged claim");
+    writer
+        .close("forged_complete_outcome")
+        .expect("seal forged record");
+    drop(writer);
+    assert_eq!(
+        verify_tape_with_blob_dir(&directory, None, Some(&relocated))
+            .expect_err("cold replay must compare the complete payload"),
+        format!("decision {}: {mismatch}", forged_receipt.seq.0)
+    );
+    drop(live);
+    fs::remove_dir_all(root).expect("remove native test tape and relocated outcomes");
 }
 
 #[test]

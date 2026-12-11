@@ -358,7 +358,12 @@ fn run() -> Result<(), String> {
                 }
                 print_economic(decision)?;
                 if persist_economic {
-                    let seq = desk::persistence::persist_live(tape_dir, desk.view(), decision)?;
+                    let seq = desk::persistence::persist_live_with_blob_store(
+                        tape_dir,
+                        &desk.blob_store(),
+                        desk.view(),
+                        decision,
+                    )?;
                     println!("economic_record_seq={}", seq.0);
                 }
             }
@@ -425,8 +430,12 @@ fn run() -> Result<(), String> {
                     }
                     print_economic(&decision)?;
                     if persist_economic {
-                        let seq =
-                            desk::persistence::persist_live(tape_dir, desk.view(), &decision)?;
+                        let seq = desk::persistence::persist_live_with_blob_store(
+                            tape_dir,
+                            &desk.blob_store(),
+                            desk.view(),
+                            &decision,
+                        )?;
                         println!("economic_record_seq={}", seq.0);
                     }
                     last_source_records = Some(source_records);

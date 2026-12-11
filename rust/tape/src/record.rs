@@ -6,6 +6,43 @@ use crate::clock::Stamp;
 
 /// Maximum encoded size of any single record body (64 MiB).
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The canonical economic JSON stored directly in a permanent record.
+pub const ECONOMIC_INLINE_SCHEMA: u16 = 1;
+/// The same complete JSON stored as an immutable blob, with a fixed-width reference on tape.
+pub const ECONOMIC_BLOB_SCHEMA: u16 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EconomicBlobRef {
+    pub sha256: [u8; 32],
+    pub bytes: u64,
+}
+
+impl EconomicBlobRef {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut encoded = Vec::with_capacity(40);
+        encoded.extend_from_slice(&self.sha256);
+        encoded.extend_from_slice(&self.bytes.to_le_bytes());
+        encoded
+    }
+
+    pub fn decode(encoded: &[u8]) -> io::Result<Self> {
+        if encoded.len() != 40 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "economic blob reference must contain 32 digest bytes and 8 length bytes",
+            ));
+        }
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&encoded[..32]);
+        let mut length = [0u8; 8];
+        length.copy_from_slice(&encoded[32..]);
+        Ok(Self {
+            sha256,
+            bytes: u64::from_le_bytes(length),
+        })
+    }
+}
 /// Maximum number of acting origins in a `Word` record.
 const MAX_ACTING_COUNT: usize = 1024;
 /// Maximum number of probability cells in a `Forecast` record.
@@ -607,5 +644,40 @@ mod economic_decision_tests {
             *schema = 0;
         }
         assert!(encode_envelope(&unknown).is_err());
+    }
+
+    #[test]
+    fn archived_decision_reference_preserves_digest_and_full_payload_length() {
+        let reference = EconomicBlobRef {
+            sha256: [173; 32],
+            bytes: u64::try_from(MAX_ENVELOPE_BYTES).expect("record bound fits u64") + 1,
+        };
+        let encoded = reference.encode();
+        assert_eq!(
+            EconomicBlobRef::decode(&encoded).expect("reference"),
+            reference
+        );
+        assert!(EconomicBlobRef::decode(&encoded[..39]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(EconomicBlobRef::decode(&trailing).is_err());
+        let envelope = Envelope {
+            seq: Seq(12),
+            stamp: Stamp {
+                wall_ns: 17,
+                monotonic_ns: 19,
+            },
+            record: Record::EconomicDecision {
+                cut: Seq(11),
+                schema: ECONOMIC_BLOB_SCHEMA,
+                payload: encoded,
+            },
+        };
+        let framed = encode_envelope(&envelope).expect("bounded permanent header");
+        assert!(framed.len() < 128);
+        assert_eq!(
+            decode_body(&framed[4..]).expect("read complete header"),
+            envelope
+        );
     }
 }
