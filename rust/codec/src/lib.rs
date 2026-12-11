@@ -79,14 +79,16 @@ pub fn decode_frame(
                 "missing archived document identity",
             ));
         }
-        return Ok(vec![view::RetainedSourceDocument::from_bytes(
-            exact::name::Source::of(exact::name::Scoped::of(
-                origin.as_bytes(),
-                channel.as_bytes(),
-            )),
-            payload.to_vec(),
-        )
-        .into_event()]);
+        return Ok(vec![
+            view::RetainedSourceDocument::from_bytes(
+                exact::name::Source::of(exact::name::Scoped::of(
+                    origin.as_bytes(),
+                    channel.as_bytes(),
+                )),
+                payload.to_vec(),
+            )
+            .into_event(),
+        ]);
     }
     if channel == "venue/terms" {
         return terms::decode_venue_terms(payload);
@@ -440,6 +442,70 @@ mod tests {
         parse_q_str("test", "test", "q", s).expect("valid decimal")
     }
 
+    fn retained_payload(
+        events: &[Event],
+        origin: &str,
+        channel: &str,
+        account: &str,
+        payload: &[u8],
+    ) -> exact::schema::SourceVersion {
+        let document = accounting::native_document(origin, channel, account, payload);
+        let source = document.version().clone();
+        let expected = document.into_event();
+        assert_eq!(events.iter().filter(|event| **event == expected).count(), 1);
+        source
+    }
+
+    fn original_order_states<'a>(
+        events: &'a [Event],
+        origin: &str,
+        channel: &str,
+        account: &str,
+        payload: &[u8],
+    ) -> Vec<&'a Event> {
+        let source = retained_payload(events, origin, channel, account, payload);
+        let states: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, Event::OrderState { .. }))
+            .collect();
+        for state in &states {
+            let Event::OrderState {
+                order_id,
+                client_order_id,
+                terminal,
+                filled,
+                ..
+            } = state
+            else {
+                unreachable!("selected native order state");
+            };
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event,
+                Event::AccountEvidence {
+                    origin: stated_origin, account: stated_account,
+                    fact: view::AccountFact::OrderStatement {
+                        order_id: stated_order, client_order_id: stated_client,
+                        terminal: stated_terminal, executed_quantity, source: stated_source,
+                    }, ..
+                } if stated_origin == origin && stated_account == account
+                    && stated_order == order_id && stated_client == client_order_id
+                    && stated_terminal == terminal
+                    && *executed_quantity == filled.as_ref().map(|quantity| quantity.amount.clone())
+                    && *stated_source == source))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            events.len(),
+            states.len() * 2 + 1,
+            "one original order, one source-bound statement per row, and the original body"
+        );
+        states
+    }
+
     #[test]
     fn history_complete_frame_kind_is_disjoint_from_protocol_kinds() {
         assert_ne!(FRAME_KIND_HISTORY_COMPLETE, 0);
@@ -479,9 +545,11 @@ mod tests {
         // market_lifecycle_v2 determined -> preliminary Determination using settlement_value
         let det_frame = br#"{"type":"market_lifecycle_v2","msg":{"event_type":"determined","market_ticker":"KXBTC-1","result":"yes","settlement_value":"1.0000"}}"#;
         let det = decode_frame("kalshi", "ws/v2", "", 1, det_frame).expect("determined");
+        retained_payload(&det, "kalshi", "ws/v2", "", det_frame);
         assert!(matches!(
             det.as_slice(),
-            [Event::Determination { preliminary: true, value, .. }] if *value == q("1.0000")
+            [Event::Determination { preliminary: true, value, .. }, Event::SourceServed { .. }]
+                if *value == q("1.0000")
         ));
 
         // market_lifecycle_v2 settled -> SettlementFinalized
@@ -513,14 +581,15 @@ mod tests {
             {"order_id":"o2","ticker":"KX-1","action":"sell","side":"no","yes_price_dollars":"0.60","no_price_dollars":"0.40","initial_count_fp":"5","fill_count_fp":"2","status":"executed"}
         ]}"#;
         let evs = decode_frame("kalshi", "rest/orders", "k", 0, k_orders).expect("kalshi orders");
-        assert_eq!(evs.len(), 2);
+        let states = original_order_states(&evs, "kalshi", "rest/orders", "k", k_orders);
+        assert_eq!(states.len(), 2);
         assert!(matches!(
-            &evs[0],
+            states[0],
             Event::OrderState { side: Side::Sell, limit, filled: Some(f), terminal: false, .. }
             if *limit == q("0.40") && f.amount == Q::zero()
         ));
         assert!(matches!(
-            &evs[1],
+            states[1],
             Event::OrderState { side: Side::Buy, limit, filled: Some(f), terminal: true, .. }
             if *limit == q("0.60") && f.amount == q("2")
         ));
@@ -532,9 +601,10 @@ mod tests {
         ]}"#;
         let pevs =
             decode_frame("polymarket-us", "rest/orders", "p", 0, pmus_orders).expect("pmus orders");
-        assert_eq!(pevs.len(), 2);
+        let states = original_order_states(&pevs, "polymarket-us", "rest/orders", "p", pmus_orders);
+        assert_eq!(states.len(), 2);
         assert!(matches!(
-            &pevs[0],
+            states[0],
             Event::OrderState {
                 side: Side::Sell,
                 filled: None,
@@ -543,7 +613,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &pevs[1],
+            states[1],
             Event::OrderState { side: Side::Buy, filled: Some(f), terminal: true, .. }
             if f.amount == q("10")
         ));
@@ -586,18 +656,57 @@ mod tests {
         assert!(updates[1].side == Side::Sell);
         assert!(updates[1].qty.is_zero());
 
-        // size_in_quote converts quote size / price to base qty and emits -commission posting
+        // A quote-sized fill preserves the native quote budget and displayed price. The rounded
+        // price is not an issuer statement of base quantity; the commission posts exactly once.
         let fills = br#"{"fills":[{"trade_id":"t9","order_id":"o9","product_id":"BTC-USD","side":"BUY","price":"100000.00","size":"50.00","size_in_quote":true,"commission":"0.25","trade_time":"2026-12-09T20:00:00Z"}]}"#;
         let fevs = decode_frame("coinbase", "rest/fills", "cb", 0, fills).expect("cb fills");
-        assert_eq!(fevs.len(), 2);
-        assert!(matches!(
-            &fevs[0],
-            Event::CashPosting { amount, .. } if *amount == q("-0.25")
-        ));
-        assert!(matches!(
-            &fevs[1],
-            Event::Fill { qty, fee, .. } if *qty == q("0.0005") && *fee == q("0.25")
-        ));
+        let source = retained_payload(&fevs, "coinbase", "rest/fills", "cb", fills);
+        let [
+            Event::AccountEvidence {
+                fact: view::AccountFact::QuoteExecution { execution },
+                ..
+            },
+            Event::AccountEvidence {
+                fact: view::AccountFact::OrderCashLeg { leg },
+                ..
+            },
+            Event::CashPosting {
+                amount, posting_id, ..
+            },
+            Event::SourceServed { .. },
+            Event::AccountEvidence {
+                fact:
+                    view::AccountFact::OccurrenceSource {
+                        occurrence_id: execution_id,
+                        record_id: execution_record,
+                        source: execution_source,
+                    },
+                ..
+            },
+            Event::AccountEvidence {
+                fact:
+                    view::AccountFact::OccurrenceSource {
+                        occurrence_id: leg_id,
+                        record_id: leg_record,
+                        source: leg_source,
+                    },
+                ..
+            },
+        ] = fevs.as_slice()
+        else {
+            panic!("complete native quote execution and commission evidence");
+        };
+        assert_eq!(execution.record_id, "t9");
+        assert_eq!(execution.order_id, "o9");
+        assert!(execution.price == q("100000.00") && execution.quote_size == q("50.00"));
+        assert_eq!(leg.record_id, execution.record_id);
+        assert_eq!(leg.order_id, execution.order_id);
+        assert!(matches!(leg.kind, view::OrderCashLegKind::Commission));
+        assert!(amount == &q("-0.25") && posting_id == "cb_fee:t9");
+        assert_eq!(*execution_id, execution.occurrence_id);
+        assert_eq!(*leg_id, leg.occurrence_id);
+        assert!(execution_record == &execution.record_id && leg_record == &leg.record_id);
+        assert!(execution_source == &source && leg_source == &source);
 
         // Coinbase ticker emits Top extent with real bid/ask sizes
         let ticker = br#"{"channel":"ticker","sequence_num":43,"events":[{"type":"update","tickers":[{"product_id":"BTC-USD","best_bid":"94000","best_bid_quantity":"0.5","best_ask":"94001","best_ask_quantity":"0.75"}]}]}"#;
@@ -721,35 +830,108 @@ mod tests {
             1
         );
 
-        let k_sub = br#"{"subaccount_balances":[{"subaccount_number":0,"balance":"22.6911"},{"subaccount_number":1,"balance":"5.0000"}]}"#;
+        // Native components are scoped by both subaccount and exchange. They are not two
+        // independent attestations of the aggregate account balance.
+        let k_sub = br#"{"subaccount_balances":[{"subaccount_number":0,"exchange_index":0,"balance":"22.6911"},{"subaccount_number":1,"exchange_index":3,"balance":"5.0000"}]}"#;
         let evs = decode_frame("kalshi", "rest/subaccount_balances", "k", 0, k_sub).expect("sub");
-        let balances: Vec<_> = evs
+        let source = retained_payload(&evs, "kalshi", "rest/subaccount_balances", "k", k_sub);
+        let components: Vec<_> = evs
             .iter()
             .filter_map(|event| {
-                if let Event::BalanceAttested {
+                if let Event::AccountEvidence {
+                    origin,
                     account,
-                    total_cash,
+                    fact: view::AccountFact::BalanceComponent { component },
                     ..
                 } = event
                 {
-                    Some((account.as_str(), total_cash.clone()))
+                    assert_eq!(origin, "kalshi");
+                    assert_eq!(account, "k");
+                    Some(component.as_ref())
                 } else {
                     None
                 }
             })
             .collect();
-        assert!(balances == vec![("k", Some(q("22.6911"))), ("k:sub:1", Some(q("5.0000")))]);
+        assert_eq!(components.len(), 2);
+        for (component, subaccount, exchange, amount) in [
+            (components[0], "k/0", "0", q("22.6911")),
+            (components[1], "k/1", "3", q("5.0000")),
+        ] {
+            assert_eq!(
+                component
+                    .subaccount
+                    .as_ref()
+                    .expect("original subaccount")
+                    .id()
+                    .code(),
+                subaccount.as_bytes()
+            );
+            assert_eq!(component.exchange.id().code(), exchange.as_bytes());
+            assert!(component.amount == amount);
+            assert_eq!(
+                evs.iter()
+                    .filter(|event| matches!(event,
+                Event::AccountEvidence { fact: view::AccountFact::OccurrenceSource {
+                    occurrence_id, record_id, source: stated_source,
+                }, .. } if *occurrence_id == component.occurrence_id
+                    && record_id == &component.record_id && *stated_source == source))
+                    .count(),
+                1
+            );
+        }
+        let inventories: Vec<_> = evs
+            .iter()
+            .filter_map(|event| {
+                if let Event::AccountEvidence {
+                    fact: view::AccountFact::BalanceComponentInventory { inventory },
+                    ..
+                } = event
+                {
+                    Some(inventory)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(inventories.len(), 1);
+        assert_eq!(
+            inventories[0].members,
+            components
+                .iter()
+                .map(|component| component.occurrence_id)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             evs.iter()
-                .filter(|event| matches!(event, Event::SourceServed { .. }))
+                .filter(|event| matches!(event,
+            Event::AccountEvidence { fact: view::AccountFact::OccurrenceSource {
+                occurrence_id, record_id, source: stated_source,
+            }, .. } if *occurrence_id == inventories[0].occurrence_id
+                && record_id == &inventories[0].record_id && *stated_source == source))
                 .count(),
             1
         );
         assert_eq!(
-            evs.iter()
-                .filter(|event| matches!(event, Event::AccountEvidence { .. }))
-                .count(),
-            2
+            evs.len(),
+            7,
+            "two components, one inventory, their three bindings and original body"
+        );
+        assert!(
+            !evs.iter()
+                .any(|event| matches!(event, Event::BalanceAttested { .. }))
+        );
+        let missing_exchange =
+            br#"{"subaccount_balances":[{"subaccount_number":0,"balance":"22.6911"}]}"#;
+        assert!(
+            decode_frame(
+                "kalshi",
+                "rest/subaccount_balances",
+                "k",
+                0,
+                missing_exchange
+            )
+            .is_err()
         );
 
         let k_lim = br#"{"read_limit":20,"write_limit":10}"#;
@@ -996,7 +1178,10 @@ mod tests {
             "settlement_ts".to_owned(),
             serde_json::json!("2026-12-11T03:16:02Z"),
         );
-        obj.insert("expiration_value".to_owned(), serde_json::json!("0.1682450"));
+        obj.insert(
+            "expiration_value".to_owned(),
+            serde_json::json!("0.1682450"),
+        );
         obj.insert("yes_bid_dollars".to_owned(), serde_json::json!("0.9900"));
         obj.insert("yes_ask_dollars".to_owned(), serde_json::json!("1.0000"));
         obj.insert("volume_fp".to_owned(), serde_json::json!("9999.00"));
@@ -1071,10 +1256,7 @@ mod tests {
             "Closes early if resolved prior to expiration."
         ));
         assert!(has_inline(b"functional_strike", "avg_60s >= 0.1681234"));
-        assert!(has_inline(
-            b"custom_strike.benchmark",
-            "CF_DOGEUSD_RTI"
-        ));
+        assert!(has_inline(b"custom_strike.benchmark", "CF_DOGEUSD_RTI"));
         assert!(has_inline(
             b"future_constituting_clause_2027",
             "preserved-losslessly"

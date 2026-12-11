@@ -1,4 +1,5 @@
 import SemArb.Realization.PolicyStateCost
+import SemArb.Realization.StructuralEquality
 
 /-! Exact cancellation uses a sparse algebraic basis of the original joint inputs.
 Future inputs do not enter the policy's information state. Source comparisons are
@@ -93,6 +94,194 @@ theorem value_round (mode : amount.Rounding) (quantum : num.PosQ) (a : Expressio
       (absRounding mode).apply (absQuantum quantum hq) (expressionValue a env) := by
   simp [expressionValue, hq, ha, ScalarExprWF, absScalarExpr, SemArb.World.ScalarExpr.eval]
 
+def ProductNormalization (left right output : Expression) : Prop :=
+  ScalarExprWF output ∧
+  (∀ B, expressionCost B output ≤ expressionCost B (.Mul left right)) ∧
+  ∀ env, expressionValue output env = expressionValue (.Mul left right) env
+
+private theorem value_constant (q : num.Q) (hq : QWF q) (env : Std.Usize → ℚ) :
+    expressionValue (.Const q) env = absQ q := by
+  simp [expressionValue, hq, ScalarExprWF, absScalarExpr, SemArb.World.ScalarExpr.eval]
+
+private theorem product_unchanged (left right : Expression)
+    (hl : ScalarExprWF left) (hr : ScalarExprWF right) :
+    ProductNormalization left right (.Mul left right) :=
+  ⟨⟨hl, hr⟩, fun _ => le_refl _, fun _ => rfl⟩
+
+private theorem product_zero_left (q zero : num.Q) (right : Expression)
+    (hq : QWF q) (hr : ScalarExprWF right)
+    (hzero : absQ zero = 0 ∧ QWF zero ∧ qLimbs zero = 0)
+    (hvalue : absQ q = 0) : ProductNormalization (.Const q) right (.Const zero) := by
+  refine ⟨hzero.2.1, ?_, ?_⟩
+  · intro B
+    simp only [expressionCost, hzero.2.2]
+    omega
+  · intro env
+    rw [value_mul (.Const q) right hq hr, value_constant q hq, value_constant zero hzero.2.1,
+      hzero.1, hvalue, zero_mul]
+
+private theorem product_one_left (q : num.Q) (right : Expression)
+    (hq : QWF q) (hr : ScalarExprWF right) (hvalue : absQ q = 1) :
+    ProductNormalization (.Const q) right right := by
+  refine ⟨hr, ?_, ?_⟩
+  · intro B
+    simp only [expressionCost]
+    omega
+  · intro env
+    rw [value_mul (.Const q) right hq hr, value_constant q hq, hvalue, one_mul]
+
+private theorem product_commute (left right output : Expression)
+    (hl : ScalarExprWF left) (hr : ScalarExprWF right)
+    (h : ProductNormalization right left output) : ProductNormalization left right output := by
+  refine ⟨h.1, ?_, ?_⟩
+  · intro B
+    simpa only [expressionCost, Nat.add_comm] using h.2.1 B
+  · intro env
+    rw [h.2.2 env, value_mul _ _ hr hl, value_mul _ _ hl hr, mul_comm]
+
+private def productRight (left right : Expression) : Result Expression := do
+  match right with
+  | .Const q =>
+    let zero ← num.Q.is_zero q
+    if zero then
+      let qzero ← num.Q.zero
+      policy_operator.constant_expression qzero
+    else
+      let one ← num.Q.one
+      let same ← num.Q.Insts.CoreCmpPartialEqQ.eq q one
+      if same then amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      else ok (.Mul left right)
+  | _ => ok (.Mul left right)
+
+private theorem product_right_spec (left right : Expression)
+    (hl : ScalarExprWF left) (hr : ScalarExprWF right) :
+    productRight left right ⦃ ProductNormalization left right ⦄ := by
+  cases right with
+  | Const q =>
+    unfold productRight
+    apply WP.spec_bind (q_is_zero_spec q hr)
+    intro zero hzero
+    cases zero with
+    | true =>
+      simp only [↓reduceIte]
+      apply WP.spec_bind q_zero_spec
+      intro qzero hqzero
+      rw [constant_expression_eq, spec_ok]
+      exact product_commute left (.Const q) (.Const qzero) hl hr
+        (product_zero_left q qzero left hr hl hqzero (hzero.mp rfl))
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_bind q_one_spec
+      intro one hone
+      apply WP.spec_bind (StructuralEquality.q_eq_spec q one)
+      intro same hsame
+      cases same with
+      | true =>
+        simp only [↓reduceIte, expression_clone_eq, spec_ok]
+        exact product_commute left (.Const q) left hl hr
+          (product_one_left q left hr hl (by rw [hsame.mp rfl]; exact hone.1))
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, spec_ok]
+        exact product_unchanged left (.Const q) hl hr
+  | _ =>
+    simp only [productRight, spec_ok]
+    exact product_unchanged _ _ hl hr
+
+private def productRightWithOne (left right : Expression) (one : num.Q) : Result Expression := do
+  match right with
+  | .Const q =>
+    let zero ← num.Q.is_zero q
+    if zero then
+      let qzero ← num.Q.zero
+      policy_operator.constant_expression qzero
+    else
+      let same ← num.Q.Insts.CoreCmpPartialEqQ.eq q one
+      if same then amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      else ok (.Mul left right)
+  | _ => ok (.Mul left right)
+
+private theorem product_right_with_one_spec (left right : Expression) (one : num.Q)
+    (hl : ScalarExprWF left) (hr : ScalarExprWF right) (hone : absQ one = 1) :
+    productRightWithOne left right one ⦃ ProductNormalization left right ⦄ := by
+  cases right with
+  | Const q =>
+    unfold productRightWithOne
+    apply WP.spec_bind (q_is_zero_spec q hr)
+    intro zero hzero
+    cases zero with
+    | true =>
+      simp only [↓reduceIte]
+      apply WP.spec_bind q_zero_spec
+      intro qzero hqzero
+      rw [constant_expression_eq, spec_ok]
+      exact product_commute left (.Const q) (.Const qzero) hl hr
+        (product_zero_left q qzero left hr hl hqzero (hzero.mp rfl))
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_bind (StructuralEquality.q_eq_spec q one)
+      intro same hsame
+      cases same with
+      | true =>
+        simp only [↓reduceIte, expression_clone_eq, spec_ok]
+        exact product_commute left (.Const q) left hl hr
+          (product_one_left q left hr hl (by rw [hsame.mp rfl]; exact hone))
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, spec_ok]
+        exact product_unchanged left (.Const q) hl hr
+  | _ =>
+    simp only [productRightWithOne, spec_ok]
+    exact product_unchanged _ _ hl hr
+
+private theorem normalize_product_eq (left right : Expression) :
+    policy_normalization.normalize_product left right =
+      (match left with
+      | .Const q => do
+        let zero ← num.Q.is_zero q
+        if zero then
+          let qzero ← num.Q.zero
+          policy_operator.constant_expression qzero
+        else
+          let one ← num.Q.one
+          let same ← num.Q.Insts.CoreCmpPartialEqQ.eq q one
+          if same then amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize right
+          else productRightWithOne left right one
+      | _ => productRight left right) := by
+  cases left <;> cases right <;>
+    simp only [policy_normalization.normalize_product, productRight, productRightWithOne,
+      expression_clone_eq, ok_bind]
+
+/-- The extracted helper applies only the field identities for literal zero and one.
+It preserves every valuation, including inputs without bounds, and never enlarges storage. -/
+theorem normalize_product_spec (left right : Expression)
+    (hl : ScalarExprWF left) (hr : ScalarExprWF right) :
+    policy_normalization.normalize_product left right ⦃ ProductNormalization left right ⦄ := by
+  rw [normalize_product_eq]
+  cases left with
+  | Const q =>
+    apply WP.spec_bind (q_is_zero_spec q hl)
+    intro zero hzero
+    cases zero with
+    | true =>
+      simp only [↓reduceIte]
+      apply WP.spec_bind q_zero_spec
+      intro qzero hqzero
+      rw [constant_expression_eq, spec_ok]
+      exact product_zero_left q qzero right hl hr hqzero (hzero.mp rfl)
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_bind q_one_spec
+      intro one hone
+      apply WP.spec_bind (StructuralEquality.q_eq_spec q one)
+      intro same hsame
+      cases same with
+      | true =>
+        simp only [↓reduceIte, expression_clone_eq, spec_ok]
+        exact product_one_left q right hl hr (by rw [hsame.mp rfl]; exact hone.1)
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        exact product_right_with_one_spec (.Const q) right one hl hr hone.1
+  | _ => exact product_right_spec _ _ hl hr
+
 /-- Actual branch specialization preserves every valuation in the original proof box;
 the returned syntax has no larger source budget. An undecided comparison keeps both arms. -/
 theorem specialize_expression_spec (expression : Expression) (bounds : Slice Bound) (B : Nat)
@@ -102,7 +291,7 @@ theorem specialize_expression_spec (expression : Expression) (bounds : Slice Bou
   induction expression with
   | Const q => simp [policy_normalization.specialize_expression, expression_clone_eq, Specialization, hwf]
   | Input coordinate => simp [policy_normalization.specialize_expression, expression_clone_eq, Specialization, hwf]
-  | Add a b iha ihb | Mul a b iha ihb | Least a b iha ihb | Greatest a b iha ihb =>
+  | Add a b iha ihb | Least a b iha ihb | Greatest a b iha ihb =>
     rw [policy_normalization.specialize_expression]
     apply WP.spec_bind (iha hwf.1 (by simp only [expressionCost] at hcap; omega))
     intro left hl
@@ -118,10 +307,27 @@ theorem specialize_expression_spec (expression : Expression) (bounds : Slice Bou
     · intro env henv
       first
       | rw [value_add left right hl.1 hr.1, value_add a b hwf.1 hwf.2]
-      | rw [value_mul left right hl.1 hr.1, value_mul a b hwf.1 hwf.2]
       | rw [value_least left right hl.1 hr.1, value_least a b hwf.1 hwf.2]
       | rw [value_greatest left right hl.1 hr.1, value_greatest a b hwf.1 hwf.2]
       rw [hl.2.2 env henv, hr.2.2 env henv]
+  | Mul a b iha ihb =>
+    rw [policy_normalization.specialize_expression]
+    apply WP.spec_bind (iha hwf.1 (by simp only [expressionCost] at hcap; omega))
+    intro left hl
+    apply WP.spec_bind (ihb hwf.2 (by simp only [expressionCost] at hcap; omega))
+    intro right hr
+    apply spec_mono (normalize_product_spec left right hl.1 hr.1)
+    intro output hout
+    refine ⟨hout.1, ?_, ?_⟩
+    · intro C
+      have houtput := hout.2.1 C
+      have hleft := hl.2.1 C
+      have hright := hr.2.1 C
+      simp only [expressionCost] at houtput ⊢
+      omega
+    · intro env henv
+      rw [hout.2.2 env, value_mul left right hl.1 hr.1, value_mul a b hwf.1 hwf.2,
+        hl.2.2 env henv, hr.2.2 env henv]
   | Neg a ih =>
     rw [policy_normalization.specialize_expression]
     apply WP.spec_bind (ih hwf (by simp only [expressionCost] at hcap; omega))

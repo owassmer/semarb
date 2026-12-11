@@ -243,20 +243,22 @@ theorem normalization_storage_mono (left right : Nat) (h : left ≤ right) :
 
 /-- Counts and arithmetic capacity of original source/witness syntax. The claim
 constructor separately proves that every generated vector fits these counts. -/
-structure GroupBudget (states targets premises bounds proofs B C : Nat) : Prop where
+structure GroupBudget (states targets premises bounds proofCount B C : Nat)
+    (proofs : List policy_invariant.ImplicationProof) : Prop where
   state_length : states < Usize.max
   target_length : targets < Usize.max
   premise_length : premises < Usize.max
   bounds_length : bounds < Usize.max
-  proof_length : proofs < Usize.max
+  proof_length : proofCount < Usize.max
   coefficient_bound : 1 ≤ B
   expression_bound : 2 * B + 6 ≤ C
   coefficient_capacity : 2 * (B + premises * (2 * B + 1) + 2 * B) + 4 < Usize.max
   expression_capacity : PolicyNormalization.normalizationStorage (residualCost states premises B C) < Usize.max
+  proof_capacity : ∀ proof ∈ proofs, ImplicationCapacity states premises B C proof
 
 theorem group_resources_of_budget (state : Slice Std.Usize) (claims : policy_invariant.InvariantClaimGroup)
     (proofs : Slice policy_invariant.ImplicationProof) (S T P N F B C : Nat)
-    (budget : GroupBudget S T P N F B C)
+    (budget : GroupBudget S T P N F B C proofs.val)
     (htargets : ConstraintsStorage B C claims.targets.val)
     (hpremises : ConstraintsStorage B C claims.premises.val)
     (hbounds : PolicyInterval.BoundsRepresentation claims.bounds.deref B)
@@ -268,12 +270,15 @@ theorem group_resources_of_budget (state : Slice Std.Usize) (claims : policy_inv
     fun target h => (htargets target h).2, fun premise h => (hpremises premise h).2,
     hbounds, hproofs, lt_of_le_of_lt hs budget.state_length, lt_of_le_of_lt ht budget.target_length,
     lt_of_le_of_lt hp budget.premise_length, lt_of_le_of_lt hn budget.bounds_length,
-    lt_of_le_of_lt hf budget.proof_length, budget.coefficient_bound, budget.expression_bound, ?_, ?_⟩
+    lt_of_le_of_lt hf budget.proof_length, budget.coefficient_bound, budget.expression_bound, ?_, ?_, ?_⟩
   · have := Nat.mul_le_mul_right (2 * B + 1) hp
     have := budget.coefficient_capacity
     omega
   · exact lt_of_le_of_lt (normalization_storage_mono _ _
       (residual_cost_counts_mono _ _ _ _ B C hs hp)) budget.expression_capacity
+  · intro proof member
+    exact implication_capacity_mono S P state.val.length claims.premises.val.length B C C proof proof
+      (budget.proof_capacity proof member) hs (Nat.add_le_add_right hp _) (Nat.le_refl _)
 
 theorem support_origin_state (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)
@@ -341,7 +346,7 @@ theorem append_map_support_resources_spec (program : policy_invariant.InvariantP
     (hstate : group.state.val.length ≤ S) (htargets : group.claims.targets.val.length ≤ T)
     (hpremises : group.claims.premises.val.length ≤ P) (hbounds : group.claims.bounds.val.length ≤ N)
     (hproofs : proofs.val.length ≤ F)
-    (budget : GroupBudget S T (P + maps.maps.val.length * L) N F B C)
+    (budget : GroupBudget S T (P + maps.maps.val.length * L) N F B C proofs.val)
     (hmaplen : maps.maps.val.length < Usize.max)
     (haccesses : (maps.events.val[event.val]'hevent).accesses.val.length = maps.maps.val.length)
     (hpredicates : witness.predicates.val.length = maps.maps.val.length)

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use codec::FRAME_KIND_HISTORY_COMPLETE;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tape::clock;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
@@ -37,7 +37,7 @@ use wire::credentials::Credentials;
 use wire::http1::{HttpConnection, Response};
 use wire::ntp;
 use wire::poll::{WakeHandle, WakeablePoll};
-use wire::sign::{sha256, Header};
+use wire::sign::{Header, sha256};
 use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
 use wire::ws::{WsConnection, WsMessage};
@@ -885,6 +885,9 @@ fn semantic_catalog_event_hash(ev: &view::Event) -> Option<(Vec<u8>, [u8; 32])> 
             Some((entity_key(b'S', target.id()), h.finalize()))
         }
         view::Event::VenueTermDeclared(_)
+        | view::Event::AgreementTermsRevision { .. }
+        | view::Event::AgreementTermsObservation { .. }
+        | view::Event::AgreementTermsHistory(_)
         | view::Event::BookSnapshot { .. }
         | view::Event::BookUpdates { .. }
         | view::Event::TradePrint { .. }
@@ -896,6 +899,10 @@ fn semantic_catalog_event_hash(ev: &view::Event) -> Option<(Vec<u8>, [u8; 32])> 
         | view::Event::BalanceAttested { .. }
         | view::Event::PositionAttested { .. }
         | view::Event::CashPosting { .. }
+        | view::Event::AccountEvidence { .. }
+        | view::Event::AccountStatement { .. }
+        | view::Event::OrderInventory { .. }
+        | view::Event::PositionEvidence { .. }
         | view::Event::HistoryWindow { .. }
         | view::Event::OrderState { .. }
         | view::Event::Fill { .. }
@@ -956,18 +963,19 @@ impl SemanticPageDedup {
                     }
                 }
                 if has_non_catalog {
-                    true
-                } else {
-                    if self.decl_hashes.len() + updates.len() > MAX_DECL_HASH_ENTRIES {
-                        self.decl_hashes.clear();
-                    }
-                    for (k, d) in updates {
-                        self.decl_hashes.insert(k, d);
-                    }
-                    novel_or_changed
+                    // An identical body at a later cut is still a new financial or parameter
+                    // observation. It must never populate the raw-page shortcut above.
+                    return true;
                 }
+                if self.decl_hashes.len() + updates.len() > MAX_DECL_HASH_ENTRIES {
+                    self.decl_hashes.clear();
+                }
+                for (k, d) in updates {
+                    self.decl_hashes.insert(k, d);
+                }
+                novel_or_changed
             }
-            Ok(_) | Err(_) => true,
+            Ok(_) | Err(_) => return true,
         };
 
         if self.page_hashes.len() >= MAX_PAGE_HASH_ENTRIES {
@@ -1060,7 +1068,9 @@ pub fn run_rest_manifest_poller(
             if stop.is_stopped() {
                 return;
             }
-            if ep.acquisition == RestAcquisition::Reference { continue; }
+            if ep.acquisition == RestAcquisition::Reference {
+                continue;
+            }
             if ep.auth_only && !authed {
                 continue;
             }
@@ -1146,6 +1156,17 @@ pub fn run_rest_manifest_poller(
                         }
                         continue;
                     };
+                    if ep.require_auth && ep.auth_only && !append_or_stop(
+                        &writer, &stop, Record::Frame {
+                            stream_id, origin:"capture".to_owned(),channel:"history/request".to_owned(),
+                            account:account.clone(),direction:Direction::Out,kind:1,
+                            payload:serde_json::to_vec(&json!({"schema":1,"origin":origin,
+                                "channel":ep.channel,"target":ep.path,"base_path":ep.path,
+                                "pagination":"single","cursor":null,"cursor_param":null,"limit":null,
+                                "walk_id":format!("{origin}:{stream_id}:{ep_idx}:{}",clock::now().wall_ns),"page":1}))
+                                .expect("single-response inventory request JSON"),
+                        },
+                    ) { return; }
                     let Ok(resp) = pool.get(
                         &rate_key, priority, &governor, host, 443, &ep.path, &hdrs, &trust, &stop,
                     ) else {
@@ -1184,16 +1205,15 @@ pub fn run_rest_manifest_poller(
                         pk,
                         &body,
                     ) && !record_http_body(
-                            &writer,
-                            &stop,
-                            stream_id,
-                            &origin,
-                            &ep.channel,
-                            &account,
-                            status,
-                            body,
-                        )
-                    {
+                        &writer,
+                        &stop,
+                        stream_id,
+                        &origin,
+                        &ep.channel,
+                        &account,
+                        status,
+                        body,
+                    ) {
                         return;
                     }
                 }
@@ -1409,16 +1429,15 @@ pub fn run_rest_manifest_poller(
                             pk,
                             &body,
                         ) && !record_http_body(
-                                &writer,
-                                &stop,
-                                stream_id,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                status,
-                                body,
-                            )
-                        {
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        ) {
                             return;
                         }
                         if page_len < *limit {
@@ -1505,16 +1524,15 @@ pub fn run_rest_manifest_poller(
                             pk,
                             &body,
                         ) && !record_http_body(
-                                &writer,
-                                &stop,
-                                stream_id,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                status,
-                                body,
-                            )
-                        {
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        ) {
                             return;
                         }
                         match next_tok {
@@ -2274,11 +2292,7 @@ pub fn run_dynamic_ws_pool(
             last_pool_ver = cur_ver;
             let total = symbol_bus.len();
             let needed = if total == 0 {
-                if spec.wait_for_symbols {
-                    0
-                } else {
-                    min_slots
-                }
+                if spec.wait_for_symbols { 0 } else { min_slots }
             } else {
                 total.div_ceil(cap).max(min_slots)
             };
@@ -3575,7 +3589,7 @@ mod tests {
 
     #[test]
     fn semantic_declaration_dedup_skips_volatile_quotes_and_records_novel_or_amended_or_settled_pages()
-    {
+     {
         let mut dedup = super::SemanticPageDedup::new();
         let base_page = serde_json::json!({
             "cursor": "cur-1",
@@ -3601,6 +3615,15 @@ mod tests {
 
         // 1. First observation of listing MUST be recorded.
         assert!(dedup.should_record_page(
+            true,
+            "kalshi",
+            "rest/events_open",
+            "",
+            1,
+            "0:p1".to_owned(),
+            base_page.to_string().as_bytes(),
+        ));
+        assert!(!dedup.should_record_page(
             true,
             "kalshi",
             "rest/events_open",
@@ -3678,6 +3701,18 @@ mod tests {
             "2:single".to_owned(),
             bal1,
         ));
+        assert!(
+            dedup.should_record_page(
+                true,
+                "kalshi",
+                "rest/balance",
+                "acct",
+                1,
+                "2:single".to_owned(),
+                bal1,
+            ),
+            "identical native cash at a new receipt cut cannot reuse an earlier attestation"
+        );
         assert!(dedup.should_record_page(
             true,
             "kalshi",
@@ -3687,5 +3722,42 @@ mod tests {
             "2:single-b".to_owned(),
             bal2,
         ));
+    }
+
+    #[test]
+    fn identical_original_parameter_observations_keep_each_receipt() {
+        let original: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rows/evidence/fixtures/coinbase/account/rest_transaction_summary.json"
+        ))
+        .expect("original fee-tier observation");
+        let body = serde_json::to_vec(&original["payload"]).expect("original native payload");
+        let events = codec::decode_frame(
+            "coinbase",
+            "rest/transaction_summary",
+            "observation-control",
+            1,
+            &body,
+        )
+        .expect("original native parameter decoder");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, view::Event::AgreementTermsObservation { .. }))
+        );
+        let mut dedup = super::SemanticPageDedup::new();
+        for _ in 0..2 {
+            assert!(
+                dedup.should_record_page(
+                    true,
+                    "coinbase",
+                    "rest/transaction_summary",
+                    "observation-control",
+                    1,
+                    "same-native-page".to_owned(),
+                    &body,
+                ),
+                "an unchanged source parameter observation still has its own receipt cut"
+            );
+        }
     }
 }

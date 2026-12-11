@@ -208,7 +208,7 @@ structure ConstructorStorage (program : policy_invariant.InvariantProgram) (maps
   default_value : ∀ (map : Std.Usize) (hi : map.val < maps.maps.val.length) (aggregate : Std.Usize),
     policy_map_program.default_value_claims program (maps.maps.val[map.val]'hi) aggregate
       ⦃ ConstructedGroup witness ⦄
-  global_event : ∀ event, policy_map_program.map_global_event_claims program maps witness event
+  global_event : ∀ event, policy_map_program.map_global_event_claims_with_aggregates program maps witness event
     ⦃ ConstructedGroup witness ⦄
   event_cell : ∀ event map selected, policy_map_program.cell_event_claims program maps witness event map selected
     ⦃ ConstructedGroup witness ⦄

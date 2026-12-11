@@ -146,14 +146,26 @@ impl NativeFacts {
                 let path = parent.join(text(&manifest["entries"][*index], "file"));
                 evidence::read(path.to_str().expect("retained path"));
             }
+            // These original receipts name settled events. The producer now gives each
+            // status a distinct decoder channel; the native request and response stay intact.
+            let channel = if selection["origin"] == "kalshi"
+                && selection["path"] == "/trade-api/v2/events"
+                && selection["channel"] == "rest/events"
+            {
+                for index in &indices {
+                    let query = &manifest["entries"][*index]["params"];
+                    assert_eq!(query["status"], "settled");
+                    assert_eq!(query["with_nested_markets"], "true");
+                }
+                "rest/events_settled"
+            } else {
+                text(selection, "channel")
+            };
             let records = intake::archive::load_capture_entries(
                 &evidence::root().join(manifest_name),
                 text(selection, "origin"),
                 "",
-                &[(
-                    text(selection, "path").to_owned(),
-                    text(selection, "channel").to_owned(),
-                )],
+                &[(text(selection, "path").to_owned(), channel.to_owned())],
                 Some(&indices),
             )
             .expect("original public pages and receipts");

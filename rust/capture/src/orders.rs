@@ -24,25 +24,25 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codec::ibkr::{place_order_from_wire_json, Request as TwsRequest, TwsMessage};
-use codec::order_wire::{decode_order_wire, OrderQtyWire};
+use codec::ibkr::{Request as TwsRequest, TwsMessage, place_order_from_wire_json};
+use codec::order_wire::{OrderQtyWire, decode_order_wire};
 use exact::certificate::Verdict;
-use exact::decimal::{read as read_decimal, Exponents};
+use exact::decimal::{Exponents, read as read_decimal};
 use exact::funding::{
-    binary_order_debit, linear_order_bounds, quote_buy_order_bounds, Funded, LossRoom, OrderSpec,
+    Funded, LossRoom, OrderSpec, binary_order_debit, linear_order_bounds, quote_buy_order_bounds,
 };
 use exact::instant::UtcInstant;
 use exact::name::{Asset, Scoped};
-use exact::num::{Cmp, Sign, Q};
+use exact::num::{Cmp, Q, Sign};
 use exact::opt::Opt;
 use exact::schema::Side;
 use intake::Fold;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tape::clock;
 use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::store::{TapeReader, TapeWriter};
 use tape::submission::{PendingSubmission, Submissions};
-use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
+use view::terms::{TermParameterQuery, endpoint_rule_matches, utc_from_wall_ns};
 use view::{EndpointDecision, OrderEndpointConfig, OrderTransport, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
@@ -278,9 +278,33 @@ pub fn recompute_wire_order_bounds_at(
     body: Option<&Value>,
     at: &UtcInstant,
 ) -> Result<(Q, Q), &'static str> {
+    recompute_wire_order_bounds_query(
+        view,
+        origin,
+        account,
+        method,
+        target,
+        body,
+        TermParameterQuery::Effective(at),
+    )
+}
+
+/// Recompute one order under an explicit source-time query. An undated parameter observation
+/// is usable only at its original receipt cut and original UTC stamp; this does not establish
+/// an effective interval before or after that point. Endpoint rules remain effective-dated.
+pub fn recompute_wire_order_bounds_query(
+    view: Option<&View>,
+    origin: &str,
+    account: &str,
+    method: &str,
+    target: &str,
+    body: Option<&Value>,
+    query: TermParameterQuery<'_>,
+) -> Result<(Q, Q), &'static str> {
     let Some(v) = view else {
         return Err("missing_view_listing_terms");
     };
+    let at = query.at();
     match v.check_order_endpoint(origin, method, target, at) {
         EndpointDecision::AllowedCancel => return Ok((Q::zero(), Q::zero())),
         EndpointDecision::AllowedSubmit => {}
@@ -299,7 +323,8 @@ pub fn recompute_wire_order_bounds_at(
         return Err("missing_order_body");
     };
     let wire = decode_order_wire(origin, raw_body, v)?;
-    let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
+    let terms =
+        v.resolve_venue_terms_query(origin, account, &wire.listing_code, None, &wire.tags, query)?;
     if !terms.admits_sell && matches!(wire.side, Side::Sell) {
         return Err("sell_prohibited_by_contract_terms");
     }
@@ -1216,12 +1241,21 @@ fn handle_order(
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
             if let Ok(wire) = decode_order_wire(origin, raw_body, fold.view()) {
-                if !fold.view().check_shard_funded(
-                    origin,
-                    account,
-                    &wire.listing_code,
-                    &effective_debit,
-                ) {
+                if fold
+                    .view()
+                    .listing_param_scalar(origin, &wire.listing_code, b"exchange_index")
+                    .is_some()
+                    && !matches!(
+                        fold.view().check_shard_funded(
+                            origin,
+                            account,
+                            &asset,
+                            &wire.listing_code,
+                            &effective_debit,
+                        ),
+                        Ok(Funded::Admits { .. })
+                    )
+                {
                     refuse_pre_send(
                         pending,
                         writer,

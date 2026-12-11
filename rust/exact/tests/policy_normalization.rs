@@ -97,3 +97,112 @@ fn products_are_not_replaced_by_affine_assumptions() {
     assert!(coordinates.is_empty());
     assert!(normalize_expression(&product) == product);
 }
+
+mod product_identities {
+    //! Exact absorbing and unit identities on original expressions with unbounded inputs.
+
+    use exact::amount::ScalarExpr;
+    use exact::certificate::Verdict;
+    use exact::num::Q;
+    use exact::opt::Opt;
+    use exact::policy_invariant::{check_implication, ImplicationProof, StateConstraint};
+    use exact::policy_operator::{constant_expression, subtract_expression};
+
+    fn input(name: usize) -> ScalarExpr<usize> {
+        ScalarExpr::Input { name }
+    }
+    fn constant(value: u64) -> ScalarExpr<usize> {
+        constant_expression(&Q::from_u64(value))
+    }
+    fn multiply(a: ScalarExpr<usize>, b: ScalarExpr<usize>) -> ScalarExpr<usize> {
+        ScalarExpr::Mul {
+            a: Box::new(a),
+            b: Box::new(b),
+        }
+    }
+    fn constraint(remainder: ScalarExpr<usize>) -> StateConstraint {
+        StateConstraint {
+            coefficients: Vec::new(),
+            remainder,
+        }
+    }
+    fn established(value: Verdict<()>) -> bool {
+        matches!(value, Verdict::Established { .. })
+    }
+
+    #[test]
+    fn zero_support_weight_does_not_need_an_enclosure_of_an_unused_nonlinear_premise() {
+        let original = constraint(multiply(input(0), input(1)));
+        let target = constraint(constant(1));
+        assert!(established(check_implication(
+            &[],
+            &target,
+            std::slice::from_ref(&original),
+            &[Opt::None, Opt::None],
+            &ImplicationProof::Region {
+                multipliers: vec![Q::zero()]
+            }
+        )));
+        assert!(!established(check_implication(
+            &[],
+            &target,
+            &[original],
+            &[Opt::None, Opt::None],
+            &ImplicationProof::Region {
+                multipliers: vec![Q::one()]
+            }
+        )));
+    }
+
+    #[test]
+    fn absorbing_zero_and_unit_identities_work_on_both_sides_without_capping_inputs() {
+        let expression = multiply(input(0), input(1));
+        let bounds = [Opt::None, Opt::None];
+        let proof = ImplicationProof::Region {
+            multipliers: Vec::new(),
+        };
+        for zero in [
+            multiply(constant(0), expression.clone()),
+            multiply(expression.clone(), constant(0)),
+        ] {
+            assert!(established(check_implication(
+                &[],
+                &constraint(zero),
+                &[],
+                &bounds,
+                &proof
+            )));
+        }
+        for unit in [
+            multiply(constant(1), input(0)),
+            multiply(input(0), constant(1)),
+            multiply(multiply(constant(1), constant(1)), input(0)),
+        ] {
+            assert!(established(check_implication(
+                &[],
+                &constraint(subtract_expression(&unit, &input(0))),
+                &[],
+                &bounds,
+                &proof
+            )));
+            assert!(
+                !established(check_implication(
+                    &[],
+                    &constraint(unit),
+                    &[],
+                    &bounds,
+                    &proof
+                )),
+                "an unbounded source input does not become nonnegative when its factor is one"
+            );
+        }
+        let negative = constraint(multiply(constant_expression(&Q::one().neg()), expression));
+        assert!(!established(check_implication(
+            &[],
+            &negative,
+            &[],
+            &bounds,
+            &proof
+        )));
+    }
+}

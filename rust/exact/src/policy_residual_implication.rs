@@ -8,10 +8,10 @@ use crate::num::Q;
 use crate::opt::Opt;
 use crate::policy_interval::ScalarInterval;
 use crate::policy_invariant::{
-    ImplicationProof, StateConstraint, check_implication, coordinate_bound,
-    implication_residual, intersect_bounds, split_bounds,
+    check_implication, coordinate_bound, implication_residual, intersect_bounds, split_bounds,
+    ImplicationProof, StateConstraint,
 };
-use crate::policy_residual::{PolicyResidual, residual_interval};
+use crate::policy_residual::{residual_interval, PolicyResidual};
 use crate::policy_state::state_form;
 
 /// Subtract source/invariant support duals from the original scalar, preserving all logs.
@@ -90,7 +90,14 @@ pub fn check_residual_implication(
                 }
                 Opt::Some { value } => value,
             };
-            match check_residual_implication(state, target, premises, &lower_bounds, lower, log_terms) {
+            match check_residual_implication(
+                state,
+                target,
+                premises,
+                &lower_bounds,
+                lower,
+                log_terms,
+            ) {
                 Verdict::Established { checked: () } => {}
                 Verdict::Refuted {
                     kind,
@@ -172,5 +179,10 @@ pub fn check_residual_implication(
             };
             check_residual_implication(state, target, premises, &child_bounds, child, log_terms)
         }
+        // Conditional logarithm substitution requires its own residual equivalence proof.
+        // Scalar support certificates already use the complete condition checker above.
+        ImplicationProof::Condition { .. } => Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        },
     }
 }

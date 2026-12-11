@@ -5,12 +5,37 @@ use exact::num::Q;
 use exact::opt::Opt;
 use exact::policy_invariant::{InvariantProgram, InvariantWitness, StateConstraint};
 use exact::policy_map_program::{
-    MapClaimCursor, MapInvariantWitness, MapProgram, check_map_program, map_claim_step,
-    map_program_valid,
+    check_map_program, map_claim_step, map_program_valid, MapClaimCursor, MapInvariantWitness,
+    MapProgram,
 };
 
 use crate::invariant::prove_constraint;
-use crate::qmath::{ProposerError, verdict_to_result};
+use crate::qmath::{verdict_to_result, ProposerError};
+
+fn claim_origin(cursor: &MapClaimCursor) -> String {
+    match cursor {
+        MapClaimCursor::GlobalInitial => "original global initial relation".to_owned(),
+        MapClaimCursor::InitialCell { map, cell } => {
+            format!("original map {map} initial cell {cell}")
+        }
+        MapClaimCursor::InitialAggregate {
+            map,
+            aggregate,
+            default,
+        } => format!("original map {map} aggregate {aggregate} initial default={default}"),
+        MapClaimCursor::GlobalEvent { event } => format!("original global event {event}"),
+        MapClaimCursor::EventCell { event, map, access } => {
+            format!("original event {event} map {map} access {access}")
+        }
+        MapClaimCursor::EventAggregate {
+            event,
+            map,
+            aggregate,
+            frame,
+        } => format!("original event {event} map {map} aggregate {aggregate} frame={frame}"),
+        MapClaimCursor::Complete => "complete original claim stream".to_owned(),
+    }
+}
 
 /// A search hint from the complete original initial relation, including the source's
 /// absent-key value. These intervals constrain no future state until the joint checker
@@ -76,7 +101,6 @@ pub fn prove_map_invariant(
             }
             Opt::Some { value } => value,
         };
-        cursor = step.next;
         if let Opt::Some { value: group } = step.group {
             for (target_index, target) in group.claims.targets.iter().enumerate() {
                 let proof = prove_constraint(
@@ -87,13 +111,15 @@ pub fn prove_map_invariant(
                 )
                 .map_err(|error| {
                     ProposerError::VerificationFailed(format!(
-                        "native map group {group_index} target {target_index}: {error}"
+                        "native map group {group_index} ({}) target {target_index}: {error}",
+                        claim_origin(&cursor),
                     ))
                 })?;
                 witness.global.proofs.push(proof);
             }
             group_index += 1;
         }
+        cursor = step.next;
     }
     verdict_to_result(check_map_program(program, maps, &witness))?;
     Ok(witness)

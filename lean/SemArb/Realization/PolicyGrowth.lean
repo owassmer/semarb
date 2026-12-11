@@ -43,7 +43,8 @@ def ImplicationStorage (state : Slice Std.Usize) (target : policy_invariant.Stat
     (premises : Slice policy_invariant.StateConstraint) (bounds : Slice Bound)
     (proof : policy_invariant.ImplicationProof) : Prop :=
   ∃ B C, SupportResources state premises bounds B C ∧ ConstraintResources target B ∧
-    expressionCost B target.remainder ≤ C ∧ ImplicationProofResources B proof
+    expressionCost B target.remainder ≤ C ∧ ImplicationProofResources B proof ∧
+    ImplicationCapacity state.val.length premises.val.length B C proof
 
 theorem check_implication_stored_spec (state : Slice Std.Usize) (target : policy_invariant.StateConstraint)
     (premises : Slice policy_invariant.StateConstraint) (bounds : Slice Bound)
@@ -51,11 +52,11 @@ theorem check_implication_stored_spec (state : Slice Std.Usize) (target : policy
     (storage : ImplicationStorage state target premises bounds proof) :
     policy_invariant.check_implication state target premises bounds proof
       ⦃ ImplicationResult state target premises bounds ⦄ := by
-  obtain ⟨B, C, support, targetResources, targetCost, proofResources⟩ := storage
+  obtain ⟨B, C, support, targetResources, targetCost, proofResources, capacity⟩ := storage
   exact check_implication_spec state target premises bounds proof B C targetResources
     support.premises_wf targetCost support.premises_cost support.bounds_representation proofResources
     support.state_length support.premise_length support.bounds_length support.coefficient_capacity
-    support.remainder_capacity support.arithmetic support.normalization
+    support.remainder_capacity capacity.1 capacity.2
 
 /-- Intermediate constructor storage is discharged by the source-only wrapper. It concerns
 machine representation, not positivity, soundness, or an assumed successful verdict. -/

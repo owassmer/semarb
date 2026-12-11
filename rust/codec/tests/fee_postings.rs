@@ -485,8 +485,9 @@ fn an_unresolved_exception_cannot_select_a_broad_fee_default() {
 }
 
 #[test]
-fn a_native_series_snapshot_alone_does_not_establish_earlier_fee_parameters() {
+fn native_series_fee_snapshot_is_bound_to_its_original_observed_cut_and_time() {
     use exact::name::{Agreement, Scoped};
+    use view::terms::TermParameterQuery;
     let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../rows/evidence/fixtures/kalshi/catalog/rest_series_list.json"
     ))
@@ -497,68 +498,95 @@ fn a_native_series_snapshot_alone_does_not_establish_earlier_fee_parameters() {
         b"kalshi series",
         first["ticker"].as_str().expect("native ticker").as_bytes(),
     ));
-    let at = codec::num::parse_rfc3339(
+    let metadata_at = codec::num::parse_rfc3339(
         "kalshi",
         first["last_updated_ts"]
             .as_str()
-            .expect("native update clock"),
+            .expect("native metadata clock"),
     )
-    .expect("valid native update clock");
-    let before = codec::num::parse_rfc3339("kalshi", "2026-10-15T00:00:00Z")
-        .expect("earlier control instant");
-    assert!(before.strictly_before(&at));
-    let mut view = View::new();
-    for event in codec::decode_frame(
+    .expect("valid metadata clock");
+    let at = codec::num::parse_rfc3339(
         "kalshi",
-        "rest/series",
-        "",
-        1,
-        &serde_json::to_vec(native).expect("original native payload"),
+        fixture["captured_utc"]
+            .as_str()
+            .expect("original receipt clock"),
     )
-    .expect("native catalog decode")
+    .expect("valid original receipt clock");
+    let wall_ns = 1_796_663_400_341_863_000;
+    assert!(view::terms::utc_from_wall_ns(wall_ns).ticks_ns() == at.ticks_ns());
+    let payload = serde_json::to_vec(native).expect("original native payload");
+    let original_source = codec::accounting::native_document("kalshi", "rest/series", "", &payload)
+        .version()
+        .clone();
+    let mut view = View::new();
+    for event in codec::decode_frame("kalshi", "rest/series", "", 1, &payload)
+        .expect("native catalog decode")
     {
         view.apply(
             1,
             Stamp {
-                wall_ns: 1_796_663_400_341_863_000,
+                wall_ns,
                 monotonic_ns: 1,
             },
             &event,
         );
     }
-    let revision = view
-        .agreement_terms_revision_at(&agreement, &at)
-        .expect("retained native metadata establishes its stated time");
-    assert!(view.has_retained_source(&revision.source));
-    let context = view::terms::build_parameter_context("", &revision.params, &[]);
+    let original = view
+        .agreement_terms_observed_at(&agreement, 1)
+        .expect("original snapshot observation");
+    assert!(original.sources.contains(&original_source));
+    assert!(view.has_retained_source(&original_source));
+    let context = view::terms::build_parameter_context("", original.params, &[]);
     assert_eq!(
         context.get("fee_type").map(String::as_str),
         first["fee_type"].as_str()
     );
+    let query = TermParameterQuery::Observed { at: &at, cut: 1 };
     let (applicable, sources) = view
-        .venue_term_context_at("kalshi", None, &agreement, &at, &[])
-        .expect("the public source selector retains this exact native revision");
+        .venue_term_context_query("kalshi", None, &agreement, query, &[])
+        .expect("exact original observed source context");
     assert_eq!(applicable.get("fee_type"), context.get("fee_type"));
-    assert!(sources.contains(&revision.source));
-    let (earlier, _) = view
-        .venue_term_context_at("kalshi", None, &agreement, &before, &[])
-        .expect("the earlier source context remains available without fabricated fee fields");
-    assert!(!earlier.contains_key("fee_type"));
+    assert!(sources.contains(&original_source));
+    for (at, cut) in [
+        (at.clone(), 2),
+        (view::terms::utc_from_wall_ns(wall_ns - 1), 1),
+        (view::terms::utc_from_wall_ns(wall_ns + 1), 1),
+    ] {
+        let (uncovered, _) = view
+            .venue_term_context_query(
+                "kalshi",
+                None,
+                &agreement,
+                TermParameterQuery::Observed { at: &at, cut },
+                &[],
+            )
+            .expect("uncovered context");
+        assert!(
+            !uncovered.contains_key("fee_type"),
+            "no observation from another cut or time"
+        );
+    }
+    for at in [
+        &metadata_at,
+        &at,
+        &view::terms::utc_from_wall_ns(wall_ns + 1),
+    ] {
+        assert!(view.agreement_terms_revision_at(&agreement, at).is_none());
+        assert!(
+            view.agreement_terms_at(&agreement, at).is_none(),
+            "metadata does not establish a fee-effective interval"
+        );
+    }
     assert!(matches!(
-        view.venue_term_context_at(
+        view.venue_term_context_query(
             "kalshi",
             None,
             &agreement,
-            &at,
-            &[("fee_type".to_owned(), "unrelated-fee-program".to_owned())],
+            query,
+            &[("fee_type".to_owned(), "unrelated-fee-program".to_owned())]
         ),
         Err("conflicting_native_term_context")
     ));
-    assert!(
-        view.agreement_term_parameters_at(&agreement, &before)
-            .is_none(),
-        "a later snapshot without a complete change inventory cannot establish prior fees"
-    );
 }
 
 #[test]

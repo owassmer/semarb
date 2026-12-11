@@ -171,8 +171,35 @@ impl SourceProgram {
         }
     }
 
-    pub fn lookup(&mut self, event: &mut EventBuilder, map: usize, key: Vec<Expr>) -> usize {
+    pub fn lookup(&mut self, event: &mut EventBuilder, map: usize, mut key: Vec<Expr>) -> usize {
         let access = event.maps[map].len();
+        let lookups = event
+            .maps
+            .iter()
+            .flat_map(|accesses| accesses.iter())
+            .flat_map(|access| access.values.iter().copied())
+            .collect::<Vec<_>>();
+        for (part, original) in key.iter_mut().enumerate() {
+            if lookups.iter().any(|coordinate| {
+                !exact::policy_expression::expression_is_constant(original, *coordinate)
+            }) {
+                // Simultaneous map semantics keep lookup storage distinct from its keys.
+                // A native foreign key is an event input tied by both equalities to that
+                // same original lookup, not a separately chosen or prefiltered address.
+                let coordinate = self.coordinate(
+                    json!({"kind":"native_event_key",
+                    "native_event":event.occurrence,"map":map,"access":access,"component":part,
+                    "source_expression":scalar_expression_json(original)}),
+                    Opt::None,
+                );
+                let difference = subtract_expression(&input(coordinate), original);
+                event.constraints.push(difference.clone());
+                event.constraints.push(Expr::Neg {
+                    a: Box::new(difference),
+                });
+                *original = input(coordinate);
+            }
+        }
         let count = self.maps[map].declaration.schema.values.len();
         let values = (0..count)
             .map(|part| {
@@ -364,5 +391,99 @@ impl EventBuilder {
 
     pub fn require_cash(&mut self, coordinate: usize, required: Expr) {
         self.maintenance.insert(coordinate, required);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Values(Vec<Q>);
+    impl exact::amount::Inputs<usize> for Values {
+        fn value(&self, coordinate: &usize) -> Q {
+            self.0[*coordinate].clone()
+        }
+    }
+
+    #[test]
+    fn dependent_native_key_keeps_exact_original_lookup_binding() {
+        let mut source = SourceProgram::new();
+        let cash = source.state(json!({"kind":"cash"}), Opt::Some { value: Q::one() });
+        source.wealth = input(cash);
+        let catalog = source.map(
+            json!({"kind":"original_routes"}),
+            &["route"],
+            &["claim"],
+            vec![MapCell {
+                key: vec![Q::one()],
+                values: vec![constant_expression(&Q::from_u64(7))],
+            }],
+            vec![Q::zero()],
+            json!([]),
+        );
+        let positions = source.map(
+            json!({"kind":"original_positions"}),
+            &["claim"],
+            &["quantity"],
+            Vec::new(),
+            vec![Q::zero()],
+            json!([]),
+        );
+        let route = source.coordinate(json!({"kind":"native_route"}), Opt::None);
+        let mut event = source.event(
+            json!({"kind":"native_execution"}),
+            constant_expression(&Q::one()),
+            Vec::new(),
+        );
+        let from = source.lookup(&mut event, catalog, vec![input(route)]);
+        let original = event.value(catalog, from, 0);
+        let to = source.lookup(&mut event, positions, vec![original.clone()]);
+        let Expr::Input { name: key } = event.maps[positions][to].key[0] else {
+            panic!("independent exact key");
+        };
+        let Expr::Input { name: value } = original else {
+            panic!("source lookup value");
+        };
+        assert_ne!(key, value);
+        assert!(
+            !source.state.contains(&key),
+            "future native key is not controller information"
+        );
+        let mut observations = vec![Q::zero(); source.dimension];
+        observations[value] = Q::from_u64(7);
+        observations[key] = Q::from_u64(7);
+        assert!(
+            event
+                .constraints
+                .iter()
+                .all(|condition| !condition.eval(&Values(observations.clone())).is_negative())
+        );
+        observations[key] = Q::from_u64(8);
+        assert!(
+            event
+                .constraints
+                .iter()
+                .any(|condition| condition.eval(&Values(observations.clone())).is_negative()),
+            "changing only the native foreign key violates its retained original relation"
+        );
+        source.finish(event);
+        let (program, maps, _) = source.lower().expect("same native source relation");
+        let witness = exact::policy_map_program::MapInvariantWitness {
+            global: exact::policy_invariant::InvariantWitness {
+                invariants: Vec::new(),
+                positive_wealth_floor: Q::one(),
+                proofs: Vec::new(),
+            },
+            predicates: vec![Vec::new(); maps.maps.len()],
+        };
+        assert!(exact::policy_map_program::map_program_valid(
+            &program, &maps, &witness
+        ));
+        let mut wrong = maps.clone();
+        wrong.events[0].accesses[positions][to].key[0] = input(value);
+        assert!(
+            !exact::policy_map_program::map_program_valid(&program, &wrong, &witness),
+            "direct lookup-as-key remains rejected by the unchanged pure kernel"
+        );
     }
 }

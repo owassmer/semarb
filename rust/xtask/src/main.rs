@@ -749,6 +749,8 @@ fn extract_crate_to(
         .arg("-backend")
         .arg("lean")
         .arg("-split-files")
+        // Bound peak extraction memory when the independent translation jobs are large.
+        .arg("-sequential")
         .arg("-abort-on-error")
         .arg("-warnings-as-errors")
         .arg("-dest")

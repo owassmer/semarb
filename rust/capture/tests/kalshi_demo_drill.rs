@@ -2,8 +2,8 @@
 //! 1. Offline deterministic replay of the reviewer's 20 real Kalshi demo exchanges
 //!    (`20261210-kalshi-demo-order-drill/exchanges.jsonl` in the private evidence store, read
 //!    through `evidence`), proving
-//!    exact decoding, pre-send refusal of legacy `410` v1 endpoints and unfunded shards, V2
-//!    recorded create/cancel transport, exact fee equality (`$0.002100`), and exact
+//!    exact decoding, refusal of legacy `410` v1 endpoints and exact zero-component funding, V2
+//!    recorded create/cancel transport, independent issuer-acknowledgement fee equality (`$0.002100`), and exact
 //!    `$0.000000` balance tie-out (`$100.0000 -> $99.9679`).
 //!    A successful cancellation closes the reported remaining quantity, but these captures do
 //!    not establish complete amendment/execution lineage or a complete posting closure. Cash
@@ -16,26 +16,26 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use capture::orders::recompute_wire_order_bounds_at;
-use capture::{run, CaptureConfig, StopSignal};
+use capture::{CaptureConfig, StopSignal, run};
 use codec::num::parse_rfc3339;
-use exact::decimal::{read as read_decimal, Exponents};
-use exact::fees::{eval_accumulator_order_fees, FillTerm};
+use exact::decimal::{Exponents, read as read_decimal};
+use exact::fees::{FillTerm, eval_accumulator_order_fees};
 use exact::instant::UtcInstant;
 use exact::name::{Asset, Scoped};
-use exact::num::{Cmp, Mag, PosMag, Sign, Q};
+use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use exact::opt::Opt;
 use intake::Fold;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tape::clock;
 use tape::record::{Direction, Record};
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
-use tape::submission::{Submitter, SOCKET_NAME};
+use tape::submission::{SOCKET_NAME, Submitter};
 use view::{DispatchOutcome, EndpointDecision, Event, Stamp, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
@@ -359,14 +359,15 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             )
             .expect("unmatched cancel record"),
         );
-        assert!(view
-            .order_cancellation_obligations(
+        assert!(
+            view.order_cancellation_obligations(
                 "kalshi",
                 account,
                 &usd(),
                 "unmatched-cancellation-control"
             )
-            .contains(&view::state::OrderCancellationObligation::OrderIdentityUnbound));
+            .contains(&view::state::OrderCancellationObligation::OrderIdentityUnbound)
+        );
         assert_recorded_cancellation_needs_closure(&view, account, client, &cancel);
     }
 
@@ -406,19 +407,22 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             side: exact::schema::Side::Buy,
             context: Vec::new(),
             limit: Q::zero(),
-            size: view::OrderSize::for_listing(parse_q("0.50"),
-                &exact::name::Agreement::of(Scoped::of(b"kalshi market", b""))),
+            size: view::OrderSize::for_listing(
+                parse_q("0.50"),
+                &exact::name::Agreement::of(Scoped::of(b"kalshi market", b"")),
+            ),
             filled: None,
             terminal: true,
             status: "canceled".to_owned(),
         },
     );
-    assert!(view
-        .account("kalshi", account, &usd())
-        .expect("account")
-        .orders[order_id]
-        .filled
-        .is_none());
+    assert!(
+        view.account("kalshi", account, &usd())
+            .expect("account")
+            .orders[order_id]
+            .filled
+            .is_none()
+    );
     for event in codec::kalshi::decode(
         "rest/order",
         account,
@@ -438,30 +442,395 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             &event,
         );
     }
-    assert!(view
-        .order_cancellation_obligations("kalshi", account, &usd(), order_id)
-        .contains(&view::state::OrderCancellationObligation::RetainedCancellationSourceMissing));
+    assert!(
+        view.order_cancellation_obligations("kalshi", account, &usd(), order_id)
+            .contains(&view::state::OrderCancellationObligation::RetainedCancellationSourceMissing)
+    );
     let mut missing_time = original_cancel.clone();
     missing_time
         .as_object_mut()
         .expect("object")
         .remove("ts_ms");
-    assert!(codec::kalshi::decode(
-        "rest/order",
-        account,
-        0,
-        &serde_json::to_vec(&missing_time).expect("missing time")
-    )
-    .is_err());
+    assert!(
+        codec::kalshi::decode(
+            "rest/order",
+            account,
+            0,
+            &serde_json::to_vec(&missing_time).expect("missing time")
+        )
+        .is_err()
+    );
     let mut rejected = original_cancel;
     rejected["error"] = json!({"code":"request_timeout"});
-    assert!(codec::kalshi::decode(
+    assert!(
+        codec::kalshi::decode(
+            "rest/order",
+            account,
+            0,
+            &serde_json::to_vec(&rejected).expect("error reply")
+        )
+        .is_err()
+    );
+}
+
+fn demo_stamp(entry: &Value, cut: u64) -> Stamp {
+    let wall_ns = if let Some(value) = entry["utc_ns"].as_u64() {
+        value
+    } else {
+        let at = utc(entry["utc"].as_str().expect("original demo receipt UTC"));
+        match at.ticks_ns() {
+            exact::num::Int::Of {
+                sign: Sign::Pos,
+                mag,
+            } => match mag.as_mag() {
+                Mag::Small { value } => *value,
+                Mag::Wide { .. } => panic!("original demo clock exceeds tape domain"),
+            },
+            exact::num::Int::Zero
+            | exact::num::Int::Of {
+                sign: Sign::Neg, ..
+            } => {
+                panic!("positive original demo clock")
+            }
+        }
+    };
+    Stamp {
+        wall_ns,
+        monotonic_ns: cut,
+    }
+}
+
+fn demo_view() -> View {
+    let directory = repo_root().join("rows/sources");
+    let bundle =
+        codec::provenance::load_source_bundle(&directory).expect("original governing sources");
+    let mut view = View::new();
+    for event in bundle
+        .declarations
+        .iter()
+        .chain(codec::accounting::archived_documents(&directory, &bundle.declarations).iter())
+    {
+        view.apply(
+            0,
+            Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            event,
+        );
+    }
+    view
+}
+
+fn apply_demo_events(view: &mut View, cut: &mut u64, receipt: &Value, events: Vec<Event>) {
+    let stamp = demo_stamp(receipt, *cut);
+    for event in events {
+        view.apply(*cut, stamp, &event);
+    }
+    *cut += 1;
+}
+
+fn apply_demo_response(
+    view: &mut View,
+    cut: &mut u64,
+    receipt: &Value,
+    channel: &str,
+    account: &str,
+) {
+    let body = serde_json::to_vec(&receipt["response_body"]).expect("original response body");
+    let events = codec::decode_frame("kalshi", channel, account, 1, &body)
+        .expect("original native response");
+    apply_demo_events(view, cut, receipt, events);
+}
+
+fn assert_original_demo_components(view: &View, account: &str, receipt: &Value) {
+    let ledger = view
+        .account("kalshi", account, &usd())
+        .expect("original USD ledger");
+    assert!(
+        ledger.conflicts.is_empty(),
+        "original account conflicts: {:?}",
+        ledger.conflicts
+    );
+    let components = view
+        .account_balance_components("kalshi", account, &usd())
+        .expect("complete source-bound breakdown at its actual aggregate observation");
+    let rows = receipt["response_body"]["balance_breakdown"]
+        .as_array()
+        .expect("native breakdown");
+    assert_eq!(components.len(), rows.len());
+    let expected_source = codec::accounting::native_document(
+        "kalshi",
+        "rest/balance",
+        account,
+        &serde_json::to_vec(&receipt["response_body"]).expect("original balance bytes"),
+    )
+    .version()
+    .clone();
+    for row in rows {
+        let index = row["exchange_index"]
+            .as_u64()
+            .expect("native exchange identity");
+        let record = components
+            .iter()
+            .find(|record| record.component.exchange.id().code() == index.to_string().as_bytes())
+            .expect("every original exchange component retained");
+        assert_eq!(
+            record.cut,
+            ledger.attested_cut.expect("original aggregate cut")
+        );
+        assert!(Some(record.stamp) == ledger.attested_stamp);
+        assert!(
+            record.component.amount
+                == codec::num::parse_q_value("kalshi", "rest/balance", "balance", &row["balance"])
+                    .expect("native exact amount")
+        );
+        assert!(
+            ledger.occurrence_sources[&record.component.occurrence_id]
+                .iter()
+                .any(|source| source.record_id == record.component.record_id
+                    && source.source == expected_source)
+        );
+    }
+}
+
+fn original_ioc_assessment(
+    request: &Value,
+    acknowledgement: &Value,
+    fill: &Value,
+    fee: &Q,
+) -> bool {
+    let count = parse_q(
+        acknowledgement["fill_count"]
+            .as_str()
+            .expect("native filled count"),
+    );
+    let average_fee = parse_q(
+        acknowledgement["average_fee_paid"]
+            .as_str()
+            .expect("native average fee"),
+    );
+    let average_price = parse_q(
+        acknowledgement["average_fill_price"]
+            .as_str()
+            .expect("native average price"),
+    );
+    request["time_in_force"] == "immediate_or_cancel"
+        && request["side"] == "bid"
+        && fill["outcome_side"] == "yes"
+        && request["client_order_id"] == acknowledgement["client_order_id"]
+        && acknowledgement["order_id"] == fill["order_id"]
+        && request["ticker"] == fill["ticker"]
+        && count == Q::one()
+        && count
+            == parse_q(
+                fill["count_fp"]
+                    .as_str()
+                    .expect("native execution quantity"),
+            )
+        && parse_q(
+            acknowledgement["remaining_count"]
+                .as_str()
+                .expect("native remaining count"),
+        )
+        .is_zero()
+        && average_price
+            == parse_q(
+                fill["yes_price_dollars"]
+                    .as_str()
+                    .expect("native fill price"),
+            )
+        && average_fee.mul(&count) == *fee
+}
+
+fn assert_original_ioc_accounting(
+    view: &View,
+    account: &str,
+    request: &Value,
+    acknowledgement: &Value,
+    fills: &Value,
+    expected_fee: &Q,
+) -> Q {
+    let mut matching = fills["fills"]
+        .as_array()
+        .expect("original execution page")
+        .iter()
+        .filter(|fill| fill["order_id"] == acknowledgement["order_id"]);
+    let fill = matching.next().expect("original IOC execution");
+    assert!(
+        matching.next().is_none(),
+        "the complete one-contract IOC has one original execution"
+    );
+    let fee = parse_q(fill["fee_cost"].as_str().expect("original fee posting"));
+    assert!(&fee == expected_fee);
+    assert!(original_ioc_assessment(
+        request,
+        acknowledgement,
+        fill,
+        &fee
+    ));
+    assert!(!original_ioc_assessment(
+        request,
+        acknowledgement,
+        fill,
+        &fee.add(&parse_q("0.0001"))
+    ));
+    let mut wrong_order = fill.clone();
+    wrong_order["order_id"] = json!("adverse-unrelated-order");
+    assert!(!original_ioc_assessment(
+        request,
+        acknowledgement,
+        &wrong_order,
+        &fee
+    ));
+    let mut partial = acknowledgement.clone();
+    partial["fill_count"] = json!("2.00");
+    assert!(!original_ioc_assessment(request, &partial, fill, &fee));
+    for (channel, body) in [("rest/order", acknowledgement), ("rest/fills", fills)] {
+        let source = codec::accounting::native_document(
+            "kalshi",
+            channel,
+            account,
+            &serde_json::to_vec(body).expect("original independent response"),
+        )
+        .version()
+        .clone();
+        assert!(view.has_retained_source(&source));
+    }
+    let ledger = view
+        .account("kalshi", account, &usd())
+        .expect("native USD ledger");
+    let id = fill["fill_id"]
+        .as_str()
+        .expect("original occurrence identity");
+    assert!(ledger.postings[&format!("fill_f:{id}")].amount == fee.neg());
+    let principal = parse_q(fill["count_fp"].as_str().expect("quantity")).mul(&parse_q(
+        fill["yes_price_dollars"]
+            .as_str()
+            .expect("original YES price"),
+    ));
+    assert!(ledger.postings[&format!("fill_p:{id}")].amount == principal.neg());
+    principal.add(&fee)
+}
+
+#[test]
+fn original_partial_order_resolves_its_contract_unit_without_relabeling_an_asset() {
+    let raw = String::from_utf8(evidence::read(
+        "20261210-kalshi-demo-order-drill/exchanges.jsonl",
+    ))
+    .expect("original reviewer exchanges");
+    let exchanges: Vec<Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("original exchange"))
+        .collect();
+    let account = "kalshi-demo";
+    let order_id = exchanges[3]["response_body"]["order_id"]
+        .as_str()
+        .expect("native order");
+    let mut view = View::new();
+    let mut cut = 1;
+    apply_demo_response(&mut view, &mut cut, &exchanges[3], "rest/order", account);
+    let first = &view
+        .account("kalshi", account, &usd())
+        .expect("original account")
+        .orders[order_id];
+    assert!(first.listing.id().code().is_empty());
+    let original_bound_cut = first
+        .stated_filled_lower_bound
+        .as_ref()
+        .expect("original count")
+        .1;
+    apply_demo_response(&mut view, &mut cut, &exchanges[4], "rest/order", account);
+    let ledger = view
+        .account("kalshi", account, &usd())
+        .expect("same native account");
+    assert!(ledger.conflicts.is_empty());
+    let bound = &ledger.orders[order_id];
+    assert!(!bound.listing.id().code().is_empty());
+    let contract = view::OrderSize::for_listing(Q::zero(), &bound.listing).unit;
+    assert!(
+        bound.size.unit == contract
+            && bound.filled.as_ref().expect("native count").unit == contract
+    );
+    let (minimum, original_cut) = bound
+        .stated_filled_lower_bound
+        .as_ref()
+        .expect("original lower bound");
+    assert!(minimum.unit == contract && minimum.amount.is_zero());
+    assert_eq!(*original_cut, original_bound_cut);
+    // Re-delivery in the other direction keeps the same established instrument and quantity.
+    apply_demo_response(&mut view, &mut cut, &exchanges[3], "rest/order", account);
+    let ledger = view
+        .account("kalshi", account, &usd())
+        .expect("same native account");
+    assert!(ledger.conflicts.is_empty());
+    assert!(
+        ledger.orders[order_id]
+            .filled
+            .as_ref()
+            .expect("native count")
+            .unit
+            == contract
+    );
+
+    let original = codec::decode_frame(
+        "kalshi",
         "rest/order",
         account,
-        0,
-        &serde_json::to_vec(&rejected).expect("error reply")
+        1,
+        &serde_json::to_vec(&exchanges[4]["response_body"]).expect("original GET bytes"),
     )
-    .is_err());
+    .expect("original GET response")
+    .into_iter()
+    .find(|event| matches!(event, Event::OrderState { .. }))
+    .expect("original explicit listing state");
+    let mut wrong_unit = original.clone();
+    if let Event::OrderState {
+        filled: Some(filled),
+        ..
+    } = &mut wrong_unit
+    {
+        filled.unit = view::OrderSize::in_asset(filled.amount.clone(), usd()).unit;
+    } else {
+        panic!("original native filled quantity");
+    }
+    let mut changed = view.clone();
+    changed.apply(cut, demo_stamp(&exchanges[4], cut), &wrong_unit);
+    assert!(
+        changed
+            .account("kalshi", account, &usd())
+            .expect("account")
+            .conflicts
+            .iter()
+            .any(|reason| reason == "conflicting native executed quantity unit")
+    );
+
+    let mut wrong_listing = original;
+    if let Event::OrderState {
+        listing,
+        size,
+        filled,
+        ..
+    } = &mut wrong_listing
+    {
+        *listing = exact::name::Agreement::of(Scoped::of(
+            b"kalshi market",
+            b"constructed-different-contract",
+        ));
+        size.unit = view::OrderSize::for_listing(Q::zero(), listing).unit;
+        filled.as_mut().expect("native count").unit = size.unit.clone();
+    }
+    let mut changed = view.clone();
+    changed.apply(cut, demo_stamp(&exchanges[4], cut), &wrong_listing);
+    assert!(
+        changed
+            .account("kalshi", account, &usd())
+            .expect("account")
+            .conflicts
+            .iter()
+            .any(|reason| reason == "conflicting native order listing")
+    );
 }
 
 #[test]
@@ -469,322 +838,192 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     let raw = String::from_utf8(evidence::read(
         "20261210-kalshi-demo-order-drill/exchanges.jsonl",
     ))
-    .expect("reviewer kalshi demo exchanges.jsonl is UTF-8");
+    .expect("original reviewer exchanges");
     let exchanges: Vec<Value> = raw
         .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("parse exchange json"))
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("original exchange"))
         .collect();
-    assert_eq!(
-        exchanges.len(),
-        20,
-        "expected all 20 captured demo exchanges"
-    );
-
-    let mut view = View::new();
-    let sources_dir = repo_root().join("rows/sources");
-    for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
-        view.apply(
-            0,
-            Stamp {
-                wall_ns: 0,
-                monotonic_ns: 0,
-            },
-            &ev,
-        );
-    }
-    let mut cut: u64 = 1;
-    let mut apply = |v: &mut View, evs: Vec<Event>| {
-        for ev in evs {
-            let st = Stamp {
-                wall_ns: 1_796_885_212_000_000_000 + cut * 1_000_000,
-                monotonic_ns: cut * 1_000_000,
-            };
-            v.apply(cut, st, &ev);
-            cut += 1;
-        }
-    };
+    assert_eq!(exchanges.len(), 20);
     let account = "kalshi-demo";
-
-    // #01: Balance $100.0000 + shard breakdown (shard 0 = $100.0000, shards 1..4 = $0.0000)
-    let bal_01 = serde_json::to_vec(&exchanges[0]["response_body"]).expect("bal1");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/balance", account, 1, &bal_01).expect("decode #01 balance"),
-    );
-    assert!(
-        view.agreement_param_scalar("kalshi shard", "kalshi-demo:0", b"shard_balance")
-            == Some(parse_q("100.0000"))
-    );
-    assert!(
-        view.agreement_param_scalar("kalshi shard", "kalshi-demo:2", b"shard_balance")
-            == Some(parse_q("0.0000"))
-    );
-
-    // #02: Markets (KXUSDZAR15M-26DEC100200-30, exchange_index=0) + parent series/event link
-    let mkt_02 = serde_json::to_vec(&exchanges[1]["response_body"]).expect("mkt2");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/markets", "", 1, &mkt_02).expect("decode #02 markets"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/series",
-            "",
-            1,
-            br#"{"series":{"ticker":"KXUSDZAR15M","fee_type":"quadratic","fee_multiplier":1}}"#,
-        )
-        .expect("series"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/events",
-            "",
-            1,
-            br#"{"events":[{"event_ticker":"KXUSDZAR15M-26DEC100200","series_ticker":"KXUSDZAR15M"}]}"#,
-        )
-        .expect("event"),
-    );
-
-    // #03: Legacy v1 `POST /trade-api/v2/portfolio/orders` (410 Gone on demo) MUST be refused
-    // locally by our own gate BEFORE hitting the wire!
-    let at_03 = utc(exchanges[2]["utc"].as_str().expect("utc"));
+    let mut view = demo_view();
+    let mut cut = 1;
+    apply_demo_response(&mut view, &mut cut, &exchanges[0], "rest/balance", account);
+    assert_original_demo_components(&view, account, &exchanges[0]);
+    apply_demo_response(&mut view, &mut cut, &exchanges[1], "rest/markets", "");
+    let at_03 = utc(exchanges[2]["utc"]
+        .as_str()
+        .expect("original legacy request time"));
     assert_eq!(exchanges[2]["status"], 410);
     assert!(matches!(
         recompute_wire_order_bounds_at(
             Some(&view),
             "kalshi",
             account,
-            exchanges[2]["method"].as_str().expect("m"),
-            exchanges[2]["target"].as_str().expect("t"),
+            exchanges[2]["method"].as_str().expect("method"),
+            exchanges[2]["target"].as_str().expect("target"),
             Some(&exchanges[2]["request_body"]),
-            &at_03,
+            &at_03
         ),
         Err("endpoint_not_allowlisted")
     ));
-
-    // #04: Live V2 `POST /trade-api/v2/portfolio/events/orders` (resting post-only bid 1 @ $0.01)
-    let at_04 = utc(exchanges[3]["utc"].as_str().expect("utc"));
-    let (b04, _) = recompute_wire_order_bounds_at(
-        Some(&view),
-        "kalshi",
-        account,
-        exchanges[3]["method"].as_str().expect("m"),
-        exchanges[3]["target"].as_str().expect("t"),
-        Some(&exchanges[3]["request_body"]),
-        &at_04,
-    )
-    .expect("#04 V2 resting bid must pass live gate");
-    assert!(
-        !matches!(b04.compare(&parse_q("0.0100")), Cmp::Less),
-        "bound must cover $0.01 bid"
+    let at_04 = utc(exchanges[3]["utc"].as_str().expect("original order time"));
+    assert_eq!(
+        view.check_order_endpoint(
+            "kalshi",
+            "POST",
+            exchanges[3]["target"].as_str().expect("target"),
+            &at_04
+        ),
+        EndpointDecision::AllowedSubmit
     );
-    let cid_04 = exchanges[3]["request_body"]["client_order_id"]
+    assert!(
+        recompute_wire_order_bounds_at(
+            Some(&view),
+            "kalshi",
+            account,
+            "POST",
+            exchanges[3]["target"].as_str().expect("target"),
+            Some(&exchanges[3]["request_body"]),
+            &at_04
+        )
+        .is_err(),
+        "the original capture lacks a source-supported prospective fee interval"
+    );
+    let cid = exchanges[3]["request_body"]["client_order_id"]
         .as_str()
-        .expect("cid")
+        .expect("native client order")
         .to_owned();
-    apply(
+    // This reviewer transcript did not record a custodian bound. The held reserve is an explicit
+    // cancellation-state control, not a claimed original admission or an invented fee formula.
+    apply_demo_events(
         &mut view,
+        &mut cut,
+        &exchanges[3],
         vec![
             Event::OrderSubmitted {
-                client_order_id: cid_04.clone(),
+                client_order_id: cid.clone(),
                 origin: "kalshi".to_owned(),
                 account: account.to_owned(),
                 asset: usd(),
-                worst_debit: b04.clone(),
-                worst_loss: b04,
+                worst_debit: Q::one(),
+                worst_loss: Q::one(),
             },
             Event::OrderDispatched {
-                client_order_id: cid_04.clone(),
+                client_order_id: cid.clone(),
                 origin: "kalshi".to_owned(),
                 account: account.to_owned(),
                 outcome: DispatchOutcome::Accepted,
             },
         ],
     );
-    let rsp_04 = serde_json::to_vec(&exchanges[3]["response_body"]).expect("rsp4");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_04).expect("decode #04 V2 create ack"),
-    );
+    apply_demo_response(&mut view, &mut cut, &exchanges[3], "rest/order", account);
     assert_eq!(
-        view.exchange_order_id_for("kalshi", account, &cid_04)
+        view.exchange_order_id_for("kalshi", account, &cid)
             .as_deref(),
-        Some("01a25eb4-bd68-7eef-97cf-de7215aba516")
+        exchanges[3]["response_body"]["order_id"].as_str()
     );
+    apply_demo_response(&mut view, &mut cut, &exchanges[4], "rest/order", account);
     assert_eq!(view.open_reserves().len(), 1);
-
-    // #05: `GET /trade-api/v2/portfolio/orders/{id}` confirms resting status
-    let rsp_05 = serde_json::to_vec(&exchanges[4]["response_body"]).expect("rsp5");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_05).expect("decode #05 get order"),
-    );
-    assert_eq!(view.open_reserves().len(), 1);
-
-    // #07: Live V2 `DELETE /trade-api/v2/portfolio/events/orders/{id}?market_ticker=...`
-    let at_07 = utc(exchanges[6]["utc"].as_str().expect("utc"));
-    let target_07 = exchanges[6]["target"].as_str().expect("t7");
+    let cancel_at = utc(exchanges[6]["utc"]
+        .as_str()
+        .expect("original cancellation time"));
     assert_eq!(
-        view.check_order_endpoint("kalshi", "DELETE", target_07, &at_07),
+        view.check_order_endpoint(
+            "kalshi",
+            "DELETE",
+            exchanges[6]["target"].as_str().expect("target"),
+            &cancel_at
+        ),
         EndpointDecision::AllowedCancel
     );
-    let path_07 = match target_07.split_once('?') {
-        Some((p, _)) => p,
-        None => target_07,
-    };
-    let cancel_oid = path_07.rsplit('/').next().expect("oid");
-    assert!(view
-        .derived_post_cancel_encumbrance("kalshi", account, &usd(), cancel_oid)
-        .is_some_and(|enc| enc.is_zero()));
-    let rsp_07 = serde_json::to_vec(&exchanges[6]["response_body"]).expect("rsp7");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_07).expect("decode #07 V2 cancel ack"),
-    );
-    assert_eq!(
-        view.open_reserves().len(),
-        1,
-        "cancel quantity alone does not establish lifetime executions or complete postings"
-    );
+    apply_demo_response(&mut view, &mut cut, &exchanges[6], "rest/order", account);
+    assert_eq!(view.open_reserves().len(), 1);
     assert_recorded_cancellation_needs_closure(
         &view,
         account,
-        &cid_04,
+        &cid,
         &exchanges[6]["response_body"],
     );
-
-    // #09, #10, #15, #11, #12, #13: Real filled IOC order on KXTEMPNYCHS-26DEC1002-T38.99
-    let ser_09 = serde_json::to_vec(&exchanges[8]["response_body"]).expect("ser9");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/series", "", 1, &ser_09).expect("decode #09 series"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/events",
-            "",
-            1,
-            br#"{"events":[{"event_ticker":"KXTEMPNYCHS-26DEC1002","series_ticker":"KXTEMPNYCHS"}]}"#,
-        )
-        .expect("ev"),
-    );
-    let mkt_15 = serde_json::to_vec(&exchanges[14]["response_body"]).expect("mkt15");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/markets", "", 1, &mkt_15).expect("decode #15 market"),
-    );
-    let ob_10 = serde_json::to_vec(&exchanges[9]["response_body"]).expect("ob10");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/orderbook:KXTEMPNYCHS-26DEC1002-T38.99", "", 1, &ob_10)
-            .expect("decode #10 rest orderbook"),
-    );
-
-    let at_11 = utc(exchanges[10]["utc"].as_str().expect("utc"));
-    let (b11, _) = recompute_wire_order_bounds_at(
-        Some(&view),
-        "kalshi",
+    for (index, channel, owner) in [
+        (8, "rest/series", ""),
+        (9, "rest/orderbook:KXTEMPNYCHS-26DEC1002-T38.99", ""),
+        (10, "rest/order", account),
+        (11, "rest/balance", account),
+        (12, "rest/fills", account),
+        (14, "rest/markets", ""),
+        (17, "rest/markets", ""),
+    ] {
+        apply_demo_response(&mut view, &mut cut, &exchanges[index], channel, owner);
+    }
+    let cash_moved = assert_original_ioc_accounting(
+        &view,
         account,
-        exchanges[10]["method"].as_str().expect("m"),
-        exchanges[10]["target"].as_str().expect("t"),
-        Some(&exchanges[10]["request_body"]),
-        &at_11,
-    )
-    .expect("#11 V2 IOC order must pass live gate");
-    assert!(view.check_shard_funded("kalshi", account, "KXTEMPNYCHS-26DEC1002-T38.99", &b11));
-    let rsp_11 = serde_json::to_vec(&exchanges[10]["response_body"]).expect("rsp11");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/order", account, 0, &rsp_11).expect("decode #11 V2 IOC ack"),
+        &exchanges[10]["request_body"],
+        &exchanges[10]["response_body"],
+        &exchanges[12]["response_body"],
+        &parse_q("0.002100"),
     );
-    let fills_13 = serde_json::to_vec(&exchanges[12]["response_body"]).expect("fills13");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/fills", account, 0, &fills_13).expect("decode #13 fills"),
-    );
-    let bal_12 = serde_json::to_vec(&exchanges[11]["response_body"]).expect("bal12");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/balance", account, 0, &bal_12).expect("decode #12 balance"),
-    );
-
-    // Exact fee equality & exact balance tie-out on the real Kalshi demo fill:
-    let terms_11 = view
-        .resolve_venue_terms(
-            "kalshi",
-            account,
-            "KXTEMPNYCHS-26DEC1002-T38.99",
-            None,
-            &[("order_entry".to_owned(), "api".to_owned())],
-            &at_11,
-        )
-        .expect("resolve demo market terms");
-    let (tr_mode, tr_q) = terms_11.taker_trade_rounding.expect("trade_rounding");
-    let Opt::Some { value: fees } = eval_accumulator_order_fees(
-        &terms_11.taker_rate,
-        tr_mode,
-        &tr_q,
-        &terms_11.balance_grid,
-        &[FillTerm {
-            qty: parse_q("1.00"),
-            yes_price: parse_q("0.0300"),
-            outlay_price: parse_q("0.0300"),
-        }],
-        &terms_11.full_payout,
-    ) else {
-        panic!("eval_accumulator_order_fees failed");
-    };
-    let posted_fee = parse_q(
-        exchanges[12]["response_body"]["fills"][0]["fee_cost"]
+    let before = parse_q(
+        exchanges[0]["response_body"]["balance_dollars"]
             .as_str()
-            .expect("fee_cost"),
+            .expect("native opening observation"),
     );
-    assert!(
-        fees[0] == posted_fee && posted_fee == parse_q("0.002100"),
-        "expected exact $0.002100 fee equality, got {} vs {}",
-        fmt_q_6(&fees[0]),
-        fmt_q_6(&posted_fee)
-    );
-    let cash_moved = parse_q("0.0300").add(&posted_fee);
-    assert!(
-        !matches!(b11.compare(&cash_moved), Cmp::Less),
-        "pre-trade bound {} must cover actual cash moved {}",
-        fmt_q_6(&b11),
-        fmt_q_6(&cash_moved)
-    );
-    let bal_before = parse_q("100.0000");
-    let bal_after = parse_q(
+    let after = parse_q(
         exchanges[11]["response_body"]["balance_dollars"]
             .as_str()
-            .expect("balance_dollars"),
+            .expect("native closing observation"),
     );
+    assert!(before == parse_q("100.0000") && after == parse_q("99.9679"));
+    assert!(before.sub(&cash_moved) == after);
+    let at_ioc = utc(exchanges[10]["utc"].as_str().expect("original IOC time"));
     assert!(
-        bal_before.sub(&cash_moved) == bal_after,
-        "exact balance tie-out failed: {} - {} != {}",
-        fmt_q_6(&bal_before),
-        fmt_q_6(&cash_moved),
-        fmt_q_6(&bal_after)
-    );
-
-    // #18 & #19: Market on shard 2 (`KXBTCD-26DEC1006-T57299.99`, `exchange_index = 2`) where
-    // `balance_breakdown` attested `$0.0000` MUST be caught pre-send by `check_shard_funded`!
-    let mkt_18 = serde_json::to_vec(&exchanges[17]["response_body"]).expect("mkt18");
-    apply(
-        &mut view,
-        codec::kalshi::decode("rest/markets", "", 1, &mkt_18).expect("decode #18 market"),
-    );
-    assert!(
-        !view.check_shard_funded(
+        recompute_wire_order_bounds_at(
+            Some(&view),
             "kalshi",
             account,
-            "KXBTCD-26DEC1006-T57299.99",
-            &parse_q("0.0100")
+            "POST",
+            exchanges[10]["target"].as_str().expect("target"),
+            Some(&exchanges[10]["request_body"]),
+            &at_ioc
+        )
+        .is_err(),
+        "later acquisitions do not turn a demo snapshot into earlier effective fee law"
+    );
+    assert_original_demo_components(&view, account, &exchanges[11]);
+    let components = view
+        .account_balance_components("kalshi", account, &usd())
+        .expect("native components");
+    let empty_exchange = components
+        .iter()
+        .find(|record| record.component.exchange.id().code() == b"2")
+        .expect("original exchange 2 component");
+    assert!(empty_exchange.component.amount.is_zero());
+    assert!(
+        exact::funding::funded(
+            &Opt::Some {
+                value: empty_exchange.component.amount.clone()
+            },
+            &[],
+            &Opt::Some {
+                value: parse_q("0.0100")
+            },
+        ) == exact::funding::Funded::Short {
+            by: parse_q("0.0100")
+        }
+    );
+    assert!(
+        !matches!(
+            view.check_shard_funded(
+                "kalshi",
+                account,
+                &usd(),
+                "KXBTCD-26DEC1006-T57299.99",
+                &parse_q("0.0100")
+            ),
+            Ok(exact::funding::Funded::Admits { .. })
         ),
-        "shard 2 ($0.0000) must fail check_shard_funded pre-send!"
+        "zero exchange balance, or missing clearing identity, cannot admit a debit"
     );
 }
 
@@ -793,116 +1032,39 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
     let raw = String::from_utf8(evidence::read(
         "20261210-kalshi-demo-rust-drill/exchanges.jsonl",
     ))
-    .expect("rust custodian demo exchanges.jsonl is UTF-8");
+    .expect("original rust custodian exchanges");
     let entries: Vec<Value> = raw
         .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("parse jsonl"))
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("original exchange"))
         .collect();
-    assert_eq!(
-        entries.len(),
-        27,
-        "expected all 27 archived rust demo drill entries"
-    );
-
-    let mut view = View::new();
-    let sources_dir = repo_root().join("rows/sources");
-    for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
-        view.apply(
-            0,
-            Stamp {
-                wall_ns: 0,
-                monotonic_ns: 0,
-            },
-            &ev,
-        );
-    }
-    let mut cut: u64 = 1;
-    let mut apply = |v: &mut View, evs: Vec<Event>| {
-        for ev in evs {
-            let st = Stamp {
-                wall_ns: 1_796_887_141_000_000_000 + cut * 1_000_000,
-                monotonic_ns: cut * 1_000_000,
-            };
-            v.apply(cut, st, &ev);
-            cut += 1;
-        }
-    };
+    assert_eq!(entries.len(), 27);
     let account = "kalshi-demo";
-
-    // Balance before ($99.9679 shard 0, $0.0000 shards 1..4)
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/balance",
-            account,
-            1,
-            &serde_json::to_vec(&entries[1]["response_body"]).expect("bal"),
-        )
-        .expect("decode balance"),
-    );
-    // Series & event for KXUSDZAR15M and KXNBAREB
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/series",
-            "",
-            1,
-            &serde_json::to_vec(&entries[7]["response_body"]).expect("ser1"),
-        )
-        .expect("decode KXUSDZAR15M series"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/event",
-            "",
-            1,
-            &serde_json::to_vec(&entries[6]["response_body"]).expect("ev1"),
-        )
-        .expect("decode KXUSDZAR15M event+market"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/series",
-            "",
-            1,
-            &serde_json::to_vec(&entries[9]["response_body"]).expect("ser2"),
-        )
-        .expect("decode KXNBAREB series"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/events",
-            "",
-            1,
-            br#"{"events":[{"event_ticker":"KXNBAREB-26DEC10NYKCHA","series_ticker":"KXNBAREB"}]}"#,
-        )
-        .expect("decode KXNBAREB event"),
-    );
-    apply(
-        &mut view,
-        codec::kalshi::decode(
-            "rest/markets",
-            "",
-            1,
-            br#"{"markets":[{"ticker":"KXNBAREB-26DEC10NYKCHA-NYKJBRUNSON11-8","event_ticker":"KXNBAREB-26DEC10NYKCHA","exchange_index":0,"notional_value_dollars":"1.0000","price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}"#,
-        )
-        .expect("decode KXNBAREB market"),
-    );
-
-    // Replay all 5 verbatim tape acks (`bid` create+cancel, `ask` create+cancel, IOC fill):
-    for (req_idx, ack_idx) in [(12usize, 22usize), (15usize, 24usize)] {
+    let mut view = demo_view();
+    let mut cut = 1;
+    apply_demo_response(&mut view, &mut cut, &entries[1], "rest/balance", account);
+    assert_original_demo_components(&view, account, &entries[1]);
+    for (index, channel) in [(6, "rest/event"), (7, "rest/series"), (9, "rest/series")] {
+        apply_demo_response(&mut view, &mut cut, &entries[index], channel, "");
+    }
+    // The saved KXNBAREB catalog entry is only markets_count, so it cannot supply missing
+    // listing terms. Native create/cancel acknowledgements and exact original bounds survive.
+    for (request_index, ack_index) in [(12usize, 22usize), (15usize, 24usize)] {
         let previously_held = view.open_reserves().len();
-        let cid = entries[req_idx]["request_body"]["client_order_id"]
+        let cid = entries[request_index]["request_body"]["client_order_id"]
             .as_str()
-            .expect("cid")
+            .expect("native client order")
             .to_owned();
-        let bound = parse_q(entries[req_idx]["bound"].as_str().expect("bound"));
-        apply(
+        let bound = parse_q(
+            entries[request_index]["bound"]
+                .as_str()
+                .expect("original custodian bound"),
+        );
+        assert!(bound == parse_q("0.0109"));
+        apply_demo_events(
             &mut view,
+            &mut cut,
+            &entries[ack_index],
             vec![
                 Event::OrderSubmitted {
                     client_order_id: cid.clone(),
@@ -920,24 +1082,22 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
                 },
             ],
         );
-        apply(
+        apply_demo_response(
             &mut view,
-            codec::kalshi::decode(
-                "rest/order",
-                account,
-                0,
-                &serde_json::to_vec(&entries[ack_idx]["response_body"]).expect("ack"),
-            )
-            .expect("decode create ack"),
+            &mut cut,
+            &entries[ack_index],
+            "rest/order",
+            account,
         );
         assert_eq!(view.open_reserves().len(), previously_held + 1);
-        // A zero-debit cancel command does not close the original order's posting obligations.
-        let cxl_cid = format!("cxl-{cid}");
-        apply(
+        let cancel_client = format!("cxl-{cid}");
+        apply_demo_events(
             &mut view,
+            &mut cut,
+            &entries[ack_index + 1],
             vec![
                 Event::OrderSubmitted {
-                    client_order_id: cxl_cid.clone(),
+                    client_order_id: cancel_client.clone(),
                     origin: "kalshi".to_owned(),
                     account: account.to_owned(),
                     asset: usd(),
@@ -945,78 +1105,60 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
                     worst_loss: Q::zero(),
                 },
                 Event::OrderDispatched {
-                    client_order_id: cxl_cid.clone(),
+                    client_order_id: cancel_client.clone(),
                     origin: "kalshi".to_owned(),
                     account: account.to_owned(),
                     outcome: DispatchOutcome::Accepted,
                 },
             ],
         );
-        apply(
+        apply_demo_response(
             &mut view,
-            codec::kalshi::decode(
-                "rest/order",
-                account,
-                0,
-                &serde_json::to_vec(&entries[ack_idx + 1]["response_body"]).expect("cxl ack"),
-            )
-            .expect("decode cancel ack"),
+            &mut cut,
+            &entries[ack_index + 1],
+            "rest/order",
+            account,
         );
         assert_eq!(view.open_reserves().len(), previously_held + 1);
         assert_recorded_cancellation_needs_closure(
             &view,
             account,
             &cid,
-            &entries[ack_idx + 1]["response_body"],
+            &entries[ack_index + 1]["response_body"],
         );
         assert!(view.has_client_order_id("kalshi", account, &cid));
-        assert!(view.has_client_order_id("kalshi", account, &cxl_cid));
+        assert!(view.has_client_order_id("kalshi", account, &cancel_client));
     }
-
-    // Verify exact fee equality ($0.003400) & exact balance tie-out ($99.9679 -> $99.9145) on our IOC fill!
-    let at_ioc = view::terms::utc_from_wall_ns(1_796_887_151_045_000_000);
-    let terms_ioc = view
-        .resolve_venue_terms(
-            "kalshi",
-            account,
-            "KXNBAREB-26DEC10NYKCHA-NYKJBRUNSON11-8",
-            None,
-            &[("order_entry".to_owned(), "api".to_owned())],
-            &at_ioc,
-        )
-        .expect("resolve KXNBAREB terms");
-    let (tr_mode, tr_q) = terms_ioc.taker_trade_rounding.expect("trade_rounding");
-    let Opt::Some { value: fees } = eval_accumulator_order_fees(
-        &terms_ioc.taker_rate,
-        tr_mode,
-        &tr_q,
-        &terms_ioc.balance_grid,
-        &[FillTerm {
-            qty: parse_q("1.00"),
-            yes_price: parse_q("0.0500"),
-            outlay_price: parse_q("0.0500"),
-        }],
-        &terms_ioc.full_payout,
-    ) else {
-        panic!("eval_accumulator_order_fees failed");
-    };
-    let posted_fee = parse_q(
-        entries[19]["response_body"]["fills"][0]["fee_cost"]
-            .as_str()
-            .expect("fee_cost"),
+    for (index, channel) in [(26, "rest/order"), (19, "rest/fills"), (20, "rest/balance")] {
+        apply_demo_response(&mut view, &mut cut, &entries[index], channel, account);
+    }
+    let cash_moved = assert_original_ioc_accounting(
+        &view,
+        account,
+        &entries[18]["request_body"],
+        &entries[26]["response_body"],
+        &entries[19]["response_body"],
+        &parse_q("0.003400"),
     );
-    assert!(fees[0] == posted_fee && posted_fee == parse_q("0.003400"));
-    let bal_before = parse_q(
+    let bound = parse_q(
+        entries[18]["bound"]
+            .as_str()
+            .expect("original IOC custodian bound"),
+    );
+    assert!(bound == parse_q("0.0536"));
+    assert!(!matches!(bound.compare(&cash_moved), Cmp::Less));
+    let before = parse_q(
         entries[1]["response_body"]["balance_dollars"]
             .as_str()
-            .expect("b1"),
+            .expect("original opening observation"),
     );
-    let bal_after = parse_q(
+    let after = parse_q(
         entries[20]["response_body"]["balance_dollars"]
             .as_str()
-            .expect("b2"),
+            .expect("original closing observation"),
     );
-    assert!(bal_before.sub(&parse_q("0.0500").add(&posted_fee)) == bal_after);
+    assert!(before == parse_q("99.9679") && after == parse_q("99.9145"));
+    assert!(before.sub(&cash_moved) == after);
 }
 
 // ================================================================================================
@@ -1653,7 +1795,9 @@ fn live_kalshi_demo_order_drill() {
         .exchange_order_id_for("kalshi", &account, &cid_rest)
         .expect("View must have bound exchange order_id from CreateOrderV2Response!");
     assert_eq!(after_rest_fold.view().open_reserves().len(), 1);
-    println!("LIVE ORDER 1 ACCEPTED: ticker={resting_ticker} order_id={rest_oid} bound=${bound_rest_str} reply={ack_rest}");
+    println!(
+        "LIVE ORDER 1 ACCEPTED: ticker={resting_ticker} order_id={rest_oid} bound=${bound_rest_str} reply={ack_rest}"
+    );
 
     // Confirm on live demo via GET `/trade-api/v2/portfolio/orders/{order_id}` (polling async read replica)!
     let (st_g, get_ord, tries_g, lag_g_ms) =
@@ -1699,11 +1843,15 @@ fn live_kalshi_demo_order_drill() {
         1,
         "cancel transport succeeded; causal posting closure remains required"
     );
-    assert!(after_cxl_fold
-        .view()
-        .order_cancellation_obligations("kalshi", &account, &usd(), &rest_oid)
-        .contains(&view::state::OrderCancellationObligation::CompletePostingClosure));
-    println!("LIVE ORDER 1 CANCELED: order_id={rest_oid} reply={ack_cancel}; reservation held pending causal closure");
+    assert!(
+        after_cxl_fold
+            .view()
+            .order_cancellation_obligations("kalshi", &account, &usd(), &rest_oid)
+            .contains(&view::state::OrderCancellationObligation::CompletePostingClosure)
+    );
+    println!(
+        "LIVE ORDER 1 CANCELED: order_id={rest_oid} reply={ack_cancel}; reservation held pending causal closure"
+    );
 
     // 5b. LIVE V2 ORDER #2: Post-only resting ASK (`side: "ask"`, 1.00 @ $0.9900 YES = $0.0100 outlay)
     //     + live GET check (`action: "sell"`, `book_side: "ask"`) + live V2 DELETE cancel!
@@ -1771,7 +1919,9 @@ fn live_kalshi_demo_order_drill() {
     assert_eq!(get_ask["order"]["status"], "resting");
     assert_eq!(get_ask["order"]["book_side"], "ask");
     assert_eq!(get_ask["order"]["action"], "sell");
-    println!("LIVE ORDER 2 (ASK) ACCEPTED: ticker={resting_ticker} order_id={ask_oid} bound=${bound_ask_str} reply={ack_ask} readback_tries={tries_ga} lag_ms={lag_ga_ms}");
+    println!(
+        "LIVE ORDER 2 (ASK) ACCEPTED: ticker={resting_ticker} order_id={ask_oid} bound=${bound_ask_str} reply={ack_ask} readback_tries={tries_ga} lag_ms={lag_ga_ms}"
+    );
 
     let cancel_ask_target =
         format!("/trade-api/v2/portfolio/events/orders/{ask_oid}?market_ticker={resting_ticker}");
@@ -1804,11 +1954,15 @@ fn live_kalshi_demo_order_drill() {
         2,
         "both canceled orders retain unresolved posting reservations"
     );
-    assert!(after_cxl_fold
-        .view()
-        .order_cancellation_obligations("kalshi", &account, &usd(), &ask_oid)
-        .contains(&view::state::OrderCancellationObligation::CompletePostingClosure));
-    println!("LIVE ORDER 2 (ASK) CANCELED: order_id={ask_oid} reply={ack_cancel_ask}; reservation held pending causal closure");
+    assert!(
+        after_cxl_fold
+            .view()
+            .order_cancellation_obligations("kalshi", &account, &usd(), &ask_oid)
+            .contains(&view::state::OrderCancellationObligation::CompletePostingClosure)
+    );
+    println!(
+        "LIVE ORDER 2 (ASK) CANCELED: order_id={ask_oid} reply={ack_cancel_ask}; reservation held pending causal closure"
+    );
 
     // 6. LIVE V2 ORDER #3: IOC bid through OUR OWN custodian (filled if cheap ask exists on shard 0!)
     let (ioc_ticker, ioc_px_str, expect_fill) = match ioc_mkt {
@@ -1947,7 +2101,9 @@ fn live_kalshi_demo_order_drill() {
             .as_array()
             .is_some_and(|os| os.is_empty());
         if (!ioc_ack_filled || has_fill) && resting_zero {
-            println!("POST-DRILL PORTFOLIO CONVERGED on attempt {attempt} (ioc_ack_filled={ioc_ack_filled})");
+            println!(
+                "POST-DRILL PORTFOLIO CONVERGED on attempt {attempt} (ioc_ack_filled={ioc_ack_filled})"
+            );
             break;
         }
         thread::sleep(Duration::from_millis(400));

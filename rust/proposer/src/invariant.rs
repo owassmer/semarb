@@ -3,23 +3,25 @@
 //! The source program stays intact. Search chooses nonnegative dual multipliers and submits
 //! every initial, successor, cash-prefix and positive-wealth obligation to the pure kernel.
 
+use exact::amount::ScalarExpr;
 use exact::certificate::Verdict;
 use exact::num::Q;
 use exact::opt::Opt;
 use exact::policy_expression::expression_is_constant;
-use exact::policy_interval::{ScalarInterval, expression_interval};
+use exact::policy_interval::{expression_interval, ScalarInterval};
 use exact::policy_invariant::{
+    check_implication, check_invariant_program, condition_implication, coordinate_bound,
+    event_claims, implication_residual, initial_claims, intersect_bounds, state_expression,
     Implication, ImplicationProof, InvariantClaimGroup, InvariantProgram, InvariantWitness,
-    StateConstraint, check_implication, check_invariant_program, coordinate_bound, event_claims,
-    implication_residual, initial_claims, intersect_bounds,
+    StateConstraint,
 };
 use exact::policy_normalization::{collect_coordinates, specialize_expression};
-use exact::policy_operator::constant_expression;
+use exact::policy_operator::{constant_expression, subtract_expression};
 use exact::policy_state::state_form;
 use std::collections::BTreeSet;
 
-use crate::qmath::{ProposerError, q_div, q_dot, verdict_to_result};
-use crate::simplex::{LpSolution, StandardFormLp, solve_standard_form};
+use crate::qmath::{q_div, q_dot, verdict_to_result, ProposerError};
+use crate::simplex::{solve_standard_form, LpSolution, StandardFormLp};
 
 struct Claim<'a> {
     target: &'a StateConstraint,
@@ -297,7 +299,76 @@ fn prove_with_bounds(
             });
         }
     }
+    let condition = first_condition(&claim.target.remainder).or_else(|| {
+        claim
+            .premises
+            .iter()
+            .find_map(|premise| first_condition(&premise.remainder))
+    });
+    if let Some((left, right)) = condition {
+        let child = |when_le| -> Result<ImplicationProof, ProposerError> {
+            let Opt::Some { value } = condition_implication(
+                state,
+                claim.target,
+                claim.premises,
+                claim.bounds,
+                &left,
+                &right,
+                when_le,
+            ) else {
+                return Err(ProposerError::InvalidInput(
+                    "conditional proof cover does not bind the original source coordinates"
+                        .to_owned(),
+                ));
+            };
+            prove_with_bounds(
+                state,
+                &Claim {
+                    target: &value.target,
+                    premises: &value.premises,
+                    bounds: &value.bounds,
+                },
+                derived,
+            )
+        };
+        let proof = ImplicationProof::Condition {
+            left: left.clone(),
+            right: right.clone(),
+            when_le: Box::new(child(true)?),
+            otherwise: Box::new(child(false)?),
+        };
+        verdict_to_result(check_implication(
+            state,
+            claim.target,
+            claim.premises,
+            claim.bounds,
+            &proof,
+        ))?;
+        return Ok(proof);
+    }
     Err(direct_error)
+}
+
+/// Split actual source conditionals, including those below native rounding, without
+/// enclosing the continuing cash/state domain in a finite box. Innermost comparisons
+/// come first, so a child cannot reintroduce its removed comparison through its guard.
+fn first_condition(
+    expression: &ScalarExpr<usize>,
+) -> Option<(ScalarExpr<usize>, ScalarExpr<usize>)> {
+    match expression {
+        ScalarExpr::Const { .. } | ScalarExpr::Input { .. } => None,
+        ScalarExpr::Neg { a } | ScalarExpr::Round { a, .. } => first_condition(a),
+        ScalarExpr::Add { a, b }
+        | ScalarExpr::Mul { a, b }
+        | ScalarExpr::Least { a, b }
+        | ScalarExpr::Greatest { a, b } => first_condition(a).or_else(|| first_condition(b)),
+        ScalarExpr::DivOr { a, b, otherwise } => first_condition(a)
+            .or_else(|| first_condition(b))
+            .or_else(|| first_condition(otherwise)),
+        ScalarExpr::IfLe { a, b, .. } => first_condition(a)
+            .or_else(|| first_condition(b))
+            .or_else(|| Some(((**a).clone(), (**b).clone()))),
+    }
 }
 
 pub fn prove_implication(
@@ -385,6 +456,60 @@ pub fn prove_invariant(
     }
     verdict_to_result(check_invariant_program(program, &witness))?;
     Ok(witness)
+}
+
+/// The source compiler supplies the actual maintenance and already reserved cash of one
+/// pool. A reserve is a liability against this pool, never an additional wealth component.
+/// These are observable state expressions; future fills cannot enter a current control.
+pub struct PoolSolvency {
+    pub cash_coordinate: usize,
+    pub maintenance: ScalarExpr<usize>,
+    pub reserved: ScalarExpr<usize>,
+}
+
+/// Propose a funded continuing invariant from the complete source obligations. Cash may
+/// move below its opening value whenever the source proves maintenance, outstanding
+/// reservations and the separately supplied positive wealth floor remain covered.
+///
+/// Position and settlement signs are not inferred here. For example, a short claim with
+/// prepaid opposing-outcome basis can have a legitimate negative settlement component;
+/// the compiler supplies its actual joint entitlement and funding obligations intact.
+/// Every proposed predicate must still pass the original initial/event/map checker.
+pub fn funded_policy_constraints(
+    program: &InvariantProgram,
+    pools: &[PoolSolvency],
+    mut source_obligations: Vec<StateConstraint>,
+) -> Result<Vec<StateConstraint>, ProposerError> {
+    if source_obligations.iter().any(|obligation| {
+        obligation.coefficients.len() != program.state.len()
+            || !state_expression(&obligation.remainder, &program.state)
+    }) {
+        return Err(ProposerError::InvalidInput(
+            "funded invariant obligations must use the original observable state".to_owned(),
+        ));
+    }
+    for pool in pools {
+        if !program.state.contains(&pool.cash_coordinate)
+            || !state_expression(&pool.maintenance, &program.state)
+            || !state_expression(&pool.reserved, &program.state)
+        {
+            return Err(ProposerError::InvalidInput(
+                "pool maintenance and reservations must bind original observable coordinates"
+                    .to_owned(),
+            ));
+        }
+        let available = subtract_expression(
+            &subtract_expression(
+                &ScalarExpr::Input {
+                    name: pool.cash_coordinate,
+                },
+                &pool.maintenance,
+            ),
+            &pool.reserved,
+        );
+        source_obligations.push(state_form(&program.state, &available));
+    }
+    Ok(source_obligations)
 }
 
 /// Search the capital-preserving candidate without restricting the source state domain.

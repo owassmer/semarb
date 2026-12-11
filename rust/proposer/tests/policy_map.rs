@@ -287,3 +287,69 @@ fn original_unknown_value_remains_in_the_initial_relation() {
         "initial ownership cannot depend on a future native lookup"
     );
 }
+
+#[test]
+fn original_book_update_keeps_unbounded_native_quantity() {
+    // The native book event replaces one arbitrary resource cell by its newly observed
+    // nonnegative quantity. This is the same selected-key constructor used by production.
+    let state = vec![0];
+    let mut program = InvariantProgram {
+        dimension: 6,
+        state: state.clone(),
+        initial: some(observed_state_constraints(
+            6,
+            &state,
+            &[Opt::Some {
+                value: Q::from_u64(10),
+            }],
+        )),
+        bounds: vec![Opt::None; 6],
+        premises: Vec::new(),
+        wealth: state_form(&state, &input(0)),
+        events: vec![InvariantEvent {
+            updated: Vec::new(),
+            cash: Vec::new(),
+            transition: SymbolicTransition {
+                constraints: vec![input(5)],
+                elapsed: constant(1),
+                coordinates: Vec::new(),
+            },
+        }],
+    };
+    let maps = MapProgram {
+        maps: vec![MapDeclaration {
+            schema: MapSchema {
+                key: vec![1],
+                values: vec![2],
+                initial: Vec::new(),
+                default_values: vec![Q::zero()],
+            },
+            aggregates: Vec::new(),
+        }],
+        events: vec![MapEvent {
+            accesses: vec![vec![MapAccess {
+                key: vec![input(4)],
+                values: vec![3],
+                increments: vec![exact::policy_operator::subtract_expression(
+                    &input(5),
+                    &input(3),
+                )],
+            }]],
+        }],
+    };
+    let invariants = vec![state_form(
+        &state,
+        &exact::policy_operator::subtract_expression(&input(0), &constant(10)),
+    )];
+    prove_map_invariant(
+        &program,
+        &maps,
+        invariants.clone(),
+        vec![vec![input(2)]],
+        Q::from_u64(10),
+    )
+    .expect("the exact source update sets any native key to its original nonnegative quantity");
+    program.events[0].transition.constraints.clear();
+    assert!(prove_map_invariant(&program, &maps, invariants, vec![vec![input(2)]], Q::from_u64(10)).is_err(),
+        "the book update must not invent nonnegativity when its original source condition is absent");
+}

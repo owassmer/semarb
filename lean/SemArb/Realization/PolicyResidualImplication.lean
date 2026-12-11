@@ -163,13 +163,10 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
     (hproof : ImplicationProofResources B proof)
     (hlen : state.val.length < Usize.max) (hplen : premises.val.length < Usize.max)
     (hblen : bounds.val.length < Usize.max) (hB : 1 ≤ B) (hC : 2 * B + 6 ≤ C)
-    (hcap : 2 * (B + premises.val.length * (2 * B + 1) + 2 * B) + 4 < Usize.max) :
+    (capacity : ImplicationCapacity state.val.length premises.val.length B C proof) :
     policy_residual_implication.check_residual_implication state target premises bounds proof logTerms
       ⦃ result => ResidualResult state target premises bounds result ⦄ := by
-  have hL : L < Usize.max := by have := resources.storage; omega
-  have hecap : PolicyNormalization.normalizationStorage
-      (residualCost state.val.length premises.val.length B C) < Usize.max :=
-    lt_of_le_of_lt resources.scalar_interval_bound hL
+  have hcap := (implication_capacity_base state.val.length premises.val.length B C proof capacity).1
   induction proof generalizing bounds with
   | Region multipliers =>
     rw [policy_residual_implication.check_residual_implication]
@@ -204,6 +201,14 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
             B C hresidual env hpremises (le_trans hreal hvalue)
   | Split coordinate point lower upper ihlower ihupper =>
     obtain ⟨hpwf, hps, hlproof, huproof⟩ := hproof
+    have lowerCapacity : ImplicationCapacity state.val.length premises.val.length B C lower :=
+      implication_capacity_mono state.val.length premises.val.length state.val.length premises.val.length
+        B C C (.Split coordinate point lower upper) lower capacity (Nat.le_refl _)
+        (by simp only [conditionDepth]; omega) (by simp only [proofGuardCost]; omega)
+    have upperCapacity : ImplicationCapacity state.val.length premises.val.length B C upper :=
+      implication_capacity_mono state.val.length premises.val.length state.val.length premises.val.length
+        B C C (.Split coordinate point lower upper) upper capacity (Nat.le_refl _)
+        (by simp only [conditionDepth]; omega) (by simp only [proofGuardCost]; omega)
     rw [policy_residual_implication.check_residual_implication]
     apply WP.spec_bind (split_bounds_spec bounds coordinate point true B hblen hb hpwf hps (by omega))
     intro left hleft
@@ -218,14 +223,14 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
         have hlres := split_result_resources bounds coordinate point true left B hleft hb hpwf hps
         have hrres := split_result_resources bounds coordinate point false right B hright hb hpwf hps
         apply WP.spec_bind (ihlower (alloc.vec.Vec.deref left) hlres.2 hlproof
-          (by simpa [alloc.vec.Vec.deref, hlres.1] using hblen))
+          (by simpa [alloc.vec.Vec.deref, hlres.1] using hblen) lowerCapacity)
         intro leftVerdict hleftVerdict
         cases leftVerdict with
         | Refuted kind witness violation => simp [ResidualResult]
         | Rejected reason => simp [ResidualResult]
         | Established checked =>
           refine spec_mono (ihupper (alloc.vec.Vec.deref right) hrres.2 huproof
-            (by simpa [alloc.vec.Vec.deref, hrres.1] using hblen)) ?_
+            (by simpa [alloc.vec.Vec.deref, hrres.1] using hblen) upperCapacity) ?_
           intro rightVerdict hrightVerdict
           cases rightVerdict with
           | Refuted kind witness violation => trivial
@@ -237,6 +242,18 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
             · exact hrightVerdict env hside hpremises
   | Bounds coordinate interval lower upper child _ihlower _ihupper ihchild =>
     obtain ⟨hir, hlproof, huproof, hcproof⟩ := hproof
+    have lowerCapacity : ImplicationCapacity state.val.length premises.val.length B C lower :=
+      implication_capacity_mono state.val.length premises.val.length state.val.length premises.val.length
+        B C C (.Bounds coordinate interval lower upper child) lower capacity (Nat.le_refl _)
+        (by simp only [conditionDepth]; omega) (by simp only [proofGuardCost]; omega)
+    have upperCapacity : ImplicationCapacity state.val.length premises.val.length B C upper :=
+      implication_capacity_mono state.val.length premises.val.length state.val.length premises.val.length
+        B C C (.Bounds coordinate interval lower upper child) upper capacity (Nat.le_refl _)
+        (by simp only [conditionDepth]; omega) (by simp only [proofGuardCost]; omega)
+    have childCapacity : ImplicationCapacity state.val.length premises.val.length B C child :=
+      implication_capacity_mono state.val.length premises.val.length state.val.length premises.val.length
+        B C C (.Bounds coordinate interval lower upper child) child capacity (Nat.le_refl _)
+        (by simp only [conditionDepth]; omega) (by simp only [proofGuardCost]; omega)
     rw [policy_residual_implication.check_residual_implication]
     apply WP.spec_bind (coordinate_bound_spec (Slice.len bounds) state coordinate interval.lower true B
       hlen hir.lower_wf hir.lower_size)
@@ -255,14 +272,14 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
         have hur : ConstraintResources upperTarget B := by
           simpa only [Nat.max_eq_left hB] using hupperTarget.2.1
         apply WP.spec_bind (check_implication_spec state lowerTarget premises bounds lower B C hlr hp
-          (le_trans hlowerTarget.2.2.1 hC) hpcost hb hlproof hlen hplen hblen hB hC hcap hecap)
+          (le_trans hlowerTarget.2.2.1 hC) hpcost hb hlproof hlen hplen hblen hB hC lowerCapacity.1 lowerCapacity.2)
         intro lowerVerdict hlowerVerdict
         cases lowerVerdict with
         | Refuted kind witness violation => simp [ResidualResult]
         | Rejected reason => simp [ResidualResult]
         | Established checked =>
           apply WP.spec_bind (check_implication_spec state upperTarget premises bounds upper B C hur hp
-            (le_trans hupperTarget.2.2.1 hC) hpcost hb huproof hlen hplen hblen hB hC hcap hecap)
+            (le_trans hupperTarget.2.2.1 hC) hpcost hb huproof hlen hplen hblen hB hC upperCapacity.1 upperCapacity.2)
           intro upperVerdict hupperVerdict
           cases upperVerdict with
           | Refuted kind witness violation => simp [ResidualResult]
@@ -274,7 +291,7 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
             | None => simp [ResidualResult]
             | Some next =>
               refine spec_mono (ihchild (alloc.vec.Vec.deref next) hintersection.2.1 hcproof
-                (by simpa [alloc.vec.Vec.deref, hintersection.1] using hblen)) ?_
+                (by simpa [alloc.vec.Vec.deref, hintersection.1] using hblen) childCapacity) ?_
               intro childVerdict hchildVerdict
               cases childVerdict with
               | Refuted kind witness violation => trivial
@@ -287,5 +304,7 @@ theorem check_residual_implication_spec (state : Slice Std.Usize)
                 rw [hupperTarget.2.2.2 env] at hhi
                 simp only [↓reduceIte, Bool.false_eq_true] at hlo hhi
                 exact hchildVerdict env (hintersection.2.2 env henv ⟨by linarith, by linarith⟩) hpremises
+  | Condition left right whenLe otherwise _ihWhenLe _ihOtherwise =>
+    simp [policy_residual_implication.check_residual_implication, ResidualResult]
 
 end SemArb.Realization.PolicyResidualImplication

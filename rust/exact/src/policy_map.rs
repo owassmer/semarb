@@ -557,6 +557,61 @@ pub fn map_aggregate_change(
     Opt::Some { value: result }
 }
 
+/// A nonnegative aggregate covers the contributions of every distinct native key
+/// touched by this event. Its contribution must itself be one of the map's certified
+/// universal predicates. The joint induction supplies the aggregate's equality to the
+/// full owned-map sum; this expression does not introduce a new source assumption.
+pub fn map_aggregate_bound(
+    program: &InvariantProgram,
+    schema: &MapSchema,
+    accesses: &[MapAccess],
+    aggregate: &MapAggregate,
+    predicates: &[Expr],
+) -> Opt<Expr> {
+    if !contains(&program.state, aggregate.coordinate)
+        || !map_template_valid(program, schema, &aggregate.contribution)
+    {
+        return Opt::None;
+    }
+    match map_coordinates(program.dimension, &program.state, schema, accesses) {
+        Opt::None => return Opt::None,
+        Opt::Some { value: _ } => {}
+    }
+    let mut predicate = 0;
+    let mut nonnegative = false;
+    while predicate < predicates.len() {
+        nonnegative |= predicates[predicate] == aggregate.contribution;
+        predicate += 1;
+    }
+    if !nonnegative {
+        return Opt::None;
+    }
+    let mut total = constant_expression(&Q::zero());
+    let mut index = 0;
+    let mut valid = true;
+    while index < accesses.len() && valid {
+        match map_lookup_predicate(program, schema, &accesses[index], &aggregate.contribution) {
+            Opt::None => valid = false,
+            Opt::Some {
+                value: contribution,
+            } => match first_key(accesses, index) {
+                Opt::None => valid = false,
+                Opt::Some { value: first } => {
+                    total = add_expression(&total, &multiply(&first, &contribution));
+                }
+            },
+        }
+        index += 1;
+    }
+    if valid {
+        Opt::Some {
+            value: subtract_expression(&input(aggregate.coordinate), &total),
+        }
+    } else {
+        Opt::None
+    }
+}
+
 /// A template may use global state and its own key/value coordinates, never another lookup
 /// or a future outcome. This is independent of whether a particular proof succeeds.
 pub fn map_template_valid(

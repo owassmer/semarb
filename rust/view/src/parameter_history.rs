@@ -68,15 +68,18 @@ impl View {
                 return Err("the last native parameter observation has no recorded UTC");
             }
             if !self.has_retained_source(&record.observation.source) {
-                return Err("the last native parameter observation has no retained original source");
+                return Err(
+                    "the last native parameter observation has no retained original source",
+                );
             }
             if wall_ns.is_some_and(|previous| previous != record.stamp.wall_ns) {
-                return Err("the last recorded cut has conflicting native parameter observation clocks");
+                return Err(
+                    "the last recorded cut has conflicting native parameter observation clocks",
+                );
             }
             wall_ns = Some(record.stamp.wall_ns);
         }
-        let wall_ns = wall_ns
-            .ok_or("the last recorded cut has no native parameter observation")?;
+        let wall_ns = wall_ns.ok_or("the last recorded cut has no native parameter observation")?;
         Ok((cut, crate::terms::utc_from_wall_ns(wall_ns)))
     }
 
@@ -133,9 +136,13 @@ impl View {
         agreement: &Agreement,
         at: &UtcInstant,
     ) -> Option<AgreementTermsAt<'a>> {
-        let revisions = self
+        let revisions = match self
             .agreement_term_revisions
-            .get(&scoped_key(agreement.id()))?;
+            .get(&scoped_key(agreement.id()))
+        {
+            Some(revisions) => revisions.as_slice(),
+            None => &[],
+        };
         if revisions.iter().any(|revision| {
             revision.record_id.is_empty()
                 || revisions.iter().any(|other| {
@@ -155,38 +162,25 @@ impl View {
             });
         }
         let mut result: Option<AgreementTermsAt<'a>> = None;
-        for revision in revisions {
-            if !at.strictly_before(&revision.effective_at)
-                || !self.has_retained_source(&revision.source)
-            {
+        for record in self.agreement_term_observations(agreement) {
+            let observation = &record.observation;
+            if record.stamp.wall_ns == 0 || !self.has_retained_source(&observation.source) {
                 continue;
             }
-            let observed = self
-                .source_lineage(&revision.source.source)?
-                .revisions
-                .iter()
-                .filter(|source| source.version == revision.source && source.has_body())
-                .map(|source| crate::terms::utc_from_wall_ns(source.observed_at.wall_ns))
-                .min_by(|left, right| {
-                    if left.strictly_before(right) {
-                        std::cmp::Ordering::Less
-                    } else if right.strictly_before(left) {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })?;
+            let observed = crate::terms::utc_from_wall_ns(record.stamp.wall_ns);
+            if observed.strictly_before(at) {
+                continue;
+            }
             for history in &self.agreement_term_histories {
                 if history.agreement_registry.as_bytes() != agreement.id().registry()
                     || history.observed_at.strictly_before(&observed)
-                    || history.observed_at.strictly_before(&revision.effective_at)
                     || history.sources.is_empty()
                     || history
                         .sources
                         .iter()
                         .any(|source| !self.has_retained_source(source))
-                    || revision.params.len() != history.parameters.len()
-                    || revision
+                    || observation.params.len() != history.parameters.len()
+                    || observation
                         .params
                         .iter()
                         .any(|parameter| !history.parameters.contains(&parameter.quantity))
@@ -205,7 +199,7 @@ impl View {
                 if history.revisions.iter().any(|change| {
                     change.agreement == *agreement
                         && at.strictly_before(&change.effective_at)
-                        && !revision.effective_at.strictly_before(&change.effective_at)
+                        && !observed.strictly_before(&change.effective_at)
                 }) {
                     continue;
                 }
@@ -226,18 +220,18 @@ impl View {
                 }
                 if result
                     .as_ref()
-                    .is_some_and(|previous| previous.params != revision.params)
+                    .is_some_and(|previous| previous.params != observation.params)
                 {
                     return None;
                 }
-                let mut sources = vec![revision.source.clone()];
+                let mut sources = vec![observation.source.clone()];
                 for source in &history.sources {
                     if !sources.contains(source) {
                         sources.push(source.clone());
                     }
                 }
                 result = Some(AgreementTermsAt {
-                    params: &revision.params,
+                    params: &observation.params,
                     sources,
                 });
             }

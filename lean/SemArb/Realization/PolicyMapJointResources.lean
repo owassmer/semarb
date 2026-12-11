@@ -37,7 +37,7 @@ structure CellEventBudget (program : policy_invariant.InvariantProgram)
     (mapLayout program.state.val (maps.maps.val[map.val]'hmap).schema (accessesAt native map.val).val).length
     (predicatesAt witness map.val).val.length
     (mapPremiseBound program witness.global source (accessesAt native map.val).val (predicatesAt witness map.val).val)
-    program.bounds.val.length witness.global.proofs.val.length
+    program.bounds.val.length witness.global.proofs.val.length witness.global.proofs.val
 
 def CellEventOrigin (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)
@@ -152,7 +152,7 @@ structure JointFrameBudget (program : policy_invariant.InvariantProgram)
   support : JointSupportBudget program maps witness native B C E L
     (mapLayout program.state.val (maps.maps.val[map.val]'hmap).schema (accessesAt native map.val).val).length 2
     (mapPremiseBound program witness.global source (accessesAt native map.val).val (predicatesAt witness map.val).val)
-    program.bounds.val.length witness.global.proofs.val.length
+    program.bounds.val.length witness.global.proofs.val.length witness.global.proofs.val
 
 def JointFrameOrigin (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)

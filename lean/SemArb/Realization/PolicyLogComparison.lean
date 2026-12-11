@@ -217,7 +217,7 @@ structure ComparisonSourceResources (state : Slice Std.Usize) (target : policy_r
   comparison_witnesses : ∀ witness ∈ comparisons.val, ComparisonRepresentation N witness ∧
     ImplicationProofResources B witness.floor_proof ∧ ImplicationProofResources B witness.comparison_proof
   logarithm_witnesses : ∀ witness ∈ logarithms.val,
-    WitnessRepresentation L witness ∧ ImplicationProofResources B (witnessProof witness)
+    WitnessRepresentation L witness ∧ WitnessProofResources B witness
   logarithm_length : target.logarithms.val.length < Usize.max
   comparison_length : comparisons.val.length < Usize.max
   witness_length : logarithms.val.length < Usize.max
@@ -228,18 +228,18 @@ structure ComparisonSourceResources (state : Slice Std.Usize) (target : policy_r
   comparison_form : 2 * F + N + 2 ≤ B
   comparison_remainder : 2 * R + N + 6 ≤ C
   lower_form : formLimbCap target.scalar + comparisons.val.length +
-    target.logarithms.val.length * (target.logarithms.val.length * (L + 1) + L + F + 4) ≤ B
+    target.logarithms.val.length * (target.logarithms.val.length * (L + 1) + slopeStorage L terms + F + 4) ≤ B
   lower_remainder : remainderCost B target.scalar +
     comparisons.val.length * comparisonScalarStep N terms +
     target.logarithms.val.length *
-      (R + 2 * (target.logarithms.val.length * (L + 1)) + endpointStorage L terms + 2 * L + 10) ≤ C
+      (R + 2 * (target.logarithms.val.length * (L + 1)) + endpointStorage L terms + 2 * slopeStorage L terms + 10) ≤ C
   reduction_arithmetic : 2 * (L + N + 1) + 4 < Usize.max
   ratio_logarithm : 1024 * Logarithm.logStorage N terms.val + 4096 < Usize.max
   ratio_contribution : 2 * (N + endpointStorage N terms) + 4 < Usize.max
   lower_coefficients : 2 * (target.logarithms.val.length * (L + 1) + L + 1) + 4 < Usize.max
   lower_logarithm : 1024 * Logarithm.logStorage L terms.val + 4096 < Usize.max
   lower_contribution :
-    2 * (target.logarithms.val.length * (L + 1) + endpointStorage L terms + L) + 4 < Usize.max
+    2 * (target.logarithms.val.length * (L + 1) + slopeStorage L terms) + 4 < Usize.max
 
 theorem comparison_indices_valid_spec (target : policy_residual.PolicyResidual)
     (witness : policy_log_bound.LogComparisonWitness)
@@ -391,7 +391,8 @@ theorem check_log_comparison_support_spec (state : Slice Std.Usize)
     (logarithms : Slice policy_log_bound.LogBoundWitness) (terms : Std.U64)
     (witness : policy_log_bound.LogComparisonWitness) (B C L N F R : Nat)
     (resources : ComparisonSourceResources state target premises bounds comparisons logarithms
-      terms B C L N F R) (hw : witness ∈ comparisons.val) :
+      terms B C L N F R) (hw : witness ∈ comparisons.val)
+    (hcapacity : ComparisonProofCapacity state.val.length premises.val.length B C witness) :
     policy_log_bound.check_log_comparison_support state target premises bounds witness
       ⦃ result => ComparisonSupport state target premises bounds witness result ⦄ := by
   obtain ⟨hrepresentation, hfloorProof, hcomparisonProof⟩ := resources.comparison_witnesses witness hw
@@ -421,7 +422,7 @@ theorem check_log_comparison_support_spec (state : Slice Std.Usize)
         have := resources.floor_remainder
         have := resources.number_capacity
         omega)
-      resources.support hfloorProof)
+      resources.support hfloorProof hcapacity.1)
     intro checked hchecked
     cases checked with
     | Rejected reason => simp [ComparisonSupport]
@@ -455,7 +456,7 @@ theorem check_log_comparison_support_spec (state : Slice Std.Usize)
         resources.support.premises_cost resources.support.bounds_representation hcomparisonProof
         resources.support.state_length resources.support.premise_length resources.support.bounds_length
         resources.support.coefficient_capacity resources.support.remainder_capacity
-        resources.support.arithmetic resources.support.normalization) ?_
+        hcapacity.2.1 hcapacity.2.2) ?_
       intro result hresult
       cases result with
       | Rejected reason => trivial
@@ -753,7 +754,8 @@ theorem apply_log_comparison_spec (state : Slice Std.Usize)
     (hw : witness ∈ comparisons.val) (before : policy_log_bound.LogReduction)
     (hshape : before.coefficients.val.length = target.logarithms.val.length)
     (hcoefficients : CoefficientsWF before.coefficients.val K) (hK : K ≤ L)
-    (hscalar : ScalarExprWF before.scalar) :
+    (hscalar : ScalarExprWF before.scalar)
+    (hcapacity : ComparisonProofCapacity state.val.length premises.val.length B C witness) :
     policy_log_bound.apply_log_comparison state target premises bounds witness terms before
       ⦃ result => ComparisonStepResult target state premises bounds witness terms B K N before result ⦄ := by
   unfold policy_log_bound.apply_log_comparison
@@ -798,7 +800,7 @@ theorem apply_log_comparison_spec (state : Slice Std.Usize)
       obtain ⟨left, right⟩ := pair
       obtain ⟨hlw, hls, hrw, hrs, hlv, hrv, hnpos, hdneg, hlpos, hrneg⟩ := hremainders
       apply WP.spec_bind (check_log_comparison_support_spec state target premises bounds comparisons
-        logarithms terms witness B C L N F R resources hw)
+        logarithms terms witness B C L N F R resources hw hcapacity)
       intro support hsupport
       cases support with
       | Rejected reason => simp [ComparisonStepResult]

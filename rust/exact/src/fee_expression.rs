@@ -10,7 +10,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::amount::{Rounding, ScalarExpr};
-use crate::fees::{FeeSchedule, FeeTier, fill_fee, raw_quadratic_fee};
+use crate::fees::{fill_fee, raw_quadratic_fee, FeeSchedule, FeeTier};
 use crate::num::{PosQ, Q};
 use crate::opt::Opt;
 use crate::policy_operator::{add_expression, constant_expression, subtract_expression};

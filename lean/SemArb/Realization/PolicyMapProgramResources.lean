@@ -2,6 +2,7 @@ import SemArb.Realization.PolicyMapInitialResources
 import SemArb.Realization.PolicyMapJointResources
 import SemArb.Realization.PolicyMapAggregateResources
 import SemArb.Realization.PolicyMapCursor
+import SemArb.Realization.PolicyMapAggregateSupport
 
 /-! Every emitted native-map claim inherits its representation capacity from the
 original source and witness syntax. The native cursor's progression and the executable
@@ -19,6 +20,7 @@ open SemArb.Realization.PolicyMapInitialResources SemArb.Realization.PolicyMapGl
 open SemArb.Realization.PolicyMapJointResources SemArb.Realization.PolicyMapAggregateResources
 open SemArb.Realization.PolicyMapSupport SemArb.Realization.PolicyMapVerification
 open SemArb.Realization.PolicyMapCursor
+open SemArb.Realization.PolicyMapAggregateSupport
 
 /-- Bounds on the original finite expressions, rational representations and proof
 records. No field assumes a returned claim's size, value or validity. -/
@@ -35,8 +37,8 @@ structure OriginalMapStorage (program : policy_invariant.InvariantProgram)
     ∃ B C D, DefaultValueBudget program (maps.maps.val[map.val]'hi) witness.global.proofs.deref B C D
   global_event : ∀ (event : Std.Usize) (he : event.val < program.events.val.length)
       (hn : event.val < maps.events.val.length),
-    ∃ B C D L, GlobalEventBudget program maps witness
-      (program.events.val[event.val]'he) (maps.events.val[event.val]'hn) B C D L
+    ∃ B C D L A E, GlobalAggregateBudget program maps witness
+      (program.events.val[event.val]'he) (maps.events.val[event.val]'hn) B C D L A E
   event_cell : ∀ (event map : Std.Usize) (he : event.val < program.events.val.length)
       (hn : event.val < maps.events.val.length) (hm : map.val < maps.maps.val.length)
       (selected : opt.Opt Std.Usize),
@@ -71,18 +73,19 @@ theorem global_event_storage_spec (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)
     (shape : SourceShape program maps witness) (source : OriginalMapStorage program maps witness)
     (event : Std.Usize) :
-    policy_map_program.map_global_event_claims program maps witness event ⦃ ConstructedGroup witness ⦄ := by
+    policy_map_program.map_global_event_claims_with_aggregates program maps witness event ⦃ ConstructedGroup witness ⦄ := by
   by_cases he : event.val < program.events.val.length
   · have hn : event.val < maps.events.val.length := by simpa only [shape.events] using he
-    obtain ⟨B, C, D, L, budget⟩ := source.global_event event he hn
-    apply spec_mono (map_global_event_resources_spec program maps witness event he hn B C D L budget)
+    obtain ⟨B, C, D, L, A, E, budget⟩ := source.global_event event he hn
+    apply spec_mono (map_global_event_with_aggregates_resources_spec program maps witness event he hn B C D L A E budget)
     intro result established
     cases result with
     | None => trivial
     | Some group => exact ⟨B, C, established.1⟩
   · have outside : event >= program.events.len := by
       simpa [alloc.vec.Vec.len] using Nat.le_of_not_lt he
-    simp only [policy_map_program.map_global_event_claims, policy_invariant.event_claims,
+    simp only [policy_map_program.map_global_event_claims_with_aggregates,
+      policy_map_program.map_global_event_claims, policy_invariant.event_claims,
       ite_eq_left outside, ok_bind, spec_ok, ConstructedGroup]
 
 theorem cell_event_storage_spec (program : policy_invariant.InvariantProgram)

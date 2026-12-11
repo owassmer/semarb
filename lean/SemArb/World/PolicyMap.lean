@@ -1,4 +1,6 @@
 import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+import Mathlib.Algebra.Order.BigOperators.Group.Finset
+import Mathlib.Algebra.Order.Field.Rat
 import Mathlib.Data.Rat.Defs
 
 /-!
@@ -153,5 +155,29 @@ theorem aggregate_change (owned touched : Finset Key) (included : touched ⊆ ow
   apply Finset.sum_subset included
   intro key member absent
   rw [frame key member absent, sub_self]
+
+omit [DecidableEq Key] in
+/-- A full aggregate of nonnegative owned obligations covers any subset of those
+obligations. The remainder is the other owned obligations, not available cash. -/
+theorem aggregate_covers_subset (owned touched : Finset Key) (included : touched ⊆ owned)
+    (contribution : Key → ℚ) (nonnegative : ∀ key ∈ owned, 0 ≤ contribution key) :
+    0 ≤ (∑ key ∈ owned, contribution key) - (∑ key ∈ touched, contribution key) := by
+  apply sub_nonneg.mpr
+  exact Finset.sum_le_sum_of_subset_of_nonneg included (fun key member _ => nonnegative key member)
+
+/-- A native lookup may introduce a key outside the finite owned support. Its certified
+zero default contribution extends that support without changing the aggregate. -/
+theorem aggregate_covers_new_keys (owned touched : Finset Key) (contribution : Key → ℚ)
+    (nonnegative : ∀ key ∈ owned ∪ touched, 0 ≤ contribution key)
+    (default_zero : ∀ key ∈ touched, key ∉ owned → contribution key = 0) :
+    0 ≤ (∑ key ∈ owned, contribution key) - (∑ key ∈ touched, contribution key) := by
+  have extended : (∑ key ∈ owned, contribution key) = ∑ key ∈ owned ∪ touched, contribution key := by
+    apply Finset.sum_subset Finset.subset_union_left
+    intro key member absent
+    rcases Finset.mem_union.mp member with original | selected
+    · exact False.elim (absent original)
+    · exact default_zero key selected absent
+  rw [extended]
+  exact aggregate_covers_subset (owned ∪ touched) touched Finset.subset_union_right contribution nonnegative
 
 end SemArb.World.PolicyMap

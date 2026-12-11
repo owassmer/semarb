@@ -30654,7 +30654,7 @@ def policy_operator.posting_expression
       ok (opt.Opt.Some (amount.ScalarExpr.IfLe se se1 se2 value))
 
 /-- [exact::policy_invariant::state_indices_valid]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 225:8-228:9
+    Source: 'exact/src/policy_invariant.rs', lines 245:8-248:9
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.state_indices_valid_loop0_loop0.body
@@ -30670,7 +30670,7 @@ def policy_invariant.state_indices_valid_loop0_loop0.body
   else ok (done valid)
 
 /-- [exact::policy_invariant::state_indices_valid]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 225:8-228:9
+    Source: 'exact/src/policy_invariant.rs', lines 245:8-248:9
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.state_indices_valid_loop0_loop0
@@ -30683,7 +30683,7 @@ def policy_invariant.state_indices_valid_loop0_loop0
     (valid, j)
 
 /-- [exact::policy_invariant::state_indices_valid]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 222:4-230:5
+    Source: 'exact/src/policy_invariant.rs', lines 242:4-250:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.state_indices_valid_loop0.body
@@ -30703,7 +30703,7 @@ def policy_invariant.state_indices_valid_loop0.body
   else ok (done valid)
 
 /-- [exact::policy_invariant::state_indices_valid]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 222:4-230:5
+    Source: 'exact/src/policy_invariant.rs', lines 242:4-250:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.state_indices_valid_loop0
@@ -30717,7 +30717,7 @@ def policy_invariant.state_indices_valid_loop0
     (i, valid)
 
 /-- [exact::policy_invariant::state_indices_valid]:
-    Source: 'exact/src/policy_invariant.rs', lines 219:0-232:1
+    Source: 'exact/src/policy_invariant.rs', lines 239:0-252:1
     Visibility: public -/
 @[reducible]
 def policy_invariant.state_indices_valid
@@ -30725,7 +30725,7 @@ def policy_invariant.state_indices_valid
   policy_invariant.state_indices_valid_loop0 dimension state 0#usize true
 
 /-- [exact::policy_invariant::expression_in_dimension]:
-    Source: 'exact/src/policy_invariant.rs', lines 187:0-217:1
+    Source: 'exact/src/policy_invariant.rs', lines 207:0-237:1
     Visibility: public -/
 def policy_invariant.expression_in_dimension
   (expression : amount.ScalarExpr Std.Usize) (dimension : Std.Usize) :
@@ -30783,7 +30783,7 @@ def policy_invariant.expression_in_dimension
 partial_fixpoint
 
 /-- [exact::policy_invariant::event_update]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 602:4-605:5
+    Source: 'exact/src/policy_invariant.rs', lines 817:4-820:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.event_update_loop0.body
@@ -30802,7 +30802,7 @@ def policy_invariant.event_update_loop0.body
   else ok (done substitution)
 
 /-- [exact::policy_invariant::event_update]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 602:4-605:5
+    Source: 'exact/src/policy_invariant.rs', lines 817:4-820:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.event_update_loop0
@@ -30817,7 +30817,7 @@ def policy_invariant.event_update_loop0
     (substitution, i)
 
 /-- [exact::policy_invariant::event_update]: loop body 2:
-    Source: 'exact/src/policy_invariant.rs', lines 617:12-623:13
+    Source: 'exact/src/policy_invariant.rs', lines 832:12-838:13
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.event_update_loop1_loop0.body
@@ -30848,7 +30848,7 @@ def policy_invariant.event_update_loop1_loop0.body
   else ok (done (valid, delta))
 
 /-- [exact::policy_invariant::event_update]: loop 2:
-    Source: 'exact/src/policy_invariant.rs', lines 617:12-623:13
+    Source: 'exact/src/policy_invariant.rs', lines 832:12-838:13
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.event_update_loop1_loop0
@@ -30862,7 +30862,7 @@ def policy_invariant.event_update_loop1_loop0
     (valid, delta, j)
 
 /-- [exact::policy_invariant::event_update]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 609:4-629:5
+    Source: 'exact/src/policy_invariant.rs', lines 824:4-844:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.event_update_loop1.body
@@ -30913,7 +30913,7 @@ def policy_invariant.event_update_loop1.body
   else ok (done (substitution, increments, valid))
 
 /-- [exact::policy_invariant::event_update]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 609:4-629:5
+    Source: 'exact/src/policy_invariant.rs', lines 824:4-844:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.event_update_loop1
@@ -30931,7 +30931,7 @@ def policy_invariant.event_update_loop1
     (substitution, i, increments, valid)
 
 /-- [exact::policy_invariant::event_update]:
-    Source: 'exact/src/policy_invariant.rs', lines 592:0-640:1
+    Source: 'exact/src/policy_invariant.rs', lines 807:0-855:1
     Visibility: public -/
 def policy_invariant.event_update
   (dimension : Std.Usize) (updated : Slice Std.Usize)
@@ -30980,7 +30980,7 @@ def policy_bellman.event_substitution
     | opt.Opt.Some value => ok (opt.Opt.Some value.substitution)
 
 /-- [exact::policy_invariant::contains_index]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 136:4-139:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 156:4-159:5 -/
 @[rust_loop_body]
 def policy_invariant.contains_index_loop.body
   (indices : Slice Std.Usize) (index : Std.Usize) (i : Std.Usize)
@@ -30996,7 +30996,7 @@ def policy_invariant.contains_index_loop.body
   else ok (done found)
 
 /-- [exact::policy_invariant::contains_index]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 136:4-139:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 156:4-159:5 -/
 @[rust_loop]
 def policy_invariant.contains_index_loop
   (indices : Slice Std.Usize) (index : Std.Usize) (i : Std.Usize)
@@ -31009,14 +31009,14 @@ def policy_invariant.contains_index_loop
     (i, found)
 
 /-- [exact::policy_invariant::contains_index]:
-    Source: 'exact/src/policy_invariant.rs', lines 133:0-141:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 153:0-161:1 -/
 @[reducible]
 def policy_invariant.contains_index
   (indices : Slice Std.Usize) (index : Std.Usize) : Result Bool := do
   policy_invariant.contains_index_loop indices index 0#usize false
 
 /-- [exact::policy_invariant::state_expression]:
-    Source: 'exact/src/policy_invariant.rs', lines 157:0-183:1
+    Source: 'exact/src/policy_invariant.rs', lines 177:0-203:1
     Visibility: public -/
 def policy_invariant.state_expression
   (expression : amount.ScalarExpr Std.Usize) (state : Slice Std.Usize) :
@@ -31307,7 +31307,7 @@ def policy_bellman.directional_scalar
     policy_operator.add_expression difference time
 
 /-- [exact::policy_invariant::scaled]:
-    Source: 'exact/src/policy_invariant.rs', lines 251:0-256:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 271:0-276:1 -/
 def policy_invariant.scaled
   (coefficient : num.Q) (expression : amount.ScalarExpr Std.Usize) :
   Result (amount.ScalarExpr Std.Usize)
@@ -31319,7 +31319,7 @@ def policy_invariant.scaled
   ok (amount.ScalarExpr.Mul se se1)
 
 /-- [exact::policy_invariant::implication_residual]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 281:12-285:13
+    Source: 'exact/src/policy_invariant.rs', lines 301:12-305:13
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.implication_residual_loop0_loop0.body
@@ -31347,7 +31347,7 @@ def policy_invariant.implication_residual_loop0_loop0.body
   else ok (done coefficients)
 
 /-- [exact::policy_invariant::implication_residual]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 281:12-285:13
+    Source: 'exact/src/policy_invariant.rs', lines 301:12-305:13
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.implication_residual_loop0_loop0
@@ -31362,7 +31362,7 @@ def policy_invariant.implication_residual_loop0_loop0
     (coefficients, j)
 
 /-- [exact::policy_invariant::implication_residual]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 274:4-289:5
+    Source: 'exact/src/policy_invariant.rs', lines 294:4-309:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.implication_residual_loop0.body
@@ -31404,7 +31404,7 @@ def policy_invariant.implication_residual_loop0.body
   else ok (done (coefficients, expression, valid))
 
 /-- [exact::policy_invariant::implication_residual]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 274:4-289:5
+    Source: 'exact/src/policy_invariant.rs', lines 294:4-309:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.implication_residual_loop0
@@ -31420,7 +31420,7 @@ def policy_invariant.implication_residual_loop0
     (coefficients, expression, i, valid)
 
 /-- [exact::policy_invariant::implication_residual]: loop body 2:
-    Source: 'exact/src/policy_invariant.rs', lines 294:4-300:5
+    Source: 'exact/src/policy_invariant.rs', lines 314:4-320:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.implication_residual_loop1.body
@@ -31449,7 +31449,7 @@ def policy_invariant.implication_residual_loop1.body
   else ok (done expression)
 
 /-- [exact::policy_invariant::implication_residual]: loop 2:
-    Source: 'exact/src/policy_invariant.rs', lines 294:4-300:5
+    Source: 'exact/src/policy_invariant.rs', lines 314:4-320:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.implication_residual_loop1
@@ -31463,7 +31463,7 @@ def policy_invariant.implication_residual_loop1
     (expression, i)
 
 /-- [exact::policy_invariant::implication_residual]:
-    Source: 'exact/src/policy_invariant.rs', lines 261:0-302:1
+    Source: 'exact/src/policy_invariant.rs', lines 281:0-322:1
     Visibility: public -/
 def policy_invariant.implication_residual
   (state : Slice Std.Usize) (target : policy_invariant.StateConstraint)
@@ -40217,7 +40217,7 @@ def policy_interval.ScalarInterval.Insts.CoreCloneClone.clone
   ok { lower := q, upper := q1 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::ImplicationProof}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 54:4-84:5
+    Source: 'exact/src/policy_invariant.rs', lines 63:4-104:5
     Visibility: public -/
 def policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone
   (self : policy_invariant.ImplicationProof) :
@@ -40245,10 +40245,69 @@ def policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone
     let ip2 ←
       policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone child
     ok (policy_invariant.ImplicationProof.Bounds coordinate si ip ip1 ip2)
+  | policy_invariant.ImplicationProof.Condition left right when_le otherwise =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize right
+    let ip ←
+      policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone when_le
+    let ip1 ←
+      policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone otherwise
+    ok (policy_invariant.ImplicationProof.Condition se se1 ip ip1)
 partial_fixpoint
 
+/-- [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::LogRatioWitness}::clone]:
+    Source: 'exact/src/policy_log_bound.rs', lines 60:9-60:14
+    Visibility: public -/
+def policy_log_bound.LogRatioWitness.Insts.CoreCloneClone.clone
+  (self : policy_log_bound.LogRatioWitness) :
+  Result policy_log_bound.LogRatioWitness
+  := do
+  let i ← lift (core.clone.impls.CloneUsize.clone self.numerator)
+  let i1 ← lift (core.clone.impls.CloneUsize.clone self.denominator)
+  let pq ← num.PosQ.Insts.CoreCloneClone.clone self.coefficient
+  let se ←
+    amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+      self.ratio
+  let q ← num.Q.Insts.CoreCloneClone.clone self.denominator_floor
+  let ip ←
+    policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone
+      self.floor_proof
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.ratio_floor
+  let ip1 ←
+    policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone
+      self.ratio_floor_proof
+  let ip2 ←
+    policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone
+      self.product_lower_proof
+  let ip3 ←
+    policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone
+      self.product_upper_proof
+  ok
+    {
+      numerator := i,
+      denominator := i1,
+      coefficient := pq,
+      ratio := se,
+      denominator_floor := q,
+      floor_proof := ip,
+      ratio_floor := q1,
+      ratio_floor_proof := ip1,
+      product_lower_proof := ip2,
+      product_upper_proof := ip3
+    }
+
+/-- Trait implementation: [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::LogRatioWitness}]
+    Source: 'exact/src/policy_log_bound.rs', lines 60:9-60:14 -/
+@[reducible]
+def policy_log_bound.LogRatioWitness.Insts.CoreCloneClone : core.clone.Clone
+  policy_log_bound.LogRatioWitness := {
+  clone := policy_log_bound.LogRatioWitness.Insts.CoreCloneClone.clone
+}
+
 /-- [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::LogComparisonWitness}::clone]:
-    Source: 'exact/src/policy_log_bound.rs', lines 37:9-37:14
+    Source: 'exact/src/policy_log_bound.rs', lines 46:9-46:14
     Visibility: public -/
 def policy_log_bound.LogComparisonWitness.Insts.CoreCloneClone.clone
   (self : policy_log_bound.LogComparisonWitness) :
@@ -40277,7 +40336,7 @@ def policy_log_bound.LogComparisonWitness.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::LogComparisonWitness}]
-    Source: 'exact/src/policy_log_bound.rs', lines 37:9-37:14 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 46:9-46:14 -/
 @[reducible]
 def policy_log_bound.LogComparisonWitness.Insts.CoreCloneClone :
   core.clone.Clone policy_log_bound.LogComparisonWitness := {
@@ -40285,7 +40344,7 @@ def policy_log_bound.LogComparisonWitness.Insts.CoreCloneClone :
 }
 
 /-- [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::LogBoundWitness}::clone]:
-    Source: 'exact/src/policy_log_bound.rs', lines 22:9-22:14
+    Source: 'exact/src/policy_log_bound.rs', lines 23:9-23:14
     Visibility: public -/
 def policy_log_bound.LogBoundWitness.Insts.CoreCloneClone.clone
   (self : policy_log_bound.LogBoundWitness) :
@@ -40303,9 +40362,18 @@ def policy_log_bound.LogBoundWitness.Insts.CoreCloneClone.clone
       policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone __self_1
     let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_2
     ok (policy_log_bound.LogBoundWitness.Tangent q ip pq)
+  | policy_log_bound.LogBoundWitness.Secant __self_0 __self_1 __self_2 __self_3
+    =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let ip ←
+      policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone __self_1
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_2
+    let ip1 ←
+      policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone __self_3
+    ok (policy_log_bound.LogBoundWitness.Secant q ip q1 ip1)
 
 /-- Trait implementation: [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::LogBoundWitness}]
-    Source: 'exact/src/policy_log_bound.rs', lines 22:9-22:14 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 23:9-23:14 -/
 @[reducible]
 def policy_log_bound.LogBoundWitness.Insts.CoreCloneClone : core.clone.Clone
   policy_log_bound.LogBoundWitness := {
@@ -40313,7 +40381,7 @@ def policy_log_bound.LogBoundWitness.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::ResidualCertificate}::clone]:
-    Source: 'exact/src/policy_log_bound.rs', lines 48:9-48:14
+    Source: 'exact/src/policy_log_bound.rs', lines 74:9-74:14
     Visibility: public -/
 def policy_log_bound.ResidualCertificate.Insts.CoreCloneClone.clone
   (self : policy_log_bound.ResidualCertificate) :
@@ -40342,6 +40410,20 @@ def policy_log_bound.ResidualCertificate.Insts.CoreCloneClone.clone
     let ip ←
       policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone __self_2
     ok (policy_log_bound.ResidualCertificate.LogComparisons v v1 ip)
+  | policy_log_bound.ResidualCertificate.LogRatios __self_0 __self_1 __self_2
+    __self_3 =>
+    let v ←
+      alloc.vec.CloneVec.clone
+        policy_log_bound.LogRatioWitness.Insts.CoreCloneClone __self_0
+    let v1 ←
+      alloc.vec.CloneVec.clone
+        policy_log_bound.LogComparisonWitness.Insts.CoreCloneClone __self_1
+    let v2 ←
+      alloc.vec.CloneVec.clone
+        policy_log_bound.LogBoundWitness.Insts.CoreCloneClone __self_2
+    let ip ←
+      policy_invariant.ImplicationProof.Insts.CoreCloneClone.clone __self_3
+    ok (policy_log_bound.ResidualCertificate.LogRatios v v1 v2 ip)
 
 /-- [exact::policy_growth::{impl core::clone::Clone for exact::policy_growth::BiasBoundsWitness}::clone]:
     Source: 'exact/src/policy_growth.rs', lines 42:9-42:14
@@ -40489,7 +40571,7 @@ def policy_growth.bias_bound_residual
     ok { scalar := se2, logarithms }
 
 /-- [exact::policy_invariant::state_bounds_unbounded]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 237:4-247:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 257:4-267:5 -/
 @[rust_loop_body]
 def policy_invariant.state_bounds_unbounded_loop.body
   (state : Slice Std.Usize)
@@ -40519,7 +40601,7 @@ def policy_invariant.state_bounds_unbounded_loop.body
   else ok (done valid)
 
 /-- [exact::policy_invariant::state_bounds_unbounded]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 237:4-247:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 257:4-267:5 -/
 @[rust_loop]
 def policy_invariant.state_bounds_unbounded_loop
   (state : Slice Std.Usize)
@@ -40533,7 +40615,7 @@ def policy_invariant.state_bounds_unbounded_loop
     (i, valid)
 
 /-- [exact::policy_invariant::state_bounds_unbounded]:
-    Source: 'exact/src/policy_invariant.rs', lines 234:0-249:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 254:0-269:1 -/
 @[reducible]
 def policy_invariant.state_bounds_unbounded
   (state : Slice Std.Usize)
@@ -40565,7 +40647,7 @@ def policy_invariant.StateConstraint.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::invariant_constraints]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 780:4-785:5
+    Source: 'exact/src/policy_invariant.rs', lines 995:4-1000:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.invariant_constraints_loop0.body
@@ -40591,7 +40673,7 @@ def policy_invariant.invariant_constraints_loop0.body
   else ok (done initial_valid)
 
 /-- [exact::policy_invariant::invariant_constraints]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 780:4-785:5
+    Source: 'exact/src/policy_invariant.rs', lines 995:4-1000:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.invariant_constraints_loop0
@@ -40607,7 +40689,7 @@ def policy_invariant.invariant_constraints_loop0
     (j, initial_valid)
 
 /-- [exact::policy_invariant::invariant_constraints]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 799:4-804:5
+    Source: 'exact/src/policy_invariant.rs', lines 1014:4-1019:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.invariant_constraints_loop1.body
@@ -40634,7 +40716,7 @@ def policy_invariant.invariant_constraints_loop1.body
   else ok (done valid)
 
 /-- [exact::policy_invariant::invariant_constraints]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 799:4-804:5
+    Source: 'exact/src/policy_invariant.rs', lines 1014:4-1019:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.invariant_constraints_loop1
@@ -40649,7 +40731,7 @@ def policy_invariant.invariant_constraints_loop1
     (i, valid)
 
 /-- [exact::policy_invariant::invariant_constraints]:
-    Source: 'exact/src/policy_invariant.rs', lines 765:0-810:1
+    Source: 'exact/src/policy_invariant.rs', lines 980:0-1025:1
     Visibility: public -/
 def policy_invariant.invariant_constraints
   (program : policy_invariant.InvariantProgram)
@@ -40717,7 +40799,7 @@ def policy_invariant.invariant_constraints
   else ok opt.Opt.None
 
 /-- [exact::policy_invariant::append_constraint]:
-    Source: 'exact/src/policy_invariant.rs', lines 689:0-691:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 904:0-906:1 -/
 def policy_invariant.append_constraint
   (out : alloc.vec.Vec policy_invariant.StateConstraint)
   (added : policy_invariant.StateConstraint) :
@@ -40726,7 +40808,7 @@ def policy_invariant.append_constraint
   alloc.vec.Vec.push out added
 
 /-- [exact::policy_invariant::append_constraints]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 695:4-698:5
+    Source: 'exact/src/policy_invariant.rs', lines 910:4-913:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.append_constraints_loop.body
@@ -40746,7 +40828,7 @@ def policy_invariant.append_constraints_loop.body
   else ok (done out)
 
 /-- [exact::policy_invariant::append_constraints]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 695:4-698:5
+    Source: 'exact/src/policy_invariant.rs', lines 910:4-913:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.append_constraints_loop
@@ -40760,7 +40842,7 @@ def policy_invariant.append_constraints_loop
     (out, i)
 
 /-- [exact::policy_invariant::append_constraints]:
-    Source: 'exact/src/policy_invariant.rs', lines 693:0-699:1
+    Source: 'exact/src/policy_invariant.rs', lines 908:0-914:1
     Visibility: public -/
 @[reducible]
 def policy_invariant.append_constraints
@@ -41820,8 +41902,887 @@ def policy_residual.residual_interval
     policy_residual.residual_interval_loop residual.logarithms bounds log_terms
       value 0#usize
 
+/-- [exact::policy_normalization::normalize_product]:
+    Source: 'exact/src/policy_normalization.rs', lines 86:0-107:1
+    Visibility: public -/
+def policy_normalization.normalize_product
+  (left : amount.ScalarExpr Std.Usize) (right : amount.ScalarExpr Std.Usize) :
+  Result (amount.ScalarExpr Std.Usize)
+  := do
+  match left with
+  | amount.ScalarExpr.Const value =>
+    let b ← num.Q.is_zero value
+    if b
+    then let q ← num.Q.zero
+         policy_operator.constant_expression q
+    else
+      let q ← num.Q.one
+      let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+      if b1
+      then
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      else
+        match right with
+        | amount.ScalarExpr.Const value1 =>
+          let b2 ← num.Q.is_zero value1
+          if b2
+          then let q1 ← num.Q.zero
+               policy_operator.constant_expression q1
+          else
+            let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq value1 q
+            if b3
+            then
+              amount.ScalarExpr.Insts.CoreCloneClone.clone
+                core.clone.CloneUsize left
+            else
+              let se ←
+                amount.ScalarExpr.Insts.CoreCloneClone.clone
+                  core.clone.CloneUsize left
+              let se1 ←
+                amount.ScalarExpr.Insts.CoreCloneClone.clone
+                  core.clone.CloneUsize right
+              ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Input _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Add _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Mul _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Neg _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.DivOr _ _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Least _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Greatest _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.IfLe _ _ _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+        | amount.ScalarExpr.Round _ _ _ =>
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Input _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Add _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Mul _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Neg _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.DivOr _ _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Least _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Greatest _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.IfLe _ _ _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Round _ _ _ =>
+    match right with
+    | amount.ScalarExpr.Const value =>
+      let b ← num.Q.is_zero value
+      if b
+      then let q ← num.Q.zero
+           policy_operator.constant_expression q
+      else
+        let q ← num.Q.one
+        let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq value q
+        if b1
+        then
+          amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+            left
+        else
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              left
+          let se1 ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              right
+          ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Input _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Add _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Mul _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Neg _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.DivOr _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Least _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Greatest _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.IfLe _ _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+    | amount.ScalarExpr.Round _ _ _ =>
+      let se ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize left
+      let se1 ←
+        amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+          right
+      ok (amount.ScalarExpr.Mul se se1)
+
 /-- [exact::policy_normalization::specialize_expression]:
-    Source: 'exact/src/policy_normalization.rs', lines 84:0-141:1
+    Source: 'exact/src/policy_normalization.rs', lines 111:0-169:1
     Visibility: public -/
 def policy_normalization.specialize_expression
   (expression : amount.ScalarExpr Std.Usize)
@@ -41840,9 +42801,9 @@ def policy_normalization.specialize_expression
     let se1 ← policy_normalization.specialize_expression b bounds
     ok (amount.ScalarExpr.Add se se1)
   | amount.ScalarExpr.Mul a b =>
-    let se ← policy_normalization.specialize_expression a bounds
-    let se1 ← policy_normalization.specialize_expression b bounds
-    ok (amount.ScalarExpr.Mul se se1)
+    let left ← policy_normalization.specialize_expression a bounds
+    let right ← policy_normalization.specialize_expression b bounds
+    policy_normalization.normalize_product left right
   | amount.ScalarExpr.Neg a =>
     let se ← policy_normalization.specialize_expression a bounds
     ok (amount.ScalarExpr.Neg se)
@@ -41881,7 +42842,7 @@ def policy_normalization.specialize_expression
 partial_fixpoint
 
 /-- [exact::policy_normalization::add_coordinate]: loop body 0:
-    Source: 'exact/src/policy_normalization.rs', lines 19:4-22:5 -/
+    Source: 'exact/src/policy_normalization.rs', lines 21:4-24:5 -/
 @[rust_loop_body]
 def policy_normalization.add_coordinate_loop.body
   (coordinates : alloc.vec.Vec Std.Usize) (coordinate : Std.Usize)
@@ -41899,7 +42860,7 @@ def policy_normalization.add_coordinate_loop.body
   else ok (done found)
 
 /-- [exact::policy_normalization::add_coordinate]: loop 0:
-    Source: 'exact/src/policy_normalization.rs', lines 19:4-22:5 -/
+    Source: 'exact/src/policy_normalization.rs', lines 21:4-24:5 -/
 @[rust_loop]
 def policy_normalization.add_coordinate_loop
   (coordinates : alloc.vec.Vec Std.Usize) (coordinate : Std.Usize)
@@ -41912,7 +42873,7 @@ def policy_normalization.add_coordinate_loop
     (found, index)
 
 /-- [exact::policy_normalization::add_coordinate]:
-    Source: 'exact/src/policy_normalization.rs', lines 16:0-26:1 -/
+    Source: 'exact/src/policy_normalization.rs', lines 18:0-28:1 -/
 def policy_normalization.add_coordinate
   (coordinates : alloc.vec.Vec Std.Usize) (coordinate : Std.Usize) :
   Result (alloc.vec.Vec Std.Usize)
@@ -41925,7 +42886,7 @@ def policy_normalization.add_coordinate
   else alloc.vec.Vec.push coordinates coordinate
 
 /-- [exact::policy_normalization::collect_coordinates]:
-    Source: 'exact/src/policy_normalization.rs', lines 28:0-66:1
+    Source: 'exact/src/policy_normalization.rs', lines 30:0-68:1
     Visibility: public -/
 def policy_normalization.collect_coordinates
   (expression : amount.ScalarExpr Std.Usize)
@@ -42070,7 +43031,7 @@ def policy_normalization.collect_coordinates
 partial_fixpoint
 
 /-- [exact::policy_normalization::normalize_expression]:
-    Source: 'exact/src/policy_normalization.rs', lines 70:0-80:1
+    Source: 'exact/src/policy_normalization.rs', lines 72:0-82:1
     Visibility: public -/
 def policy_normalization.normalize_expression
   (expression : amount.ScalarExpr Std.Usize) :
@@ -42093,7 +43054,7 @@ def policy_normalization.normalize_expression
   | opt.Opt.Some value => ok value
 
 /-- [exact::policy_normalization::normalized_interval]:
-    Source: 'exact/src/policy_normalization.rs', lines 143:0-149:1
+    Source: 'exact/src/policy_normalization.rs', lines 171:0-177:1
     Visibility: public -/
 def policy_normalization.normalized_interval
   (expression : amount.ScalarExpr Std.Usize)
@@ -42105,6 +43066,107 @@ def policy_normalization.normalized_interval
   let se ← policy_normalization.normalize_expression specialized
   policy_interval.expression_interval se bounds
 
+/-- [exact::policy_invariant::condition_expression]:
+    Source: 'exact/src/policy_invariant.rs', lines 453:0-512:1
+    Visibility: public -/
+def policy_invariant.condition_expression
+  (expression : amount.ScalarExpr Std.Usize)
+  (left : amount.ScalarExpr Std.Usize) (right : amount.ScalarExpr Std.Usize)
+  (when_le : Bool) :
+  Result (amount.ScalarExpr Std.Usize)
+  := do
+  match expression with
+  | amount.ScalarExpr.Const _ =>
+    amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+      expression
+  | amount.ScalarExpr.Input _ =>
+    amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+      expression
+  | amount.ScalarExpr.Add a b =>
+    let se ← policy_invariant.condition_expression a left right when_le
+    let se1 ← policy_invariant.condition_expression b left right when_le
+    ok (amount.ScalarExpr.Add se se1)
+  | amount.ScalarExpr.Mul a b =>
+    let se ← policy_invariant.condition_expression a left right when_le
+    let se1 ← policy_invariant.condition_expression b left right when_le
+    ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Neg a =>
+    let se ← policy_invariant.condition_expression a left right when_le
+    ok (amount.ScalarExpr.Neg se)
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let se ← policy_invariant.condition_expression a left right when_le
+    let se1 ← policy_invariant.condition_expression b left right when_le
+    let se2 ←
+      policy_invariant.condition_expression otherwise left right when_le
+    ok (amount.ScalarExpr.DivOr se se1 se2)
+  | amount.ScalarExpr.Least a b =>
+    let se ← policy_invariant.condition_expression a left right when_le
+    let se1 ← policy_invariant.condition_expression b left right when_le
+    ok (amount.ScalarExpr.Least se se1)
+  | amount.ScalarExpr.Greatest a b =>
+    let se ← policy_invariant.condition_expression a left right when_le
+    let se1 ← policy_invariant.condition_expression b left right when_le
+    ok (amount.ScalarExpr.Greatest se se1)
+  | amount.ScalarExpr.IfLe a b selected otherwise =>
+    let b1 ←
+      amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+        core.cmp.PartialEqUsize a left
+    if b1
+    then
+      let b2 ←
+        amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+          core.cmp.PartialEqUsize b right
+      if b2
+      then
+        if when_le
+        then policy_invariant.condition_expression selected left right when_le
+        else policy_invariant.condition_expression otherwise left right when_le
+      else
+        let se ← policy_invariant.condition_expression a left right when_le
+        let se1 ← policy_invariant.condition_expression b left right when_le
+        let se2 ←
+          policy_invariant.condition_expression selected left right when_le
+        let se3 ←
+          policy_invariant.condition_expression otherwise left right when_le
+        ok (amount.ScalarExpr.IfLe se se1 se2 se3)
+    else
+      let se ← policy_invariant.condition_expression a left right when_le
+      let se1 ← policy_invariant.condition_expression b left right when_le
+      let se2 ←
+        policy_invariant.condition_expression selected left right when_le
+      let se3 ←
+        policy_invariant.condition_expression otherwise left right when_le
+      ok (amount.ScalarExpr.IfLe se se1 se2 se3)
+  | amount.ScalarExpr.Round mode quantum a =>
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone quantum
+    let se ← policy_invariant.condition_expression a left right when_le
+    ok (amount.ScalarExpr.Round mode pq se)
+partial_fixpoint
+
+/-- [exact::policy_invariant::condition_constraint]:
+    Source: 'exact/src/policy_invariant.rs', lines 515:0-534:1
+    Visibility: public -/
+def policy_invariant.condition_constraint
+  (state : Slice Std.Usize) (constraint : policy_invariant.StateConstraint)
+  (dimension : Std.Usize) (left : amount.ScalarExpr Std.Usize)
+  (right : amount.ScalarExpr Std.Usize) (when_le : Bool) :
+  Result (opt.Opt policy_invariant.StateConstraint)
+  := do
+  let i := alloc.vec.Vec.len constraint.coefficients
+  let i1 := Slice.len state
+  let remainder_valid ←
+    policy_invariant.expression_in_dimension constraint.remainder dimension
+  if (i = i1) && remainder_valid
+  then
+    let v ←
+      alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone
+        constraint.coefficients
+    let se ←
+      policy_invariant.condition_expression constraint.remainder left right
+        when_le
+    ok (opt.Opt.Some { coefficients := v, remainder := se })
+  else ok opt.Opt.None
+
 /-- Trait implementation: [exact::policy_interval::{impl core::clone::Clone for exact::policy_interval::ScalarInterval}]
     Source: 'exact/src/policy_interval.rs', lines 11:9-11:14 -/
 @[reducible]
@@ -42113,8 +43175,169 @@ def policy_interval.ScalarInterval.Insts.CoreCloneClone : core.clone.Clone
   clone := policy_interval.ScalarInterval.Insts.CoreCloneClone.clone
 }
 
+/-- [exact::policy_invariant::condition_implication]: loop body 0:
+    Source: 'exact/src/policy_invariant.rs', lines 559:4-565:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_invariant.condition_implication_loop0.body
+  (state : Slice Std.Usize) (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (left : amount.ScalarExpr Std.Usize) (right : amount.ScalarExpr Std.Usize)
+  (when_le : Bool)
+  (child_premises : alloc.vec.Vec policy_invariant.StateConstraint)
+  (index : Std.Usize) (valid : Bool) :
+  Result (ControlFlow ((alloc.vec.Vec policy_invariant.StateConstraint) ×
+    Std.Usize × Bool) ((alloc.vec.Vec policy_invariant.StateConstraint) ×
+    Bool))
+  := do
+  let i := Slice.len premises
+  if index < i
+  then
+    if valid
+    then
+      let sc ← Slice.index_usize premises index
+      let i1 := Slice.len bounds
+      let o ←
+        policy_invariant.condition_constraint state sc i1 left right when_le
+      let (child_premises1, valid1) ←
+        match o with
+        | opt.Opt.None => ok (child_premises, false)
+        | opt.Opt.Some value =>
+          do
+          let child_premises2 ← alloc.vec.Vec.push child_premises value
+          ok (child_premises2, valid)
+      let index1 ← index + 1#usize
+      ok (cont (child_premises1, index1, valid1))
+    else ok (done (child_premises, valid))
+  else ok (done (child_premises, valid))
+
+/-- [exact::policy_invariant::condition_implication]: loop 0:
+    Source: 'exact/src/policy_invariant.rs', lines 559:4-565:5
+    Visibility: public -/
+@[rust_loop]
+def policy_invariant.condition_implication_loop0
+  (state : Slice Std.Usize) (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (left : amount.ScalarExpr Std.Usize) (right : amount.ScalarExpr Std.Usize)
+  (when_le : Bool)
+  (child_premises : alloc.vec.Vec policy_invariant.StateConstraint)
+  (index : Std.Usize) (valid : Bool) :
+  Result ((alloc.vec.Vec policy_invariant.StateConstraint) × Bool)
+  := do
+  loop
+    (fun (child_premises1, index1, valid1) =>
+      policy_invariant.condition_implication_loop0.body state premises bounds
+      left right when_le child_premises1 index1 valid1)
+    (child_premises, index, valid)
+
+/-- [exact::policy_invariant::condition_implication]: loop body 1:
+    Source: 'exact/src/policy_invariant.rs', lines 577:4-580:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_invariant.condition_implication_loop1.body
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (child_bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
+  (index : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
+    × Std.Usize) (alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)))
+  := do
+  let i := Slice.len bounds
+  if index < i
+  then
+    let o ← Slice.index_usize bounds index
+    let o1 ←
+      opt.Opt.Insts.CoreCloneClone.clone
+        policy_interval.ScalarInterval.Insts.CoreCloneClone o
+    let child_bounds1 ← alloc.vec.Vec.push child_bounds o1
+    let index1 ← index + 1#usize
+    ok (cont (child_bounds1, index1))
+  else ok (done child_bounds)
+
+/-- [exact::policy_invariant::condition_implication]: loop 1:
+    Source: 'exact/src/policy_invariant.rs', lines 577:4-580:5
+    Visibility: public -/
+@[rust_loop]
+def policy_invariant.condition_implication_loop1
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (child_bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
+  (index : Std.Usize) :
+  Result (alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
+  := do
+  loop
+    (fun (child_bounds1, index1) =>
+      policy_invariant.condition_implication_loop1.body bounds child_bounds1
+      index1)
+    (child_bounds, index)
+
+/-- [exact::policy_invariant::condition_implication]:
+    Source: 'exact/src/policy_invariant.rs', lines 539:0-591:1
+    Visibility: public -/
+def policy_invariant.condition_implication
+  (state : Slice Std.Usize) (target : policy_invariant.StateConstraint)
+  (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (left : amount.ScalarExpr Std.Usize) (right : amount.ScalarExpr Std.Usize)
+  (when_le : Bool) :
+  Result (opt.Opt policy_invariant.Implication)
+  := do
+  let i := Slice.len bounds
+  let b ← policy_invariant.state_indices_valid i state
+  if b
+  then
+    let i1 := Slice.len bounds
+    let b1 ← policy_invariant.expression_in_dimension left i1
+    if b1
+    then
+      let i2 := Slice.len bounds
+      let b2 ← policy_invariant.expression_in_dimension right i2
+      if b2
+      then
+        let i3 := alloc.vec.Vec.len target.coefficients
+        let i4 := Slice.len state
+        if i3 != i4
+        then ok opt.Opt.None
+        else
+          let i5 := Slice.len bounds
+          let b3 ←
+            policy_invariant.expression_in_dimension target.remainder i5
+          if b3
+          then
+            let (child_premises, valid) ←
+              policy_invariant.condition_implication_loop0 state premises
+                bounds left right when_le (alloc.vec.Vec.new
+                policy_invariant.StateConstraint) 0#usize true
+            if valid
+            then
+              let comparison ←
+                if when_le
+                then policy_operator.subtract_expression right left
+                else policy_operator.subtract_expression left right
+              let sc ← policy_state.state_form state comparison
+              let child_premises1 ← alloc.vec.Vec.push child_premises sc
+              let child_bounds ←
+                policy_invariant.condition_implication_loop1 bounds
+                  (alloc.vec.Vec.new (opt.Opt policy_interval.ScalarInterval))
+                  0#usize
+              let v ←
+                alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone
+                  target.coefficients
+              let se ←
+                policy_invariant.condition_expression target.remainder left
+                  right when_le
+              ok (opt.Opt.Some
+                {
+                  target := { coefficients := v, remainder := se },
+                  premises := child_premises1,
+                  bounds := child_bounds
+                })
+            else ok opt.Opt.None
+          else ok opt.Opt.None
+      else ok opt.Opt.None
+    else ok opt.Opt.None
+  else ok opt.Opt.None
+
 /-- [exact::policy_invariant::intersect_bounds]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 421:4-424:5
+    Source: 'exact/src/policy_invariant.rs', lines 441:4-444:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.intersect_bounds_loop0.body
@@ -42137,7 +43360,7 @@ def policy_invariant.intersect_bounds_loop0.body
   else ok (done out)
 
 /-- [exact::policy_invariant::intersect_bounds]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 421:4-424:5
+    Source: 'exact/src/policy_invariant.rs', lines 441:4-444:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.intersect_bounds_loop0
@@ -42152,7 +43375,7 @@ def policy_invariant.intersect_bounds_loop0
     (out, i)
 
 /-- [exact::policy_invariant::intersect_bounds]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 421:4-424:5
+    Source: 'exact/src/policy_invariant.rs', lines 441:4-444:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.intersect_bounds_loop1.body
@@ -42175,7 +43398,7 @@ def policy_invariant.intersect_bounds_loop1.body
   else ok (done out)
 
 /-- [exact::policy_invariant::intersect_bounds]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 421:4-424:5
+    Source: 'exact/src/policy_invariant.rs', lines 441:4-444:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.intersect_bounds_loop1
@@ -42190,7 +43413,7 @@ def policy_invariant.intersect_bounds_loop1
     (out, i)
 
 /-- [exact::policy_invariant::intersect_bounds]:
-    Source: 'exact/src/policy_invariant.rs', lines 390:0-429:1
+    Source: 'exact/src/policy_invariant.rs', lines 410:0-449:1
     Visibility: public -/
 def policy_invariant.intersect_bounds
   (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
@@ -42263,7 +43486,7 @@ def policy_invariant.intersect_bounds
           ok (opt.Opt.Some out1)
 
 /-- [exact::policy_invariant::index_position]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 146:4-151:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 166:4-171:5 -/
 @[rust_loop_body]
 def policy_invariant.index_position_loop.body
   (indices : Slice Std.Usize) (index : Std.Usize) (i : Std.Usize)
@@ -42282,7 +43505,7 @@ def policy_invariant.index_position_loop.body
   else ok (done position)
 
 /-- [exact::policy_invariant::index_position]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 146:4-151:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 166:4-171:5 -/
 @[rust_loop]
 def policy_invariant.index_position_loop
   (indices : Slice Std.Usize) (index : Std.Usize) (i : Std.Usize)
@@ -42295,7 +43518,7 @@ def policy_invariant.index_position_loop
     (i, position)
 
 /-- [exact::policy_invariant::index_position]:
-    Source: 'exact/src/policy_invariant.rs', lines 143:0-153:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 163:0-173:1 -/
 @[reducible]
 def policy_invariant.index_position
   (indices : Slice Std.Usize) (index : Std.Usize) :
@@ -42304,7 +43527,7 @@ def policy_invariant.index_position
   policy_invariant.index_position_loop indices index 0#usize opt.Opt.None
 
 /-- [exact::policy_invariant::coordinate_bound]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 361:4-364:5
+    Source: 'exact/src/policy_invariant.rs', lines 381:4-384:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.coordinate_bound_loop.body
@@ -42323,7 +43546,7 @@ def policy_invariant.coordinate_bound_loop.body
   else ok (done coefficients)
 
 /-- [exact::policy_invariant::coordinate_bound]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 361:4-364:5
+    Source: 'exact/src/policy_invariant.rs', lines 381:4-384:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.coordinate_bound_loop
@@ -42337,7 +43560,7 @@ def policy_invariant.coordinate_bound_loop
     (coefficients, i)
 
 /-- [exact::policy_invariant::coordinate_bound]:
-    Source: 'exact/src/policy_invariant.rs', lines 348:0-386:1
+    Source: 'exact/src/policy_invariant.rs', lines 368:0-406:1
     Visibility: public -/
 def policy_invariant.coordinate_bound
   (dimension : Std.Usize) (state : Slice Std.Usize) (coordinate : Std.Usize)
@@ -42382,7 +43605,7 @@ def policy_invariant.coordinate_bound
     else ok opt.Opt.None
 
 /-- [exact::policy_invariant::split_bounds]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 326:4-329:5
+    Source: 'exact/src/policy_invariant.rs', lines 346:4-349:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.split_bounds_loop.body
@@ -42405,7 +43628,7 @@ def policy_invariant.split_bounds_loop.body
   else ok (done out)
 
 /-- [exact::policy_invariant::split_bounds]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 326:4-329:5
+    Source: 'exact/src/policy_invariant.rs', lines 346:4-349:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.split_bounds_loop
@@ -42419,7 +43642,7 @@ def policy_invariant.split_bounds_loop
     (out, i)
 
 /-- [exact::policy_invariant::split_bounds]:
-    Source: 'exact/src/policy_invariant.rs', lines 306:0-344:1
+    Source: 'exact/src/policy_invariant.rs', lines 326:0-364:1
     Visibility: public -/
 def policy_invariant.split_bounds
   (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
@@ -42474,7 +43697,7 @@ def policy_invariant.split_bounds
         ok (opt.Opt.Some out1)
 
 /-- [exact::policy_invariant::check_implication]:
-    Source: 'exact/src/policy_invariant.rs', lines 434:0-571:1
+    Source: 'exact/src/policy_invariant.rs', lines 596:0-786:1
     Visibility: public -/
 def policy_invariant.check_implication
   (state : Slice Std.Usize) (target : policy_invariant.StateConstraint)
@@ -42563,10 +43786,37 @@ def policy_invariant.check_implication
           | certificate.Verdict.Rejected _ => ok v1
         | certificate.Verdict.Refuted _ _ _ => ok v
         | certificate.Verdict.Rejected _ => ok v
+  | policy_invariant.ImplicationProof.Condition left right when_le otherwise =>
+    let o ←
+      policy_invariant.condition_implication state target premises bounds left
+        right true
+    match o with
+    | opt.Opt.None =>
+      ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+    | opt.Opt.Some value =>
+      let o1 ←
+        policy_invariant.condition_implication state target premises bounds
+          left right false
+      match o1 with
+      | opt.Opt.None =>
+        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+      | opt.Opt.Some value1 =>
+        let s := alloc.vec.Vec.deref value.premises
+        let s1 := alloc.vec.Vec.deref value.bounds
+        let v ←
+          policy_invariant.check_implication state value.target s s1 when_le
+        match v with
+        | certificate.Verdict.Established _ =>
+          let s2 := alloc.vec.Vec.deref value1.premises
+          let s3 := alloc.vec.Vec.deref value1.bounds
+          policy_invariant.check_implication state value1.target s2 s3
+            otherwise
+        | certificate.Verdict.Refuted _ _ _ => ok v
+        | certificate.Verdict.Rejected _ => ok v
 partial_fixpoint
 
 /-- [exact::policy_residual_implication::check_residual_implication]:
-    Source: 'exact/src/policy_residual_implication.rs', lines 38:0-176:1
+    Source: 'exact/src/policy_residual_implication.rs', lines 38:0-188:1
     Visibility: public -/
 def policy_residual_implication.check_residual_implication
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
@@ -42659,10 +43909,12 @@ def policy_residual_implication.check_residual_implication
           | certificate.Verdict.Rejected _ => ok v1
         | certificate.Verdict.Refuted _ _ _ => ok v
         | certificate.Verdict.Rejected _ => ok v
+  | policy_invariant.ImplicationProof.Condition _ _ _ _ =>
+    ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 partial_fixpoint
 
 /-- [exact::policy_log_bound::check_argument_floor]:
-    Source: 'exact/src/policy_log_bound.rs', lines 114:0-130:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 195:0-211:1 -/
 def policy_log_bound.check_argument_floor
   (state : Slice Std.Usize) (argument : amount.ScalarExpr Std.Usize)
   (premises : Slice policy_invariant.StateConstraint)
@@ -42680,7 +43932,7 @@ def policy_log_bound.check_argument_floor
   else ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::policy_log_bound::check_log_floor]:
-    Source: 'exact/src/policy_log_bound.rs', lines 132:0-147:1
+    Source: 'exact/src/policy_log_bound.rs', lines 213:0-258:1
     Visibility: public -/
 def policy_log_bound.check_log_floor
   (state : Slice Std.Usize) (argument : amount.ScalarExpr Std.Usize)
@@ -42689,17 +43941,68 @@ def policy_log_bound.check_log_floor
   (witness : policy_log_bound.LogBoundWitness) :
   Result (certificate.Verdict Unit)
   := do
-  let (floor, proof) ←
-    match witness with
-    | policy_log_bound.LogBoundWitness.Monotone floor1 proof1 =>
-      ok (floor1, proof1)
-    | policy_log_bound.LogBoundWitness.Tangent floor1 proof1 _ =>
-      ok (floor1, proof1)
-  policy_log_bound.check_argument_floor state argument premises bounds floor
-    proof
+  match witness with
+  | policy_log_bound.LogBoundWitness.Monotone floor proof =>
+    policy_log_bound.check_argument_floor state argument premises bounds floor
+      proof
+  | policy_log_bound.LogBoundWitness.Tangent floor proof _ =>
+    policy_log_bound.check_argument_floor state argument premises bounds floor
+      proof
+  | policy_log_bound.LogBoundWitness.Secant floor proof ceiling ceiling_proof
+    =>
+    let v ←
+      policy_log_bound.check_argument_floor state argument premises bounds
+        floor proof
+    match v with
+    | certificate.Verdict.Established _ =>
+      let se ← policy_operator.constant_expression ceiling
+      let expression ← policy_operator.subtract_expression se argument
+      let sc ← policy_state.state_form state expression
+      policy_invariant.check_implication state sc premises bounds ceiling_proof
+    | certificate.Verdict.Refuted _ _ _ => ok v
+    | certificate.Verdict.Rejected _ => ok v
+
+/-- [exact::policy_log_bound::secant_bound_expression]:
+    Source: 'exact/src/policy_log_bound.rs', lines 156:0-193:1
+    Visibility: public -/
+def policy_log_bound.secant_bound_expression
+  (coefficient : num.Q) (argument : amount.ScalarExpr Std.Usize)
+  (floor : num.Q) (ceiling : num.Q) (log_terms : Std.U64) :
+  Result (opt.Opt (amount.ScalarExpr Std.Usize))
+  := do
+  let b ← num.Q.is_positive coefficient
+  if b
+  then
+    let q ← num.Q.sub ceiling floor
+    match q with
+    | num.Q.Zero => ok opt.Opt.None
+    | num.Q.Of s size =>
+      match s with
+      | num.Sign.Pos =>
+        let o ← logarithm.log_interval floor log_terms
+        match o with
+        | opt.Opt.None => ok opt.Opt.None
+        | opt.Opt.Some value =>
+          let o1 ← logarithm.log_interval ceiling log_terms
+          match o1 with
+          | opt.Opt.None => ok opt.Opt.None
+          | opt.Opt.Some value1 =>
+            let q1 ← num.Q.mul coefficient value.lower
+            let constant ← policy_operator.constant_expression q1
+            let difference ← num.Q.sub value1.lower value.lower
+            let q2 ← num.Q.over difference num.Sign.Pos size
+            let slope ← num.Q.mul coefficient q2
+            let se ← policy_operator.constant_expression floor
+            let offset ← policy_operator.subtract_expression argument se
+            let se1 ← policy_operator.constant_expression slope
+            let linear ← fee_expression.multiply_expression se1 offset
+            let se2 ← policy_operator.add_expression constant linear
+            ok (opt.Opt.Some se2)
+      | num.Sign.Neg => ok opt.Opt.None
+  else ok opt.Opt.None
 
 /-- [exact::policy_log_bound::log_bound_expression]:
-    Source: 'exact/src/policy_log_bound.rs', lines 69:0-112:1
+    Source: 'exact/src/policy_log_bound.rs', lines 103:0-152:1
     Visibility: public -/
 def policy_log_bound.log_bound_expression
   (coefficient : num.Q) (argument : amount.ScalarExpr Std.Usize)
@@ -42738,9 +44041,12 @@ def policy_log_bound.log_bound_expression
         let se2 ← policy_operator.add_expression constant tangent
         ok (opt.Opt.Some se2)
     else ok opt.Opt.None
+  | policy_log_bound.LogBoundWitness.Secant floor _ ceiling _ =>
+    policy_log_bound.secant_bound_expression coefficient argument floor ceiling
+      log_terms
 
 /-- [exact::policy_log_bound::log_lower_residual]: loop body 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 162:4-212:1
+    Source: 'exact/src/policy_log_bound.rs', lines 273:4-323:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_log_bound.log_lower_residual_loop.body
@@ -42809,7 +44115,7 @@ def policy_log_bound.log_lower_residual_loop.body
     else ok (done (certificate.Verdict.Established scalar))
 
 /-- [exact::policy_log_bound::log_lower_residual]: loop 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 162:4-212:1
+    Source: 'exact/src/policy_log_bound.rs', lines 273:4-323:1
     Visibility: public -/
 @[rust_loop]
 def policy_log_bound.log_lower_residual_loop
@@ -42828,7 +44134,7 @@ def policy_log_bound.log_lower_residual_loop
     (scalar, index, next)
 
 /-- [exact::policy_log_bound::log_lower_residual]:
-    Source: 'exact/src/policy_log_bound.rs', lines 151:0-212:1
+    Source: 'exact/src/policy_log_bound.rs', lines 262:0-323:1
     Visibility: public -/
 def policy_log_bound.log_lower_residual
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
@@ -42844,7 +44150,7 @@ def policy_log_bound.log_lower_residual
     bounds witnesses log_terms scalar 0#usize 0#usize
 
 /-- [exact::policy_log_bound::check_log_bound_residual]:
-    Source: 'exact/src/policy_log_bound.rs', lines 474:0-500:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 815:0-841:1 -/
 def policy_log_bound.check_log_bound_residual
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
   (premises : Slice policy_invariant.StateConstraint)
@@ -42866,7 +44172,7 @@ def policy_log_bound.check_log_bound_residual
     ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::policy_log_bound::remaining_logarithms]: loop body 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 405:4-413:5 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 516:4-524:5 -/
 @[rust_loop_body]
 def policy_log_bound.remaining_logarithms_loop.body
   (v : alloc.vec.Vec policy_residual.LogTerm) (coefficients : Slice num.Q)
@@ -42898,7 +44204,7 @@ def policy_log_bound.remaining_logarithms_loop.body
   else ok (done logarithms)
 
 /-- [exact::policy_log_bound::remaining_logarithms]: loop 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 405:4-413:5 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 516:4-524:5 -/
 @[rust_loop]
 def policy_log_bound.remaining_logarithms_loop
   (v : alloc.vec.Vec policy_residual.LogTerm) (coefficients : Slice num.Q)
@@ -42912,7 +44218,7 @@ def policy_log_bound.remaining_logarithms_loop
     (logarithms, index)
 
 /-- [exact::policy_log_bound::remaining_logarithms]:
-    Source: 'exact/src/policy_log_bound.rs', lines 396:0-415:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 507:0-526:1 -/
 def policy_log_bound.remaining_logarithms
   (target : policy_residual.PolicyResidual) (coefficients : Slice num.Q) :
   Result (opt.Opt (alloc.vec.Vec policy_residual.LogTerm))
@@ -42928,7 +44234,7 @@ def policy_log_bound.remaining_logarithms
     ok (opt.Opt.Some logarithms)
 
 /-- [exact::policy_log_bound::log_comparison_constant]:
-    Source: 'exact/src/policy_log_bound.rs', lines 325:0-332:1
+    Source: 'exact/src/policy_log_bound.rs', lines 436:0-443:1
     Visibility: public -/
 def policy_log_bound.log_comparison_constant
   (witness : policy_log_bound.LogComparisonWitness) (log_terms : Std.U64) :
@@ -42944,7 +44250,7 @@ def policy_log_bound.log_comparison_constant
     ok (opt.Opt.Some q2)
 
 /-- [exact::policy_log_bound::comparison_indices_valid]:
-    Source: 'exact/src/policy_log_bound.rs', lines 245:0-254:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 356:0-365:1 -/
 def policy_log_bound.comparison_indices_valid
   (target : policy_residual.PolicyResidual)
   (witness : policy_log_bound.LogComparisonWitness) :
@@ -42971,7 +44277,7 @@ def policy_log_bound.comparison_indices_valid
           ok (¬ b1)
 
 /-- [exact::policy_log_bound::log_comparison_expression]:
-    Source: 'exact/src/policy_log_bound.rs', lines 233:0-243:1
+    Source: 'exact/src/policy_log_bound.rs', lines 344:0-354:1
     Visibility: public -/
 def policy_log_bound.log_comparison_expression
   (numerator : amount.ScalarExpr Std.Usize)
@@ -42984,7 +44290,7 @@ def policy_log_bound.log_comparison_expression
   policy_operator.subtract_expression numerator scaled
 
 /-- [exact::policy_log_bound::check_log_comparison_support]:
-    Source: 'exact/src/policy_log_bound.rs', lines 274:0-321:1
+    Source: 'exact/src/policy_log_bound.rs', lines 385:0-432:1
     Visibility: public -/
 def policy_log_bound.check_log_comparison_support
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
@@ -43018,7 +44324,7 @@ def policy_log_bound.check_log_comparison_support
   else ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::policy_log_bound::comparison_remainders]:
-    Source: 'exact/src/policy_log_bound.rs', lines 258:0-272:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 369:0-383:1 -/
 def policy_log_bound.comparison_remainders
   (numerator : num.Q) (denominator : num.Q) (coefficient : num.PosQ) :
   Result (opt.Opt (num.Q × num.Q))
@@ -43044,7 +44350,7 @@ def policy_log_bound.comparison_remainders
   else ok opt.Opt.None
 
 /-- [exact::policy_log_bound::apply_log_comparison]:
-    Source: 'exact/src/policy_log_bound.rs', lines 339:0-394:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 450:0-505:1 -/
 def policy_log_bound.apply_log_comparison
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
   (premises : Slice policy_invariant.StateConstraint)
@@ -43104,7 +44410,7 @@ def policy_log_bound.apply_log_comparison
       ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::policy_log_bound::grouped_coefficients]: loop body 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 219:4-227:5 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 330:4-338:5 -/
 @[rust_loop_body]
 def policy_log_bound.grouped_coefficients_loop.body
   (target : policy_residual.PolicyResidual)
@@ -43129,7 +44435,7 @@ def policy_log_bound.grouped_coefficients_loop.body
   else ok (done coefficients)
 
 /-- [exact::policy_log_bound::grouped_coefficients]: loop 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 219:4-227:5 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 330:4-338:5 -/
 @[rust_loop]
 def policy_log_bound.grouped_coefficients_loop
   (target : policy_residual.PolicyResidual)
@@ -43143,7 +44449,7 @@ def policy_log_bound.grouped_coefficients_loop
     (coefficients, index)
 
 /-- [exact::policy_log_bound::grouped_coefficients]:
-    Source: 'exact/src/policy_log_bound.rs', lines 216:0-229:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 327:0-340:1 -/
 @[reducible]
 def policy_log_bound.grouped_coefficients
   (target : policy_residual.PolicyResidual) :
@@ -43153,7 +44459,7 @@ def policy_log_bound.grouped_coefficients
     0#usize
 
 /-- [exact::policy_log_bound::log_comparison_residual]: loop body 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 432:4-472:1
+    Source: 'exact/src/policy_log_bound.rs', lines 773:4-813:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_log_bound.log_comparison_residual_loop.body
@@ -43196,7 +44502,7 @@ def policy_log_bound.log_comparison_residual_loop.body
         { scalar := reduction.scalar, logarithms := value }))
 
 /-- [exact::policy_log_bound::log_comparison_residual]: loop 0:
-    Source: 'exact/src/policy_log_bound.rs', lines 432:4-472:1
+    Source: 'exact/src/policy_log_bound.rs', lines 773:4-813:1
     Visibility: public -/
 @[rust_loop]
 def policy_log_bound.log_comparison_residual_loop
@@ -43216,7 +44522,7 @@ def policy_log_bound.log_comparison_residual_loop
     (reduction, index)
 
 /-- [exact::policy_log_bound::log_comparison_residual]:
-    Source: 'exact/src/policy_log_bound.rs', lines 419:0-472:1
+    Source: 'exact/src/policy_log_bound.rs', lines 760:0-813:1
     Visibility: public -/
 def policy_log_bound.log_comparison_residual
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
@@ -43234,8 +44540,284 @@ def policy_log_bound.log_comparison_residual
     target.logarithms premises bounds comparisons log_terms
     { scalar := se, coefficients := v } 0#usize
 
+/-- [exact::policy_log_bound::ratio_remainder]: loop body 0:
+    Source: 'exact/src/policy_log_bound.rs', lines 710:4-713:5 -/
+@[rust_loop_body]
+def policy_log_bound.ratio_remainder_loop.body
+  (remaining : alloc.vec.Vec policy_residual.LogTerm)
+  (logarithms : alloc.vec.Vec policy_residual.LogTerm) (index : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec policy_residual.LogTerm) × Std.Usize)
+    (alloc.vec.Vec policy_residual.LogTerm))
+  := do
+  let i := alloc.vec.Vec.len remaining
+  if index < i
+  then
+    let lt ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        policy_residual.LogTerm) remaining index
+    let lt1 ← policy_residual.LogTerm.Insts.CoreCloneClone.clone lt
+    let logarithms1 ← alloc.vec.Vec.push logarithms lt1
+    let index1 ← index + 1#usize
+    ok (cont (logarithms1, index1))
+  else ok (done logarithms)
+
+/-- [exact::policy_log_bound::ratio_remainder]: loop 0:
+    Source: 'exact/src/policy_log_bound.rs', lines 710:4-713:5 -/
+@[rust_loop]
+def policy_log_bound.ratio_remainder_loop
+  (remaining : alloc.vec.Vec policy_residual.LogTerm)
+  (logarithms : alloc.vec.Vec policy_residual.LogTerm) (index : Std.Usize) :
+  Result (alloc.vec.Vec policy_residual.LogTerm)
+  := do
+  loop
+    (fun (logarithms1, index1) => policy_log_bound.ratio_remainder_loop.body
+      remaining logarithms1 index1)
+    (logarithms, index)
+
+/-- [exact::policy_log_bound::ratio_remainder]:
+    Source: 'exact/src/policy_log_bound.rs', lines 699:0-720:1 -/
+def policy_log_bound.ratio_remainder
+  (target : policy_residual.PolicyResidual)
+  (reduction : policy_log_bound.RatioReduction) :
+  Result (certificate.Verdict policy_residual.PolicyResidual)
+  := do
+  let s := alloc.vec.Vec.deref reduction.coefficients
+  let o ← policy_log_bound.remaining_logarithms target s
+  match o with
+  | opt.Opt.None =>
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.DimensionMismatch)
+  | opt.Opt.Some value =>
+    let logarithms ←
+      policy_log_bound.ratio_remainder_loop value reduction.logarithms 0#usize
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+        target.scalar
+    ok (certificate.Verdict.Established { scalar := se, logarithms })
+
+/-- [exact::policy_log_bound::log_ratio_relation]:
+    Source: 'exact/src/policy_log_bound.rs', lines 540:0-551:1
+    Visibility: public -/
+def policy_log_bound.log_ratio_relation
+  (numerator : amount.ScalarExpr Std.Usize)
+  (denominator : amount.ScalarExpr Std.Usize)
+  (ratio : amount.ScalarExpr Std.Usize) :
+  Result (amount.ScalarExpr Std.Usize)
+  := do
+  let product ← fee_expression.multiply_expression denominator ratio
+  let b ←
+    amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+      core.cmp.PartialEqUsize numerator product
+  if b
+  then let q ← num.Q.zero
+       policy_operator.constant_expression q
+  else policy_operator.subtract_expression numerator product
+
+/-- [exact::policy_log_bound::ratio_indices_valid]:
+    Source: 'exact/src/policy_log_bound.rs', lines 528:0-537:1 -/
+def policy_log_bound.ratio_indices_valid
+  (target : policy_residual.PolicyResidual)
+  (witness : policy_log_bound.LogRatioWitness) :
+  Result Bool
+  := do
+  let i := alloc.vec.Vec.len target.logarithms
+  if witness.numerator >= i
+  then ok false
+  else
+    let i1 := alloc.vec.Vec.len target.logarithms
+    if witness.denominator >= i1
+    then ok false
+    else
+      if witness.numerator = witness.denominator
+      then ok false
+      else
+        let s := alloc.vec.Vec.deref target.logarithms
+        let b ← policy_residual.earlier_argument s witness.numerator
+        if b
+        then ok false
+        else
+          let s1 := alloc.vec.Vec.deref target.logarithms
+          let b1 ← policy_residual.earlier_argument s1 witness.denominator
+          ok (¬ b1)
+
+/-- [exact::policy_log_bound::check_log_ratio_support]:
+    Source: 'exact/src/policy_log_bound.rs', lines 553:0-641:1
+    Visibility: public -/
+def policy_log_bound.check_log_ratio_support
+  (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
+  (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (witness : policy_log_bound.LogRatioWitness) :
+  Result (certificate.Verdict Unit)
+  := do
+  let b ← policy_log_bound.ratio_indices_valid target witness
+  if b
+  then
+    let lt ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        policy_residual.LogTerm) target.logarithms witness.numerator
+    let lt1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        policy_residual.LogTerm) target.logarithms witness.denominator
+    let v ←
+      policy_log_bound.check_argument_floor state lt1.argument premises bounds
+        witness.denominator_floor witness.floor_proof
+    match v with
+    | certificate.Verdict.Established _ =>
+      let v1 ←
+        policy_log_bound.check_argument_floor state witness.ratio premises
+          bounds witness.ratio_floor witness.ratio_floor_proof
+      match v1 with
+      | certificate.Verdict.Established _ =>
+        let relation ←
+          policy_log_bound.log_ratio_relation lt.argument lt1.argument
+            witness.ratio
+        let sc ← policy_state.state_form state relation
+        let v2 ←
+          policy_invariant.check_implication state sc premises bounds
+            witness.product_lower_proof
+        match v2 with
+        | certificate.Verdict.Established _ =>
+          let q ← num.Q.zero
+          let se ← policy_operator.constant_expression q
+          let reverse ← policy_operator.subtract_expression se relation
+          let sc1 ← policy_state.state_form state reverse
+          policy_invariant.check_implication state sc1 premises bounds
+            witness.product_upper_proof
+        | certificate.Verdict.Refuted _ _ _ => ok v2
+        | certificate.Verdict.Rejected _ => ok v2
+      | certificate.Verdict.Refuted _ _ _ => ok v1
+      | certificate.Verdict.Rejected _ => ok v1
+    | certificate.Verdict.Refuted _ _ _ => ok v
+    | certificate.Verdict.Rejected _ => ok v
+  else ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+
+/-- [exact::policy_log_bound::apply_log_ratio]:
+    Source: 'exact/src/policy_log_bound.rs', lines 648:0-697:1 -/
+def policy_log_bound.apply_log_ratio
+  (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
+  (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (witness : policy_log_bound.LogRatioWitness)
+  (reduction : policy_log_bound.RatioReduction) :
+  Result (certificate.Verdict policy_log_bound.RatioReduction)
+  := do
+  let i := alloc.vec.Vec.len reduction.coefficients
+  let i1 := alloc.vec.Vec.len target.logarithms
+  if i != i1
+  then ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+  else
+    let b ← policy_log_bound.ratio_indices_valid target witness
+    if b
+    then
+      let q ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          reduction.coefficients witness.numerator
+      let q1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          reduction.coefficients witness.denominator
+      let o ← policy_log_bound.comparison_remainders q q1 witness.coefficient
+      match o with
+      | opt.Opt.None =>
+        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+      | opt.Opt.Some value =>
+        let (numerator_left, denominator_left) := value
+        let v ←
+          policy_log_bound.check_log_ratio_support state target premises bounds
+            witness
+        match v with
+        | certificate.Verdict.Established _ =>
+          let q2 ← num.PosQ.to_q witness.coefficient
+          let se ←
+            amount.ScalarExpr.Insts.CoreCloneClone.clone core.clone.CloneUsize
+              witness.ratio
+          let v1 ←
+            alloc.vec.Vec.push reduction.logarithms
+              ({ coefficient := q2, argument := se } : policy_residual.LogTerm)
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              num.Q) reduction.coefficients witness.numerator
+          let v2 := index_mut_back numerator_left
+          let (_, index_mut_back1) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              num.Q) v2 witness.denominator
+          let v3 := index_mut_back1 denominator_left
+          ok (certificate.Verdict.Established
+            { coefficients := v3, logarithms := v1 })
+        | certificate.Verdict.Refuted kind loc violation =>
+          ok (certificate.Verdict.Refuted kind loc violation)
+        | certificate.Verdict.Rejected reason =>
+          ok (certificate.Verdict.Rejected reason)
+    else
+      ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+
+/-- [exact::policy_log_bound::log_ratio_residual]: loop body 0:
+    Source: 'exact/src/policy_log_bound.rs', lines 736:4-756:1
+    Visibility: public -/
+@[rust_loop_body]
+def policy_log_bound.log_ratio_residual_loop.body
+  (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
+  (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (ratios : Slice policy_log_bound.LogRatioWitness)
+  (reduction : policy_log_bound.RatioReduction) (index : Std.Usize) :
+  Result (ControlFlow (policy_log_bound.RatioReduction × Std.Usize)
+    (certificate.Verdict policy_residual.PolicyResidual))
+  := do
+  let i := Slice.len ratios
+  if index < i
+  then
+    let lrw ← Slice.index_usize ratios index
+    let v ←
+      policy_log_bound.apply_log_ratio state target premises bounds lrw
+        reduction
+    match v with
+    | certificate.Verdict.Established checked =>
+      let index1 ← index + 1#usize
+      ok (cont (checked, index1))
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (done (certificate.Verdict.Refuted kind loc violation))
+    | certificate.Verdict.Rejected reason =>
+      ok (done (certificate.Verdict.Rejected reason))
+  else let v ← policy_log_bound.ratio_remainder target reduction
+       ok (done v)
+
+/-- [exact::policy_log_bound::log_ratio_residual]: loop 0:
+    Source: 'exact/src/policy_log_bound.rs', lines 736:4-756:1
+    Visibility: public -/
+@[rust_loop]
+def policy_log_bound.log_ratio_residual_loop
+  (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
+  (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (ratios : Slice policy_log_bound.LogRatioWitness)
+  (reduction : policy_log_bound.RatioReduction) (index : Std.Usize) :
+  Result (certificate.Verdict policy_residual.PolicyResidual)
+  := do
+  loop
+    (fun (reduction1, index1) => policy_log_bound.log_ratio_residual_loop.body
+      state target premises bounds ratios reduction1 index1)
+    (reduction, index)
+
+/-- [exact::policy_log_bound::log_ratio_residual]:
+    Source: 'exact/src/policy_log_bound.rs', lines 724:0-756:1
+    Visibility: public -/
+def policy_log_bound.log_ratio_residual
+  (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
+  (premises : Slice policy_invariant.StateConstraint)
+  (bounds : Slice (opt.Opt policy_interval.ScalarInterval))
+  (ratios : Slice policy_log_bound.LogRatioWitness) :
+  Result (certificate.Verdict policy_residual.PolicyResidual)
+  := do
+  let v ← policy_log_bound.grouped_coefficients target
+  policy_log_bound.log_ratio_residual_loop state target premises bounds ratios
+    {
+      coefficients := v,
+      logarithms := (alloc.vec.Vec.new policy_residual.LogTerm)
+    } 0#usize
+
 /-- [exact::policy_log_bound::check_residual_certificate]:
-    Source: 'exact/src/policy_log_bound.rs', lines 504:0-551:1
+    Source: 'exact/src/policy_log_bound.rs', lines 845:0-939:1
     Visibility: public -/
 def policy_log_bound.check_residual_certificate
   (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
@@ -43267,9 +44849,33 @@ def policy_log_bound.check_residual_certificate
       ok (certificate.Verdict.Refuted kind loc violation)
     | certificate.Verdict.Rejected reason =>
       ok (certificate.Verdict.Rejected reason)
+  | policy_log_bound.ResidualCertificate.LogRatios ratios comparisons
+    logarithms scalar =>
+    let s := alloc.vec.Vec.deref ratios
+    let v ←
+      policy_log_bound.log_ratio_residual state target premises bounds s
+    match v with
+    | certificate.Verdict.Established checked =>
+      let s1 := alloc.vec.Vec.deref comparisons
+      let v1 ←
+        policy_log_bound.log_comparison_residual state checked premises bounds
+          s1 log_terms
+      match v1 with
+      | certificate.Verdict.Established checked1 =>
+        let s2 := alloc.vec.Vec.deref logarithms
+        policy_log_bound.check_log_bound_residual state checked1 premises
+          bounds s2 scalar log_terms
+      | certificate.Verdict.Refuted kind loc violation =>
+        ok (certificate.Verdict.Refuted kind loc violation)
+      | certificate.Verdict.Rejected reason =>
+        ok (certificate.Verdict.Rejected reason)
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::policy_invariant::initial_claims]:
-    Source: 'exact/src/policy_invariant.rs', lines 839:0-856:1
+    Source: 'exact/src/policy_invariant.rs', lines 1054:0-1071:1
     Visibility: public -/
 def policy_invariant.initial_claims
   (program : policy_invariant.InvariantProgram)
@@ -43344,7 +44950,7 @@ def policy_growth.check_bias_bounds
         | certificate.Verdict.Rejected _ => ok v
 
 /-- [exact::policy_invariant::transition_constraints]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 932:4-942:5
+    Source: 'exact/src/policy_invariant.rs', lines 1147:4-1157:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.transition_constraints_loop.body
@@ -43379,7 +44985,7 @@ def policy_invariant.transition_constraints_loop.body
   else ok (done (constraints, valid))
 
 /-- [exact::policy_invariant::transition_constraints]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 932:4-942:5
+    Source: 'exact/src/policy_invariant.rs', lines 1147:4-1157:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.transition_constraints_loop
@@ -43396,7 +45002,7 @@ def policy_invariant.transition_constraints_loop
     (constraints, i, valid)
 
 /-- [exact::policy_invariant::transition_constraints]:
-    Source: 'exact/src/policy_invariant.rs', lines 921:0-948:1
+    Source: 'exact/src/policy_invariant.rs', lines 1136:0-1163:1
     Visibility: public -/
 def policy_invariant.transition_constraints
   (dimension : Std.Usize) (state : Slice Std.Usize)
@@ -43415,7 +45021,7 @@ def policy_invariant.transition_constraints
   else ok opt.Opt.None
 
 /-- [exact::policy_invariant::constraint_unchanged]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 824:4-829:5
+    Source: 'exact/src/policy_invariant.rs', lines 1039:4-1044:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.constraint_unchanged_loop0.body
@@ -43448,7 +45054,7 @@ def policy_invariant.constraint_unchanged_loop0.body
   else ok (done unchanged)
 
 /-- [exact::policy_invariant::constraint_unchanged]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 824:4-829:5
+    Source: 'exact/src/policy_invariant.rs', lines 1039:4-1044:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.constraint_unchanged_loop0
@@ -43462,7 +45068,7 @@ def policy_invariant.constraint_unchanged_loop0
     (i, unchanged)
 
 /-- [exact::policy_invariant::constraint_unchanged]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 831:4-835:5
+    Source: 'exact/src/policy_invariant.rs', lines 1046:4-1050:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.constraint_unchanged_loop1.body
@@ -43483,7 +45089,7 @@ def policy_invariant.constraint_unchanged_loop1.body
   else ok (done unchanged)
 
 /-- [exact::policy_invariant::constraint_unchanged]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 831:4-835:5
+    Source: 'exact/src/policy_invariant.rs', lines 1046:4-1050:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.constraint_unchanged_loop1
@@ -43497,7 +45103,7 @@ def policy_invariant.constraint_unchanged_loop1
     (i, unchanged)
 
 /-- [exact::policy_invariant::constraint_unchanged]:
-    Source: 'exact/src/policy_invariant.rs', lines 814:0-837:1
+    Source: 'exact/src/policy_invariant.rs', lines 1029:0-1052:1
     Visibility: public -/
 def policy_invariant.constraint_unchanged
   (state : Slice Std.Usize) (updated : Slice Std.Usize)
@@ -43516,7 +45122,7 @@ def policy_invariant.constraint_unchanged
       0#usize unchanged
 
 /-- [exact::policy_invariant::transition_constraint]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 662:4-674:5
+    Source: 'exact/src/policy_invariant.rs', lines 877:4-889:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.transition_constraint_loop.body
@@ -43553,7 +45159,7 @@ def policy_invariant.transition_constraint_loop.body
   else ok (done (update.substitution, increment, valid))
 
 /-- [exact::policy_invariant::transition_constraint]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 662:4-674:5
+    Source: 'exact/src/policy_invariant.rs', lines 877:4-889:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.transition_constraint_loop
@@ -43570,7 +45176,7 @@ def policy_invariant.transition_constraint_loop
     (increment, i, valid)
 
 /-- [exact::policy_invariant::transition_constraint]:
-    Source: 'exact/src/policy_invariant.rs', lines 645:0-687:1
+    Source: 'exact/src/policy_invariant.rs', lines 860:0-902:1
     Visibility: public -/
 def policy_invariant.transition_constraint
   (dimension : Std.Usize) (state : Slice Std.Usize) (updated : Slice Std.Usize)
@@ -43612,7 +45218,7 @@ def policy_invariant.transition_constraint
     else ok opt.Opt.None
 
 /-- [exact::policy_invariant::changed_target]:
-    Source: 'exact/src/policy_invariant.rs', lines 858:0-881:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 1073:0-1096:1 -/
 def policy_invariant.changed_target
   (dimension : Std.Usize) (state : Slice Std.Usize)
   (event : policy_invariant.InvariantEvent)
@@ -43795,7 +45401,7 @@ def policy_operator.SymbolicPosting.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::cash_targets]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 735:4-742:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 950:4-957:5 -/
 @[rust_loop_body]
 def policy_invariant.cash_targets_loop0.body
   (q : num.Q) (state : Slice Std.Usize) (state_index : Std.Usize)
@@ -43819,7 +45425,7 @@ def policy_invariant.cash_targets_loop0.body
   else ok (done coefficients)
 
 /-- [exact::policy_invariant::cash_targets]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 735:4-742:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 950:4-957:5 -/
 @[rust_loop]
 def policy_invariant.cash_targets_loop0
   (q : num.Q) (state : Slice Std.Usize) (state_index : Std.Usize)
@@ -43832,7 +45438,7 @@ def policy_invariant.cash_targets_loop0
     (coefficients, i)
 
 /-- [exact::policy_invariant::cash_targets]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 745:4-751:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 960:4-966:5 -/
 @[rust_loop_body]
 def policy_invariant.cash_targets_loop1.body
   (remainders : alloc.vec.Vec (amount.ScalarExpr Std.Usize))
@@ -43859,7 +45465,7 @@ def policy_invariant.cash_targets_loop1.body
   else ok (done targets)
 
 /-- [exact::policy_invariant::cash_targets]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 745:4-751:5 -/
+    Source: 'exact/src/policy_invariant.rs', lines 960:4-966:5 -/
 @[rust_loop]
 def policy_invariant.cash_targets_loop1
   (remainders : alloc.vec.Vec (amount.ScalarExpr Std.Usize))
@@ -43873,7 +45479,7 @@ def policy_invariant.cash_targets_loop1
     (i, targets)
 
 /-- [exact::policy_invariant::cash_targets]:
-    Source: 'exact/src/policy_invariant.rs', lines 701:0-753:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 916:0-968:1 -/
 def policy_invariant.cash_targets
   (state : Slice Std.Usize) (event : policy_invariant.InvariantEvent)
   (cash : policy_invariant.CashMaintenance) :
@@ -43923,7 +45529,7 @@ def policy_invariant.cash_targets
         else ok opt.Opt.None
 
 /-- [exact::policy_invariant::event_claims]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 990:4-996:5
+    Source: 'exact/src/policy_invariant.rs', lines 1205:4-1211:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.event_claims_loop0.body
@@ -43971,7 +45577,7 @@ def policy_invariant.event_claims_loop0.body
   else ok (done (targets, valid))
 
 /-- [exact::policy_invariant::event_claims]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 990:4-996:5
+    Source: 'exact/src/policy_invariant.rs', lines 1205:4-1211:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.event_claims_loop0
@@ -43992,7 +45598,7 @@ def policy_invariant.event_claims_loop0
     (targets, i1, valid)
 
 /-- [exact::policy_invariant::event_claims]: loop body 1:
-    Source: 'exact/src/policy_invariant.rs', lines 998:4-1004:5
+    Source: 'exact/src/policy_invariant.rs', lines 1213:4-1219:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.event_claims_loop1.body
@@ -44038,7 +45644,7 @@ def policy_invariant.event_claims_loop1.body
   else ok (done (targets, valid))
 
 /-- [exact::policy_invariant::event_claims]: loop 1:
-    Source: 'exact/src/policy_invariant.rs', lines 998:4-1004:5
+    Source: 'exact/src/policy_invariant.rs', lines 1213:4-1219:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.event_claims_loop1
@@ -44057,7 +45663,7 @@ def policy_invariant.event_claims_loop1
     (targets, i, valid)
 
 /-- [exact::policy_invariant::event_claims]:
-    Source: 'exact/src/policy_invariant.rs', lines 950:0-1016:1
+    Source: 'exact/src/policy_invariant.rs', lines 1165:0-1231:1
     Visibility: public -/
 def policy_invariant.event_claims
   (program : policy_invariant.InvariantProgram)
@@ -44192,7 +45798,7 @@ def policy_growth.check_bellman_event
       parameters witness value
 
 /-- [exact::policy_invariant::check_claim_group]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 1033:4-1070:5
+    Source: 'exact/src/policy_invariant.rs', lines 1248:4-1285:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.check_claim_group_loop.body
@@ -44236,7 +45842,7 @@ def policy_invariant.check_claim_group_loop.body
   else ok (done status)
 
 /-- [exact::policy_invariant::check_claim_group]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 1033:4-1070:5
+    Source: 'exact/src/policy_invariant.rs', lines 1248:4-1285:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.check_claim_group_loop
@@ -44252,7 +45858,7 @@ def policy_invariant.check_claim_group_loop
     (next, i, status, valid)
 
 /-- [exact::policy_invariant::check_claim_group]:
-    Source: 'exact/src/policy_invariant.rs', lines 1018:0-1072:1
+    Source: 'exact/src/policy_invariant.rs', lines 1233:0-1287:1
     Visibility: public -/
 def policy_invariant.check_claim_group
   (state : Slice Std.Usize) (claims : policy_invariant.InvariantClaimGroup)
@@ -44269,7 +45875,7 @@ def policy_invariant.check_claim_group
       (certificate.Verdict.Established start) true
 
 /-- [exact::policy_invariant::check_event_claims]:
-    Source: 'exact/src/policy_invariant.rs', lines 1074:0-1086:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 1289:0-1301:1 -/
 def policy_invariant.check_event_claims
   (program : policy_invariant.InvariantProgram)
   (witness : policy_invariant.InvariantWitness) (index : Std.Usize)
@@ -44286,7 +45892,7 @@ def policy_invariant.check_event_claims
     policy_invariant.check_claim_group s value s1 start
 
 /-- [exact::policy_invariant::check_invariant_program]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 1118:4-1139:5
+    Source: 'exact/src/policy_invariant.rs', lines 1333:4-1354:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.check_invariant_program_loop.body
@@ -44333,7 +45939,7 @@ def policy_invariant.check_invariant_program_loop.body
   else ok (done (next, status, valid))
 
 /-- [exact::policy_invariant::check_invariant_program]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 1118:4-1139:5
+    Source: 'exact/src/policy_invariant.rs', lines 1333:4-1354:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.check_invariant_program_loop
@@ -44355,7 +45961,7 @@ def policy_invariant.check_invariant_program_loop
     (next, i1, status, valid)
 
 /-- [exact::policy_invariant::check_invariant_program]:
-    Source: 'exact/src/policy_invariant.rs', lines 1088:0-1147:1
+    Source: 'exact/src/policy_invariant.rs', lines 1303:0-1362:1
     Visibility: public -/
 def policy_invariant.check_invariant_program
   (program : policy_invariant.InvariantProgram)
@@ -44863,7 +46469,7 @@ def policy_interval.ScalarInterval.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::ImplicationProof}]
-    Source: 'exact/src/policy_invariant.rs', lines 53:0-85:1 -/
+    Source: 'exact/src/policy_invariant.rs', lines 62:0-105:1 -/
 @[reducible]
 def policy_invariant.ImplicationProof.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.ImplicationProof := {
@@ -44912,7 +46518,7 @@ def policy_operator.SymbolicTransition.Insts.CoreCloneClone.clone
   ok { constraints := v, coordinates := v1, elapsed := se }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::CashMaintenance}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 96:9-96:14
+    Source: 'exact/src/policy_invariant.rs', lines 116:9-116:14
     Visibility: public -/
 def policy_invariant.CashMaintenance.Insts.CoreCloneClone.clone
   (self : policy_invariant.CashMaintenance) :
@@ -44925,7 +46531,7 @@ def policy_invariant.CashMaintenance.Insts.CoreCloneClone.clone
   ok { coordinate := i, required := v }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::CashMaintenance}]
-    Source: 'exact/src/policy_invariant.rs', lines 96:9-96:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 116:9-116:14 -/
 @[reducible]
 def policy_invariant.CashMaintenance.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.CashMaintenance := {
@@ -44933,7 +46539,7 @@ def policy_invariant.CashMaintenance.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantEvent}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 89:9-89:14
+    Source: 'exact/src/policy_invariant.rs', lines 109:9-109:14
     Visibility: public -/
 def policy_invariant.InvariantEvent.Insts.CoreCloneClone.clone
   (self : policy_invariant.InvariantEvent) :
@@ -44949,7 +46555,7 @@ def policy_invariant.InvariantEvent.Insts.CoreCloneClone.clone
   ok { updated := v, transition := st, cash := v1 }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantEvent}]
-    Source: 'exact/src/policy_invariant.rs', lines 89:9-89:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 109:9-109:14 -/
 @[reducible]
 def policy_invariant.InvariantEvent.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.InvariantEvent := {
@@ -44957,7 +46563,7 @@ def policy_invariant.InvariantEvent.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantProgram}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 104:9-104:14
+    Source: 'exact/src/policy_invariant.rs', lines 124:9-124:14
     Visibility: public -/
 def policy_invariant.InvariantProgram.Insts.CoreCloneClone.clone
   (self : policy_invariant.InvariantProgram) :
@@ -44991,7 +46597,7 @@ def policy_invariant.InvariantProgram.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantProgram}]
-    Source: 'exact/src/policy_invariant.rs', lines 104:9-104:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 124:9-124:14 -/
 @[reducible]
 def policy_invariant.InvariantProgram.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.InvariantProgram := {
@@ -44999,7 +46605,7 @@ def policy_invariant.InvariantProgram.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantWitness}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 118:9-118:14
+    Source: 'exact/src/policy_invariant.rs', lines 138:9-138:14
     Visibility: public -/
 def policy_invariant.InvariantWitness.Insts.CoreCloneClone.clone
   (self : policy_invariant.InvariantWitness) :
@@ -45015,7 +46621,7 @@ def policy_invariant.InvariantWitness.Insts.CoreCloneClone.clone
   ok { invariants := v, positive_wealth_floor := q, proofs := v1 }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantWitness}]
-    Source: 'exact/src/policy_invariant.rs', lines 118:9-118:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 138:9-138:14 -/
 @[reducible]
 def policy_invariant.InvariantWitness.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.InvariantWitness := {
@@ -45023,7 +46629,7 @@ def policy_invariant.InvariantWitness.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::Implication}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 126:9-126:14
+    Source: 'exact/src/policy_invariant.rs', lines 146:9-146:14
     Visibility: public -/
 def policy_invariant.Implication.Insts.CoreCloneClone.clone
   (self : policy_invariant.Implication) :
@@ -45040,7 +46646,7 @@ def policy_invariant.Implication.Insts.CoreCloneClone.clone
   ok { target := sc, premises := v, bounds := v1 }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::Implication}]
-    Source: 'exact/src/policy_invariant.rs', lines 126:9-126:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 146:9-146:14 -/
 @[reducible]
 def policy_invariant.Implication.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.Implication := {
@@ -45048,7 +46654,7 @@ def policy_invariant.Implication.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::StateIncrement}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 575:9-575:14
+    Source: 'exact/src/policy_invariant.rs', lines 790:9-790:14
     Visibility: public -/
 def policy_invariant.StateIncrement.Insts.CoreCloneClone.clone
   (self : policy_invariant.StateIncrement) :
@@ -45061,7 +46667,7 @@ def policy_invariant.StateIncrement.Insts.CoreCloneClone.clone
   ok { coordinate := i, delta := se }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::StateIncrement}]
-    Source: 'exact/src/policy_invariant.rs', lines 575:9-575:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 790:9-790:14 -/
 @[reducible]
 def policy_invariant.StateIncrement.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.StateIncrement := {
@@ -45069,7 +46675,7 @@ def policy_invariant.StateIncrement.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::EventUpdate}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 584:9-584:14
+    Source: 'exact/src/policy_invariant.rs', lines 799:9-799:14
     Visibility: public -/
 def policy_invariant.EventUpdate.Insts.CoreCloneClone.clone
   (self : policy_invariant.EventUpdate) :
@@ -45084,7 +46690,7 @@ def policy_invariant.EventUpdate.Insts.CoreCloneClone.clone
   ok { substitution := v, increments := v1 }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::EventUpdate}]
-    Source: 'exact/src/policy_invariant.rs', lines 584:9-584:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 799:9-799:14 -/
 @[reducible]
 def policy_invariant.EventUpdate.Insts.CoreCloneClone : core.clone.Clone
   policy_invariant.EventUpdate := {
@@ -45092,7 +46698,7 @@ def policy_invariant.EventUpdate.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantClaimGroup}::clone]:
-    Source: 'exact/src/policy_invariant.rs', lines 758:9-758:14
+    Source: 'exact/src/policy_invariant.rs', lines 973:9-973:14
     Visibility: public -/
 def policy_invariant.InvariantClaimGroup.Insts.CoreCloneClone.clone
   (self : policy_invariant.InvariantClaimGroup) :
@@ -45110,7 +46716,7 @@ def policy_invariant.InvariantClaimGroup.Insts.CoreCloneClone.clone
   ok { targets := v, premises := v1, bounds := v2 }
 
 /-- Trait implementation: [exact::policy_invariant::{impl core::clone::Clone for exact::policy_invariant::InvariantClaimGroup}]
-    Source: 'exact/src/policy_invariant.rs', lines 758:9-758:14 -/
+    Source: 'exact/src/policy_invariant.rs', lines 973:9-973:14 -/
 @[reducible]
 def policy_invariant.InvariantClaimGroup.Insts.CoreCloneClone :
   core.clone.Clone policy_invariant.InvariantClaimGroup := {
@@ -45118,7 +46724,7 @@ def policy_invariant.InvariantClaimGroup.Insts.CoreCloneClone :
 }
 
 /-- [exact::policy_invariant::observed_state_constraints]: loop body 0:
-    Source: 'exact/src/policy_invariant.rs', lines 896:4-911:5
+    Source: 'exact/src/policy_invariant.rs', lines 1111:4-1126:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_invariant.observed_state_constraints_loop.body
@@ -45166,7 +46772,7 @@ def policy_invariant.observed_state_constraints_loop.body
   else ok (done (out, valid))
 
 /-- [exact::policy_invariant::observed_state_constraints]: loop 0:
-    Source: 'exact/src/policy_invariant.rs', lines 896:4-911:5
+    Source: 'exact/src/policy_invariant.rs', lines 1111:4-1126:5
     Visibility: public -/
 @[rust_loop]
 def policy_invariant.observed_state_constraints_loop
@@ -45183,7 +46789,7 @@ def policy_invariant.observed_state_constraints_loop
     (out, i, valid)
 
 /-- [exact::policy_invariant::observed_state_constraints]:
-    Source: 'exact/src/policy_invariant.rs', lines 885:0-917:1
+    Source: 'exact/src/policy_invariant.rs', lines 1100:0-1132:1
     Visibility: public -/
 def policy_invariant.observed_state_constraints
   (dimension : Std.Usize) (state : Slice Std.Usize)
@@ -45208,7 +46814,7 @@ def policy_invariant.observed_state_constraints
     else ok opt.Opt.None
 
 /-- Trait implementation: [exact::policy_log_bound::{impl core::clone::Clone for exact::policy_log_bound::ResidualCertificate}]
-    Source: 'exact/src/policy_log_bound.rs', lines 48:9-48:14 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 74:9-74:14 -/
 @[reducible]
 def policy_log_bound.ResidualCertificate.Insts.CoreCloneClone :
   core.clone.Clone policy_log_bound.ResidualCertificate := {
@@ -46802,7 +48408,7 @@ def policy_map.map_aggregate_change
       program.wealth event schema accesses value result 0#usize
 
 /-- [exact::policy_map::map_template_valid]:
-    Source: 'exact/src/policy_map.rs', lines 562:0-575:1
+    Source: 'exact/src/policy_map.rs', lines 617:0-630:1
     Visibility: public -/
 def policy_map.map_template_valid
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -46827,8 +48433,182 @@ def policy_map.map_template_valid
     policy_invariant.state_expression expression s4
   else ok false
 
+/-- [exact::policy_map::map_lookup_predicate]:
+    Source: 'exact/src/policy_map.rs', lines 700:0-719:1
+    Visibility: public -/
+def policy_map.map_lookup_predicate
+  (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
+  (access : policy_map.MapAccess) (predicate : amount.ScalarExpr Std.Usize) :
+  Result (opt.Opt (amount.ScalarExpr Std.Usize))
+  := do
+  let b ← policy_map.map_template_valid program schema predicate
+  if b
+  then
+    let s := alloc.vec.Vec.deref access.key
+    let v ← policy_map.values_at access
+    let s1 := alloc.vec.Vec.deref v
+    let v1 ← policy_map.identity program.dimension
+    let o ← policy_map.bind_map_cell schema s s1 v1
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value =>
+      let s2 := alloc.vec.Vec.deref value
+      policy_operator.substitute_expression predicate s2
+  else ok opt.Opt.None
+
+/-- [exact::policy_map::map_aggregate_bound]: loop body 0:
+    Source: 'exact/src/policy_map.rs', lines 582:4-585:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map.map_aggregate_bound_loop0.body
+  (se : amount.ScalarExpr Std.Usize)
+  (predicates : Slice (amount.ScalarExpr Std.Usize)) (predicate : Std.Usize)
+  (nonnegative : Bool) :
+  Result (ControlFlow (Std.Usize × Bool) Bool)
+  := do
+  let i := Slice.len predicates
+  if predicate < i
+  then
+    let se1 ← Slice.index_usize predicates predicate
+    let b ←
+      amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+        core.cmp.PartialEqUsize se1 se
+    let predicate1 ← predicate + 1#usize
+    ok (cont (predicate1, nonnegative || b))
+  else ok (done nonnegative)
+
+/-- [exact::policy_map::map_aggregate_bound]: loop 0:
+    Source: 'exact/src/policy_map.rs', lines 582:4-585:5
+    Visibility: public -/
+@[rust_loop]
+def policy_map.map_aggregate_bound_loop0
+  (se : amount.ScalarExpr Std.Usize)
+  (predicates : Slice (amount.ScalarExpr Std.Usize)) (predicate : Std.Usize)
+  (nonnegative : Bool) :
+  Result Bool
+  := do
+  loop
+    (fun (predicate1, nonnegative1) =>
+      policy_map.map_aggregate_bound_loop0.body se predicates predicate1
+      nonnegative1)
+    (predicate, nonnegative)
+
+/-- [exact::policy_map::map_aggregate_bound]: loop body 1:
+    Source: 'exact/src/policy_map.rs', lines 592:4-605:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map.map_aggregate_bound_loop1.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize)
+  (v1 : alloc.vec.Vec policy_invariant.StateConstraint)
+  (v2 : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
+  (v3 : alloc.vec.Vec policy_invariant.StateConstraint)
+  (v4 : alloc.vec.Vec policy_invariant.InvariantEvent)
+  (sc : policy_invariant.StateConstraint) (schema : policy_map.MapSchema)
+  (accesses : Slice policy_map.MapAccess) (se : amount.ScalarExpr Std.Usize)
+  (total : amount.ScalarExpr Std.Usize) (index : Std.Usize) (valid : Bool) :
+  Result (ControlFlow ((amount.ScalarExpr Std.Usize) × Std.Usize × Bool)
+    ((amount.ScalarExpr Std.Usize) × Bool))
+  := do
+  let i1 := Slice.len accesses
+  if index < i1
+  then
+    if valid
+    then
+      let ma ← Slice.index_usize accesses index
+      let o ←
+        policy_map.map_lookup_predicate
+          {
+            dimension := i,
+            state := v,
+            initial := v1,
+            bounds := v2,
+            premises := v3,
+            events := v4,
+            wealth := sc
+          } schema ma se
+      let (total1, valid1) ←
+        match o with
+        | opt.Opt.None => ok (total, false)
+        | opt.Opt.Some contribution =>
+          do
+          let o1 ← policy_map.first_key accesses index
+          match o1 with
+          | opt.Opt.None => ok (total, false)
+          | opt.Opt.Some first =>
+            let se1 ← policy_map.multiply first contribution
+            let total2 ← policy_operator.add_expression total se1
+            ok (total2, valid)
+      let index1 ← index + 1#usize
+      ok (cont (total1, index1, valid1))
+    else ok (done (total, valid))
+  else ok (done (total, valid))
+
+/-- [exact::policy_map::map_aggregate_bound]: loop 1:
+    Source: 'exact/src/policy_map.rs', lines 592:4-605:5
+    Visibility: public -/
+@[rust_loop]
+def policy_map.map_aggregate_bound_loop1
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize)
+  (v1 : alloc.vec.Vec policy_invariant.StateConstraint)
+  (v2 : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
+  (v3 : alloc.vec.Vec policy_invariant.StateConstraint)
+  (v4 : alloc.vec.Vec policy_invariant.InvariantEvent)
+  (sc : policy_invariant.StateConstraint) (schema : policy_map.MapSchema)
+  (accesses : Slice policy_map.MapAccess) (se : amount.ScalarExpr Std.Usize)
+  (total : amount.ScalarExpr Std.Usize) (index : Std.Usize) (valid : Bool) :
+  Result ((amount.ScalarExpr Std.Usize) × Bool)
+  := do
+  loop
+    (fun (total1, index1, valid1) => policy_map.map_aggregate_bound_loop1.body
+      i v v1 v2 v3 v4 sc schema accesses se total1 index1 valid1)
+    (total, index, valid)
+
+/-- [exact::policy_map::map_aggregate_bound]:
+    Source: 'exact/src/policy_map.rs', lines 564:0-613:1
+    Visibility: public -/
+def policy_map.map_aggregate_bound
+  (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
+  (accesses : Slice policy_map.MapAccess) (aggregate : policy_map.MapAggregate)
+  (predicates : Slice (amount.ScalarExpr Std.Usize)) :
+  Result (opt.Opt (amount.ScalarExpr Std.Usize))
+  := do
+  let s := alloc.vec.Vec.deref program.state
+  let b ← policy_map.contains s aggregate.coordinate
+  if b
+  then
+    let b1 ←
+      policy_map.map_template_valid program schema aggregate.contribution
+    if b1
+    then
+      let s1 := alloc.vec.Vec.deref program.state
+      let o ← policy_map.map_coordinates program.dimension s1 schema accesses
+      match o with
+      | opt.Opt.None => ok opt.Opt.None
+      | opt.Opt.Some _ =>
+        let nonnegative ←
+          policy_map.map_aggregate_bound_loop0 aggregate.contribution
+            predicates 0#usize false
+        if nonnegative
+        then
+          let q ← num.Q.zero
+          let total ← policy_operator.constant_expression q
+          let (total1, valid) ←
+            policy_map.map_aggregate_bound_loop1 program.dimension
+              program.state program.initial program.bounds program.premises
+              program.events program.wealth schema accesses
+              aggregate.contribution total 0#usize true
+          if valid
+          then
+            let se ← policy_map.input aggregate.coordinate
+            let se1 ← policy_operator.subtract_expression se total1
+            ok (opt.Opt.Some se1)
+          else ok opt.Opt.None
+        else ok opt.Opt.None
+    else ok opt.Opt.None
+  else ok opt.Opt.None
+
 /-- [exact::policy_map::constants]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 580:4-583:5 -/
+    Source: 'exact/src/policy_map.rs', lines 635:4-638:5 -/
 @[rust_loop_body]
 def policy_map.constants_loop.body
   (values : Slice num.Q) (result : alloc.vec.Vec (amount.ScalarExpr Std.Usize))
@@ -46847,7 +48627,7 @@ def policy_map.constants_loop.body
   else ok (done result)
 
 /-- [exact::policy_map::constants]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 580:4-583:5 -/
+    Source: 'exact/src/policy_map.rs', lines 635:4-638:5 -/
 @[rust_loop]
 def policy_map.constants_loop
   (values : Slice num.Q) (result : alloc.vec.Vec (amount.ScalarExpr Std.Usize))
@@ -46860,7 +48640,7 @@ def policy_map.constants_loop
     (result, index)
 
 /-- [exact::policy_map::constants]:
-    Source: 'exact/src/policy_map.rs', lines 577:0-585:1 -/
+    Source: 'exact/src/policy_map.rs', lines 632:0-640:1 -/
 @[reducible]
 def policy_map.constants
   (values : Slice num.Q) :
@@ -46870,7 +48650,7 @@ def policy_map.constants
     Std.Usize)) 0#usize
 
 /-- [exact::policy_map::map_initial_predicate]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 600:4-603:5
+    Source: 'exact/src/policy_map.rs', lines 655:4-658:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_initial_predicate_loop.body
@@ -46896,7 +48676,7 @@ def policy_map.map_initial_predicate_loop.body
       key))
 
 /-- [exact::policy_map::map_initial_predicate]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 600:4-603:5
+    Source: 'exact/src/policy_map.rs', lines 655:4-658:5
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_initial_predicate_loop
@@ -46912,7 +48692,7 @@ def policy_map.map_initial_predicate_loop
     (key, index)
 
 /-- [exact::policy_map::map_initial_predicate]:
-    Source: 'exact/src/policy_map.rs', lines 589:0-619:1
+    Source: 'exact/src/policy_map.rs', lines 644:0-674:1
     Visibility: public -/
 def policy_map.map_initial_predicate
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -46969,7 +48749,7 @@ def policy_map.map_initial_predicate
   else ok opt.Opt.None
 
 /-- [exact::policy_map::map_default_constraints]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 626:4-629:5
+    Source: 'exact/src/policy_map.rs', lines 681:4-684:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_default_constraints_loop0.body
@@ -46992,7 +48772,7 @@ def policy_map.map_default_constraints_loop0.body
   else ok (done (schema.initial, key))
 
 /-- [exact::policy_map::map_default_constraints]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 626:4-629:5
+    Source: 'exact/src/policy_map.rs', lines 681:4-684:5
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_default_constraints_loop0
@@ -47007,7 +48787,7 @@ def policy_map.map_default_constraints_loop0
     (key, component)
 
 /-- [exact::policy_map::map_default_constraints]: loop body 1:
-    Source: 'exact/src/policy_map.rs', lines 632:4-641:1
+    Source: 'exact/src/policy_map.rs', lines 687:4-696:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_default_constraints_loop1.body
@@ -47037,7 +48817,7 @@ def policy_map.map_default_constraints_loop1.body
   else ok (done (opt.Opt.Some result))
 
 /-- [exact::policy_map::map_default_constraints]: loop 1:
-    Source: 'exact/src/policy_map.rs', lines 632:4-641:1
+    Source: 'exact/src/policy_map.rs', lines 687:4-696:1
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_default_constraints_loop1
@@ -47052,7 +48832,7 @@ def policy_map.map_default_constraints_loop1
     (result, index)
 
 /-- [exact::policy_map::map_default_constraints]:
-    Source: 'exact/src/policy_map.rs', lines 623:0-641:1
+    Source: 'exact/src/policy_map.rs', lines 678:0-696:1
     Visibility: public -/
 def policy_map.map_default_constraints
   (schema : policy_map.MapSchema) :
@@ -47064,31 +48844,8 @@ def policy_map.map_default_constraints
   policy_map.map_default_constraints_loop1 v key (alloc.vec.Vec.new
     (amount.ScalarExpr Std.Usize)) 0#usize
 
-/-- [exact::policy_map::map_lookup_predicate]:
-    Source: 'exact/src/policy_map.rs', lines 645:0-664:1
-    Visibility: public -/
-def policy_map.map_lookup_predicate
-  (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
-  (access : policy_map.MapAccess) (predicate : amount.ScalarExpr Std.Usize) :
-  Result (opt.Opt (amount.ScalarExpr Std.Usize))
-  := do
-  let b ← policy_map.map_template_valid program schema predicate
-  if b
-  then
-    let s := alloc.vec.Vec.deref access.key
-    let v ← policy_map.values_at access
-    let s1 := alloc.vec.Vec.deref v
-    let v1 ← policy_map.identity program.dimension
-    let o ← policy_map.bind_map_cell schema s s1 v1
-    match o with
-    | opt.Opt.None => ok opt.Opt.None
-    | opt.Opt.Some value =>
-      let s2 := alloc.vec.Vec.deref value
-      policy_operator.substitute_expression predicate s2
-  else ok opt.Opt.None
-
 /-- [exact::policy_map::claim_state]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 680:4-686:5 -/
+    Source: 'exact/src/policy_map.rs', lines 735:4-741:5 -/
 @[rust_loop_body]
 def policy_map.claim_state_loop0.body
   (v : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
@@ -47116,7 +48873,7 @@ def policy_map.claim_state_loop0.body
   else ok (done valid)
 
 /-- [exact::policy_map::claim_state]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 680:4-686:5 -/
+    Source: 'exact/src/policy_map.rs', lines 735:4-741:5 -/
 @[rust_loop]
 def policy_map.claim_state_loop0
   (v : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval))
@@ -47129,7 +48886,7 @@ def policy_map.claim_state_loop0
     (index, valid)
 
 /-- [exact::policy_map::claim_state]: loop body 1:
-    Source: 'exact/src/policy_map.rs', lines 690:4-693:5 -/
+    Source: 'exact/src/policy_map.rs', lines 745:4-748:5 -/
 @[rust_loop_body]
 def policy_map.claim_state_loop1.body
   (v : alloc.vec.Vec policy_invariant.StateConstraint)
@@ -47152,7 +48909,7 @@ def policy_map.claim_state_loop1.body
   else ok (done valid)
 
 /-- [exact::policy_map::claim_state]: loop 1:
-    Source: 'exact/src/policy_map.rs', lines 690:4-693:5 -/
+    Source: 'exact/src/policy_map.rs', lines 745:4-748:5 -/
 @[rust_loop]
 def policy_map.claim_state_loop1
   (v : alloc.vec.Vec policy_invariant.StateConstraint) (index : Std.Usize)
@@ -47165,7 +48922,7 @@ def policy_map.claim_state_loop1
     (index, valid)
 
 /-- [exact::policy_map::claim_state]: loop body 2:
-    Source: 'exact/src/policy_map.rs', lines 695:4-698:5 -/
+    Source: 'exact/src/policy_map.rs', lines 750:4-753:5 -/
 @[rust_loop_body]
 def policy_map.claim_state_loop2.body
   (v : alloc.vec.Vec policy_invariant.StateConstraint)
@@ -47188,7 +48945,7 @@ def policy_map.claim_state_loop2.body
   else ok (done valid)
 
 /-- [exact::policy_map::claim_state]: loop 2:
-    Source: 'exact/src/policy_map.rs', lines 695:4-698:5 -/
+    Source: 'exact/src/policy_map.rs', lines 750:4-753:5 -/
 @[rust_loop]
 def policy_map.claim_state_loop2
   (v : alloc.vec.Vec policy_invariant.StateConstraint) (index : Std.Usize)
@@ -47201,7 +48958,7 @@ def policy_map.claim_state_loop2
     (index, valid)
 
 /-- [exact::policy_map::claim_state]:
-    Source: 'exact/src/policy_map.rs', lines 666:0-704:1 -/
+    Source: 'exact/src/policy_map.rs', lines 721:0-759:1 -/
 def policy_map.claim_state
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
   (accesses : Slice policy_map.MapAccess) :
@@ -47232,7 +48989,7 @@ def policy_map.claim_state
       else ok opt.Opt.None
 
 /-- [exact::policy_map::map_event_scope_valid]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 715:4-718:5 -/
+    Source: 'exact/src/policy_map.rs', lines 770:4-773:5 -/
 @[rust_loop_body]
 def policy_map.map_event_scope_valid_loop.body
   (templates : alloc.vec.Vec Std.Usize)
@@ -47256,7 +49013,7 @@ def policy_map.map_event_scope_valid_loop.body
   else ok (done valid)
 
 /-- [exact::policy_map::map_event_scope_valid]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 715:4-718:5 -/
+    Source: 'exact/src/policy_map.rs', lines 770:4-773:5 -/
 @[rust_loop]
 def policy_map.map_event_scope_valid_loop
   (templates : alloc.vec.Vec Std.Usize)
@@ -47270,7 +49027,7 @@ def policy_map.map_event_scope_valid_loop
     (valid, index)
 
 /-- [exact::policy_map::map_event_scope_valid]:
-    Source: 'exact/src/policy_map.rs', lines 706:0-720:1 -/
+    Source: 'exact/src/policy_map.rs', lines 761:0-775:1 -/
 def policy_map.map_event_scope_valid
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
   (event : Std.Usize) :
@@ -47292,7 +49049,7 @@ def policy_map.map_event_scope_valid
       valid 0#usize
 
 /-- [exact::policy_map::lift_constraints]: loop body 1:
-    Source: 'exact/src/policy_map.rs', lines 739:12-741:13 -/
+    Source: 'exact/src/policy_map.rs', lines 794:12-796:13 -/
 @[rust_loop_body]
 def policy_map.lift_constraints_loop0_loop0.body
   (new : Std.Usize) (coefficients : alloc.vec.Vec num.Q) :
@@ -47307,7 +49064,7 @@ def policy_map.lift_constraints_loop0_loop0.body
   else ok (done coefficients)
 
 /-- [exact::policy_map::lift_constraints]: loop 1:
-    Source: 'exact/src/policy_map.rs', lines 739:12-741:13 -/
+    Source: 'exact/src/policy_map.rs', lines 794:12-796:13 -/
 @[rust_loop]
 def policy_map.lift_constraints_loop0_loop0
   (new : Std.Usize) (coefficients : alloc.vec.Vec num.Q) :
@@ -47319,7 +49076,7 @@ def policy_map.lift_constraints_loop0_loop0
     coefficients
 
 /-- [exact::policy_map::lift_constraints]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 733:4-748:5 -/
+    Source: 'exact/src/policy_map.rs', lines 788:4-803:5 -/
 @[rust_loop_body]
 def policy_map.lift_constraints_loop0.body
   (old : Std.Usize) (new : Std.Usize)
@@ -47359,7 +49116,7 @@ def policy_map.lift_constraints_loop0.body
   else ok (done (result, valid))
 
 /-- [exact::policy_map::lift_constraints]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 733:4-748:5 -/
+    Source: 'exact/src/policy_map.rs', lines 788:4-803:5 -/
 @[rust_loop]
 def policy_map.lift_constraints_loop0
   (old : Std.Usize) (new : Std.Usize)
@@ -47374,7 +49131,7 @@ def policy_map.lift_constraints_loop0
     (result, index, valid)
 
 /-- [exact::policy_map::lift_constraints]:
-    Source: 'exact/src/policy_map.rs', lines 722:0-754:1 -/
+    Source: 'exact/src/policy_map.rs', lines 777:0-809:1 -/
 def policy_map.lift_constraints
   (old : Std.Usize) (new : Std.Usize)
   (constraints : Slice policy_invariant.StateConstraint) :
@@ -47391,7 +49148,7 @@ def policy_map.lift_constraints
     else ok opt.Opt.None
 
 /-- [exact::policy_map::append_predicates]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 758:4-761:5 -/
+    Source: 'exact/src/policy_map.rs', lines 813:4-816:5 -/
 @[rust_loop_body]
 def policy_map.append_predicates_loop.body
   (state : Slice Std.Usize) (expressions : Slice (amount.ScalarExpr Std.Usize))
@@ -47411,7 +49168,7 @@ def policy_map.append_predicates_loop.body
   else ok (done target)
 
 /-- [exact::policy_map::append_predicates]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 758:4-761:5 -/
+    Source: 'exact/src/policy_map.rs', lines 813:4-816:5 -/
 @[rust_loop]
 def policy_map.append_predicates_loop
   (state : Slice Std.Usize)
@@ -47425,7 +49182,7 @@ def policy_map.append_predicates_loop
     (target, index)
 
 /-- [exact::policy_map::append_predicates]:
-    Source: 'exact/src/policy_map.rs', lines 756:0-762:1 -/
+    Source: 'exact/src/policy_map.rs', lines 811:0-817:1 -/
 @[reducible]
 def policy_map.append_predicates
   (state : Slice Std.Usize)
@@ -47436,7 +49193,7 @@ def policy_map.append_predicates
   policy_map.append_predicates_loop state target expressions 0#usize
 
 /-- [exact::policy_map::append_equality]:
-    Source: 'exact/src/policy_map.rs', lines 764:0-772:1 -/
+    Source: 'exact/src/policy_map.rs', lines 819:0-827:1 -/
 def policy_map.append_equality
   (state : Slice Std.Usize)
   (target : alloc.vec.Vec policy_invariant.StateConstraint)
@@ -47449,7 +49206,7 @@ def policy_map.append_equality
   alloc.vec.Vec.push target1 sc1
 
 /-- [exact::policy_map::map_predicates_valid]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 781:4-784:5 -/
+    Source: 'exact/src/policy_map.rs', lines 836:4-839:5 -/
 @[rust_loop_body]
 def policy_map.map_predicates_valid_loop.body
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47470,7 +49227,7 @@ def policy_map.map_predicates_valid_loop.body
   else ok (done valid)
 
 /-- [exact::policy_map::map_predicates_valid]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 781:4-784:5 -/
+    Source: 'exact/src/policy_map.rs', lines 836:4-839:5 -/
 @[rust_loop]
 def policy_map.map_predicates_valid_loop
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47484,7 +49241,7 @@ def policy_map.map_predicates_valid_loop
     (index, valid)
 
 /-- [exact::policy_map::map_predicates_valid]:
-    Source: 'exact/src/policy_map.rs', lines 774:0-786:1 -/
+    Source: 'exact/src/policy_map.rs', lines 829:0-841:1 -/
 @[reducible]
 def policy_map.map_predicates_valid
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47494,7 +49251,7 @@ def policy_map.map_predicates_valid
   policy_map.map_predicates_valid_loop program schema predicates 0#usize true
 
 /-- [exact::policy_map::map_initial_claims]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 813:4-816:5
+    Source: 'exact/src/policy_map.rs', lines 868:4-871:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_initial_claims_loop0.body
@@ -47517,7 +49274,7 @@ def policy_map.map_initial_claims_loop0.body
   else ok (done premises)
 
 /-- [exact::policy_map::map_initial_claims]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 813:4-816:5
+    Source: 'exact/src/policy_map.rs', lines 868:4-871:5
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_initial_claims_loop0
@@ -47532,7 +49289,7 @@ def policy_map.map_initial_claims_loop0
     (premises, index)
 
 /-- [exact::policy_map::map_initial_claims]: loop body 1:
-    Source: 'exact/src/policy_map.rs', lines 826:4-845:1
+    Source: 'exact/src/policy_map.rs', lines 881:4-900:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_initial_claims_loop1.body
@@ -47582,7 +49339,7 @@ def policy_map.map_initial_claims_loop1.body
       { state, claims := { targets, premises, bounds := v5 } }))
 
 /-- [exact::policy_map::map_initial_claims]: loop 1:
-    Source: 'exact/src/policy_map.rs', lines 826:4-845:1
+    Source: 'exact/src/policy_map.rs', lines 881:4-900:1
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_initial_claims_loop1
@@ -47605,7 +49362,7 @@ def policy_map.map_initial_claims_loop1
     (index, targets)
 
 /-- [exact::policy_map::map_initial_claims]: loop body 2:
-    Source: 'exact/src/policy_map.rs', lines 826:4-845:1
+    Source: 'exact/src/policy_map.rs', lines 881:4-900:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_initial_claims_loop2.body
@@ -47655,7 +49412,7 @@ def policy_map.map_initial_claims_loop2.body
       { state, claims := { targets, premises, bounds := v5 } }))
 
 /-- [exact::policy_map::map_initial_claims]: loop 2:
-    Source: 'exact/src/policy_map.rs', lines 826:4-845:1
+    Source: 'exact/src/policy_map.rs', lines 881:4-900:1
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_initial_claims_loop2
@@ -47678,7 +49435,7 @@ def policy_map.map_initial_claims_loop2
     (index, targets)
 
 /-- [exact::policy_map::map_initial_claims]:
-    Source: 'exact/src/policy_map.rs', lines 791:0-845:1
+    Source: 'exact/src/policy_map.rs', lines 846:0-900:1
     Visibility: public -/
 def policy_map.map_initial_claims
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47736,7 +49493,7 @@ def policy_map.map_initial_claims
   else ok opt.Opt.None
 
 /-- [exact::policy_map::lookup_constraints]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 886:4-895:1 -/
+    Source: 'exact/src/policy_map.rs', lines 941:4-950:1 -/
 @[rust_loop_body]
 def policy_map.lookup_constraints_loop.body
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47760,7 +49517,7 @@ def policy_map.lookup_constraints_loop.body
   else ok (done (opt.Opt.Some result))
 
 /-- [exact::policy_map::lookup_constraints]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 886:4-895:1 -/
+    Source: 'exact/src/policy_map.rs', lines 941:4-950:1 -/
 @[rust_loop]
 def policy_map.lookup_constraints_loop
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47775,7 +49532,7 @@ def policy_map.lookup_constraints_loop
     (result, index)
 
 /-- [exact::policy_map::lookup_constraints]:
-    Source: 'exact/src/policy_map.rs', lines 878:0-895:1 -/
+    Source: 'exact/src/policy_map.rs', lines 933:0-950:1 -/
 @[reducible]
 def policy_map.lookup_constraints
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47787,7 +49544,7 @@ def policy_map.lookup_constraints
     (alloc.vec.Vec.new (amount.ScalarExpr Std.Usize)) 0#usize
 
 /-- [exact::policy_map::map_lookup_constraints]: loop body 1:
-    Source: 'exact/src/policy_map.rs', lines 869:8-872:9
+    Source: 'exact/src/policy_map.rs', lines 924:8-927:9
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_lookup_constraints_loop0_loop0.body
@@ -47810,7 +49567,7 @@ def policy_map.map_lookup_constraints_loop0_loop0.body
   else ok (done result)
 
 /-- [exact::policy_map::map_lookup_constraints]: loop 1:
-    Source: 'exact/src/policy_map.rs', lines 869:8-872:9
+    Source: 'exact/src/policy_map.rs', lines 924:8-927:9
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_lookup_constraints_loop0_loop0
@@ -47824,7 +49581,7 @@ def policy_map.map_lookup_constraints_loop0_loop0
     (result, index)
 
 /-- [exact::policy_map::map_lookup_constraints]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 863:4-876:1
+    Source: 'exact/src/policy_map.rs', lines 918:4-931:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_lookup_constraints_loop0.body
@@ -47850,7 +49607,7 @@ def policy_map.map_lookup_constraints_loop0.body
   else ok (done (opt.Opt.Some result))
 
 /-- [exact::policy_map::map_lookup_constraints]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 863:4-876:1
+    Source: 'exact/src/policy_map.rs', lines 918:4-931:1
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_lookup_constraints_loop0
@@ -47866,7 +49623,7 @@ def policy_map.map_lookup_constraints_loop0
     (result, access)
 
 /-- [exact::policy_map::map_lookup_constraints]:
-    Source: 'exact/src/policy_map.rs', lines 849:0-876:1
+    Source: 'exact/src/policy_map.rs', lines 904:0-931:1
     Visibility: public -/
 def policy_map.map_lookup_constraints
   (program : policy_invariant.InvariantProgram) (schema : policy_map.MapSchema)
@@ -47886,7 +49643,7 @@ def policy_map.map_lookup_constraints
   else ok opt.Opt.None
 
 /-- [exact::policy_map::map_event_claims]: loop body 0:
-    Source: 'exact/src/policy_map.rs', lines 939:4-964:1
+    Source: 'exact/src/policy_map.rs', lines 994:4-1019:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_event_claims_loop0.body
@@ -47935,7 +49692,7 @@ def policy_map.map_event_claims_loop0.body
       { state, claims := { targets, premises, bounds := v5 } }))
 
 /-- [exact::policy_map::map_event_claims]: loop 0:
-    Source: 'exact/src/policy_map.rs', lines 939:4-964:1
+    Source: 'exact/src/policy_map.rs', lines 994:4-1019:1
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_event_claims_loop0
@@ -47961,7 +49718,7 @@ def policy_map.map_event_claims_loop0
     (targets, index)
 
 /-- [exact::policy_map::map_event_claims]: loop body 1:
-    Source: 'exact/src/policy_map.rs', lines 939:4-964:1
+    Source: 'exact/src/policy_map.rs', lines 994:4-1019:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_map.map_event_claims_loop1.body
@@ -48010,7 +49767,7 @@ def policy_map.map_event_claims_loop1.body
       { state, claims := { targets, premises, bounds := v5 } }))
 
 /-- [exact::policy_map::map_event_claims]: loop 1:
-    Source: 'exact/src/policy_map.rs', lines 939:4-964:1
+    Source: 'exact/src/policy_map.rs', lines 994:4-1019:1
     Visibility: public -/
 @[rust_loop]
 def policy_map.map_event_claims_loop1
@@ -48036,7 +49793,7 @@ def policy_map.map_event_claims_loop1
     (targets, index)
 
 /-- [exact::policy_map::map_event_claims]:
-    Source: 'exact/src/policy_map.rs', lines 899:0-964:1
+    Source: 'exact/src/policy_map.rs', lines 954:0-1019:1
     Visibility: public -/
 def policy_map.map_event_claims
   (program : policy_invariant.InvariantProgram)
@@ -48103,7 +49860,7 @@ def policy_map.map_event_claims
   else ok opt.Opt.None
 
 /-- [exact::policy_map::map_value_frame]:
-    Source: 'exact/src/policy_map.rs', lines 968:0-1012:1
+    Source: 'exact/src/policy_map.rs', lines 1023:0-1067:1
     Visibility: public -/
 def policy_map.map_value_frame
   (program : policy_invariant.InvariantProgram)
@@ -49692,8 +51449,131 @@ def policy_map_program.map_global_event_claims
     then ok (opt.Opt.Some group1)
     else ok opt.Opt.None
 
+/-- [exact::policy_map_program::map_global_event_claims_with_aggregates]: loop body 1:
+    Source: 'exact/src/policy_map_program.rs', lines 478:8-490:9
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_global_event_claims_with_aggregates_loop0_loop0.body
+  (program : policy_invariant.InvariantProgram)
+  (v : alloc.vec.Vec policy_map_program.MapEvent)
+  (invariant : policy_map_program.MapInvariantWitness) (event : Std.Usize)
+  (map : Std.Usize) (declaration : policy_map_program.MapDeclaration)
+  (group : policy_map.MapClaimGroup) (aggregate : Std.Usize) :
+  Result (ControlFlow (policy_map.MapClaimGroup × Std.Usize)
+    (policy_map_program.MapInvariantWitness × policy_map.MapClaimGroup))
+  := do
+  let i := alloc.vec.Vec.len declaration.aggregates
+  if aggregate < i
+  then
+    let me ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        policy_map_program.MapEvent) v event
+    let v1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (alloc.vec.Vec
+        policy_map.MapAccess)) me.accesses map
+    let s := alloc.vec.Vec.deref v1
+    let ma ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        policy_map.MapAggregate) declaration.aggregates aggregate
+    let v2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (alloc.vec.Vec
+        (amount.ScalarExpr Std.Usize))) invariant.predicates map
+    let s1 := alloc.vec.Vec.deref v2
+    let o ← policy_map.map_aggregate_bound program declaration.schema s ma s1
+    let group1 ←
+      match o with
+      | opt.Opt.None => ok group
+      | opt.Opt.Some value =>
+        do
+        let s2 := alloc.vec.Vec.deref group.state
+        let sc ← policy_state.state_form s2 value
+        let v3 ← alloc.vec.Vec.push group.claims.premises sc
+        ok { group with claims := { group.claims with premises := v3 } }
+    let aggregate1 ← aggregate + 1#usize
+    ok (cont (group1, aggregate1))
+  else ok (done (invariant, group))
+
+/-- [exact::policy_map_program::map_global_event_claims_with_aggregates]: loop 1:
+    Source: 'exact/src/policy_map_program.rs', lines 478:8-490:9
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_global_event_claims_with_aggregates_loop0_loop0
+  (program : policy_invariant.InvariantProgram)
+  (v : alloc.vec.Vec policy_map_program.MapEvent)
+  (invariant : policy_map_program.MapInvariantWitness) (event : Std.Usize)
+  (group : policy_map.MapClaimGroup) (map : Std.Usize)
+  (declaration : policy_map_program.MapDeclaration) (aggregate : Std.Usize) :
+  Result (policy_map_program.MapInvariantWitness × policy_map.MapClaimGroup)
+  := do
+  loop
+    (fun (group1, aggregate1) =>
+      policy_map_program.map_global_event_claims_with_aggregates_loop0_loop0.body
+      program v invariant event map declaration group1 aggregate1)
+    (group, aggregate)
+
+/-- [exact::policy_map_program::map_global_event_claims_with_aggregates]: loop body 0:
+    Source: 'exact/src/policy_map_program.rs', lines 475:4-492:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_global_event_claims_with_aggregates_loop0.body
+  (program : policy_invariant.InvariantProgram)
+  (maps : policy_map_program.MapProgram) (event : Std.Usize)
+  (invariant : policy_map_program.MapInvariantWitness)
+  (group : policy_map.MapClaimGroup) (map : Std.Usize) :
+  Result (ControlFlow (policy_map_program.MapInvariantWitness ×
+    policy_map.MapClaimGroup × Std.Usize) policy_map.MapClaimGroup)
+  := do
+  let i := alloc.vec.Vec.len maps.maps
+  if map < i
+  then
+    let declaration ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        policy_map_program.MapDeclaration) maps.maps map
+    let (invariant1, group1) ←
+      policy_map_program.map_global_event_claims_with_aggregates_loop0_loop0
+        program maps.events invariant event group map declaration 0#usize
+    let map1 ← map + 1#usize
+    ok (cont (invariant1, group1, map1))
+  else ok (done group)
+
+/-- [exact::policy_map_program::map_global_event_claims_with_aggregates]: loop 0:
+    Source: 'exact/src/policy_map_program.rs', lines 475:4-492:5
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_global_event_claims_with_aggregates_loop0
+  (program : policy_invariant.InvariantProgram)
+  (maps : policy_map_program.MapProgram)
+  (invariant : policy_map_program.MapInvariantWitness) (event : Std.Usize)
+  (group : policy_map.MapClaimGroup) (map : Std.Usize) :
+  Result policy_map.MapClaimGroup
+  := do
+  loop
+    (fun (invariant1, group1, map1) =>
+      policy_map_program.map_global_event_claims_with_aggregates_loop0.body
+      program maps event invariant1 group1 map1)
+    (invariant, group, map)
+
+/-- [exact::policy_map_program::map_global_event_claims_with_aggregates]:
+    Source: 'exact/src/policy_map_program.rs', lines 464:0-494:1
+    Visibility: public -/
+def policy_map_program.map_global_event_claims_with_aggregates
+  (program : policy_invariant.InvariantProgram)
+  (maps : policy_map_program.MapProgram)
+  (invariant : policy_map_program.MapInvariantWitness) (event : Std.Usize) :
+  Result (opt.Opt policy_map.MapClaimGroup)
+  := do
+  let o ←
+    policy_map_program.map_global_event_claims program maps invariant event
+  match o with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let group ←
+      policy_map_program.map_global_event_claims_with_aggregates_loop0 program
+        maps invariant event value 0#usize
+    ok (opt.Opt.Some group)
+
 /-- [exact::policy_map_program::initial_aggregate_claims]: loop body 0:
-    Source: 'exact/src/policy_map_program.rs', lines 472:4-500:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 508:4-536:1 -/
 @[rust_loop_body]
 def policy_map_program.initial_aggregate_claims_loop.body
   (program : policy_invariant.InvariantProgram) (ms : policy_map.MapSchema)
@@ -49728,7 +51608,7 @@ def policy_map_program.initial_aggregate_claims_loop.body
       ok (done (opt.Opt.Some group1))
 
 /-- [exact::policy_map_program::initial_aggregate_claims]: loop 0:
-    Source: 'exact/src/policy_map_program.rs', lines 472:4-500:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 508:4-536:1 -/
 @[rust_loop]
 def policy_map_program.initial_aggregate_claims_loop
   (program : policy_invariant.InvariantProgram) (ms : policy_map.MapSchema)
@@ -49744,7 +51624,7 @@ def policy_map_program.initial_aggregate_claims_loop
     (total, cell)
 
 /-- [exact::policy_map_program::initial_aggregate_claims]:
-    Source: 'exact/src/policy_map_program.rs', lines 460:0-500:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 496:0-536:1 -/
 def policy_map_program.initial_aggregate_claims
   (program : policy_invariant.InvariantProgram)
   (declaration : policy_map_program.MapDeclaration)
@@ -49764,7 +51644,7 @@ def policy_map_program.initial_aggregate_claims
       witness aggregate1 total 0#usize
 
 /-- [exact::policy_map_program::default_value_claims]:
-    Source: 'exact/src/policy_map_program.rs', lines 502:0-520:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 538:0-556:1 -/
 def policy_map_program.default_value_claims
   (program : policy_invariant.InvariantProgram)
   (declaration : policy_map_program.MapDeclaration) (aggregate : Std.Usize) :
@@ -49790,7 +51670,7 @@ def policy_map_program.default_value_claims
     policy_map.map_initial_claims program declaration.schema s opt.Opt.None
 
 /-- [exact::policy_map_program::event_aggregate_claims]:
-    Source: 'exact/src/policy_map_program.rs', lines 522:0-568:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 558:0-604:1 -/
 def policy_map_program.event_aggregate_claims
   (program : policy_invariant.InvariantProgram)
   (maps : policy_map_program.MapProgram)
@@ -49861,7 +51741,7 @@ def policy_map_program.event_aggregate_claims
                 ok (opt.Opt.Some value3)
 
 /-- [exact::policy_map_program::cell_event_claims]:
-    Source: 'exact/src/policy_map_program.rs', lines 570:0-609:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 606:0-645:1 -/
 def policy_map_program.cell_event_claims
   (program : policy_invariant.InvariantProgram)
   (maps : policy_map_program.MapProgram)
@@ -49914,7 +51794,7 @@ def policy_map_program.cell_event_claims
             else ok opt.Opt.None
 
 /-- [exact::policy_map_program::frame_claims]:
-    Source: 'exact/src/policy_map_program.rs', lines 611:0-651:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 647:0-687:1 -/
 def policy_map_program.frame_claims
   (program : policy_invariant.InvariantProgram)
   (maps : policy_map_program.MapProgram)
@@ -49974,7 +51854,7 @@ def policy_map_program.frame_claims
               else ok opt.Opt.None
 
 /-- [exact::policy_map_program::step]:
-    Source: 'exact/src/policy_map_program.rs', lines 653:0-660:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 689:0-696:1 -/
 def policy_map_program.step
   (next : policy_map_program.MapClaimCursor) (group : policy_map.MapClaimGroup)
   :
@@ -49983,7 +51863,7 @@ def policy_map_program.step
   ok (opt.Opt.Some { next, group := (opt.Opt.Some group) })
 
 /-- [exact::policy_map_program::advance]:
-    Source: 'exact/src/policy_map_program.rs', lines 662:0-669:1 -/
+    Source: 'exact/src/policy_map_program.rs', lines 698:0-705:1 -/
 def policy_map_program.advance
   (next : policy_map_program.MapClaimCursor) :
   Result (opt.Opt policy_map_program.MapClaimStep)
@@ -49991,7 +51871,7 @@ def policy_map_program.advance
   ok (opt.Opt.Some { next, group := opt.Opt.None })
 
 /-- [exact::policy_map_program::map_claim_step]:
-    Source: 'exact/src/policy_map_program.rs', lines 673:0-876:1
+    Source: 'exact/src/policy_map_program.rs', lines 709:0-912:1
     Visibility: public -/
 def policy_map_program.map_claim_step
   (program : policy_invariant.InvariantProgram)
@@ -50169,7 +52049,8 @@ def policy_map_program.map_claim_step
     then policy_map_program.advance policy_map_program.MapClaimCursor.Complete
     else
       let o ←
-        policy_map_program.map_global_event_claims program maps witness event
+        policy_map_program.map_global_event_claims_with_aggregates program maps
+          witness event
       match o with
       | opt.Opt.None => ok opt.Opt.None
       | opt.Opt.Some value =>
@@ -50344,7 +52225,7 @@ def policy_map_program.map_claim_step
   | policy_map_program.MapClaimCursor.Complete => ok opt.Opt.None
 
 /-- [exact::policy_map_program::check_map_program]: loop body 0:
-    Source: 'exact/src/policy_map_program.rs', lines 895:4-933:5
+    Source: 'exact/src/policy_map_program.rs', lines 931:4-969:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_map_program.check_map_program_loop.body
@@ -50515,7 +52396,7 @@ def policy_map_program.check_map_program_loop.body
     ok (done (witness, next, status, valid))
 
 /-- [exact::policy_map_program::check_map_program]: loop 0:
-    Source: 'exact/src/policy_map_program.rs', lines 895:4-933:5
+    Source: 'exact/src/policy_map_program.rs', lines 931:4-969:5
     Visibility: public -/
 @[rust_loop]
 def policy_map_program.check_map_program_loop
@@ -50534,7 +52415,7 @@ def policy_map_program.check_map_program_loop
     (cursor, next, status, valid)
 
 /-- [exact::policy_map_program::check_map_program]:
-    Source: 'exact/src/policy_map_program.rs', lines 881:0-941:1
+    Source: 'exact/src/policy_map_program.rs', lines 917:0-977:1
     Visibility: public -/
 def policy_map_program.check_map_program
   (program : policy_invariant.InvariantProgram)
@@ -50561,7 +52442,7 @@ def policy_map_program.check_map_program
   else ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::policy_map_program::check_map_policy_growth]: loop body 0:
-    Source: 'exact/src/policy_map_program.rs', lines 999:4-1038:5
+    Source: 'exact/src/policy_map_program.rs', lines 1035:4-1074:5
     Visibility: public -/
 @[rust_loop_body]
 def policy_map_program.check_map_policy_growth_loop.body
@@ -50587,7 +52468,7 @@ def policy_map_program.check_map_policy_growth_loop.body
     if valid
     then
       let o ←
-        policy_map_program.map_global_event_claims
+        policy_map_program.map_global_event_claims_with_aggregates
           {
             dimension := i,
             state := v,
@@ -50630,7 +52511,7 @@ def policy_map_program.check_map_policy_growth_loop.body
   else ok (done status)
 
 /-- [exact::policy_map_program::check_map_policy_growth]: loop 0:
-    Source: 'exact/src/policy_map_program.rs', lines 999:4-1038:5
+    Source: 'exact/src/policy_map_program.rs', lines 1035:4-1074:5
     Visibility: public -/
 @[rust_loop]
 def policy_map_program.check_map_policy_growth_loop
@@ -50656,7 +52537,7 @@ def policy_map_program.check_map_policy_growth_loop
     (event, valid, status)
 
 /-- [exact::policy_map_program::check_map_policy_growth]:
-    Source: 'exact/src/policy_map_program.rs', lines 946:0-1040:1
+    Source: 'exact/src/policy_map_program.rs', lines 982:0-1076:1
     Visibility: public -/
 def policy_map_program.check_map_policy_growth
   (program : policy_invariant.InvariantProgram)
@@ -50703,6 +52584,322 @@ def policy_map_program.check_map_policy_growth
           | certificate.Verdict.Rejected _ => ok v1
         | certificate.Verdict.Refuted _ _ _ => ok v
         | certificate.Verdict.Rejected _ => ok v
+
+/-- [exact::policy_map_program::map_control_claims]: loop body 1:
+    Source: 'exact/src/policy_map_program.rs', lines 1098:8-1101:9
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_control_claims_loop0_loop0.body
+  (conditions : Slice Std.Usize) (index : Std.Usize) (valid : Bool)
+  (earlier : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if earlier < index
+  then
+    if valid
+    then
+      let i ← Slice.index_usize conditions earlier
+      let i1 ← Slice.index_usize conditions index
+      let earlier1 ← earlier + 1#usize
+      ok (cont (i != i1, earlier1))
+    else ok (done valid)
+  else ok (done valid)
+
+/-- [exact::policy_map_program::map_control_claims]: loop 1:
+    Source: 'exact/src/policy_map_program.rs', lines 1098:8-1101:9
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_control_claims_loop0_loop0
+  (conditions : Slice Std.Usize) (index : Std.Usize) (valid : Bool)
+  (earlier : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (valid1, earlier1) =>
+      policy_map_program.map_control_claims_loop0_loop0.body conditions index
+      valid1 earlier1)
+    (valid, earlier)
+
+/-- [exact::policy_map_program::map_control_claims]: loop body 0:
+    Source: 'exact/src/policy_map_program.rs', lines 1095:4-1103:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_control_claims_loop0.body
+  (conditions : Slice Std.Usize)
+  (source : alloc.vec.Vec (amount.ScalarExpr Std.Usize)) (index : Std.Usize)
+  (valid : Bool) :
+  Result (ControlFlow (Std.Usize × Bool) Bool)
+  := do
+  let i := Slice.len conditions
+  if index < i
+  then
+    if valid
+    then
+      let i1 ← Slice.index_usize conditions index
+      let i2 := alloc.vec.Vec.len source
+      let valid1 ←
+        policy_map_program.map_control_claims_loop0_loop0 conditions index (i1
+          < i2) 0#usize
+      let index1 ← index + 1#usize
+      ok (cont (index1, valid1))
+    else ok (done valid)
+  else ok (done valid)
+
+/-- [exact::policy_map_program::map_control_claims]: loop 0:
+    Source: 'exact/src/policy_map_program.rs', lines 1095:4-1103:5
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_control_claims_loop0
+  (conditions : Slice Std.Usize)
+  (source : alloc.vec.Vec (amount.ScalarExpr Std.Usize)) (index : Std.Usize)
+  (valid : Bool) :
+  Result Bool
+  := do
+  loop
+    (fun (index1, valid1) => policy_map_program.map_control_claims_loop0.body
+      conditions source index1 valid1)
+    (index, valid)
+
+/-- [exact::policy_map_program::map_control_claims]: loop body 3:
+    Source: 'exact/src/policy_map_program.rs', lines 1122:12-1125:13
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_control_claims_loop1_loop0.body
+  (conditions : Slice Std.Usize) (index : Std.Usize) (source_start : Std.Usize)
+  (removed : Bool) (condition : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i := Slice.len conditions
+  if condition < i
+  then
+    let i1 ← index - source_start
+    let i2 ← Slice.index_usize conditions condition
+    let condition1 ← condition + 1#usize
+    ok (cont (removed || (i1 = i2), condition1))
+  else ok (done removed)
+
+/-- [exact::policy_map_program::map_control_claims]: loop 3:
+    Source: 'exact/src/policy_map_program.rs', lines 1122:12-1125:13
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_control_claims_loop1_loop0
+  (conditions : Slice Std.Usize) (index : Std.Usize) (source_start : Std.Usize)
+  (removed : Bool) (condition : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (removed1, condition1) =>
+      policy_map_program.map_control_claims_loop1_loop0.body conditions index
+      source_start removed1 condition1)
+    (removed, condition)
+
+/-- [exact::policy_map_program::map_control_claims]: loop body 2:
+    Source: 'exact/src/policy_map_program.rs', lines 1118:4-1131:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_control_claims_loop1.body
+  (conditions : Slice Std.Usize)
+  (v : alloc.vec.Vec policy_invariant.StateConstraint)
+  (source_start : Std.Usize) (source_end : Std.Usize) (index : Std.Usize)
+  (retained : alloc.vec.Vec policy_invariant.StateConstraint) :
+  Result (ControlFlow (Std.Usize × (alloc.vec.Vec
+    policy_invariant.StateConstraint)) (alloc.vec.Vec
+    policy_invariant.StateConstraint))
+  := do
+  let i := alloc.vec.Vec.len v
+  if index < i
+  then
+    if index >= source_start
+    then
+      if index < source_end
+      then
+        let removed ←
+          policy_map_program.map_control_claims_loop1_loop0 conditions index
+            source_start false 0#usize
+        let retained1 ←
+          if removed
+          then ok retained
+          else
+            do
+            let sc ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                policy_invariant.StateConstraint) v index
+            let sc1 ←
+              policy_invariant.StateConstraint.Insts.CoreCloneClone.clone sc
+            alloc.vec.Vec.push retained sc1
+        let index1 ← index + 1#usize
+        ok (cont (index1, retained1))
+      else
+        let sc ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            policy_invariant.StateConstraint) v index
+        let sc1 ←
+          policy_invariant.StateConstraint.Insts.CoreCloneClone.clone sc
+        let retained1 ← alloc.vec.Vec.push retained sc1
+        let index1 ← index + 1#usize
+        ok (cont (index1, retained1))
+    else
+      let sc ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          policy_invariant.StateConstraint) v index
+      let sc1 ←
+        policy_invariant.StateConstraint.Insts.CoreCloneClone.clone sc
+      let retained1 ← alloc.vec.Vec.push retained sc1
+      let index1 ← index + 1#usize
+      ok (cont (index1, retained1))
+  else ok (done retained)
+
+/-- [exact::policy_map_program::map_control_claims]: loop 2:
+    Source: 'exact/src/policy_map_program.rs', lines 1118:4-1131:5
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_control_claims_loop1
+  (conditions : Slice Std.Usize) (index : Std.Usize)
+  (v : alloc.vec.Vec policy_invariant.StateConstraint)
+  (source_start : Std.Usize) (source_end : Std.Usize)
+  (retained : alloc.vec.Vec policy_invariant.StateConstraint) :
+  Result (alloc.vec.Vec policy_invariant.StateConstraint)
+  := do
+  loop
+    (fun (index1, retained1) =>
+      policy_map_program.map_control_claims_loop1.body conditions v
+      source_start source_end index1 retained1)
+    (index, retained)
+
+/-- [exact::policy_map_program::map_control_claims]: loop body 4:
+    Source: 'exact/src/policy_map_program.rs', lines 1135:4-1141:5
+    Visibility: public -/
+@[rust_loop_body]
+def policy_map_program.map_control_claims_loop2.body
+  (conditions : Slice Std.Usize)
+  (source : alloc.vec.Vec (amount.ScalarExpr Std.Usize))
+  (v : alloc.vec.Vec Std.Usize) (index : Std.Usize)
+  (v1 : alloc.vec.Vec policy_invariant.StateConstraint) :
+  Result (ControlFlow (Std.Usize × (alloc.vec.Vec
+    policy_invariant.StateConstraint)) (alloc.vec.Vec
+    policy_invariant.StateConstraint))
+  := do
+  let i := Slice.len conditions
+  if index < i
+  then
+    let s := alloc.vec.Vec.deref v
+    let i1 ← Slice.index_usize conditions index
+    let se ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        (amount.ScalarExpr Std.Usize)) source i1
+    let sc ← policy_state.state_form s se
+    let v2 ← alloc.vec.Vec.push v1 sc
+    let index1 ← index + 1#usize
+    ok (cont (index1, v2))
+  else ok (done v1)
+
+/-- [exact::policy_map_program::map_control_claims]: loop 4:
+    Source: 'exact/src/policy_map_program.rs', lines 1135:4-1141:5
+    Visibility: public -/
+@[rust_loop]
+def policy_map_program.map_control_claims_loop2
+  (conditions : Slice Std.Usize)
+  (source : alloc.vec.Vec (amount.ScalarExpr Std.Usize)) (index : Std.Usize)
+  (v : alloc.vec.Vec Std.Usize)
+  (v1 : alloc.vec.Vec policy_invariant.StateConstraint) :
+  Result (alloc.vec.Vec policy_invariant.StateConstraint)
+  := do
+  loop
+    (fun (index1, v2) => policy_map_program.map_control_claims_loop2.body
+      conditions source v index1 v2)
+    (index, v1)
+
+/-- [exact::policy_map_program::map_control_claims]:
+    Source: 'exact/src/policy_map_program.rs', lines 1082:0-1143:1
+    Visibility: public -/
+def policy_map_program.map_control_claims
+  (program : policy_invariant.InvariantProgram)
+  (maps : policy_map_program.MapProgram)
+  (invariant : policy_map_program.MapInvariantWitness) (event : Std.Usize)
+  (conditions : Slice Std.Usize) :
+  Result (opt.Opt policy_map.MapClaimGroup)
+  := do
+  let i := alloc.vec.Vec.len program.events
+  if event >= i
+  then ok opt.Opt.None
+  else
+    let b ← core.slice.Slice.is_empty conditions
+    if b
+    then ok opt.Opt.None
+    else
+      let ie ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          policy_invariant.InvariantEvent) program.events event
+      let valid ←
+        policy_map_program.map_control_claims_loop0 conditions
+          ie.transition.constraints 0#usize true
+      if valid
+      then
+        let o ←
+          policy_map_program.map_global_event_claims_with_aggregates program
+            maps invariant event
+        match o with
+        | opt.Opt.None => ok opt.Opt.None
+        | opt.Opt.Some value =>
+          let i1 := alloc.vec.Vec.len program.premises
+          let i2 := alloc.vec.Vec.len invariant.global.invariants
+          let i3 ← i1 + i2
+          let source_start ← i3 + 1#usize
+          let i4 := alloc.vec.Vec.len ie.transition.constraints
+          let source_end ← source_start + i4
+          let i5 := alloc.vec.Vec.len value.claims.premises
+          if source_end > i5
+          then ok opt.Opt.None
+          else
+            let retained ←
+              policy_map_program.map_control_claims_loop1 conditions 0#usize
+                value.claims.premises source_start source_end
+                (alloc.vec.Vec.new policy_invariant.StateConstraint)
+            let v ←
+              policy_map_program.map_control_claims_loop2 conditions
+                ie.transition.constraints 0#usize value.state
+                (alloc.vec.Vec.new policy_invariant.StateConstraint)
+            ok (opt.Opt.Some
+              {
+                value
+                  with
+                  claims :=
+                    { value.claims with targets := v, premises := retained }
+              })
+      else ok opt.Opt.None
+
+/-- [exact::policy_map_program::check_map_control_admissibility]:
+    Source: 'exact/src/policy_map_program.rs', lines 1148:0-1185:1
+    Visibility: public -/
+def policy_map_program.check_map_control_admissibility
+  (program : policy_invariant.InvariantProgram)
+  (maps : policy_map_program.MapProgram)
+  (invariant : policy_map_program.MapInvariantWitness) (event : Std.Usize)
+  (conditions : Slice Std.Usize)
+  (proofs : Slice policy_invariant.ImplicationProof) :
+  Result (certificate.Verdict Unit)
+  := do
+  let o ←
+    policy_map_program.map_control_claims program maps invariant event
+      conditions
+  match o with
+  | opt.Opt.None =>
+    ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+  | opt.Opt.Some value =>
+    let s := alloc.vec.Vec.deref value.state
+    let v ← policy_invariant.check_claim_group s value.claims proofs 0#usize
+    match v with
+    | certificate.Verdict.Established checked =>
+      let i := Slice.len proofs
+      if checked = i
+      then ok (certificate.Verdict.Established ())
+      else
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.DimensionMismatch)
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::policy_operator::{impl core::cmp::PartialEq<exact::policy_operator::SymbolicPosting> for exact::policy_operator::SymbolicPosting}::eq]:
     Source: 'exact/src/policy_operator.rs', lines 176:16-176:25

@@ -26,7 +26,7 @@ structure MapFrameBudget (program : policy_invariant.InvariantProgram)
   coefficients : F + 1 ≤ B
   remainders : (B + 1) * (3 * F + 3) ≤ C
   group : GroupBudget (mapLayout program.state.val schema accesses.val).length 2
-    (mapPremiseBound program witness source accesses.val predicates.val) program.bounds.val.length proofs.val.length B C
+    (mapPremiseBound program witness source accesses.val predicates.val) program.bounds.val.length proofs.val.length B C proofs.val
 
 theorem frame_group_resources (program : policy_invariant.InvariantProgram)
     (witness : policy_invariant.InvariantWitness) (source : policy_invariant.InvariantEvent)

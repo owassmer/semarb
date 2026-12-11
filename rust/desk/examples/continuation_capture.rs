@@ -185,16 +185,30 @@ fn settlement_application_controls(
         let mut changed = 0;
         for (cut, stamp, event) in &trace {
             perturbed.advance(*cut, *stamp);
-            if let Event::CashPosting { origin: event_origin, account: event_account,
-                posting_id, .. } = event {
-                if event_origin == origin && event_account == account && posting_id == target_posting {
+            if let Event::CashPosting {
+                origin: event_origin,
+                account: event_account,
+                posting_id,
+                ..
+            } = event
+            {
+                if event_origin == origin
+                    && event_account == account
+                    && posting_id == target_posting
+                {
                     changed += 1;
-                    if fault == 0 { continue; }
+                    if fault == 0 {
+                        continue;
+                    }
                     let mut moved = event.clone();
-                    let Event::CashPosting { posting_id, .. } = &mut moved else { unreachable!() };
+                    let Event::CashPosting { posting_id, .. } = &mut moved else {
+                        unreachable!()
+                    };
                     posting_id.push_str(":different-native-application");
                     perturbed.apply(*cut, *stamp, &moved);
-                    if fault == 2 { perturbed.apply(*cut, *stamp, &moved); }
+                    if fault == 2 {
+                        perturbed.apply(*cut, *stamp, &moved);
+                    }
                     continue;
                 }
             }
@@ -244,6 +258,9 @@ fn main() -> Result<(), String> {
     }
     let channels = args[6..]
         .iter()
+        .filter(|argument| {
+            !argument.starts_with("--fixture=") && argument.as_str() != "--policy-diagnostic"
+        })
         .map(|argument| {
             let (path, channel) = argument
                 .split_once('=')
@@ -277,6 +294,49 @@ fn main() -> Result<(), String> {
         return Err("manifest has no selected native responses".to_owned());
     }
     records.extend(captured);
+    // These are complete retained public responses supplied explicitly by the caller. They
+    // add actual book/catalog observations to the original private account control; they do
+    // not supply inventory, account completion, or a replacement law for the source program.
+    let mut public_fixtures = Vec::new();
+    for argument in args[6..]
+        .iter()
+        .filter_map(|argument| argument.strip_prefix("--fixture="))
+    {
+        let (channel, path) = argument
+            .split_once('=')
+            .ok_or("public fixture must be --fixture=NATIVE_CHANNEL=PATH")?;
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let document: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let origin = document["origin"]
+            .as_str()
+            .ok_or("public fixture has no original origin")?;
+        let payload = document
+            .get("payload")
+            .ok_or("public fixture has no original payload")?;
+        if document["http_exchange"]["method"] != "GET"
+            || document["http_exchange"]["status"] != 200
+        {
+            return Err(
+                "public fixture is not an original successful read-only response".to_owned(),
+            );
+        }
+        records.push(Record::Frame {
+            stream_id: 0,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: serde_json::to_vec(payload).map_err(|error| error.to_string())?,
+        });
+        public_fixtures.push(serde_json::json!({
+            "path":path, "channel":channel, "source_ref":document["source_ref"],
+            "captured_utc":document["captured_utc"],
+            "retained_fixture_sha256":String::from_utf8(view::source::sha256_digest(&bytes).lower_hex())
+                .map_err(|error| error.to_string())?,
+        }));
+    }
     let wall_ns = u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -301,27 +361,48 @@ fn main() -> Result<(), String> {
         .collect::<Result<Vec<_>, &str>>()?;
     let first_fold = folded(&envelopes)?;
     let first = receipt(&first_fold, &args[2], &args[3], &asset, &expected)?;
-    let cold = receipt(&folded(&envelopes)?, &args[2], &args[3], &asset, &expected)?;
-    if first != cold {
-        return Err(
-            "cold fold changed a source, occurrence, payment, or holding binding".to_owned(),
-        );
+    let policy_diagnostic = args[6..]
+        .iter()
+        .any(|argument| argument == "--policy-diagnostic");
+    if !policy_diagnostic {
+        let cold = receipt(&folded(&envelopes)?, &args[2], &args[3], &asset, &expected)?;
+        if first != cold {
+            return Err(
+                "cold fold changed a source, occurrence, payment, or holding binding".to_owned(),
+            );
+        }
+        settlement_application_controls(&envelopes, &args[2], &args[3])?;
     }
-    settlement_application_controls(&envelopes, &args[2], &args[3])?;
-    let at = first_fold.view().current_utc().ok_or("no source decision clock")?;
+    let at = first_fold
+        .view()
+        .current_utc()
+        .ok_or("no source decision clock")?;
     let decision = desk::economic::decide_input_owned(desk::economic::compile_view(
-        first_fold.view(), &Corpus::default(), &at));
+        first_fold.view(),
+        &Corpus::default(),
+        &at,
+    ));
     let outcome = decision.outcome_json();
-    let policy = outcome.get("source_policy").filter(|value| !value.is_null())
-        .ok_or_else(||format!("original source policy construction failed: {:?}",
-            decision.input_identity.get("native_policy_construction")))?;
+    let policy = outcome
+        .get("source_policy")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            format!(
+                "original source policy construction failed: {:?}",
+                decision.input_identity.get("native_policy_construction")
+            )
+        })?;
     println!(
         "{}",
         serde_json::json!({"responses":response_count,"cut":first["cut"],
         "claim_scope":first["claim_scope"],"positions":first["positions"],"cash_application_kinds":first["kinds"],
         "settlement_causes":first["settlement_causes"],
-        "conservation":"established","exact_cold_replay":true,"settlement_application_adverse_controls":3,
+        "conservation":"established","exact_cold_replay":(!policy_diagnostic).then_some(true),
+        "settlement_application_adverse_controls":if policy_diagnostic {0}else{3},
+        "scope":if public_fixtures.is_empty(){"archived native account continuation"}
+            else{"composed archived account and public response control; no later account-state authority"},
         "native_policy_coordinates":policy["source_coordinates"],"native_policy_events":policy["source_events"],
+        "public_fixtures":public_fixtures,"native_policy_search":policy["policy_search"],
         "native_invariant_proofs":policy["hard_support_certificate"]["proofs"].as_array().map(Vec::len)})
     );
     Ok(())

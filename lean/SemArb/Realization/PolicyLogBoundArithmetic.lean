@@ -1,6 +1,7 @@
 import SemArb.Realization.PolicyStateCost
 import SemArb.Realization.PolicyResidual
 import SemArb.Realization.FeeExpression
+import Mathlib.Analysis.Convex.SpecificFunctions.Basic
 
 /-! A positive source floor permits a logarithm lower bound on an unbounded domain.
 Negative log coefficients use a global concavity tangent; no upper wealth bound is needed. -/
@@ -40,8 +41,53 @@ theorem nonpositive_log_tangent_lower (coefficient anchor upper x : ℝ)
   exact mul_le_mul_of_nonpos_left
     (le_trans (log_tangent_upper x anchor hx ha) (add_le_add hu (le_refl _))) hc
 
+/-- Lower endpoint enclosures give a lower chord precisely on the original supported
+interval. No assertion is made outside that interval. -/
+theorem log_secant_lower (floor ceiling lower upper x : ℝ)
+    (hf : 0 < floor) (hwidth : floor < ceiling) (hfx : floor ≤ x) (hxc : x ≤ ceiling)
+    (hl : lower ≤ Real.log floor) (hu : upper ≤ Real.log ceiling) :
+    lower + (upper - lower) / (ceiling - floor) * (x - floor) ≤ Real.log x := by
+  let a := (ceiling - x) / (ceiling - floor)
+  let b := (x - floor) / (ceiling - floor)
+  have hw : 0 < ceiling - floor := sub_pos.mpr hwidth
+  have ha : 0 ≤ a := div_nonneg (sub_nonneg.mpr hxc) (le_of_lt hw)
+  have hb : 0 ≤ b := div_nonneg (sub_nonneg.mpr hfx) (le_of_lt hw)
+  have hab : a + b = 1 := by
+    dsimp [a, b]
+    field_simp [ne_of_gt hw]
+    ring
+  have hx : a * floor + b * ceiling = x := by
+    dsimp [a, b]
+    field_simp [ne_of_gt hw]
+    ring
+  have hconc := (StrictConcaveOn.concaveOn strictConcaveOn_log_Ioi).2
+    hf (lt_trans hf hwidth) ha hb hab
+  simp only [smul_eq_mul] at hconc
+  have hendpoints := add_le_add (mul_le_mul_of_nonneg_left hl ha)
+    (mul_le_mul_of_nonneg_left hu hb)
+  calc
+    _ = a * lower + b * upper := by
+      dsimp [a, b]
+      field_simp [ne_of_gt hw]
+      ring
+    _ ≤ a * Real.log floor + b * Real.log ceiling := hendpoints
+    _ ≤ Real.log x := by simpa only [hx] using hconc
+
+theorem nonnegative_log_secant_lower (coefficient floor ceiling lower upper x : ℝ)
+    (hc : 0 ≤ coefficient) (hf : 0 < floor) (hwidth : floor < ceiling)
+    (hfx : floor ≤ x) (hxc : x ≤ ceiling)
+    (hl : lower ≤ Real.log floor) (hu : upper ≤ Real.log ceiling) :
+    coefficient * (lower + (upper - lower) / (ceiling - floor) * (x - floor)) ≤
+      coefficient * Real.log x :=
+  mul_le_mul_of_nonneg_left (log_secant_lower floor ceiling lower upper x hf hwidth hfx hxc hl hu) hc
+
 def endpointStorage (N : Nat) (terms : Std.U64) : Nat :=
   3 * (4 * Logarithm.logStorage N terms.val + 8) + 1
+
+/-- Storage of the exact secant slope from two input endpoints and two independently
+proved logarithm enclosures. This is a limb count, never a financial-state bound. -/
+def slopeStorage (N : Nat) (terms : Std.U64) : Nat :=
+  2 * endpointStorage N terms + 2 * N + 2
 
 def tangentExpression (constant slope anchor : num.Q) (argument : Expression) : Expression :=
   .Add (.Const constant) (.Mul (.Const slope) (.Add argument (.Neg (.Const anchor))))
@@ -112,6 +158,36 @@ theorem floor_form_spec (state : Slice Std.Usize) (argument : Expression) (floor
     (formLimbCap (floorExpression argument floor)) B claim hclaim hbound
   refine ⟨h.2.1, ?_, ?_⟩
   · simp only [floorExpression, remainderCost, expressionCost] at hcost
+    omega
+  · intro env
+    rw [h.2.2 env]
+    exact represents_value _ _ hrepresentation env
+
+def ceilingExpression (argument : Expression) (ceiling : num.Q) : Expression :=
+  .Add (.Const ceiling) (.Neg argument)
+
+theorem ceiling_form_spec (state : Slice Std.Usize) (argument : Expression) (ceiling : num.Q)
+    (B : Nat) (ha : ScalarExprWF argument) (hc : QWF ceiling)
+    (hform : formLimbCap argument + 2 ≤ B) (hlen : state.val.length < Usize.max)
+    (hcap : 2 * (B + 1) + 4 < Usize.max) :
+    policy_state.state_form state (ceilingExpression argument ceiling) ⦃ claim =>
+      ConstraintResources claim B ∧
+      expressionCost B claim.remainder ≤ remainderCost B argument + qLimbs ceiling + 5 ∧
+      ∀ env, constraintValue state.val claim env = absQ ceiling - expressionValue argument env ⦄ := by
+  have hrepresentation : Represents (ceilingExpression argument ceiling)
+      (fun env => absQ ceiling - expressionValue argument env) :=
+    represents_subtract (.Const ceiling) argument _ _
+      (FeeExpression.represents_constant ceiling hc) (expression_represents argument ha)
+  have hbound : formLimbCap (ceilingExpression argument ceiling) ≤ B := by
+    simp only [ceilingExpression, formLimbCap]
+    omega
+  refine spec_mono (state_form_storage_spec state (ceilingExpression argument ceiling) B
+    hrepresentation.1 hlen (by omega)) ?_
+  rintro claim ⟨hclaim, hcost⟩
+  have h := formRep_mono state.val (expressionValue (ceilingExpression argument ceiling))
+    (formLimbCap (ceilingExpression argument ceiling)) B claim hclaim hbound
+  refine ⟨h.2.1, ?_, ?_⟩
+  · simp only [ceilingExpression, remainderCost, expressionCost] at hcost
     omega
   · intro env
     rw [h.2.2 env]
@@ -202,22 +278,123 @@ theorem groupedTerm_active (terms : List policy_residual.LogTerm) (hwf : LogArgu
 def witnessFloor : policy_log_bound.LogBoundWitness → num.Q
   | .Monotone floor _ => floor
   | .Tangent floor _ _ => floor
+  | .Secant floor _ _ _ => floor
+
+def WitnessCeiling (witness : policy_log_bound.LogBoundWitness) (value : ℚ) : Prop :=
+  match witness with
+  | .Monotone _ _ | .Tangent _ _ _ => True
+  | .Secant _ _ ceiling _ => value ≤ absQ ceiling
 
 def WitnessRepresentation (N : Nat) : policy_log_bound.LogBoundWitness → Prop
   | .Monotone floor _ => QWF floor ∧ qLimbs floor ≤ N
   | .Tangent floor _ anchor =>
       QWF floor ∧ qLimbs floor ≤ N ∧ PosQWF anchor ∧ posQLimbs anchor ≤ N
+  | .Secant floor _ ceiling _ =>
+      QWF floor ∧ qLimbs floor ≤ N ∧ QWF ceiling ∧ qLimbs ceiling ≤ N
 
 def BoundExpressionResult (coefficient : num.Q) (argument : Expression)
     (witness : policy_log_bound.LogBoundWitness) (terms : Std.U64)
     (B K N : Nat) : opt.Opt Expression → Prop
   | .None => True
   | .Some expression =>
-      ContributionStorage expression argument B K N (endpointStorage N terms) ∧
+      ContributionStorage expression argument B K (slopeStorage N terms) (endpointStorage N terms) ∧
       ∀ env, 0 < absQ (witnessFloor witness) →
         absQ (witnessFloor witness) ≤ expressionValue argument env →
+        WitnessCeiling witness (expressionValue argument env) →
         (expressionValue expression env : ℝ) ≤
           (absQ coefficient : ℝ) * Real.log (expressionValue argument env : ℝ)
+
+def SecantResult (coefficient : num.Q) (argument : Expression) (floor ceiling : num.Q)
+    (terms : Std.U64) (B K N : Nat) : opt.Opt Expression → Prop
+  | .None => True
+  | .Some expression =>
+      ContributionStorage expression argument B K (slopeStorage N terms) (endpointStorage N terms) ∧
+      ∀ env, 0 < absQ floor → absQ floor ≤ expressionValue argument env →
+        expressionValue argument env ≤ absQ ceiling →
+        (expressionValue expression env : ℝ) ≤
+          (absQ coefficient : ℝ) * Real.log (expressionValue argument env : ℝ)
+
+/-- Refinement of the exact endpoint arithmetic, including refusal of nonpositive width
+and of the wrong coefficient direction. Endpoint logarithms are computed by the verified
+enclosure kernel; no real number or approximate slope enters the executable certificate. -/
+theorem secant_bound_expression_spec (coefficient : num.Q) (argument : Expression)
+    (floor ceiling : num.Q) (terms : Std.U64) (B K N : Nat)
+    (hc : QWF coefficient) (hcs : qLimbs coefficient ≤ K) (ha : ScalarExprWF argument)
+    (hf : QWF floor) (hfs : qLimbs floor ≤ N) (hu : QWF ceiling) (hus : qLimbs ceiling ≤ N)
+    (hlog : 1024 * Logarithm.logStorage N terms.val + 4096 < Usize.max)
+    (hcap : 2 * (K + slopeStorage N terms) + 4 < Usize.max) :
+    policy_log_bound.secant_bound_expression coefficient argument floor ceiling terms ⦃ result =>
+      SecantResult coefficient argument floor ceiling terms B K N result ⦄ := by
+  have hn : N ≤ slopeStorage N terms := by unfold slopeStorage; omega
+  have hd : endpointStorage N terms ≤ slopeStorage N terms := by unfold slopeStorage; omega
+  have hnumeric := hcap
+  unfold slopeStorage at hnumeric
+  unfold policy_log_bound.secant_bound_expression
+  apply WP.spec_bind (q_is_positive_spec coefficient hc)
+  intro positive hpositive
+  cases positive with
+  | false => simp [SecantResult]
+  | true =>
+    simp only [↓reduceIte]
+    apply WP.spec_bind (q_sub_spec ceiling floor hu hf (by omega))
+    rintro width ⟨hwidthValue, hwidthWF, hwidthSize⟩
+    cases width with
+    | Zero => simp [SecantResult]
+    | Of sign width =>
+      cases sign with
+      | Neg => simp [SecantResult]
+      | Pos =>
+        have hwidthValue : absPosQ width = absQ ceiling - absQ floor := by
+          simpa only [absQ, absSignQ, one_mul] using hwidthValue
+        have hww : PosQWF width := hwidthWF
+        have hws : posQLimbs width ≤ 2 * N + 1 := by
+          simpa only [qLimbs] using le_trans hwidthSize (by omega)
+        have hwidth : absQ floor < absQ ceiling := by
+          have h := absPosQ_pos width hww
+          rw [hwidthValue] at h
+          linarith
+        apply WP.spec_bind (Logarithm.log_interval_spec floor terms N hf hfs hlog)
+        intro lower hlower
+        cases lower with
+        | None => simp [SecantResult]
+        | Some lower =>
+          obtain ⟨_, hlw, hle, hls, _⟩ := hlower
+          apply WP.spec_bind (Logarithm.log_interval_spec ceiling terms N hu hus hlog)
+          intro upper hupper
+          cases upper with
+          | None => simp [SecantResult]
+          | Some upper =>
+            obtain ⟨_, huw, hue, hus', _⟩ := hupper
+            have hll : qLimbs lower.lower ≤ endpointStorage N terms := hls
+            have hul : qLimbs upper.lower ≤ endpointStorage N terms := hus'
+            apply WP.spec_bind (q_mul_spec coefficient lower.lower hc hlw.1 (by omega))
+            rintro constant ⟨hconstant, hcw, hcss⟩
+            simp only [constant_expression_eq, ok_bind]
+            apply WP.spec_bind (q_sub_spec upper.lower lower.lower huw.1 hlw.1 (by omega))
+            rintro difference ⟨hdifference, hdw, hds⟩
+            apply WP.spec_bind (q_over_spec difference .Pos width hdw hww (by omega))
+            rintro quotient ⟨hquotient, hqw, hqs⟩
+            apply WP.spec_bind (q_mul_spec coefficient quotient hc hqw (by omega))
+            rintro slope ⟨hslope, hsw, hss⟩
+            simp only [constant_expression_eq, subtract_expression_eq,
+              FeeExpression.multiply_expression_eq, add_expression_eq, ok_bind, spec_ok, SecantResult]
+            change ContributionStorage (tangentExpression constant slope floor argument) argument
+              B K (slopeStorage N terms) (endpointStorage N terms) ∧ _
+            refine ⟨tangent_contribution_storage constant slope floor argument B K
+              (slopeStorage N terms) (endpointStorage N terms) hcw hsw hf ha (by omega)
+              (by unfold slopeStorage; omega) (by omega), ?_⟩
+            intro env hfloor hargument hceiling
+            change (expressionValue (tangentExpression constant slope floor argument) env : ℝ) ≤ _
+            rw [represents_value _ _ (tangent_represents constant slope floor argument hcw hsw hf ha) env,
+              hconstant, hslope, hquotient, hdifference]
+            simp only [absSignQ, one_mul, hwidthValue]
+            push_cast
+            convert nonnegative_log_secant_lower (absQ coefficient : ℝ) (absQ floor : ℝ)
+              (absQ ceiling : ℝ) (absQ lower.lower : ℝ) (absQ upper.lower : ℝ)
+              (expressionValue argument env : ℝ)
+              (by exact_mod_cast le_of_lt (hpositive.mp rfl))
+              (by exact_mod_cast hfloor) (by exact_mod_cast hwidth)
+              (by exact_mod_cast hargument) (by exact_mod_cast hceiling) hle.1 hue.1 using 1 <;> ring
 
 /-- The actual constructor returns a lower bound for the original weighted logarithm.
 Its directional checks reject a tangent for a positive coefficient and a monotone floor
@@ -227,9 +404,11 @@ theorem log_bound_expression_spec (coefficient : num.Q) (argument : Expression)
     (hc : QWF coefficient) (hcs : qLimbs coefficient ≤ K) (ha : ScalarExprWF argument)
     (hw : WitnessRepresentation N witness)
     (hlog : 1024 * Logarithm.logStorage N terms.val + 4096 < Usize.max)
-    (hcap : 2 * (K + endpointStorage N terms + N) + 4 < Usize.max) :
+    (hcap : 2 * (K + slopeStorage N terms) + 4 < Usize.max) :
     policy_log_bound.log_bound_expression coefficient argument witness terms ⦃ result =>
       BoundExpressionResult coefficient argument witness terms B K N result ⦄ := by
+  have hnumeric := hcap
+  unfold slopeStorage at hnumeric
   cases witness with
   | Monotone floor proof =>
     obtain ⟨hfw, hfs⟩ := hw
@@ -250,9 +429,9 @@ theorem log_bound_expression_spec (coefficient : num.Q) (argument : Expression)
         apply WP.spec_bind (q_mul_spec coefficient logarithm.lower hc hlogwf.1 (by omega))
         rintro product ⟨hproduct, hpw, hps⟩
         simp only [constant_expression_eq, ok_bind, spec_ok, BoundExpressionResult]
-        refine ⟨constant_contribution_storage product argument B K N (endpointStorage N terms)
+        refine ⟨constant_contribution_storage product argument B K (slopeStorage N terms) (endpointStorage N terms)
           hpw (by omega), ?_⟩
-        intro env hfloor hargument
+        intro env hfloor hargument _
         rw [represents_value _ _ (FeeExpression.represents_constant product hpw) env, hproduct]
         push_cast
         exact nonnegative_log_floor_lower (absQ coefficient : ℝ) (absQ floor : ℝ)
@@ -286,10 +465,11 @@ theorem log_bound_expression_spec (coefficient : num.Q) (argument : Expression)
           FeeExpression.multiply_expression_eq, add_expression_eq, ok_bind, spec_ok,
           BoundExpressionResult]
         change ContributionStorage (tangentExpression product slope anchorQ argument) argument
-          B K N (endpointStorage N terms) ∧ _
-        refine ⟨tangent_contribution_storage product slope anchorQ argument B K N
-          (endpointStorage N terms) hpw hsw haqw ha (by omega) (by omega) (by omega), ?_⟩
-        intro env hfloor hargument
+          B K (slopeStorage N terms) (endpointStorage N terms) ∧ _
+        refine ⟨tangent_contribution_storage product slope anchorQ argument B K (slopeStorage N terms)
+          (endpointStorage N terms) hpw hsw haqw ha (by omega)
+          (by unfold slopeStorage; omega) (by unfold slopeStorage; omega), ?_⟩
+        intro env hfloor hargument _
         change (expressionValue (tangentExpression product slope anchorQ argument) env : ℝ) ≤ _
         rw [tangent_value product slope anchorQ argument hpw hsw haqw ha
           (absQ coefficient) (absQ logarithm.upper) hproduct
@@ -299,5 +479,11 @@ theorem log_bound_expression_spec (coefficient : num.Q) (argument : Expression)
           (by exact_mod_cast le_of_lt (hnegative.mp rfl))
           (by exact_mod_cast hanchorPositive)
           (by exact_mod_cast lt_of_lt_of_le hfloor hargument) hencloses.2
+  | Secant floor proof ceiling ceilingProof =>
+    obtain ⟨hfw, hfs, hcw, hcs'⟩ := hw
+    simpa only [policy_log_bound.log_bound_expression, BoundExpressionResult, witnessFloor,
+      WitnessCeiling, SecantResult] using
+      secant_bound_expression_spec coefficient argument floor ceiling terms B K N hc hcs ha
+        hfw hfs hcw hcs' hlog hcap
 
 end SemArb.Realization.PolicyLogBound

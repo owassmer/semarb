@@ -7,7 +7,8 @@ use exact::num::{PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::policy_invariant::{ImplicationProof, StateConstraint};
 use exact::policy_log_bound::{
-    check_residual_certificate, LogBoundWitness, LogComparisonWitness, ResidualCertificate,
+    check_residual_certificate, LogBoundWitness, LogComparisonWitness, LogRatioWitness,
+    ResidualCertificate,
 };
 use exact::policy_operator::{constant_expression, subtract_expression};
 use exact::policy_residual::{LogTerm, PolicyResidual};
@@ -107,6 +108,189 @@ fn check_ratio(target: &PolicyResidual, witness: &ResidualCertificate) -> bool {
         witness,
         8,
     ))
+}
+
+#[test]
+fn secant_retains_the_original_source_argument_and_requires_both_endpoint_proofs() {
+    // On the actual source support 1 <= x <= 2, log(x) >= (x-1)/2. A monotone
+    // floor loses the x dependence; the chord keeps it for the later moment inequality.
+    let half = whole(2).reciprocal().to_q();
+    let argument = input(0);
+    let target = PolicyResidual {
+        scalar: exact::fee_expression::multiply_expression(
+            &constant_expression(&half.neg()),
+            &subtract_expression(&argument, &constant_expression(&Q::one())),
+        ),
+        logarithms: vec![LogTerm {
+            coefficient: Q::one(),
+            argument,
+        }],
+    };
+    let premises = vec![
+        floor(),
+        StateConstraint {
+            coefficients: vec![Q::one().neg()],
+            remainder: constant_expression(&Q::from_u64(2)),
+        },
+    ];
+    let chord = LogBoundWitness::Secant {
+        floor: Q::one(),
+        proof: region(vec![Q::one(), Q::zero()]),
+        ceiling: Q::from_u64(2),
+        ceiling_proof: region(vec![Q::zero(), Q::one()]),
+    };
+    let log_two = match exact::logarithm::log_interval(&Q::from_u64(2), 8) {
+        Opt::Some { value } => value.lower,
+        Opt::None => panic!("positive endpoint"),
+    };
+    let certificate = |bound| ResidualCertificate::LogBounds {
+        logarithms: vec![bound],
+        scalar: region(vec![log_two.sub(&half), Q::zero()]),
+    };
+    let check = |residual: &PolicyResidual, bound| {
+        positive(check_residual_certificate(
+            &[0],
+            residual,
+            &premises,
+            &[Opt::None, Opt::None],
+            &certificate(bound),
+            8,
+        ))
+    };
+    assert!(check(&target, chord.clone()));
+    let mut changed = target.clone();
+    changed.logarithms[0].argument = input(1);
+    assert!(
+        !check(&changed, chord.clone()),
+        "unrelated source coordinate"
+    );
+    changed = target.clone();
+    changed.logarithms[0].coefficient = Q::one().neg();
+    assert!(
+        !check(&changed, chord.clone()),
+        "wrong coefficient direction"
+    );
+    let mut unsupported = chord.clone();
+    if let LogBoundWitness::Secant { ceiling, .. } = &mut unsupported {
+        *ceiling = Q::one().add(&half);
+    }
+    assert!(!check(&target, unsupported), "invented smaller ceiling");
+    let mut false_proof = chord.clone();
+    if let LogBoundWitness::Secant { ceiling_proof, .. } = &mut false_proof {
+        *ceiling_proof = region(vec![Q::one(), Q::zero()]);
+    }
+    assert!(
+        !check(&target, false_proof),
+        "lower proof cannot prove upper bound"
+    );
+    let mut degenerate = chord;
+    if let LogBoundWitness::Secant { ceiling, .. } = &mut degenerate {
+        *ceiling = Q::one();
+    }
+    assert!(!check(&target, degenerate), "zero width is not a secant");
+}
+
+#[test]
+fn source_ratio_secant_keeps_wealth_unbounded_and_consumes_both_original_logs() {
+    let wealth = input(0);
+    let ratio = input(1);
+    let half = whole(2).reciprocal().to_q();
+    let target = PolicyResidual {
+        scalar: exact::fee_expression::multiply_expression(
+            &constant_expression(&half.neg()),
+            &subtract_expression(&ratio, &constant_expression(&Q::one())),
+        ),
+        logarithms: vec![
+            LogTerm {
+                coefficient: Q::one(),
+                argument: exact::fee_expression::multiply_expression(&wealth, &ratio),
+            },
+            LogTerm {
+                coefficient: Q::one().neg(),
+                argument: wealth,
+            },
+        ],
+    };
+    let premises = vec![
+        StateConstraint {
+            coefficients: vec![Q::one(), Q::zero()],
+            remainder: constant_expression(&Q::one().neg()),
+        },
+        StateConstraint {
+            coefficients: vec![Q::zero(), Q::one()],
+            remainder: constant_expression(&Q::one().neg()),
+        },
+        StateConstraint {
+            coefficients: vec![Q::zero(), Q::one().neg()],
+            remainder: constant_expression(&Q::from_u64(2)),
+        },
+    ];
+    let normalization = LogRatioWitness {
+        numerator: 0,
+        denominator: 1,
+        coefficient: PosQ::one(),
+        ratio,
+        denominator_floor: Q::one(),
+        floor_proof: region(vec![Q::one(), Q::zero(), Q::zero()]),
+        ratio_floor: Q::one(),
+        ratio_floor_proof: region(vec![Q::zero(), Q::one(), Q::zero()]),
+        product_lower_proof: region(vec![Q::zero(), Q::zero(), Q::zero()]),
+        product_upper_proof: region(vec![Q::zero(), Q::zero(), Q::zero()]),
+    };
+    let log_two = match exact::logarithm::log_interval(&Q::from_u64(2), 8) {
+        Opt::Some { value } => value.lower,
+        Opt::None => panic!("positive endpoint"),
+    };
+    let certificate = |ratios| ResidualCertificate::LogRatios {
+        ratios,
+        comparisons: vec![],
+        logarithms: vec![LogBoundWitness::Secant {
+            floor: Q::one(),
+            proof: region(vec![Q::zero(), Q::one(), Q::zero()]),
+            ceiling: Q::from_u64(2),
+            ceiling_proof: region(vec![Q::zero(), Q::zero(), Q::one()]),
+        }],
+        scalar: region(vec![Q::zero(), log_two.sub(&half), Q::zero()]),
+    };
+    let check = |residual: &PolicyResidual, ratios| {
+        positive(check_residual_certificate(
+            &[0, 1],
+            residual,
+            &premises,
+            &[Opt::None, Opt::None, Opt::None],
+            &certificate(ratios),
+            8,
+        ))
+    };
+    assert!(check(&target, vec![normalization.clone()]));
+    let mut changed = target.clone();
+    changed.logarithms[0].argument = exact::fee_expression::multiply_expression(
+        &input(0),
+        &constant_expression(&Q::from_u64(3)),
+    );
+    assert!(
+        !check(&changed, vec![normalization.clone()]),
+        "unproved product identity"
+    );
+    let mut forged = normalization.clone();
+    forged.ratio = input(2);
+    assert!(!check(&target, vec![forged]), "unrelated ratio coordinate");
+    let mut oversubscribed = normalization.clone();
+    oversubscribed.coefficient = whole(2);
+    assert!(
+        !check(&target, vec![oversubscribed]),
+        "excess coefficient mass"
+    );
+    assert!(
+        !check(&target, vec![normalization.clone(), normalization.clone()]),
+        "the same coefficient mass cannot be consumed twice"
+    );
+    let mut partial = normalization;
+    partial.coefficient = whole(2).reciprocal();
+    assert!(
+        !check(&target, vec![partial]),
+        "all unconsumed original terms remain"
+    );
 }
 
 #[test]

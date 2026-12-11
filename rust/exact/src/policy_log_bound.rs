@@ -1,9 +1,10 @@
 //! Logarithmic support bounds on the original, possibly unbounded, source state.
 //!
 //! A positive weighted logarithm admits its source-proved monotone floor. A negative
-//! weighted logarithm admits the concavity tangent at a positive exact anchor. The kernel
+//! weighted logarithm admits the concavity tangent at a positive exact anchor. A positive
+//! logarithm on a source-proved finite interval also admits the concavity secant. The kernel
 //! constructs these bounds from the original shared argument and verifies every argument
-//! floor under unchanged source premises. Identical arguments are combined before bounding.
+//! bound under unchanged source premises. Identical arguments are combined before bounding.
 
 use alloc::vec::Vec;
 
@@ -29,6 +30,14 @@ pub enum LogBoundWitness {
         proof: ImplicationProof,
         anchor: PosQ,
     },
+    /// Positive coefficient: the chord between certified lower log endpoints bounds the
+    /// original argument on a source-proved interval. A witness cannot create a wealth cap.
+    Secant {
+        floor: Q,
+        proof: ImplicationProof,
+        ceiling: Q,
+        ceiling_proof: ImplicationProof,
+    },
 }
 
 /// A comparison of two ORIGINAL grouped logarithm arguments under the unchanged source
@@ -45,6 +54,23 @@ pub struct LogComparisonWitness {
     pub comparison_proof: ImplicationProof,
 }
 
+/// A source-supported identity u = v*r between ORIGINAL grouped logarithm arguments.
+/// The ratio is an ordinary source expression, not an independently sampled copy. Both
+/// directions of the identity and positivity are checked before any coefficient is moved.
+#[derive(Clone)]
+pub struct LogRatioWitness {
+    pub numerator: usize,
+    pub denominator: usize,
+    pub coefficient: PosQ,
+    pub ratio: ScalarExpr<usize>,
+    pub denominator_floor: Q,
+    pub floor_proof: ImplicationProof,
+    pub ratio_floor: Q,
+    pub ratio_floor_proof: ImplicationProof,
+    pub product_lower_proof: ImplicationProof,
+    pub product_upper_proof: ImplicationProof,
+}
+
 #[derive(Clone)]
 pub enum ResidualCertificate {
     /// Direct full-residual enclosure, including exact cancellation and source proof covers.
@@ -58,6 +84,14 @@ pub enum ResidualCertificate {
     /// Joint source comparisons consume exact coefficient mass before the same ordinary
     /// bounds account for every remaining nonzero grouped logarithm.
     LogComparisons {
+        comparisons: Vec<LogComparisonWitness>,
+        logarithms: Vec<LogBoundWitness>,
+        scalar: ImplicationProof,
+    },
+    /// Normalize source-proved multiplicative ratios without imposing a wealth ceiling.
+    /// Ratio terms precede unconsumed original groups; comparison indices name that list.
+    LogRatios {
+        ratios: Vec<LogRatioWitness>,
         comparisons: Vec<LogComparisonWitness>,
         logarithms: Vec<LogBoundWitness>,
         scalar: ImplicationProof,
@@ -108,6 +142,53 @@ pub fn log_bound_expression(
                 value: add_expression(&constant, &tangent),
             }
         }
+        LogBoundWitness::Secant {
+            floor,
+            proof: _,
+            ceiling,
+            ceiling_proof: _,
+        } => secant_bound_expression(coefficient, argument, floor, ceiling, log_terms),
+    }
+}
+
+/// The exact secant uses lower enclosures at BOTH endpoints. Its barycentric weights are
+/// nonnegative only on the interval proved separately from the original source support.
+pub fn secant_bound_expression(
+    coefficient: &Q,
+    argument: &ScalarExpr<usize>,
+    floor: &Q,
+    ceiling: &Q,
+    log_terms: u64,
+) -> Opt<ScalarExpr<usize>> {
+    if !coefficient.is_positive() {
+        return Opt::None;
+    }
+    let width = match ceiling.sub(floor) {
+        Q::Of {
+            sign: Sign::Pos,
+            size,
+        } => size,
+        Q::Zero
+        | Q::Of {
+            sign: Sign::Neg,
+            size: _,
+        } => return Opt::None,
+    };
+    let lower_log = match log_interval(floor, log_terms) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value.lower,
+    };
+    let upper_log = match log_interval(ceiling, log_terms) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value.lower,
+    };
+    let constant = constant_expression(&coefficient.mul(&lower_log));
+    let difference = upper_log.sub(&lower_log);
+    let slope = coefficient.mul(&difference.over(Sign::Pos, &width));
+    let offset = subtract_expression(argument, &constant_expression(floor));
+    let linear = crate::fee_expression::multiply_expression(&constant_expression(&slope), &offset);
+    Opt::Some {
+        value: add_expression(&constant, &linear),
     }
 }
 
@@ -143,6 +224,36 @@ pub fn check_log_floor(
             proof,
             anchor: _,
         } => check_argument_floor(state, argument, premises, bounds, floor, proof),
+        LogBoundWitness::Secant {
+            floor,
+            proof,
+            ceiling,
+            ceiling_proof,
+        } => {
+            match check_argument_floor(state, argument, premises, bounds, floor, proof) {
+                Verdict::Established { checked: () } => {}
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted {
+                    kind,
+                    loc,
+                    violation,
+                } => {
+                    return Verdict::Refuted {
+                        kind,
+                        loc,
+                        violation,
+                    };
+                }
+            }
+            let expression = subtract_expression(&constant_expression(ceiling), argument);
+            check_implication(
+                state,
+                &state_form(state, &expression),
+                premises,
+                bounds,
+                ceiling_proof,
+            )
+        }
     }
 }
 
@@ -414,6 +525,236 @@ fn remaining_logarithms(
     Opt::Some { value: logarithms }
 }
 
+fn ratio_indices_valid(target: &PolicyResidual, witness: &LogRatioWitness) -> bool {
+    if witness.numerator >= target.logarithms.len()
+        || witness.denominator >= target.logarithms.len()
+        || witness.numerator == witness.denominator
+    {
+        return false;
+    }
+    !earlier_argument(&target.logarithms, witness.numerator)
+        && !earlier_argument(&target.logarithms, witness.denominator)
+}
+
+/// u-v*r with the same expression order as the native multiplicative transition v*r.
+pub fn log_ratio_relation(
+    numerator: &ScalarExpr<usize>,
+    denominator: &ScalarExpr<usize>,
+    ratio: &ScalarExpr<usize>,
+) -> ScalarExpr<usize> {
+    let product = crate::fee_expression::multiply_expression(denominator, ratio);
+    if *numerator == product {
+        constant_expression(&Q::zero())
+    } else {
+        subtract_expression(numerator, &product)
+    }
+}
+
+pub fn check_log_ratio_support(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    witness: &LogRatioWitness,
+) -> Verdict<()> {
+    if !ratio_indices_valid(target, witness) {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        };
+    }
+    let numerator = &target.logarithms[witness.numerator].argument;
+    let denominator = &target.logarithms[witness.denominator].argument;
+    match check_argument_floor(
+        state,
+        denominator,
+        premises,
+        bounds,
+        &witness.denominator_floor,
+        &witness.floor_proof,
+    ) {
+        Verdict::Established { checked: () } => {}
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
+        }
+    }
+    match check_argument_floor(
+        state,
+        &witness.ratio,
+        premises,
+        bounds,
+        &witness.ratio_floor,
+        &witness.ratio_floor_proof,
+    ) {
+        Verdict::Established { checked: () } => {}
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
+        }
+    }
+    let relation = log_ratio_relation(numerator, denominator, &witness.ratio);
+    match check_implication(
+        state,
+        &state_form(state, &relation),
+        premises,
+        bounds,
+        &witness.product_lower_proof,
+    ) {
+        Verdict::Established { checked: () } => {}
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
+        }
+    }
+    let reverse = subtract_expression(&constant_expression(&Q::zero()), &relation);
+    check_implication(
+        state,
+        &state_form(state, &reverse),
+        premises,
+        bounds,
+        &witness.product_upper_proof,
+    )
+}
+
+struct RatioReduction {
+    coefficients: Vec<Q>,
+    logarithms: Vec<crate::policy_residual::LogTerm>,
+}
+
+fn apply_log_ratio(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    witness: &LogRatioWitness,
+    mut reduction: RatioReduction,
+) -> Verdict<RatioReduction> {
+    if reduction.coefficients.len() != target.logarithms.len()
+        || !ratio_indices_valid(target, witness)
+    {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        };
+    }
+    let (numerator_left, denominator_left) = match comparison_remainders(
+        &reduction.coefficients[witness.numerator],
+        &reduction.coefficients[witness.denominator],
+        &witness.coefficient,
+    ) {
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::InvalidBasis,
+            }
+        }
+        Opt::Some { value } => value,
+    };
+    match check_log_ratio_support(state, target, premises, bounds, witness) {
+        Verdict::Established { checked: () } => {}
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
+        }
+    }
+    reduction.logarithms.push(crate::policy_residual::LogTerm {
+        coefficient: witness.coefficient.to_q(),
+        argument: witness.ratio.clone(),
+    });
+    reduction.coefficients[witness.numerator] = numerator_left;
+    reduction.coefficients[witness.denominator] = denominator_left;
+    Verdict::Established { checked: reduction }
+}
+
+fn ratio_remainder(target: &PolicyResidual, reduction: RatioReduction) -> Verdict<PolicyResidual> {
+    let remaining = match remaining_logarithms(target, &reduction.coefficients) {
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::DimensionMismatch,
+            }
+        }
+        Opt::Some { value } => value,
+    };
+    let mut logarithms = reduction.logarithms;
+    let mut index = 0;
+    while index < remaining.len() {
+        logarithms.push(remaining[index].clone());
+        index += 1;
+    }
+    Verdict::Established {
+        checked: PolicyResidual {
+            scalar: target.scalar.clone(),
+            logarithms,
+        },
+    }
+}
+
+/// Replace only checked equal log coefficient masses, preserving the full original
+/// residual on every source-compatible state and retaining every unconsumed term.
+pub fn log_ratio_residual(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    ratios: &[LogRatioWitness],
+) -> Verdict<PolicyResidual> {
+    let mut reduction = RatioReduction {
+        coefficients: grouped_coefficients(target),
+        logarithms: Vec::new(),
+    };
+    let mut index = 0;
+    while index < ratios.len() {
+        reduction =
+            match apply_log_ratio(state, target, premises, bounds, &ratios[index], reduction) {
+                Verdict::Established { checked } => checked,
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted {
+                    kind,
+                    loc,
+                    violation,
+                } => {
+                    return Verdict::Refuted {
+                        kind,
+                        loc,
+                        violation,
+                    };
+                }
+            };
+        index += 1;
+    }
+    ratio_remainder(target, reduction)
+}
+
 /// Reduce only proved comparisons of original grouped arguments. Every unconsumed part
 /// remains attached to its original argument and is passed to the existing bound checker.
 pub fn log_comparison_residual(
@@ -524,6 +865,53 @@ pub fn check_residual_certificate(
             let reduced = match log_comparison_residual(
                 state,
                 target,
+                premises,
+                bounds,
+                comparisons,
+                log_terms,
+            ) {
+                Verdict::Established { checked } => checked,
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted {
+                    kind,
+                    loc,
+                    violation,
+                } => {
+                    return Verdict::Refuted {
+                        kind,
+                        loc,
+                        violation,
+                    };
+                }
+            };
+            check_log_bound_residual(
+                state, &reduced, premises, bounds, logarithms, scalar, log_terms,
+            )
+        }
+        ResidualCertificate::LogRatios {
+            ratios,
+            comparisons,
+            logarithms,
+            scalar,
+        } => {
+            let normalized = match log_ratio_residual(state, target, premises, bounds, ratios) {
+                Verdict::Established { checked } => checked,
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted {
+                    kind,
+                    loc,
+                    violation,
+                } => {
+                    return Verdict::Refuted {
+                        kind,
+                        loc,
+                        violation,
+                    };
+                }
+            };
+            let reduced = match log_comparison_residual(
+                state,
+                &normalized,
                 premises,
                 bounds,
                 comparisons,

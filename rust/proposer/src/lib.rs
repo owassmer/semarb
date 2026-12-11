@@ -43,6 +43,7 @@ pub mod invariant;
 pub mod portfolio;
 pub mod policy_growth;
 pub mod policy_map;
+mod policy_search;
 pub mod qmath;
 pub mod replication;
 pub mod scan;

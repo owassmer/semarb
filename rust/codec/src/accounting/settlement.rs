@@ -5,7 +5,7 @@ use exact::certificate::Verdict;
 use exact::conservation::{compare_amounts, sum_postings, Coordinate};
 use exact::name::Agreement;
 use exact::num::Q;
-use exact::schema::{ParamValue, Side, SourceVersion};
+use exact::schema::{Side, SourceVersion};
 use view::{AccountFact, AccountLedger, Event, FillRecord, PositionFact, PostingInputs, View};
 
 fn equal(coordinate: Coordinate, computed: &Q, stated: &Q) -> bool {
@@ -195,18 +195,10 @@ pub(super) fn compile(view: &View) -> Vec<Event> {
             }
             let Some(fix) = view.payout_fix(&statement.listing) else { continue; };
             if fix.preliminary || fix.disputed { continue; }
-            let Some(listing) = view.listing(&statement.listing) else { continue; };
-            let mut clocks = listing.params.iter().filter(|parameter| parameter.quantity.id().code() == b"settlement_time");
-            let Some(parameter) = clocks.next() else { continue; };
-            let ParamValue::Instant { value: paid_at } = &parameter.value else { continue; };
-            if clocks.next().is_some() { continue; }
+            let Some((paid_at, outcome_sources)) = view.native_settlement_clock(&ledger.origin,
+                &statement.listing) else { continue; };
             let Some(full_payout) = view.listing_full_payout(&ledger.origin, code) else { continue; };
             if !equal(Coordinate::Cash, &full_payout, &Q::one()) { continue; }
-            let outcome_sources = view.source_lineages().values().flat_map(|lineage| &lineage.revisions)
-                .filter(|revision| revision.record == fix.record && revision.has_body()
-                    && revision.version.source.id().registry() == b"venue-frame")
-                .map(|revision| revision.version.clone()).collect::<Vec<_>>();
-            if outcome_sources.is_empty() { continue; }
             append_sources(&mut sources, &outcome_sources);
             posting.kind = "settlement_cash".to_owned();
             posting.inputs = vec![("yes_count".to_owned(), yes), ("no_count".to_owned(), no),

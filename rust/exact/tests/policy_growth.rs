@@ -7,16 +7,16 @@ use exact::conservation::PostingTerm;
 use exact::num::{PosQ, Q};
 use exact::opt::Opt;
 use exact::policy_growth::{
-    BellmanParameters, BiasBoundsWitness, ConditionalMoments, EventBellmanWitness,
-    PolicyGrowthWitness, check_bellman_event, check_bias_bounds, check_policy_growth,
+    check_bellman_event, check_bias_bounds, check_policy_growth, BellmanParameters,
+    BiasBoundsWitness, ConditionalMoments, EventBellmanWitness, PolicyGrowthWitness,
 };
 use exact::policy_invariant::{
-    CashMaintenance, ImplicationProof, InvariantEvent, InvariantProgram, InvariantWitness,
-    StateConstraint, check_invariant_program, implication_residual, observed_state_constraints,
+    check_invariant_program, implication_residual, observed_state_constraints, CashMaintenance,
+    ImplicationProof, InvariantEvent, InvariantProgram, InvariantWitness, StateConstraint,
 };
 use exact::policy_log_bound::{LogBoundWitness, ResidualCertificate};
 use exact::policy_operator::{
-    SymbolicPath, SymbolicPosting, SymbolicTransition, constant_expression,
+    constant_expression, SymbolicPath, SymbolicPosting, SymbolicTransition,
 };
 use exact::policy_residual::{LogTerm, PolicyResidual};
 

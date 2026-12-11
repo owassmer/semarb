@@ -296,9 +296,16 @@
           "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
           "from": "The Portfolio API provides access to user positions, account balances, and trading activity history.",
           "through": "When `eof` is `true`, there are no more results."
+        },
+        {
+          "doc_key": "pmus_orders_v2_openapi",
+          "sha256": "e3db077f9bf8568464980af42d22605e66463cd9c1073137f5f4f5c21a21f099",
+          "file": "sources/e3db077f9bf8568464980af42d22605e66463cd9c1073137f5f4f5c21a21f099.json",
+          "from": "\"/v2/orders/open\"",
+          "through": "\"description\": \"Optional event-ID filter.\""
         }
       ],
-      "why": "The authenticated, unfiltered portfolio activities endpoint enumerates trade execution, settlement and account balance changes. A complete recorded first-page-to-EOF cursor chain licenses coverage of that declared account history only when pinned to the actual keeper attestation. Execution-report retention is a different service; a bare EOF marker or a filtered request is insufficient.",
+      "why": "The authenticated, unfiltered portfolio activities endpoint enumerates trade execution, settlement and account balance changes. A complete recorded first-page-to-EOF cursor chain licenses coverage of that declared account history only when pinned to the actual keeper attestation. Execution-report retention is a different service; a bare EOF marker or a filtered request is insufficient. The separately published v2 open-order endpoint returns all open orders for the authenticated user in one response when the optional market and event filters are absent. Its complete inventory is bound to that original unfiltered request, native response and observation time; an empty orders array alone establishes no account coverage.",
       "scope": {
         "role": null,
         "when": []
@@ -314,7 +321,9 @@
           "rest/positions": "/v1/portfolio/positions"
         },
         "position_inventory_stream": "rest/positions",
-        "position_inventory_path": "/v1/portfolio/positions"
+        "position_inventory_path": "/v1/portfolio/positions",
+        "order_inventory_stream": "rest/orders",
+        "order_inventory_path": "/v2/orders/open"
       }
     },
     {

@@ -6,8 +6,8 @@
 
 use crate::amount::Rounding;
 use crate::certificate::{RejectReason, Verdict};
-use crate::conservation::{Coordinate, compare_amounts, sum_postings};
-use crate::fees::{AccumulatorFillTerm, accumulator_fill_components};
+use crate::conservation::{compare_amounts, sum_postings, Coordinate};
+use crate::fees::{accumulator_fill_components, AccumulatorFillTerm};
 use crate::num::{Cmp, PosQ, Q};
 use crate::opt::Opt;
 

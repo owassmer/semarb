@@ -14,17 +14,42 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use capture::{run, CaptureConfig, StopSignal};
-use rcgen::{generate_simple_self_signed, CertifiedKey};
+use capture::{CaptureConfig, StopSignal, run};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::json;
 use tape::record::{DispatchStatus, Record};
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
-use tape::submission::{Submitter, SOCKET_NAME};
+use tape::submission::{SOCKET_NAME, Submitter};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::tls::TrustStore;
+
+fn original_stamp(cut: u64, timestamp: &str) -> view::Stamp {
+    let at = codec::num::parse_rfc3339("native-capture", timestamp)
+        .expect("original native receipt UTC");
+    let wall_ns = match at.ticks_ns() {
+        exact::num::Int::Of {
+            sign: exact::num::Sign::Pos,
+            mag,
+        } => match mag.as_mag() {
+            exact::num::Mag::Small { value } => *value,
+            exact::num::Mag::Wide { .. } => panic!("original receipt exceeds tape clock"),
+        },
+        exact::num::Int::Zero
+        | exact::num::Int::Of {
+            sign: exact::num::Sign::Neg,
+            ..
+        } => {
+            panic!("expected positive original receipt UTC")
+        }
+    };
+    view::Stamp {
+        wall_ns,
+        monotonic_ns: cut,
+    }
+}
 
 /// Constructed issuer evidence for the loopback custodian. Production codec builds do not
 /// include this channel. The bank instruction, posted amount, keeper snapshot and complete
@@ -1198,8 +1223,10 @@ fn loopback_order_boundary_fault_injection_drill() {
 
 #[test]
 fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venues() {
-    use capture::orders::recompute_wire_order_bounds_with_view;
-    use exact::decimal::{read as read_decimal, Exponents};
+    use capture::orders::{
+        recompute_wire_order_bounds_query, recompute_wire_order_bounds_with_view,
+    };
+    use exact::decimal::{Exponents, read as read_decimal};
     use exact::num::Cmp;
 
     let q_dec = |s: &str| read_decimal(s.as_bytes(), Exponents::None).expect("dec");
@@ -1254,6 +1281,37 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
+    // KXTEN is the explicitly constructed $10 binary-contract control. Its prospective fee
+    // parameters have their own scheduled native revision; an undated snapshot cannot supply it.
+    for ev in codec::decode_frame(
+        "kalshi", "rest/series_fee_changes", "", 1,
+        br#"{"series_fee_change_arr":[{"id":"constructed-ten-dollar-fee","series_ticker":"KXTEN","scheduled_ts":"2026-11-01T00:00:00Z","fee_type":"quadratic","fee_multiplier":1}]}"#,
+    ).expect("constructed effective fee declaration") {
+        view.apply(cut, mk_stamp(cut), &ev);
+    }
+    cut += 1;
+    let membership: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../rows/evidence/fixtures/kalshi/account/rest_portfolio_fills.json"
+    ))
+    .expect("original direct-member execution report");
+    let membership_stamp = original_stamp(
+        cut,
+        membership["captured_utc"]
+            .as_str()
+            .expect("native fill receipt clock"),
+    );
+    for ev in codec::decode_frame(
+        "kalshi",
+        "rest/fills",
+        "k-acct",
+        1,
+        &serde_json::to_vec(&membership["payload"]).expect("original fills"),
+    )
+    .expect("source-bound direct membership")
+    {
+        view.apply(cut, membership_stamp, &ev);
+    }
+    cut += 1;
     for ev in codec::kalshi::decode(
         "rest/events",
         "",
@@ -1265,17 +1323,27 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
+    let spot_fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
+    ))
+    .expect("original Coinbase spot product");
+    let spot_stamp = original_stamp(
+        cut,
+        spot_fixture["captured_utc"]
+            .as_str()
+            .expect("original product clock"),
+    );
     for ev in codec::coinbase::decode(
-        "rest/products",
+        "rest/product",
         "",
         1,
-        br#"{"products":[{"product_id":"BTC-USD","product_type":"SPOT","quote_currency_id":"USD","price_increment":"0.01","base_increment":"0.00000001","quote_increment":"0.01"}]}"#,
+        &serde_json::to_vec(&spot_fixture["payload"]).expect("original product bytes"),
     )
     .expect("decode coinbase product")
     {
-        view.apply(cut, mk_stamp(cut), &ev);
-        cut += 1;
+        view.apply(cut, spot_stamp, &ev);
     }
+    cut += 1;
     let cde_fixture: serde_json::Value = serde_json::from_slice(
         &fs::read(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1284,6 +1352,12 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         .expect("read BIP-20DEC30-CDE fixture"),
     )
     .expect("parse CDE fixture");
+    let cde_stamp = original_stamp(
+        cut,
+        cde_fixture["captured_utc"]
+            .as_str()
+            .expect("original CDE product clock"),
+    );
     for ev in codec::coinbase::decode(
         "rest/product",
         "",
@@ -1292,9 +1366,9 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     )
     .expect("decode CDE product")
     {
-        view.apply(cut, mk_stamp(cut), &ev);
-        cut += 1;
+        view.apply(cut, cde_stamp, &ev);
     }
+    cut += 1;
     let tx_summary_fixture: serde_json::Value =
         serde_json::from_slice(
             &fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
@@ -1303,6 +1377,14 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             .expect("read Coinbase transaction_summary fixture"),
         )
         .expect("parse tx summary");
+    let fee_cut = cut;
+    let fee_stamp = original_stamp(
+        fee_cut,
+        tx_summary_fixture["captured_utc"]
+            .as_str()
+            .expect("original account-rate clock"),
+    );
+    let fee_at = view::terms::utc_from_wall_ns(fee_stamp.wall_ns);
     for ev in codec::coinbase::decode(
         "rest/transaction_summary",
         "cb-acct",
@@ -1311,8 +1393,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     )
     .expect("decode Coinbase fee_tier")
     {
-        view.apply(cut, mk_stamp(cut), &ev);
-        cut += 1;
+        view.apply(fee_cut, fee_stamp, &ev);
     }
 
     let real_order = pmus_json["activities"]
@@ -1466,10 +1547,29 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         "selling $10 binary at $4 must reserve >= $6"
     );
 
+    let observed_bounds = |view: Option<&view::View>,
+                           origin: &str,
+                           account: &str,
+                           method: &str,
+                           target: &str,
+                           body: Option<&serde_json::Value>| {
+        recompute_wire_order_bounds_query(
+            view,
+            origin,
+            account,
+            method,
+            target,
+            body,
+            view::terms::TermParameterQuery::Observed {
+                at: &fee_at,
+                cut: fee_cut,
+            },
+        )
+    };
     // 3. Coinbase routed 100% through `#![no_std]` `exact::funding` using real `View` product +
     //    live `rest_transaction_summary.json` Intro fee_tier (0.009 taker):
     assert!(matches!(
-        recompute_wire_order_bounds_with_view(
+        observed_bounds(
             Some(&view),
             "coinbase",
             "cb-acct",
@@ -1485,24 +1585,26 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         ),
         Err("market_order_unbounded")
     ));
-    assert!(recompute_wire_order_bounds_with_view(
-        Some(&view),
-        "coinbase",
-        "cb-acct",
-        "POST",
-        "/api/v3/brokerage/orders",
-        Some(&json!({
-            "product_id": "BTC-USD",
-            "side": "SELL",
-            "order_configuration": {
-                "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" }
-            }
-        })),
-    )
-    .is_err());
+    assert!(
+        observed_bounds(
+            Some(&view),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&json!({
+                "product_id": "BTC-USD",
+                "side": "SELL",
+                "order_configuration": {
+                    "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" }
+                }
+            })),
+        )
+        .is_err()
+    );
     // Real Coinbase CDE perpetual short MUST be refused (no caller `declared_hard_loss_cap` bypass)!
     assert!(matches!(
-        recompute_wire_order_bounds_with_view(
+        observed_bounds(
             Some(&view),
             "coinbase",
             "cb-acct",
@@ -1521,7 +1623,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         Err("unbounded_short_derivative")
     ));
     // Real Coinbase `BIP-20DEC30-CDE` BUY respects `contract_size = 0.01`: 100 * 0.01 * $50,000 * 1.009 = $50,450!
-    let (cde_buy, _) = recompute_wire_order_bounds_with_view(
+    let (cde_buy, _) = observed_bounds(
         Some(&view),
         "coinbase",
         "cb-acct",
@@ -1539,7 +1641,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     assert!(cde_buy == q_dec("50450"));
 
     // Coinbase spot BUY uses live `fee_tier.taker_fee_rate = 0.009` (`1000 * 1.009 = $1009`):
-    let (cb_buy, _) = recompute_wire_order_bounds_with_view(
+    let (cb_buy, _) = observed_bounds(
         Some(&view),
         "coinbase",
         "cb-acct",
@@ -1555,6 +1657,52 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     )
     .expect("coinbase buy");
     assert!(cb_buy == q_dec("1009"));
+    let original_rate_order = json!({
+        "product_id": "BTC-USD", "side": "BUY", "order_configuration": {
+            "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" }
+        }
+    });
+    assert!(
+        capture::orders::recompute_wire_order_bounds_at(
+            Some(&view),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&original_rate_order),
+            &fee_at
+        )
+        .is_err(),
+        "the original observed fee tier does not establish an effective interval"
+    );
+    for (at, receipt_cut) in [
+        (fee_at.clone(), fee_cut + 1),
+        (
+            view::terms::utc_from_wall_ns(fee_stamp.wall_ns - 1),
+            fee_cut,
+        ),
+        (
+            view::terms::utc_from_wall_ns(fee_stamp.wall_ns + 1),
+            fee_cut,
+        ),
+    ] {
+        assert!(
+            recompute_wire_order_bounds_query(
+                Some(&view),
+                "coinbase",
+                "cb-acct",
+                "POST",
+                "/api/v3/brokerage/orders",
+                Some(&original_rate_order),
+                view::terms::TermParameterQuery::Observed {
+                    at: &at,
+                    cut: receipt_cut
+                }
+            )
+            .is_err(),
+            "original fee observation cannot authorize a different cut or time"
+        );
+    }
 
     // 4. IBKR (now declared in rows/sources/ibkr.json) refuses non-allowlisted endpoints;
     //    genuinely unlisted venues whose wire format isn't declared MUST be refused (zero bypass):

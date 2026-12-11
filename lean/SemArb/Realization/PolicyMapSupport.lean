@@ -30,6 +30,10 @@ structure AppendedExpressions (original : policy_map.MapClaimGroup) (expressions
   count : output.claims.premises.val.length = original.claims.premises.val.length + expressions.length
   premises : ∀ env, ConstraintsHold original.state.val output.claims.premises.val env ↔
     ConstraintsHold original.state.val original.claims.premises.val env ∧ ExpressionsHold expressions env
+  layout : ∃ suffix : List policy_invariant.StateConstraint,
+    output.claims.premises.val = original.claims.premises.val ++ suffix ∧
+    ∀ env, suffix.map (fun form => constraintValue original.state.val form env) =
+      expressions.map (fun expression => expressionValue expression env)
 
 theorem append_expressions_spec (group : policy_map.MapClaimGroup) (expressions : Slice Expression)
     (hstate : group.state.val.length < Usize.max)
@@ -64,7 +68,7 @@ theorem append_expressions_spec (group : policy_map.MapClaimGroup) (expressions 
       rw [spec_ok]
       dsimp only
       refine ⟨⟨by omega, ?_⟩, by omega⟩
-      refine ⟨hbefore.state, hbefore.bounds, hbefore.targets, ?_, ?_⟩
+      refine ⟨hbefore.state, hbefore.bounds, hbefore.targets, ?_, ?_, ?_⟩
       · simp only [hpremises, List.length_append, List.length_cons, List.length_nil, hbefore.count,
           List.length_take, hv]
         omega
@@ -81,14 +85,24 @@ theorem append_expressions_spec (group : policy_map.MapClaimGroup) (expressions 
                     simpa only [alloc.vec.Vec.deref, Slice.from_val] using hform.2.2 env])
         rw [hlast, hv, List.take_succ_eq_append_getElem hi, expressions_hold_append]
         simp only [ExpressionsHold, List.mem_singleton, forall_eq, and_assoc]
+      · obtain ⟨suffix, hsuffix, hvalues⟩ := hbefore.layout
+        refine ⟨suffix ++ [form], ?_, ?_⟩
+        · simp only [hpremises, hsuffix, List.append_assoc]
+        · intro env
+          rw [List.map_append, hvalues env, hv, List.take_succ_eq_append_getElem hi, List.map_append]
+          have hvalue : constraintValue group.state.val form env =
+              expressionValue (expressions.val[index.val]'hi) env := by
+            simpa only [alloc.vec.Vec.deref, Slice.from_val, hbefore.state] using hform.2.2 env
+          simp only [List.map_cons, List.map_nil, hvalue]
     · rw [ite_eq_right hlt, spec_ok]
       have hend : index.val = expressions.val.length := by
         have : ¬index.val < expressions.val.length := by simpa [Slice.len] using hlt
         omega
       simpa only [hend, List.take_length] using hbefore
-  · refine ⟨by simp, rfl, rfl, rfl, by simp, ?_⟩
-    intro env
-    simp [ExpressionsHold]
+  · refine ⟨by simp, rfl, rfl, rfl, by simp, ?_, ?_⟩
+    · intro env
+      simp [ExpressionsHold]
+    · exact ⟨[], by simp, by simp⟩
 
 def lookupCount (accesses : List policy_map.MapAccess) (predicates : List Expression) : Nat :=
   aliasCount accesses accesses.length + accesses.length * predicates.length

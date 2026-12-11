@@ -110,7 +110,7 @@ theorem initial_group_resources (program : policy_invariant.InvariantProgram) (s
     (hbounds : PolicyInterval.BoundsRepresentation program.bounds.deref B)
     (hproofs : ∀ proof ∈ proofs.val, ImplicationProofResources B proof)
     (budget : GroupBudget (templateCoordinates program schema).length predicates.val.length
-      (initialPremiseCount program schema selected) program.bounds.val.length proofs.val.length B C)
+      (initialPremiseCount program schema selected) program.bounds.val.length proofs.val.length B C proofs.val)
     (hcoefficient : D ≤ B) (hremainder : 3 * (B + 1) * D ≤ C) :
     GroupResources group.state.deref group.claims proofs B C := by
   have layout := initial_group_layout program schema predicates selected group established
@@ -142,7 +142,7 @@ theorem map_initial_claims_resources_spec (program : policy_invariant.InvariantP
     (hbounds : PolicyInterval.BoundsRepresentation program.bounds.deref B)
     (hproofs : ∀ proof ∈ proofs.val, ImplicationProofResources B proof)
     (budget : GroupBudget (templateCoordinates program schema).length predicates.val.length
-      (initialPremiseCount program schema selected) program.bounds.val.length proofs.val.length B C)
+      (initialPremiseCount program schema selected) program.bounds.val.length proofs.val.length B C proofs.val)
     (hcoefficient : D ≤ B) (hremainder : 3 * (B + 1) * D ≤ C) :
     policy_map.map_initial_claims program schema predicates selected ⦃ result => match result with
       | .None => True
@@ -164,7 +164,7 @@ theorem initial_aggregate_group_resources (program : policy_invariant.InvariantP
     (hbounds : PolicyInterval.BoundsRepresentation program.bounds.deref B)
     (hproofs : ∀ proof ∈ proofs.val, ImplicationProofResources B proof)
     (budget : GroupBudget program.state.val.length 2 (program.initial.val.length + program.premises.val.length)
-      program.bounds.val.length proofs.val.length B C)
+      program.bounds.val.length proofs.val.length B C proofs.val)
     (hcoefficient : D + 1 ≤ B) (hremainder : (B + 1) * (3 * D + 3) ≤ C) :
     GroupResources group.state.deref group.claims proofs B C := by
   obtain ⟨total, _meaning, totalCost, positive, negative, targets, forms⟩ := established.target_origin
@@ -178,7 +178,7 @@ theorem initial_aggregate_group_resources (program : policy_invariant.InvariantP
     rw [established.premises]
     exact constraints_storage_append B C program.initial.val program.premises.val hinitial hpremises
   apply group_resources_of_budget group.state.deref group.claims proofs program.state.val.length 2
-    (program.initial.val.length + program.premises.val.length) program.bounds.val.length proofs.val.length B C
+    (program.initial.val.length + program.premises.val.length) program.bounds.val.length proofs.val.length B C proofs.val
     budget targetStorage premiseStorage (by simpa only [established.bounds] using hbounds) hproofs
   · simp only [alloc.vec.Vec.deref, Slice.from_val, established.state, le_refl]
   · exact le_of_eq established.target_count
@@ -201,7 +201,7 @@ theorem initial_aggregate_claims_resources_spec (program : policy_invariant.Inva
     (hbounds : PolicyInterval.BoundsRepresentation program.bounds.deref B)
     (hproofs : ∀ proof ∈ proofs.val, ImplicationProofResources B proof)
     (budget : GroupBudget program.state.val.length 2 (program.initial.val.length + program.premises.val.length)
-      program.bounds.val.length proofs.val.length B C)
+      program.bounds.val.length proofs.val.length B C proofs.val)
     (hcoefficient : D + 1 ≤ B) (hremainder : (B + 1) * (3 * D + 3) ≤ C) :
     policy_map_program.initial_aggregate_claims program declaration witness selected
       ⦃ result => match result with
@@ -243,7 +243,7 @@ theorem default_value_claims_resources_spec (program : policy_invariant.Invarian
     (hbounds : PolicyInterval.BoundsRepresentation program.bounds.deref B)
     (hproofs : ∀ proof ∈ proofs.val, ImplicationProofResources B proof)
     (budget : GroupBudget (templateCoordinates program declaration.schema).length 2
-      (initialPremiseCount program declaration.schema opt.Opt.None) program.bounds.val.length proofs.val.length B C)
+      (initialPremiseCount program declaration.schema opt.Opt.None) program.bounds.val.length proofs.val.length B C proofs.val)
     (hcoefficient : D ≤ B) (hremainder : 3 * (B + 1) * D ≤ C) :
     policy_map_program.default_value_claims program declaration selected
       ⦃ result => match result with
@@ -291,7 +291,7 @@ structure InitialCellBudget (program : policy_invariant.InvariantProgram) (schem
   bounds : PolicyInterval.BoundsRepresentation program.bounds.deref B
   proof_representation : ∀ proof ∈ proofs.val, ImplicationProofResources B proof
   counts : GroupBudget (templateCoordinates program schema).length predicates.val.length
-    (initialPremiseCount program schema selected) program.bounds.val.length proofs.val.length B C
+    (initialPremiseCount program schema selected) program.bounds.val.length proofs.val.length B C proofs.val
   coefficient : D ≤ B
   remainder : 3 * (B + 1) * D ≤ C
 
@@ -324,7 +324,7 @@ structure InitialAggregateBudget (program : policy_invariant.InvariantProgram)
   bounds : PolicyInterval.BoundsRepresentation program.bounds.deref B
   proof_representation : ∀ proof ∈ proofs.val, ImplicationProofResources B proof
   counts : GroupBudget program.state.val.length 2 (program.initial.val.length + program.premises.val.length)
-    program.bounds.val.length proofs.val.length B C
+    program.bounds.val.length proofs.val.length B C proofs.val
   coefficient : D + 1 ≤ B
   remainder : (B + 1) * (3 * D + 3) ≤ C
 
@@ -359,7 +359,7 @@ structure DefaultValueBudget (program : policy_invariant.InvariantProgram)
   bounds : PolicyInterval.BoundsRepresentation program.bounds.deref B
   proof_representation : ∀ proof ∈ proofs.val, ImplicationProofResources B proof
   counts : GroupBudget (templateCoordinates program declaration.schema).length 2
-    (initialPremiseCount program declaration.schema opt.Opt.None) program.bounds.val.length proofs.val.length B C
+    (initialPremiseCount program declaration.schema opt.Opt.None) program.bounds.val.length proofs.val.length B C proofs.val
   coefficient : D ≤ B
   remainder : 3 * (B + 1) * D ≤ C
 

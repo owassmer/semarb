@@ -1415,7 +1415,6 @@ fn push_market(
     push_instant_param(&mut params, m, "close_time", b"close time");
     push_instant_param(&mut params, m, "created_time", b"created_time");
     push_instant_param(&mut params, m, "open_time", b"open_time");
-    push_instant_param(&mut params, m, "settlement_ts", b"settlement_time");
     push_instant_param(&mut params, m, "expiration_time", b"expiration_time");
     push_instant_param(
         &mut params,
@@ -1774,15 +1773,20 @@ fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value, source: &exact
     }
     let agreement = Agreement::of(Scoped::of(b"kalshi series", ticker.as_bytes()));
     if let Some(updated) = s.get("last_updated_ts").and_then(Value::as_str) {
-        let effective_at = parse_rfc3339(ORIGIN, updated)
+        let updated_at = parse_rfc3339(ORIGIN, updated)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid series last_updated_ts"))?;
-        events.push(Event::AgreementTermsRevision {
+        params.push(term_param(b"last_updated_ts", ParamValue::Instant { value: updated_at }));
+    }
+    let fee_params: Vec<_> = params.iter().filter(|parameter|
+        matches!(parameter.quantity.id().code(), b"fee_type" | b"fee_multiplier")).cloned().collect();
+    if !fee_params.is_empty() {
+        // The Series schema calls last_updated_ts a metadata update, not a fee-effective date.
+        // Only the fee-change endpoint supplies scheduled_ts revisions. This response reports
+        // current parameters at its original observation cut and clock.
+        events.push(Event::AgreementTermsObservation {
             agreement: agreement.clone(),
-            revision: Box::new(view::AgreementTermsRevision {
-                record_id: format!("{ticker}:{updated}"), effective_at,
-                params: params.iter().filter(|parameter|
-                    matches!(parameter.quantity.id().code(), b"fee_type" | b"fee_multiplier")).cloned().collect(),
-                source: source.clone(),
+            observation: Box::new(view::AgreementTermsObservation {
+                params: fee_params, source: source.clone(),
             }),
         });
     }

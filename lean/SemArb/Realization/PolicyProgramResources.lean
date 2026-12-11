@@ -93,6 +93,8 @@ structure InitialSourceStorage (program : policy_invariant.InvariantProgram)
     2 * (B + (program.initial.val.length + program.premises.val.length) * (2 * B + 1) + 2 * B) + 4 < Usize.max
   expression_capacity :
     PolicyNormalization.normalizationStorage (residualCost program.state.val.length (program.initial.val.length + program.premises.val.length) B C) < Usize.max
+  proof_capacity : ∀ proof ∈ proofs.val, ImplicationCapacity program.state.val.length
+    (program.initial.val.length + program.premises.val.length) B C proof
 
 theorem initial_claims_resources_spec (program : policy_invariant.InvariantProgram)
     (witness : policy_invariant.InvariantWitness) (proofs : Slice policy_invariant.ImplicationProof)
@@ -119,7 +121,7 @@ theorem initial_claims_resources_spec (program : policy_invariant.InvariantProgr
       fun constraint hmem => (hpremiseStorage constraint hmem).1,
       fun constraint hmem => (htargetStorage constraint hmem).2,
       fun constraint hmem => (hpremiseStorage constraint hmem).2, ?_, hr.proof_resources,
-      ?_, ?_, ?_, ?_, hr.proof_length, hr.coefficient_bound, hr.expression_bound, ?_, ?_⟩
+      ?_, ?_, ?_, ?_, hr.proof_length, hr.coefficient_bound, hr.expression_bound, ?_, ?_, ?_⟩
     · simpa only [hresult.2.2] using hr.bounds
     · simpa [alloc.vec.Vec.deref] using hr.state_length
     · simpa [htargets, invariantList] using hr.invariant_length
@@ -127,6 +129,7 @@ theorem initial_claims_resources_spec (program : policy_invariant.InvariantProgr
     · simpa only [hresult.2.2] using hr.bounds_length
     · simpa only [hplen] using hr.coefficient_capacity
     · simpa [hplen, alloc.vec.Vec.deref] using hr.expression_capacity
+    · simpa [hplen, alloc.vec.Vec.deref] using hr.proof_capacity
 
 def successorSourceCost (B : Nat) (event : policy_invariant.InvariantEvent)
     (constraint : policy_invariant.StateConstraint) : Nat :=
@@ -405,6 +408,8 @@ structure EventSourceStorage (program : policy_invariant.InvariantProgram)
   target_length : witness.invariants.val.length + 1 + cashCount event event.cash.val.length < Usize.max
   coefficient_capacity : 2 * (B + eventPremiseCount program witness event * (2 * B + 1) + 2 * B) + 4 < Usize.max
   expression_capacity : PolicyNormalization.normalizationStorage (residualCost program.state.val.length (eventPremiseCount program witness event) B C) < Usize.max
+  proof_capacity : ∀ proof ∈ proofs.val, ImplicationCapacity program.state.val.length
+    (eventPremiseCount program witness event) B C proof
 
 theorem invariant_successor_cost (program : policy_invariant.InvariantProgram)
     (witness : policy_invariant.InvariantWitness) (event : policy_invariant.InvariantEvent)
@@ -556,11 +561,12 @@ theorem event_claims_storage_bounds_spec (program : policy_invariant.InvariantPr
                 fun constraint hmem => (htstore constraint hmem).2,
                 fun constraint hmem => (hpstore constraint hmem).2,
                 hr.bounds, hr.proof_resources, ?_, htlen, ?_, hr.bounds_length,
-                hr.proof_length, hr.coefficient_bound, hr.expression_bound, ?_, ?_⟩
+                hr.proof_length, hr.coefficient_bound, hr.expression_bound, ?_, ?_, ?_⟩
               · simpa [alloc.vec.Vec.deref] using hr.state_length
               · simpa only [hfullplen] using hr.premise_length
               · simpa only [hfullplen] using hr.coefficient_capacity
               · simpa [hfullplen, alloc.vec.Vec.deref] using hr.expression_capacity
+              · simpa [hfullplen, alloc.vec.Vec.deref] using hr.proof_capacity
 
 theorem event_claims_storage_and_count_spec (program : policy_invariant.InvariantProgram)
     (witness : policy_invariant.InvariantWitness) (index : Std.Usize)

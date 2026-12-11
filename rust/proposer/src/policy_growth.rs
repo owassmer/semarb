@@ -20,7 +20,8 @@ use exact::policy_invariant::{
 };
 use exact::policy_log_bound::{
     check_residual_certificate, log_comparison_expression, log_comparison_residual,
-    log_lower_residual, LogBoundWitness, LogComparisonWitness, ResidualCertificate,
+    log_lower_residual, log_ratio_relation, log_ratio_residual, LogBoundWitness,
+    LogComparisonWitness, LogRatioWitness, ResidualCertificate,
 };
 use exact::policy_normalization::{collect_coordinates, specialize_expression};
 use exact::policy_operator::{constant_expression, subtract_expression};
@@ -28,10 +29,16 @@ use exact::policy_residual::{argument_coefficient, earlier_argument, LogTerm, Po
 use exact::policy_state::state_form;
 
 use crate::invariant::prove_constraint;
-use crate::qmath::{verdict_to_result, ProposerError};
+use crate::qmath::{q_div, verdict_to_result, ProposerError};
 use crate::simplex::{solve_standard_form, LpSolution, StandardFormLp};
 use exact::policy_map_program::{
-    check_map_policy_growth, map_global_event_claims, MapInvariantWitness, MapProgram,
+    check_map_policy_growth, map_global_event_claims_with_aggregates, MapInvariantWitness,
+    MapProgram,
+};
+
+pub use crate::policy_search::{
+    prove_growth, prove_growth_with_ratios, prove_map_growth, prove_map_growth_with_ratios,
+    rank_map_growth_candidates, BellmanSearch, MapGrowthCandidate, RankedMapGrowth,
 };
 
 fn required<T>(value: Opt<T>, context: &str) -> Result<T, ProposerError> {
@@ -199,17 +206,165 @@ fn source_argument_floor(
     )
 }
 
-/// Search over original grouped arguments, then submit the complete unchanged residual.
-/// Every unmatched coefficient receives its own checked source floor/tangent. Failed
-/// comparison search grants no admission; the pure kernel checks the resulting witness.
-pub fn prove_residual_support(
+/// A proposed normalized return expression names two ORIGINAL logarithm groups. It does
+/// not assert their relationship: the pure kernel must prove numerator=denominator*ratio,
+/// both original denominator and ratio positivity, and every bound used for the ratio.
+#[derive(Clone)]
+pub struct SourceRatioHint {
+    pub numerator: usize,
+    pub denominator: usize,
+    pub ratio: ScalarExpr<usize>,
+}
+
+pub(crate) struct PreparedResidual {
+    pub lower: ScalarExpr<usize>,
+    ratios: Vec<LogRatioWitness>,
+    comparisons: Vec<LogComparisonWitness>,
+    logarithms: Vec<LogBoundWitness>,
+}
+
+fn source_argument_ceiling(
+    state: &[usize],
+    argument: &ScalarExpr<usize>,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+) -> Result<(Q, ImplicationProof), ProposerError> {
+    let ceiling = match expression_interval(argument, bounds) {
+        Opt::Some { value } => value.upper,
+        Opt::None => {
+            let (ratio, _) = source_ratio(
+                state,
+                &constant_expression(&Q::one()),
+                argument,
+                premises,
+                bounds,
+            )?;
+            q_div(&Q::one(), &ratio.to_q())?
+        }
+    };
+    let target = state_form(
+        state,
+        &subtract_expression(&constant_expression(&ceiling), argument),
+    );
+    let proof = prove_constraint(state, &target, premises, bounds)?;
+    Ok((ceiling, proof))
+}
+
+fn normalized_ratio_witness(
     state: &[usize],
     target: &PolicyResidual,
     premises: &[StateConstraint],
     bounds: &[Opt<ScalarInterval>],
-    log_terms: u64,
-) -> Result<ResidualCertificate, ProposerError> {
-    let mut coefficients: Vec<_> = (0..target.logarithms.len())
+    hint: &SourceRatioHint,
+    coefficient: PosQ,
+) -> Result<LogRatioWitness, ProposerError> {
+    let (Some(numerator), Some(denominator)) = (
+        target.logarithms.get(hint.numerator),
+        target.logarithms.get(hint.denominator),
+    ) else {
+        return Err(ProposerError::InvalidInput(
+            "normalized ratio names an absent original logarithm".to_owned(),
+        ));
+    };
+    let (floor, floor_proof) =
+        source_argument_floor(state, &denominator.argument, premises, bounds)?;
+    let (ratio_floor, ratio_floor_proof) =
+        source_argument_floor(state, &hint.ratio, premises, bounds)?;
+    let relation = log_ratio_relation(&numerator.argument, &denominator.argument, &hint.ratio);
+    let product_lower_proof =
+        prove_constraint(state, &state_form(state, &relation), premises, bounds)?;
+    let reverse = subtract_expression(&constant_expression(&Q::zero()), &relation);
+    let product_upper_proof =
+        prove_constraint(state, &state_form(state, &reverse), premises, bounds)?;
+    Ok(LogRatioWitness {
+        numerator: hint.numerator,
+        denominator: hint.denominator,
+        coefficient,
+        ratio: hint.ratio.clone(),
+        denominator_floor: floor.to_q(),
+        floor_proof,
+        ratio_floor: ratio_floor.to_q(),
+        ratio_floor_proof,
+        product_lower_proof,
+        product_upper_proof,
+    })
+}
+
+fn ratio_coefficient(coefficients: &[Q], hint: &SourceRatioHint) -> Result<PosQ, ProposerError> {
+    let (Some(numerator), Some(denominator)) = (
+        coefficients.get(hint.numerator),
+        coefficients.get(hint.denominator),
+    ) else {
+        return Err(ProposerError::InvalidInput(
+            "normalized ratio names an absent original logarithm".to_owned(),
+        ));
+    };
+    if !numerator.is_positive() || !denominator.is_negative() {
+        return Err(ProposerError::InvalidInput(
+            "normalized ratio needs unconsumed original positive and negative mass".to_owned(),
+        ));
+    }
+    positive_number(
+        numerator.min(&denominator.neg()),
+        "normalized ratio has no positive coefficient mass",
+    )
+}
+
+fn consume_ratio(coefficients: &mut [Q], witness: &LogRatioWitness) {
+    coefficients[witness.numerator] =
+        coefficients[witness.numerator].sub(&witness.coefficient.to_q());
+    coefficients[witness.denominator] =
+        coefficients[witness.denominator].add(&witness.coefficient.to_q());
+}
+
+fn source_ratios(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    hints: &[SourceRatioHint],
+) -> Result<Vec<LogRatioWitness>, ProposerError> {
+    let mut coefficients = grouped_coefficients(target);
+    let mut ratios = Vec::new();
+    for hint in hints {
+        let coefficient = ratio_coefficient(&coefficients, hint)?;
+        let witness = normalized_ratio_witness(state, target, premises, bounds, hint, coefficient)?;
+        consume_ratio(&mut coefficients, &witness);
+        ratios.push(witness);
+    }
+    // Recognize an original explicit multiplicative ratio, retaining its shared world
+    // coordinates. Other algebraic factorizations need a supplied hint and source proof;
+    // failure here never changes the original source support or invents a probability law.
+    for numerator in 0..target.logarithms.len() {
+        for denominator in 0..target.logarithms.len() {
+            if !coefficients[numerator].is_positive() || !coefficients[denominator].is_negative() {
+                continue;
+            }
+            let ScalarExpr::Mul { a, b } = &target.logarithms[numerator].argument else {
+                continue;
+            };
+            if **a != target.logarithms[denominator].argument {
+                continue;
+            }
+            let hint = SourceRatioHint {
+                numerator,
+                denominator,
+                ratio: (**b).clone(),
+            };
+            let coefficient = ratio_coefficient(&coefficients, &hint)?;
+            if let Ok(witness) =
+                normalized_ratio_witness(state, target, premises, bounds, &hint, coefficient)
+            {
+                consume_ratio(&mut coefficients, &witness);
+                ratios.push(witness);
+            }
+        }
+    }
+    Ok(ratios)
+}
+
+fn grouped_coefficients(target: &PolicyResidual) -> Vec<Q> {
+    (0..target.logarithms.len())
         .map(|index| {
             if earlier_argument(&target.logarithms, index) {
                 Q::zero()
@@ -217,7 +372,25 @@ pub fn prove_residual_support(
                 argument_coefficient(&target.logarithms, index)
             }
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn prepare_residual_support_with_ratios(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    hints: &[SourceRatioHint],
+    log_terms: u64,
+) -> Result<PreparedResidual, ProposerError> {
+    let ratios = source_ratios(state, target, premises, bounds, hints)?;
+    let normalized = if ratios.is_empty() {
+        target.clone()
+    } else {
+        verdict_to_result(log_ratio_residual(state, target, premises, bounds, &ratios))?
+    };
+    let target = &normalized;
+    let mut coefficients = grouped_coefficients(target);
     let mut comparisons = Vec::new();
     for numerator in 0..coefficients.len() {
         for denominator in 0..coefficients.len() {
@@ -266,9 +439,22 @@ pub fn prove_residual_support(
     for term in &reduced.logarithms {
         let (floor, proof) = source_argument_floor(state, &term.argument, premises, bounds)?;
         if term.coefficient.is_positive() {
-            logarithms.push(LogBoundWitness::Monotone {
-                floor: floor.to_q(),
-                proof,
+            let ceiling = source_argument_ceiling(state, &term.argument, premises, bounds);
+            logarithms.push(match ceiling {
+                Ok((ceiling, ceiling_proof))
+                    if matches!(floor.to_q().compare(&ceiling), exact::num::Cmp::Less) =>
+                {
+                    LogBoundWitness::Secant {
+                        floor: floor.to_q(),
+                        proof,
+                        ceiling,
+                        ceiling_proof,
+                    }
+                }
+                Ok(_) | Err(_) => LogBoundWitness::Monotone {
+                    floor: floor.to_q(),
+                    proof,
+                },
             });
         } else {
             logarithms.push(LogBoundWitness::Tangent {
@@ -286,16 +472,109 @@ pub fn prove_residual_support(
         &logarithms,
         log_terms,
     ))?;
-    let scalar = prove_constraint(state, &state_form(state, &lower), premises, bounds)?;
-    let witness = ResidualCertificate::LogComparisons {
+    Ok(PreparedResidual {
+        lower,
+        ratios,
         comparisons,
         logarithms,
-        scalar,
+    })
+}
+
+pub(crate) fn prepare_residual_support(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    log_terms: u64,
+) -> Result<PreparedResidual, ProposerError> {
+    prepare_residual_support_with_ratios(state, target, premises, bounds, &[], log_terms)
+}
+
+pub(crate) fn finish_residual_support(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    prepared: PreparedResidual,
+    log_terms: u64,
+) -> Result<ResidualCertificate, ProposerError> {
+    // The rate and conditional-moment coefficients may have changed during search. Rebuild
+    // the scalar from the original residual; the prepared logarithms carry no scalar claim.
+    let normalized = if prepared.ratios.is_empty() {
+        target.clone()
+    } else {
+        verdict_to_result(log_ratio_residual(
+            state,
+            target,
+            premises,
+            bounds,
+            &prepared.ratios,
+        ))?
+    };
+    let reduced = verdict_to_result(log_comparison_residual(
+        state,
+        &normalized,
+        premises,
+        bounds,
+        &prepared.comparisons,
+        log_terms,
+    ))?;
+    let lower = verdict_to_result(log_lower_residual(
+        state,
+        &reduced,
+        premises,
+        bounds,
+        &prepared.logarithms,
+        log_terms,
+    ))?;
+    let scalar = prove_constraint(state, &state_form(state, &lower), premises, bounds)?;
+    let witness = if prepared.ratios.is_empty() {
+        ResidualCertificate::LogComparisons {
+            comparisons: prepared.comparisons,
+            logarithms: prepared.logarithms,
+            scalar,
+        }
+    } else {
+        ResidualCertificate::LogRatios {
+            ratios: prepared.ratios,
+            comparisons: prepared.comparisons,
+            logarithms: prepared.logarithms,
+            scalar,
+        }
     };
     verdict_to_result(check_residual_certificate(
         state, target, premises, bounds, &witness, log_terms,
     ))?;
     Ok(witness)
+}
+
+/// Search over original grouped arguments, then submit the complete unchanged residual.
+/// Every unmatched coefficient receives its own checked source floor/tangent. Failed
+/// comparison search grants no admission; the pure kernel checks the resulting witness.
+pub fn prove_residual_support(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    log_terms: u64,
+) -> Result<ResidualCertificate, ProposerError> {
+    let prepared = prepare_residual_support(state, target, premises, bounds, log_terms)?;
+    finish_residual_support(state, target, premises, bounds, prepared, log_terms)
+}
+
+/// Consume proposed normalized returns only after their exact relationship to the original
+/// log arguments is proved. In particular, supplying u/v does not bypass the identity proof.
+pub fn prove_residual_support_with_ratios(
+    state: &[usize],
+    target: &PolicyResidual,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    hints: &[SourceRatioHint],
+    log_terms: u64,
+) -> Result<ResidualCertificate, ProposerError> {
+    let prepared =
+        prepare_residual_support_with_ratios(state, target, premises, bounds, hints, log_terms)?;
+    finish_residual_support(state, target, premises, bounds, prepared, log_terms)
 }
 
 /// Construct h=-log(source wealth), with an initial lower bound and a continuing upper
@@ -348,7 +627,7 @@ pub fn prove_map_capital_floor_growth(
         log_terms,
         |index| {
             required(
-                map_global_event_claims(program, maps, invariant, index),
+                map_global_event_claims_with_aggregates(program, maps, invariant, index),
                 "invalid original joint map event relation",
             )
             .map(|group| group.claims)
@@ -415,7 +694,7 @@ pub fn prove_map_constant_bias_growth(
         log_terms,
         |index| {
             required(
-                map_global_event_claims(program, maps, invariant, index),
+                map_global_event_claims_with_aggregates(program, maps, invariant, index),
                 "invalid original joint map event relation",
             )
             .map(|group| group.claims)

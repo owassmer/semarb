@@ -3,9 +3,10 @@
 
 use exact::certificate::{RejectReason, Verdict};
 use exact::conservation::{check_posting_term, compare_amounts, conservation_admits, sum_postings, Coordinate, TermPosting};
+use exact::instant::UtcInstant;
 use exact::name::Agreement;
-use exact::num::Q;
-use exact::schema::{ParamValue, Side};
+use exact::num::{Mag, Q};
+use exact::schema::{Side, SourceVersion};
 
 use crate::{AccountLedger, FillRecord, PostingInputs, MarketPositionStatement, View};
 
@@ -76,6 +77,39 @@ fn native<'a>(ledger: &'a AccountLedger, listing: &Agreement)
 }
 
 impl View {
+    /// The issuer's finalization clock and determination remain separate from constituting
+    /// contract terms. Both must be carried by retained original native frames, and every
+    /// reported finalization clock attached to this determination must agree.
+    pub fn native_settlement_clock(&self, origin: &str, listing: &Agreement)
+        -> Option<(&UtcInstant, Vec<SourceVersion>)>
+    {
+        let fix = self.payout_fix(listing)?;
+        if fix.preliminary || fix.disputed { return None; }
+        let mut clocks = self.lifecycle_signals().get(&crate::scoped_key(listing.id()))?.iter()
+            .filter(|record| record.origin == origin && record.target == *listing
+                && record.kind == crate::LifecycleKind::Finalized
+                && fix.records.contains(&Mag::from_u64(record.cut)))
+            .filter_map(|record| record.effective_at.as_ref().map(|at| (record, at)));
+        let (first, paid_at) = clocks.next()?;
+        for (_, other) in clocks {
+            if other.ticks_ns() != paid_at.ticks_ns() { return None; }
+        }
+        let mut sources = Vec::new();
+        // Repeated receipts of the same native bytes do not create a second source version.
+        // The original clock and determination are the premises; later agreeing observations
+        // add no premise, while a conflicting clock above still prevents the join.
+        for record in [fix.record.clone(), Mag::from_u64(first.cut)] {
+            let mut retained = self.source_lineages().values().flat_map(|lineage| &lineage.revisions)
+                .filter(|revision| revision.record == record && revision.has_body()
+                    && revision.version.source.id().registry() == b"venue-frame");
+            let original = retained.next()?;
+            for source in std::iter::once(original).chain(retained).map(|revision| &revision.version) {
+                if !sources.contains(source) { sources.push(source.clone()); }
+            }
+        }
+        Some((paid_at, sources))
+    }
+
     /// The native settlement's gross YES/NO execution counts must include every retained
     /// execution for this listing. The independent history compiler supplies full-universe
     /// coverage; this check never promotes a matching partial prefix to that assertion.
@@ -237,11 +271,8 @@ impl View {
         if fix.preliminary || fix.disputed || !self.source_lineages().values().any(|lineage|
             lineage.revisions.iter().any(|revision| revision.record == fix.record && revision.has_body()
                 && revision.version.source.id().registry() == b"venue-frame")) { return Err(missing()); }
-        let listing = self.listing(&statement.listing).ok_or_else(missing)?;
-        let mut clocks = listing.params.iter().filter(|parameter| parameter.quantity.id().code() == b"settlement_time");
-        let ParamValue::Instant { value: paid_at } = &clocks.next().ok_or_else(missing)?.value
-            else { return Err(missing()); };
-        if clocks.next().is_some() { return Err(missing()); }
+        let (paid_at, _) = self.native_settlement_clock(&ledger.origin, &statement.listing)
+            .ok_or_else(missing)?;
         let outcome = PostingInputs { kind: "settlement_cash".to_owned(),
             inputs: vec![("yes_count".to_owned(), yes.clone()), ("no_count".to_owned(), no.clone()),
                 ("settlement_price".to_owned(), fix.value.clone())], ..report.clone() };

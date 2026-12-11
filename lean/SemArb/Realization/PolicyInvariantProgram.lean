@@ -50,6 +50,8 @@ structure GroupResources (state : Slice Std.Usize) (claims : policy_invariant.In
   expression_bound : 2 * B + 6 ≤ C
   coefficient_capacity : 2 * (B + claims.premises.val.length * (2 * B + 1) + 2 * B) + 4 < Usize.max
   expression_capacity : PolicyNormalization.normalizationStorage (residualCost state.val.length claims.premises.val.length B C) < Usize.max
+  proof_capacity : ∀ proof ∈ proofs.val,
+    ImplicationCapacity state.val.length claims.premises.val.length B C proof
 
 private def GroupLoopInvariant (state : Slice Std.Usize) (claims : policy_invariant.InvariantClaimGroup)
     (proofs : Slice policy_invariant.ImplicationProof) (start : Std.Usize)
@@ -137,8 +139,8 @@ theorem check_claim_group_spec (state : Slice Std.Usize) (claims : policy_invari
                 (hr.proof_resources _ (List.getElem_mem hnlt)) hr.state_length
                 (by simpa [alloc.vec.Vec.deref] using hr.premise_length)
                 (by simpa [alloc.vec.Vec.deref] using hr.bounds_length) hr.coefficient_bound hr.expression_bound
-                (by simpa [alloc.vec.Vec.deref] using hr.coefficient_capacity)
-                (by simpa [alloc.vec.Vec.deref] using hr.expression_capacity))
+                (by simpa [alloc.vec.Vec.deref] using (hr.proof_capacity _ (List.getElem_mem hnlt)).1)
+                (by simpa [alloc.vec.Vec.deref] using (hr.proof_capacity _ (List.getElem_mem hnlt)).2))
               intro result hresult
               cases result with
               | Rejected reason => simp [hnle]

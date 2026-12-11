@@ -1,29 +1,32 @@
 //! Real retained exchange account tie-outs across all four connected venues, run end-to-end
-//! through `TapeWriter -> TapeReader -> Fold::take -> View`:
+//! through original native records, `TapeReader -> Fold::take -> View`, and persisted replay:
 //! - Polymarket US: 71-page cursor-to-EOF activity traversal -> $155.4499 (2,676 postings, 1,258
 //!   fills, $0.000000 residual)
-//! - Kalshi: witnessed $100.31 opening + 595 dated postings -> $22.6911 ($0.000000 residual) +
-//!   canceled order `01a23d7e` cumulative check (`10.37` across `2` fills)
+//! - Kalshi: original inception history, closed-position statements and governing sources
+//!   establish $22.6911 without an invented opening; a canceled order retains `10.37` fills.
 //! - Coinbase: complete 3-page USD transactions + 2 quote-sized fill commissions -> $0.16029
 //!   ($0.000000 residual)
 //! - IBKR: TWS v228 protobuf window frames attest orthogonal `TotalCashValue`, `AvailableFunds`,
 //!   and `NetLiquidation` (`$59.00` each) and report `CashCheck::Unestablished` (zero fabricated
 //!   opening balance)
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use codec::{frame_is_rolling_market_data, FRAME_KIND_HISTORY_COMPLETE};
+use codec::{FRAME_KIND_HISTORY_COMPLETE, frame_is_rolling_market_data};
 use exact::cumulative::Cumulative;
 use exact::fees::CashCheck;
-use exact::num::{Mag, PosMag, Sign, Q};
+use exact::num::{Mag, PosMag, Q, Sign};
 use intake::Fold;
 use serde_json::Value;
 use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::retention::StorageClass;
-use tape::store::{list_ledger_segments, list_segments, TapeConfig, TapeReader, TapeWriter};
-use view::{Event, ReconciliationWindow};
+use tape::store::{TapeConfig, TapeReader, TapeWriter, list_ledger_segments, list_segments};
+
+#[path = "support/native_account_sources.rs"]
+mod native_account_sources;
 
 fn evidence() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence")
@@ -103,6 +106,175 @@ fn scratch(label: &str) -> PathBuf {
     ))
 }
 
+fn native_decimal(value: &Value) -> Q {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+            panic!("original native amount is neither a decimal string nor a JSON number")
+        }
+    };
+    exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None)
+        .expect("original exact native decimal")
+}
+
+type NativePostingAmounts = BTreeMap<(String, String), Q>;
+
+fn pmus_native_cash(
+    manifest: &Value,
+    capture: &str,
+) -> (NativePostingAmounts, BTreeMap<String, Q>) {
+    let mut principal = BTreeMap::new();
+    let mut fees = BTreeMap::new();
+    for entry in manifest["entries"]
+        .as_array()
+        .expect("original receipt inventory")
+    {
+        if entry["path"] != "/v1/portfolio/activities" {
+            continue;
+        }
+        let page: Value = serde_json::from_slice(&evidence::read(&format!(
+            "{capture}/{}",
+            entry["file"].as_str().expect("original page filename")
+        )))
+        .expect("original activity page");
+        for activity in page["activities"].as_array().expect("original activities") {
+            let (kind, record, amount) = match activity["type"]
+                .as_str()
+                .expect("native activity type")
+            {
+                "ACTIVITY_TYPE_TRADE" => {
+                    let trade = &activity["trade"];
+                    let execution = &trade[if trade["isAggressor"].as_bool().expect("native party")
+                    {
+                        "aggressorExecution"
+                    } else {
+                        "passiveExecution"
+                    }];
+                    let record = execution["id"].as_str().expect("native execution identity");
+                    let intent = execution["order"]["intent"]
+                        .as_str()
+                        .expect("native intent");
+                    let price = native_decimal(&trade["price"]["value"]);
+                    let quantity = native_decimal(&trade["qtyDecimal"]);
+                    let own_price = match intent {
+                        "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_SELL_LONG" => price,
+                        "ORDER_INTENT_BUY_SHORT" | "ORDER_INTENT_SELL_SHORT" => {
+                            Q::one().sub(&price)
+                        }
+                        _ => panic!("unexpected original native intent"),
+                    };
+                    let buys = matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT");
+                    let gross = quantity.mul(&own_price);
+                    let amount = if buys { gross.neg() } else { gross };
+                    let fee = native_decimal(&execution["commissionNotionalCollected"]["value"]);
+                    let cost = native_decimal(&trade["cost"]["value"]);
+                    let native_cash = if buys { cost.neg() } else { cost };
+                    assert!(
+                        amount.sub(&fee) == native_cash,
+                        "own quantity and outcome price independently explain fee-inclusive cash"
+                    );
+                    assert!(
+                        fees.insert(record.to_owned(), fee.neg()).is_none(),
+                        "one original fee per native execution identity"
+                    );
+                    ("execution_principal", record.to_owned(), amount)
+                }
+                "ACTIVITY_TYPE_POSITION_RESOLUTION" => {
+                    let resolution = &activity["positionResolution"];
+                    let slug = resolution["marketSlug"]
+                        .as_str()
+                        .expect("native resolution market");
+                    let at = resolution["updateTime"]
+                        .as_str()
+                        .expect("native resolution time");
+                    let trade = resolution["tradeId"].as_str().filter(|id| !id.is_empty());
+                    let record =
+                        serde_json::to_string(&(slug, at, trade)).expect("native occurrence tuple");
+                    let sides = resolution["market"]["marketSides"]
+                        .as_array()
+                        .expect("native outcomes");
+                    let long: Vec<_> = sides.iter().filter(|side| side["long"] == true).collect();
+                    assert_eq!(long.len(), 1);
+                    let quantity =
+                        native_decimal(&resolution["beforePosition"]["netPositionDecimal"]);
+                    assert!(
+                        native_decimal(&resolution["afterPosition"]["netPositionDecimal"])
+                            .is_zero()
+                    );
+                    (
+                        "settlement_cash",
+                        record,
+                        quantity.mul(&native_decimal(&long[0]["price"])),
+                    )
+                }
+                "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
+                | "ACTIVITY_TYPE_REFERRAL_BONUS"
+                | "ACTIVITY_TYPE_TAKER_FEE_REBATE" => {
+                    let change = &activity["accountBalanceChange"];
+                    let amount = match change["status"].as_str().expect("native transfer status") {
+                        "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED" => {
+                            native_decimal(&change["amount"]["value"])
+                        }
+                        "ACCOUNT_BALANCE_CHANGE_STATUS_PENDING" => change["transactions"]
+                            .as_array()
+                            .expect("native advanced amounts")
+                            .iter()
+                            .filter_map(|transaction| {
+                                transaction
+                                    .get("advancedAmount")
+                                    .filter(|amount| !amount.is_null())
+                            })
+                            .fold(Q::zero(), |sum, amount| {
+                                sum.add(&native_decimal(&amount["value"]))
+                            }),
+                        "ACCOUNT_BALANCE_CHANGE_STATUS_REJECTED" => Q::zero(),
+                        _ => panic!("unexpected original transfer status"),
+                    };
+                    (
+                        "cash_transfer",
+                        change["transactionId"]
+                            .as_str()
+                            .expect("native transaction identity")
+                            .to_owned(),
+                        amount,
+                    )
+                }
+                _ => panic!("unexpected original activity category"),
+            };
+            assert!(
+                principal
+                    .insert((kind.to_owned(), record), amount)
+                    .is_none(),
+                "each original native occurrence is retained once"
+            );
+        }
+    }
+    let expected = [
+        ("execution_principal", 1_258, q(5_284_099, 10_000)),
+        ("settlement_cash", 154, q(47_329, 100).neg()),
+        ("cash_transfer", 6, q(263, 2)),
+    ];
+    for (kind, count, total) in expected {
+        let amounts: Vec<_> = principal
+            .iter()
+            .filter(|((found, _), _)| found == kind)
+            .map(|(_, amount)| amount.clone())
+            .collect();
+        assert_eq!(amounts.len(), count, "all original {kind} occurrences");
+        assert!(
+            exact::conservation::sum_postings(&amounts) == total,
+            "independent original {kind} cash total"
+        );
+    }
+    assert_eq!(fees.len(), 1_258);
+    assert!(
+        exact::conservation::sum_postings(&fees.values().cloned().collect::<Vec<_>>())
+            == q(3_117, 100).neg()
+    );
+    (principal, fees)
+}
+
 #[test]
 fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     let dir = scratch("pmus");
@@ -110,6 +282,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     let cap = "20261205T073848Z";
     let manifest: Value =
         serde_json::from_slice(&evidence::read(&format!("{cap}/manifest.json"))).expect("json");
+    let (native_principal, native_fees) = pmus_native_cash(&manifest, cap);
     let entries = manifest["entries"].as_array().expect("entries");
     let last_activity_idx = entries
         .iter()
@@ -177,18 +350,27 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             .collect::<Vec<_>>(),
     );
     assert!(total == q(1_554_499, 10_000));
-    assert_eq!(
-        ledger.posting_terms.len(),
-        1_258,
-        "every native execution principal acquired a published source-bound cause"
-    );
+    let mut observed = BTreeSet::new();
     for (id, cause) in &ledger.posting_terms {
+        let input = &ledger.posting_inputs[id];
+        let native = (input.kind.clone(), input.record_id.clone());
+        assert!(
+            observed.insert(native.clone()),
+            "a native occurrence cannot be counted twice"
+        );
+        assert!(
+            ledger.postings[id].amount == native_principal[&native],
+            "source-bound cash agrees with the independently read original occurrence"
+        );
+        assert_eq!(input.occurrence_id, cause.occurrence_id);
         let occurrence = &ledger.occurrences[&cause.occurrence_id];
         let (term, source) = &ledger.published_posting_terms[&cause.term_id];
         assert!(fold.view().has_retained_source(source));
-        assert!(ledger.occurrence_sources[&cause.occurrence_id]
-            .iter()
-            .any(|source| fold.view().has_retained_source(&source.source)));
+        assert!(
+            ledger.occurrence_sources[&cause.occurrence_id]
+                .iter()
+                .any(|source| fold.view().has_retained_source(&source.source))
+        );
         let posting = exact::conservation::TermPosting {
             occurrence_id: cause.occurrence_id,
             term_id: cause.term_id,
@@ -210,6 +392,17 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             "keeper cost must not determine the expected principal"
         );
     }
+    assert_eq!(
+        observed,
+        native_principal.keys().cloned().collect(),
+        "all executions, resolutions, and transfers have their own source-bound cause"
+    );
+    let mut fee_occurrences = BTreeSet::new();
+    for (id, input) in &ledger.fee_posting_inputs {
+        assert!(fee_occurrences.insert(input.record_id.clone()));
+        assert!(ledger.postings[id].amount == native_fees[&input.record_id]);
+    }
+    assert_eq!(fee_occurrences, native_fees.keys().cloned().collect());
     assert!(!exact::conservation::conservation_admits(
         &fold
             .view()
@@ -218,134 +411,209 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
 }
 
 #[test]
-fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_order() {
-    let dir = scratch("kalshi");
-    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
-    let cap_0700 = "20261205T0700Z";
-    let cap_0738 = "20261205T073848Z";
+fn original_kalshi_history_and_closed_positions_establish_cash_without_an_opening() {
+    use exact::certificate::Verdict;
 
-    for (base, files) in [
-        (
-            &cap_0738,
-            vec![
-                ("kalshi/portfolio_balance.json", "rest/balance"),
-                ("kalshi/portfolio_deposits.json", "rest/deposits"),
-            ],
-        ),
-        (
-            &cap_0700,
-            vec![
-                ("kalshi/portfolio_fills_p1.json", "rest/fills"),
-                ("kalshi/portfolio_fills_p2.json", "rest/fills"),
-                ("kalshi/portfolio_settlements_p1.json", "rest/settlements"),
-                (
-                    "kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json",
-                    "rest/order",
-                ),
-            ],
-        ),
-    ] {
-        for (rel, channel) in files {
-            let payload = evidence::read(&format!("{base}/{rel}"));
-            writer
-                .append(Record::Frame {
-                    stream_id: 1,
-                    origin: "kalshi".to_owned(),
-                    channel: channel.to_owned(),
-                    account: "kalshi-member".to_owned(),
-                    direction: Direction::In,
-                    kind: 0,
-                    payload,
-                })
-                .expect("append");
+    let mut records = native_account_sources::original_records();
+    let mut account = None;
+    let mut observed_balance = None;
+    let mut deposits = Q::zero();
+    let mut credits = Q::zero();
+    let mut realized = Q::zero();
+    let mut fees = Q::zero();
+    let mut positions = BTreeSet::new();
+    let mut historical_statements = BTreeSet::new();
+    let mut deposit_ids = BTreeSet::new();
+    let mut credit_ids = BTreeSet::new();
+    for record in &records {
+        let Record::Frame {
+            origin,
+            channel,
+            account: native_account,
+            direction: Direction::In,
+            payload,
+            ..
+        } = &record.record
+        else {
+            continue;
+        };
+        if origin != "kalshi" {
+            continue;
+        }
+        let body: Value = serde_json::from_slice(payload).expect("original native JSON");
+        match channel.as_str() {
+            "rest/balance" => {
+                assert!(account.replace(native_account.clone()).is_none());
+                observed_balance = Some(native_decimal(&body["balance_dollars"]));
+            }
+            "rest/positions" | "rest/historical_positions" => {
+                for position in body["market_positions"]
+                    .as_array()
+                    .expect("native position statements")
+                {
+                    let ticker = position["ticker"].as_str().expect("native listing");
+                    assert!(
+                        positions.insert(ticker.to_owned()),
+                        "one original closing statement per market"
+                    );
+                    assert!(native_decimal(&position["position_fp"]).is_zero());
+                    assert!(native_decimal(&position["market_exposure_dollars"]).is_zero());
+                    realized = realized.add(&native_decimal(&position["realized_pnl_dollars"]));
+                    fees = fees.add(&native_decimal(&position["fees_paid_dollars"]));
+                    if channel == "rest/historical_positions" {
+                        let at = position["last_updated_ts"]
+                            .as_str()
+                            .expect("native closing clock");
+                        assert!(
+                            historical_statements.insert(
+                                serde_json::to_string(&(ticker, at))
+                                    .expect("native closing occurrence")
+                            )
+                        );
+                    }
+                }
+            }
+            "rest/deposits" => {
+                for deposit in body["deposits"].as_array().expect("native deposits") {
+                    assert_eq!(deposit["status"], "applied");
+                    assert!(
+                        deposit_ids.insert(
+                            deposit["id"]
+                                .as_str()
+                                .expect("native deposit identity")
+                                .to_owned()
+                        )
+                    );
+                    deposits = deposits.add(
+                        &native_decimal(&deposit["amount_cents"])
+                            .sub(&native_decimal(&deposit["fee_cents"]))
+                            .mul(&q(1, 100)),
+                    );
+                }
+            }
+            "rest/credit_history" => {
+                for credit in body["credits"].as_array().expect("native issuer credits") {
+                    assert_eq!(credit["status"], "applied");
+                    assert!(
+                        credit_ids.insert(
+                            credit["credit_id"]
+                                .as_str()
+                                .expect("native credit identity")
+                                .to_owned()
+                        )
+                    );
+                    credits = credits.add(&native_decimal(&credit["amount_dollars"]));
+                }
+            }
+            _ => {}
         }
     }
-    writer.close("done").expect("close");
+    assert_eq!(positions.len(), 108);
+    assert_eq!(historical_statements.len(), 19);
+    assert_eq!(deposit_ids.len(), 12);
+    assert_eq!(credit_ids.len(), 1);
+    assert!(deposits == q(90_314, 100));
+    assert!(credits == Q::from_u64(20));
+    assert!(realized == q(8_379_762, 10_000).neg());
+    assert!(fees == q(624_727, 10_000));
+    let expected_cash = deposits.add(&credits).add(&realized).sub(&fees);
+    assert!(expected_cash == q(226_911, 10_000));
+    assert!(observed_balance.as_ref() == Some(&expected_cash));
+    let account = account.expect("original balance account");
 
-    let mut reader = TapeReader::open(&dir).expect("reader");
-    let mut fold = Fold::new();
-    while let Some(env) = reader.read_next().expect("read") {
-        let out = fold.take(&env);
-        assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
-    }
-    let _ = fs::remove_dir_all(&dir);
-
-    let usd = codec::num::usd_asset();
-    // Before witnessed opening is supplied, reconciliation MUST report Unestablished (never 0).
-    let ledger_before = fold
-        .view()
-        .account("kalshi", "kalshi-member", &usd)
-        .expect("kalshi ledger");
-    assert!(matches!(
-        ledger_before.reconcile(),
-        CashCheck::Unestablished { .. }
-    ));
-
-    // Apply witnessed opening ($100.31 at 2026-12-03T09:56:26Z) across all three balance-affecting
-    // Kalshi streams (fills, settlements, deposits); completing only fills must stay Unestablished!
-    let cutoff = codec::num::parse_rfc3339("kalshi", "2026-12-03T09:56:26Z").expect("cutoff");
-    let required = vec![
-        "rest/fills".to_owned(),
-        "rest/settlements".to_owned(),
-        "rest/deposits".to_owned(),
-    ];
-    let window = ReconciliationWindow::FromWitnessedOpening {
-        opening: q(10_031, 100),
-        effective_from: Some(cutoff),
-    };
-    let cut = fold.view().cut_u64();
-    let stamp = fold.view().last_stamp().expect("stamp");
-    fold.view_mut().apply(
-        cut,
-        stamp,
-        &Event::HistoryWindow {
-            origin: "kalshi".to_owned(),
-            account: "kalshi-member".to_owned(),
-            asset: usd.clone(),
-            stream: "rest/fills".to_owned(),
-            required_streams: required.clone(),
-            window: window.clone(),
-        },
-    );
-    assert!(matches!(
-        fold.view()
-            .account("kalshi", "kalshi-member", &usd)
-            .expect("kalshi ledger")
-            .reconcile(),
-        CashCheck::Unestablished { .. }
-    ));
-    for stream in ["rest/settlements", "rest/deposits"] {
-        let c = fold.view().cut_u64();
-        fold.view_mut().apply(
-            c,
-            stamp,
-            &Event::HistoryWindow {
-                origin: "kalshi".to_owned(),
-                account: "kalshi-member".to_owned(),
-                asset: usd.clone(),
-                stream: stream.to_owned(),
-                required_streams: required.clone(),
-                window: window.clone(),
-            },
-        );
-    }
-
+    native_account_sources::append_governing_sources(&mut records);
+    let mut fold = native_account_sources::replay(&records);
     let ledger = fold
         .view()
-        .account("kalshi", "kalshi-member", &usd)
-        .expect("kalshi ledger");
+        .account("kalshi", &account, &codec::num::usd_asset())
+        .expect("original complete account");
     assert!(ledger.conflicts.is_empty());
-    match ledger.reconcile() {
-        CashCheck::Reconciled { balance, postings } => {
-            assert_eq!(postings, 595);
-            assert!(balance == q(226_911, 10_000), "expected $22.6911");
-        }
-        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => {
-            panic!(
-                "Kalshi did not reconcile cleanly: {}",
-                describe_check(&other)
-            )
-        }
+    assert!(ledger.attested_total_cash.as_ref() == Some(&expected_cash));
+    assert!(matches!(
+        ledger.check_inception_cash(),
+        Verdict::Established { .. }
+    ));
+    assert!(
+        matches!(
+            fold.view().check_account_conservation("kalshi", &account),
+            Verdict::Established { .. }
+        ),
+        "original native history and independent closing statements must establish a whole account"
+    );
+    assert!(
+        fold.view()
+            .account_conservation_obligations("kalshi", &account)
+            .is_empty()
+    );
+    assert_eq!(ledger.fills.len(), 246);
+    assert_eq!(ledger.postings.len(), 825);
+    assert!(
+        exact::conservation::sum_postings(
+            &ledger
+                .postings
+                .values()
+                .map(|posting| posting.amount.clone())
+                .collect::<Vec<_>>()
+        ) == expected_cash
+    );
+    assert_eq!(
+        ledger
+            .market_position_statements
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        historical_statements
+    );
+    for statement in ledger.market_position_statements.values() {
+        assert!(matches!(
+            fold.view()
+                .check_market_position_statement(ledger, statement),
+            Verdict::Established { .. }
+        ));
+        let mut changed = statement.clone();
+        changed.realized_pnl = changed.realized_pnl.add(&q(1, 100));
+        assert!(
+            matches!(
+                fold.view()
+                    .check_market_position_statement(ledger, &changed),
+                Verdict::Refuted { .. }
+            ),
+            "changed native realized cash must fail its independent discharge equation"
+        );
+        changed = statement.clone();
+        changed.remaining_quantity = Q::one();
+        assert!(matches!(
+            fold.view()
+                .check_market_position_statement(ledger, &changed),
+            Verdict::Refuted { .. }
+        ));
+    }
+    assert_eq!(ledger.posting_terms.len(), 579);
+    for id in ledger.posting_terms.keys() {
+        let amount = &ledger.postings[id].amount;
+        assert!(matches!(
+            fold.view().check_recorded_posting(ledger, id, amount),
+            Verdict::Established { .. }
+        ));
+        assert!(matches!(
+            fold.view()
+                .check_recorded_posting(ledger, id, &amount.add(&q(1, 100))),
+            Verdict::Refuted { .. }
+        ));
+    }
+    assert_eq!(ledger.fee_posting_inputs.len(), 246);
+    for id in ledger.fee_posting_inputs.keys() {
+        let amount = &ledger.postings[id].amount;
+        let original = fold
+            .view()
+            .check_recorded_fee_assessment(ledger, id, amount)
+            .expect("original complete native order fee statement");
+        assert!(matches!(original.verdict, Verdict::Established { .. }));
+        let changed = fold
+            .view()
+            .check_recorded_fee_assessment(ledger, id, &amount.add(&q(1, 100)))
+            .expect("same original assessment scope");
+        assert!(matches!(changed.verdict, Verdict::Refuted { .. }));
     }
     assert!(
         ledger.check_order_cumulative("01a23d7e-e0d8-7025-a35a-7ed277960096")
@@ -354,6 +622,225 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
                 fills: 2
             })
     );
+
+    let without_closing_statements: Vec<_> = records.iter().filter(|record| !matches!(&record.record,
+        Record::Frame { origin, channel, .. } if origin == "kalshi" && channel == "rest/historical_positions"))
+        .cloned().collect();
+    let incomplete = native_account_sources::replay(&without_closing_statements);
+    assert!(
+        !matches!(
+            incomplete
+                .view()
+                .check_account_conservation("kalshi", &account),
+            Verdict::Established { .. }
+        ),
+        "the former fixture's missing native discharge cannot establish complete capital"
+    );
+
+    // These are the original exchange-scoped amounts, joined through the original native
+    // clearing identity and complete inventory; an account label supplies none of that scope.
+    let asset = codec::num::usd_asset();
+    let components = fold
+        .view()
+        .account_scoped_balance_components("kalshi", &account, &asset)
+        .expect("original native clearing account and component inventory");
+    for (exchange, amount) in [(0, Q::zero()), (2, expected_cash.clone())] {
+        let component = components
+            .iter()
+            .find(|scope| {
+                scope.original.component.exchange.id().code() == exchange.to_string().as_bytes()
+            })
+            .expect("original native exchange");
+        assert!(component.original.component.amount == amount);
+    }
+    let listing_on = |exchange| {
+        fold.view()
+            .listings_iter()
+            .find(|listing| {
+                listing.agreement.id().registry() == b"kalshi market"
+                    && listing.params.iter().any(|parameter| {
+                        parameter.quantity.id().code() == b"exchange_index"
+                            && parameter.value
+                                == exact::schema::ParamValue::Scalar {
+                                    value: Q::from_u64(exchange),
+                                }
+                    })
+            })
+            .expect("original declared listing on native exchange")
+            .agreement
+    };
+    let funded_listing = listing_on(2);
+    let empty_listing = listing_on(0);
+    let funded_code = std::str::from_utf8(funded_listing.id().code()).expect("native ticker");
+    let empty_code = std::str::from_utf8(empty_listing.id().code()).expect("native ticker");
+    assert!(
+        fold.view()
+            .check_shard_funded("kalshi", &account, &asset, funded_code, &expected_cash)
+            == Ok(exact::funding::Funded::Admits { left: Q::zero() })
+    );
+    assert!(
+        fold.view().check_shard_funded(
+            "kalshi",
+            &account,
+            &asset,
+            funded_code,
+            &expected_cash.add(&q(1, 10_000))
+        ) == Ok(exact::funding::Funded::Short { by: q(1, 10_000) })
+    );
+    assert!(
+        fold.view()
+            .check_shard_funded("kalshi", &account, &asset, empty_code, &q(1, 100))
+            == Ok(exact::funding::Funded::Short { by: q(1, 100) })
+    );
+    assert!(
+        fold.view()
+            .check_shard_funded(
+                "kalshi",
+                &account,
+                &codec::num::asset("EUR"),
+                funded_code,
+                &q(1, 100)
+            )
+            .is_err()
+    );
+    assert!(
+        fold.view()
+            .check_shard_funded(
+                "kalshi",
+                "unbound desk alias",
+                &asset,
+                funded_code,
+                &q(1, 100)
+            )
+            .is_err()
+    );
+    assert!(
+        fold.view()
+            .check_shard_funded("kalshi", &account, &asset, "undeclared listing", &q(1, 100))
+            .is_err()
+    );
+
+    // Construct an adverse pending order over the unchanged original capital. Its unresolved
+    // submission first fails closed for missing exchange scope, then its exchange-scoped
+    // reserve consumes the full component. This is a counterfactual control, not a venue fill.
+    let cut = records.last().expect("original source tail").seq.0 + 1;
+    let stamp = view::Stamp {
+        monotonic_ns: 0,
+        wall_ns: records.last().expect("source tail").stamp.wall_ns,
+    };
+    fold.view_mut().apply(
+        cut,
+        stamp,
+        &view::Event::OrderSubmitted {
+            client_order_id: "constructed-held-component".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: account.clone(),
+            asset: asset.clone(),
+            worst_debit: expected_cash.clone(),
+            worst_loss: expected_cash.clone(),
+        },
+    );
+    assert!(
+        fold.view()
+            .check_shard_funded("kalshi", &account, &asset, funded_code, &q(1, 100))
+            .is_err()
+    );
+    fold.view_mut().apply(
+        cut + 1,
+        stamp,
+        &view::Event::OrderState {
+            origin: "kalshi".to_owned(),
+            account: account.clone(),
+            asset: asset.clone(),
+            listing: funded_listing.clone(),
+            order_id: "constructed-held-component-order".to_owned(),
+            client_order_id: "constructed-held-component".to_owned(),
+            side: exact::schema::Side::Buy,
+            context: Vec::new(),
+            limit: q(1, 2),
+            size: view::OrderSize::for_listing(Q::one(), &funded_listing),
+            filled: Some(view::OrderSize::for_listing(Q::zero(), &funded_listing)),
+            terminal: false,
+            status: "resting".to_owned(),
+        },
+    );
+    assert!(
+        fold.view()
+            .check_shard_funded("kalshi", &account, &asset, funded_code, &q(1, 100))
+            == Ok(exact::funding::Funded::Short { by: q(1, 100) })
+    );
+
+    // An original positive settlement needs its original outcome clock as well as its cash
+    // equation. A conflicting lifecycle claim at that source cut cannot be hidden in listing
+    // metadata or accepted merely because the amount still equals the keeper's statement.
+    let ledger = fold
+        .view()
+        .account("kalshi", &account, &asset)
+        .expect("original account");
+    let statement = ledger
+        .market_position_statements
+        .values()
+        .find(|statement| {
+            ledger.posting_inputs.values().any(|posting| {
+                posting.kind == "settlement_cash"
+                    && posting.listing == statement.listing
+                    && ledger
+                        .postings
+                        .get(&posting.posting_id)
+                        .is_some_and(|posting| !posting.amount.is_zero())
+            })
+        })
+        .expect("original nonzero settlement statement")
+        .clone();
+    let (paid_at, sources) = fold
+        .view()
+        .native_settlement_clock("kalshi", &statement.listing)
+        .expect("original finalization clock bound to its determination");
+    assert!(
+        !sources.is_empty()
+            && sources
+                .iter()
+                .all(|source| fold.view().has_retained_source(source))
+    );
+    let changed_clock = exact::instant::UtcInstant::on(
+        paid_at.clock().clone(),
+        paid_at.ticks_ns().plus(&Mag::from_u64(1)),
+        paid_at.precision().clone(),
+    );
+    let original_cut = match &fold
+        .view()
+        .payout_fix(&statement.listing)
+        .expect("original payout")
+        .record
+    {
+        Mag::Small { value } => *value,
+        Mag::Wide { .. } => panic!("native cut fits tape"),
+    };
+    fold.view_mut().apply(
+        original_cut,
+        stamp,
+        &view::Event::LifecycleSignal {
+            origin: "kalshi".to_owned(),
+            target: statement.listing.clone(),
+            kind: view::LifecycleKind::Finalized,
+            detail: "constructed conflicting clock".to_owned(),
+            effective_at: Some(changed_clock),
+        },
+    );
+    assert!(
+        fold.view()
+            .native_settlement_clock("kalshi", &statement.listing)
+            .is_none()
+    );
+    assert!(matches!(
+        fold.view().check_market_position_statement(
+            fold.view()
+                .account("kalshi", &account, &asset)
+                .expect("original account"),
+            &statement
+        ),
+        Verdict::Rejected { .. }
+    ));
 }
 
 #[test]

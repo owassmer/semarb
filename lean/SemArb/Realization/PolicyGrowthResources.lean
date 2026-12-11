@@ -17,6 +17,7 @@ open SemArb.Realization.PolicyState SemArb.Realization.PolicyStateCost
 open SemArb.Realization.PolicyResidual SemArb.Realization.PolicySourceBellman
 open SemArb.Realization.PolicyResidualImplication SemArb.Realization.PolicyLogBound
 open SemArb.Realization.PolicyLogComparison
+open SemArb.Realization.PolicyLogRatio
 open SemArb.Realization.PolicyInvariantProgram SemArb.Realization.PolicyProgram
 open SemArb.Realization.PolicyProgramResources SemArb.Realization.PolicyGrowth
 
@@ -100,25 +101,25 @@ structure DirectBudget (stateCount premiseCount : Nat) (terms : Std.U64)
     (residualCost stateCount premiseCount B C) ≤ L
   arithmetic : 2 * (residualCap M L + weightedCap M L + L + 1) + 4 < Usize.max
 
-def logFormStep (D M N : Nat) : Nat := M * (N + 1) + N + D + 4
+def logFormStep (terms : Std.U64) (D M N : Nat) : Nat := M * (N + 1) + slopeStorage N terms + D + 4
 
 def logRemainderStep (terms : Std.U64) (D M B N : Nat) : Nat :=
-  3 * (B + 1) * D + 2 * (M * (N + 1)) + endpointStorage N terms + 2 * N + 10
+  3 * (B + 1) * D + 2 * (M * (N + 1)) + endpointStorage N terms + 2 * slopeStorage N terms + 10
 
 structure LogBudget (witnesses : Slice policy_log_bound.LogBoundWitness) (terms : Std.U64)
     (S D M B C N : Nat) : Prop where
   witnesses_wf : ∀ witness ∈ witnesses.val,
-    WitnessRepresentation N witness ∧ ImplicationProofResources B (witnessProof witness)
+    WitnessRepresentation N witness ∧ WitnessProofResources B witness
   witness_length : witnesses.val.length < Usize.max
   count_capacity : M < Usize.max
   coefficient_size : D ≤ N
   floor_form : D + 2 ≤ B
   floor_remainder : 3 * (B + 1) * D + N + 5 ≤ C
-  lower_form : S + M * logFormStep D M N ≤ B
+  lower_form : S + M * logFormStep terms D M N ≤ B
   lower_remainder : 3 * (B + 1) * S + M * logRemainderStep terms D M B N ≤ C
   coefficient_arithmetic : 2 * (M * (N + 1) + N + 1) + 4 < Usize.max
   logarithm_arithmetic : 1024 * Logarithm.logStorage N terms.val + 4096 < Usize.max
-  contribution_arithmetic : 2 * (M * (N + 1) + endpointStorage N terms + N) + 4 < Usize.max
+  contribution_arithmetic : 2 * (M * (N + 1) + slopeStorage N terms) + 4 < Usize.max
 
 structure ComparisonBudget (comparisons : Slice policy_log_bound.LogComparisonWitness)
     (witnesses : Slice policy_log_bound.LogBoundWitness) (terms : Std.U64)
@@ -126,7 +127,7 @@ structure ComparisonBudget (comparisons : Slice policy_log_bound.LogComparisonWi
   comparison_witnesses : ∀ witness ∈ comparisons.val, ComparisonRepresentation N witness ∧
     ImplicationProofResources B witness.floor_proof ∧ ImplicationProofResources B witness.comparison_proof
   log_witnesses : ∀ witness ∈ witnesses.val,
-    WitnessRepresentation L witness ∧ ImplicationProofResources B (witnessProof witness)
+    WitnessRepresentation L witness ∧ WitnessProofResources B witness
   comparison_length : comparisons.val.length < Usize.max
   witness_length : witnesses.val.length < Usize.max
   count_capacity : M < Usize.max
@@ -137,17 +138,33 @@ structure ComparisonBudget (comparisons : Slice policy_log_bound.LogComparisonWi
   floor_remainder : 3 * (B + 1) * D + L + 5 ≤ C
   comparison_form : 2 * D + N + 2 ≤ B
   comparison_remainder : 2 * (3 * (B + 1) * D) + N + 6 ≤ C
-  lower_form : S + comparisons.val.length + M * (M * (L + 1) + L + D + 4) ≤ B
+  lower_form : S + comparisons.val.length + M * (M * (L + 1) + slopeStorage L terms + D + 4) ≤ B
   lower_remainder : 3 * (B + 1) * S + comparisons.val.length * comparisonScalarStep N terms +
-    M * (3 * (B + 1) * D + 2 * (M * (L + 1)) + endpointStorage L terms + 2 * L + 10) ≤ C
+    M * (3 * (B + 1) * D + 2 * (M * (L + 1)) + endpointStorage L terms + 2 * slopeStorage L terms + 10) ≤ C
   reduction_arithmetic : 2 * (L + N + 1) + 4 < Usize.max
   ratio_logarithm : 1024 * Logarithm.logStorage N terms.val + 4096 < Usize.max
   ratio_contribution : 2 * (N + endpointStorage N terms) + 4 < Usize.max
   lower_coefficients : 2 * (M * (L + 1) + L + 1) + 4 < Usize.max
   lower_logarithm : 1024 * Logarithm.logStorage L terms.val + 4096 < Usize.max
-  lower_contribution : 2 * (M * (L + 1) + endpointStorage L terms + L) + 4 < Usize.max
+  lower_contribution : 2 * (M * (L + 1) + slopeStorage L terms) + 4 < Usize.max
 
-def CertificateBudget (stateCount premiseCount : Nat)
+structure RatioBudget (ratios : Slice policy_log_bound.LogRatioWitness)
+    (comparisons : Slice policy_log_bound.LogComparisonWitness)
+    (logarithms : Slice policy_log_bound.LogBoundWitness) (terms : Std.U64)
+    (S D M B C L N K : Nat) : Prop where
+  coefficient_size : D ≤ N
+  ratio_witnesses : ∀ witness ∈ ratios.val, RatioWitnessResources witness B N D
+  total_length : M + ratios.val.length < Usize.max
+  floor_form : D + 2 ≤ B
+  floor_remainder : 3 * (B + 1) * D + N + 5 ≤ C
+  product_form : 3 * D + 6 ≤ B
+  product_remainder : 3 * (B + 1) * (3 * D + 6) ≤ C
+  coefficient_arithmetic : 2 * ((M + ratios.val.length) * (N + 1) + N + 1) + 4 < Usize.max
+  normalized_size : (M + ratios.val.length) * (N + 1) + N ≤ K
+  followup : RatioFollowupBudget comparisons logarithms terms S (3 * (B + 1) * S)
+    (M + ratios.val.length) B C L K D (3 * (B + 1) * D)
+
+def CertificateSourceBudget (stateCount premiseCount : Nat)
     (witness : policy_log_bound.ResidualCertificate) (terms : Std.U64)
     (S D M B C L N : Nat) : Prop :=
   match witness with
@@ -158,6 +175,15 @@ def CertificateBudget (stateCount premiseCount : Nat)
   | .LogComparisons comparisons logarithms proof =>
       ComparisonBudget (alloc.vec.Vec.deref comparisons) (alloc.vec.Vec.deref logarithms)
         terms S D M B C L N ∧ ImplicationProofResources B proof
+  | .LogRatios ratios comparisons logarithms proof =>
+      ∃ K, RatioBudget (alloc.vec.Vec.deref ratios) (alloc.vec.Vec.deref comparisons)
+        (alloc.vec.Vec.deref logarithms) terms S D M B C L N K ∧ ImplicationProofResources B proof
+
+def CertificateBudget (stateCount premiseCount : Nat)
+    (witness : policy_log_bound.ResidualCertificate) (terms : Std.U64)
+    (S D M B C L N : Nat) : Prop :=
+  CertificateSourceBudget stateCount premiseCount witness terms S D M B C L N ∧
+  CertificateCapacity stateCount premiseCount B C witness
 
 /-- A direct enclosure receives its argument and scalar capacities from original source.
 The bound is independent of the number or magnitude of financial states in the support. -/
@@ -223,7 +249,7 @@ theorem log_resources_from_syntax (state : Slice Std.Usize)
   · intro term hterm
     exact le_trans (remainder_cost_from_syntax term.argument B)
       (Nat.mul_le_mul_left (3 * (B + 1)) (source.logarithms term hterm).2.2)
-  · have hstep : formStepStorage target N D ≤ logFormStep D M N := by
+  · have hstep : formStepStorage target terms N D ≤ logFormStep terms D M N := by
       unfold formStepStorage logFormStep
       omega
     exact le_trans (Nat.add_le_add hform (Nat.mul_le_mul source.logarithm_length hstep)) budget.lower_form
@@ -250,12 +276,12 @@ theorem comparison_resources_from_syntax (state : Slice Std.Usize)
   have hlen := source.logarithm_length
   have hcount : target.logarithms.val.length * (L + 1) ≤ M * (L + 1) :=
     Nat.mul_le_mul_right (L + 1) hlen
-  have hformStep : target.logarithms.val.length * (L + 1) + L + D + 4 ≤
-      M * (L + 1) + L + D + 4 := by omega
+  have hformStep : target.logarithms.val.length * (L + 1) + slopeStorage L terms + D + 4 ≤
+      M * (L + 1) + slopeStorage L terms + D + 4 := by omega
   have hformTotal := Nat.mul_le_mul hlen hformStep
   have hremStep : 3 * (B + 1) * D + 2 * (target.logarithms.val.length * (L + 1)) +
-      endpointStorage L terms + 2 * L + 10 ≤
-      3 * (B + 1) * D + 2 * (M * (L + 1)) + endpointStorage L terms + 2 * L + 10 := by omega
+      endpointStorage L terms + 2 * slopeStorage L terms + 10 ≤
+      3 * (B + 1) * D + 2 * (M * (L + 1)) + endpointStorage L terms + 2 * slopeStorage L terms + 10 := by omega
   have hremTotal := Nat.mul_le_mul hlen hremStep
   have hscalarForm := le_trans (form_cap_from_syntax target.scalar) source.scalar_cost
   have hscalarRem : remainderCost B target.scalar ≤ 3 * (B + 1) * S :=
@@ -299,6 +325,8 @@ theorem certificate_resources_from_syntax (state : Slice Std.Usize)
     (support : SupportResources state premises bounds B C)
     (budget : CertificateBudget state.val.length premises.val.length witness terms S D M B C L N) :
     CertificateResources state target premises bounds witness terms B C L N D (3 * (B + 1) * D) := by
+  obtain ⟨budget, capacity⟩ := budget
+  refine ⟨?_, capacity⟩
   cases witness with
   | Implication proof =>
     exact ⟨support, direct_resources_from_syntax state target premises terms S D M B C L
@@ -310,6 +338,37 @@ theorem certificate_resources_from_syntax (state : Slice Std.Usize)
     exact ⟨comparison_resources_from_syntax state target premises bounds
       (alloc.vec.Vec.deref comparisons) (alloc.vec.Vec.deref logarithms) terms S D M B C L N
       source support budget.1, budget.2⟩
+  | LogRatios ratios comparisons logarithms proof =>
+    obtain ⟨K, budget, hproof⟩ := budget
+    have hcount : target.logarithms.val.length + (alloc.vec.Vec.deref ratios).val.length ≤
+        M + (alloc.vec.Vec.deref ratios).val.length := by have := source.logarithm_length; omega
+    have hcoefficient := Nat.mul_le_mul_right (N + 1) hcount
+    simp only [Nat.add_mul] at hcoefficient
+    have normalization : RatioSourceResources state target premises bounds (alloc.vec.Vec.deref ratios)
+        B C N D := by
+      refine ⟨support, source.scalar_wf, ?_, ?_, ?_, budget.ratio_witnesses,
+        lt_of_le_of_lt hcount budget.total_length, budget.floor_form, budget.floor_remainder,
+        budget.product_form, budget.product_remainder, ?_⟩
+      · intro term hterm
+        exact (source.logarithms term hterm).1.2
+      · intro term hterm
+        exact (source.logarithms term hterm).2.2
+      · intro term hterm
+        have h := source.logarithms term hterm
+        exact ⟨h.1.1, le_trans h.2.1 budget.coefficient_size⟩
+      · have harithmetic := budget.coefficient_arithmetic
+        simp only [Nat.add_mul] at harithmetic
+        unfold comparisonCoefficientCap
+        omega
+    refine ⟨normalization, hproof, S, 3 * (B + 1) * S,
+      M + (alloc.vec.Vec.deref ratios).val.length, K, ?_, ?_, hcount, ?_, budget.followup⟩
+    · exact le_trans (form_cap_from_syntax target.scalar) source.scalar_cost
+    · exact le_trans (remainder_cost_from_syntax target.scalar B)
+        (Nat.mul_le_mul_left (3 * (B + 1)) source.scalar_cost)
+    · have hsize := budget.normalized_size
+      simp only [Nat.add_mul] at hsize
+      unfold normalizedCoefficientCap comparisonCoefficientCap
+      omega
 
 theorem group_support (state : Slice Std.Usize) (group : policy_invariant.InvariantClaimGroup)
     (proofs : Slice policy_invariant.ImplicationProof) (B C : Nat)
@@ -489,6 +548,8 @@ structure OriginalEventStorage (program : policy_invariant.InvariantProgram)
   elapsed_remainder :
     3 * (B + 1) * expressionCost 0 (program.events.val[index.val]'hi).transition.elapsed ≤ C
   elapsed_proof : ImplicationProofResources B witness.elapsed_nonnegative
+  elapsed_capacity : ImplicationCapacity program.state.val.length
+    (eventPremiseCount program invariant (program.events.val[index.val]'hi)) B C witness.elapsed_nonnegative
   residual_budget : CertificateBudget program.state.val.length
     (eventPremiseCount program invariant (program.events.val[index.val]'hi)) witness.residual parameters.log_terms
     (eventScalarCost (program.events.val[index.val]'hi) parameters moments witness K)
@@ -547,7 +608,7 @@ theorem original_event_construction_storage (program : policy_invariant.Invarian
     exact ⟨B, C, group_support (alloc.vec.Vec.deref program.state) group
       (alloc.vec.Vec.deref invariant.proofs) B C hg.1, hc.2.1,
       le_trans hr.2 (le_trans (remainder_cost_from_syntax event.transition.elapsed B) source.elapsed_remainder),
-      source.elapsed_proof⟩
+      source.elapsed_proof, by simpa only [alloc.vec.Vec.deref, Slice.from_val, hg.2] using source.elapsed_capacity⟩
 
 /-- The actual boundary checker needs only the original source and witness representation
 premises. Its initial lower and continuing upper conclusions are earned by execution. -/

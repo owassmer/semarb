@@ -34,7 +34,7 @@ structure MapEventBudget (program : policy_invariant.InvariantProgram)
   normalized_coefficients : D ≤ B
   normalized_remainders : 3 * (B + 1) * D ≤ C
   group : GroupBudget (mapLayout program.state.val schema accesses.val).length mapPredicates.val.length
-    (mapPremiseBound program witness source accesses.val mapPredicates.val) program.bounds.val.length proofs.val.length B C
+    (mapPremiseBound program witness source accesses.val mapPredicates.val) program.bounds.val.length proofs.val.length B C proofs.val
 
 theorem event_target_rows_storage (state : List Std.Usize) (program : policy_invariant.InvariantProgram)
     (source : policy_invariant.InvariantEvent) (hwf : TransitionWF source.transition)

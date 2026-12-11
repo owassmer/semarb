@@ -13,8 +13,8 @@ use crate::fee_expression::multiply_expression;
 use crate::num::Q;
 use crate::opt::Opt;
 use crate::policy_invariant::{
-    InvariantProgram, event_update, expression_in_dimension, implication_residual,
-    state_expression, state_indices_valid,
+    event_update, expression_in_dimension, implication_residual, state_expression,
+    state_indices_valid, InvariantProgram,
 };
 use crate::policy_operator::{constant_expression, substitute_expression, subtract_expression};
 use crate::policy_residual::{LogTerm, PolicyResidual};

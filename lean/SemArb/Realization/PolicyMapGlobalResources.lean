@@ -34,7 +34,8 @@ def jointPremiseBound (program : policy_invariant.InvariantProgram)
 
 structure JointSupportBudget (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)
-    (native : policy_map_program.MapEvent) (B C D L S T P N F : Nat) : Prop where
+    (native : policy_map_program.MapEvent) (B C D L S T P N F : Nat)
+    (proofs : List policy_invariant.ImplicationProof) : Prop where
   map_length : maps.maps.val.length < Usize.max
   access_shape : native.accesses.val.length = maps.maps.val.length
   predicate_shape : witness.predicates.val.length = maps.maps.val.length
@@ -45,14 +46,14 @@ structure JointSupportBudget (program : policy_invariant.InvariantProgram)
     lookupCount (accessesAt native index).val (predicatesAt witness index).val ≤ L
   normalized_coefficients : D ≤ B
   normalized_remainders : 3 * (B + 1) * D ≤ C
-  group : GroupBudget S T (P + maps.maps.val.length * L) N F B C
+  group : GroupBudget S T (P + maps.maps.val.length * L) N F B C proofs
 
 theorem append_support_source_resources_spec (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)
     (event : Std.Usize) (hevent : event.val < maps.events.val.length) («omit» : opt.Opt Std.Usize)
     (group : policy_map.MapClaimGroup) (proofs : Slice policy_invariant.ImplicationProof)
     (B C D L S T P N F : Nat)
-    (source : JointSupportBudget program maps witness (maps.events.val[event.val]'hevent) B C D L S T P N F)
+    (source : JointSupportBudget program maps witness (maps.events.val[event.val]'hevent) B C D L S T P N F proofs.val)
     (original : GroupResources group.state.deref group.claims proofs B C)
     (hs : group.state.val.length ≤ S) (ht : group.claims.targets.val.length ≤ T)
     (hp : group.claims.premises.val.length ≤ P) (hn : group.claims.bounds.val.length ≤ N)
@@ -74,7 +75,7 @@ structure GlobalEventBudget (program : policy_invariant.InvariantProgram)
   maintenance : ∀ cash ∈ source.cash.val, InputsWF cash.required.deref.val
   support : JointSupportBudget program maps witness native B C D L program.state.val.length
     (globalTargetBound witness.global source) (eventPremiseCount program witness.global source)
-    program.bounds.val.length witness.global.proofs.val.length
+    program.bounds.val.length witness.global.proofs.val.length witness.global.proofs.val
 
 theorem map_global_event_resources_spec (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)

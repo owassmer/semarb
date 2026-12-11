@@ -8,9 +8,9 @@ use exact::liquidity::{ResourceCapacity, RouteCapacity, RouteUse};
 use exact::num::Q;
 use exact::opt::Opt;
 use exact::policy_interval::ScalarInterval;
-use exact::policy_invariant::{InvariantProgram, StateConstraint};
+use exact::policy_invariant::{ImplicationProof, InvariantProgram, StateConstraint};
 use exact::policy_map::MapCell;
-use exact::policy_map_program::MapProgram;
+use exact::policy_map_program::{MapInvariantWitness, MapProgram};
 use exact::policy_operator::{add_expression, constant_expression, subtract_expression};
 use exact::schema::Side;
 use reading::continuation::PostingLaw;
@@ -43,6 +43,20 @@ fn equality(event: &mut EventBuilder, left: Expr, right: Expr) {
     let difference = subtract_expression(&left, &right);
     event.constraints.push(difference.clone());
     event.constraints.push(negate(difference));
+}
+fn at_key(key: Expr, selected: &Q, expression: Expr) -> Expr {
+    let selected = constant_expression(selected);
+    Expr::IfLe {
+        a: Box::new(key.clone()),
+        b: Box::new(selected.clone()),
+        when_le: Box::new(Expr::IfLe {
+            a: Box::new(selected),
+            b: Box::new(key),
+            when_le: Box::new(expression),
+            otherwise: Box::new(constant(0)),
+        }),
+        otherwise: Box::new(constant(0)),
+    }
 }
 fn expression(
     index: usize,
@@ -100,13 +114,269 @@ fn law<'a>(
     Ok((selected.index, selected.law))
 }
 
+/// A lifecycle law is selected for its original future occurrence. Its scope is not a
+/// statement that the same lifecycle condition holds at the current information cut.
+#[derive(Clone)]
+struct LifecyclePostingLaw {
+    index: usize,
+    scope: view::TermScope,
+    future: Vec<view::TermCondition>,
+}
+
+struct LifecycleTransition {
+    occurrence: u64,
+    law: usize,
+    scope: view::TermScope,
+}
+
+impl LifecyclePostingLaw {
+    fn identity(&self) -> Value {
+        json!({"law":self.index,
+            "scope":{"role":self.scope.role.map(|role|format!("{role:?}")),
+                "when":self.scope.when.iter().map(|condition|json!({
+                    "term":condition.term,"in":condition.values})).collect::<Vec<_>>()},
+            "future_conditions":self.future.iter().map(|condition|json!({
+                "term":condition.term,"in":condition.values})).collect::<Vec<_>>()})
+    }
+
+    fn bind(
+        &self,
+        original: &NativeContinuation,
+        program: &mut SourceProgram,
+        event: &mut EventBuilder,
+        transition: &LifecycleTransition,
+    ) -> Result<(), String> {
+        let declaration = original
+            .source
+            .laws
+            .get(self.index)
+            .ok_or("lifecycle event law is outside its original source table")?;
+        if transition.occurrence != event.occurrence
+            || transition.law != self.index
+            || transition.scope != self.scope
+            || declaration.declaration.scope != self.scope
+            || declaration.formula.posting_kind != "closed_position_quantity"
+            || declaration.sources.is_err()
+            || !event.source_conditions.contains(&self.index)
+        {
+            return Err(
+                "lifecycle law does not bind this original event and declaration scope".to_owned(),
+            );
+        }
+        let expected = self
+            .scope
+            .when
+            .iter()
+            .filter(|condition| condition.term == "native_instrument_state")
+            .cloned()
+            .collect::<Vec<_>>();
+        if expected != self.future
+            || self
+                .future
+                .iter()
+                .any(|condition| condition.values.is_empty())
+        {
+            return Err(
+                "lifecycle event changed the original future applicability conditions".to_owned(),
+            );
+        }
+        let mut guards = Vec::new();
+        for condition in &self.future {
+            // The ordinal is an event input, never current controller information. Each
+            // original admitted symbol has its own retained code; all other symbols map
+            // to zero and cannot satisfy this occurrence's positive membership guard.
+            let coordinate = program.coordinate(
+                json!({"kind":"native_lifecycle_event_value",
+                "event":event.occurrence,"law":self.index,"term":condition.term,
+                "symbols":condition.values.iter().enumerate().map(|(index,value)|json!({
+                    "value":value,"ordinal":index+1})).collect::<Vec<_>>(),
+                "other_ordinal":0}),
+                Opt::None,
+            );
+            let first = event.constraints.len();
+            event
+                .constraints
+                .push(subtract_expression(&input(coordinate), &constant(1)));
+            event.constraints.push(subtract_expression(
+                &constant(
+                    u64::try_from(condition.values.len())
+                        .map_err(|_| "lifecycle scope exceeds source range")?,
+                ),
+                &input(coordinate),
+            ));
+            equality(
+                event,
+                input(coordinate),
+                Expr::Round {
+                    mode: exact::amount::Rounding::Down,
+                    quantum: exact::num::PosQ::one(),
+                    a: Box::new(input(coordinate)),
+                },
+            );
+            guards.push(json!({"coordinate":coordinate,"conditions":(first..event.constraints.len()).collect::<Vec<_>>()}));
+        }
+        event.meaning["lifecycle_transition"] = json!({"source":self.identity(),"guards":guards});
+        Ok(())
+    }
+
+    fn resolution_event(
+        &self,
+        original: &NativeContinuation,
+        program: &mut SourceProgram,
+        map: usize,
+        elapsed: Expr,
+        conditions: Vec<usize>,
+    ) -> Result<EventBuilder, String> {
+        let mut event = program.event(
+            json!({"kind":"native_position_resolution","map":map}),
+            elapsed,
+            conditions,
+        );
+        let transition = LifecycleTransition {
+            occurrence: event.occurrence,
+            law: self.index,
+            scope: self.scope.clone(),
+        };
+        self.bind(original, program, &mut event, &transition)?;
+        Ok(event)
+    }
+}
+
+fn lifecycle_law(
+    view: &View,
+    source: &NativeContinuation,
+    account: &str,
+    claim_key: &ClaimKey,
+    parameter_sources: &mut Vec<exact::schema::SourceVersion>,
+) -> Result<LifecyclePostingLaw, String> {
+    let claim = source
+        .source
+        .claims
+        .get(claim_key)
+        .ok_or("lifecycle law claim is absent from its original continuation")?;
+    let (context, sources) = view
+        .venue_term_context_query(
+            &claim_key.0,
+            Some(account),
+            &claim.listing,
+            source.term_query.query(),
+            &[],
+        )
+        .map_err(|reason| format!("{}: closed_position_quantity: {reason}", claim_key.0))?;
+    for version in sources {
+        if !parameter_sources.contains(&version) {
+            parameter_sources.push(version);
+        }
+    }
+    let mut future_values = BTreeSet::new();
+    for candidate in &source.source.laws {
+        if candidate.declaration.origin != claim_key.0
+            || candidate.formula.posting_kind != "closed_position_quantity"
+            || candidate.declaration.scope.role.is_some()
+            || !view::terms::is_term_active_at(
+                &candidate.declaration,
+                source.term_query.query().at(),
+            )
+        {
+            continue;
+        }
+        for condition in &candidate.declaration.scope.when {
+            if condition.term == "native_instrument_state" {
+                future_values.extend(condition.values.iter().cloned());
+            }
+        }
+    }
+    let future_values = if future_values.is_empty() {
+        vec![None]
+    } else {
+        future_values.into_iter().map(Some).collect()
+    };
+    let mut selected = BTreeSet::new();
+    for value in future_values {
+        let mut event_context = context.clone();
+        if let Some(value) = value {
+            event_context.insert("native_instrument_state".to_owned(), value);
+        }
+        let candidate = view::terms::select_venue_term(
+            source.source.laws.iter().map(|law| &law.declaration),
+            &claim_key.0,
+            None,
+            &event_context,
+            source.term_query.query().at(),
+            |rule| match rule {
+                view::VenueTermRule::PostingFormula(formula)
+                    if formula.posting_kind == "closed_position_quantity" =>
+                {
+                    Some(formula)
+                }
+                view::VenueTermRule::PostingFormula(_)
+                | view::VenueTermRule::FeeFormula(_)
+                | view::VenueTermRule::OrderFeeFold(_)
+                | view::VenueTermRule::Rebate(_)
+                | view::VenueTermRule::BalancePrecision { .. }
+                | view::VenueTermRule::LeastFill { .. }
+                | view::VenueTermRule::PriceTick { .. }
+                | view::VenueTermRule::ContractSpec(_)
+                | view::VenueTermRule::OrderEndpoints(_)
+                | view::VenueTermRule::RateQuota(_)
+                | view::VenueTermRule::SharedBookMirror(_)
+                | view::VenueTermRule::CashHistoryStreams(_)
+                | view::VenueTermRule::FeedManifest(_) => None,
+            },
+        )
+        .map_err(|reason| {
+            format!(
+                "{}: event-bound closed_position_quantity: {reason}",
+                claim_key.0
+            )
+        })?;
+        if let Some((declaration, _)) = candidate {
+            let index = source
+                .source
+                .laws
+                .iter()
+                .position(|law| std::ptr::eq(&law.declaration, declaration))
+                .ok_or("lifecycle law left its original immutable source table")?;
+            selected.insert(index);
+        }
+    }
+    if selected.len() != 1 {
+        return Err(format!(
+            "{}: source resolution requires exactly one complete lifecycle law, found {}",
+            claim_key.0,
+            selected.len()
+        ));
+    }
+    let index = *selected.first().expect("one original lifecycle law");
+    let original = &source.source.laws[index];
+    if original.sources.is_err() {
+        return Err(format!(
+            "{}: original lifecycle source passages are not established",
+            original.declaration.id
+        ));
+    }
+    let future = original
+        .declaration
+        .scope
+        .when
+        .iter()
+        .filter(|condition| condition.term == "native_instrument_state")
+        .cloned()
+        .collect();
+    Ok(LifecyclePostingLaw {
+        index,
+        scope: original.declaration.scope.clone(),
+        future,
+    })
+}
+
 struct PositionFamily {
     account: usize,
     pool: u64,
     value_law: usize,
     cash_law: usize,
     quantity_law: usize,
-    closure_law: Option<usize>,
+    closure_law: Option<LifecyclePostingLaw>,
     full_payout: Q,
     price_bounds: Opt<ScalarInterval>,
     map: usize,
@@ -127,7 +397,54 @@ struct OrderFamily {
     catalog: usize,
     working: usize,
     cash: Vec<usize>,
+    control_routes: Vec<NativeControlRoute>,
+    commitment: usize,
 }
+
+#[derive(Clone)]
+pub(super) struct NativeControlRoute {
+    pub route_key: u64,
+    pub native_order_id: String,
+    pub level_index: usize,
+    pub pool_id: u64,
+    pub capacity: Q,
+    pub price: Q,
+}
+
+pub(super) struct NativeControlFamily {
+    pub family: usize,
+    pub route_coordinate: usize,
+    pub quantity_coordinate: usize,
+    pub reserve_coordinate: usize,
+    pub cash_coordinates: Vec<usize>,
+    pub routes: Vec<NativeControlRoute>,
+}
+
+pub(super) struct NativeControlChoice {
+    pub family: usize,
+    pub route_key: u64,
+    pub native_order_id: String,
+    pub level_index: usize,
+    pub quantity: Q,
+    pub proposed_reserve: Q,
+}
+
+struct ControlGuard {
+    event: usize,
+    guards: Vec<usize>,
+}
+
+pub(super) struct NativeControlProof {
+    pub event: usize,
+    pub conditions: Vec<usize>,
+    pub proofs: Vec<ImplicationProof>,
+}
+
+type FundedCandidate = (
+    Vec<proposer::invariant::PoolSolvency>,
+    Vec<StateConstraint>,
+    Vec<Vec<Expr>>,
+);
 
 pub(super) struct NativeOperator {
     pub source: SourceProgram,
@@ -137,6 +454,8 @@ pub(super) struct NativeOperator {
     pub position_states: BTreeMap<(usize, usize), usize>,
     positions: Vec<PositionFamily>,
     orders: Vec<OrderFamily>,
+    control_families: Vec<NativeControlFamily>,
+    control_guards: Vec<ControlGuard>,
     pub retained_controls: usize,
     pub interpreted_controls: usize,
     pub source_faults: Vec<String>,
@@ -164,6 +483,8 @@ impl NativeOperator {
             position_states: BTreeMap::new(),
             positions: Vec::new(),
             orders: Vec::new(),
+            control_families: Vec::new(),
+            control_guards: Vec::new(),
             retained_controls: continuation.controls.len(),
             interpreted_controls: 0,
             source_faults: Vec::new(),
@@ -451,16 +772,14 @@ impl NativeOperator {
                 .iter()
                 .any(|name| name == "after_quantity")
             {
-                match law(
+                match lifecycle_law(
                     view,
                     source,
-                    Some(&account.account),
+                    &account.account,
                     &key,
-                    "closed_position_quantity",
-                    &[],
                     &mut self.parameter_sources,
                 ) {
-                    Ok((index, _)) => Some(index),
+                    Ok(binding) => Some(binding),
                     Err(reason) => {
                         self.source_faults.push(reason);
                         continue;
@@ -475,7 +794,7 @@ impl NativeOperator {
                 value_index,
                 cash_index,
                 quantity_index,
-                closure_law,
+                closure_law.as_ref().map(LifecyclePostingLaw::identity),
                 qs(&claim.full_payout)
             ])
             .to_string();
@@ -702,6 +1021,8 @@ impl NativeOperator {
                         qs(&quantum.to_q())
                     ])),
                 qs(&order.terms.full_payout),
+                qs(&order.terms.least_fill.to_q()),
+                qs(&order.terms.price_tick.to_q()),
                 super::side_string(order.side),
                 cash
             ])
@@ -726,11 +1047,13 @@ impl NativeOperator {
                     catalog: 0,
                     working: 0,
                     cash,
+                    control_routes: Vec::new(),
+                    commitment: 0,
                 });
                 index
             };
             self.orders[family].source_orders.push(order.id.clone());
-            for level in &order.levels {
+            for (level_index, level) in order.levels.iter().enumerate() {
                 let Some(route) = routes.get(&level.route_id) else {
                     self.source_faults.push(format!(
                         "{}: original native route {} is absent",
@@ -743,14 +1066,27 @@ impl NativeOperator {
                     values: vec![
                         constant_expression(&Q::from_u64(route.resource_id)),
                         constant_expression(&Q::from_u64(claim)),
-                        constant_expression(&level.price),
+                        constant_expression(&match order.side {
+                            Side::Buy => exact::amount::Rounding::Up
+                                .apply(&order.terms.price_tick, &level.price),
+                            Side::Sell => exact::amount::Rounding::Down
+                                .apply(&order.terms.price_tick, &level.price),
+                        }),
                         constant_expression(&route.units),
                         constant_expression(&route.capacity),
                         constant(1),
                     ],
                 });
                 self.orders[family].bindings.push(json!({"route":level.route_id,"resource":route.resource_id,
-                    "claim":claim,"order":order.id,"context":order.context,"source":order.provenance.to_json()}));
+                    "claim":claim,"order":order.id,"context":order.context,"displayed_price":qs(&level.price),"source":order.provenance.to_json()}));
+                self.orders[family].control_routes.push(NativeControlRoute {
+                    route_key: level.route_id,
+                    native_order_id: order.id.clone(),
+                    level_index,
+                    pool_id: order.pool_id,
+                    capacity: level.capacity.clone(),
+                    price: level.price.clone(),
+                });
                 interpreted.insert(level.route_id);
             }
         }
@@ -847,10 +1183,12 @@ impl NativeOperator {
                 }
             }
         }
+        let original_commitments_known =
+            original_orders.values().all(|(_, discharged)| *discharged);
         let mut initial = Vec::new();
         for (index, ((owner, _), (terminal, discharged))) in original_orders.into_iter().enumerate()
         {
-            let mut values = vec![constant(0); 12];
+            let mut values = vec![constant(0); 13];
             values[0] = constant(if discharged {
                 3
             } else if terminal {
@@ -902,9 +1240,10 @@ impl NativeOperator {
                 "executed_quantity",
                 "ticket_paid",
                 "initial_quantity",
+                "remaining_debit_commitment",
             ],
             initial,
-            vec![Q::zero(); 12],
+            vec![Q::zero(); 13],
             evidence,
         );
         for index in 0..self.orders.len() {
@@ -924,6 +1263,30 @@ impl NativeOperator {
                 &["resource","claim","native_price","resource_units","route_capacity","available"],cells,vec![Q::zero();6],identities);
             family.catalog = catalog;
             family.working = working;
+            let commitment = self.source.state(
+                json!({"kind":"remaining_order_debit_commitments","family":index,
+                    "cash_coordinates":family.cash}),
+                if original_commitments_known {
+                    Opt::Some { value: Q::zero() }
+                } else {
+                    Opt::None
+                },
+            );
+            let schema = &self.source.maps[working].declaration.schema;
+            let family_key = constant(u64::try_from(index).expect("native family fits u64"));
+            let contribution = Expr::IfLe {
+                a: Box::new(input(schema.values[2])),
+                b: Box::new(family_key.clone()),
+                when_le: Box::new(Expr::IfLe {
+                    a: Box::new(family_key),
+                    b: Box::new(input(schema.values[2])),
+                    when_le: Box::new(input(schema.values[12])),
+                    otherwise: Box::new(constant(0)),
+                }),
+                otherwise: Box::new(constant(0)),
+            };
+            self.source.aggregate(working, commitment, contribution);
+            family.commitment = commitment;
         }
     }
 
@@ -1063,17 +1426,30 @@ impl NativeOperator {
         self.source.finish(revalue);
 
         let mut conditions = vec![cash_index, quantity_index];
-        conditions.extend(family.closure_law);
-        let after = if let Some(index) = family.closure_law {
-            expression(index, &source.source.laws[index], &BTreeMap::new())?
+        conditions.extend(family.closure_law.as_ref().map(|binding| binding.index));
+        let after = if let Some(binding) = &family.closure_law {
+            expression(
+                binding.index,
+                &source.source.laws[binding.index],
+                &BTreeMap::new(),
+            )?
         } else {
             constant(0)
         };
-        let mut settlement = self.source.event(
-            json!({"kind":"native_position_resolution","map":map}),
-            input(self.elapsed),
-            conditions,
-        );
+        let mut settlement = match &family.closure_law {
+            Some(binding) => binding.resolution_event(
+                source,
+                &mut self.source,
+                map,
+                input(self.elapsed),
+                conditions,
+            )?,
+            None => self.source.event(
+                json!({"kind":"native_position_resolution","map":map}),
+                input(self.elapsed),
+                conditions,
+            ),
+        };
         let access = self.source.lookup(&mut settlement, map, vec![input(key)]);
         let quantity = settlement.value(map, access, 0);
         let basis = settlement.value(map, access, 1);
@@ -1146,6 +1522,7 @@ impl NativeOperator {
         let position_index = family.position;
         let position = self.positions[position_index].map;
         let aggregate = self.positions[position_index].aggregate;
+        let commitment = family.commitment;
         let full_payout = family.exemplar.terms.full_payout.clone();
         let route = self.source.coordinate(
             json!({"kind":"selected_native_route","family":index}),
@@ -1155,8 +1532,22 @@ impl NativeOperator {
             json!({"kind":"requested_native_quantity","family":index}),
             Opt::None,
         );
-        self.source.controls.extend([route, request]);
-        self.source.control_obligations.push(input(request));
+        let reserve = self.source.coordinate(
+            json!({"kind":"proposed_order_debit_commitment","family":index}),
+            Opt::None,
+        );
+        self.source.controls.extend([route, request, reserve]);
+        self.source
+            .control_obligations
+            .extend([input(request), input(reserve)]);
+        self.control_families.push(NativeControlFamily {
+            family: index,
+            route_coordinate: route,
+            quantity_coordinate: request,
+            reserve_coordinate: reserve,
+            cash_coordinates: family.cash.clone(),
+            routes: family.control_routes.clone(),
+        });
         let mut submit = self.source.event(
             json!({"kind":"native_order_submission","family":index}),
             input(self.elapsed),
@@ -1178,13 +1569,33 @@ impl NativeOperator {
             when_le: Box::new(constant(0)),
             otherwise: Box::new(constant(1)),
         };
+        let guard_start = submit.constraints.len();
         submit.constraints.push(input(request));
+        submit.constraints.push(input(reserve));
         submit
             .constraints
             .push(subtract_expression(&capacity, &input(request)));
         submit
             .constraints
             .push(subtract_expression(&available, &activates));
+        let quantized = Expr::Round {
+            mode: exact::amount::Rounding::Down,
+            quantum: family.exemplar.terms.least_fill.clone(),
+            a: Box::new(input(request)),
+        };
+        equality(&mut submit, input(request), quantized);
+        equality(
+            &mut submit,
+            times(
+                input(reserve),
+                subtract_expression(&constant(1), &activates),
+            ),
+            constant(0),
+        );
+        self.control_guards.push(ControlGuard {
+            event: self.source.events.len(),
+            guards: (guard_start..submit.constraints.len()).collect(),
+        });
         for (part, next) in [
             (0, activates.clone()),
             (
@@ -1200,6 +1611,7 @@ impl NativeOperator {
             (9, constant(0)),
             (10, constant(0)),
             (11, input(request)),
+            (12, input(reserve)),
         ] {
             let before = submit.value(working, order_access, part);
             submit.increment(
@@ -1210,6 +1622,7 @@ impl NativeOperator {
             );
         }
         submit.increment_global(next_order, activates);
+        submit.increment_global(commitment, input(reserve));
         self.source.finish(submit);
 
         let order_key = self.source.coordinate(
@@ -1269,6 +1682,15 @@ impl NativeOperator {
         let remaining = fill.value(working, order_access, 4);
         let quantity = times(remaining.clone(), input(fraction));
         fill.constraints.push(remaining);
+        equality(
+            &mut fill,
+            quantity.clone(),
+            Expr::Round {
+                mode: exact::amount::Rounding::Down,
+                quantum: family.exemplar.terms.least_fill.clone(),
+                a: Box::new(quantity.clone()),
+            },
+        );
         let limit = fill.value(working, order_access, 5);
         fill.constraints.push(match family.exemplar.side {
             Side::Buy => subtract_expression(&limit, &input(price)),
@@ -1379,6 +1801,10 @@ impl NativeOperator {
                 outlay_price: outlay,
             },
         )?;
+        let commitment_delta =
+            subtract_expression(&add_expression(&principal, &paired_collateral), &fee);
+        fill.increment(working, order_access, 12, commitment_delta.clone());
+        fill.increment_global(commitment, commitment_delta);
         for coordinate in self.orders[index].cash.clone() {
             // Offsetting collateral and principal belong to this same native execution.
             fill.increment_global(coordinate, add_expression(&principal, &paired_collateral));
@@ -1404,6 +1830,33 @@ impl NativeOperator {
             constant(u64::try_from(index).expect("source family fits u64")),
         );
         let remaining = terminal.value(working, access, 4);
+        let pending_fee = match &self.orders[index].exemplar.terms.taker_fee {
+            FeeSchedule::FlatTicket { fee } => Expr::IfLe {
+                a: Box::new(terminal.value(working, access, 9)),
+                b: Box::new(constant(0)),
+                when_le: Box::new(constant(0)),
+                otherwise: Box::new(Expr::Greatest {
+                    a: Box::new(constant(0)),
+                    b: Box::new(subtract_expression(
+                        &constant_expression(fee),
+                        &terminal.value(working, access, 10),
+                    )),
+                }),
+            },
+            FeeSchedule::Zero
+            | FeeSchedule::PerContract { .. }
+            | FeeSchedule::Notional { .. }
+            | FeeSchedule::Quadratic { .. }
+            | FeeSchedule::QuadraticCumulative { .. }
+            | FeeSchedule::QuadraticAccumulator { .. }
+            | FeeSchedule::MinTicketPerContract { .. }
+            | FeeSchedule::MinTicketNotional { .. }
+            | FeeSchedule::TieredNotional { .. }
+            | FeeSchedule::CarryFinancing { .. } => constant(0),
+        };
+        let release = subtract_expression(&pending_fee, &terminal.value(working, access, 12));
+        terminal.increment(working, access, 12, release.clone());
+        terminal.increment_global(commitment, release);
         terminal.increment(working, access, 4, negate(remaining));
         terminal.increment(
             working,
@@ -1581,6 +2034,8 @@ impl NativeOperator {
             10,
             subtract_expression(&value.next_paid, &paid),
         );
+        event.increment(working, access, 12, negate(value.fee.charge.clone()));
+        event.increment_global(family.commitment, negate(value.fee.charge.clone()));
         for coordinate in family.cash.clone() {
             event.increment_global(coordinate, negate(value.fee.charge.clone()));
             event.require_cash(coordinate, self.maintenance[&coordinate].clone());
@@ -1715,58 +2170,317 @@ impl NativeOperator {
             .copied()
     }
 
-    pub fn candidate_map_predicates(
+    pub fn control_families(&self) -> &[NativeControlFamily] {
+        &self.control_families
+    }
+
+    /// The vector is an evaluation frame, not a completion of missing observations.
+    /// Every expression is checked against `observed_coordinates` before it may read it.
+    pub fn current_observations(&self) -> Result<Vec<Q>, String> {
+        if self.source.state.len() != self.source.observations.len() {
+            return Err("native observation/state dimensions differ".to_owned());
+        }
+        let mut values = vec![Q::zero(); self.source.dimension];
+        for (&coordinate, observation) in self.source.state.iter().zip(&self.source.observations) {
+            if coordinate >= values.len() {
+                return Err("native observation lies outside its source environment".to_owned());
+            }
+            if let Opt::Some { value } = observation {
+                values[coordinate] = value.clone();
+            }
+        }
+        Ok(values)
+    }
+
+    fn observed_coordinates(&self) -> Vec<usize> {
+        self.source
+            .state
+            .iter()
+            .zip(&self.source.observations)
+            .filter_map(|(&coordinate, value)| {
+                matches!(value, Opt::Some { .. }).then_some(coordinate)
+            })
+            .collect()
+    }
+
+    pub fn evaluate_feedback(
+        &self,
+        controls: &[(usize, Expr)],
+    ) -> Result<Vec<NativeControlChoice>, String> {
+        struct Observations<'a>(&'a [Q]);
+        impl exact::amount::Inputs<usize> for Observations<'_> {
+            fn value(&self, coordinate: &usize) -> Q {
+                self.0[*coordinate].clone()
+            }
+        }
+        let current = self.current_observations()?;
+        let observed = self.observed_coordinates();
+        let expected = self
+            .source
+            .controls
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut evaluated = BTreeMap::new();
+        for (coordinate, expression) in controls {
+            if !expected.contains(coordinate)
+                || evaluated.contains_key(coordinate)
+                || !exact::policy_invariant::state_expression(expression, &observed)
+            {
+                return Err(
+                    "native feedback must bind each control once from actual observed coordinates"
+                        .to_owned(),
+                );
+            }
+            evaluated.insert(*coordinate, expression.eval(&Observations(&current)));
+        }
+        if evaluated.len() != expected.len() {
+            return Err("native feedback omits an original control".to_owned());
+        }
+        let mut choices = Vec::new();
+        for family in &self.control_families {
+            let quantity = &evaluated[&family.quantity_coordinate];
+            let reserve = &evaluated[&family.reserve_coordinate];
+            if quantity.is_negative() || reserve.is_negative() {
+                return Err("native quantity and debit commitment must be nonnegative".to_owned());
+            }
+            if quantity.is_zero() {
+                if !reserve.is_zero() {
+                    return Err(
+                        "an idle control cannot create an unbound cash commitment".to_owned()
+                    );
+                }
+                continue;
+            }
+            let key = &evaluated[&family.route_coordinate];
+            let mut routes = family
+                .routes
+                .iter()
+                .filter(|route| *key == Q::from_u64(route.route_key));
+            let route = routes
+                .next()
+                .ok_or("native feedback route has no original current binding")?;
+            if routes.next().is_some() {
+                return Err("native feedback route binding is not unique".to_owned());
+            }
+            choices.push(NativeControlChoice {
+                family: family.family,
+                route_key: route.route_key,
+                native_order_id: route.native_order_id.clone(),
+                level_index: route.level_index,
+                quantity: quantity.clone(),
+                proposed_reserve: reserve.clone(),
+            });
+        }
+        Ok(choices)
+    }
+
+    pub fn funded_invariant_candidate(
         &self,
         program: &InvariantProgram,
         maps: &MapProgram,
-    ) -> Vec<Vec<Expr>> {
-        let ranges = proposer::policy_map::initial_value_bounds(program, maps);
+        controls: &[(usize, Expr)],
+    ) -> Result<FundedCandidate, String> {
+        // The current evaluation binds the proposed actions to original observations. It
+        // does not replace the separate all-state control-admissibility proof.
+        self.evaluate_feedback(controls)?;
+        let mut pools = Vec::new();
+        for coordinate in self.cash_coordinates_iter() {
+            let reserved = self
+                .orders
+                .iter()
+                .filter(|family| family.cash.contains(&coordinate))
+                .fold(constant(0), |sum, family| {
+                    add_expression(&sum, &input(family.commitment))
+                });
+            pools.push(proposer::invariant::PoolSolvency {
+                cash_coordinate: coordinate,
+                maintenance: self.maintenance[&coordinate].clone(),
+                reserved,
+            });
+        }
+        let mut replacements = (0..self.source.dimension).map(input).collect::<Vec<_>>();
+        for (coordinate, expression) in controls {
+            replacements[*coordinate] = expression.clone();
+        }
+        let mut obligations = Vec::new();
+        for expression in &self.source.control_obligations {
+            let Opt::Some { value } =
+                exact::policy_operator::substitute_expression(expression, &replacements)
+            else {
+                return Err("native control obligation has an unbound coordinate".to_owned());
+            };
+            obligations.push(exact::policy_state::state_form(&program.state, &value));
+        }
         let mut predicates = vec![Vec::new(); maps.maps.len()];
         predicates[self.resource_map].push(input(maps.maps[self.resource_map].schema.values[0]));
         for family in &self.positions {
-            let schema = &maps.maps[family.map].schema;
-            for part in [0, 1] {
-                if let Opt::Some { value } = &ranges[family.map][part] {
-                    predicates[family.map].push(subtract_expression(
-                        &input(schema.values[part]),
-                        &constant_expression(&value.lower),
-                    ));
-                    predicates[family.map].push(subtract_expression(
-                        &constant_expression(&value.upper),
-                        &input(schema.values[part]),
-                    ));
-                }
-            }
-            predicates[family.map].push(input(schema.values[2]));
-            predicates[family.map].push(input(schema.values[3]));
+            let values = &maps.maps[family.map].schema.values;
+            // These are proof-search candidates. Signed quantity and unpaid cash are never
+            // silently declared positive, and no quantity is capped at its opening value.
+            predicates[family.map].extend([
+                input(values[1]),
+                add_expression(&input(values[0]), &input(values[1])),
+                input(values[2]),
+                add_expression(&input(values[2]), &input(values[3])),
+            ]);
         }
-        for family in &self.orders {
+        for (index, family) in self.orders.iter().enumerate() {
             let catalog = &maps.maps[family.catalog].schema;
             for part in [3, 4, 5] {
                 predicates[family.catalog].push(input(catalog.values[part]));
             }
             predicates[family.catalog]
                 .push(subtract_expression(&constant(1), &input(catalog.values[5])));
-        }
-        if let Some(family) = self.orders.first() {
-            let schema = &maps.maps[family.working].schema;
-            predicates[family.working].push(input(schema.values[0]));
-            predicates[family.working]
-                .push(subtract_expression(&constant(3), &input(schema.values[0])));
-            for part in [4, 6, 7, 8, 9, 10] {
-                if let Opt::Some { value } = &ranges[family.working][part] {
-                    predicates[family.working].push(subtract_expression(
-                        &input(schema.values[part]),
-                        &constant_expression(&value.lower),
-                    ));
-                    predicates[family.working].push(subtract_expression(
-                        &constant_expression(&value.upper),
-                        &input(schema.values[part]),
-                    ));
+            let coordinate = self.control_families[index].route_coordinate;
+            if let Some((_, Expr::Const { value: selected })) =
+                controls.iter().find(|(part, _)| *part == coordinate)
+            {
+                if let Some(cell) = catalog
+                    .initial
+                    .iter()
+                    .find(|cell| cell.key.as_slice() == std::slice::from_ref(selected))
+                {
+                    for (part, original) in cell.values.iter().enumerate() {
+                        let difference =
+                            subtract_expression(&input(catalog.values[part]), original);
+                        for target in [difference.clone(), negate(difference)] {
+                            predicates[family.catalog].push(at_key(
+                                input(catalog.key[0]),
+                                selected,
+                                target,
+                            ));
+                        }
+                    }
                 }
             }
         }
-        predicates
+        if let Some(family) = self.orders.first() {
+            let working = &maps.maps[family.working];
+            let values = &working.schema.values;
+            predicates[family.working].extend([
+                input(values[0]),
+                subtract_expression(&constant(3), &input(values[0])),
+                input(values[4]),
+                input(values[9]),
+                input(values[11]),
+                input(values[12]),
+                subtract_expression(&input(values[11]), &input(values[4])),
+                subtract_expression(&input(values[11]), &input(values[9])),
+                Expr::IfLe {
+                    a: Box::new(input(values[0])),
+                    b: Box::new(constant(0)),
+                    when_le: Box::new(negate(input(values[12]))),
+                    otherwise: Box::new(constant(0)),
+                },
+            ]);
+            for aggregate in &working.aggregates {
+                predicates[family.working].push(aggregate.contribution.clone());
+                obligations.push(exact::policy_state::state_form(
+                    &program.state,
+                    &input(aggregate.coordinate),
+                ));
+            }
+        }
+        Ok((pools, obligations, predicates))
+    }
+
+    pub fn check_feedback_admissibility(
+        &self,
+        program: &InvariantProgram,
+        maps: &MapProgram,
+        invariant: &MapInvariantWitness,
+    ) -> Result<Vec<NativeControlProof>, String> {
+        let mut established = Vec::new();
+        for guard in &self.control_guards {
+            let Opt::Some { value: group } = exact::policy_map_program::map_control_claims(
+                program,
+                maps,
+                invariant,
+                guard.event,
+                &guard.guards,
+            ) else {
+                return Err(format!(
+                    "native submission {} has invalid source control conditions",
+                    guard.event
+                ));
+            };
+            let mut proofs = Vec::new();
+            for (index, target) in group.claims.targets.iter().enumerate() {
+                proofs.push(
+                    proposer::invariant::prove_constraint(
+                        &group.state,
+                        target,
+                        &group.claims.premises,
+                        &group.claims.bounds,
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "native submission {} control condition {}: {error}",
+                            guard.event, guard.guards[index]
+                        )
+                    })?,
+                );
+            }
+            proposer::qmath::verdict_to_result(
+                exact::policy_map_program::check_map_control_admissibility(
+                    program,
+                    maps,
+                    invariant,
+                    guard.event,
+                    &guard.guards,
+                    &proofs,
+                ),
+            )
+            .map_err(|error| {
+                format!(
+                    "native submission {} control certificate: {error}",
+                    guard.event
+                )
+            })?;
+            established.push(NativeControlProof {
+                event: guard.event,
+                conditions: guard.guards.clone(),
+                proofs,
+            });
+        }
+        Ok(established)
+    }
+
+    pub fn verify_feedback_admissibility(
+        &self,
+        program: &InvariantProgram,
+        maps: &MapProgram,
+        invariant: &MapInvariantWitness,
+        certificates: &[NativeControlProof],
+    ) -> Result<(), String> {
+        if certificates.len() != self.control_guards.len() {
+            return Err("native control certificate omits or adds source events".to_owned());
+        }
+        for (guard, certificate) in self.control_guards.iter().zip(certificates) {
+            if certificate.event != guard.event || certificate.conditions != guard.guards {
+                return Err(
+                    "native control certificate changed the original condition coverage".to_owned(),
+                );
+            }
+            proposer::qmath::verdict_to_result(
+                exact::policy_map_program::check_map_control_admissibility(
+                    program,
+                    maps,
+                    invariant,
+                    guard.event,
+                    &guard.guards,
+                    &certificate.proofs,
+                ),
+            )
+            .map_err(|error| {
+                format!(
+                    "native submission {} stored control certificate: {error}",
+                    guard.event
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub fn initial_wealth_interval(
@@ -1820,5 +2534,166 @@ impl NativeOperator {
         json!({"source_program":self.source.identity(),"retained_book_routes":self.retained_controls,
             "native_control_routes":self.interpreted_controls,"source_faults":self.source_faults,
             "parameter_sources":self.parameter_sources.iter().map(|source|json!({"source":name(source.source.id()),"digest":source.digest.bytes()})).collect::<Vec<_>>()})
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use exact::name::{Agreement, Scoped};
+    use tape::record::{Direction, Envelope, Record, Seq};
+
+    fn original_public_fold() -> intake::Fold {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let mut frames = intake::provenance::load_source_bundle(&sources)
+            .expect("original sources")
+            .frames
+            .into_iter()
+            .map(|frame| (frame.origin, frame.channel, frame.payload))
+            .collect::<Vec<_>>();
+        for (channel, bytes) in [
+            ("rest/events", include_bytes!("../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json").as_slice()),
+            ("rest/book", include_bytes!("../../../rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json").as_slice()),
+        ] {
+            let original: Value = serde_json::from_slice(bytes).expect("original public response");
+            frames.push(("polymarket-us".to_owned(),channel.to_owned(),
+                serde_json::to_vec(&original["payload"]).expect("native response")));
+        }
+        let mut fold = intake::Fold::new();
+        for (index, (origin, channel, payload)) in frames.into_iter().enumerate() {
+            let sequence = u64::try_from(index).expect("source record count");
+            let outcome = fold.take(&Envelope {
+                seq: Seq(sequence),
+                stamp: tape::clock::Stamp {
+                    wall_ns: 1_796_835_491_000_000_000 + sequence,
+                    monotonic_ns: sequence + 1,
+                },
+                record: Record::Frame {
+                    stream_id: sequence + 1,
+                    origin,
+                    channel,
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload,
+                },
+            });
+            assert!(outcome.decode_error.is_none());
+        }
+        fold.prepare_source_texts()
+            .expect("retained governing passages");
+        fold
+    }
+
+    struct Values(Vec<Q>);
+    impl exact::amount::Inputs<usize> for Values {
+        fn value(&self, index: &usize) -> Q {
+            self.0[*index].clone()
+        }
+    }
+
+    #[test]
+    fn original_future_lifecycle_law_does_not_change_current_applicability() {
+        let fold = original_public_fold();
+        let input = super::super::compile_view(
+            fold.view(),
+            &reading::corpus::Corpus::default(),
+            &fold.view().current_utc().expect("original receipt clock"),
+        );
+        let source = input.continuation.as_ref().expect("source continuation");
+        let listing = Agreement::of(Scoped::of(
+            b"polymarket-us market",
+            b"cpc-btc-pricerange-yr-12-31-2026-47500",
+        ));
+        let key = ("polymarket-us".to_owned(), scoped_key(listing.id()));
+        let query = |kind| reading::continuation::PostingLawQuery {
+            origin: &key.0,
+            account: None,
+            listing: &listing,
+            kind,
+            tags: &[],
+            parameters: source.term_query.query(),
+        };
+        assert!(
+            source
+                .source
+                .resolve_posting_law(fold.view(), &query("position_market_value"))
+                .is_ok()
+        );
+        assert!(
+            source
+                .source
+                .resolve_posting_law(fold.view(), &query("closed_position_quantity"))
+                .is_err(),
+            "an open market does not acquire a current termination fact"
+        );
+        let binding = lifecycle_law(fold.view(), source, "", &key, &mut Vec::new())
+            .expect("original future law");
+        assert_eq!(
+            source.source.laws[binding.index].declaration.id,
+            "pmus.terminated_position_quantity"
+        );
+        assert_eq!(
+            binding.future[0].values,
+            vec!["INSTRUMENT_STATE_TERMINATED"]
+        );
+        let mut program = SourceProgram::new();
+        let mut event = binding
+            .resolution_event(source, &mut program, 0, constant(0), vec![binding.index])
+            .expect("source resolution occurrence");
+        assert!(
+            program.state.is_empty(),
+            "future lifecycle is not observed controller information"
+        );
+        assert!(
+            event
+                .constraints
+                .iter()
+                .all(|condition| !condition.eval(&Values(vec![Q::one()])).is_negative())
+        );
+        assert!(
+            event
+                .constraints
+                .iter()
+                .any(|condition| condition.eval(&Values(vec![Q::zero()])).is_negative()),
+            "a nonmatching original lifecycle symbol cannot use this closure law"
+        );
+        assert!(
+            source
+                .source
+                .resolve_posting_law(fold.view(), &query("closed_position_quantity"))
+                .is_err()
+        );
+
+        let transition = LifecycleTransition {
+            occurrence: event.occurrence,
+            law: binding.index,
+            scope: binding.scope.clone(),
+        };
+        let mut execution = program.event(
+            json!({"kind":"native_execution"}),
+            constant(0),
+            vec![binding.index],
+        );
+        assert!(
+            binding
+                .bind(source, &mut program, &mut execution, &transition)
+                .is_err(),
+            "a resolution binding cannot be transferred to another native occurrence"
+        );
+        let mut changed = binding.clone();
+        changed.scope.when[0].values = vec!["INSTRUMENT_STATE_ACTIVE".to_owned()];
+        assert!(
+            changed
+                .bind(source, &mut program, &mut event, &transition)
+                .is_err()
+        );
+        let mut changed = binding.clone();
+        changed.future.clear();
+        assert!(
+            changed
+                .bind(source, &mut program, &mut event, &transition)
+                .is_err()
+        );
     }
 }

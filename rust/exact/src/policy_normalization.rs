@@ -8,9 +8,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::amount::ScalarExpr;
+use crate::num::Q;
 use crate::opt::Opt;
-use crate::policy_interval::{ScalarInterval, compare_enclosures, expression_interval};
+use crate::policy_interval::{compare_enclosures, expression_interval, ScalarInterval};
 use crate::policy_invariant::implication_residual;
+use crate::policy_operator::constant_expression;
 use crate::policy_state::state_form;
 
 fn add_coordinate(coordinates: &mut Vec<usize>, coordinate: usize) {
@@ -79,6 +81,31 @@ pub fn normalize_expression(expression: &ScalarExpr<usize>) -> ScalarExpr<usize>
     }
 }
 
+/// The exact ring identities remove no source dependence except a factor multiplied by
+/// zero, and preserve the other original expression when its factor is one.
+pub fn normalize_product(left: &ScalarExpr<usize>, right: &ScalarExpr<usize>) -> ScalarExpr<usize> {
+    if let ScalarExpr::Const { value } = left {
+        if value.is_zero() {
+            return constant_expression(&Q::zero());
+        }
+        if *value == Q::one() {
+            return right.clone();
+        }
+    }
+    if let ScalarExpr::Const { value } = right {
+        if value.is_zero() {
+            return constant_expression(&Q::zero());
+        }
+        if *value == Q::one() {
+            return left.clone();
+        }
+    }
+    ScalarExpr::Mul {
+        a: Box::new(left.clone()),
+        b: Box::new(right.clone()),
+    }
+}
+
 /// Select a branch only when the unchanged source box proves its original comparison.
 /// Every unresolved branch and every native nonlinear/rounded expression remains present.
 pub fn specialize_expression(
@@ -91,10 +118,11 @@ pub fn specialize_expression(
             a: Box::new(specialize_expression(a, bounds)),
             b: Box::new(specialize_expression(b, bounds)),
         },
-        ScalarExpr::Mul { a, b } => ScalarExpr::Mul {
-            a: Box::new(specialize_expression(a, bounds)),
-            b: Box::new(specialize_expression(b, bounds)),
-        },
+        ScalarExpr::Mul { a, b } => {
+            let left = specialize_expression(a, bounds);
+            let right = specialize_expression(b, bounds);
+            normalize_product(&left, &right)
+        }
         ScalarExpr::Neg { a } => ScalarExpr::Neg {
             a: Box::new(specialize_expression(a, bounds)),
         },

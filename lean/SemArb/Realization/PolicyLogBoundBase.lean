@@ -1,5 +1,6 @@
 import SemArb.Realization.PolicyLogBoundArithmetic
 import SemArb.Realization.PolicyResidualImplication
+import SemArb.Realization.PolicyLogCapacity
 
 /-! Source-supported logarithmic lower bounds preserve the original full residual.
 Every positive argument floor and the resulting scalar inequality are checked against
@@ -22,6 +23,12 @@ attribute [local instance] Classical.propDecidable
 def witnessProof : policy_log_bound.LogBoundWitness → policy_invariant.ImplicationProof
   | .Monotone _ proof => proof
   | .Tangent _ proof _ => proof
+  | .Secant _ proof _ _ => proof
+
+def WitnessProofResources (B : Nat) : policy_log_bound.LogBoundWitness → Prop
+  | .Monotone _ proof | .Tangent _ proof _ => ImplicationProofResources B proof
+  | .Secant _ proof _ ceilingProof =>
+      ImplicationProofResources B proof ∧ ImplicationProofResources B ceilingProof
 
 def FloorResult (state : Slice Std.Usize) (argument : Expression)
     (premises : Slice policy_invariant.StateConstraint) (bounds : Slice Bound) (floor : num.Q) :
@@ -32,6 +39,17 @@ def FloorResult (state : Slice Std.Usize) (argument : Expression)
         (∀ j, j < premises.val.length →
           0 ≤ constraintValue state.val (constraintAt premises j) env) →
         absQ floor ≤ expressionValue argument env
+  | .Rejected _ | .Refuted _ _ _ => True
+
+def LogFloorResult (state : Slice Std.Usize) (argument : Expression)
+    (premises : Slice policy_invariant.StateConstraint) (bounds : Slice Bound)
+    (witness : policy_log_bound.LogBoundWitness) : certificate.Verdict Unit → Prop
+  | .Established checked =>
+      FloorResult state argument premises bounds (witnessFloor witness) (.Established checked) ∧
+      ∀ env, PolicyInterval.BoxContains bounds env →
+        (∀ j, j < premises.val.length →
+          0 ≤ constraintValue state.val (constraintAt premises j) env) →
+        WitnessCeiling witness (expressionValue argument env)
   | .Rejected _ | .Refuted _ _ _ => True
 
 structure SupportResources (state : Slice Std.Usize)
@@ -58,7 +76,8 @@ theorem check_argument_floor_spec (state : Slice Std.Usize) (argument : Expressi
     (hform : formLimbCap argument + 2 ≤ B)
     (hcost : remainderCost B argument + qLimbs floor + 5 ≤ C)
     (resources : SupportResources state premises bounds B C)
-    (hproof : ImplicationProofResources B proof) :
+    (hproof : ImplicationProofResources B proof)
+    (hcapacity : ImplicationCapacity state.val.length premises.val.length B C proof) :
     policy_log_bound.check_argument_floor state argument premises bounds floor proof ⦃ result =>
       FloorResult state argument premises bounds floor result ⦄ := by
   unfold policy_log_bound.check_argument_floor
@@ -75,8 +94,7 @@ theorem check_argument_floor_spec (state : Slice Std.Usize) (argument : Expressi
     refine spec_mono (check_implication_spec state claim premises bounds proof B C hclaim
       resources.premises_wf (le_trans hclaimCost hcost) resources.premises_cost
       resources.bounds_representation hproof resources.state_length resources.premise_length resources.bounds_length
-      resources.coefficient_capacity resources.remainder_capacity resources.arithmetic
-      resources.normalization) ?_
+      resources.coefficient_capacity resources.remainder_capacity hcapacity.1 hcapacity.2) ?_
     intro result hresult
     cases result with
     | Rejected reason => trivial
@@ -95,30 +113,70 @@ theorem check_log_floor_spec (state : Slice Std.Usize) (argument : Expression)
     (hform : formLimbCap argument + 2 ≤ B)
     (hcost : remainderCost B argument + N + 5 ≤ C)
     (resources : SupportResources state premises bounds B C)
-    (hproof : ImplicationProofResources B (witnessProof witness)) :
+    (hproof : WitnessProofResources B witness)
+    (hcapacity : WitnessProofCapacity state.val.length premises.val.length B C witness) :
     policy_log_bound.check_log_floor state argument premises bounds witness ⦃ result =>
-      FloorResult state argument premises bounds (witnessFloor witness) result ⦄ := by
+      LogFloorResult state argument premises bounds witness result ⦄ := by
   cases witness with
   | Monotone floor proof =>
     obtain ⟨hfw, hfs⟩ := hw
     simp only [policy_log_bound.check_log_floor, ok_bind]
-    exact check_argument_floor_spec state argument premises bounds floor proof B C ha hfw hform
-        (by omega) resources hproof
+    refine spec_mono (check_argument_floor_spec state argument premises bounds floor proof B C ha hfw hform
+        (by omega) resources hproof hcapacity) ?_
+    intro result hresult
+    cases result <;> simp only [LogFloorResult, witnessFloor, WitnessCeiling]
+    · exact ⟨hresult, by intros; trivial⟩
+    all_goals trivial
   | Tangent floor proof anchor =>
     obtain ⟨hfw, hfs, _⟩ := hw
     simp only [policy_log_bound.check_log_floor, ok_bind]
-    exact check_argument_floor_spec state argument premises bounds floor proof B C ha hfw hform
-        (by omega) resources hproof
+    refine spec_mono (check_argument_floor_spec state argument premises bounds floor proof B C ha hfw hform
+        (by omega) resources hproof hcapacity) ?_
+    intro result hresult
+    cases result <;> simp only [LogFloorResult, witnessFloor, WitnessCeiling]
+    · exact ⟨hresult, by intros; trivial⟩
+    all_goals trivial
+  | Secant floor proof ceiling ceilingProof =>
+    obtain ⟨hfw, hfs, hcw, hcs⟩ := hw
+    obtain ⟨hfp, hcp⟩ := hproof
+    obtain ⟨hfcap, hccap⟩ := hcapacity
+    simp only [policy_log_bound.check_log_floor, ok_bind]
+    apply WP.spec_bind (check_argument_floor_spec state argument premises bounds floor proof B C
+      ha hfw hform (by omega) resources hfp hfcap)
+    intro result hresult
+    cases result with
+    | Rejected reason => simp [LogFloorResult]
+    | Refuted kind loc violation => simp [LogFloorResult]
+    | Established checked =>
+      simp only [constant_expression_eq, subtract_expression_eq, ok_bind]
+      apply WP.spec_bind (ceiling_form_spec state argument ceiling B ha hcw hform resources.state_length
+        (by have := resources.arithmetic; omega))
+      rintro claim ⟨hclaim, hclaimCost, hclaimValue⟩
+      refine spec_mono (check_implication_spec state claim premises bounds ceilingProof B C hclaim
+        resources.premises_wf (by omega) resources.premises_cost resources.bounds_representation hcp
+        resources.state_length resources.premise_length resources.bounds_length
+        resources.coefficient_capacity resources.remainder_capacity hccap.1 hccap.2) ?_
+      intro final hfinal
+      cases final with
+      | Rejected reason => trivial
+      | Refuted kind loc violation => trivial
+      | Established finalChecked =>
+        refine ⟨hresult, ?_⟩
+        intro env hbox hpremises
+        have h := hfinal env hbox hpremises
+        rw [hclaimValue env] at h
+        change expressionValue argument env ≤ absQ ceiling
+        linarith
 
 def coefficientStorage (target : policy_residual.PolicyResidual) (N : Nat) : Nat :=
   target.logarithms.val.length * (N + 1)
 
-def formStepStorage (target : policy_residual.PolicyResidual) (N F : Nat) : Nat :=
-  coefficientStorage target N + N + F + 4
+def formStepStorage (target : policy_residual.PolicyResidual) (terms : Std.U64) (N F : Nat) : Nat :=
+  coefficientStorage target N + slopeStorage N terms + F + 4
 
 def remainderStepStorage (target : policy_residual.PolicyResidual)
     (terms : Std.U64) (N R : Nat) : Nat :=
-  R + 2 * coefficientStorage target N + endpointStorage N terms + 2 * N + 10
+  R + 2 * coefficientStorage target N + endpointStorage N terms + 2 * slopeStorage N terms + 10
 
 /-- All capacities concern the original source expressions, witness numbers and machine
 representation. No returned expression, successful check, or bounded financial state is
@@ -134,19 +192,19 @@ structure LogSourceResources (state : Slice Std.Usize) (target : policy_residual
   argument_form : ∀ term ∈ target.logarithms.val, formLimbCap term.argument ≤ F
   argument_remainder : ∀ term ∈ target.logarithms.val, remainderCost B term.argument ≤ R
   witness_representation : ∀ witness ∈ witnesses.val,
-    WitnessRepresentation N witness ∧ ImplicationProofResources B (witnessProof witness)
+    WitnessRepresentation N witness ∧ WitnessProofResources B witness
   logarithm_length : target.logarithms.val.length < Usize.max
   witness_length : witnesses.val.length < Usize.max
   floor_form : F + 2 ≤ B
   floor_remainder : R + N + 5 ≤ C
   lower_form : formLimbCap target.scalar +
-    target.logarithms.val.length * formStepStorage target N F ≤ B
+    target.logarithms.val.length * formStepStorage target terms N F ≤ B
   lower_remainder : remainderCost B target.scalar +
     target.logarithms.val.length * remainderStepStorage target terms N R ≤ C
   coefficient_arithmetic : 2 * (coefficientStorage target N + N + 1) + 4 < Usize.max
   logarithm_arithmetic : 1024 * Logarithm.logStorage N terms.val + 4096 < Usize.max
   contribution_arithmetic :
-    2 * (coefficientStorage target N + endpointStorage N terms + N) + 4 < Usize.max
+    2 * (coefficientStorage target N + slopeStorage N terms) + 4 < Usize.max
 
 def LowerResult (state : Slice Std.Usize) (target : policy_residual.PolicyResidual)
     (premises : Slice policy_invariant.StateConstraint) (bounds : Slice Bound)
@@ -169,7 +227,7 @@ structure LowerPrefix (state : Slice Std.Usize) (target : policy_residual.Policy
   index_bound : index ≤ target.logarithms.val.length
   witness_count : next = witnessCount target.logarithms.val index
   scalar_wf : ScalarExprWF scalar
-  form : formLimbCap scalar ≤ formLimbCap target.scalar + index * formStepStorage target N F
+  form : formLimbCap scalar ≤ formLimbCap target.scalar + index * formStepStorage target terms N F
   remainder : remainderCost B scalar ≤ remainderCost B target.scalar +
     index * remainderStepStorage target terms N R
   value : ∀ env, PolicyInterval.BoxContains bounds env →
@@ -206,7 +264,9 @@ theorem log_lower_residual_spec (state : Slice Std.Usize) (target : policy_resid
     (premises : Slice policy_invariant.StateConstraint) (bounds : Slice Bound)
     (witnesses : Slice policy_log_bound.LogBoundWitness) (terms : Std.U64)
     (B C N F R : Nat)
-    (resources : LogSourceResources state target premises bounds witnesses terms B C N F R) :
+    (resources : LogSourceResources state target premises bounds witnesses terms B C N F R)
+    (capacities : ∀ witness ∈ witnesses.val,
+      WitnessProofCapacity state.val.length premises.val.length B C witness) :
     policy_log_bound.log_lower_residual state target premises bounds witnesses terms ⦃ result =>
       LowerResult state target premises bounds witnesses B C result ⦄ := by
   have hderef : (alloc.vec.Vec.deref target.logarithms).val = target.logarithms.val := by
@@ -301,7 +361,8 @@ theorem log_lower_residual_spec (state : Slice Std.Usize) (target : policy_resid
             have hwitness := resources.witness_representation _ (List.getElem_mem hn)
             apply WP.spec_bind (check_log_floor_spec state _ premises bounds _ B C N
               hargwf hwitness.1 (by have := resources.floor_form; omega)
-              (by have := resources.floor_remainder; omega) resources.support hwitness.2)
+              (by have := resources.floor_remainder; omega) resources.support hwitness.2
+              (capacities _ (List.getElem_mem hn)))
             intro floorVerdict hfloor
             cases floorVerdict with
             | Rejected reason => simp [LowerResult]
@@ -340,8 +401,8 @@ theorem log_lower_residual_spec (state : Slice Std.Usize) (target : policy_resid
                   omega
                 · intro env hbox hpremises
                   have hprefixValue := haccum.value env hbox hpremises
-                  have hboundValue := hcontributionValue env hfloor.1
-                    (hfloor.2 env hbox hpremises)
+                  have hboundValue := hcontributionValue env hfloor.1.1
+                    (hfloor.1.2 env hbox hpremises) (hfloor.2 env hbox hpremises)
                   rw [hcvalue] at hboundValue
                   rw [← groupedTerm_active _ resources.arguments_wf env index.val hit hactive]
                     at hboundValue
@@ -383,12 +444,15 @@ theorem check_log_bound_residual_spec (state : Slice Std.Usize)
     (bounds : Slice Bound) (logarithms : Slice policy_log_bound.LogBoundWitness)
     (proof : policy_invariant.ImplicationProof) (terms : Std.U64) (B C N F R : Nat)
     (source : LogSourceResources state target premises bounds logarithms terms B C N F R)
-    (hproof : ImplicationProofResources B proof) :
+    (hproof : ImplicationProofResources B proof)
+    (capacities : ∀ witness ∈ logarithms.val,
+      WitnessProofCapacity state.val.length premises.val.length B C witness)
+    (hcapacity : ImplicationCapacity state.val.length premises.val.length B C proof) :
     policy_log_bound.check_log_bound_residual state target premises bounds logarithms proof terms
       ⦃ result => PolicyResidualImplication.ResidualResult state target premises bounds result ⦄ := by
   unfold policy_log_bound.check_log_bound_residual
   apply WP.spec_bind (log_lower_residual_spec state target premises bounds logarithms
-    terms B C N F R source)
+    terms B C N F R source capacities)
   intro lower hlower
   cases lower with
   | Rejected reason => simp [PolicyResidualImplication.ResidualResult]
@@ -407,7 +471,7 @@ theorem check_log_bound_residual_spec (state : Slice Std.Usize)
       source.support.premises_wf (le_trans hclaimCost hlcost) source.support.premises_cost
       source.support.bounds_representation hproof source.support.state_length source.support.premise_length
       source.support.bounds_length source.support.coefficient_capacity
-      source.support.remainder_capacity source.support.arithmetic source.support.normalization) ?_
+      source.support.remainder_capacity hcapacity.1 hcapacity.2) ?_
     intro result hresult
     cases result with
     | Rejected reason => trivial

@@ -1,15 +1,15 @@
 use exact::amount::{Rounding, ScalarExpr};
 use exact::certificate::Verdict;
-use exact::conservation::{Occurrence, sum_postings};
+use exact::conservation::{sum_postings, Occurrence};
 use exact::fee_expression::{
-    CumulativeFeeStateExpressions, CumulativeFeeTotalsExpressions, FeeFillExpressions,
     compile_accumulator_fee, compile_cumulative_fee, compile_cumulative_fee_cap,
     compile_execution_fee, compile_rebate, compile_ticket_assessment,
+    CumulativeFeeStateExpressions, CumulativeFeeTotalsExpressions, FeeFillExpressions,
 };
 use exact::fee_group::{accumulator_group_total, check_accumulator_group_fee_postings};
 use exact::fees::{
-    AccumulatorFillTerm, FeeSchedule, FeeTier, FillTerm, accumulator_fill_step,
-    eval_accumulator_fill_fees, eval_cumulative_cap_order_fees,
+    accumulator_fill_step, eval_accumulator_fill_fees, eval_cumulative_cap_order_fees,
+    AccumulatorFillTerm, FeeSchedule, FeeTier, FillTerm,
 };
 use exact::num::{PosQ, Q};
 use exact::opt::Opt;
@@ -119,13 +119,11 @@ fn retained_native_maker_fills_use_the_same_symbolic_quantity_and_accumulator() 
         let (next, charged) = some(accumulator_fill_step(&term, &balance, &Q::one(), &carry));
         assert!(eval(&expression.fee.charge, &values) == charged);
         assert!(eval(&expression.next_accumulated, &values) == next);
-        assert!(
-            expression
-                .fee
-                .domain
-                .iter()
-                .all(|condition| !eval(condition, &values).is_negative())
-        );
+        assert!(expression
+            .fee
+            .domain
+            .iter()
+            .all(|condition| !eval(condition, &values).is_negative()));
         let actual = q(row["fee_cost"].as_str().expect("recorded native fee"));
         assert!(charged == actual);
         recorded.push(actual);
@@ -240,47 +238,40 @@ fn retained_native_cumulative_fee_matches_the_expression_at_its_actual_price() {
     ));
     let mut cap_values = values.to_vec();
     cap_values.push(charged.clone());
-    assert!(
-        cap.fee
-            .domain
-            .iter()
-            .all(|condition| !eval(condition, &cap_values).is_negative())
-    );
+    assert!(cap
+        .fee
+        .domain
+        .iter()
+        .all(|condition| !eval(condition, &cap_values).is_negative()));
     assert!(eval(&cap.fee.charge, &cap_values) == charged);
     assert!(eval(&cap.next_collected, &cap_values) == charged);
     assert!(eval(&cap.next_raw, &cap_values) == eval(&expression.next_raw, &values));
     cap_values[7] = eval(&cap.rounded_cap, &cap_values).add(&q("0.01"));
-    assert!(
-        cap.fee
-            .domain
-            .iter()
-            .any(|condition| eval(condition, &cap_values).is_negative())
-    );
+    assert!(cap
+        .fee
+        .domain
+        .iter()
+        .any(|condition| eval(condition, &cap_values).is_negative()));
     cap_values[7] = q("-0.01");
-    assert!(
-        cap.fee
-            .domain
-            .iter()
-            .any(|condition| eval(condition, &cap_values).is_negative())
-    );
+    assert!(cap
+        .fee
+        .domain
+        .iter()
+        .any(|condition| eval(condition, &cap_values).is_negative()));
 
     // A remaining cap is not permission to assess cash when no execution occurs.
     cap_values[0] = Q::zero();
     cap_values[3] = Q::one();
     cap_values[4] = Q::zero();
     cap_values[7] = q("0.01");
-    assert!(
-        cap.fee.domain[..cap.fee.domain.len() - 1]
-            .iter()
-            .all(|condition| !eval(condition, &cap_values).is_negative())
-    );
-    assert!(
-        eval(
-            cap.fee.domain.last().expect("native occurrence condition"),
-            &cap_values
-        )
-        .is_negative()
-    );
+    assert!(cap.fee.domain[..cap.fee.domain.len() - 1]
+        .iter()
+        .all(|condition| !eval(condition, &cap_values).is_negative()));
+    assert!(eval(
+        cap.fee.domain.last().expect("native occurrence condition"),
+        &cap_values
+    )
+    .is_negative());
 }
 
 #[test]
@@ -421,12 +412,11 @@ fn ordinary_compilation_rejects_invalid_later_tiers_and_retains_the_coverage_dom
         &input(2),
         &Q::one(),
     ));
-    assert!(
-        expression
-            .domain
-            .iter()
-            .any(|condition| eval(condition, &[q("21"), Q::one(), Q::one()]).is_negative())
-    );
+    assert!(expression.domain.iter().any(|condition| eval(
+        condition,
+        &[q("21"), Q::one(), Q::one()]
+    )
+    .is_negative()));
     assert!(eval(&expression.charge, &[q("11"), Q::one(), Q::one()]) == q("0.22"));
     let negative = some(compile_execution_fee(
         &FeeSchedule::PerContract {

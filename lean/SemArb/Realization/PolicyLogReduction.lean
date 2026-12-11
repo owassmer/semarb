@@ -46,11 +46,11 @@ theorem remaining_resources (state : Slice Std.Usize) (target : policy_residual.
   have hlen := remaining.length
   have hcoefficientCount : output.val.length * (L + 1) ≤ target.logarithms.val.length * (L + 1) :=
     Nat.mul_le_mul_right (L + 1) hlen
-  have hformStep : output.val.length * (L + 1) + L + F + 4 ≤
-      target.logarithms.val.length * (L + 1) + L + F + 4 := by omega
+  have hformStep : output.val.length * (L + 1) + slopeStorage L terms + F + 4 ≤
+      target.logarithms.val.length * (L + 1) + slopeStorage L terms + F + 4 := by omega
   have hformTotal := Nat.mul_le_mul hlen hformStep
-  have hremainderStep : R + 2 * (output.val.length * (L + 1)) + endpointStorage L terms + 2 * L + 10 ≤
-      R + 2 * (target.logarithms.val.length * (L + 1)) + endpointStorage L terms + 2 * L + 10 := by omega
+  have hremainderStep : R + 2 * (output.val.length * (L + 1)) + endpointStorage L terms + 2 * slopeStorage L terms + 10 ≤
+      R + 2 * (target.logarithms.val.length * (L + 1)) + endpointStorage L terms + 2 * slopeStorage L terms + 10 := by omega
   have hremainderTotal := Nat.mul_le_mul hlen hremainderStep
   refine ⟨resources.support, hs, ?_, remaining.coefficient_representation, ?_, ?_,
     resources.logarithm_witnesses, lt_of_le_of_lt hlen resources.logarithm_length,
@@ -94,7 +94,9 @@ theorem log_comparison_residual_spec (state : Slice Std.Usize) (target : policy_
     (comparisons : Slice policy_log_bound.LogComparisonWitness)
     (logarithms : Slice policy_log_bound.LogBoundWitness) (terms : Std.U64)
     (B C L N F R : Nat)
-    (resources : ComparisonSourceResources state target premises bounds comparisons logarithms terms B C L N F R) :
+    (resources : ComparisonSourceResources state target premises bounds comparisons logarithms terms B C L N F R)
+    (capacities : ∀ witness ∈ comparisons.val,
+      ComparisonProofCapacity state.val.length premises.val.length B C witness) :
     policy_log_bound.log_comparison_residual state target premises bounds comparisons terms
       ⦃ result => ComparisonResidualResult state target premises bounds logarithms terms B C L F R result ⦄ := by
   have hbase : target.logarithms.val.length * (N + 1) ≤ L := by
@@ -125,7 +127,8 @@ theorem log_comparison_residual_spec (state : Slice Std.Usize) (target : policy_
         omega
       apply WP.spec_bind (apply_log_comparison_spec state target premises bounds comparisons logarithms terms
         (comparisons.val[index.val]'hi) B C L N F R (comparisonCoefficientCap target N index.val)
-        resources (List.getElem_mem hi) reduction hinvariant.length hinvariant.coefficients hcapacity hinvariant.scalar_wf)
+        resources (List.getElem_mem hi) reduction hinvariant.length hinvariant.coefficients hcapacity hinvariant.scalar_wf
+        (capacities _ (List.getElem_mem hi)))
       intro result hresult
       cases result with
       | Rejected reason => simp [ComparisonResidualResult]

@@ -1,20 +1,20 @@
 use exact::amount::{Rounding, ScalarExpr};
 use exact::conservation::{Occurrence, PostingTerm};
 use exact::fee_expression::{
-    CumulativeFeeTotalsExpressions, FeeFillExpressions, compile_cumulative_fee_cap,
-    multiply_expression,
+    compile_cumulative_fee_cap, multiply_expression, CumulativeFeeTotalsExpressions,
+    FeeFillExpressions,
 };
 use exact::num::{PosQ, Q};
 use exact::opt::Opt;
-use exact::policy_bellman::{BellmanDirection, build_bellman_residual, event_substitution};
+use exact::policy_bellman::{build_bellman_residual, event_substitution, BellmanDirection};
 use exact::policy_interval::interval_singleton;
 use exact::policy_invariant::{
-    InvariantEvent, InvariantProgram, StateConstraint, event_update, transition_constraint,
+    event_update, transition_constraint, InvariantEvent, InvariantProgram, StateConstraint,
 };
 use exact::policy_operator::{
-    SymbolicPath, SymbolicPosting, SymbolicTransition, constant_expression, subtract_expression,
+    constant_expression, subtract_expression, SymbolicPath, SymbolicPosting, SymbolicTransition,
 };
-use exact::policy_residual::{LogTerm, PolicyResidual, residual_interval};
+use exact::policy_residual::{residual_interval, LogTerm, PolicyResidual};
 
 fn q(text: &str) -> Q {
     exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None).expect("exact decimal")
@@ -272,11 +272,9 @@ fn original_fill_fee_and_inventory_enter_one_source_wealth_successor() {
         &[],
         &[],
     ));
-    assert!(
-        some(residual_interval(&upper, &bounds, 12))
-            .lower
-            .is_positive()
-    );
+    assert!(some(residual_interval(&upper, &bounds, 12))
+        .lower
+        .is_positive());
 }
 
 #[test]

@@ -19,12 +19,12 @@ use crate::policy_growth::{
 };
 use crate::policy_invariant::{
     check_claim_group, event_claims, event_update, expression_in_dimension, initial_claims,
-    state_indices_valid, InvariantClaimGroup, InvariantProgram, InvariantWitness,
+    state_indices_valid, ImplicationProof, InvariantClaimGroup, InvariantProgram, InvariantWitness,
 };
 use crate::policy_map::{
-    map_aggregate_change, map_coordinates, map_event_claims, map_initial_claims,
-    map_initial_predicate, map_initial_valid, map_lookup_constraints, map_template_valid,
-    map_value_frame, MapAccess, MapAggregate, MapClaimGroup, MapSchema,
+    map_aggregate_bound, map_aggregate_change, map_coordinates, map_event_claims,
+    map_initial_claims, map_initial_predicate, map_initial_valid, map_lookup_constraints,
+    map_template_valid, map_value_frame, MapAccess, MapAggregate, MapClaimGroup, MapSchema,
 };
 use crate::policy_operator::{add_expression, constant_expression, subtract_expression};
 use crate::policy_state::state_form;
@@ -457,6 +457,42 @@ pub fn map_global_event_claims(
     }
 }
 
+/// Global funding claims may additionally use the current aggregate correspondence
+/// established by the same joint induction. Each added bound comes from a universally
+/// nonnegative cell contribution and the exact full-map sum, with aliased keys counted
+/// once. Local cell/frame constructors continue to use the unchanged lookup support.
+pub fn map_global_event_claims_with_aggregates(
+    program: &InvariantProgram,
+    maps: &MapProgram,
+    invariant: &MapInvariantWitness,
+    event: usize,
+) -> Opt<MapClaimGroup> {
+    let mut group = match map_global_event_claims(program, maps, invariant, event) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let mut map = 0;
+    while map < maps.maps.len() {
+        let declaration = &maps.maps[map];
+        let mut aggregate = 0;
+        while aggregate < declaration.aggregates.len() {
+            match map_aggregate_bound(
+                program,
+                &declaration.schema,
+                &maps.events[event].accesses[map],
+                &declaration.aggregates[aggregate],
+                &invariant.predicates[map],
+            ) {
+                Opt::None => {}
+                Opt::Some { value } => group.claims.premises.push(state_form(&group.state, &value)),
+            }
+            aggregate += 1;
+        }
+        map += 1;
+    }
+    Opt::Some { value: group }
+}
+
 fn initial_aggregate_claims(
     program: &InvariantProgram,
     declaration: &MapDeclaration,
@@ -774,7 +810,7 @@ pub fn map_claim_step(
             if *event == program.events.len() {
                 return advance(MapClaimCursor::Complete);
             }
-            match map_global_event_claims(program, maps, witness, *event) {
+            match map_global_event_claims_with_aggregates(program, maps, witness, *event) {
                 Opt::None => Opt::None,
                 Opt::Some { value } => step(
                     MapClaimCursor::EventCell {
@@ -997,7 +1033,7 @@ pub fn check_map_policy_growth(
     let mut valid = true;
     let mut status = Verdict::Established { checked: () };
     while event < program.events.len() && valid {
-        match map_global_event_claims(program, maps, invariant, event) {
+        match map_global_event_claims_with_aggregates(program, maps, invariant, event) {
             Opt::None => {
                 valid = false;
                 status = Verdict::Rejected {
@@ -1037,4 +1073,113 @@ pub fn check_map_policy_growth(
         event += 1;
     }
     status
+}
+
+/// Prove the source-designated control conditions before using them to restrict an
+/// event. All designated conditions are removed together: one proposed condition may
+/// not establish another by making the original event impossible. The retained map
+/// facts have the same universally quantified invariant as the joint map checker.
+pub fn map_control_claims(
+    program: &InvariantProgram,
+    maps: &MapProgram,
+    invariant: &MapInvariantWitness,
+    event: usize,
+    conditions: &[usize],
+) -> Opt<MapClaimGroup> {
+    if event >= program.events.len() || conditions.is_empty() {
+        return Opt::None;
+    }
+    let source = &program.events[event].transition.constraints;
+    let mut index = 0;
+    let mut valid = true;
+    while index < conditions.len() && valid {
+        let mut earlier = 0;
+        valid = conditions[index] < source.len();
+        while earlier < index && valid {
+            valid = conditions[earlier] != conditions[index];
+            earlier += 1;
+        }
+        index += 1;
+    }
+    if !valid {
+        return Opt::None;
+    }
+    let mut group = match map_global_event_claims_with_aggregates(program, maps, invariant, event) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let source_start = program.premises.len() + invariant.global.invariants.len() + 1;
+    let source_end = source_start + source.len();
+    if source_end > group.claims.premises.len() {
+        return Opt::None;
+    }
+    let mut retained = Vec::new();
+    index = 0;
+    while index < group.claims.premises.len() {
+        let mut removed = false;
+        if index >= source_start && index < source_end {
+            let mut condition = 0;
+            while condition < conditions.len() {
+                removed |= index - source_start == conditions[condition];
+                condition += 1;
+            }
+        }
+        if !removed {
+            retained.push(group.claims.premises[index].clone());
+        }
+        index += 1;
+    }
+    group.claims.premises = retained;
+    group.claims.targets = Vec::new();
+    index = 0;
+    while index < conditions.len() {
+        group
+            .claims
+            .targets
+            .push(state_form(&group.state, &source[conditions[index]]));
+        index += 1;
+    }
+    Opt::Some { value: group }
+}
+
+/// Exact control-admissibility check, conditional on the separately established joint
+/// invariant. The native source owns the complete `conditions` list. This checker
+/// consumes precisely the proofs of those conditions under their unguarded premises.
+pub fn check_map_control_admissibility(
+    program: &InvariantProgram,
+    maps: &MapProgram,
+    invariant: &MapInvariantWitness,
+    event: usize,
+    conditions: &[usize],
+    proofs: &[ImplicationProof],
+) -> Verdict<()> {
+    let group = match map_control_claims(program, maps, invariant, event, conditions) {
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::InvalidBasis,
+            }
+        }
+        Opt::Some { value } => value,
+    };
+    match check_claim_group(&group.state, &group.claims, proofs, 0) {
+        Verdict::Established { checked } => {
+            if checked == proofs.len() {
+                Verdict::Established { checked: () }
+            } else {
+                Verdict::Rejected {
+                    reason: RejectReason::DimensionMismatch,
+                }
+            }
+        }
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        },
+    }
 }

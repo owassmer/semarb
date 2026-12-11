@@ -4,16 +4,16 @@
 use exact::amount::ScalarExpr;
 use exact::certificate::Verdict;
 use exact::conservation::PostingTerm;
-use exact::num::{PosMag, Q, Sign};
+use exact::num::{PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::policy_interval::ScalarInterval;
 use exact::policy_invariant::{
-    CashMaintenance, ImplicationProof, InvariantEvent, InvariantProgram, InvariantWitness,
-    StateConstraint, check_implication, check_invariant_program, constraint_unchanged,
-    event_claims, observed_state_constraints,
+    check_implication, check_invariant_program, constraint_unchanged, event_claims,
+    observed_state_constraints, CashMaintenance, ImplicationProof, InvariantEvent,
+    InvariantProgram, InvariantWitness, StateConstraint,
 };
 use exact::policy_operator::{
-    SymbolicPath, SymbolicPosting, SymbolicTransition, constant_expression,
+    constant_expression, SymbolicPath, SymbolicPosting, SymbolicTransition,
 };
 
 fn q(value: u64) -> Q {

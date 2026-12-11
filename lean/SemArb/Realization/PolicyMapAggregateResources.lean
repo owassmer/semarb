@@ -45,7 +45,7 @@ structure AggregateEventBudget (program : policy_invariant.InvariantProgram)
   coefficients : F + 1 ≤ B
   remainders : (B + 1) * (3 * F + 3) ≤ C
   group : GroupBudget program.state.val.length 2 (jointPremiseBound program maps witness.global source L)
-    program.bounds.val.length witness.global.proofs.val.length B C
+    program.bounds.val.length witness.global.proofs.val.length B C witness.global.proofs.val
 
 def AggregateEventOrigin (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (witness : policy_map_program.MapInvariantWitness)

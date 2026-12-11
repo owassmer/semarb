@@ -32,9 +32,9 @@ theorem check_map_policy_growth_source_spec (program : policy_invariant.Invarian
       OriginalBiasStorage program invariant.global witness.parameters witness.bias_bounds B C D L N)
     (events : ∀ (index : Std.Usize) (hi : index.val < program.events.val.length)
       (hn : index.val < maps.events.val.length),
-      ∃ B C A P K D L N, OriginalMapEventStorage program maps invariant index hi hn
+      ∃ B C A P K D L N Q R, OriginalMapEventStorage program maps invariant index hi hn
         (moments.val[index.val]'(by omega)) witness.parameters
-        (witness.events.val[index.val]'(by omega)) B C A P K D L N) :
+        (witness.events.val[index.val]'(by omega)) B C A P K D L N Q R) :
     policy_map_program.check_map_policy_growth program maps invariant moments witness
       ⦃ result => match result with
         | .Established _ => program.events.val ≠ [] ∧
@@ -76,10 +76,10 @@ theorem check_map_policy_growth_source_spec (program : policy_invariant.Invarian
     apply spec_mono (composition (by
       intro _hm _hw index hi
       have hn : index.val < maps.events.val.length := by simpa only [shape.events] using hi
-      obtain ⟨EB, EC, EA, EP, EK, ED, EL, EN, eventSource⟩ := events index hi hn
+      obtain ⟨EB, EC, EA, EP, EK, ED, EL, EN, EQ, ER, eventSource⟩ := events index hi hn
       apply spec_mono (map_bellman_event_source_spec program maps invariant index hi hn
         (moments.val[index.val]'(by omega)) witness.parameters
-        (witness.events.val[index.val]'(by omega)) EB EC EA EP EK ED EL EN eventSource)
+        (witness.events.val[index.val]'(by omega)) EB EC EA EP EK ED EL EN EQ ER eventSource)
       intro group checkedGroup
       cases group with
       | None => trivial

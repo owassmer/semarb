@@ -2235,17 +2235,44 @@ impl View {
                 }
                 let mut native_size = size.clone();
                 let mut native_filled = filled.clone();
+                let mut previous_lower_bound = ledger.orders.get(order_id)
+                    .and_then(|previous| previous.stated_filled_lower_bound.clone());
                 if let Some(previous) = ledger.orders.get(order_id) {
+                    if !previous.listing.id().code().is_empty() && !listing.id().code().is_empty()
+                        && previous.listing != *listing {
+                        ledger.conflicts.push("conflicting native order listing".to_owned());
+                        return;
+                    }
+                    let mut previous_filled = previous.filled.clone();
                     if listing.id().code().is_empty() {
-                        native_size.unit = previous.size.unit.clone();
+                        let unbound = crate::OrderSize::for_listing(Q::zero(), listing).unit;
+                        if native_size.unit == unbound { native_size.unit = previous.size.unit.clone(); }
                         if let Some(quantity) = &mut native_filled {
-                            quantity.unit = match &previous.filled {
-                                Some(prior) => prior.unit.clone(),
-                                None => previous.size.unit.clone(),
-                            };
+                            if quantity.unit == unbound {
+                                quantity.unit = match &previous.filled {
+                                    Some(prior) => prior.unit.clone(),
+                                    None => previous.size.unit.clone(),
+                                };
+                            }
+                        }
+                    } else if previous.listing.id().code().is_empty()
+                        && previous.listing.id().registry() == listing.id().registry() {
+                        // A partial native create response can name the order and contract
+                        // count before its listing arrives. Resolve only that canonical
+                        // unbound contract unit through the same native order's first explicit
+                        // listing. A stated asset unit is never relabeled as a contract unit.
+                        let unbound = crate::OrderSize::for_listing(Q::zero(), &previous.listing).unit;
+                        let bound = crate::OrderSize::for_listing(Q::zero(), listing).unit;
+                        if native_filled.as_ref().is_some_and(|quantity| quantity.unit == bound) {
+                            if let Some(quantity) = &mut previous_filled {
+                                if quantity.unit == unbound { quantity.unit = bound.clone(); }
+                            }
+                            if let Some((quantity, _)) = &mut previous_lower_bound {
+                                if quantity.unit == unbound { quantity.unit = bound; }
+                            }
                         }
                     }
-                    if previous.filled.as_ref().zip(native_filled.as_ref())
+                    if previous_filled.as_ref().zip(native_filled.as_ref())
                         .is_some_and(|(prior, current)| prior.unit != current.unit) {
                         ledger.conflicts.push("conflicting native executed quantity unit".to_owned());
                         return;
@@ -2258,10 +2285,6 @@ impl View {
                 // that omits cumulative fills cannot turn an earlier count into a final count.
                 // Its reduced quantity is not evidence of complete create/amend lineage.
                 let cancellation_known = ledger.order_cancellations.contains_key(order_id);
-                let previous_lower_bound = ledger
-                    .orders
-                    .get(order_id)
-                    .and_then(|previous| previous.stated_filled_lower_bound.clone());
                 let stated_filled_lower_bound = match (previous_lower_bound, filled) {
                     (Some((prior, at)), Some(current))
                         if !matches!(current.amount.compare(&prior.amount), Cmp::Greater) =>
@@ -3059,12 +3082,12 @@ impl View {
                 }
             }
             AccountFact::BalanceComponentInventory { inventory } => {
-                match ledger.balance_component_inventories.iter().find(|(previous, _, _)|
-                    previous.occurrence_id == inventory.occurrence_id) {
-                    Some((previous, _, _)) if previous != inventory.as_ref() =>
-                        ledger.conflicts.push("conflicting native balance inventory".to_owned()),
-                    Some(_) => {}
-                    None => ledger.balance_component_inventories.push((inventory.as_ref().clone(), cut, stamp)),
+                if ledger.balance_component_inventories.iter().any(|(previous, _, _)|
+                    previous.occurrence_id == inventory.occurrence_id && previous != inventory.as_ref()) {
+                    ledger.conflicts.push("conflicting native balance inventory".to_owned());
+                } else if !ledger.balance_component_inventories.iter().any(|(previous, previous_cut, previous_stamp)|
+                    previous.occurrence_id == inventory.occurrence_id && *previous_cut == cut && *previous_stamp == stamp) {
+                    ledger.balance_component_inventories.push((inventory.as_ref().clone(), cut, stamp));
                 }
             }
             AccountFact::NativeAccountScope { scope } => {
@@ -3093,11 +3116,12 @@ impl View {
             }
             AccountFact::BalanceComponent { component } => {
                 let records = ledger.balance_components.entry(scoped_key(component.component.id())).or_default();
-                match records.iter().find(|record| record.component.occurrence_id == component.occurrence_id) {
-                    Some(record) if record.component != **component =>
-                        ledger.conflicts.push("conflicting native balance component".to_owned()),
-                    Some(_) => {}
-                    None => records.push(BalanceComponentRecord { component: component.as_ref().clone(), cut, stamp }),
+                if records.iter().any(|record| record.component.occurrence_id == component.occurrence_id
+                    && record.component != **component) {
+                    ledger.conflicts.push("conflicting native balance component".to_owned());
+                } else if !records.iter().any(|record| record.component.occurrence_id == component.occurrence_id
+                    && record.cut == cut && record.stamp == stamp) {
+                    records.push(BalanceComponentRecord { component: component.as_ref().clone(), cut, stamp });
                 }
             }
             AccountFact::StatementCashTransaction { transaction } => {
@@ -4360,38 +4384,71 @@ impl View {
         self.word.as_ref()
     }
 
-    /// Verify shard-level funding when both the listing declares `exchange_index` and the venue's
-    /// balance breakdown has attested per-shard balances (`"<origin> shard"`, `"{account}:{idx}"`).
-    /// Returns `true` when the shard has sufficient balance or when the venue is not sharded.
+    /// Check an explicitly declared exchange component in the original clearing account.
+    /// The asset, aggregate observation, component identity and held reserves retain their native
+    /// scope. Applicability belongs to the caller; missing component evidence is an error.
     pub fn check_shard_funded(
         &self,
         origin: &str,
         account: &str,
+        asset: &Asset,
         listing_code: &str,
         needed: &Q,
-    ) -> bool {
-        let Some(ex_q) = self.listing_param_scalar(origin, listing_code, b"exchange_index") else {
-            return true;
+    ) -> Result<Funded, &'static str> {
+        let listing_exchange = |listing: &str| -> Result<Agreement, &'static str> {
+            let index = self.listing_param_scalar(origin, listing, b"exchange_index")
+                .ok_or("missing native listing exchange scope")?;
+            let number = match index.floored().floor {
+                Int::Zero => 0,
+                Int::Of { sign: Sign::Pos, mag } => match mag.into_mag() {
+                    Mag::Small { value } => value,
+                    Mag::Wide { .. } => return Err("native exchange index exceeds its domain"),
+                },
+                Int::Of { sign: Sign::Neg, .. } => return Err("negative native exchange index"),
+            };
+            if index != Q::from_u64(number) { return Err("fractional native exchange index"); }
+            Ok(Agreement::of(Scoped::of(format!("{origin} exchange").as_bytes(),
+                number.to_string().as_bytes())))
         };
-        let idx_str = match ex_q.floored().floor {
-            Int::Zero => "0".to_owned(),
-            Int::Of {
-                sign: Sign::Pos,
-                mag,
-            } => match mag.into_mag() {
-                Mag::Small { value } => value.to_string(),
-                Mag::Wide { .. } => return true,
-            },
-            Int::Of {
-                sign: Sign::Neg, ..
-            } => return true,
+        let exchange = listing_exchange(listing_code)?;
+        let ledger = self.account(origin, account, asset).ok_or("missing original asset ledger")?;
+        let identity = self.account_capital_identity(origin, account, asset)
+            .ok_or("missing original clearing-account identity")?;
+        let components = match self.account_balance_components(origin, account, asset) {
+            Some(components) => components,
+            None => self.account_scoped_balance_components(origin, account, asset)
+                .ok_or("missing source-bound component inventory")?.into_iter().map(|scope| {
+                    if scope.clearing_account != identity.clearing_account
+                        || scope.attestation_cut != identity.attestation_cut {
+                        return Err("component belongs to a different clearing account or cut");
+                    }
+                    Ok(scope.original)
+                }).collect::<Result<Vec<_>, _>>()?,
         };
-        let shard_reg = format!("{origin} shard");
-        let shard_code = format!("{account}:{idx_str}");
-        match self.agreement_param_scalar(&shard_reg, &shard_code, b"shard_balance") {
-            Some(bal) => !matches!(bal.compare(needed), Cmp::Less),
-            None => true,
+        let mut matching = components.iter().filter(|record| record.component.exchange == exchange);
+        let component = matching.next().ok_or("missing original exchange component")?;
+        if matching.next().is_some() { return Err("ambiguous original exchange component"); }
+        if component.component.subaccount.as_ref().is_some_and(|subaccount|
+            !ledger.native_account_scopes.values().any(|scope|
+                scope.account == identity.clearing_account && scope.subaccount.as_ref() == Some(subaccount))) {
+            return Err("component belongs to a different native subaccount");
         }
+        let mut reserves = Vec::new();
+        for reserve in self.open_reserves.values().filter(|reserve|
+            reserve.origin == origin && reserve.account == account && reserve.asset == *asset) {
+            if reserve.worst_debit.is_zero() { continue; }
+            let mut orders = ledger.orders.values().filter(|order|
+                order.client_order_id == reserve.client_order_id);
+            let order = orders.next().ok_or("held reserve lacks its native order exchange scope")?;
+            if orders.next().is_some() { return Err("held reserve has ambiguous native orders"); }
+            let code = std::str::from_utf8(order.listing.id().code())
+                .map_err(|_| "native order listing is not textual")?;
+            if listing_exchange(code)? == exchange {
+                reserves.push(Opt::Some { value: reserve.worst_debit.clone() });
+            }
+        }
+        Ok(funded(&Opt::Some { value: component.component.amount.clone() }, &reserves,
+            &Opt::Some { value: needed.clone() }))
     }
 
     /// Look up the exchange-assigned `order_id` bound to `(origin, account, client_order_id)`.

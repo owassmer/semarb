@@ -1781,28 +1781,28 @@ structure policy_operator.SymbolicTransition where
   elapsed : amount.ScalarExpr Std.Usize
 
 /-- [exact::policy_invariant::StateIncrement]
-    Source: 'exact/src/policy_invariant.rs', lines 576:0-579:1
+    Source: 'exact/src/policy_invariant.rs', lines 791:0-794:1
     Visibility: public -/
 structure policy_invariant.StateIncrement where
   coordinate : Std.Usize
   delta : amount.ScalarExpr Std.Usize
 
 /-- [exact::policy_invariant::EventUpdate]
-    Source: 'exact/src/policy_invariant.rs', lines 585:0-588:1
+    Source: 'exact/src/policy_invariant.rs', lines 800:0-803:1
     Visibility: public -/
 structure policy_invariant.EventUpdate where
   substitution : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
   increments : alloc.vec.Vec policy_invariant.StateIncrement
 
 /-- [exact::policy_invariant::CashMaintenance]
-    Source: 'exact/src/policy_invariant.rs', lines 97:0-102:1
+    Source: 'exact/src/policy_invariant.rs', lines 117:0-122:1
     Visibility: public -/
 structure policy_invariant.CashMaintenance where
   coordinate : Std.Usize
   required : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
 
 /-- [exact::policy_invariant::InvariantEvent]
-    Source: 'exact/src/policy_invariant.rs', lines 90:0-94:1
+    Source: 'exact/src/policy_invariant.rs', lines 110:0-114:1
     Visibility: public -/
 structure policy_invariant.InvariantEvent where
   updated : alloc.vec.Vec Std.Usize
@@ -1824,7 +1824,7 @@ structure policy_interval.ScalarInterval where
   upper : num.Q
 
 /-- [exact::policy_invariant::InvariantProgram]
-    Source: 'exact/src/policy_invariant.rs', lines 105:0-116:1
+    Source: 'exact/src/policy_invariant.rs', lines 125:0-136:1
     Visibility: public -/
 structure policy_invariant.InvariantProgram where
   dimension : Std.Usize
@@ -2117,7 +2117,7 @@ structure policy_growth.BellmanParameters where
   log_terms : Std.U64
 
 /-- [exact::policy_invariant::ImplicationProof]
-    Source: 'exact/src/policy_invariant.rs', lines 31:0-51:1
+    Source: 'exact/src/policy_invariant.rs', lines 31:0-60:1
     Visibility: public -/
 @[discriminant isize]
 inductive policy_invariant.ImplicationProof where
@@ -2135,9 +2135,30 @@ inductive policy_invariant.ImplicationProof where
   policy_invariant.ImplicationProof →
   policy_invariant.ImplicationProof →
   policy_invariant.ImplicationProof
+| Condition :
+  amount.ScalarExpr Std.Usize →
+  amount.ScalarExpr Std.Usize →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof
+
+/-- [exact::policy_log_bound::LogRatioWitness]
+    Source: 'exact/src/policy_log_bound.rs', lines 61:0-72:1
+    Visibility: public -/
+structure policy_log_bound.LogRatioWitness where
+  numerator : Std.Usize
+  denominator : Std.Usize
+  coefficient : num.PosQ
+  ratio : amount.ScalarExpr Std.Usize
+  denominator_floor : num.Q
+  floor_proof : policy_invariant.ImplicationProof
+  ratio_floor : num.Q
+  ratio_floor_proof : policy_invariant.ImplicationProof
+  product_lower_proof : policy_invariant.ImplicationProof
+  product_upper_proof : policy_invariant.ImplicationProof
 
 /-- [exact::policy_log_bound::LogComparisonWitness]
-    Source: 'exact/src/policy_log_bound.rs', lines 38:0-46:1
+    Source: 'exact/src/policy_log_bound.rs', lines 47:0-55:1
     Visibility: public -/
 structure policy_log_bound.LogComparisonWitness where
   numerator : Std.Usize
@@ -2149,7 +2170,7 @@ structure policy_log_bound.LogComparisonWitness where
   comparison_proof : policy_invariant.ImplicationProof
 
 /-- [exact::policy_log_bound::LogBoundWitness]
-    Source: 'exact/src/policy_log_bound.rs', lines 23:0-32:1
+    Source: 'exact/src/policy_log_bound.rs', lines 24:0-41:1
     Visibility: public -/
 @[discriminant isize]
 inductive policy_log_bound.LogBoundWitness where
@@ -2162,9 +2183,15 @@ inductive policy_log_bound.LogBoundWitness where
   policy_invariant.ImplicationProof →
   num.PosQ →
   policy_log_bound.LogBoundWitness
+| Secant :
+  num.Q →
+  policy_invariant.ImplicationProof →
+  num.Q →
+  policy_invariant.ImplicationProof →
+  policy_log_bound.LogBoundWitness
 
 /-- [exact::policy_log_bound::ResidualCertificate]
-    Source: 'exact/src/policy_log_bound.rs', lines 49:0-65:1
+    Source: 'exact/src/policy_log_bound.rs', lines 75:0-99:1
     Visibility: public -/
 @[discriminant isize]
 inductive policy_log_bound.ResidualCertificate where
@@ -2176,6 +2203,12 @@ inductive policy_log_bound.ResidualCertificate where
   policy_invariant.ImplicationProof →
   policy_log_bound.ResidualCertificate
 | LogComparisons :
+  alloc.vec.Vec policy_log_bound.LogComparisonWitness →
+  alloc.vec.Vec policy_log_bound.LogBoundWitness →
+  policy_invariant.ImplicationProof →
+  policy_log_bound.ResidualCertificate
+| LogRatios :
+  alloc.vec.Vec policy_log_bound.LogRatioWitness →
   alloc.vec.Vec policy_log_bound.LogComparisonWitness →
   alloc.vec.Vec policy_log_bound.LogBoundWitness →
   policy_invariant.ImplicationProof →
@@ -2207,32 +2240,38 @@ structure policy_growth.PolicyGrowthWitness where
   events : alloc.vec.Vec policy_growth.EventBellmanWitness
 
 /-- [exact::policy_invariant::InvariantWitness]
-    Source: 'exact/src/policy_invariant.rs', lines 119:0-124:1
+    Source: 'exact/src/policy_invariant.rs', lines 139:0-144:1
     Visibility: public -/
 structure policy_invariant.InvariantWitness where
   invariants : alloc.vec.Vec policy_invariant.StateConstraint
   positive_wealth_floor : num.Q
   proofs : alloc.vec.Vec policy_invariant.ImplicationProof
 
+/-- [exact::policy_invariant::Implication]
+    Source: 'exact/src/policy_invariant.rs', lines 147:0-151:1
+    Visibility: public -/
+structure policy_invariant.Implication where
+  target : policy_invariant.StateConstraint
+  premises : alloc.vec.Vec policy_invariant.StateConstraint
+  bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)
+
 /-- [exact::policy_log_bound::LogReduction]
-    Source: 'exact/src/policy_log_bound.rs', lines 334:0-337:1 -/
+    Source: 'exact/src/policy_log_bound.rs', lines 445:0-448:1 -/
 structure policy_log_bound.LogReduction where
   scalar : amount.ScalarExpr Std.Usize
   coefficients : alloc.vec.Vec num.Q
 
+/-- [exact::policy_log_bound::RatioReduction]
+    Source: 'exact/src/policy_log_bound.rs', lines 643:0-646:1 -/
+structure policy_log_bound.RatioReduction where
+  coefficients : alloc.vec.Vec num.Q
+  logarithms : alloc.vec.Vec policy_residual.LogTerm
+
 /-- [exact::policy_invariant::InvariantClaimGroup]
-    Source: 'exact/src/policy_invariant.rs', lines 759:0-763:1
+    Source: 'exact/src/policy_invariant.rs', lines 974:0-978:1
     Visibility: public -/
 structure policy_invariant.InvariantClaimGroup where
   targets : alloc.vec.Vec policy_invariant.StateConstraint
-  premises : alloc.vec.Vec policy_invariant.StateConstraint
-  bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)
-
-/-- [exact::policy_invariant::Implication]
-    Source: 'exact/src/policy_invariant.rs', lines 127:0-131:1
-    Visibility: public -/
-structure policy_invariant.Implication where
-  target : policy_invariant.StateConstraint
   premises : alloc.vec.Vec policy_invariant.StateConstraint
   bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)
 

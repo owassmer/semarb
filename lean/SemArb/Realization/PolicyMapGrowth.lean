@@ -1,6 +1,7 @@
 import SemArb.Realization.PolicyMapSupport
 import SemArb.Realization.PolicyMapVerification
 import SemArb.Realization.PolicyGrowthResources
+import SemArb.Realization.PolicyMapAggregateSupport
 
 /-! The joint map growth entry consumes the same source events as the invariant
 checker. Native lookup facts are supplied by the checked map constructor, and every
@@ -20,29 +21,16 @@ open SemArb.Realization.PolicyMapEventClaims SemArb.Realization.PolicyMapSupport
 open SemArb.Realization.PolicyMapVerification SemArb.Realization.PolicyGrowth
 open SemArb.Realization.PolicySourceBellman SemArb.Realization.PolicyState
 open SemArb.Realization.PolicyStateCost
+open SemArb.Realization.PolicyMapAggregateSupport
 
 /-- Original event, map-declaration and witness syntax capacities. These bounds
 concern the exact constructors' representation, not the financial state domain. -/
-structure MapEventResources (program : policy_invariant.InvariantProgram)
+abbrev MapEventResources (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (invariant : policy_map_program.MapInvariantWitness)
     (index : Std.Usize) (hi : index.val < program.events.val.length)
-    (hm : index.val < maps.events.val.length) (B C L D : Nat) : Prop where
-  transition : TransitionWF (program.events.val[index.val]'hi).transition
-  maintenance : ∀ cash ∈ (program.events.val[index.val]'hi).cash.val,
-    InputsWF (alloc.vec.Vec.deref cash.required).val
-  original : EventSourceStorage program invariant.global (program.events.val[index.val]'hi)
-    (alloc.vec.Vec.deref invariant.global.proofs) B C
-  map_length : maps.maps.val.length < Usize.max
-  access_shape : (maps.events.val[index.val]'hm).accesses.val.length = maps.maps.val.length
-  predicate_shape : invariant.predicates.val.length = maps.maps.val.length
-  lookups : ∀ (j : Nat) (hj : j < maps.maps.val.length),
-    LookupSourceStorage program (maps.maps.val[j]'hj).schema
-      (accessesAt (maps.events.val[index.val]'hm) j) (predicatesAt invariant j) D
-  lookup_count : ∀ (j : Nat) (_hj : j < maps.maps.val.length),
-    lookupCount (accessesAt (maps.events.val[index.val]'hm) j).val
-      (predicatesAt invariant j).val ≤ L
-  premise_capacity : eventPremiseCount program invariant.global (program.events.val[index.val]'hi) +
-    maps.maps.val.length * L < Usize.max
+    (hm : index.val < maps.events.val.length) (B C L D A E : Nat) : Prop :=
+  GlobalAggregateBudget program maps invariant (program.events.val[index.val]'hi)
+    (maps.events.val[index.val]'hm) B C D L A E
 
 /-- An intermediate representation contract. The source-only resource wrapper
 derives it from the original program and witness syntax. -/
@@ -51,7 +39,7 @@ structure MapEventConstructionStorage (program : policy_invariant.InvariantProgr
     (index : Std.Usize) (moments : policy_growth.ConditionalMoments)
     (parameters : policy_growth.BellmanParameters) (witness : policy_growth.EventBellmanWitness) : Prop where
   claims : ∀ group,
-    policy_map_program.map_global_event_claims program maps invariant index = ok (.Some group) →
+    policy_map_program.map_global_event_claims_with_aggregates program maps invariant index = ok (.Some group) →
     BellmanClaimStorage program index .Lower moments parameters witness group.claims
 
 def MapBellmanEstablished (program : policy_invariant.InvariantProgram)
@@ -68,6 +56,7 @@ def MapBellmanEstablished (program : policy_invariant.InvariantProgram)
   ∀ env, PolicyInterval.BoxContains (alloc.vec.Vec.deref program.bounds) env →
     SourceSupport program invariant.global (program.events.val[index.val]'hi) env →
     JointLookupConditions program maps invariant (maps.events.val[index.val]'hm) env →
+    JointAggregateConditions program maps invariant (maps.events.val[index.val]'hm) env →
     0 ≤ expressionValue (program.events.val[index.val]'hi).transition.elapsed env ∧
     0 ≤ sourceBellmanValue program (program.events.val[index.val]'hi) hwf
       parameters.bias parameters.rate .Lower (alloc.vec.Vec.deref moments.features)
@@ -80,23 +69,22 @@ theorem map_bellman_event_spec (program : policy_invariant.InvariantProgram)
     (index : Std.Usize) (hi : index.val < program.events.val.length)
     (hm : index.val < maps.events.val.length)
     (moments : policy_growth.ConditionalMoments) (parameters : policy_growth.BellmanParameters)
-    (witness : policy_growth.EventBellmanWitness) (B C L D RB RC RD : Nat)
-    (source : MapEventResources program maps invariant index hi hm B C L D)
+    (witness : policy_growth.EventBellmanWitness) (B C L D A E RB RC RD : Nat)
+    (source : MapEventResources program maps invariant index hi hm B C L D A E)
     (bellman : BellmanResources program parameters.bias parameters.rate
       (alloc.vec.Vec.deref moments.features) (alloc.vec.Vec.deref witness.moment_multipliers) RB RC RD)
     (elapsedCapacity : 2 * (formLimbCap (program.events.val[index.val]'hi).transition.elapsed + 1) + 4 < Usize.max)
     (storage : MapEventConstructionStorage program maps invariant index moments parameters witness) :
-    policy_map_program.map_global_event_claims program maps invariant index ⦃ result => match result with
+    policy_map_program.map_global_event_claims_with_aggregates program maps invariant index ⦃ result => match result with
       | .None => True
       | .Some group =>
         policy_growth.check_bellman_claim_group program index .Lower moments parameters witness group.claims
           ⦃ result => match result with
-            | .Established _ => MapBellmanEstablished program maps invariant index hi hm source.transition
+            | .Established _ => MapBellmanEstablished program maps invariant index hi hm source.base.transition
                 moments parameters witness
             | .Rejected _ | .Refuted _ _ _ => True ⦄ ⦄ := by
-  apply spec_mono (spec_with_eq _ _ (map_global_event_claims_spec program maps invariant index hi hm
-    source.transition source.maintenance B C L D source.original source.map_length
-    source.access_shape source.predicate_shape source.lookups source.lookup_count source.premise_capacity))
+  apply spec_mono (spec_with_eq _ _ (map_global_event_with_aggregates_spec program maps invariant index hi hm
+    B C D L A E source))
   intro result hresult
   cases result with
   | None => trivial
@@ -110,9 +98,10 @@ theorem map_bellman_event_spec (program : policy_invariant.InvariantProgram)
     | Refuted kind location violation => trivial
     | Established checkedUnit =>
       refine ⟨hchecked.1, hchecked.2.1, hchecked.2.2.1, ?_⟩
-      intro env hbox hsource hlookup
-      exact hchecked.2.2.2 env (by simpa only [hgroup.bounds] using hbox)
-        (hgroup.premises env hsource hlookup)
+      intro env hbox hsource hlookup haggregates
+      exact hchecked.2.2.2 env (by simpa only [hgroup.1.2.2.2] using hbox)
+        (aggregate_global_premises program maps invariant _ _ source.base.transition source.base.maintenance
+          B C A group hgroup.2 env hsource hlookup haggregates)
 
 theorem check_map_growth_events_spec (program : policy_invariant.InvariantProgram)
     (maps : policy_map_program.MapProgram) (invariant : policy_map_program.MapInvariantWitness)
@@ -122,7 +111,7 @@ theorem check_map_growth_events_spec (program : policy_invariant.InvariantProgra
     (hw : witnesses.val.length = program.events.val.length)
     (hlen : program.events.val.length < Usize.max)
     (hevent : ∀ (index : Std.Usize) (hi : index.val < program.events.val.length),
-      policy_map_program.map_global_event_claims program maps invariant index ⦃ result => match result with
+      policy_map_program.map_global_event_claims_with_aggregates program maps invariant index ⦃ result => match result with
         | .None => True
         | .Some group =>
           policy_growth.check_bellman_claim_group program index .Lower
@@ -242,7 +231,7 @@ theorem check_map_policy_growth_composition_spec {Rank : Type} [WellFoundedRelat
     (hevent : ∀ (hm : moments.val.length = program.events.val.length)
       (hw : witness.events.val.length = program.events.val.length)
       (index : Std.Usize) (hi : index.val < program.events.val.length),
-      policy_map_program.map_global_event_claims program maps invariant index ⦃ result => match result with
+      policy_map_program.map_global_event_claims_with_aggregates program maps invariant index ⦃ result => match result with
         | .None => True
         | .Some group =>
           policy_growth.check_bellman_claim_group program index .Lower

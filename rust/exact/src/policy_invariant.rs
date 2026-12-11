@@ -14,8 +14,8 @@ use crate::opt::Opt;
 use crate::policy_interval::ScalarInterval;
 use crate::policy_normalization::normalized_interval;
 use crate::policy_operator::{
-    SymbolicPath, SymbolicTransition, add_expression, cash_surpluses, constant_expression,
-    posting_expression, substitute_expression, subtract_expression,
+    add_expression, cash_surpluses, constant_expression, posting_expression, substitute_expression,
+    subtract_expression, SymbolicPath, SymbolicTransition,
 };
 
 /// `sum coefficients[i] * state[i] + remainder >= 0`. The remainder retains its original
@@ -48,6 +48,15 @@ pub enum ImplicationProof {
         upper: Box<ImplicationProof>,
         child: Box<ImplicationProof>,
     },
+    /// Both closed halfspaces cover the original unbounded domain. Matching source
+    /// conditionals are rewritten within each child; the otherwise proof covers a
+    /// conservative closure, but its transfer to the parent is used only when left>right.
+    Condition {
+        left: ScalarExpr<usize>,
+        right: ScalarExpr<usize>,
+        when_le: Box<ImplicationProof>,
+        otherwise: Box<ImplicationProof>,
+    },
 }
 
 impl Clone for ImplicationProof {
@@ -79,6 +88,17 @@ impl Clone for ImplicationProof {
                 lower: lower.clone(),
                 upper: upper.clone(),
                 child: child.clone(),
+            },
+            Self::Condition {
+                left,
+                right,
+                when_le,
+                otherwise,
+            } => Self::Condition {
+                left: left.clone(),
+                right: right.clone(),
+                when_le: when_le.clone(),
+                otherwise: otherwise.clone(),
             },
         }
     }
@@ -428,6 +448,148 @@ pub fn intersect_bounds(
     Opt::Some { value: out }
 }
 
+/// Substitute only the structurally identical source comparison. Every other expression
+/// constructor, coordinate, rounding quantum and fallback remains present in the child.
+pub fn condition_expression(
+    expression: &ScalarExpr<usize>,
+    left: &ScalarExpr<usize>,
+    right: &ScalarExpr<usize>,
+    when_le: bool,
+) -> ScalarExpr<usize> {
+    match expression {
+        ScalarExpr::Const { .. } | ScalarExpr::Input { .. } => expression.clone(),
+        ScalarExpr::Add { a, b } => ScalarExpr::Add {
+            a: Box::new(condition_expression(a, left, right, when_le)),
+            b: Box::new(condition_expression(b, left, right, when_le)),
+        },
+        ScalarExpr::Mul { a, b } => ScalarExpr::Mul {
+            a: Box::new(condition_expression(a, left, right, when_le)),
+            b: Box::new(condition_expression(b, left, right, when_le)),
+        },
+        ScalarExpr::Neg { a } => ScalarExpr::Neg {
+            a: Box::new(condition_expression(a, left, right, when_le)),
+        },
+        ScalarExpr::DivOr { a, b, otherwise } => ScalarExpr::DivOr {
+            a: Box::new(condition_expression(a, left, right, when_le)),
+            b: Box::new(condition_expression(b, left, right, when_le)),
+            otherwise: Box::new(condition_expression(otherwise, left, right, when_le)),
+        },
+        ScalarExpr::Least { a, b } => ScalarExpr::Least {
+            a: Box::new(condition_expression(a, left, right, when_le)),
+            b: Box::new(condition_expression(b, left, right, when_le)),
+        },
+        ScalarExpr::Greatest { a, b } => ScalarExpr::Greatest {
+            a: Box::new(condition_expression(a, left, right, when_le)),
+            b: Box::new(condition_expression(b, left, right, when_le)),
+        },
+        ScalarExpr::IfLe {
+            a,
+            b,
+            when_le: selected,
+            otherwise,
+        } => {
+            if **a == *left && **b == *right {
+                if when_le {
+                    condition_expression(selected, left, right, when_le)
+                } else {
+                    condition_expression(otherwise, left, right, when_le)
+                }
+            } else {
+                ScalarExpr::IfLe {
+                    a: Box::new(condition_expression(a, left, right, when_le)),
+                    b: Box::new(condition_expression(b, left, right, when_le)),
+                    when_le: Box::new(condition_expression(selected, left, right, when_le)),
+                    otherwise: Box::new(condition_expression(otherwise, left, right, when_le)),
+                }
+            }
+        }
+        ScalarExpr::Round { mode, quantum, a } => ScalarExpr::Round {
+            mode: *mode,
+            quantum: quantum.clone(),
+            a: Box::new(condition_expression(a, left, right, when_le)),
+        },
+    }
+}
+
+/// Validate and rewrite one original constraint before it enters a conditional proof child.
+pub fn condition_constraint(
+    state: &[usize],
+    constraint: &StateConstraint,
+    dimension: usize,
+    left: &ScalarExpr<usize>,
+    right: &ScalarExpr<usize>,
+    when_le: bool,
+) -> Opt<StateConstraint> {
+    let coefficients_valid = constraint.coefficients.len() == state.len();
+    let remainder_valid = expression_in_dimension(&constraint.remainder, dimension);
+    if !(coefficients_valid & remainder_valid) {
+        return Opt::None;
+    }
+    Opt::Some {
+        value: StateConstraint {
+            coefficients: constraint.coefficients.clone(),
+            remainder: condition_expression(&constraint.remainder, left, right, when_le),
+        },
+    }
+}
+
+/// Build one proof child without imposing a finite enclosure on any original coordinate.
+/// The otherwise child proves left-right>=0 as a stronger obligation than the actual
+/// strict branch; equality continues to select the when_le arm in the source expression.
+pub fn condition_implication(
+    state: &[usize],
+    target: &StateConstraint,
+    premises: &[StateConstraint],
+    bounds: &[Opt<ScalarInterval>],
+    left: &ScalarExpr<usize>,
+    right: &ScalarExpr<usize>,
+    when_le: bool,
+) -> Opt<Implication> {
+    if !state_indices_valid(bounds.len(), state)
+        || !expression_in_dimension(left, bounds.len())
+        || !expression_in_dimension(right, bounds.len())
+        || target.coefficients.len() != state.len()
+        || !expression_in_dimension(&target.remainder, bounds.len())
+    {
+        return Opt::None;
+    }
+    let mut child_premises = Vec::new();
+    let mut index = 0;
+    let mut valid = true;
+    while index < premises.len() && valid {
+        match condition_constraint(state, &premises[index], bounds.len(), left, right, when_le) {
+            Opt::None => valid = false,
+            Opt::Some { value } => child_premises.push(value),
+        }
+        index += 1;
+    }
+    if !valid {
+        return Opt::None;
+    }
+    let comparison = if when_le {
+        subtract_expression(right, left)
+    } else {
+        subtract_expression(left, right)
+    };
+    child_premises.push(crate::policy_state::state_form(state, &comparison));
+    let mut child_bounds = Vec::new();
+    let mut index = 0;
+    while index < bounds.len() {
+        child_bounds.push(bounds[index].clone());
+        index += 1;
+    }
+    Opt::Some {
+        value: Implication {
+            target: StateConstraint {
+                coefficients: target.coefficients.clone(),
+                remainder: condition_expression(&target.remainder, left, right, when_le),
+            },
+            premises: child_premises,
+            bounds: child_bounds,
+        },
+    }
+}
+
 /// Establish an inequality throughout every original source valuation in the covered box
 /// satisfying all supplied source/invariant premises. Failure to enclose is not a fabricated
 /// financial counterexample; the certificate search retains the original source domain.
@@ -566,6 +728,59 @@ pub fn check_implication(
                 Opt::Some { value } => value,
             };
             check_implication(state, target, premises, &child_bounds, child)
+        }
+        ImplicationProof::Condition {
+            left,
+            right,
+            when_le,
+            otherwise,
+        } => {
+            let lower =
+                match condition_implication(state, target, premises, bounds, left, right, true) {
+                    Opt::None => {
+                        return Verdict::Rejected {
+                            reason: RejectReason::InvalidBasis,
+                        }
+                    }
+                    Opt::Some { value } => value,
+                };
+            let upper =
+                match condition_implication(state, target, premises, bounds, left, right, false) {
+                    Opt::None => {
+                        return Verdict::Rejected {
+                            reason: RejectReason::InvalidBasis,
+                        }
+                    }
+                    Opt::Some { value } => value,
+                };
+            match check_implication(
+                state,
+                &lower.target,
+                &lower.premises,
+                &lower.bounds,
+                when_le,
+            ) {
+                Verdict::Established { checked: () } => {}
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted {
+                    kind,
+                    loc,
+                    violation,
+                } => {
+                    return Verdict::Refuted {
+                        kind,
+                        loc,
+                        violation,
+                    };
+                }
+            }
+            check_implication(
+                state,
+                &upper.target,
+                &upper.premises,
+                &upper.bounds,
+                otherwise,
+            )
         }
     }
 }

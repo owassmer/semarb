@@ -3,7 +3,7 @@ use exact::certificate::Verdict;
 use exact::conservation::Occurrence;
 use exact::num::Q;
 use exact::opt::Opt;
-use exact::policy_invariant::{ImplicationProof, check_implication, implication_residual};
+use exact::policy_invariant::{check_implication, implication_residual, ImplicationProof};
 use exact::policy_operator::{add_expression, constant_expression, subtract_expression};
 use exact::policy_state::state_form;
 

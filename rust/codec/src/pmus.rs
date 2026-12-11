@@ -16,10 +16,13 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{AccountFact, Event, FeePostingInputs, LifecycleKind, PositionFact, PostingInputs, RfqAction, TermRole};
+use view::{
+    AccountFact, Event, FeePostingInputs, LifecycleKind, PositionFact, PostingInputs, RfqAction,
+    TermRole,
+};
 
-use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 use crate::DecodeError;
+use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 
 const ORIGIN: &str = "polymarket-us";
 
@@ -61,10 +64,19 @@ pub fn decode(
 }
 
 fn decode_settlement(channel: &str, value: &Value) -> Result<Vec<Event>, DecodeError> {
-    let slug = value.get("slug").and_then(Value::as_str).filter(|slug| !slug.is_empty())
+    let slug = value
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|slug| !slug.is_empty())
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "settlement missing market slug"))?;
-    let payout = parse_q_value(ORIGIN, channel, "settlement", value.get("settlement")
-        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "settlement missing value"))?)?;
+    let payout = parse_q_value(
+        ORIGIN,
+        channel,
+        "settlement",
+        value
+            .get("settlement")
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "settlement missing value"))?,
+    )?;
     Ok(vec![Event::Determination {
         listing: listing(slug),
         value: payout,
@@ -212,7 +224,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             ORIGIN,
                             channel,
                             format!("unsupported PMUS intent {other:?}"),
-                        ))
+                        ));
                     }
                 };
                 let cash_direction =
@@ -253,45 +265,95 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 position_inputs.posting_id = format!("position:{ex_id}");
                 position_inputs.kind = "execution_position".to_owned();
                 if let Some(executed_at) = effective_at.as_ref() {
-                    events.push(Event::AccountEvidence { origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
-                        fact: AccountFact::ExecutionFeeAssessment { assessment: Box::new(view::ExecutionFeeAssessment {
-                            occurrence_id: crate::accounting::identity(&[ORIGIN, account, "execution-fee", ex_id]),
-                            record_id: ex_id.to_owned(), posting_id: format!("trade_f:{ex_id}"), order_id: order_id.to_owned(),
-                            listing: listing(slug), assessed_fee: fee.clone(), executed_at: executed_at.clone(),
-                        }) },
+                    events.push(Event::AccountEvidence {
+                        origin: ORIGIN.to_owned(),
+                        account: account.to_owned(),
+                        asset: usd_asset(),
+                        fact: AccountFact::ExecutionFeeAssessment {
+                            assessment: Box::new(view::ExecutionFeeAssessment {
+                                occurrence_id: crate::accounting::identity(&[
+                                    ORIGIN,
+                                    account,
+                                    "execution-fee",
+                                    ex_id,
+                                ]),
+                                record_id: ex_id.to_owned(),
+                                posting_id: format!("trade_f:{ex_id}"),
+                                order_id: order_id.to_owned(),
+                                listing: listing(slug),
+                                assessed_fee: fee.clone(),
+                                executed_at: executed_at.clone(),
+                            }),
+                        },
                     });
                 }
                 if let (Some(inserted), Some(executed_at), Some(cumulative)) = (
-                    ex.get("order").and_then(|order| order.get("insertTime")).and_then(Value::as_str),
+                    ex.get("order")
+                        .and_then(|order| order.get("insertTime"))
+                        .and_then(Value::as_str),
                     effective_at.as_ref(),
                     ex.get("order").and_then(|order| order.get("cumQuantity")),
                 ) {
-                    let terms_at = parse_rfc3339(ORIGIN, inserted).ok_or_else(||
-                        DecodeError::new(ORIGIN, channel, "invalid native order insertion time"))?;
-                    let cumulative_quantity = parse_q_value(ORIGIN, channel, "order.cumQuantity", cumulative)?;
+                    let terms_at = parse_rfc3339(ORIGIN, inserted).ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "invalid native order insertion time")
+                    })?;
+                    let cumulative_quantity =
+                        parse_q_value(ORIGIN, channel, "order.cumQuantity", cumulative)?;
                     let mut context = vec![("native_intent".to_owned(), intent.to_owned())];
-                    if ex.get("order").and_then(|order| order.get("manualOrderIndicator")).and_then(Value::as_str)
-                        == Some("MANUAL_ORDER_INDICATOR_AUTOMATIC") {
+                    if ex
+                        .get("order")
+                        .and_then(|order| order.get("manualOrderIndicator"))
+                        .and_then(Value::as_str)
+                        == Some("MANUAL_ORDER_INDICATOR_AUTOMATIC")
+                    {
                         context.push(("order_entry".to_owned(), "api".to_owned()));
                     }
-                    if tr.get("comboLegDetails").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                    if tr
+                        .get("comboLegDetails")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                    {
                         context.push(("product_kind".to_owned(), "straight".to_owned()));
                     }
                     events.push(Event::AccountEvidence {
-                        origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+                        origin: ORIGIN.to_owned(),
+                        account: account.to_owned(),
+                        asset: usd_asset(),
                         fact: AccountFact::FeePostingInputs {
                             posting: Box::new(FeePostingInputs {
-                                occurrence_id: crate::accounting::identity(&[ORIGIN, account, "execution-fee", ex_id]),
-                                record_id: ex_id.to_owned(), posting_id: format!("trade_f:{ex_id}"),
-                                order_id: order_id.to_owned(), listing: listing(slug),
-                                role: if is_agg { TermRole::Taker } else { TermRole::Maker },
-                                terms_at, executed_at: executed_at.clone(),
+                                occurrence_id: crate::accounting::identity(&[
+                                    ORIGIN,
+                                    account,
+                                    "execution-fee",
+                                    ex_id,
+                                ]),
+                                record_id: ex_id.to_owned(),
+                                posting_id: format!("trade_f:{ex_id}"),
+                                order_id: order_id.to_owned(),
+                                listing: listing(slug),
+                                role: if is_agg {
+                                    TermRole::Taker
+                                } else {
+                                    TermRole::Maker
+                                },
+                                terms_at,
+                                executed_at: executed_at.clone(),
                                 cumulative_quantity: Some(cumulative_quantity),
-                                quantity: qty.clone(), native_price: price.clone(), yes_price: price.clone(),
-                                outlay_price: if matches!(intent, "ORDER_INTENT_BUY_SHORT" | "ORDER_INTENT_SELL_SHORT") {
+                                quantity: qty.clone(),
+                                native_price: price.clone(),
+                                yes_price: price.clone(),
+                                outlay_price: if matches!(
+                                    intent,
+                                    "ORDER_INTENT_BUY_SHORT" | "ORDER_INTENT_SELL_SHORT"
+                                ) {
                                     Q::one().sub(&price)
-                                } else { price.clone() },
-                                is_buy: matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT"),
+                                } else {
+                                    price.clone()
+                                },
+                                is_buy: matches!(
+                                    intent,
+                                    "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT"
+                                ),
                                 context,
                             }),
                         },
@@ -450,7 +512,10 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing side price"))?,
                 )?;
                 let resolution_id = crate::accounting::identity(&[
-                    ORIGIN, account, "position-resolution", &record_id,
+                    ORIGIN,
+                    account,
+                    "position-resolution",
+                    &record_id,
                 ]);
                 let cash_posting_id = format!("res:{resolution_id}");
                 let position_posting_id = format!("resolution:{resolution_id}");
@@ -470,7 +535,10 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     fact: AccountFact::PostingInputs {
                         posting: PostingInputs {
                             occurrence_id: crate::accounting::identity(&[
-                                ORIGIN, account, "cash-resolution", &record_id,
+                                ORIGIN,
+                                account,
+                                "cash-resolution",
+                                &record_id,
                             ]),
                             record_id: record_id.clone(),
                             posting_id: cash_posting_id,
@@ -577,7 +645,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             ORIGIN,
                             channel,
                             format!("unsupported balance change status {other:?}"),
-                        ))
+                        ));
                     }
                 };
                 // The authenticated transfer occurrence states the cash actually credited,
@@ -591,7 +659,9 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 };
                 let direction = if kind == "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL" {
                     Q::one().neg()
-                } else { Q::one() };
+                } else {
+                    Q::one()
+                };
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -607,11 +677,19 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     asset: usd_asset(),
                     fact: AccountFact::PostingInputs {
                         posting: PostingInputs {
-                            occurrence_id: crate::accounting::identity(&[ORIGIN, account, "balance-change", tx_id]),
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                account,
+                                "balance-change",
+                                tx_id,
+                            ]),
                             record_id: tx_id.to_owned(),
                             posting_id: format!("abc:{tx_id}"),
                             kind: "cash_transfer".to_owned(),
-                            listing: Agreement::of(Scoped::of(b"polymarket-us account", account.as_bytes())),
+                            listing: Agreement::of(Scoped::of(
+                                b"polymarket-us account",
+                                account.as_bytes(),
+                            )),
                             inputs: vec![
                                 ("transaction_amount".to_owned(), transaction_amount),
                                 ("cash_direction".to_owned(), direction),
@@ -627,7 +705,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     ORIGIN,
                     channel,
                     format!("unsupported PMUS activity type {other:?}"),
-                ))
+                ));
             }
         }
     }
@@ -856,6 +934,13 @@ fn decode_rest_book(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Ev
 
 fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut list: Vec<&Value> = Vec::new();
+    if channel == "rest/orders" && val.get("orders").and_then(Value::as_array).is_none() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "order inventory response missing orders array",
+        ));
+    }
     if let Some(arr) = val.get("orders").and_then(Value::as_array) {
         for item in arr {
             list.push(item);
@@ -883,7 +968,7 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
                     ORIGIN,
                     channel,
                     format!("unexpected PMUS order intent {other:?}"),
-                ))
+                ));
             }
             None => match o.get("side").and_then(Value::as_str) {
                 Some("ORDER_SIDE_BUY") => Side::Buy,
@@ -893,7 +978,7 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
                         ORIGIN,
                         channel,
                         format!("unexpected PMUS order side {other:?}"),
-                    ))
+                    ));
                 }
             },
         };
@@ -951,8 +1036,10 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
             client_order_id,
             side,
             context: match o.get("intent").and_then(Value::as_str) {
-                Some(intent) => vec![("native_intent".to_owned(), intent.to_owned()),
-                    ("native_price_field".to_owned(), "price".to_owned())],
+                Some(intent) => vec![
+                    ("native_intent".to_owned(), intent.to_owned()),
+                    ("native_price_field".to_owned(), "price".to_owned()),
+                ],
                 None => Vec::new(),
             },
             limit,
@@ -1219,7 +1306,7 @@ fn decode_ws_markets(
                     ORIGIN,
                     channel,
                     format!("unexpected PMUS WS trade side {other:?}"),
-                ))
+                ));
             }
         };
         return Ok(vec![Event::TradePrint {
@@ -1296,7 +1383,7 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                                     ORIGIN,
                                     channel,
                                     format!("unexpected PMUS execution order intent {other:?}"),
-                                ))
+                                ));
                             }
                         };
                         let qty = parse_q_value(ORIGIN, channel, "lastShares", sh_v)?;
@@ -1408,7 +1495,7 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         ORIGIN,
                         channel,
                         format!("unexpected PMUS rfqTrade aggressorSide {other:?}"),
-                    ))
+                    ));
                 }
             };
             return Ok(vec![Event::TradePrint {

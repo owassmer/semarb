@@ -10,9 +10,9 @@ use exact::policy_invariant::{
     InvariantEvent, InvariantProgram, InvariantWitness, StateConstraint,
 };
 use exact::policy_map::{
-    map_aggregate_change, map_alias_constraints, map_coordinates, map_default_constraints,
-    map_initial_predicate, map_next_values, map_value_frame, MapAccess, MapAggregate, MapCell,
-    MapSchema,
+    map_aggregate_bound, map_aggregate_change, map_alias_constraints, map_coordinates,
+    map_default_constraints, map_initial_predicate, map_next_values, map_value_frame, MapAccess,
+    MapAggregate, MapCell, MapSchema,
 };
 use exact::policy_operator::{
     constant_expression, SymbolicPath, SymbolicPosting, SymbolicTransition,
@@ -130,6 +130,53 @@ fn coincident_native_keys_sum_original_increments_once() {
     assert!(eval(&some(map_next_values(&accesses, 0))[0], &values) == Q::from_u64(9));
     assert!(eval(&some(map_next_values(&accesses, 1))[0], &values) == Q::from_u64(10));
     assert!(eval(&change, &values) == Q::from_u64(5));
+}
+
+#[test]
+fn full_owned_aggregate_covers_each_distinct_original_lookup_once() {
+    let (program, map, accesses, mut values) = source();
+    let aggregate = MapAggregate {
+        coordinate: 0,
+        contribution: input(2),
+    };
+    // Three original owned cells contribute 7, 5 and 8; both first lookups name
+    // the seven-unit cell, so the untouched commitment is thirteen, not six.
+    values[0] = Q::from_u64(20);
+    let bound = some(map_aggregate_bound(
+        &program,
+        &map,
+        &accesses,
+        &aggregate,
+        &[input(2)],
+    ));
+    assert!(eval(&bound, &values) == Q::from_u64(13));
+    values[6] = Q::from_u64(13);
+    values[4] = Q::from_u64(5);
+    assert!(eval(&bound, &values) == Q::from_u64(8));
+    values[0] = Q::from_u64(3);
+    assert!(
+        eval(&bound, &values).is_negative(),
+        "an invented aggregate cannot cover the original obligations"
+    );
+    assert!(matches!(
+        map_aggregate_bound(&program, &map, &accesses, &aggregate, &[]),
+        Opt::None
+    ));
+    assert!(
+        matches!(
+            map_aggregate_bound(
+                &program,
+                &map,
+                &accesses,
+                &aggregate,
+                &[ScalarExpr::Neg {
+                    a: Box::new(input(2))
+                }]
+            ),
+            Opt::None
+        ),
+        "a signed or opposite predicate cannot establish a nonnegative contribution"
+    );
 }
 
 #[test]
