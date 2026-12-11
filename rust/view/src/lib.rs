@@ -11,7 +11,7 @@ pub mod terms;
 
 pub use event::{
     scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind, ReconciliationWindow,
-    RfqAction, Stamp,
+    RfqAction, Stamp, StatedValue,
 };
 pub use state::{
     AccountKey, AccountLedger, AcquisitionGapSummary, AcquisitionObligation, Book, BookKey,
@@ -23,7 +23,8 @@ pub use state::{
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,
-    EndpointDecision, FeedManifestSpec, FeedPriority, FeeFormulaSpec, OrderEndpointConfig,
+    EndpointDecision, FeedManifestSpec, FeedPriority, FeeFormulaSpec, GoverningRootKind,
+    GoverningRootSpec, OrderEndpointConfig,
     OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec, RateQuotaSpec,
     RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind,
     SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope,

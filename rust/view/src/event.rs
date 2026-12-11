@@ -83,6 +83,18 @@ pub enum ReconciliationWindow {
     },
 }
 
+/// Venue-stated underlying measurement a determination rests on (e.g. Kalshi `expiration_value`),
+/// retaining exact verbatim bytes alongside exact rational `Q` when the bytes parse as a decimal.
+///
+/// Unifying this stated value to its real-world underlying coordinate belongs strictly to `D3`
+/// (System One) over the governing rule text — never to `codec` (zero fabricated world `Quantity`
+/// or `UnitSpec` gauge, and never stored inside `ListingDeclared` constituting terms).
+#[derive(Clone, PartialEq, Eq)]
+pub struct StatedValue {
+    pub text: String,
+    pub value: Option<Q>,
+}
+
 /// One typed domain occurrence across every connected venue, external primary source, and desk act.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Event {
@@ -151,6 +163,9 @@ pub enum Event {
         basis: Option<FixBasis>,
         label: String,
         preliminary: bool,
+        /// Optional venue-stated underlying value supporting this determination (verbatim text +
+        /// exact rational when decimal; categorical/sports markets carry `value: None`).
+        stated_underlying: Option<StatedValue>,
     },
     /// Venue settlement-finality notice promoting an already-recorded preliminary determination to
     /// final (`preliminary = false`), e.g. Kalshi WS `market_lifecycle_v2` `"settled"`.

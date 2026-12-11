@@ -1,5 +1,8 @@
 //! Decoders for authoritative external primary sources (NTPv4 with RFC 5905 offset/uncertainty
-//! bounds, immutable issuer governing-artifact captures, and official periodic releases).
+//! bounds, immutable issuer governing-artifact captures, S3 ListObjectsV2 XML & HTML index
+//! structural link extraction, and official periodic releases).
+
+use std::collections::BTreeSet;
 
 use exact::name::{Party, Scoped, Source};
 use exact::schema::Digest;
@@ -105,6 +108,9 @@ fn decode_ntp(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>,
 fn decode_issuer(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
     if channel == "http/governing" {
         return decode_governing_envelope(origin, channel, payload);
+    }
+    if channel == "http/governing_root" {
+        return decode_governing_root_summary(origin, channel, payload);
     }
     if payload.len() != 32 {
         return Err(DecodeError::new(
@@ -256,4 +262,755 @@ fn parse_hex_32(origin: &str, channel: &str, hex: &str) -> Result<[u8; 32], Deco
         *slot = (hi << 4) | lo;
     }
     Ok(out)
+}
+
+/// Validate a permanent `http/governing_root` archive scan summary frame emitted by any declared
+/// governing-root worker (zero venue names required in `codec`).
+pub fn decode_governing_root_summary(
+    origin: &str,
+    channel: &str,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    let val: Value = serde_json::from_slice(payload)
+        .map_err(|err| DecodeError::new(origin, channel, format!("governing_root json: {err}")))?;
+    let declared_origin = val
+        .get("origin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DecodeError::new(origin, channel, "governing_root missing origin"))?;
+    if declared_origin != origin {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            format!("governing_root origin mismatch: {declared_origin:?} != {origin:?}"),
+        ));
+    }
+    if val
+        .get("root_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            "governing_root missing root_name",
+        ));
+    }
+    match val.get("kind").and_then(Value::as_str) {
+        Some("s3_list_v2" | "html_index") => {}
+        other => {
+            return Err(DecodeError::new(
+                origin,
+                channel,
+                format!("governing_root invalid kind {other:?}"),
+            ))
+        }
+    }
+    let status_u64 = val
+        .get("status")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| DecodeError::new(origin, channel, "governing_root missing status"))?;
+    if u16::try_from(status_u64).is_err() {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            "governing_root status exceeds u16",
+        ));
+    }
+    if val.get("discovered").and_then(Value::as_u64).is_none()
+        || val.get("enqueued").and_then(Value::as_u64).is_none()
+        || val.get("observed_unix_ns").and_then(Value::as_u64).is_none()
+    {
+        return Err(DecodeError::new(
+            origin,
+            channel,
+            "governing_root missing discovered/enqueued/observed_unix_ns",
+        ));
+    }
+    Ok(Vec::new())
+}
+
+/// Decoded single page of an AWS S3 `ListObjectsV2` XML response (`<ListBucketResult>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3ListPage {
+    pub keys: Vec<String>,
+    pub is_truncated: bool,
+    pub next_continuation_token: Option<String>,
+}
+
+const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+/// RFC 3986 percent-encoding for a URI path (preserving `'/'` segment separators).
+pub fn percent_encode_uri_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if is_rfc3986_unreserved(b) || b == b'/' {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(UPPER_HEX[usize::from(b >> 4)]));
+            out.push(char::from(UPPER_HEX[usize::from(b & 0x0f)]));
+        }
+    }
+    out
+}
+
+/// RFC 3986 percent-encoding for a URI query parameter value (encoding `'/'`, `'+'`, `'='`, `'&'`, etc.).
+pub fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if is_rfc3986_unreserved(b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(UPPER_HEX[usize::from(b >> 4)]));
+            out.push(char::from(UPPER_HEX[usize::from(b & 0x0f)]));
+        }
+    }
+    out
+}
+
+/// Unescape standard XML/HTML character references (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// `&#NNN;`, `&#xHHH;`).
+pub fn xml_unescape(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut semi = None;
+            let limit = (i + 12).min(bytes.len());
+            let mut j = i + 1;
+            while j < limit {
+                if bytes[j] == b';' {
+                    semi = Some(j);
+                    break;
+                }
+                if bytes[j] == b'&' || bytes[j] == b'<' || bytes[j].is_ascii_whitespace() {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = semi {
+                let ent = &bytes[i + 1..end];
+                let decoded: Option<char> = match ent {
+                    b"amp" => Some('&'),
+                    b"lt" => Some('<'),
+                    b"gt" => Some('>'),
+                    b"quot" => Some('"'),
+                    b"apos" => Some('\''),
+                    _ => {
+                        if ent.len() >= 2 && ent[0] == b'#' {
+                            let parsed = if ent.len() >= 3 && (ent[1] == b'x' || ent[1] == b'X') {
+                                match std::str::from_utf8(&ent[2..]) {
+                                    Ok(s) => match u32::from_str_radix(s, 16) {
+                                        Ok(cp) => char::from_u32(cp),
+                                        Err(_) => None,
+                                    },
+                                    Err(_) => None,
+                                }
+                            } else {
+                                match std::str::from_utf8(&ent[1..]) {
+                                    Ok(s) => match s.parse::<u32>() {
+                                        Ok(cp) => char::from_u32(cp),
+                                        Err(_) => None,
+                                    },
+                                    Err(_) => None,
+                                }
+                            };
+                            parsed
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(ch) = decoded {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn bytes_match_at(haystack: &[u8], pos: usize, needle: &[u8]) -> bool {
+    match pos.checked_add(needle.len()) {
+        Some(end) => match haystack.get(pos..end) {
+            Some(slice) => slice == needle,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn bytes_match_ascii_ci(haystack: &[u8], pos: usize, needle: &[u8]) -> bool {
+    match pos.checked_add(needle.len()) {
+        Some(end) => match haystack.get(pos..end) {
+            Some(slice) => slice.eq_ignore_ascii_case(needle),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn find_bytes_from(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || start >= haystack.len() {
+        return None;
+    }
+    let mut pos = start;
+    while pos + needle.len() <= haystack.len() {
+        if &haystack[pos..pos + needle.len()] == needle {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn local_xml_name(raw: &[u8]) -> &[u8] {
+    let mut last_colon = None;
+    for (idx, &b) in raw.iter().enumerate() {
+        if b == b':' {
+            last_colon = Some(idx);
+        }
+    }
+    match last_colon {
+        Some(idx) => &raw[idx + 1..],
+        None => raw,
+    }
+}
+
+/// Strictly parse an AWS S3 `ListObjectsV2` XML response (`<ListBucketResult>`) into keys and
+/// pagination continuation state (zero regex, zero silent truncation).
+pub fn parse_s3_list_v2_xml(xml: &[u8]) -> Result<S3ListPage, DecodeError> {
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    let mut saw_truncated = false;
+    let mut is_truncated = false;
+    let mut next_continuation_token: Option<String> = None;
+    let mut text_buf: Vec<u8> = Vec::new();
+
+    let mut i = 0usize;
+    while i < xml.len() {
+        if xml[i] == b'<' {
+            // Skip processing instructions `<?...?>`, comments `<!--...-->`, and CDATA.
+            if bytes_match_at(xml, i, b"<!--") {
+                let end = find_bytes_from(xml, i + 4, b"-->")
+                    .ok_or_else(|| DecodeError::new("s3", "s3_list_v2", "unterminated XML comment"))?;
+                i = end + 3;
+                continue;
+            }
+            if bytes_match_at(xml, i, b"<?") {
+                let end = find_bytes_from(xml, i + 2, b"?>")
+                    .ok_or_else(|| DecodeError::new("s3", "s3_list_v2", "unterminated XML PI"))?;
+                i = end + 2;
+                continue;
+            }
+            if bytes_match_at(xml, i, b"<![CDATA[") {
+                let end = find_bytes_from(xml, i + 9, b"]]>")
+                    .ok_or_else(|| DecodeError::new("s3", "s3_list_v2", "unterminated XML CDATA"))?;
+                text_buf.extend_from_slice(&xml[i + 9..end]);
+                i = end + 3;
+                continue;
+            }
+            let gt = find_bytes_from(xml, i + 1, b">")
+                .ok_or_else(|| DecodeError::new("s3", "s3_list_v2", "unterminated XML tag"))?;
+            let inside = &xml[i + 1..gt];
+            if inside.is_empty() {
+                return Err(DecodeError::new("s3", "s3_list_v2", "empty XML tag"));
+            }
+            if inside[0] == b'/' {
+                let raw_name = inside[1..].trim_ascii();
+                let local = local_xml_name(raw_name);
+                let popped = stack.pop().ok_or_else(|| {
+                    DecodeError::new("s3", "s3_list_v2", "unexpected closing XML tag")
+                })?;
+                if popped.as_slice() != local {
+                    return Err(DecodeError::new(
+                        "s3",
+                        "s3_list_v2",
+                        "mismatched closing XML tag",
+                    ));
+                }
+                let text = std::str::from_utf8(&text_buf)
+                    .map_err(|_| DecodeError::new("s3", "s3_list_v2", "non-UTF-8 XML text"))?;
+                if stack.len() == 2
+                    && stack[0].as_slice() == b"ListBucketResult"
+                    && stack[1].as_slice() == b"Contents"
+                    && local == b"Key"
+                {
+                    let key = xml_unescape(text);
+                    if !key.is_empty() {
+                        keys.push(key);
+                    }
+                } else if stack.len() == 1 && stack[0].as_slice() == b"ListBucketResult" {
+                    if local == b"IsTruncated" {
+                        saw_truncated = true;
+                        match text.trim() {
+                            "true" => is_truncated = true,
+                            "false" => is_truncated = false,
+                            other => {
+                                return Err(DecodeError::new(
+                                    "s3",
+                                    "s3_list_v2",
+                                    format!("invalid IsTruncated value {other:?}"),
+                                ))
+                            }
+                        }
+                    } else if local == b"NextContinuationToken" {
+                        let tok = xml_unescape(text.trim());
+                        if !tok.is_empty() {
+                            next_continuation_token = Some(tok);
+                        }
+                    }
+                }
+                text_buf.clear();
+            } else {
+                let self_closing = inside.last() == Some(&b'/');
+                let trimmed = if self_closing {
+                    &inside[..inside.len() - 1]
+                } else {
+                    inside
+                };
+                let mut name_end = 0usize;
+                while name_end < trimmed.len() && !trimmed[name_end].is_ascii_whitespace() {
+                    name_end += 1;
+                }
+                let local = local_xml_name(&trimmed[..name_end]);
+                if stack.is_empty() {
+                    if local != b"ListBucketResult" {
+                        return Err(DecodeError::new(
+                            "s3",
+                            "s3_list_v2",
+                            "expected ListBucketResult root element",
+                        ));
+                    }
+                    saw_root = true;
+                }
+                if !self_closing {
+                    stack.push(local.to_vec());
+                    text_buf.clear();
+                }
+            }
+            i = gt + 1;
+        } else {
+            text_buf.push(xml[i]);
+            i += 1;
+        }
+    }
+
+    if !saw_root || !stack.is_empty() {
+        return Err(DecodeError::new(
+            "s3",
+            "s3_list_v2",
+            "incomplete or missing ListBucketResult XML document",
+        ));
+    }
+    if !saw_truncated {
+        return Err(DecodeError::new(
+            "s3",
+            "s3_list_v2",
+            "ListBucketResult missing IsTruncated element",
+        ));
+    }
+    if is_truncated && next_continuation_token.is_none() {
+        return Err(DecodeError::new(
+            "s3",
+            "s3_list_v2",
+            "IsTruncated=true without NextContinuationToken",
+        ));
+    }
+
+    Ok(S3ListPage {
+        keys,
+        is_truncated,
+        next_continuation_token,
+    })
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.len() > 1 && path.as_bytes().last() == Some(&b'/');
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = String::new();
+    for seg in segs {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+fn resolve_relative_https_url(base_url: &str, raw_href: &str) -> Option<String> {
+    let trimmed = raw_href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip URL fragment (`#...`).
+    let without_frag = match trimmed.split_once('#') {
+        Some((before, _)) => before.trim(),
+        None => trimmed,
+    };
+    if without_frag.is_empty() {
+        return None;
+    }
+    let (base_scheme, base_rest) = base_url.split_once("://")?;
+    if !base_scheme.eq_ignore_ascii_case("https") || base_rest.is_empty() {
+        return None;
+    }
+    let (base_authority, base_tail) = match base_rest.split_once('/') {
+        Some((auth, tail)) => (auth, format!("/{tail}")),
+        None => (base_rest, "/".to_owned()),
+    };
+    if base_authority.is_empty() {
+        return None;
+    }
+    let base_path = match base_tail.split_once('?') {
+        Some((p, _)) => p,
+        None => base_tail.as_str(),
+    };
+
+    if let Some((scheme, rest)) = without_frag.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") && !rest.is_empty() {
+            return Some(format!("https://{rest}"));
+        }
+        return None;
+    }
+
+    let wb = without_frag.as_bytes();
+    if wb.len() >= 2 && wb[0] == b'/' && wb[1] == b'/' {
+        return Some(format!("https:{without_frag}"));
+    }
+
+    // Reject non-HTTP URI schemes (`mailto:`, `javascript:`, `tel:`, `data:`, etc.).
+    for &b in wb {
+        if b == b':' {
+            return None;
+        }
+        if b == b'/' || b == b'?' {
+            break;
+        }
+    }
+
+    if wb[0] == b'/' {
+        let (p, q) = match without_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (without_frag, None),
+        };
+        let norm = normalize_url_path(p);
+        return Some(match q {
+            Some(qs) => format!("https://{base_authority}{norm}?{qs}"),
+            None => format!("https://{base_authority}{norm}"),
+        });
+    }
+
+    if wb[0] == b'?' {
+        return Some(format!("https://{base_authority}{base_path}{without_frag}"));
+    }
+
+    let base_dir = match base_path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/"),
+        None => "/".to_owned(),
+    };
+    let (rel_p, q) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
+    let joined = format!("{base_dir}{rel_p}");
+    let norm = normalize_url_path(&joined);
+    Some(match q {
+        Some(qs) => format!("https://{base_authority}{norm}?{qs}"),
+        None => format!("https://{base_authority}{norm}"),
+    })
+}
+
+/// Structurally extract and resolve every `https://` `<a href="...">` URL from an HTML index
+/// document relative to `base_url`, deduplicated in deterministic document order.
+pub fn extract_html_href_urls(base_url: &str, html: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut i = 0usize;
+    while i < html.len() {
+        if html[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes_match_at(html, i, b"<!--") {
+            match find_bytes_from(html, i + 4, b"-->") {
+                Some(end) => {
+                    i = end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if bytes_match_ascii_ci(html, i, b"<script")
+            && html
+                .get(i + 7)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            let mut j = i + 7;
+            while j < html.len() {
+                if bytes_match_ascii_ci(html, j, b"</script>") {
+                    j += 9;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if bytes_match_ascii_ci(html, i, b"<style")
+            && html
+                .get(i + 6)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            let mut j = i + 6;
+            while j < html.len() {
+                if bytes_match_ascii_ci(html, j, b"</style>") {
+                    j += 8;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+
+        // Check for anchor opening tag `<a` followed by ASCII whitespace.
+        let is_anchor = html.get(i + 1).is_some_and(|b| *b == b'a' || *b == b'A')
+            && html.get(i + 2).is_some_and(u8::is_ascii_whitespace);
+        if !is_anchor {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 3;
+        while j < html.len() {
+            while j < html.len() && html[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= html.len() || html[j] == b'>' {
+                break;
+            }
+            if html[j] == b'/' {
+                j += 1;
+                continue;
+            }
+            let name_start = j;
+            while j < html.len()
+                && !html[j].is_ascii_whitespace()
+                && html[j] != b'='
+                && html[j] != b'>'
+                && html[j] != b'/'
+            {
+                j += 1;
+            }
+            let attr_name = &html[name_start..j];
+            while j < html.len() && html[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let mut attr_val: Option<&[u8]> = None;
+            if j < html.len() && html[j] == b'=' {
+                j += 1;
+                while j < html.len() && html[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < html.len() && (html[j] == b'"' || html[j] == b'\'') {
+                    let quote = html[j];
+                    j += 1;
+                    let val_start = j;
+                    while j < html.len() && html[j] != quote {
+                        j += 1;
+                    }
+                    attr_val = Some(&html[val_start..j]);
+                    if j < html.len() {
+                        j += 1;
+                    }
+                } else {
+                    let val_start = j;
+                    while j < html.len() && !html[j].is_ascii_whitespace() && html[j] != b'>' {
+                        j += 1;
+                    }
+                    attr_val = Some(&html[val_start..j]);
+                }
+            }
+            if attr_name.eq_ignore_ascii_case(b"href") {
+                if let Some(raw_bytes) = attr_val {
+                    if let Ok(raw_str) = std::str::from_utf8(raw_bytes) {
+                        let unescaped = xml_unescape(raw_str);
+                        if let Some(resolved) = resolve_relative_https_url(base_url, &unescaped) {
+                            if seen.insert(resolved.clone()) {
+                                out.push(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = if j < html.len() { j + 1 } else { html.len() };
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_list_v2_xml_parses_real_spaces_commas_entities_and_pagination() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>ludlow-filings</Name>
+  <Prefix></Prefix>
+  <KeyCount>2</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok+1/2==&amp;next</NextContinuationToken>
+  <Contents>
+    <Key>2026-07-01_Ludlow_Public_RFQ Functionality, Combination Contracts (v1) &amp; Rules.pdf</Key>
+    <Size>12345</Size>
+  </Contents>
+  <Contents>
+    <Key>2026-08-01/Rulebook_Chapter_1.pdf</Key>
+    <Size>678</Size>
+  </Contents>
+</ListBucketResult>"#;
+        let page = parse_s3_list_v2_xml(xml).expect("parse s3 xml");
+        assert!(page.is_truncated);
+        assert_eq!(
+            page.next_continuation_token.as_deref(),
+            Some("tok+1/2==&next")
+        );
+        assert_eq!(
+            page.keys,
+            vec![
+                "2026-07-01_Ludlow_Public_RFQ Functionality, Combination Contracts (v1) & Rules.pdf",
+                "2026-08-01/Rulebook_Chapter_1.pdf",
+            ]
+        );
+        assert_eq!(
+            percent_encode_uri_path(&page.keys[0]),
+            "2026-07-01_Ludlow_Public_RFQ%20Functionality%2C%20Combination%20Contracts%20%28v1%29%20%26%20Rules.pdf"
+        );
+        assert_eq!(
+            percent_encode_uri_path(&page.keys[1]),
+            "2026-08-01/Rulebook_Chapter_1.pdf"
+        );
+        assert_eq!(
+            percent_encode_query_value("tok+1/2==&next"),
+            "tok%2B1%2F2%3D%3D%26next"
+        );
+
+        // Adversarial: IsTruncated=true without NextContinuationToken MUST fail closed.
+        let bad = br#"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"#;
+        assert!(parse_s3_list_v2_xml(bad).is_err());
+
+        // Adversarial: wrong root element MUST fail closed.
+        let wrong_root = br#"<Error><Code>AccessDenied</Code></Error>"#;
+        assert!(parse_s3_list_v2_xml(wrong_root).is_err());
+    }
+
+    #[test]
+    fn html_href_extractor_resolves_relative_root_absolute_and_ignores_scripts_comments() {
+        let html = br#"<!doctype html>
+<html>
+<head>
+  <script>var x = '<a href="/rulebook/ignored.pdf">bad</a>';</script>
+</head>
+<body>
+  <!-- <a href="/rulebook/commented.pdf">bad</a> -->
+  <A class="doc" HREF="/rulebook/CME/I/1.pdf#page=2">Ch 1</A>
+  <a href='chapters/ch2.html?v=1&amp;lang=en'>Ch 2</a>
+  <a href="../files/cme-group-Rule-576.pdf">Rule 576</a>
+  <a href="https://www.cmegroup.com/rulebook/CME/I/1.pdf">Dup Ch 1</a>
+  <a href="//www.cmegroup.com/rulebook/CME/II/2.pdf">Scheme-rel</a>
+  <a href="javascript:void(0)">JS</a>
+  <a href="mailto:rules@example.com">Mail</a>
+  <a href="http://insecure.example.com/bad.pdf">HTTP</a>
+</body>
+</html>"#;
+        let urls = extract_html_href_urls("https://www.cmegroup.com/rulebook/CME/", html);
+        assert_eq!(
+            urls,
+            vec![
+                "https://www.cmegroup.com/rulebook/CME/I/1.pdf",
+                "https://www.cmegroup.com/rulebook/CME/chapters/ch2.html?v=1&lang=en",
+                "https://www.cmegroup.com/rulebook/files/cme-group-Rule-576.pdf",
+                "https://www.cmegroup.com/rulebook/CME/II/2.pdf",
+            ]
+        );
+    }
+
+    #[test]
+    fn governing_root_summary_decoder_accepts_valid_and_rejects_mismatch() {
+        let ok_payload = br#"{"origin":"ludlow","root_name":"filings","kind":"s3_list_v2","status":200,"discovered":283,"enqueued":283,"observed_unix_ns":1796880000000000000}"#;
+        assert!(
+            decode_governing_root_summary("ludlow", "http/governing_root", ok_payload)
+                .expect("valid summary")
+                .is_empty()
+        );
+        assert!(decode_governing_root_summary("other", "http/governing_root", ok_payload).is_err());
+    }
+
+    #[test]
+    fn real_archived_ludlow_s3_xml_parses_all_283_keys_and_manifests_verify_provenance() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let xml_path = repo_root.join(
+            "rows/evidence/sources/52c75c4416d585a3d3925b41ec26578159ac16a18c74d03cd3d007a2cf9d9bff.xml",
+        );
+        let xml = std::fs::read(&xml_path).expect("read archived ludlow S3 XML");
+        let page = parse_s3_list_v2_xml(&xml).expect("parse real ludlow S3 XML");
+        assert!(!page.is_truncated);
+        assert_eq!(page.keys.len(), 283, "expected all 283 Ludlow S3 keys");
+        for key in &page.keys {
+            let encoded = percent_encode_uri_path(key);
+            assert!(
+                !encoded.as_bytes().iter().any(|b| matches!(b, b' ' | b',' | b'(' | b')')),
+                "unencoded special char in {encoded:?}"
+            );
+        }
+
+        // Verify both new declarative governing-root manifests decode cleanly and cite real files on disk.
+        for fname in ["ludlow.json", "cme.json"] {
+            let evs = crate::terms::load_venue_terms_file(&repo_root.join("rows/sources").join(fname))
+                .expect("decode manifest");
+            assert_eq!(evs.len(), 2, "{fname} must declare rate_quota + feed_manifest");
+            for ev in evs {
+                if let Event::VenueTermDeclared(rec) = ev {
+                    assert!(!rec.provenance.is_empty());
+                    for cit in &rec.provenance {
+                        let p = repo_root.join("rows/evidence").join(&cit.file);
+                        assert!(p.is_file(), "missing provenance file {}", p.display());
+                    }
+                } else {
+                    panic!("expected VenueTermDeclared");
+                }
+            }
+        }
+    }
 }

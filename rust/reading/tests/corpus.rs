@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use exact::amount::ScalarExpr;
@@ -67,10 +68,33 @@ fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
     );
     let corpus = Corpus::default();
     let scope = book.close(&corpus);
+    let source_key = |s: &Source| (s.id().registry().to_vec(), s.id().code().to_vec());
+    let inline_sources: BTreeSet<_> = book
+        .listing
+        .params
+        .iter()
+        .filter_map(|p| {
+            if let ParamValue::Inline { source, .. } = &p.value {
+                Some(source_key(source))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let unread_sources: BTreeSet<_> = scope
+        .unread
+        .iter()
+        .map(|doc| source_key(&doc.version().source))
+        .collect();
+    assert!(!inline_sources.is_empty());
     assert_eq!(
         scope.unread.len(),
-        2,
-        "both inline descriptions are available to compile"
+        inline_sources.len(),
+        "every inline declaration document appears once in unread"
+    );
+    assert_eq!(
+        unread_sources, inline_sources,
+        "unread sources must match the listing's exact inline source set"
     );
     assert!(scope.documents.iter().any(|document| {
         document.bytes()
@@ -199,7 +223,26 @@ fn a_shared_term_and_governing_passage_reach_the_exact_joint_cash_law() {
     };
     assert!(joint.cut == view.cut());
     assert_eq!(joint.listings.len(), 2);
-    assert_eq!(joint.unread.len(), 2);
+    let source_key = |s: &Source| (s.id().registry().to_vec(), s.id().code().to_vec());
+    let inline_sources: BTreeSet<_> = book
+        .listing
+        .params
+        .iter()
+        .filter_map(|p| {
+            if let ParamValue::Inline { source, .. } = &p.value {
+                Some(source_key(source))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let joint_unread_sources: BTreeSet<_> = joint
+        .unread
+        .iter()
+        .map(|sv| source_key(&sv.source))
+        .collect();
+    assert_eq!(joint.unread.len(), inline_sources.len());
+    assert_eq!(joint_unread_sources, inline_sources);
     assert!(joint
         .listings
         .iter()
@@ -265,7 +308,7 @@ fn recorded_market_text_carries_the_conditional_question_and_its_versions() {
     .expect("the retained Market reply");
     let events = decode_fixture(&fixture, "rest/markets");
     let fields = &fixture["payload"]["markets"][0];
-    let mut sources: Vec<Document> = events
+    let sources: Vec<Document> = events
         .iter()
         .flat_map(|ev| {
             if let Event::ListingDeclared { params, .. } = ev {
@@ -278,9 +321,46 @@ fn recorded_market_text_carries_the_conditional_question_and_its_versions() {
             }
         })
         .collect();
-    assert_eq!(sources.len(), 2);
-    let secondary = sources.pop().expect("the secondary description");
-    let primary = sources.pop().expect("the primary description");
+    let source_key = |s: &Source| (s.id().registry().to_vec(), s.id().code().to_vec());
+    let unique_sources: BTreeSet<_> = sources
+        .iter()
+        .map(|doc| source_key(&doc.version().source))
+        .collect();
+    assert_eq!(
+        unique_sources.len(),
+        sources.len(),
+        "inline document sources must be pairwise distinct"
+    );
+    for field in [
+        "rules_primary",
+        "rules_secondary",
+        "title",
+        "yes_sub_title",
+        "no_sub_title",
+    ] {
+        let expected = fields[field]
+            .as_str()
+            .expect("fixture inline text field")
+            .as_bytes();
+        let matches = sources
+            .iter()
+            .filter(|doc| doc.bytes() == expected)
+            .count();
+        assert_eq!(
+            matches, 1,
+            "expected exactly one inline document matching fixture field {field:?}"
+        );
+    }
+    let primary = sources
+        .iter()
+        .find(|doc| doc.version().source.id().registry() == b"kalshi rules_primary")
+        .expect("the primary description")
+        .clone();
+    let secondary = sources
+        .iter()
+        .find(|doc| doc.version().source.id().registry() == b"kalshi rules_secondary")
+        .expect("the secondary description")
+        .clone();
     assert_eq!(
         primary.bytes(),
         fields["rules_primary"].as_str().unwrap().as_bytes()

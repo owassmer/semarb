@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "origin": "ludlow",
+  "terms": [
+    {
+      "id": "ludlow.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ludlow_filings_s3_list_v2",
+          "sha256": "52c75c4416d585a3d3925b41ec26578159ac16a18c74d03cd3d007a2cf9d9bff",
+          "file": "sources/52c75c4416d585a3d3925b41ec26578159ac16a18c74d03cd3d007a2cf9d9bff.xml",
+          "from": "<Name>ludlow-filings</Name>",
+          "through": "<IsTruncated>false</IsTruncated>"
+        }
+      ],
+      "why": "Polite host-wide request budget for Novig/Ludlow public AWS S3 CFTC regulatory filings archive.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 5,
+        "burst": 10,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 1000
+      }
+    },
+    {
+      "id": "ludlow.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ludlow_filings_s3_list_v2",
+          "sha256": "52c75c4416d585a3d3925b41ec26578159ac16a18c74d03cd3d007a2cf9d9bff",
+          "file": "sources/52c75c4416d585a3d3925b41ec26578159ac16a18c74d03cd3d007a2cf9d9bff.xml",
+          "from": "<Name>ludlow-filings</Name>",
+          "through": "<KeyCount>283</KeyCount>"
+        }
+      ],
+      "why": "Declarative public S3 ListObjectsV2 governing-document archive root for Novig/Ludlow Exchange CFTC product certifications and rulebooks.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": null,
+        "public_rest_host": null,
+        "poll_interval_secs": 60,
+        "rest_endpoints": [],
+        "ws_streams": [],
+        "brokerage_session": null,
+        "governing_roots": [
+          {
+            "name": "filings",
+            "kind": "s3_list_v2",
+            "bucket_host": "ludlow-filings.s3.amazonaws.com",
+            "prefix": "",
+            "allowed_suffixes": [".pdf"],
+            "every_n_cycles": 120,
+            "min_interval_ms": 200
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -281,6 +281,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     basis: None,
                     label: "resolved".to_owned(),
                     preliminary: false,
+                    stated_underlying: None,
                 });
             }
             "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
