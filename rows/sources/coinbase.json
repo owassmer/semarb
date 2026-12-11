@@ -305,48 +305,6 @@
         "poll_interval_secs": 30,
         "rest_endpoints": [
           {
-            "channel": "rest/products",
-            "path": "/api/v3/brokerage/market/products?product_type=SPOT",
-            "host_kind": "public",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 250, "array_field": "products" },
-            "every_n_cycles": 10,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "extract_symbols": {
-              "kind": "online_products",
-              "array_field": "products",
-              "symbol_field": "product_id",
-              "status_field": "status",
-              "online_value": "online",
-              "disabled_field": "trading_disabled",
-              "allowed_quotes": ["USD", "USDC"]
-            }
-          },
-          {
-            "channel": "rest/products",
-            "path": "/api/v3/brokerage/market/products?product_type=FUTURE",
-            "host_kind": "public",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 250, "array_field": "products" },
-            "every_n_cycles": 10,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "extract_symbols": {
-              "kind": "online_products",
-              "array_field": "products",
-              "symbol_field": "product_id",
-              "status_field": "status",
-              "online_value": "online",
-              "disabled_field": "trading_disabled",
-              "allowed_quotes": []
-            }
-          },
-          {
             "channel": "rest/accounts",
             "path": "/api/v3/brokerage/accounts",
             "host_kind": "primary",
@@ -359,46 +317,13 @@
             "extract_wallet_uuids": true
           },
           {
-            "channel": "rest/fills",
-            "path": "/api/v3/brokerage/orders/historical/fills",
-            "host_kind": "primary",
-            "require_auth": true,
-            "auth_only": true,
-            "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": true },
-            "every_n_cycles": 1,
-            "phase_offset": 0
-          },
-          {
-            "channel": "rest/transactions",
-            "path": "/v2/accounts/{uuid}/transactions",
-            "host_kind": "primary",
-            "require_auth": true,
-            "auth_only": true,
-            "priority": "history_backfill",
-            "pagination": { "kind": "per_account_wallet", "path_template": "/v2/accounts/{uuid}/transactions", "cursor_param": "starting_after", "cursor_path": ["pagination", "next_starting_after"], "limit": 100, "stamp_genesis": true },
-            "every_n_cycles": 1,
-            "phase_offset": 0
-          },
-          {
-            "channel": "rest/transaction_summary",
-            "path": "/api/v3/brokerage/transaction_summary",
-            "host_kind": "primary",
-            "require_auth": true,
-            "auth_only": true,
-            "priority": "live_discovery",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 10,
-            "phase_offset": 0
-          },
-          {
             "channel": "rest/orders",
-            "path": "/api/v3/brokerage/orders/historical/batch?limit=100",
+            "path": "/api/v3/brokerage/orders/historical/batch",
             "host_kind": "primary",
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "has_next_field": "has_next", "full_walk_once": true, "stamp_genesis": false },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -435,6 +360,83 @@
             "every_n_cycles": 5,
             "phase_offset": 0,
             "accept_statuses": [403]
+          },
+          {
+            "channel": "rest/transaction_summary",
+            "path": "/api/v3/brokerage/transaction_summary",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/products",
+            "path": "/api/v3/brokerage/market/products?product_type=SPOT",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 250, "array_field": "products", "full_walk_once": false },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": {
+              "kind": "online_products",
+              "array_field": "products",
+              "symbol_field": "product_id",
+              "status_field": "status",
+              "online_value": "online",
+              "disabled_field": "trading_disabled",
+              "allowed_quotes": []
+            }
+          },
+          {
+            "channel": "rest/products",
+            "path": "/api/v3/brokerage/market/products?product_type=FUTURE",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 250, "array_field": "products", "full_walk_once": false },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": {
+              "kind": "online_products",
+              "array_field": "products",
+              "symbol_field": "product_id",
+              "status_field": "status",
+              "online_value": "online",
+              "disabled_field": "trading_disabled",
+              "allowed_quotes": []
+            }
+          },
+          {
+            "channel": "rest/transactions",
+            "path": "/v2/accounts/{uuid}/transactions",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "per_account_wallet", "path_template": "/v2/accounts/{uuid}/transactions", "cursor_param": "starting_after", "cursor_path": ["pagination", "next_starting_after"], "limit": 100, "stamp_genesis": true },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/fills",
+            "path": "/api/v3/brokerage/orders/historical/fills",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": true },
+            "every_n_cycles": 1,
+            "phase_offset": 0
           }
         ],
         "ws_streams": [
@@ -444,12 +446,32 @@
             "server_override_key": null,
             "path": "/",
             "auth_mode": "per_message_jwt",
-            "shards": 2,
-            "chunk_size": 100,
+            "shards": 1,
+            "chunk_size": 25,
+            "max_symbols_per_connection": 25,
             "grammar": {
               "kind": "typed_channel_envelope",
               "symbol_field": "product_ids",
-              "symbol_channels": ["ticker", "level2", "market_trades"]
+              "symbol_channels": ["level2"]
+            },
+            "global_channels": ["heartbeats"],
+            "authed_channels": [],
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": true
+          },
+          {
+            "channel": "ws/advanced",
+            "default_hosts": ["advanced-trade-ws.coinbase.com"],
+            "server_override_key": null,
+            "path": "/",
+            "auth_mode": "per_message_jwt",
+            "shards": 1,
+            "chunk_size": 100,
+            "max_symbols_per_connection": 250,
+            "grammar": {
+              "kind": "typed_channel_envelope",
+              "symbol_field": "product_ids",
+              "symbol_channels": ["ticker", "market_trades", "status"]
             },
             "global_channels": ["heartbeats"],
             "authed_channels": [],

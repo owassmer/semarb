@@ -36,13 +36,17 @@ fn source(code: &str) -> Source {
     Source::of(Scoped::of(b"kalshi source", code.as_bytes()))
 }
 
-/// Decode one Kalshi REST or WebSocket JSON payload by exact channel name.
+/// Decode one Kalshi REST or WebSocket (JSON or Predictions SBE v1 binary) payload by exact
+/// channel name.
 pub fn decode(
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
+    if channel == "ws/v2" && !payload.is_empty() && payload[0] != b'{' {
+        return crate::kalshi_sbe::decode_sbe(channel, account, stream_id, payload);
+    }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match channel {
@@ -1259,8 +1263,17 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
             None => None,
         };
         let action = match r.get("status").and_then(Value::as_str) {
-            Some("closed" | "deleted" | "canceled") => RfqAction::Deleted,
-            _ => RfqAction::Created,
+            Some("open") | None => RfqAction::Created,
+            Some("closed" | "deleted" | "canceled" | "cancelled" | "expired") => RfqAction::Deleted,
+            Some("executed" | "filled") => RfqAction::QuoteExecuted,
+            Some("accepted") => RfqAction::QuoteAccepted,
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("unexpected Kalshi RFQ status {other:?}"),
+                ))
+            }
         };
         events.push(Event::RfqSignal {
             origin: ORIGIN.to_owned(),
@@ -1396,6 +1409,23 @@ fn decode_account_limits(
     val: &Value,
 ) -> Result<Vec<Event>, DecodeError> {
     let mut params = Vec::new();
+    // Current Kalshi V2 live schema: `{"read":{"bucket_capacity":600,"refill_rate":200},"write":{...},"usage_tier":"basic"}`.
+    for (section, cap_key, rate_key) in [
+        ("read", b"read_bucket_capacity".as_slice(), b"read_refill_rate".as_slice()),
+        ("write", b"write_bucket_capacity".as_slice(), b"write_refill_rate".as_slice()),
+    ] {
+        if let Some(obj) = val.get(section).and_then(Value::as_object) {
+            if let Some(v) = obj.get("bucket_capacity").filter(|v| !v.is_null()) {
+                let q = parse_q_value(ORIGIN, channel, "bucket_capacity", v)?;
+                params.push(term_param(cap_key, ParamValue::Scalar { value: q }));
+            }
+            if let Some(v) = obj.get("refill_rate").filter(|v| !v.is_null()) {
+                let q = parse_q_value(ORIGIN, channel, "refill_rate", v)?;
+                params.push(term_param(rate_key, ParamValue::Scalar { value: q }));
+            }
+        }
+    }
+    // Legacy flat schema (`read_limit` / `write_limit`).
     for (field, key) in [
         ("read_limit", b"read_limit".as_slice()),
         ("write_limit", b"write_limit".as_slice()),
@@ -1405,11 +1435,21 @@ fn decode_account_limits(
             params.push(term_param(key, ParamValue::Scalar { value: q }));
         }
     }
+    if let Some(tier) = val.get("usage_tier").and_then(Value::as_str) {
+        if !tier.is_empty() {
+            params.push(term_param(
+                b"usage_tier",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi usage_tier", tier.as_bytes())),
+                },
+            ));
+        }
+    }
     if params.is_empty() {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
-            "account/limits missing read_limit/write_limit",
+            "account/limits missing read/write limits",
         ));
     }
     Ok(vec![Event::AgreementTerms {
@@ -1419,12 +1459,16 @@ fn decode_account_limits(
 }
 
 fn decode_order_groups(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(groups) = val.get("order_groups").and_then(Value::as_array) else {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            "missing order_groups array",
-        ));
+    let groups = match val.get("order_groups") {
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(Value::Null) | None if val.is_object() => return Ok(Vec::new()),
+        _ => {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                "invalid order_groups payload",
+            ))
+        }
     };
     let mut events = Vec::new();
     for g in groups {
@@ -2034,16 +2078,53 @@ fn decode_ws(
         }
         "cfbenchmarks_value" | "cfbenchmarks_value_5hz" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
+            // Live Kalshi sends `"data"` (and optional `"avg_60s_data"`) either as a JSON-encoded
+            // string (`"{\"type\":\"value\",\"time\":...,\"id\":\"NEARUSD_RTI\",\"value\":\"2.6253\"}"`)
+            // or as a nested JSON object. Malformed JSON fails explicitly.
+            let parse_embedded_obj = |field_name: &str| -> Result<Option<Value>, DecodeError> {
+                match m.get(field_name) {
+                    Some(Value::String(s)) => {
+                        let v = serde_json::from_str::<Value>(s).map_err(|err| {
+                            DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                format!("cfb malformed {field_name} json: {err}"),
+                            )
+                        })?;
+                        if !v.is_object() {
+                            return Err(DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                format!("cfb {field_name} json is not an object"),
+                            ));
+                        }
+                        Ok(Some(v))
+                    }
+                    Some(Value::Object(_)) => Ok(m.get(field_name).cloned()),
+                    Some(Value::Null) | None => Ok(None),
+                    Some(_) => Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("cfb unexpected non-object {field_name} field"),
+                    )),
+                }
+            };
+            let parsed_data = parse_embedded_obj("data")?;
+            let parsed_avg = parse_embedded_obj("avg_60s_data")?;
+            let data_obj = parsed_data.as_ref();
+            let avg_obj = parsed_avg.as_ref();
             let index = m
                 .get("index_id")
                 .and_then(Value::as_str)
                 .or_else(|| m.get("symbol").and_then(Value::as_str))
+                .or_else(|| data_obj.and_then(|d| d.get("id").and_then(Value::as_str)))
+                .or_else(|| avg_obj.and_then(|a| a.get("id").and_then(Value::as_str)))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "cfb missing index_id"))?;
-            let data_obj = m.get("data");
             let val_field = m
                 .get("value_usd")
                 .or_else(|| m.get("value"))
                 .or_else(|| data_obj.and_then(|d| d.get("value_usd").or_else(|| d.get("value"))))
+                .or_else(|| avg_obj.and_then(|a| a.get("value_usd").or_else(|| a.get("value"))))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "cfb missing value_usd"))?;
             let value = parse_q_value(ORIGIN, channel, "cfb.value_usd", val_field)?;
             let valid_at = m
@@ -2053,6 +2134,11 @@ fn decode_ws(
                 .or_else(|| {
                     data_obj
                         .and_then(|d| d.get("time").or_else(|| d.get("timestamp")))
+                        .and_then(Value::as_i64)
+                        .map(|ms| unix_millis_instant("cfbenchmarks", ms))
+                })
+                .or_else(|| {
+                    m.get("received_at")
                         .and_then(Value::as_i64)
                         .map(|ms| unix_millis_instant("cfbenchmarks", ms))
                 })
@@ -2354,12 +2440,28 @@ fn decode_ws(
                 "rfq_deleted" | "rfq_batch_deleted" => RfqAction::Deleted,
                 "quote_created" | "batch_quote_created" => RfqAction::QuoteCreated,
                 "quote_accepted" | "batch_quote_accepted" => RfqAction::QuoteAccepted,
-                _ => RfqAction::QuoteExecuted,
+                "quote_executed" | "batch_quote_executed" | "rfq_batch_executed" => {
+                    RfqAction::QuoteExecuted
+                }
+                other => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected Kalshi communications msg_type {other:?}"),
+                    ))
+                }
             };
             let side = match m.get("accepted_side").and_then(Value::as_str) {
                 Some("yes") => Some(Side::Buy),
                 Some("no") => Some(Side::Sell),
-                _ => None,
+                None | Some("") => None,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected Kalshi RFQ accepted_side {other:?}"),
+                    ))
+                }
             };
             let qty = match m
                 .get("contracts_fp")
@@ -2396,24 +2498,33 @@ fn decode_ws(
                 .ok_or_else(|| {
                     DecodeError::new(ORIGIN, channel, "order_group_updates missing order_group_id")
                 })?;
-            let detail = match m.get("event_type").and_then(Value::as_str) {
-                Some(et) => et.to_owned(),
-                None => "order_group_update".to_owned(),
-            };
+            let event_type = m
+                .get("event_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "order_group_updates missing event_type")
+                })?;
             let effective_at = m
                 .get("ts_ms")
                 .and_then(Value::as_i64)
                 .map(|ms| unix_millis_instant("kalshi", ms));
-            let kind = match detail.as_str() {
+            let kind = match event_type {
                 "triggered" | "deleted" => LifecycleKind::Halted,
                 "reset" => LifecycleKind::Resumed,
-                _ => LifecycleKind::Activated,
+                "created" | "limit_updated" => LifecycleKind::Activated,
+                other => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected Kalshi order_group event_type {other:?}"),
+                    ))
+                }
             };
             Ok(vec![Event::LifecycleSignal {
                 origin: ORIGIN.to_owned(),
                 target: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
                 kind,
-                detail,
+                detail: event_type.to_owned(),
                 effective_at,
             }])
         }

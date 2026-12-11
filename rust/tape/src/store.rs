@@ -36,7 +36,7 @@ use crate::retention::{
 };
 use crate::segment::{
     flush_process, recover_raw_segment_tail, sync_parent_dir, verify_closed_raw_segment,
-    SegmentReader, SegmentWriter,
+    SegmentReader, SegmentWriter, ZSTD_LEVEL_ROLLING,
 };
 use crate::sha256::hash_file;
 
@@ -643,6 +643,154 @@ impl TapeWriter {
         self.append_inner(record, class, false, &[])
     }
 
+    /// Append a batch of pre-stamped non-durable records under a single mutex acquisition,
+    /// compressing the entire batch into one zstd block per touched store before flushing once.
+    ///
+    /// Preserves exact wire-receipt timestamps (`Stamp`), strict monotonic `Seq` ordering,
+    /// permanent vs rolling storage routing, automatic segment rotation/archival/pruning, and
+    /// live subscriber delivery while eliminating per-frame mutex and `flush()` syscall overhead.
+    pub fn append_batch_stamped(
+        &self,
+        batch: Vec<(crate::clock::Stamp, Record, StorageClass)>,
+    ) -> io::Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        for (_, record, class) in &batch {
+            if *class == StorageClass::Rolling && !matches!(record, Record::Frame { .. }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "only transient Record::Frame records may use StorageClass::Rolling",
+                ));
+            }
+        }
+        let mut guard = self.inner.lock().expect("tape mutex poisoned");
+        if guard.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tape writer is closed",
+            ));
+        }
+        if guard.needs_recovery {
+            return Err(io::Error::other(
+                "tape writer requires explicit recover() after uncertain write/sync",
+            ));
+        }
+
+        let max_segment_bytes = guard.config.max_segment_bytes;
+        let mut ledger_dirty = false;
+        let mut market_dirty = false;
+        let mut written_count: usize = 0;
+
+        for (stamp, record, class) in batch {
+            let env = Envelope {
+                seq: guard.next_seq,
+                stamp,
+                record,
+            };
+            let write_res: io::Result<bool> = match class {
+                StorageClass::Permanent => {
+                    if guard.ledger_writer.is_none() {
+                        let path = guard
+                            .dir
+                            .join(ledger_segment_name(guard.ledger_segment_index));
+                        guard.ledger_writer = Some(SegmentWriter::create(&path)?);
+                    }
+                    let writer = guard.ledger_writer.as_mut().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "no open ledger segment")
+                    })?;
+                    ledger_dirty = true;
+                    writer
+                        .append(&env)
+                        .map(|_| writer.uncompressed_bytes() >= max_segment_bytes)
+                }
+                StorageClass::Rolling => {
+                    if guard.market_writer.is_none() {
+                        let path = guard
+                            .dir
+                            .join(market_segment_name(guard.market_segment_index));
+                        guard.market_writer =
+                            Some(SegmentWriter::create_with_level(&path, ZSTD_LEVEL_ROLLING)?);
+                    }
+                    let writer = guard.market_writer.as_mut().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "no open market segment")
+                    })?;
+                    market_dirty = true;
+                    writer
+                        .append(&env)
+                        .map(|_| writer.uncompressed_bytes() >= max_segment_bytes)
+                }
+            };
+            let should_rotate = match write_res {
+                Ok(rot) => rot,
+                Err(err) => {
+                    guard.needs_recovery = true;
+                    match class {
+                        StorageClass::Permanent => {
+                            let _ = guard.ledger_writer.take();
+                        }
+                        StorageClass::Rolling => {
+                            let _ = guard.market_writer.take();
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            guard.next_seq = env.seq.next();
+            if class == StorageClass::Rolling {
+                guard.open_market_runs.insert_seq(env.seq);
+            }
+            written_count += 1;
+
+            if should_rotate {
+                let rot_res = match class {
+                    StorageClass::Permanent => {
+                        ledger_dirty = false;
+                        Self::rotate_ledger_locked(&mut guard)
+                    }
+                    StorageClass::Rolling => {
+                        market_dirty = false;
+                        Self::rotate_market_locked(&mut guard)
+                    }
+                };
+                if let Err(err) = rot_res {
+                    guard.needs_recovery = true;
+                    let _ = guard.ledger_writer.take();
+                    let _ = guard.market_writer.take();
+                    return Err(err);
+                }
+            }
+
+            if !guard.subscribers.is_empty() {
+                guard.subscribers.retain(|sub| match sub.try_send(env.clone()) {
+                    Ok(()) => true,
+                    Err(mpsc::TrySendError::Full(_)) => true,
+                    Err(mpsc::TrySendError::Disconnected(_)) => false,
+                });
+            }
+        }
+
+        if ledger_dirty {
+            if let Some(lw) = guard.ledger_writer.as_mut() {
+                if let Err(err) = lw.flush() {
+                    guard.needs_recovery = true;
+                    let _ = guard.ledger_writer.take();
+                    return Err(err);
+                }
+            }
+        }
+        if market_dirty {
+            if let Some(mw) = guard.market_writer.as_mut() {
+                if let Err(err) = mw.flush() {
+                    guard.needs_recovery = true;
+                    let _ = guard.market_writer.take();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(written_count)
+    }
+
     /// Append a permanent record inside its own `xxHash64`-checksummed zstd frame with causal
     /// market-store barrier and `F_FULLFSYNC` before returning.
     pub fn append_durable(&self, record: Record) -> io::Result<Envelope> {
@@ -795,7 +943,8 @@ impl TapeWriter {
                     let path = guard
                         .dir
                         .join(market_segment_name(guard.market_segment_index));
-                    guard.market_writer = Some(SegmentWriter::create(&path)?);
+                    guard.market_writer =
+                        Some(SegmentWriter::create_with_level(&path, ZSTD_LEVEL_ROLLING)?);
                 }
                 let writer = guard.market_writer.as_mut().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::BrokenPipe, "no open market segment")
@@ -1223,21 +1372,34 @@ pub struct TapeReader {
     started: bool,
     next_expected: Seq,
     has_dual_store: bool,
+    rolling_limit: Option<u64>,
+    rolling_read: u64,
 }
 
 impl TapeReader {
     /// Open a tape directory for unified local replay/tailing.
     pub fn open(dir: &Path) -> io::Result<Self> {
-        Self::open_inner(dir, None)
+        Self::open_inner(dir, None, None)
+    }
+
+    /// Open a tape directory reading 100% of permanent `ledger_*` records to live EOF while
+    /// capping rolling `seg_*` market-data records at `max_rolling` (enforcing zero-gap continuity
+    /// across the checked rolling prefix and strict monotonicity across the full ledger).
+    pub fn open_with_rolling_limit(dir: &Path, max_rolling: u64) -> io::Result<Self> {
+        Self::open_inner(dir, None, Some(max_rolling))
     }
 
     /// Open a tape directory with an archival directory so pruned rolling segments are
     /// transparently verified by SHA-256 and rehydrated into the unpruned timeline.
     pub fn open_with_archive(dir: &Path, archive_dir: &Path) -> io::Result<Self> {
-        Self::open_inner(dir, Some(archive_dir.to_path_buf()))
+        Self::open_inner(dir, Some(archive_dir.to_path_buf()), None)
     }
 
-    fn open_inner(dir: &Path, archive_dir: Option<PathBuf>) -> io::Result<Self> {
+    fn open_inner(
+        dir: &Path,
+        archive_dir: Option<PathBuf>,
+        rolling_limit: Option<u64>,
+    ) -> io::Result<Self> {
         let mut reader = Self {
             dir: dir.to_path_buf(),
             archive_dir: archive_dir.clone(),
@@ -1250,9 +1412,16 @@ impl TapeReader {
             started: false,
             next_expected: Seq(0),
             has_dual_store: false,
+            rolling_limit,
+            rolling_read: 0,
         };
         reader.refresh_retention()?;
         Ok(reader)
+    }
+
+    fn rolling_capped(&self) -> bool {
+        self.rolling_limit
+            .is_some_and(|lim| self.rolling_read >= lim)
     }
 
     fn refresh_retention(&mut self) -> io::Result<()> {
@@ -1282,7 +1451,7 @@ impl TapeReader {
                 true,
             )?;
         }
-        if self.peek_market.is_none() {
+        if self.peek_market.is_none() && !self.rolling_capped() {
             self.peek_market = self.market.next_envelope(
                 &self.retention.pruned_segments,
                 &self.retention.pruned_segment_info,
@@ -1294,8 +1463,10 @@ impl TapeReader {
 
     fn check_and_advance_expected(&mut self, env_seq: Seq) -> io::Result<()> {
         if !self.started {
-            let must_start_at_zero =
-                self.has_dual_store || self.market.current_index == Some(0) || self.ledger.current_index == Some(0);
+            let must_start_at_zero = !self.rolling_capped()
+                && (self.has_dual_store
+                    || self.market.current_index == Some(0)
+                    || self.ledger.current_index == Some(0));
             if must_start_at_zero && env_seq != Seq(0) {
                 let omitted_ok = self.archive_dir.is_none()
                     && self.retention.covers_omitted_range(0, env_seq.0 - 1);
@@ -1325,10 +1496,11 @@ impl TapeReader {
             ));
         }
         if env_seq > self.next_expected {
-            let omitted_ok = self.archive_dir.is_none()
-                && self
-                    .retention
-                    .covers_omitted_range(self.next_expected.0, env_seq.0 - 1);
+            let omitted_ok = self.rolling_capped()
+                || (self.archive_dir.is_none()
+                    && self
+                        .retention
+                        .covers_omitted_range(self.next_expected.0, env_seq.0 - 1));
             if !omitted_ok {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1371,9 +1543,10 @@ impl TapeReader {
         };
 
         // If `min_seq > next_expected`, refresh once more in case a concurrent flush or prune
-        // landed between the two store reads.
-        if (self.started && min_seq > self.next_expected)
-            || (!self.started && self.has_dual_store && min_seq > Seq(0))
+        // landed between the two store reads (skipped once rolling cap is reached).
+        if !self.rolling_capped()
+            && ((self.started && min_seq > self.next_expected)
+                || (!self.started && self.has_dual_store && min_seq > Seq(0)))
         {
             self.refresh_retention()?;
             self.fill_peeks()?;
@@ -1414,6 +1587,7 @@ impl TapeReader {
             self.peek_ledger.take().expect("checked")
         } else if from_market && from_promoted {
             let m_env = self.peek_market.take().expect("checked");
+            self.rolling_read += 1;
             let (_, p_env) = self.retention.promoted.pop_first().expect("checked");
             if m_env != p_env {
                 return Err(io::Error::new(
@@ -1426,6 +1600,7 @@ impl TapeReader {
             }
             m_env
         } else if from_market {
+            self.rolling_read += 1;
             self.peek_market.take().expect("checked")
         } else {
             self.retention.promoted.pop_first().expect("checked").1
@@ -1831,6 +2006,78 @@ mod tests {
         for (_, p) in list_segments(&dir).expect("list market") {
             let _ = verify_closed_raw_segment(&p, decode_body).expect("market clean-room valid");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_batch_stamped_round_trips_mixed_classes_in_exact_order() {
+        let dir = fresh_dir("batch-stamped");
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+        let t0 = crate::clock::now();
+        let r0 = rolling_frame("perm-0", 1);
+        let r1 = rolling_frame("roll-1", 2);
+        let r2 = rolling_frame("roll-2", 3);
+        let r3 = rolling_frame("perm-3", 4);
+        let r4 = rolling_frame("roll-4", 5);
+        let expected = [r0.clone(), r1.clone(), r2.clone(), r3.clone(), r4.clone()];
+        let batch = vec![
+            (t0, r0, StorageClass::Permanent),
+            (t0, r1, StorageClass::Rolling),
+            (t0, r2, StorageClass::Rolling),
+            (t0, r3, StorageClass::Permanent),
+            (t0, r4, StorageClass::Rolling),
+        ];
+        let written = writer.append_batch_stamped(batch).expect("batch write");
+        assert_eq!(written, 5);
+        assert_eq!(writer.next_seq(), Seq(5));
+        writer.close("clean batch").expect("close");
+
+        let mut reader = TapeReader::open(&dir).expect("reader");
+        let mut got = Vec::new();
+        while let Some(env) = reader.read_next().expect("read") {
+            got.push(env);
+        }
+        assert_eq!(got.len(), 6); // 5 batch records + Ended
+        for (idx, exp) in expected.iter().enumerate() {
+            assert_eq!(got[idx].seq, Seq(u64::try_from(idx).expect("idx")));
+            assert_eq!(got[idx].stamp, t0);
+            assert_eq!(&got[idx].record, exp);
+        }
+        for (_, p) in list_ledger_segments(&dir).expect("list ledger") {
+            let _ = verify_closed_raw_segment(&p, decode_body).expect("ledger clean-room valid");
+        }
+        for (_, p) in list_segments(&dir).expect("list market") {
+            let _ = verify_closed_raw_segment(&p, decode_body).expect("market clean-room valid");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_rolling_limit_reads_entire_ledger_past_rolling_cap() {
+        let dir = fresh_dir("rolling-limit");
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+        let t0 = crate::clock::now();
+        let batch = vec![
+            (t0, rolling_frame("perm-0", 1), StorageClass::Permanent),
+            (t0, rolling_frame("roll-1", 1), StorageClass::Rolling),
+            (t0, rolling_frame("roll-2", 1), StorageClass::Rolling),
+            (t0, rolling_frame("roll-3", 1), StorageClass::Rolling),
+            (t0, rolling_frame("roll-4", 1), StorageClass::Rolling),
+            (t0, rolling_frame("perm-5-late-error", 1), StorageClass::Permanent),
+        ];
+        writer.append_batch_stamped(batch).expect("batch");
+        writer.close("clean").expect("close");
+
+        // Cap rolling frames at 2: MUST read seq 0 (perm), seq 1 & 2 (rolling), skip seq 3 & 4,
+        // and STILL read seq 5 (late perm!) and seq 6 (Stopped).
+        let mut reader = TapeReader::open_with_rolling_limit(&dir, 2).expect("open limit");
+        let mut seqs = Vec::new();
+        while let Some(env) = reader.read_next().expect("read") {
+            seqs.push(env.seq.0);
+        }
+        assert_eq!(seqs, vec![0, 1, 2, 5, 6]);
 
         let _ = fs::remove_dir_all(&dir);
     }

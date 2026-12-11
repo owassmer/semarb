@@ -505,7 +505,14 @@ fn decode_cfm_positions(
         };
         let qty = match pos.get("side").and_then(Value::as_str) {
             Some("SHORT") => raw_cnt.neg(),
-            _ => raw_cnt,
+            Some("LONG") | None => raw_cnt,
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("unexpected Coinbase cfm position side {other:?}"),
+                ))
+            }
         };
         let cost_basis = match pos
             .get("avg_entry_price")
@@ -677,6 +684,13 @@ fn decode_ws_market(
     stream_id: u64,
     val: &Value,
 ) -> Result<Vec<Event>, DecodeError> {
+    if val.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("Coinbase WS error frame: {val}"),
+        ));
+    }
     let ws_channel = val
         .get("channel")
         .and_then(Value::as_str)
@@ -914,7 +928,14 @@ fn decode_ws_market(
                     let side = match tr.get("side").and_then(Value::as_str) {
                         Some("BUY") => Some(Side::Buy),
                         Some("SELL") => Some(Side::Sell),
-                        _ => None,
+                        None | Some("" | "UNKNOWN_ORDER_SIDE") => None,
+                        Some(other) => {
+                            return Err(DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                format!("unexpected Coinbase market_trade side {other:?}"),
+                            ))
+                        }
                     };
                     events.push(Event::TradePrint {
                         origin: ORIGIN.to_owned(),
@@ -939,14 +960,25 @@ fn decode_ws_market(
                         let Some(pid) = p.get("id").and_then(Value::as_str) else {
                             continue;
                         };
-                        let mut st = "online";
-                        if let Some(s) = p.get("status").and_then(Value::as_str) {
-                            st = s;
-                        }
+                        let st = p
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                DecodeError::new(ORIGIN, channel, "status product missing status")
+                            })?;
                         let kind = match st {
                             "online" => LifecycleKind::Activated,
                             "delisted" | "internal" => LifecycleKind::Closed,
-                            _ => LifecycleKind::Halted,
+                            "offline" | "limit_only" | "post_only" | "cancel_only" => {
+                                LifecycleKind::Halted
+                            }
+                            other => {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    format!("unexpected Coinbase product status {other:?}"),
+                                ))
+                            }
                         };
                         events.push(Event::LifecycleSignal {
                             origin: ORIGIN.to_owned(),
@@ -1019,7 +1051,14 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                             };
                             let qty = match p.get("side").and_then(Value::as_str) {
                                 Some("SHORT") => raw_cnt.neg(),
-                                _ => raw_cnt,
+                                Some("LONG") | None => raw_cnt,
+                                Some(other) => {
+                                    return Err(DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        format!("unexpected Coinbase user WS position side {other:?}"),
+                                    ))
+                                }
                             };
                             let cost_basis = match p
                                 .get("entry_vwap")

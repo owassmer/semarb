@@ -1471,56 +1471,145 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             };
             let out = fold.take(&env);
             assert!(out.decode_error.is_none(), "err: {:?}", out.decode_error);
-            if with_terms && idx == 2 {
-                // Before primary YES arrives, NO bid @ $0.40 x 500 projects to YES ask @ $0.60 x 500!
-                let yes_ag = exact::name::Agreement::of(exact::name::Scoped::of(
-                    b"ibkr",
-                    b"CFBTC_12102616_46000_YES",
-                ));
-                let mirrored = fold
-                    .view()
-                    .book("ibkr", &yes_ag)
-                    .expect("mirrored YES book before primary");
-                assert!(mirrored.mirror_derived, "expected mirror_derived = true");
-                assert_eq!(mirrored.asks.len(), 1);
-                assert!(mirrored.asks[0].qty == Q::from_u64(500));
-                let p06 = exact::decimal::read(b"0.6", exact::decimal::Exponents::None)
-                    .expect("0.6");
-                assert!(mirrored.asks[0].price == p06);
-            }
         }
         fold
     };
 
-    // Case 1: WITH provenance-cited ForecastEx SharedBookMirror rule -> ONLY 1 canonical YES book!
-    let dedup_fold = run_fold(true);
-    assert_eq!(
-        dedup_fold.view().books().len(),
-        1,
-        "licensed SharedBookMirror must collapse YES+NO onto 1 canonical book"
-    );
     let yes_ag = exact::name::Agreement::of(exact::name::Scoped::of(
         b"ibkr",
         b"CFBTC_12102616_46000_YES",
     ));
-    let book = dedup_fold
+    let no_ag = exact::name::Agreement::of(exact::name::Scoped::of(
+        b"ibkr",
+        b"CFBTC_12102616_46000_NO",
+    ));
+    let at = view::terms::utc_from_wall_ns(1_796_880_000_000_000_000);
+    let p04 = exact::decimal::read(b"0.4", exact::decimal::Exponents::None).expect("0.4");
+    let p06 = exact::decimal::read(b"0.6", exact::decimal::Exponents::None).expect("0.6");
+
+    // Case 1 (`LiquidityRepresentation.lean`): WITH provenance-cited ForecastEx Rule 401(d)
+    // SharedBookMirror rule, BOTH native books stay preserved (so legal `BUY NO` on buy-only
+    // `admits_sell=false` venues is NEVER deleted!), while `shared_liquidity_resource` maps
+    // `(NO, Buy, 0.40)` and `(YES, Sell, 0.60)` to the IDENTICAL `SharedResourceKey`!
+    let mut licensed_fold = run_fold(true);
+    assert_eq!(
+        licensed_fold.view().books().len(),
+        2,
+        "native YES and NO execution books must BOTH remain intact (preserving BUY NO)"
+    );
+    let yes_book = licensed_fold
         .view()
         .book("ibkr", &yes_ag)
-        .expect("canonical YES book");
-    assert!(!book.mirror_derived, "primary YES book supersedes mirror");
-    assert_eq!(book.bids.len(), 1);
-    assert_eq!(book.asks.len(), 1);
-    assert!(book.asks[0].qty == Q::from_u64(500));
+        .expect("native YES book");
+    let no_book = licensed_fold
+        .view()
+        .book("ibkr", &no_ag)
+        .expect("native NO book");
+    assert_eq!(yes_book.bids.len(), 1);
+    assert_eq!(yes_book.asks.len(), 1);
+    assert!(yes_book.asks[0].qty == Q::from_u64(500));
+    assert_eq!(no_book.bids.len(), 1);
+    assert!(no_book.bids[0].price == p04 && no_book.bids[0].qty == Q::from_u64(500));
 
-    // Case 2 (Negative control): WITHOUT SharedBookMirror rule -> 2 independent books preserved!
-    let indep_fold = run_fold(false);
-    assert_eq!(
-        indep_fold.view().books().len(),
-        2,
-        "without SharedBookMirror rule, complementary claims MUST keep independent books"
+    let res_yes_ask = licensed_fold.view().shared_liquidity_resource(
+        "ibkr",
+        &yes_ag,
+        exact::schema::Side::Sell,
+        &p06,
+        &at,
+    );
+    let res_no_bid = licensed_fold.view().shared_liquidity_resource(
+        "ibkr",
+        &no_ag,
+        exact::schema::Side::Buy,
+        &p04,
+        &at,
+    );
+    assert!(
+        res_yes_ask == res_no_bid,
+        "provenance-cited SharedBookMirror must bind mirrored quotes to ONE shared capacity resource"
     );
 
-    // Case 3: Disk TapeWriter -> TapeReader cold replay preserves identical deduplicated state!
+    // Defect #3 regression: halting `X_NO` retires `X_NO` cleanly without missing a projected key
+    // or corrupting `X_YES`'s native observation history.
+    licensed_fold.view_mut().apply(
+        10,
+        view::Stamp {
+            wall_ns: 1_796_880_000_000_000_010,
+            monotonic_ns: 1_000_010,
+        },
+        &view::Event::LifecycleSignal {
+            origin: "ibkr".to_owned(),
+            target: no_ag.clone(),
+            kind: view::LifecycleKind::Halted,
+            detail: "halted".to_owned(),
+            effective_at: None,
+        },
+    );
+    assert!(
+        licensed_fold.view().book("ibkr", &no_ag).is_none(),
+        "LifecycleSignal::Halted on X_NO must immediately retire X_NO's book"
+    );
+    assert!(
+        licensed_fold.view().book("ibkr", &yes_ag).is_some(),
+        "X_YES's own native observation stream remains intact"
+    );
+
+    // Case 2 (Negative control + Defect #2 late-rule invariance):
+    // WITHOUT SharedBookMirror rule, YES and NO map to DISTINCT independent resources;
+    // when the rule arrives LATE and a subsequent empty X_NO snapshot arrives, X_NO clears cleanly
+    // with ZERO orphaned stale quotes!
+    let mut indep_fold = run_fold(false);
+    assert_eq!(indep_fold.view().books().len(), 2);
+    let indep_yes = indep_fold.view().shared_liquidity_resource(
+        "ibkr",
+        &yes_ag,
+        exact::schema::Side::Sell,
+        &p06,
+        &at,
+    );
+    let indep_no = indep_fold.view().shared_liquidity_resource(
+        "ibkr",
+        &no_ag,
+        exact::schema::Side::Buy,
+        &p04,
+        &at,
+    );
+    assert!(
+        indep_yes != indep_no,
+        "without SharedBookMirror rule, complementary claims MUST remain independent resources"
+    );
+    // Late rule arrives AFTER pre-rule X_NO book, followed by empty X_NO snapshot:
+    indep_fold
+        .load_default_venue_terms()
+        .expect("load late SharedBookMirror rule");
+    indep_fold.view_mut().apply(
+        20,
+        view::Stamp {
+            wall_ns: 1_796_880_000_000_000_020,
+            monotonic_ns: 1_000_020,
+        },
+        &view::Event::BookSnapshot {
+            origin: "ibkr".to_owned(),
+            stream_id: 9,
+            listing: no_ag.clone(),
+            extent: exact::schema::BookExtent::Full,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            sequence: None,
+        },
+    );
+    let cleared_no = indep_fold
+        .view()
+        .book("ibkr", &no_ag)
+        .expect("empty X_NO snapshot replaces pre-rule X_NO cleanly");
+    assert!(
+        cleared_no.bids.is_empty() && cleared_no.asks.is_empty(),
+        "late rule arrival MUST NOT leave orphaned stale pre-rule X_NO liquidity"
+    );
+
+    // Case 3: Disk TapeWriter -> TapeReader cold replay preserves identical native books and
+    // shared-resource equivalence!
     let dir = std::env::temp_dir().join(format!(
         "semarb-shared-book-mirror-replay-{}",
         std::process::id()
@@ -1617,15 +1706,22 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             out.decode_error
         );
     }
-    assert_eq!(replay_fold.view().books().len(), 1);
-    let rbook = replay_fold
-        .view()
-        .book("ibkr", &yes_ag)
-        .expect("replayed canonical YES book");
-    assert!(!rbook.mirror_derived);
-    assert_eq!(rbook.bids.len(), 1);
-    assert_eq!(rbook.asks.len(), 1);
-    assert!(rbook.asks[0].qty == Q::from_u64(500));
+    assert_eq!(replay_fold.view().books().len(), 2);
+    let r_yes = replay_fold.view().shared_liquidity_resource(
+        "ibkr",
+        &yes_ag,
+        exact::schema::Side::Sell,
+        &p06,
+        &at,
+    );
+    let r_no = replay_fold.view().shared_liquidity_resource(
+        "ibkr",
+        &no_ag,
+        exact::schema::Side::Buy,
+        &p04,
+        &at,
+    );
+    assert!(r_yes == r_no);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

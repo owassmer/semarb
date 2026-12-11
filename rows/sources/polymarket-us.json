@@ -302,19 +302,6 @@
         "poll_interval_secs": 30,
         "rest_endpoints": [
           {
-            "channel": "rest/events",
-            "path": "/v1/events?active=true&closed=false",
-            "host_kind": "public",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 100, "array_field": "events" },
-            "every_n_cycles": 1,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
-          },
-          {
             "channel": "rest/balances",
             "path": "/v1/account/balances",
             "host_kind": "primary",
@@ -343,9 +330,23 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "positions", "full_walk_once": false },
             "every_n_cycles": 1,
             "phase_offset": 0
+          },
+          {
+            "channel": "rest/events",
+            "path": "/v1/events?active=true&closed=false",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
           },
           {
             "channel": "rest/activities",
@@ -367,7 +368,8 @@
             "priority": "history_backfill",
             "pagination": { "kind": "page_token", "token_param": "page_token", "token_field": "nextPageToken" },
             "every_n_cycles": 10,
-            "phase_offset": 0
+            "phase_offset": 0,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/events",
@@ -376,10 +378,11 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "offset", "limit": 100, "array_field": "events" },
+            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": true },
             "every_n_cycles": 20,
             "phase_offset": 1,
-            "extract_governing_urls": true
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
           }
         ],
         "ws_streams": [
@@ -389,8 +392,10 @@
             "server_override_key": null,
             "path": "/v1/ws/markets",
             "auth_mode": "optional_header",
-            "shards": 4,
+            "shards": 1,
             "chunk_size": 100,
+            "max_symbols_per_connection": 500,
+            "max_subs_per_connection": 10,
             "grammar": {
               "kind": "nested_subscribe_object",
               "type_field": "subscriptionType",

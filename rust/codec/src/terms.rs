@@ -906,7 +906,13 @@ fn parse_feed_manifest(
                             )
                         })?
                         .to_owned();
-                    PaginationSpec::Offset { limit, array_field }
+                    let full_walk_once =
+                        pg.get("full_walk_once").and_then(Value::as_bool) == Some(true);
+                    PaginationSpec::Offset {
+                        limit,
+                        array_field,
+                        full_walk_once,
+                    }
                 }
                 "page_token" => {
                     let token_param = pg
@@ -1019,10 +1025,91 @@ fn parse_feed_manifest(
                 ep.get("extract_governing_urls").and_then(Value::as_bool) == Some(true);
             let extract_wallet_uuids =
                 ep.get("extract_wallet_uuids").and_then(Value::as_bool) == Some(true);
-            let live_rate_limit_field = ep
-                .get("live_rate_limit_field")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let live_rate_limit_path = match ep.get("live_rate_limit_path") {
+                None | Some(Value::Null) => ep
+                    .get("live_rate_limit_field")
+                    .and_then(Value::as_str)
+                    .map(|s| vec![s.to_owned()]),
+                Some(v) => Some(parse_str_array(origin, "live_rate_limit_path", Some(v))?),
+            };
+            let live_rate_limit_divisor = match ep
+                .get("live_rate_limit_divisor")
+                .and_then(Value::as_u64)
+            {
+                Some(n) if n > 0 => u32::try_from(n).map_err(|_| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "live_rate_limit_divisor overflow",
+                    )
+                })?,
+                None => 1,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "live_rate_limit_divisor must be > 0",
+                    ))
+                }
+            };
+            let dedup_unchanged =
+                ep.get("dedup_unchanged").and_then(Value::as_bool) == Some(true);
+            let dedicated_quota = match ep.get("dedicated_quota") {
+                None | Some(Value::Null) => None,
+                Some(dq) => {
+                    let pps = dq
+                        .get("permits_per_sec")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota permits_per_sec must be > 0",
+                            )
+                        })?;
+                    let burst = dq
+                        .get("burst")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota burst must be > 0",
+                            )
+                        })?;
+                    let cancel_reserve = dq
+                        .get("cancel_reserve")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota missing cancel_reserve",
+                            )
+                        })?;
+                    Some(RateQuotaSpec {
+                        permits_per_sec: u32::try_from(pps).map_err(|_| {
+                            DecodeError::new(origin, "venue/terms", "dedicated_quota pps overflow")
+                        })?,
+                        burst: u32::try_from(burst).map_err(|_| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota burst overflow",
+                            )
+                        })?,
+                        cancel_reserve: u32::try_from(cancel_reserve).map_err(|_| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota cancel_reserve overflow",
+                            )
+                        })?,
+                    })
+                }
+            };
             let extract_symbols = match ep.get("extract_symbols") {
                 None | Some(Value::Null) => None,
                 Some(es) => {
@@ -1147,7 +1234,10 @@ fn parse_feed_manifest(
                 extract_governing_urls,
                 extract_symbols,
                 extract_wallet_uuids,
-                live_rate_limit_field,
+                live_rate_limit_path,
+                live_rate_limit_divisor,
+                dedup_unchanged,
+                dedicated_quota,
             });
         }
     }
@@ -1170,6 +1260,17 @@ fn parse_feed_manifest(
                 .and_then(Value::as_str)
                 .ok_or_else(|| DecodeError::new(origin, "venue/terms", "ws_stream missing path"))?
                 .to_owned();
+            let subprotocol = match ws.get("subprotocol") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "ws_stream subprotocol must be non-empty string or null",
+                    ))
+                }
+            };
             let auth_mode = match ws.get("auth_mode").and_then(Value::as_str) {
                 None | Some("none") => WsAuthMode::None,
                 Some("optional_header") => WsAuthMode::OptionalHeader,
@@ -1210,6 +1311,42 @@ fn parse_feed_manifest(
                     ))
                 }
             };
+            let max_symbols_per_connection =
+                match ws.get("max_symbols_per_connection").and_then(Value::as_u64) {
+                    Some(n) if n > 0 => Some(usize::try_from(n).map_err(|_| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "ws max_symbols_per_connection overflow",
+                        )
+                    })?),
+                    None => None,
+                    Some(_) => {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "ws max_symbols_per_connection must be > 0",
+                        ))
+                    }
+                };
+            let max_subs_per_connection =
+                match ws.get("max_subs_per_connection").and_then(Value::as_u64) {
+                    Some(n) if n > 0 => Some(usize::try_from(n).map_err(|_| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "ws max_subs_per_connection overflow",
+                        )
+                    })?),
+                    None => None,
+                    Some(_) => {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "ws max_subs_per_connection must be > 0",
+                        ))
+                    }
+                };
             let grammar_obj = ws
                 .get("grammar")
                 .and_then(Value::as_object)
@@ -1231,22 +1368,38 @@ fn parse_feed_manifest(
                     })
             };
             let grammar = match grammar_obj.get("kind").and_then(Value::as_str) {
-                Some("json_cmd_params") => WsSubscribeGrammar::JsonCmdParams {
-                    symbol_field: req_str("symbol_field")?,
-                    symbol_channels: parse_str_array(
-                        origin,
-                        "symbol_channels",
-                        grammar_obj.get("symbol_channels"),
-                    )?,
-                    symbol_requires_auth: grammar_obj
-                        .get("symbol_requires_auth")
+                Some("json_cmd_params") => {
+                    let mut extra_params = std::collections::BTreeMap::new();
+                    if let Some(ep_obj) = grammar_obj.get("extra_params").and_then(Value::as_object)
+                    {
+                        for (k, v) in ep_obj {
+                            extra_params
+                                .insert(k.clone(), parse_str_array(origin, k, Some(v))?);
+                        }
+                    }
+                    let server_shard = grammar_obj
+                        .get("server_shard")
                         .and_then(Value::as_bool)
-                        == Some(true),
-                    delete_action: grammar_obj
-                        .get("delete_action")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                },
+                        == Some(true);
+                    WsSubscribeGrammar::JsonCmdParams {
+                        symbol_field: req_str("symbol_field")?,
+                        symbol_channels: parse_str_array(
+                            origin,
+                            "symbol_channels",
+                            grammar_obj.get("symbol_channels"),
+                        )?,
+                        symbol_requires_auth: grammar_obj
+                            .get("symbol_requires_auth")
+                            .and_then(Value::as_bool)
+                            == Some(true),
+                        delete_action: grammar_obj
+                            .get("delete_action")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        extra_params,
+                        server_shard,
+                    }
+                }
                 Some("nested_subscribe_object") => WsSubscribeGrammar::NestedSubscribeObject {
                     type_field: req_str("type_field")?,
                     symbol_field: req_str("symbol_field")?,
@@ -1290,9 +1443,12 @@ fn parse_feed_manifest(
                 default_hosts,
                 server_override_key,
                 path,
+                subprotocol,
                 auth_mode,
                 shards,
                 chunk_size,
+                max_symbols_per_connection,
+                max_subs_per_connection,
                 grammar,
                 global_channels,
                 authed_channels,
@@ -1681,6 +1837,16 @@ pub fn locate_sources_dir() -> Option<PathBuf> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         let mut cur = Some(cwd.as_path());
+        while let Some(dir) = cur {
+            let cand = dir.join("rows/sources");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
         while let Some(dir) = cur {
             let cand = dir.join("rows/sources");
             if cand.is_dir() {

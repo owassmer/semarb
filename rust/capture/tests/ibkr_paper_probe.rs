@@ -962,9 +962,8 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
     }
     for ((o, k), b) in va.books().iter().take(10) {
         println!(
-            "  BOOK: {o}/{} mirror_derived={} bids={} asks={}",
+            "  BOOK: {o}/{} bids={} asks={}",
             String::from_utf8_lossy(&k.1),
-            b.mirror_derived,
             b.bids.len(),
             b.asks.len()
         );

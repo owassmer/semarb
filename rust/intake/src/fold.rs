@@ -197,9 +197,11 @@ impl Fold {
                             Ok(mut decoded) => {
                                 if *kind == FRAME_KIND_HISTORY_COMPLETE {
                                     // A complete cursor-to-EOF pass starting at page 1 establishes
-                                    // this stream's coverage of `CompleteFromGenesis` for every
-                                    // asset posted in the history (and USD for primary cash
-                                    // endpoints whose final page had zero additional postings).
+                                    // this stream's coverage of `CompleteFromGenesis` across every
+                                    // asset posted in this frame AND every attested asset ledger
+                                    // already known for `(origin, account)` (so multi-asset fill
+                                    // streams and all-wallet transaction traversals cleanly cover
+                                    // every currency/token wallet including zero-activity wallets).
                                     match required_cash_streams(&self.view, origin, channel, stamp)
                                     {
                                         Ok(required_streams) => {
@@ -236,6 +238,14 @@ impl Fold {
                                                     | Event::OrderSubmitted { .. }
                                                     | Event::OrderDispatched { .. }
                                                     | Event::ForecastIssued { .. } => {}
+                                                }
+                                            }
+                                            for ledger in self.view.accounts().values() {
+                                                if ledger.origin == *origin
+                                                    && ledger.account == *account
+                                                    && !seen_assets.contains(&ledger.asset)
+                                                {
+                                                    seen_assets.push(ledger.asset.clone());
                                                 }
                                             }
                                             if seen_assets.is_empty() {

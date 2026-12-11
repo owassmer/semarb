@@ -27,7 +27,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide> TAPE [--with-latent] [--max-scopes N]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N]";
 
 fn format_mag(m: &Mag) -> String {
     if m.is_zero() {
@@ -79,6 +79,8 @@ fn run() -> Result<(), String> {
     let tape_arg = args.next().ok_or_else(|| USAGE.to_owned())?;
     let mut with_latent = false;
     let mut max_scopes: Option<usize> = None;
+    let mut max_records: Option<u64> = None;
+    let mut max_rolling: Option<u64> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--with-latent" => with_latent = true,
@@ -91,6 +93,24 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("invalid --max-scopes {raw:?}: {err}"))?;
                 max_scopes = Some(parsed);
             }
+            "--max-records" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--max-records requires an integer argument".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|err| format!("invalid --max-records {raw:?}: {err}"))?;
+                max_records = Some(parsed);
+            }
+            "--max-rolling" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--max-rolling requires an integer argument".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|err| format!("invalid --max-rolling {raw:?}: {err}"))?;
+                max_rolling = Some(parsed);
+            }
             other => return Err(format!("unrecognized flag {other:?}; {USAGE}")),
         }
     }
@@ -98,27 +118,65 @@ fn run() -> Result<(), String> {
 
     let mut desk = if cmd == "decide" && with_latent {
         Desk::open(tape_dir, Latent::new(0)).map_err(|err| format!("open desk: {err}"))?
+    } else if let Some(limit) = max_rolling {
+        Desk::open_view_only_with_rolling_limit(tape_dir, limit)
+            .map_err(|err| format!("open desk: {err}"))?
     } else {
         Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?
     };
 
     match cmd.as_str() {
         "count" => {
-            desk.catch_up().map_err(|err| err.to_string())?;
+            match max_records {
+                Some(limit) => desk.catch_up_limit(limit).map_err(|err| err.to_string())?,
+                None => desk.catch_up().map_err(|err| err.to_string())?,
+            };
             let c = desk.counts();
+            let gaps = desk.view().acquisition_gap_summary();
             println!(
-                "records={} events={} stepped={} decode_errors={} listings={} books={} top_quotes={} accounts={}",
+                "records={} events={} stepped={} decode_errors={} streams_answered={}/{} listings={} books={} top_quotes={} stream_ticks={} accounts={} positions={} open_rfqs={} sources={} gaps_total={} (parent={} source={} body={} history={} conflicts={})",
                 c.records,
                 c.events,
                 c.stepped,
                 c.decode_errors,
+                c.streams_answered(),
+                c.streams_declared(),
                 desk.view().listings().len(),
                 desk.view().books().len(),
                 desk.view().top_quotes().len(),
-                desk.view().accounts().len()
+                desk.view().stream_ticks().len(),
+                desk.view().accounts().len(),
+                desk.view().positions().len(),
+                desk.view().open_rfqs().len(),
+                desk.view().source_lineages().len(),
+                gaps.total_acquisition_gaps(),
+                gaps.parent_agreements_missing,
+                gaps.governing_sources_unfetched,
+                gaps.governing_bodies_missing,
+                gaps.history_streams_incomplete,
+                gaps.normative_conflicts,
             );
             for (origin, count) in &c.by_origin {
                 println!("  origin={origin} frames={count}");
+            }
+            for (sid, ds, sub) in c.pending_streams() {
+                println!(
+                    "  PENDING_STREAM id={sid} [{}:{}] kind={} subscribed={sub}",
+                    ds.origin, ds.channel, ds.kind
+                );
+            }
+            for ((origin, channel, detail), count) in &c.decode_error_counts {
+                let sample = match c.decode_error_samples.get(&(
+                    origin.clone(),
+                    channel.clone(),
+                    detail.clone(),
+                )) {
+                    Some(s) => s.as_str(),
+                    None => "",
+                };
+                println!(
+                    "  ERROR x{count} [{origin}:{channel}] {detail} | sample={sample:?}"
+                );
             }
         }
         "streams" => {
@@ -206,7 +264,7 @@ fn run() -> Result<(), String> {
         }
         "rulebooks" => {
             desk.catch_up().map_err(|err| err.to_string())?;
-            let corpus = Corpus::default();
+            let corpus = Corpus::from_view(desk.view());
             let compiled = Compiled::at(desk.view(), &corpus);
             println!(
                 "declarations={} shared_values={} supplied_documents={}",
@@ -217,7 +275,7 @@ fn run() -> Result<(), String> {
         }
         "decide" => {
             desk.catch_up().map_err(|err| err.to_string())?;
-            let corpus = Corpus::default();
+            let corpus = Corpus::from_view(desk.view());
             let config = DecideConfig {
                 max_scopes,
                 ..DecideConfig::default()

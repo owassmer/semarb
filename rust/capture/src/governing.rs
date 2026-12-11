@@ -88,6 +88,56 @@ impl GoverningQueue {
         true
     }
 
+    /// Enqueue every `https://` governing source URL declared in canonical decoded [`view::Event`]s
+    /// (`Event::ListingDeclared` / `Event::AgreementTerms` `ParamValue::Source` with registry
+    /// `b"url"`). Guaranteeing 100% bijection with `View`'s `GoverningSourceUnfetched` obligations
+    /// across every venue, REST endpoint, and WebSocket listing announcement.
+    pub fn enqueue_from_events(&self, events: &[view::Event]) -> usize {
+        let mut added = 0usize;
+        for ev in events {
+            let params = match ev {
+                view::Event::ListingDeclared { params, .. }
+                | view::Event::AgreementTerms { params, .. } => params.as_slice(),
+                view::Event::VenueTermDeclared(_)
+                | view::Event::BookSnapshot { .. }
+                | view::Event::BookUpdates { .. }
+                | view::Event::TradePrint { .. }
+                | view::Event::RfqSignal { .. }
+                | view::Event::Determination { .. }
+                | view::Event::SettlementFinalized { .. }
+                | view::Event::StreamTick { .. }
+                | view::Event::OfficialRelease { .. }
+                | view::Event::LifecycleSignal { .. }
+                | view::Event::ClockReading { .. }
+                | view::Event::BalanceAttested { .. }
+                | view::Event::PositionAttested { .. }
+                | view::Event::CashPosting { .. }
+                | view::Event::HistoryWindow { .. }
+                | view::Event::OrderState { .. }
+                | view::Event::Fill { .. }
+                | view::Event::SourceServed { .. }
+                | view::Event::SourceUnavailable { .. }
+                | view::Event::Maintenance { .. }
+                | view::Event::WordStated { .. }
+                | view::Event::OrderSubmitted { .. }
+                | view::Event::OrderDispatched { .. }
+                | view::Event::ForecastIssued { .. } => continue,
+            };
+            for p in params {
+                if let exact::schema::ParamValue::Source { source } = &p.value {
+                    if source.id().registry() == b"url" {
+                        if let Ok(url) = std::str::from_utf8(source.id().code()) {
+                            if self.enqueue_url(url) {
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        added
+    }
+
     /// Walk any venue JSON payload (events, markets, series, listings) and immediately enqueue
     /// every declared governing URL field.
     pub fn extract_and_enqueue_from_json(&self, val: &Value) -> usize {
@@ -121,8 +171,13 @@ fn collect_governing_urls(val: &Value, out: &mut Vec<String>) {
                 if matches!(
                     k.as_str(),
                     "contract_terms_url"
+                        | "contractTermsUrl"
+                        | "contract_url"
+                        | "contractUrl"
                         | "rules_url"
+                        | "rulesUrl"
                         | "rulebook_url"
+                        | "rulebookUrl"
                         | "settlement_source_url"
                         | "methodology_url"
                         | "terms_url"

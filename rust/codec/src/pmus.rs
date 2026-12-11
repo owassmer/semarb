@@ -943,7 +943,13 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         let side = match ord.get("intent").and_then(Value::as_str) {
                             Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_SELL_SHORT") => Side::Buy,
                             Some("ORDER_INTENT_SELL_LONG" | "ORDER_INTENT_BUY_SHORT") => Side::Sell,
-                            _ => Side::Buy,
+                            other => {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    format!("unexpected PMUS execution order intent {other:?}"),
+                                ))
+                            }
                         };
                         let qty = parse_q_value(ORIGIN, channel, "lastShares", sh_v)?;
                         let price = parse_q_value(ORIGIN, channel, "lastPx", px_v)?;
@@ -1043,7 +1049,14 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
             let side = match rt.get("aggressorSide").and_then(Value::as_str) {
                 Some("SIDE_BUY" | "ORDER_SIDE_BUY" | "BUY") => Some(Side::Buy),
                 Some("SIDE_SELL" | "ORDER_SIDE_SELL" | "SELL") => Some(Side::Sell),
-                _ => None,
+                None | Some("" | "SIDE_UNSPECIFIED" | "ORDER_SIDE_UNSPECIFIED") => None,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected PMUS rfqTrade aggressorSide {other:?}"),
+                    ))
+                }
             };
             return Ok(vec![Event::TradePrint {
                 origin: ORIGIN.to_owned(),

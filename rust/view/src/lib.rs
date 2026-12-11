@@ -18,8 +18,8 @@ pub use state::{
     ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing, NormativeConflict,
     ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix, PositionKey,
     PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve, ReserveKey, RfqRecord,
-    SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision, StreamTickKey,
-    StreamTickState, TopQuote, View, WordState,
+    SharedResourceKey, SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision,
+    StreamTickKey, StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,

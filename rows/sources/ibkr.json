@@ -370,8 +370,8 @@
         "brokerage_session": {
           "channel": "tws/v228",
           "max_depth_subs": 3,
-          "max_top_subs": 30,
-          "market_data_type": 3,
+          "max_top_subs": 95,
+          "market_data_type": 1,
           "account_summary_tags": "AvailableFunds,TotalCashValue,NetLiquidation,BuyingPower",
           "execution_lookback_days": 7,
           "refresh_interval_secs": 60,

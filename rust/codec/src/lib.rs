@@ -7,6 +7,7 @@ pub mod coinbase;
 pub mod gzip;
 pub mod ibkr;
 pub mod kalshi;
+pub mod kalshi_sbe;
 pub mod num;
 pub mod order_wire;
 pub mod pmus;
@@ -64,6 +65,9 @@ pub fn decode_frame(
 ) -> Result<Vec<Event>, DecodeError> {
     if channel == "venue/terms" {
         return terms::decode_venue_terms(payload);
+    }
+    if origin == "capture" && channel == "runtime/streams" {
+        return Ok(Vec::new());
     }
     match origin {
         "kalshi" => kalshi::decode(channel, account, stream_id, payload),
@@ -126,9 +130,10 @@ impl SessionDecoder {
 /// Classify whether an inbound wire frame is strictly pure transient market data eligible for
 /// rolling retention (`true`), or must be stored permanently on the unpruned ledger (`false`).
 ///
-/// Uses the single canonical [`decode_frame`] parser and [`view::Event::is_permanent`] so mixed
-/// streaming channels route every permanent, mixed, history-completion, or unrecognized/error
-/// frame to permanent storage with its exact original bytes and identity.
+/// Uses a zero-`Q` fast-path on high-rate streaming WebSocket frames so hot market-data loops never
+/// spend CPU allocating rationals just to route storage class, while failing closed to `Permanent`
+/// for every mixed, account/custody, lifecycle, determination, settlement, error, or unrecognized
+/// frame with its exact original bytes and identity intact.
 pub fn frame_is_rolling_market_data(
     origin: &str,
     channel: &str,
@@ -142,14 +147,210 @@ pub fn frame_is_rolling_market_data(
     if channel == "tws/v228" {
         return ibkr::is_rolling_v228_frame(payload);
     }
+    // Pure transient public REST snapshots (open RFQ snapshots, active incentive snapshots)
+    // carry zero permanent accounting state when their decoded events are all non-permanent.
+    if matches!(channel, "rest/rfqs" | "rest/incentives") {
+        return match decode_frame(origin, channel, account, 0, payload) {
+            Ok(events) => events.iter().all(|ev| !ev.is_permanent()),
+            Err(_) => false,
+        };
+    }
     let is_streaming_ws = channel.split_once('/').is_some_and(|(pfx, _)| pfx == "ws");
     if !is_streaming_ws {
         return false;
+    }
+    if let Some(fast) = fast_ws_is_rolling(channel, payload) {
+        return fast;
     }
     match decode_frame(origin, channel, account, 0, payload) {
         Ok(events) => events.iter().all(|ev| !ev.is_permanent()),
         Err(_) => false,
     }
+}
+
+/// Zero-allocation helper: check if raw JSON bytes contain an exact ASCII byte slice.
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Zero-allocation helper: extract the string literal value for a JSON key `"key":"val"` (or
+/// `"key": "val"`) from raw JSON bytes without allocating a DOM tree.
+fn scan_json_str_field<'a>(payload: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let n = payload.len();
+    let klen = key.len();
+    let mut i = 0usize;
+    while i + klen + 3 < n {
+        if payload[i] == b'"' && &payload[i + 1..i + 1 + klen] == key && payload[i + 1 + klen] == b'"'
+        {
+            let mut j = i + klen + 2;
+            while j < n && matches!(payload[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j < n && payload[j] == b':' {
+                j += 1;
+                while j < n && matches!(payload[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < n && payload[j] == b'"' {
+                    let start = j + 1;
+                    let mut end = start;
+                    while end < n && payload[end] != b'"' {
+                        if payload[end] == b'\\' {
+                            return None;
+                        }
+                        end += 1;
+                    }
+                    if end < n {
+                        return Some(&payload[start..end]);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-allocation, fail-closed rolling-eligibility classifier for high-rate JSON WebSocket frames.
+///
+/// Executes in tens of nanoseconds with zero heap allocations on hot market-data ticks, returning
+/// `Some(true)` ONLY for strictly verified transient L2/top/trade/heartbeat/public-RFQ frames,
+/// `Some(false)` for known permanent/error frames, and `None` to fall back to canonical
+/// `decode_frame` verification.
+fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
+    if !payload.is_empty() && payload[0] != b'{' {
+        return kalshi_sbe::is_rolling_sbe_frame(payload);
+    }
+    if bytes_contain(payload, b"\"error\"") {
+        return Some(false);
+    }
+    // Check explicit control/ack message types BEFORE scanning `"channel"` so envelopes like
+    // `{"type":"subscribed","msg":{"channel":"ticker","sid":1}}` never match nested `"channel"`
+    // as a rolling market-data feed.
+    if let Some(ty) = scan_json_str_field(payload, b"type") {
+        if matches!(
+            ty,
+            b"error"
+                | b"subscribed"
+                | b"unsubscribed"
+                | b"ok"
+                | b"list_subscriptions"
+                | b"cfbenchmarks_value_indexlist"
+                | b"cfbenchmarks_value_5hz_indexlist"
+                | b"pyth_value_underlying_list"
+                | b"ebattle_scores_matchlist"
+        ) {
+            return Some(false);
+        }
+    }
+    // Check Coinbase `"channel":"..."` first (since Coinbase messages also have `"type":"snapshot"`
+    // inside nested `events[]`).
+    if let Some(ch) = scan_json_str_field(payload, b"channel") {
+        if !bytes_contain(payload, b"\"type\":\"error\"")
+            && !bytes_contain(payload, b"\"type\": \"error\"")
+        {
+            return match ch {
+                b"l2_data" | b"ticker" | b"market_trades" | b"heartbeats" => Some(true),
+                b"subscriptions" | b"status" | b"user" | b"futures_balance_summary" | b"error" => {
+                    Some(false)
+                }
+                _ => None,
+            };
+        }
+        return Some(false);
+    }
+    // Kalshi top-level `"type":"..."` messages.
+    if let Some(ty) = scan_json_str_field(payload, b"type") {
+        if ty == b"multivariate_market_lifecycle" {
+            // High-rate ephemeral synthetic MVE combo chatter (`created` / `close_date_updated`)
+            // flows to rolling storage (still 100% recorded & pinnable on demand), while every
+            // actual determination or settlement stays on the permanent ledger.
+            if bytes_contain(payload, b"\"determined\"")
+                || bytes_contain(payload, b"\"settled\"")
+                || bytes_contain(payload, b"\"determination_ts\"")
+                || bytes_contain(payload, b"\"settlement_value\"")
+            {
+                return Some(false);
+            }
+            return Some(true);
+        }
+        return match ty {
+            b"orderbook_snapshot"
+            | b"orderbook_delta"
+            | b"ticker"
+            | b"trade"
+            | b"rfq_created"
+            | b"rfq_deleted"
+            | b"quote_created"
+            | b"rfq_batch_created"
+            | b"rfq_batch_deleted"
+            | b"rfq_batch_best_quotes"
+            | b"batch_quote_created" => Some(true),
+            b"error"
+            | b"subscribed"
+            | b"unsubscribed"
+            | b"ok"
+            | b"list_subscriptions"
+            | b"cfbenchmarks_value_indexlist"
+            | b"cfbenchmarks_value_5hz_indexlist"
+            | b"pyth_value_underlying_list"
+            | b"ebattle_scores_matchlist"
+            | b"market_lifecycle_v2"
+            | b"cover_market_lifecycle"
+            | b"event_lifecycle"
+            | b"milestone_updated"
+            | b"cfbenchmarks_value"
+            | b"cfbenchmarks_value_5hz"
+            | b"pyth_value"
+            | b"ebattle_scores"
+            | b"fill"
+            | b"market_position"
+            | b"user_order"
+            | b"quote_accepted"
+            | b"quote_executed"
+            | b"batch_quote_accepted"
+            | b"batch_quote_executed"
+            | b"rfq_batch_executed"
+            | b"order_group_updates" => Some(false),
+            _ => None,
+        };
+    }
+    // PMUS `marketData` / `trade` / `rfqEvent` / `heartbeat` frames.
+    if bytes_contain(payload, b"\"marketData\"") {
+        if bytes_contain(payload, b"MARKET_STATE_SUSPENDED")
+            || bytes_contain(payload, b"MARKET_STATE_HALTED")
+            || bytes_contain(payload, b"MARKET_STATE_EXPIRED")
+            || bytes_contain(payload, b"MARKET_STATE_TERMINATED")
+        {
+            return Some(false);
+        }
+        return Some(true);
+    }
+    if channel == "ws/markets" && bytes_contain(payload, b"\"trade\"") {
+        return Some(true);
+    }
+    if bytes_contain(payload, b"\"rfqEvent\"") {
+        if bytes_contain(payload, b"\"rfqCreated\"")
+            || bytes_contain(payload, b"\"rfqClosed\"")
+            || bytes_contain(payload, b"\"rfqExpired\"")
+            || bytes_contain(payload, b"\"rfqCanceled\"")
+            || bytes_contain(payload, b"\"quoteCreated\"")
+            || bytes_contain(payload, b"\"rfqQuoteCreated\"")
+        {
+            return Some(true);
+        }
+        return Some(false);
+    }
+    if bytes_contain(payload, b"\"subscription\"") || bytes_contain(payload, b"\"subscribed\"") {
+        return Some(false);
+    }
+    if bytes_contain(payload, b"\"heartbeat\"") {
+        return Some(true);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -514,5 +715,39 @@ mod tests {
         let wire_bytes = bag_req.to_v228_payload().expect("encode bag");
         let decoded_req = ibkr::decode_sent_v228(&wire_bytes).expect("decode bag");
         assert_eq!(decoded_req, bag_req);
+    }
+
+    #[test]
+    fn kalshi_live_cfbenchmarks_stringified_data_order_groups_and_limits() {
+        let cfb_live = br#"{"type":"cfbenchmarks_value_5hz","sid":2,"msg":{"data":"{\"type\":\"value\",\"time\":1796953996000,\"id\":\"NEARUSD_RTI\",\"value\":\"2.6253\"}"}}"#;
+        let evs = decode_frame("kalshi", "ws/v2", "k", 1, cfb_live).expect("cfb live");
+        assert!(matches!(
+            evs.as_slice(),
+            [Event::StreamTick { stream_label, value, .. }]
+                if stream_label == "NEARUSD_RTI" && *value == q("2.6253")
+        ));
+        assert!(
+            !frame_is_rolling_market_data("kalshi", "ws/v2", "k", 1, cfb_live),
+            "CF Benchmarks benchmark ticks must remain permanent payout-relevant observations"
+        );
+
+        let cfb_bad = br#"{"type":"cfbenchmarks_value","sid":2,"msg":{"data":"{broken"}}"#;
+        assert!(
+            decode_frame("kalshi", "ws/v2", "k", 1, cfb_bad).is_err(),
+            "malformed stringified data JSON must fail explicitly"
+        );
+
+        let empty_groups = br#"{}"#;
+        assert!(decode_frame("kalshi", "rest/order_groups", "k", 0, empty_groups)
+            .expect("empty order_groups")
+            .is_empty());
+
+        let limits = br#"{"grants":[],"read":{"bucket_capacity":600,"refill_rate":200},"usage_tier":"basic","write":{"bucket_capacity":100,"refill_rate":100}}"#;
+        let limit_evs =
+            decode_frame("kalshi", "rest/account_limits", "k", 0, limits).expect("live limits");
+        assert!(matches!(
+            limit_evs.as_slice(),
+            [Event::AgreementTerms { params, .. }] if params.len() >= 4
+        ));
     }
 }

@@ -172,11 +172,28 @@ struct AgreementEntry {
     records: Vec<Mag>,
 }
 
+/// Canonical executable liquidity-resource identity $\rho(q)$ (`LiquidityRepresentation.lean`).
+///
+/// Separates **sharing a capacity resource** ($u_r = \sum_{q:\rho(q)=r} a_q x_q \le d_r$) from
+/// **deleting native execution alternatives**: every native listing retains its own book, native
+/// contract/side/permission/fee/collateral path, observation history, and lifecycle retirement,
+/// while provenance-cited [`SharedBookMirrorRule`]s map mirrored quotes onto the identical
+/// [`SharedResourceKey`] so shared capacity is never double-counted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharedResourceKey {
+    pub origin: String,
+    pub canonical_listing: Agreement,
+    pub canonical_side: Side,
+    pub canonical_price: Q,
+}
+
 /// Full L2 resting order book for one `(origin, listing)`.
 ///
 /// Levels are strictly positive (`qty > 0`), unique by price, and sorted (`bids` descending,
 /// `asks` ascending). Sequence continuity is tracked per `(stream_id)` and invalidated on
-/// underflow or operator maintenance.
+/// underflow or operator maintenance. Every listing retains its native observation history and
+/// execution routes; shared capacity across mirrored listings is resolved via
+/// [`View::shared_liquidity_resource`].
 #[derive(Clone)]
 pub struct Book {
     pub origin: String,
@@ -189,9 +206,6 @@ pub struct Book {
     pub epoch: u64,
     pub updated_at: Stamp,
     pub cut: u64,
-    /// `true` iff this book was projected from a complementary mirror listing licensed by a
-    /// provenance-cited [`SharedBookMirrorRule`]; a direct primary book always supersedes it.
-    pub mirror_derived: bool,
 }
 
 /// Top-of-book quote from ticker feeds — stored orthogonally from full L2 [`Book`] so a ticker
@@ -206,41 +220,6 @@ pub struct TopQuote {
     pub epoch: u64,
     pub updated_at: Stamp,
     pub cut: u64,
-    pub mirror_derived: bool,
-}
-
-fn mirror_levels(levels: &[BookLevel], full_payout: &Q) -> Vec<BookLevel> {
-    let mut out = Vec::with_capacity(levels.len());
-    for lvl in levels {
-        let px = full_payout.sub(&lvl.price);
-        if px.is_positive() && lvl.qty.is_positive() {
-            out.push(BookLevel {
-                price: px,
-                qty: lvl.qty.clone(),
-            });
-        }
-    }
-    out
-}
-
-fn mirror_updates(updates: &[LevelUpdate], full_payout: &Q) -> Vec<LevelUpdate> {
-    let mut out = Vec::with_capacity(updates.len());
-    for u in updates {
-        let px = full_payout.sub(&u.price);
-        if px.is_positive() {
-            let side = match u.side {
-                Side::Buy => Side::Sell,
-                Side::Sell => Side::Buy,
-            };
-            out.push(LevelUpdate {
-                side,
-                price: px,
-                qty: u.qty.clone(),
-                op: u.op,
-            });
-        }
-    }
-    out
 }
 
 fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<String> {
@@ -1041,44 +1020,28 @@ impl View {
                 if self.is_in_maintenance(origin) {
                     return;
                 }
-                let at = utc_from_wall_ns(stamp.wall_ns);
-                let (target_listing, eff_bids, eff_asks, mirror_derived) =
-                    match self.shared_book_mirror(origin, listing, &at) {
-                        Some((canonical, full_payout)) => (
-                            canonical,
-                            mirror_levels(asks, &full_payout),
-                            mirror_levels(bids, &full_payout),
-                            true,
-                        ),
-                        None => (listing.clone(), bids.clone(), asks.clone(), false),
-                    };
-                let listing_key = scoped_key(target_listing.id());
+                let listing_key = scoped_key(listing.id());
                 let key = (origin.clone(), listing_key.clone());
                 let epoch = self.epoch_of(origin);
-                let clean_bids = clean_and_sort_levels(&eff_bids, true);
-                let clean_asks = clean_and_sort_levels(&eff_asks, false);
+                let clean_bids = clean_and_sort_levels(bids, true);
+                let clean_asks = clean_and_sort_levels(asks, false);
                 match extent {
                     BookExtent::Full => {
-                        let skey = (origin.clone(), listing_key.clone(), *stream_id);
+                        let skey = (origin.clone(), listing_key, *stream_id);
                         let accept = match self.socket_books.get(&skey) {
-                            Some(cur) if cur.epoch == epoch => {
-                                if mirror_derived && !cur.mirror_derived {
-                                    false
-                                } else {
-                                    match (cur.last_sequence, *sequence) {
-                                        (Some(old), Some(new)) => new >= old,
-                                        (Some(_), None) => false,
-                                        (None, _) => true,
-                                    }
-                                }
-                            }
+                            Some(cur) if cur.epoch == epoch => match (cur.last_sequence, *sequence)
+                            {
+                                (Some(old), Some(new)) => new >= old,
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            },
                             Some(_) | None => true,
                         };
                         if accept {
                             let book = Book {
                                 origin: origin.clone(),
                                 stream_id: *stream_id,
-                                listing: target_listing,
+                                listing: listing.clone(),
                                 extent: BookExtent::Full,
                                 bids: clean_bids,
                                 asks: clean_asks,
@@ -1086,33 +1049,17 @@ impl View {
                                 epoch,
                                 updated_at: stamp,
                                 cut,
-                                mirror_derived,
                             };
                             self.socket_books.insert(skey, book.clone());
-                            // Shared-liquidity deduplication: if a direct primary canonical book is
-                            // already active for `(origin, canonical_listing)` at this epoch, never
-                            // overwrite or double-count it with a mirror-derived projection!
-                            let has_primary = self
-                                .full_books
-                                .get(&key)
-                                .is_some_and(|cur| cur.epoch == epoch && !cur.mirror_derived);
-                            if !mirror_derived || !has_primary {
-                                self.full_books.insert(key, book);
-                            }
+                            self.full_books.insert(key, book);
                         }
                     }
                     BookExtent::Top => {
                         let accept = match self.top_quotes.get(&key) {
-                            Some(cur) if cur.epoch == epoch => {
-                                if mirror_derived && !cur.mirror_derived {
-                                    false
-                                } else {
-                                    match (cur.sequence, *sequence) {
-                                        (Some(old), Some(new)) => new >= old,
-                                        (Some(_), None) | (None, _) => true,
-                                    }
-                                }
-                            }
+                            Some(cur) if cur.epoch == epoch => match (cur.sequence, *sequence) {
+                                (Some(old), Some(new)) => new >= old,
+                                (Some(_), None) | (None, _) => true,
+                            },
                             Some(_) | None => true,
                         };
                         if accept {
@@ -1120,14 +1067,13 @@ impl View {
                                 key,
                                 TopQuote {
                                     origin: origin.clone(),
-                                    listing: target_listing,
+                                    listing: listing.clone(),
                                     bids: clean_bids,
                                     asks: clean_asks,
                                     sequence: *sequence,
                                     epoch,
                                     updated_at: stamp,
                                     cut,
-                                    mirror_derived,
                                 },
                             );
                         }
@@ -1144,15 +1090,7 @@ impl View {
                 if self.is_in_maintenance(origin) {
                     return;
                 }
-                let at = utc_from_wall_ns(stamp.wall_ns);
-                let (target_listing, eff_updates, mirror_derived) =
-                    match self.shared_book_mirror(origin, listing, &at) {
-                        Some((canonical, full_payout)) => {
-                            (canonical, mirror_updates(updates, &full_payout), true)
-                        }
-                        None => (listing.clone(), updates.clone(), false),
-                    };
-                let listing_key = scoped_key(target_listing.id());
+                let listing_key = scoped_key(listing.id());
                 let key = (origin.clone(), listing_key.clone());
                 let skey = (origin.clone(), listing_key.clone(), *stream_id);
                 let epoch = self.epoch_of(origin);
@@ -1160,31 +1098,29 @@ impl View {
                 let mut updated_book: Option<Book> = None;
                 if let Some(book) = self.socket_books.get_mut(&skey) {
                     if book.epoch == epoch {
-                        if !(mirror_derived && !book.mirror_derived) {
-                            match (book.last_sequence, *sequence) {
-                                (Some(old), Some(new)) => match new.cmp(&old) {
-                                    std::cmp::Ordering::Greater => {
-                                        if book.apply_updates(&eff_updates) {
-                                            book.last_sequence = Some(new);
-                                            book.updated_at = stamp;
-                                            book.cut = cut;
-                                            updated_book = Some(book.clone());
-                                        } else {
-                                            invalidated = true;
-                                        }
-                                    }
-                                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {}
-                                },
-                                (Some(_), None) => {}
-                                (None, seq_opt) => {
-                                    if book.apply_updates(&eff_updates) {
-                                        book.last_sequence = seq_opt;
+                        match (book.last_sequence, *sequence) {
+                            (Some(old), Some(new)) => match new.cmp(&old) {
+                                std::cmp::Ordering::Greater => {
+                                    if book.apply_updates(updates) {
+                                        book.last_sequence = Some(new);
                                         book.updated_at = stamp;
                                         book.cut = cut;
                                         updated_book = Some(book.clone());
                                     } else {
                                         invalidated = true;
                                     }
+                                }
+                                std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {}
+                            },
+                            (Some(_), None) => {}
+                            (None, seq_opt) => {
+                                if book.apply_updates(updates) {
+                                    book.last_sequence = seq_opt;
+                                    book.updated_at = stamp;
+                                    book.cut = cut;
+                                    updated_book = Some(book.clone());
+                                } else {
+                                    invalidated = true;
                                 }
                             }
                         }
@@ -1193,16 +1129,7 @@ impl View {
                     }
                 }
                 if let Some(book) = updated_book {
-                    // Coherent replacement of the active published book with this socket's
-                    // complete post-update book (never merging deltas across sockets or overwriting
-                    // a primary book with a mirror-derived projection).
-                    let has_primary = self
-                        .full_books
-                        .get(&key)
-                        .is_some_and(|cur| cur.epoch == epoch && !cur.mirror_derived);
-                    if !book.mirror_derived || !has_primary {
-                        self.full_books.insert(key, book);
-                    }
+                    self.full_books.insert(key, book);
                 } else if invalidated {
                     self.socket_books.remove(&skey);
                     let was_active = self
@@ -1210,8 +1137,6 @@ impl View {
                         .get(&key)
                         .is_some_and(|b| b.stream_id == *stream_id);
                     if was_active {
-                        // Fail over coherently to the freshest remaining valid socket book for
-                        // `(origin, listing)`, or clear `full_books` if none remain.
                         let replacement = self
                             .socket_books
                             .iter()
@@ -2807,6 +2732,46 @@ impl View {
             Agreement::of(Scoped::of(listing.id().registry(), canonical_code.as_bytes())),
             rule.full_payout.clone(),
         ))
+    }
+
+    /// Map a native resting quote `(origin, listing, side, price)` onto its canonical executable
+    /// [`SharedResourceKey`] $\rho(q)$ (`LiquidityRepresentation.lean`).
+    ///
+    /// - When a provenance-cited [`SharedBookMirrorRule`] governs `(origin, listing)` at `at`,
+    ///   mirrored quotes (`*_NO` `Buy` @ `p` and `*_YES` `Sell` @ `F - p`, or `*_NO` `Sell` @ `p`
+    ///   and `*_YES` `Buy` @ `F - p`) map to the identical [`SharedResourceKey`] so downstream
+    ///   solvers enforce ONE shared capacity bound $u_r = \sum_{q:\rho(q)=r} a_q x_q \le d_r$
+    ///   while retaining both native execution alternatives (`BUY NO`, `BUY YES`, etc.).
+    /// - Without an active [`SharedBookMirrorRule`], every native listing maps to its own distinct
+    ///   resource (complementary payoffs alone NEVER authorize sharing capacity).
+    pub fn shared_liquidity_resource(
+        &self,
+        origin: &str,
+        listing: &Agreement,
+        side: Side,
+        price: &Q,
+        at: &UtcInstant,
+    ) -> SharedResourceKey {
+        match self.shared_book_mirror(origin, listing, at) {
+            Some((canonical_listing, full_payout)) => {
+                let canonical_side = match side {
+                    Side::Buy => Side::Sell,
+                    Side::Sell => Side::Buy,
+                };
+                SharedResourceKey {
+                    origin: origin.to_owned(),
+                    canonical_listing,
+                    canonical_side,
+                    canonical_price: full_payout.sub(price),
+                }
+            }
+            None => SharedResourceKey {
+                origin: origin.to_owned(),
+                canonical_listing: listing.clone(),
+                canonical_side: side,
+                canonical_price: price.clone(),
+            },
+        }
     }
 
     /// Keeper-attested positions keyed by `(origin, account, listing_key)`.

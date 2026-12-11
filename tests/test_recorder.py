@@ -140,41 +140,74 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
     assert ("next_flags" in written) is not promoted
 
 
-def test_ready_requires_live_capture_zero_decode_errors_and_decoded_events(tmp_path, monkeypatch):
+def test_ready_requires_live_capture_zero_decode_errors_and_all_declared_streams_answered(tmp_path, monkeypatch):
     recorder = load_recorder()
     run = object.__new__(recorder.Run)
     run.root = tmp_path
     run.tape = tmp_path / "tape"
     run.config = {"desk": "desk"}
     run.capture = SimpleNamespace(poll=lambda: None)
+    seen_cmds = []
 
-    monkeypatch.setattr(
-        recorder.subprocess,
-        "run",
-        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="records=2 events=0 decode_errors=0\n"),
-    )
+    def fake_run(cmd, **_k):
+        seen_cmds.append(cmd)
+        # Tiny 6-record startup cut BEFORE declared streams answer MUST NOT promote!
+        return SimpleNamespace(
+            returncode=0,
+            stdout="records=6 events=4 stepped=0 decode_errors=0 streams_answered=1/17 books=0\n",
+        )
+
+    monkeypatch.setattr(recorder.subprocess, "run", fake_run)
     assert run.ready_cut() is None
+    assert run.reject_reason is None
+    assert "--max-rolling" in seen_cmds[-1] and "5000" in seen_cmds[-1]
 
-    # Candidate with decode_errors > 0 MUST NOT promote!
+    # Candidate with decode_errors > 0 MUST NOT promote and must fail fast with reject_reason!
     monkeypatch.setattr(
         recorder.subprocess,
         "run",
         lambda *_a, **_k: SimpleNamespace(
             returncode=0,
-            stdout="records=12 events=8 stepped=8 decode_errors=2 listings=1 books=1 accounts=1 subjects=3\n",
+            stdout="records=120 events=80 stepped=0 decode_errors=2 streams_answered=17/17 books=50\n",
         ),
     )
     assert run.ready_cut() is None
+    assert run.reject_reason is not None and "decode_errors=2" in run.reject_reason
 
+    # Candidate with 16/17 streams answered MUST wait until every declared stream answers!
     monkeypatch.setattr(
         recorder.subprocess,
         "run",
         lambda *_a, **_k: SimpleNamespace(
             returncode=0,
-            stdout="records=12 events=8 stepped=8 decode_errors=0 listings=1 books=1 accounts=1 subjects=3\n",
+            stdout="records=5200 events=4000 stepped=0 decode_errors=0 streams_answered=16/17 books=50\n",
         ),
     )
-    assert run.ready_cut() == 12
+    assert run.ready_cut() is None
+    assert run.reject_reason is None
+
+    # Candidate promotes ONLY once 17/17 declared streams answered cleanly with 0 decode errors!
+    monkeypatch.setattr(
+        recorder.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=0,
+            stdout="records=5300 events=4200 stepped=0 decode_errors=0 streams_answered=17/17 books=120\n",
+        ),
+    )
+    assert run.ready_cut() == 5300
+    assert run.reject_reason is None
+
+    # Legacy binary without streams_answered=X/Y MUST NOT promote at 6 records!
+    monkeypatch.setattr(
+        recorder.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=0,
+            stdout="records=6 events=4 stepped=0 decode_errors=0\n",
+        ),
+    )
+    assert run.ready_cut() is None
 
     run.capture = SimpleNamespace(poll=lambda: 1)
     assert run.ready_cut() is None
