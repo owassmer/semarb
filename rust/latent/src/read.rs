@@ -373,11 +373,13 @@ fn moved_report(
         | Event::BookSnapshot { .. }
         | Event::BookUpdates { .. }
         | Event::TradePrint { .. }
+        | Event::RfqSignal { .. }
         | Event::Determination { .. }
         | Event::SettlementFinalized { .. }
         | Event::LifecycleSignal { .. }
         | Event::ClockReading { .. }
         | Event::BalanceAttested { .. }
+        | Event::PositionAttested { .. }
         | Event::CashPosting { .. }
         | Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
         | Event::HistoryWindow { .. }

@@ -46,6 +46,16 @@ pub enum LifecycleKind {
     CorporateAction,
 }
 
+/// Positive MECE request-for-quote (RFQ) lifecycle action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RfqAction {
+    Created,
+    Deleted,
+    QuoteCreated,
+    QuoteAccepted,
+    QuoteExecuted,
+}
+
 /// Positive MECE dispatch outcome for an [`Event::OrderDispatched`].
 ///
 /// Only `PreSendRefused` and `VenueRejected` prove no order exposure exists at the venue;
@@ -177,6 +187,18 @@ pub enum Event {
         qty: Q,
         trade_id: String,
     },
+    /// Request-for-quote (RFQ) or quote lifecycle signal on a listing (Kalshi `communications`,
+    /// PMUS `ws/private` `rfqEvent`, or REST RFQ polls). Public creations/deletions are rolling;
+    /// accepted/executed quotes are permanent.
+    RfqSignal {
+        origin: String,
+        listing: Agreement,
+        rfq_id: String,
+        action: RfqAction,
+        side: Option<Side>,
+        qty: Option<Q>,
+        price: Option<Q>,
+    },
     /// Official payout determination or settlement fix for a listing.
     Determination {
         listing: Agreement,
@@ -241,6 +263,18 @@ pub enum Event {
         available: Option<Q>,
         hold: Option<Q>,
         net_liquidation: Option<Q>,
+    },
+    /// Keeper instrument position attestation for `(origin, account, listing)` at exact rational
+    /// quantity, optional valuation currency, cost basis, and separate realized/unrealized PnL.
+    PositionAttested {
+        origin: String,
+        account: String,
+        asset: Option<Asset>,
+        listing: Agreement,
+        qty: Q,
+        cost_basis: Option<Q>,
+        realized_pnl: Option<Q>,
+        unrealized_pnl: Option<Q>,
     },
     /// One signed cash posting (fill debit/credit, fee, settlement, rebate, deposit, withdrawal).
     CashPosting {
@@ -376,6 +410,10 @@ impl Event {
             Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. } => false,
+            Event::RfqSignal { action, .. } => matches!(
+                action,
+                RfqAction::QuoteAccepted | RfqAction::QuoteExecuted
+            ),
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
             | Event::VenueTermDeclared(_)
@@ -386,6 +424,7 @@ impl Event {
             | Event::LifecycleSignal { .. }
             | Event::ClockReading { .. }
             | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
             | Event::CashPosting { .. }
             | Event::AccountEvidence { .. }
             | Event::PositionEvidence { .. }

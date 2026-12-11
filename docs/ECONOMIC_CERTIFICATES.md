@@ -95,6 +95,30 @@ Route-dependent latency and other observations outside the cash vector require t
 preservation result before an objective depending on them can be transported. These results
 do not supply the missing evidence-to-`VenueEntry` or Rust book-fold refinement.
 
+### Integration with the generic acquisition refactor
+
+The verified certificate component is commit `a351726`, based on `5ffedcd`. The branch
+also integrates the generic session and acquisition changes in `d334821`; its `exact`
+sources and Lean proofs are unchanged from the verified component. The integration
+keeps one canonical native-position attestation for conservation and snapshot queries,
+preserves missing valuation currency, distinguishes realized from unrealized PnL, and
+keeps private position snapshots out of predictive subjects.
+
+The independent review of `d334821` found three open `SharedBookMirror` defects. A NO
+ask becomes a YES bid that the buy-only desk discards, deleting an allowed BUY NO route.
+A mirror term or listing tag arriving after a snapshot leaves the old raw book active.
+A source-listing halt fails to retire a book whose key was replaced by its mirror.
+These are concrete failures of route and observation preservation, not conclusions
+drawn merely from an absent proof. The upstream behavior remains unchanged in this
+integration; the complete traces and source examination are in the
+[independent review](../reports/economic_certificate_review.md).
+
+The repair must preserve native contract, order direction, fees, collateral path and
+observation identity while identifying shared resource use separately. Rule activation,
+amendment and lifecycle invalidation must update the representations at the same evidence
+cut. A canonical display key alone does not enforce a shared action-capacity constraint
+or justify removing an executable alternative.
+
 ## Conservation, sources, and custody
 
 An account coordinate reconciles from zero only after a nonempty inventory of required

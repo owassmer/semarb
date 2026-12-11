@@ -13,9 +13,12 @@ use exact::num::{PosQ, Sign, Q};
 use exact::schema::Digest;
 use serde_json::Value;
 use view::{
-    ContractSpecRule, Event, FeeFormulaSpec, OrderEndpointConfig, OrderEndpointRule,
-    OrderFeeFoldSpec, OrderTransport, RateSource, RebateSpec, RebateTiming, TermCitation,
-    TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule,
+    BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, Event,
+    FeedManifestSpec, FeedPriority, FeeFormulaSpec, OrderEndpointConfig, OrderEndpointRule,
+    OrderFeeFoldSpec, OrderTransport, PaginationSpec, RateQuotaSpec, RateSource, RebateSpec,
+    RebateTiming, RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec,
+    TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode,
+    WsStreamSpec, WsSubscribeGrammar,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339};
@@ -603,12 +606,870 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 endpoints: out,
             }))
         }
+        "rate_quota" => {
+            let pps_u64 = obj
+                .get("permits_per_sec")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "rate_quota missing permits_per_sec")
+                })?;
+            let burst_u64 = obj
+                .get("burst")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "rate_quota missing burst")
+                })?;
+            let reserve_u64 = obj
+                .get("cancel_reserve")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "rate_quota missing cancel_reserve")
+                })?;
+            let permits_per_sec = u32::try_from(pps_u64).map_err(|_| {
+                DecodeError::new(origin, "venue/terms", "rate_quota permits_per_sec overflow")
+            })?;
+            let burst = u32::try_from(burst_u64).map_err(|_| {
+                DecodeError::new(origin, "venue/terms", "rate_quota burst overflow")
+            })?;
+            let cancel_reserve = u32::try_from(reserve_u64).map_err(|_| {
+                DecodeError::new(origin, "venue/terms", "rate_quota cancel_reserve overflow")
+            })?;
+            if permits_per_sec == 0 || burst == 0 || cancel_reserve >= burst {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "rate_quota requires permits_per_sec >= 1, burst >= 1, cancel_reserve < burst",
+                ));
+            }
+            Ok(VenueTermRule::RateQuota(RateQuotaSpec {
+                permits_per_sec,
+                burst,
+                cancel_reserve,
+            }))
+        }
+        "shared_book_mirror" => {
+            let canonical_suffix = obj
+                .get("canonical_suffix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "shared_book_mirror missing canonical_suffix",
+                    )
+                })?
+                .to_owned();
+            let mirror_suffix = obj
+                .get("mirror_suffix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "shared_book_mirror missing mirror_suffix",
+                    )
+                })?
+                .to_owned();
+            let fp_v = obj.get("full_payout").ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "shared_book_mirror missing full_payout",
+                )
+            })?;
+            let full_payout =
+                parse_q_value(origin, "venue/terms", "shared_book_mirror.full_payout", fp_v)?;
+            if !full_payout.is_positive() {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "shared_book_mirror full_payout must be positive",
+                ));
+            }
+            Ok(VenueTermRule::SharedBookMirror(SharedBookMirrorRule {
+                canonical_suffix,
+                mirror_suffix,
+                full_payout,
+            }))
+        }
+        "cash_history_streams" => {
+            let supports_genesis_from_api = obj
+                .get("supports_genesis_from_api")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "cash_history_streams missing supports_genesis_from_api",
+                    )
+                })?;
+            let arr = obj
+                .get("required_streams")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "cash_history_streams missing required_streams",
+                    )
+                })?;
+            let mut required_streams = Vec::with_capacity(arr.len());
+            for sv in arr {
+                let s = sv.as_str().ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "required_streams entries must be strings",
+                    )
+                })?;
+                required_streams.push(s.to_owned());
+            }
+            Ok(VenueTermRule::CashHistoryStreams(CashHistorySpec {
+                supports_genesis_from_api,
+                required_streams,
+            }))
+        }
+        "feed_manifest" => parse_feed_manifest(origin, obj).map(VenueTermRule::FeedManifest),
         other => Err(DecodeError::new(
             origin,
             "venue/terms",
             format!("unsupported rule kind {other:?}"),
         )),
     }
+}
+
+fn parse_str_array(
+    origin: &str,
+    field: &str,
+    val: Option<&Value>,
+) -> Result<Vec<String>, DecodeError> {
+    let mut out = Vec::new();
+    let Some(v) = val else {
+        return Ok(out);
+    };
+    if v.is_null() {
+        return Ok(out);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| DecodeError::new(origin, "venue/terms", format!("{field} must be array")))?;
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            DecodeError::new(
+                origin,
+                "venue/terms",
+                format!("{field} entries must be strings"),
+            )
+        })?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_feed_manifest(
+    origin: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<FeedManifestSpec, DecodeError> {
+    let rest_host = match obj.get("rest_host") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => {
+            return Err(DecodeError::new(
+                origin,
+                "venue/terms",
+                "feed_manifest rest_host must be non-empty string or null",
+            ))
+        }
+    };
+    let public_rest_host = match obj.get("public_rest_host") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => {
+            return Err(DecodeError::new(
+                origin,
+                "venue/terms",
+                "feed_manifest public_rest_host must be non-empty string or null",
+            ))
+        }
+    };
+    let poll_interval_secs = match obj.get("poll_interval_secs").and_then(Value::as_u64) {
+        Some(n) if n > 0 => n,
+        None => 30,
+        Some(_) => {
+            return Err(DecodeError::new(
+                origin,
+                "venue/terms",
+                "feed_manifest poll_interval_secs must be > 0",
+            ))
+        }
+    };
+
+    let mut rest_endpoints = Vec::new();
+    if let Some(arr) = obj.get("rest_endpoints").and_then(Value::as_array) {
+        for ep in arr {
+            let channel = ep
+                .get("channel")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "rest_endpoint missing channel")
+                })?
+                .to_owned();
+            let path = ep
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rest_endpoint missing path"))?
+                .to_owned();
+            let host_kind = match ep.get("host_kind").and_then(Value::as_str) {
+                None | Some("primary") => RestHostKind::Primary,
+                Some("public") => RestHostKind::Public,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported host_kind {other:?}"),
+                    ))
+                }
+            };
+            let require_auth = ep.get("require_auth").and_then(Value::as_bool) == Some(true);
+            let auth_only = ep.get("auth_only").and_then(Value::as_bool) == Some(true) || require_auth;
+            let priority = match ep.get("priority").and_then(Value::as_str) {
+                None | Some("live_discovery") => FeedPriority::LiveDiscovery,
+                Some("history_backfill") => FeedPriority::HistoryBackfill,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported feed priority {other:?}"),
+                    ))
+                }
+            };
+            let pg = ep.get("pagination").ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "rest_endpoint missing pagination")
+            })?;
+            let pg_kind = pg
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "pagination missing kind"))?;
+            let pagination = match pg_kind {
+                "single" => PaginationSpec::Single,
+                "cursor" => {
+                    let cursor_param = match pg.get("cursor_param").and_then(Value::as_str) {
+                        Some(s) => s.to_owned(),
+                        None => "cursor".to_owned(),
+                    };
+                    let cursor_field = match pg.get("cursor_field").and_then(Value::as_str) {
+                        Some(s) => s.to_owned(),
+                        None => "cursor".to_owned(),
+                    };
+                    let limit_u64 = pg.get("limit").and_then(Value::as_u64).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "cursor pagination missing limit")
+                    })?;
+                    let limit = u32::try_from(limit_u64).map_err(|_| {
+                        DecodeError::new(origin, "venue/terms", "cursor pagination limit overflow")
+                    })?;
+                    let eof_field = pg.get("eof_field").and_then(Value::as_str).map(str::to_owned);
+                    let has_next_field = pg
+                        .get("has_next_field")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let full_walk_once =
+                        pg.get("full_walk_once").and_then(Value::as_bool) == Some(true);
+                    let stamp_genesis =
+                        pg.get("stamp_genesis").and_then(Value::as_bool) == Some(true);
+                    PaginationSpec::Cursor {
+                        cursor_param,
+                        cursor_field,
+                        limit,
+                        eof_field,
+                        has_next_field,
+                        full_walk_once,
+                        stamp_genesis,
+                    }
+                }
+                "offset" => {
+                    let limit_u64 = pg.get("limit").and_then(Value::as_u64).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "offset pagination missing limit")
+                    })?;
+                    let limit = usize::try_from(limit_u64).map_err(|_| {
+                        DecodeError::new(origin, "venue/terms", "offset pagination limit overflow")
+                    })?;
+                    let array_field = pg
+                        .get("array_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "offset pagination missing array_field",
+                            )
+                        })?
+                        .to_owned();
+                    PaginationSpec::Offset { limit, array_field }
+                }
+                "page_token" => {
+                    let token_param = pg
+                        .get("token_param")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "page_token pagination missing token_param",
+                            )
+                        })?
+                        .to_owned();
+                    let token_field = pg
+                        .get("token_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "page_token pagination missing token_field",
+                            )
+                        })?
+                        .to_owned();
+                    PaginationSpec::PageToken {
+                        token_param,
+                        token_field,
+                    }
+                }
+                "per_account_wallet" => {
+                    let path_template = pg
+                        .get("path_template")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "per_account_wallet missing path_template",
+                            )
+                        })?
+                        .to_owned();
+                    let cursor_param = pg
+                        .get("cursor_param")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "per_account_wallet missing cursor_param",
+                            )
+                        })?
+                        .to_owned();
+                    let cursor_path = parse_str_array(origin, "cursor_path", pg.get("cursor_path"))?;
+                    let limit_u64 = pg.get("limit").and_then(Value::as_u64).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "per_account_wallet missing limit")
+                    })?;
+                    let limit = u32::try_from(limit_u64).map_err(|_| {
+                        DecodeError::new(origin, "venue/terms", "per_account_wallet limit overflow")
+                    })?;
+                    let stamp_genesis =
+                        pg.get("stamp_genesis").and_then(Value::as_bool) == Some(true);
+                    PaginationSpec::PerAccountWallet {
+                        path_template,
+                        cursor_param,
+                        cursor_path,
+                        limit,
+                        stamp_genesis,
+                    }
+                }
+                other => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported pagination kind {other:?}"),
+                    ))
+                }
+            };
+            let every_n_cycles = match ep.get("every_n_cycles").and_then(Value::as_u64) {
+                Some(n) if n > 0 => u32::try_from(n).map_err(|_| {
+                    DecodeError::new(origin, "venue/terms", "every_n_cycles overflow")
+                })?,
+                None => 1,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "every_n_cycles must be > 0",
+                    ))
+                }
+            };
+            let phase_offset = match ep.get("phase_offset").and_then(Value::as_u64) {
+                Some(n) => u32::try_from(n).map_err(|_| {
+                    DecodeError::new(origin, "venue/terms", "phase_offset overflow")
+                })?,
+                None => 0,
+            };
+            let mut accept_statuses = Vec::new();
+            if let Some(st_arr) = ep.get("accept_statuses").and_then(Value::as_array) {
+                for sv in st_arr {
+                    let code_u64 = sv.as_u64().ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "accept_statuses must be ints")
+                    })?;
+                    let code = u16::try_from(code_u64).map_err(|_| {
+                        DecodeError::new(origin, "venue/terms", "accept_statuses code overflow")
+                    })?;
+                    accept_statuses.push(code);
+                }
+            }
+            let extract_governing_urls =
+                ep.get("extract_governing_urls").and_then(Value::as_bool) == Some(true);
+            let extract_wallet_uuids =
+                ep.get("extract_wallet_uuids").and_then(Value::as_bool) == Some(true);
+            let live_rate_limit_field = ep
+                .get("live_rate_limit_field")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let extract_symbols = match ep.get("extract_symbols") {
+                None | Some(Value::Null) => None,
+                Some(es) => {
+                    let kind = es
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(origin, "venue/terms", "extract_symbols missing kind")
+                        })?;
+                    match kind {
+                        "nested_event_markets" => Some(SymbolExtractSpec::NestedEventMarkets {
+                            events_field: es
+                                .get("events_field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "nested_event_markets missing events_field",
+                                    )
+                                })?
+                                .to_owned(),
+                            markets_field: es
+                                .get("markets_field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "nested_event_markets missing markets_field",
+                                    )
+                                })?
+                                .to_owned(),
+                            symbol_field: es
+                                .get("symbol_field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "nested_event_markets missing symbol_field",
+                                    )
+                                })?
+                                .to_owned(),
+                        }),
+                        "online_products" => Some(SymbolExtractSpec::OnlineProducts {
+                            array_field: es
+                                .get("array_field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "online_products missing array_field",
+                                    )
+                                })?
+                                .to_owned(),
+                            symbol_field: es
+                                .get("symbol_field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "online_products missing symbol_field",
+                                    )
+                                })?
+                                .to_owned(),
+                            status_field: es
+                                .get("status_field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "online_products missing status_field",
+                                    )
+                                })?
+                                .to_owned(),
+                            online_value: es
+                                .get("online_value")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "online_products missing online_value",
+                                    )
+                                })?
+                                .to_owned(),
+                            disabled_field: es
+                                .get("disabled_field")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            allowed_quotes: parse_str_array(
+                                origin,
+                                "allowed_quotes",
+                                es.get("allowed_quotes"),
+                            )?,
+                        }),
+                        other => {
+                            return Err(DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                format!("unsupported extract_symbols kind {other:?}"),
+                            ))
+                        }
+                    }
+                }
+            };
+            rest_endpoints.push(RestEndpointSpec {
+                channel,
+                path,
+                host_kind,
+                require_auth,
+                auth_only,
+                priority,
+                pagination,
+                every_n_cycles,
+                phase_offset,
+                accept_statuses,
+                extract_governing_urls,
+                extract_symbols,
+                extract_wallet_uuids,
+                live_rate_limit_field,
+            });
+        }
+    }
+
+    let mut ws_streams = Vec::new();
+    if let Some(arr) = obj.get("ws_streams").and_then(Value::as_array) {
+        for ws in arr {
+            let channel = ws
+                .get("channel")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "ws_stream missing channel"))?
+                .to_owned();
+            let default_hosts = parse_str_array(origin, "default_hosts", ws.get("default_hosts"))?;
+            let server_override_key = ws
+                .get("server_override_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let path = ws
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "ws_stream missing path"))?
+                .to_owned();
+            let auth_mode = match ws.get("auth_mode").and_then(Value::as_str) {
+                None | Some("none") => WsAuthMode::None,
+                Some("optional_header") => WsAuthMode::OptionalHeader,
+                Some("required_header") => WsAuthMode::RequiredHeader,
+                Some("per_message_jwt") => WsAuthMode::PerMessageJwt,
+                Some("required_per_message_jwt") => WsAuthMode::RequiredPerMessageJwt,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported ws auth_mode {other:?}"),
+                    ))
+                }
+            };
+            let shards = match ws.get("shards").and_then(Value::as_u64) {
+                Some(n) if n > 0 => usize::try_from(n).map_err(|_| {
+                    DecodeError::new(origin, "venue/terms", "ws shards overflow")
+                })?,
+                None => 1,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "ws shards must be > 0",
+                    ))
+                }
+            };
+            let chunk_size = match ws.get("chunk_size").and_then(Value::as_u64) {
+                Some(n) if n > 0 => usize::try_from(n).map_err(|_| {
+                    DecodeError::new(origin, "venue/terms", "ws chunk_size overflow")
+                })?,
+                None => 100,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "ws chunk_size must be > 0",
+                    ))
+                }
+            };
+            let grammar_obj = ws
+                .get("grammar")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "ws_stream missing grammar object")
+                })?;
+            let req_str = |key: &str| -> Result<String, DecodeError> {
+                grammar_obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            format!("ws grammar missing required {key}"),
+                        )
+                    })
+            };
+            let grammar = match grammar_obj.get("kind").and_then(Value::as_str) {
+                Some("json_cmd_params") => WsSubscribeGrammar::JsonCmdParams {
+                    symbol_field: req_str("symbol_field")?,
+                    symbol_channels: parse_str_array(
+                        origin,
+                        "symbol_channels",
+                        grammar_obj.get("symbol_channels"),
+                    )?,
+                    symbol_requires_auth: grammar_obj
+                        .get("symbol_requires_auth")
+                        .and_then(Value::as_bool)
+                        == Some(true),
+                    delete_action: grammar_obj
+                        .get("delete_action")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
+                Some("nested_subscribe_object") => WsSubscribeGrammar::NestedSubscribeObject {
+                    type_field: req_str("type_field")?,
+                    symbol_field: req_str("symbol_field")?,
+                    symbol_channels: parse_str_array(
+                        origin,
+                        "symbol_channels",
+                        grammar_obj.get("symbol_channels"),
+                    )?,
+                    empty_symbol_channels: parse_str_array(
+                        origin,
+                        "empty_symbol_channels",
+                        grammar_obj.get("empty_symbol_channels"),
+                    )?,
+                },
+                Some("typed_channel_envelope") => WsSubscribeGrammar::TypedChannelEnvelope {
+                    symbol_field: req_str("symbol_field")?,
+                    symbol_channels: parse_str_array(
+                        origin,
+                        "symbol_channels",
+                        grammar_obj.get("symbol_channels"),
+                    )?,
+                },
+                other => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported ws grammar kind {other:?}"),
+                    ))
+                }
+            };
+            let global_channels =
+                parse_str_array(origin, "global_channels", ws.get("global_channels"))?;
+            let authed_channels =
+                parse_str_array(origin, "authed_channels", ws.get("authed_channels"))?;
+            let uses_discovered_symbols =
+                ws.get("uses_discovered_symbols").and_then(Value::as_bool) == Some(true);
+            let wait_for_symbols =
+                ws.get("wait_for_symbols").and_then(Value::as_bool) == Some(true);
+            ws_streams.push(WsStreamSpec {
+                channel,
+                default_hosts,
+                server_override_key,
+                path,
+                auth_mode,
+                shards,
+                chunk_size,
+                grammar,
+                global_channels,
+                authed_channels,
+                uses_discovered_symbols,
+                wait_for_symbols,
+            });
+        }
+    }
+
+    let brokerage_session = match obj.get("brokerage_session") {
+        None | Some(Value::Null) => None,
+        Some(bs) => {
+            let channel = bs
+                .get("channel")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "brokerage_session missing channel")
+                })?
+                .to_owned();
+            let max_depth_subs = usize::try_from(
+                bs.get("max_depth_subs")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "brokerage_session missing max_depth_subs",
+                        )
+                    })?,
+            )
+            .map_err(|_| DecodeError::new(origin, "venue/terms", "max_depth_subs overflow"))?;
+            let max_top_subs = usize::try_from(
+                bs.get("max_top_subs")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "brokerage_session missing max_top_subs",
+                        )
+                    })?,
+            )
+            .map_err(|_| DecodeError::new(origin, "venue/terms", "max_top_subs overflow"))?;
+            let market_data_type = u8::try_from(
+                bs.get("market_data_type")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "brokerage_session missing market_data_type",
+                        )
+                    })?,
+            )
+            .map_err(|_| DecodeError::new(origin, "venue/terms", "market_data_type overflow"))?;
+            let account_summary_tags = bs
+                .get("account_summary_tags")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "brokerage_session missing account_summary_tags",
+                    )
+                })?
+                .to_owned();
+            let execution_lookback_days = i32::try_from(
+                bs.get("execution_lookback_days")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "brokerage_session missing execution_lookback_days",
+                        )
+                    })?,
+            )
+            .map_err(|_| {
+                DecodeError::new(origin, "venue/terms", "execution_lookback_days overflow")
+            })?;
+            let refresh_interval_secs = bs
+                .get("refresh_interval_secs")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "brokerage_session missing refresh_interval_secs",
+                    )
+                })?;
+            let mut discovery_queries = Vec::new();
+            if let Some(q_arr) = bs.get("discovery_queries").and_then(Value::as_array) {
+                for q in q_arr {
+                    discovery_queries.push(ContractDiscoveryQuery {
+                        symbol: q
+                            .get("symbol")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    "discovery_query missing symbol",
+                                )
+                            })?
+                            .to_owned(),
+                        sec_type: q
+                            .get("sec_type")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    "discovery_query missing sec_type",
+                                )
+                            })?
+                            .to_owned(),
+                        exchange: q
+                            .get("exchange")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    "discovery_query missing exchange",
+                                )
+                            })?
+                            .to_owned(),
+                        currency: q
+                            .get("currency")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    "discovery_query missing currency",
+                                )
+                            })?
+                            .to_owned(),
+                        right: q.get("right").and_then(Value::as_str).map(str::to_owned),
+                        expand_options: q.get("expand_options").and_then(Value::as_bool)
+                            == Some(true),
+                        canonical_suffix_filter: q
+                            .get("canonical_suffix_filter")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        subscribe_depth: q.get("subscribe_depth").and_then(Value::as_bool)
+                            == Some(true),
+                        subscribe_top: q.get("subscribe_top").and_then(Value::as_bool)
+                            == Some(true),
+                        whatif_preview: q.get("whatif_preview").and_then(Value::as_bool)
+                            == Some(true),
+                        whatif_bag_spread: q.get("whatif_bag_spread").and_then(Value::as_bool)
+                            == Some(true),
+                    });
+                }
+            }
+            Some(BrokerageSessionSpec {
+                channel,
+                max_depth_subs,
+                max_top_subs,
+                market_data_type,
+                account_summary_tags,
+                execution_lookback_days,
+                refresh_interval_secs,
+                discovery_queries,
+            })
+        }
+    };
+
+    Ok(FeedManifestSpec {
+        rest_host,
+        public_rest_host,
+        poll_interval_secs,
+        rest_endpoints,
+        ws_streams,
+        brokerage_session,
+    })
 }
 
 /// Decode one venue term JSON file (`rows/sources/<origin>.json`) into canonical

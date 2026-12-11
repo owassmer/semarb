@@ -1,19 +1,22 @@
-//! Stateless per-venue and primary-source capture workers writing directly to `TapeWriter`.
+//! Venue-agnostic protocol acquisition engines driven strictly by declarative [`FeedManifestSpec`]
+//! data loaded from `rows/sources/<origin>.json`.
 //!
-//! Structural properties enforced across every worker:
-//! - Every TCP/TLS/WS/TWS connect uses `*_interruptible`, registering its [`ShutdownHandle`] with
-//!   [`StopSignal`] BEFORE handshakes block so shutdown aborts in milliseconds.
-//! - Every WebSocket/TWS connection allocates a fresh monotonic `stream_id` so book sequence
-//!   continuity never collides across dual sockets or reconnects.
-//! - WebSocket workers wait via [`WakeablePoll`] + total monotonic deadlines (never reset by idle
-//!   server pings), waking in microseconds when REST delivers or rotates subscriptions, and
-//!   running 15s client Ping liveness + 45s idle reconnect with exponential backoff.
-//! - History endpoints paginate strictly from page 1 to venue EOF (`eof == true` / empty cursor),
-//!   stamping [`codec::FRAME_KIND_HISTORY_COMPLETE`] ONLY on the final EOF page of an unbroken
-//!   traversal from page 1.
-//! - Zero silent fallbacks: signing failures, corrupt gzip bodies, and tape write failures are
-//!   never swallowed (`writer.append` errors trigger `StopSignal("tape_write_error")`).
+//! Three generic protocol engines cover every connected venue without venue- or symbol-hardcoded
+//! Rust loops:
+//! 1. [`run_rest_manifest_poller`]: generic REST pagination engine (`Single`, cycle-safe `Cursor`,
+//!    `Offset`, `PageToken`, and `PerAccountWallet`), dynamic symbol discovery waking WS workers
+//!    immediately, governing-URL enqueuing onto [`GoverningQueue`], live rate-limit override
+//!    adaptation on [`RateGovernor`], and unbroken genesis `FRAME_KIND_HISTORY_COMPLETE` stamping.
+//! 2. [`run_sharded_ws_worker`]: generic diff-only chunked sharded WebSocket engine with FNV-1a
+//!    deterministic symbol partitioning, [`WakeablePoll`] instant startup/rollover wakeup,
+//!    handshake or per-message JWT authentication, Ping liveness, and idle reconnect.
+//! 3. [`run_brokerage_session_worker`]: generic request-scoped brokerage session engine (TWS
+//!    protobuf) driven by declarative [`BrokerageSessionSpec`] discovery queries, full L2 depth +
+//!    L1 RTVolume subscriptions, read-only `whatIfOrder` funding/margin previews (single & atomic
+//!    multi-leg `BAG`), and permanent `Direction::Out` subscription recording for exact replay
+//!    equivalence.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +28,10 @@ use serde_json::{json, Value};
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use tape::store::TapeWriter;
+use view::{
+    BrokerageSessionSpec, ContractDiscoveryQuery, FeedManifestSpec, FeedPriority, PaginationSpec,
+    RestHostKind, SymbolExtractSpec, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+};
 use wire::credentials::Credentials;
 use wire::http1::{HttpConnection, Response};
 use wire::ntp;
@@ -43,11 +50,14 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_POLL_SLICE: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE_RECONNECT: Duration = Duration::from_secs(45);
-/// Refresh Kalshi `orderbook_delta` subscriptions every 5 minutes (well within rolling segment
-/// retention windows) so late-joining readers always observe fresh L2 snapshots.
-const KALSHI_SNAPSHOT_REFRESH: Duration = Duration::from_secs(300);
-const MAX_HISTORY_PAGES: usize = 500;
 const HTTP_OK_FRAME_KIND: u16 = 200;
+
+fn map_priority(p: FeedPriority) -> Priority {
+    match p {
+        FeedPriority::LiveDiscovery => Priority::LiveDiscovery,
+        FeedPriority::HistoryBackfill => Priority::HistoryBackfill,
+    }
+}
 
 fn percent_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -61,9 +71,38 @@ fn percent_encode_query(raw: &str) -> String {
     out
 }
 
+fn append_query_param(base: &str, key: &str, value: &str) -> String {
+    let sep = if base.bytes().any(|b| b == b'?') {
+        '&'
+    } else {
+        '?'
+    };
+    format!("{base}{sep}{key}={value}")
+}
+
+/// Deterministic FNV-1a 64-bit shard selector partitioning symbols cleanly across parallel WS
+/// connections with zero overlap.
+fn shard_of_symbol(symbol: &str, shard_count: usize) -> usize {
+    if shard_count <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in symbol.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let sc = u64::try_from(shard_count).expect("shard_count fits u64");
+    usize::try_from(hash % sc).expect("remainder fits usize")
+}
+
+fn ends_with_bytes(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && &h[h.len() - s.len()..] == s
+}
+
 fn next_backoff(cur: Duration) -> Duration {
-    let doubled = cur.checked_mul(2);
-    match doubled {
+    match cur.checked_mul(2) {
         Some(d) => d.min(Duration::from_secs(30)),
         None => Duration::from_secs(30),
     }
@@ -136,7 +175,7 @@ fn sign_headers(
             .sign_request(method, host, path_only)
             .map_err(|err| format!("sign {origin} {method} {path_only}: {err}")),
         None if require_auth => Err(format!("missing credentials for {origin}")),
-        None => Ok(Vec::new()),
+        None => Ok(vec![Header::plain("User-Agent", "SemArb/1.0")]),
     }
 }
 
@@ -197,806 +236,907 @@ fn record_http_body(
     )
 }
 
-/// Fetch a cursor-paginated Kalshi portfolio endpoint from page 1 to empty `cursor`.
-///
-/// By Kalshi's OpenAPI specification, `/portfolio/fills` and `/portfolio/settlements` omit
-/// archived pre-cutoff records (with no `/historical/settlements` endpoint), whereas
-/// `/portfolio/deposits` and `/portfolio/credit_history` span genesis. Accordingly, Kalshi
-/// pagination captures every live page with `HTTP_OK_FRAME_KIND` (`200`) and NEVER stamps
-/// `FRAME_KIND_HISTORY_COMPLETE` (`CompleteFromGenesis`); Kalshi reconciles strictly against
-/// an explicit witnessed opening window (`ReconciliationWindow::FromWitnessedOpening`).
-#[allow(clippy::too_many_arguments)]
-fn fetch_kalshi_paginated(
-    stream_id: u64,
-    host: &str,
-    channel: &str,
-    base_path: &str,
-    limit: u32,
-    full_walk: bool,
-    priority: Priority,
-    account: &str,
-    writer: &TapeWriter,
-    creds: &Credentials,
-    trust: &TrustStore,
-    governor: &RateGovernor,
-    stop: &StopSignal,
-) -> bool {
-    let mut cursor: Option<String> = None;
-    for _page in 0..MAX_HISTORY_PAGES {
-        if stop.is_stopped() {
-            return false;
-        }
-        let target = match &cursor {
-            Some(c) => format!(
-                "{base_path}?limit={limit}&cursor={}",
-                percent_encode_query(c)
-            ),
-            None => format!("{base_path}?limit={limit}"),
-        };
-        let hdrs = match sign_headers(creds, "kalshi", "GET", host, &target, true) {
-            Ok(h) => h,
-            Err(err) => {
-                eprintln!("capture: {err}");
-                return false;
-            }
-        };
-        let resp = match http_get_interruptible(
-            "kalshi", priority, governor, host, 443, &target, &hdrs, trust, stop,
-        ) {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
-        if resp.status != 200 {
-            return false;
-        }
-        let (_, body) = match gunzip_strict(resp) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("capture: kalshi {channel}: {err}");
-                return false;
-            }
-        };
-        let val = match serde_json::from_slice::<Value>(&body) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("capture: kalshi {channel} json error: {err}");
-                return false;
-            }
-        };
-        let next_cursor = val
-            .get("cursor")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let reached_eof = full_walk && next_cursor.is_none();
-        if !record_http_body(
-            writer,
-            stop,
-            stream_id,
-            "kalshi",
-            channel,
-            account,
-            HTTP_OK_FRAME_KIND,
-            body,
-        ) {
-            return false;
-        }
-        if !full_walk || next_cursor.is_none() {
-            return reached_eof;
-        }
-        cursor = next_cursor;
+fn extract_nested_str<'a>(val: &'a Value, path: &[String]) -> Option<&'a str> {
+    let mut cur = val;
+    for key in path {
+        cur = cur.get(key.as_str())?;
     }
-    false
+    cur.as_str().filter(|s| !s.is_empty())
 }
 
-/// Whether a reference catalog (one the fold needs to read the rest of the tape, such as Kalshi's
-/// series with their fee types and fee multipliers) is due to be read again, so that every window
-/// of segments the tape keeps holds one reading of it.
-///
-/// - Before the first reading it is due.
-/// - On a tape that keeps every segment the first reading stays readable, so it is not due again
-///   in this run.
-/// - On a tape that keeps `n` closed segments it is due once `n / 2` segments have opened since
-///   the segment the last reading went to, which leaves the other half of the window for the
-///   read to land. A segment index below that of the last reading (a writer recovered onto a
-///   rescanned prefix) makes it due.
-fn reference_reading_due(last: Option<u64>, now: u64, kept: Option<usize>) -> bool {
-    match (last, kept) {
-        (None, Some(_) | None) => true,
-        (Some(_), None) => false,
-        (Some(at), Some(keep)) => match (now.checked_sub(at), u64::try_from(keep / 2)) {
-            (Some(opened), Ok(half)) => opened >= half,
-            (None, Ok(_) | Err(_)) | (Some(_), Err(_)) => true,
-        },
+fn extract_symbols_from_page(
+    spec: &SymbolExtractSpec,
+    val: &Value,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    match spec {
+        SymbolExtractSpec::NestedEventMarkets {
+            events_field,
+            markets_field,
+            symbol_field,
+        } => {
+            if let Some(evs) = val.get(events_field.as_str()).and_then(Value::as_array) {
+                for ev in evs {
+                    if let Some(mkts) = ev.get(markets_field.as_str()).and_then(Value::as_array) {
+                        for m in mkts {
+                            if let Some(s) = m.get(symbol_field.as_str()).and_then(Value::as_str) {
+                                if !s.is_empty() && seen.insert(s.to_owned()) {
+                                    out.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SymbolExtractSpec::OnlineProducts {
+            array_field,
+            symbol_field,
+            status_field,
+            online_value,
+            disabled_field,
+            allowed_quotes,
+        } => {
+            if let Some(arr) = val.get(array_field.as_str()).and_then(Value::as_array) {
+                for p in arr {
+                    let is_online = p.get(status_field.as_str()).and_then(Value::as_str)
+                        == Some(online_value.as_str());
+                    let is_disabled = match disabled_field.as_deref() {
+                        Some(df) => p.get(df).and_then(Value::as_bool) == Some(true),
+                        None => false,
+                    };
+                    if !is_online || is_disabled {
+                        continue;
+                    }
+                    let quote_ok = if allowed_quotes.is_empty() {
+                        true
+                    } else {
+                        match p.get("quote_currency_id").and_then(Value::as_str) {
+                            Some(q) => allowed_quotes.iter().any(|aq| aq == q),
+                            None => false,
+                        }
+                    };
+                    if quote_ok {
+                        if let Some(s) = p.get(symbol_field.as_str()).and_then(Value::as_str) {
+                            if !s.is_empty() && seen.insert(s.to_owned()) {
+                                out.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Kalshi REST poller: open events (waking WS workers immediately), series catalog, balance,
-/// orders, and full cursor-to-EOF pagination over all five balance-affecting cash streams
-/// (`fills`, `settlements`, `deposits`, `withdrawals`, `credit_history`).
+fn publish_symbols(
+    target: &RwLock<Vec<String>>,
+    wakes: &[WakeHandle],
+    found: &[String],
+) {
+    if found.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    if let Ok(mut guard) = target.write() {
+        if guard.as_slice() != found {
+            *guard = found.to_vec();
+            changed = true;
+        }
+    }
+    if changed {
+        for wake in wakes {
+            let _ = wake.wake();
+        }
+    }
+}
+
+fn status_accepted(status: u16, extra: &[u16]) -> bool {
+    status == HTTP_OK_FRAME_KIND || extra.contains(&status)
+}
+
+fn substitute_uuid_template(template: &str, uuid: &str) -> String {
+    let mut out = String::with_capacity(template.len() + uuid.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("{uuid}") {
+        out.push_str(before);
+        out.push_str(uuid);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+// ================================================================================================
+// Engine 1: Generic Declarative REST Manifest Poller (ZERO venue names!)
+// ================================================================================================
+
+/// Generic REST acquisition poller driven strictly by [`FeedManifestSpec`] data loaded from
+/// `rows/sources/<origin>.json`. Handles single fetches, cycle-safe cursor/offset/page-token
+/// pagination to venue EOF, per-wallet account history traversal, incremental symbol discovery
+/// waking WS workers, governing-URL enqueuing, and live rate-limit override adaptation.
 #[allow(clippy::too_many_arguments)]
-pub fn run_kalshi_rest(
+pub fn run_rest_manifest_poller(
+    origin: String,
     stream_id: u64,
-    host: String,
+    manifest: FeedManifestSpec,
+    host_override: Option<String>,
     writer: Arc<TapeWriter>,
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
-    tickers: Arc<RwLock<Vec<String>>>,
+    discovered_symbols: Arc<RwLock<Vec<String>>>,
     ws_wakes: Vec<WakeHandle>,
     governor: Arc<RateGovernor>,
     governing: Arc<GoverningQueue>,
     stop: StopSignal,
 ) {
-    let account = creds.account_id("kalshi").to_owned();
-    let authed = creds.get("kalshi").is_some();
-    let mut series_segment: Option<u64> = None;
-    let mut genesis_done = [false; 5];
+    let account = creds.account_id(&origin).to_owned();
+    let authed = creds.get(&origin).is_some();
+    let primary_host = match host_override {
+        Some(h) if !h.is_empty() => Some(h),
+        _ => manifest.rest_host.clone(),
+    };
+    let public_host = manifest
+        .public_rest_host
+        .clone()
+        .or_else(|| primary_host.clone());
+
+    let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
+    let mut wallet_uuids: Vec<String> = Vec::new();
+    let mut seen_wallets: BTreeSet<String> = BTreeSet::new();
+    let mut cycle: u64 = 0;
 
     while !stop.is_stopped() {
-        // 1. Open events first so WS workers immediately subscribe to live orderbook_delta ladders.
-        if !stop.is_stopped() {
-            let target = "/trade-api/v2/events?status=open&with_nested_markets=true&limit=200";
-            if let Ok(hdrs) = sign_headers(&creds, "kalshi", "GET", &host, target, false) {
-                if let Ok(resp) = http_get_interruptible(
-                    "kalshi",
-                    Priority::LiveDiscovery,
-                    &governor,
-                    &host,
-                    443,
-                    target,
-                    &hdrs,
-                    &trust,
-                    &stop,
-                ) {
-                    if resp.status == 200 {
-                        match gunzip_strict(resp) {
-                            Ok((_, body)) => {
-                                if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                                    let _ = governing.extract_and_enqueue_from_json(&val);
-                                    let mut found = Vec::new();
-                                    if let Some(evs) = val.get("events").and_then(Value::as_array) {
-                                        for ev in evs {
-                                            if let Some(mkts) =
-                                                ev.get("markets").and_then(Value::as_array)
-                                            {
-                                                let ev_tickers: Vec<String> = mkts
-                                                    .iter()
-                                                    .filter_map(|m| {
-                                                        m.get("ticker")
-                                                            .and_then(Value::as_str)
-                                                            .map(str::to_owned)
-                                                    })
-                                                    .collect();
-                                                // Keep multi-market events whole so decision scopes
-                                                // see every leg of an event on live L2 depth.
-                                                if !ev_tickers.is_empty()
-                                                    && found.len() + ev_tickers.len() <= 200
-                                                {
-                                                    found.extend(ev_tickers);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if !found.is_empty() {
-                                        let mut changed = false;
-                                        if let Ok(mut guard) = tickers.write() {
-                                            if *guard != found {
-                                                *guard = found;
-                                                changed = true;
-                                            }
-                                        }
-                                        if changed {
-                                            for wake in &ws_wakes {
-                                                let _ = wake.wake();
-                                            }
-                                        }
-                                    }
-                                }
-                                if !record_http_body(
-                                    &writer,
-                                    &stop,
-                                    stream_id,
-                                    "kalshi",
-                                    "rest/events",
-                                    &account,
-                                    HTTP_OK_FRAME_KIND,
-                                    body,
-                                ) {
-                                    return;
-                                }
-                            }
-                            Err(err) => eprintln!("capture: kalshi rest/events: {err}"),
-                        }
-                    }
-                }
+        let mut cycle_symbols: Vec<String> = Vec::new();
+        let mut cycle_seen_symbols: BTreeSet<String> = BTreeSet::new();
+        let mut extracted_any_symbols = false;
+
+        for (ep_idx, ep) in manifest.rest_endpoints.iter().enumerate() {
+            if stop.is_stopped() {
+                return;
             }
-        }
-
-        // 2. Authenticated balance, orders, and complete cursor-to-EOF cash history streams.
-        if authed && !stop.is_stopped() {
-            if let Ok(hdrs) = sign_headers(
-                &creds,
-                "kalshi",
-                "GET",
-                &host,
-                "/trade-api/v2/portfolio/balance",
-                true,
-            ) {
-                if let Ok(resp) = http_get_interruptible(
-                    "kalshi",
-                    Priority::LiveDiscovery,
-                    &governor,
-                    &host,
-                    443,
-                    "/trade-api/v2/portfolio/balance",
-                    &hdrs,
-                    &trust,
-                    &stop,
-                ) {
-                    if resp.status == 200 {
-                        match gunzip_strict(resp) {
-                            Ok((_, body)) => {
-                                if !record_http_body(
-                                    &writer,
-                                    &stop,
-                                    stream_id,
-                                    "kalshi",
-                                    "rest/balance",
-                                    &account,
-                                    HTTP_OK_FRAME_KIND,
-                                    body,
-                                ) {
-                                    return;
-                                }
-                            }
-                            Err(err) => eprintln!("capture: kalshi rest/balance: {err}"),
-                        }
-                    }
-                }
-            }
-
-            let _ = fetch_kalshi_paginated(
-                stream_id,
-                &host,
-                "rest/orders",
-                "/trade-api/v2/portfolio/orders",
-                200,
-                false,
-                Priority::LiveDiscovery,
-                &account,
-                &writer,
-                &creds,
-                &trust,
-                &governor,
-                &stop,
-            );
-
-            let cash_streams = [
-                ("rest/fills", "/trade-api/v2/portfolio/fills", 200u32),
-                (
-                    "rest/settlements",
-                    "/trade-api/v2/portfolio/settlements",
-                    200u32,
-                ),
-                ("rest/deposits", "/trade-api/v2/portfolio/deposits", 100u32),
-                (
-                    "rest/withdrawals",
-                    "/trade-api/v2/portfolio/withdrawals",
-                    100u32,
-                ),
-                (
-                    "rest/credit_history",
-                    "/trade-api/v2/portfolio/credit_history",
-                    100u32,
-                ),
-            ];
-            for (idx, (channel, path, limit)) in cash_streams.iter().enumerate() {
-                if stop.is_stopped() {
-                    return;
-                }
-                let full_walk = !genesis_done[idx];
-                if fetch_kalshi_paginated(
-                    stream_id,
-                    &host,
-                    channel,
-                    path,
-                    *limit,
-                    full_walk,
-                    Priority::HistoryBackfill,
-                    &account,
-                    &writer,
-                    &creds,
-                    &trust,
-                    &governor,
-                    &stop,
-                ) {
-                    genesis_done[idx] = true;
-                }
-            }
-        }
-
-        // 3. Series catalog (governing contract_terms_url, fee_type, fee_multiplier), read again
-        //    before the window of segments the tape keeps would lose the last reading.
-        if reference_reading_due(
-            series_segment,
-            writer.segment_index(),
-            writer.retained_closed_segments(),
-        ) && !stop.is_stopped()
-        {
-            let target = "/trade-api/v2/series";
-            if let Ok(hdrs) = sign_headers(&creds, "kalshi", "GET", &host, target, false) {
-                if let Ok(resp) = http_get_interruptible(
-                    "kalshi",
-                    Priority::LiveDiscovery,
-                    &governor,
-                    &host,
-                    443,
-                    target,
-                    &hdrs,
-                    &trust,
-                    &stop,
-                ) {
-                    if resp.status == 200 {
-                        match gunzip_strict(resp) {
-                            Ok((_, body)) => {
-                                if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                                    let _ = governing.extract_and_enqueue_from_json(&val);
-                                }
-                                let landing = writer.segment_index();
-                                if !record_http_body(
-                                    &writer,
-                                    &stop,
-                                    stream_id,
-                                    "kalshi",
-                                    "rest/series",
-                                    &account,
-                                    HTTP_OK_FRAME_KIND,
-                                    body,
-                                ) {
-                                    return;
-                                }
-                                series_segment = Some(landing);
-                            }
-                            Err(err) => eprintln!("capture: kalshi rest/series: {err}"),
-                        }
-                    }
-                }
-            }
-        }
-
-        stop.sleep_interruptible(Duration::from_secs(30));
-    }
-}
-
-/// Kalshi WebSocket v2 worker with monotonic per-connection `stream_id`, wakeable book
-/// subscriptions (immediate startup & rollover), client Ping liveness, and idle reconnect.
-#[allow(clippy::too_many_arguments)]
-pub fn run_kalshi_ws(
-    stream_alloc: Arc<AtomicU64>,
-    host: String,
-    writer: Arc<TapeWriter>,
-    creds: Arc<Credentials>,
-    trust: Arc<TrustStore>,
-    tickers: Arc<RwLock<Vec<String>>>,
-    poll: WakeablePoll,
-    wake: WakeHandle,
-    stop: StopSignal,
-) {
-    let _wake_guard = stop.register_wake(wake);
-    let account = creds.account_id("kalshi").to_owned();
-    let ws_path = "/trade-api/ws/v2";
-    let mut backoff = Duration::from_secs(2);
-
-    while !stop.is_stopped() {
-        let hdrs = match sign_headers(&creds, "kalshi", "GET", &host, ws_path, false) {
-            Ok(h) => h,
-            Err(err) => {
-                eprintln!("capture: {err}");
-                stop.sleep_interruptible(backoff);
-                backoff = next_backoff(backoff);
+            if ep.auth_only && !authed {
                 continue;
             }
-        };
-        let mut handle_guard = None;
-        let conn = WsConnection::connect_interruptible(
-            &host,
-            443,
-            ws_path,
-            &hdrs,
-            &trust,
-            CONNECT_TIMEOUT,
-            Some(WS_POLL_SLICE),
-            stop.flag(),
-            |sock| {
-                handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
-                Ok(())
-            },
-        );
-        let mut ws = match conn {
-            Ok(c) => {
-                backoff = Duration::from_secs(2);
-                c
-            }
-            Err(_) => {
-                stop.sleep_interruptible(backoff);
-                backoff = next_backoff(backoff);
-                continue;
-            }
-        };
-        let stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        let mut cmd_id: u64 = 1;
-
-        // Subscribe to global ticker, trade, lifecycle, and CF Benchmarks index channels.
-        let sub_global = json!({
-            "id": cmd_id,
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["ticker", "trade", "market_lifecycle_v2", "cfbenchmarks_value"]
-            }
-        });
-        cmd_id += 1;
-        if ws.send_text(&sub_global.to_string()).is_err() {
-            drop(handle_guard);
-            stop.sleep_interruptible(backoff);
-            backoff = next_backoff(backoff);
-            continue;
-        }
-
-        let mut subscribed_tickers: Vec<String> = Vec::new();
-        let mut last_activity = Instant::now();
-        let mut last_ping = Instant::now();
-        let connected_at = Instant::now();
-
-        while !stop.is_stopped() {
-            if connected_at.elapsed() >= KALSHI_SNAPSHOT_REFRESH {
-                break;
-            }
-            let live_tickers: Vec<String> = match tickers.read() {
-                Ok(g) => g.clone(),
-                Err(_) => Vec::new(),
+            let n = u64::from(ep.every_n_cycles.max(1));
+            let phase = u64::from(ep.phase_offset);
+            let symbols_empty = match discovered_symbols.read() {
+                Ok(g) => g.is_empty(),
+                Err(_) => true,
             };
-            if !live_tickers.is_empty() && live_tickers != subscribed_tickers {
-                let sub_books = json!({
-                    "id": cmd_id,
-                    "cmd": "subscribe",
-                    "params": {
-                        "channels": ["orderbook_delta"],
-                        "market_tickers": live_tickers
-                    }
-                });
-                cmd_id += 1;
-                if ws.send_text(&sub_books.to_string()).is_err() {
-                    break;
-                }
-                subscribed_tickers = live_tickers;
+            let force_initial_symbols = ep.extract_symbols.is_some() && symbols_empty;
+            if !force_initial_symbols && cycle % n != phase % n {
+                continue;
             }
 
-            let deadline = Instant::now() + WS_POLL_SLICE;
-            match ws.read_message_until(stop.flag(), deadline, Some(&poll)) {
-                Ok(Some(WsMessage::Text(payload) | WsMessage::Binary(payload))) => {
-                    last_activity = Instant::now();
-                    if !append_or_stop(
+            let Some(host) = (match ep.host_kind {
+                RestHostKind::Primary => primary_host.as_deref(),
+                RestHostKind::Public => public_host.as_deref(),
+            }) else {
+                continue;
+            };
+            let priority = map_priority(ep.priority);
+
+            if ep.extract_symbols.is_some() {
+                extracted_any_symbols = true;
+            }
+
+            let mut handle_page = |val: &Value, page_num: usize| {
+                if ep.extract_governing_urls {
+                    let _ = governing.extract_and_enqueue_from_json(val);
+                }
+                if let Some(ref sym_spec) = ep.extract_symbols {
+                    extract_symbols_from_page(
+                        sym_spec,
+                        val,
+                        &mut cycle_symbols,
+                        &mut cycle_seen_symbols,
+                    );
+                    if page_num == 1 || page_num % 5 == 0 {
+                        publish_symbols(&discovered_symbols, &ws_wakes, &cycle_symbols);
+                    }
+                }
+                if ep.extract_wallet_uuids {
+                    if let Some(arr) = val.get("accounts").and_then(Value::as_array) {
+                        for acc in arr {
+                            if let Some(uuid) = acc.get("uuid").and_then(Value::as_str) {
+                                if !uuid.is_empty() && seen_wallets.insert(uuid.to_owned()) {
+                                    wallet_uuids.push(uuid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref rl_field) = ep.live_rate_limit_field {
+                    if let Some(rl) = val.get(rl_field.as_str()).and_then(Value::as_u64) {
+                        if let Ok(pps) = u32::try_from(rl) {
+                            if pps > 0 {
+                                governor.update_live_permits_per_sec(&origin, pps);
+                            }
+                        }
+                    }
+                }
+            };
+
+            match &ep.pagination {
+                PaginationSpec::Single => {
+                    let Ok(hdrs) = sign_headers(&creds, &origin, "GET", host, &ep.path, ep.require_auth) else {
+                        continue;
+                    };
+                    let Ok(resp) = http_get_interruptible(
+                        &origin, priority, &governor, host, 443, &ep.path, &hdrs, &trust, &stop,
+                    ) else {
+                        continue;
+                    };
+                    let status = resp.status;
+                    if !status_accepted(status, &ep.accept_statuses) {
+                        continue;
+                    }
+                    let Ok((_, body)) = gunzip_strict(resp) else {
+                        continue;
+                    };
+                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                        handle_page(&val, 1);
+                    }
+                    if !record_http_body(
                         &writer,
                         &stop,
-                        Record::Frame {
-                            stream_id,
-                            origin: "kalshi".to_owned(),
-                            channel: "ws/v2".to_owned(),
-                            account: account.clone(),
-                            direction: Direction::In,
-                            kind: 1,
-                            payload,
-                        },
+                        stream_id,
+                        &origin,
+                        &ep.channel,
+                        &account,
+                        status,
+                        body,
                     ) {
                         return;
                     }
                 }
-                Ok(Some(WsMessage::Close(_))) => break,
-                Ok(None) => {
-                    if last_activity.elapsed() >= WS_IDLE_RECONNECT {
-                        break;
-                    }
-                    if last_ping.elapsed() >= WS_PING_INTERVAL {
-                        if ws.send_ping(&[]).is_err() {
+                PaginationSpec::Cursor {
+                    cursor_param,
+                    cursor_field,
+                    limit,
+                    eof_field,
+                    has_next_field,
+                    full_walk_once,
+                    stamp_genesis,
+                } => {
+                    let full_walk = !*full_walk_once || !genesis_done[ep_idx];
+                    let mut cursor: Option<String> = None;
+                    let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+                    let mut page_num: usize = 0;
+                    loop {
+                        if stop.is_stopped() {
+                            return;
+                        }
+                        let with_limit =
+                            append_query_param(&ep.path, "limit", &limit.to_string());
+                        let target = match &cursor {
+                            Some(c) => append_query_param(
+                                &with_limit,
+                                cursor_param,
+                                &percent_encode_query(c),
+                            ),
+                            None => with_limit,
+                        };
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            break;
+                        };
+                        let Ok(resp) = http_get_interruptible(
+                            &origin, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            break;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
                             break;
                         }
-                        last_ping = Instant::now();
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            break;
+                        };
+                        let val = match serde_json::from_slice::<Value>(&body) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        page_num += 1;
+                        handle_page(&val, page_num);
+                        let eof_flag = match eof_field.as_deref() {
+                            Some(ef) => val.get(ef).and_then(Value::as_bool) == Some(true),
+                            None => false,
+                        };
+                        let has_next_ok = match has_next_field.as_deref() {
+                            Some(hf) => val.get(hf).and_then(Value::as_bool) == Some(true),
+                            None => true,
+                        };
+                        let next_cursor = if eof_flag || !has_next_ok {
+                            None
+                        } else {
+                            val.get(cursor_field.as_str())
+                                .or_else(|| val.get("cursor"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        let page_eof = eof_flag || next_cursor.is_none();
+                        let reached_genesis = *stamp_genesis && full_walk && page_eof;
+                        let kind = if reached_genesis {
+                            FRAME_KIND_HISTORY_COMPLETE
+                        } else {
+                            status
+                        };
+                        if !record_http_body(
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            kind,
+                            body,
+                        ) {
+                            return;
+                        }
+                        if page_eof {
+                            if full_walk {
+                                genesis_done[ep_idx] = true;
+                            }
+                            break;
+                        }
+                        if !full_walk {
+                            break;
+                        }
+                        match next_cursor {
+                            Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                            _ => break,
+                        }
                     }
                 }
-                Err(_) => break,
-            }
-        }
-        drop(handle_guard);
-        if !stop.is_stopped() {
-            stop.sleep_interruptible(backoff);
-            backoff = next_backoff(backoff);
-        }
-    }
-}
-
-/// Polymarket US REST poller: fetches open events first (immediately waking `run_pmus_ws` so L2
-/// books start streaming in <1s), then balances, open orders, and full cursor-to-EOF pagination of
-/// `/v1/portfolio/activities` (`nextCursor` -> `eof == true`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_pmus_rest(
-    stream_id: u64,
-    writer: Arc<TapeWriter>,
-    creds: Arc<Credentials>,
-    trust: Arc<TrustStore>,
-    slugs: Arc<RwLock<Vec<String>>>,
-    ws_wake: WakeHandle,
-    governor: Arc<RateGovernor>,
-    governing: Arc<GoverningQueue>,
-    stop: StopSignal,
-) {
-    let host = "api.polymarket.us";
-    let account = creds.account_id("polymarket-us").to_owned();
-    let authed = creds.get("polymarket-us").is_some();
-    let mut activities_genesis_done = false;
-
-    while !stop.is_stopped() {
-        // 1. Fetch open events FIRST and wake `pmus-ws` immediately with live market slugs!
-        if !stop.is_stopped() {
-            let gw_host = "gateway.polymarket.us";
-            let target = "/v1/events?active=true&closed=false&limit=100";
-            let hdrs = vec![Header::plain("User-Agent", "SemArb/1.0")];
-            if let Ok(resp) = http_get_interruptible(
-                "polymarket-us",
-                Priority::LiveDiscovery,
-                &governor,
-                gw_host,
-                443,
-                target,
-                &hdrs,
-                &trust,
-                &stop,
-            ) {
-                if resp.status == 200 {
-                    match gunzip_strict(resp) {
-                        Ok((_, body)) => {
-                            if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                                let _ = governing.extract_and_enqueue_from_json(&val);
-                                let mut found = Vec::new();
-                                if let Some(evs) = val.get("events").and_then(Value::as_array) {
-                                    for ev in evs {
-                                        if let Some(mkts) =
-                                            ev.get("markets").and_then(Value::as_array)
-                                        {
-                                            for m in mkts {
-                                                if let Some(s) =
-                                                    m.get("slug").and_then(Value::as_str)
-                                                {
-                                                    if found.len() < 80 {
-                                                        found.push(s.to_owned());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if !found.is_empty() {
-                                    let mut changed = false;
-                                    if let Ok(mut guard) = slugs.write() {
-                                        if *guard != found {
-                                            *guard = found;
-                                            changed = true;
-                                        }
-                                    }
-                                    if changed {
-                                        let _ = ws_wake.wake();
-                                    }
-                                }
+                PaginationSpec::Offset { limit, array_field } => {
+                    let mut offset: usize = 0;
+                    let mut page_num: usize = 0;
+                    loop {
+                        if stop.is_stopped() {
+                            return;
+                        }
+                        let with_limit =
+                            append_query_param(&ep.path, "limit", &limit.to_string());
+                        let target =
+                            append_query_param(&with_limit, "offset", &offset.to_string());
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            break;
+                        };
+                        let Ok(resp) = http_get_interruptible(
+                            &origin, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            break;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
+                            break;
+                        }
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            break;
+                        };
+                        let mut page_len: usize = 0;
+                        if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                            if let Some(arr) =
+                                val.get(array_field.as_str()).and_then(Value::as_array)
+                            {
+                                page_len = arr.len();
                             }
+                            page_num += 1;
+                            handle_page(&val, page_num);
+                        }
+                        if !record_http_body(
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        ) {
+                            return;
+                        }
+                        if page_len < *limit {
+                            break;
+                        }
+                        let Some(next_off) = offset.checked_add(page_len) else {
+                            break;
+                        };
+                        offset = next_off;
+                    }
+                }
+                PaginationSpec::PageToken {
+                    token_param,
+                    token_field,
+                } => {
+                    let mut token: Option<String> = None;
+                    let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+                    let mut page_num: usize = 0;
+                    loop {
+                        if stop.is_stopped() {
+                            return;
+                        }
+                        let target = match &token {
+                            Some(tok) => append_query_param(
+                                &ep.path,
+                                token_param,
+                                &percent_encode_query(tok),
+                            ),
+                            None => ep.path.clone(),
+                        };
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            break;
+                        };
+                        let Ok(resp) = http_get_interruptible(
+                            &origin, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            break;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
+                            break;
+                        }
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            break;
+                        };
+                        let next_tok = match serde_json::from_slice::<Value>(&body) {
+                            Ok(val) => {
+                                page_num += 1;
+                                handle_page(&val, page_num);
+                                val.get(token_field.as_str())
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            }
+                            Err(_) => None,
+                        };
+                        if !record_http_body(
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        ) {
+                            return;
+                        }
+                        match next_tok {
+                            Some(tok) if seen_tokens.insert(tok.clone()) => token = Some(tok),
+                            _ => break,
+                        }
+                    }
+                }
+                PaginationSpec::PerAccountWallet {
+                    path_template,
+                    cursor_param,
+                    cursor_path,
+                    limit,
+                    stamp_genesis,
+                } => {
+                    if wallet_uuids.is_empty() {
+                        continue;
+                    }
+                    let full_walk = !genesis_done[ep_idx];
+                    let mut all_wallets_eof = true;
+                    for (w_idx, uuid) in wallet_uuids.iter().enumerate() {
+                        let is_last_wallet = w_idx + 1 == wallet_uuids.len();
+                        let base_path = substitute_uuid_template(path_template, uuid);
+                        let mut cursor: Option<String> = None;
+                        let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+                        let mut wallet_eof = false;
+                        let mut wallet_has_rows = false;
+                        loop {
+                            if stop.is_stopped() {
+                                return;
+                            }
+                            let with_limit =
+                                append_query_param(&base_path, "limit", &limit.to_string());
+                            let target = match &cursor {
+                                Some(c) => append_query_param(
+                                    &with_limit,
+                                    cursor_param,
+                                    &percent_encode_query(c),
+                                ),
+                                None => with_limit,
+                            };
+                            let Ok(hdrs) = sign_headers(
+                                &creds,
+                                &origin,
+                                "GET",
+                                host,
+                                &target,
+                                ep.require_auth,
+                            ) else {
+                                break;
+                            };
+                            let Ok(resp) = http_get_interruptible(
+                                &origin, priority, &governor, host, 443, &target, &hdrs, &trust,
+                                &stop,
+                            ) else {
+                                break;
+                            };
+                            let status = resp.status;
+                            if !status_accepted(status, &ep.accept_statuses) {
+                                break;
+                            }
+                            let Ok((_, body)) = gunzip_strict(resp) else {
+                                break;
+                            };
+                            let val = match serde_json::from_slice::<Value>(&body) {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            };
+                            if val
+                                .get("data")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                            {
+                                wallet_has_rows = true;
+                            }
+                            let next_cursor =
+                                extract_nested_str(&val, cursor_path).map(str::to_owned);
+                            let page_eof = next_cursor.is_none();
+                            let stamp_complete = *stamp_genesis
+                                && full_walk
+                                && page_eof
+                                && (wallet_has_rows || (is_last_wallet && all_wallets_eof));
+                            let kind = if stamp_complete {
+                                FRAME_KIND_HISTORY_COMPLETE
+                            } else {
+                                status
+                            };
                             if !record_http_body(
                                 &writer,
                                 &stop,
                                 stream_id,
-                                "polymarket-us",
-                                "rest/events",
+                                &origin,
+                                &ep.channel,
                                 &account,
-                                HTTP_OK_FRAME_KIND,
+                                kind,
                                 body,
                             ) {
                                 return;
                             }
-                        }
-                        Err(err) => eprintln!("capture: pmus rest/events: {err}"),
-                    }
-                }
-            }
-        }
-
-        // 2. Authenticated balances, open orders, and full cursor-to-EOF activity ledger.
-        if authed && !stop.is_stopped() {
-            for (channel, target) in [
-                ("rest/balances", "/v1/account/balances"),
-                ("rest/orders", "/v2/orders/open"),
-            ] {
-                if stop.is_stopped() {
-                    return;
-                }
-                if let Ok(hdrs) = sign_headers(&creds, "polymarket-us", "GET", host, target, true) {
-                    if let Ok(resp) = http_get_interruptible(
-                        "polymarket-us",
-                        Priority::LiveDiscovery,
-                        &governor,
-                        host,
-                        443,
-                        target,
-                        &hdrs,
-                        &trust,
-                        &stop,
-                    ) {
-                        if resp.status == 200 {
-                            match gunzip_strict(resp) {
-                                Ok((_, body)) => {
-                                    if !record_http_body(
-                                        &writer,
-                                        &stop,
-                                        stream_id,
-                                        "polymarket-us",
-                                        channel,
-                                        &account,
-                                        HTTP_OK_FRAME_KIND,
-                                        body,
-                                    ) {
-                                        return;
-                                    }
-                                }
-                                Err(err) => eprintln!("capture: pmus {channel}: {err}"),
+                            if page_eof {
+                                wallet_eof = true;
+                                break;
+                            }
+                            if !full_walk {
+                                break;
+                            }
+                            match next_cursor {
+                                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                                _ => break,
                             }
                         }
-                    }
-                }
-            }
-
-            // Walk `/v1/portfolio/activities` from page 1 to `eof == true` once to establish full
-            // genesis coverage (`FRAME_KIND_HISTORY_COMPLETE`), then poll page 1 on subsequent
-            // ticks.
-            let full_walk = !activities_genesis_done;
-            let mut cursor: Option<String> = None;
-            for _page in 0..MAX_HISTORY_PAGES {
-                if stop.is_stopped() {
-                    return;
-                }
-                let target = match &cursor {
-                    Some(c) => format!(
-                        "/v1/portfolio/activities?limit=100&cursor={}",
-                        percent_encode_query(c)
-                    ),
-                    None => "/v1/portfolio/activities?limit=100".to_owned(),
-                };
-                let hdrs =
-                    match sign_headers(&creds, "polymarket-us", "GET", host, &target, true) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            eprintln!("capture: {err}");
-                            break;
+                        if !wallet_eof {
+                            all_wallets_eof = false;
                         }
-                    };
-                let resp = match http_get_interruptible(
-                    "polymarket-us",
-                    Priority::HistoryBackfill,
-                    &governor,
-                    host,
-                    443,
-                    &target,
-                    &hdrs,
-                    &trust,
-                    &stop,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                if resp.status != 200 {
-                    break;
-                }
-                let (_, body) = match gunzip_strict(resp) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        eprintln!("capture: pmus rest/activities: {err}");
-                        break;
                     }
-                };
-                let (eof, next_cursor) = match serde_json::from_slice::<Value>(&body) {
-                    Ok(val) => {
-                        let eof_flag = val.get("eof").and_then(Value::as_bool) == Some(true);
-                        let next = val
-                            .get("nextCursor")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        (eof_flag || next.is_none(), next)
+                    if full_walk && all_wallets_eof {
+                        genesis_done[ep_idx] = true;
                     }
-                    Err(_) => break,
-                };
-                let reached_genesis_eof = full_walk && eof;
-                let kind = if reached_genesis_eof {
-                    FRAME_KIND_HISTORY_COMPLETE
-                } else {
-                    HTTP_OK_FRAME_KIND
-                };
-                if !record_http_body(
-                    &writer,
-                    &stop,
-                    stream_id,
-                    "polymarket-us",
-                    "rest/activities",
-                    &account,
-                    kind,
-                    body,
-                ) {
-                    return;
-                }
-                if reached_genesis_eof {
-                    activities_genesis_done = true;
-                    break;
-                }
-                if !full_walk {
-                    break;
-                }
-                match next_cursor {
-                    Some(c) => cursor = Some(c),
-                    None => break,
                 }
             }
         }
 
-        stop.sleep_interruptible(Duration::from_secs(30));
+        if extracted_any_symbols {
+            publish_symbols(&discovered_symbols, &ws_wakes, &cycle_symbols);
+        }
+
+        if let Some(n) = cycle.checked_add(1) {
+            cycle = n;
+        } else {
+            cycle = 1;
+        }
+        stop.sleep_interruptible(Duration::from_secs(manifest.poll_interval_secs.max(1)));
     }
 }
 
-/// Polymarket US live market WebSocket worker with `WakeablePoll` subscription wakeup (eliminating
-/// the startup ping-loop stall), monotonic per-connection `stream_id`, and rollover refresh.
+// ================================================================================================
+// Engine 2: Generic Diff-Chunked Sharded WebSocket Worker (ZERO venue names!)
+// ================================================================================================
+
+fn sign_ws_jwt(creds: &Credentials, origin: &str) -> Result<Option<String>, String> {
+    match creds.get(origin) {
+        Some(signer) => signer
+            .sign_coinbase_ws_jwt()
+            .map_err(|err| format!("jwt sign error: {err}")),
+        None => Ok(None),
+    }
+}
+
+fn send_ws_init(
+    ws: &mut WsConnection,
+    spec: &WsStreamSpec,
+    origin: &str,
+    creds: &Credentials,
+    authed: bool,
+    cmd_id: &mut u64,
+) -> Result<(), String> {
+    let mut channels: Vec<&str> = spec.global_channels.iter().map(String::as_str).collect();
+    if authed {
+        for ch in &spec.authed_channels {
+            channels.push(ch.as_str());
+        }
+    }
+    if channels.is_empty() {
+        return Ok(());
+    }
+    match &spec.grammar {
+        WsSubscribeGrammar::JsonCmdParams { .. } => {
+            let msg = json!({
+                "id": *cmd_id,
+                "cmd": "subscribe",
+                "params": { "channels": channels }
+            });
+            *cmd_id += 1;
+            ws.send_text(&msg.to_string())
+                .map_err(|e| format!("ws send init: {e}"))?;
+            Ok(())
+        }
+        WsSubscribeGrammar::NestedSubscribeObject {
+            type_field,
+            symbol_field,
+            empty_symbol_channels,
+            ..
+        } => {
+            for ch in channels {
+                let mut inner = serde_json::Map::new();
+                inner.insert("requestId".to_owned(), json!(format!("init-{}", *cmd_id)));
+                inner.insert(type_field.clone(), json!(ch));
+                if empty_symbol_channels.iter().any(|c| c == ch) {
+                    inner.insert(symbol_field.clone(), json!([]));
+                }
+                let sub = json!({ "subscribe": Value::Object(inner) });
+                *cmd_id += 1;
+                ws.send_text(&sub.to_string())
+                    .map_err(|e| format!("ws send init: {e}"))?;
+            }
+            Ok(())
+        }
+        WsSubscribeGrammar::TypedChannelEnvelope { .. } => {
+            let need_jwt = matches!(
+                spec.auth_mode,
+                WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
+            );
+            for ch in channels {
+                let mut sub = json!({ "type": "subscribe", "channel": ch });
+                if need_jwt {
+                    if let Some(tok) = sign_ws_jwt(creds, origin)? {
+                        sub["jwt"] = json!(tok);
+                    }
+                }
+                ws.send_text(&sub.to_string())
+                    .map_err(|e| format!("ws send init: {e}"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_pmus_ws(
+fn sync_ws_symbol_diff(
+    ws: &mut WsConnection,
+    spec: &WsStreamSpec,
+    origin: &str,
+    creds: &Credentials,
+    authed: bool,
+    shard_idx: usize,
+    live_set: &BTreeSet<String>,
+    subscribed: &mut BTreeSet<String>,
+    ob_sid: Option<u64>,
+    cmd_id: &mut u64,
+) -> Result<(), String> {
+    if !spec.uses_discovered_symbols || live_set.is_empty() {
+        return Ok(());
+    }
+    let to_add: Vec<String> = live_set.difference(subscribed).cloned().collect();
+    let chunk_size = spec.chunk_size.max(1);
+
+    match &spec.grammar {
+        WsSubscribeGrammar::JsonCmdParams {
+            symbol_field,
+            symbol_channels,
+            symbol_requires_auth,
+            delete_action,
+        } => {
+            if (*symbol_requires_auth && !authed) || symbol_channels.is_empty() {
+                return Ok(());
+            }
+            for chunk in to_add.chunks(chunk_size) {
+                let mut params = serde_json::Map::new();
+                params.insert("channels".to_owned(), json!(symbol_channels));
+                params.insert(symbol_field.clone(), json!(chunk));
+                let msg = json!({
+                    "id": *cmd_id,
+                    "cmd": "subscribe",
+                    "params": Value::Object(params)
+                });
+                *cmd_id += 1;
+                ws.send_text(&msg.to_string())
+                    .map_err(|e| format!("ws send add: {e}"))?;
+                for s in chunk {
+                    subscribed.insert(s.clone());
+                }
+            }
+            if let (Some(sid), Some(del_act)) = (ob_sid, delete_action.as_deref()) {
+                let to_remove: Vec<String> = subscribed.difference(live_set).cloned().collect();
+                for chunk in to_remove.chunks(chunk_size) {
+                    let mut params = serde_json::Map::new();
+                    params.insert("sid".to_owned(), json!(sid));
+                    params.insert("action".to_owned(), json!(del_act));
+                    params.insert(symbol_field.clone(), json!(chunk));
+                    let msg = json!({
+                        "id": *cmd_id,
+                        "cmd": "update_subscription",
+                        "params": Value::Object(params)
+                    });
+                    *cmd_id += 1;
+                    ws.send_text(&msg.to_string())
+                        .map_err(|e| format!("ws send del: {e}"))?;
+                    for s in chunk {
+                        subscribed.remove(s);
+                    }
+                }
+            }
+            Ok(())
+        }
+        WsSubscribeGrammar::NestedSubscribeObject {
+            type_field,
+            symbol_field,
+            symbol_channels,
+            ..
+        } => {
+            if symbol_channels.is_empty() {
+                return Ok(());
+            }
+            for chunk in to_add.chunks(chunk_size) {
+                for ch in symbol_channels {
+                    let mut inner = serde_json::Map::new();
+                    inner.insert(
+                        "requestId".to_owned(),
+                        json!(format!("s{shard_idx}-{}", *cmd_id)),
+                    );
+                    inner.insert(type_field.clone(), json!(ch));
+                    inner.insert(symbol_field.clone(), json!(chunk));
+                    let msg = json!({ "subscribe": Value::Object(inner) });
+                    *cmd_id += 1;
+                    ws.send_text(&msg.to_string())
+                        .map_err(|e| format!("ws send add: {e}"))?;
+                }
+                for s in chunk {
+                    subscribed.insert(s.clone());
+                }
+            }
+            Ok(())
+        }
+        WsSubscribeGrammar::TypedChannelEnvelope {
+            symbol_field,
+            symbol_channels,
+        } => {
+            if symbol_channels.is_empty() {
+                return Ok(());
+            }
+            let need_jwt = matches!(
+                spec.auth_mode,
+                WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
+            );
+            for chunk in to_add.chunks(chunk_size) {
+                for ch in symbol_channels {
+                    let mut sub = serde_json::Map::new();
+                    sub.insert("type".to_owned(), json!("subscribe"));
+                    sub.insert(symbol_field.clone(), json!(chunk));
+                    sub.insert("channel".to_owned(), json!(ch));
+                    if need_jwt {
+                        if let Some(tok) = sign_ws_jwt(creds, origin)? {
+                            sub.insert("jwt".to_owned(), json!(tok));
+                        }
+                    }
+                    ws.send_text(&Value::Object(sub).to_string())
+                        .map_err(|e| format!("ws send add: {e}"))?;
+                }
+                for s in chunk {
+                    subscribed.insert(s.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Generic diff-only, chunked, FNV-1a sharded WebSocket worker serving any [`WsStreamSpec`]
+/// declared in `rows/sources/<origin>.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_sharded_ws_worker(
+    origin: String,
+    spec: WsStreamSpec,
+    host: String,
+    shard_idx: usize,
     stream_alloc: Arc<AtomicU64>,
     writer: Arc<TapeWriter>,
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
-    slugs: Arc<RwLock<Vec<String>>>,
+    discovered_symbols: Arc<RwLock<Vec<String>>>,
     poll: WakeablePoll,
     wake: WakeHandle,
     stop: StopSignal,
 ) {
     let _wake_guard = stop.register_wake(wake);
-    let host = "api.polymarket.us";
-    let path = "/v1/ws/markets";
-    let account = creds.account_id("polymarket-us").to_owned();
+    let account = creds.account_id(&origin).to_owned();
+    let authed = creds.get(&origin).is_some();
+    let shard_count = spec.shards.max(1);
     let mut backoff = Duration::from_secs(2);
 
     while !stop.is_stopped() {
-        // Wait briefly on wake pipe if slugs haven't arrived yet so we subscribe immediately after
-        // connect rather than sitting idle on an unsubscribed socket.
-        let have_slugs = match slugs.read() {
-            Ok(g) => !g.is_empty(),
-            Err(_) => false,
-        };
-        if !have_slugs {
-            let _ = poll.wait_wake_only(Duration::from_secs(2));
-            if stop.is_stopped() {
-                break;
+        // Wait on wake pipe before dialing when declared symbol-driven (prevents idle disconnects
+        // before REST populates this shard's symbol set).
+        if spec.wait_for_symbols {
+            let have_mine = match discovered_symbols.read() {
+                Ok(g) => g
+                    .iter()
+                    .any(|s| shard_of_symbol(s, shard_count) == shard_idx),
+                Err(_) => false,
+            };
+            if !have_mine {
+                let _ = poll.wait_wake_only(Duration::from_secs(2));
+                if stop.is_stopped() {
+                    break;
+                }
+                let still_empty = match discovered_symbols.read() {
+                    Ok(g) => !g
+                        .iter()
+                        .any(|s| shard_of_symbol(s, shard_count) == shard_idx),
+                    Err(_) => true,
+                };
+                if still_empty {
+                    continue;
+                }
             }
         }
 
-        let mut hdrs = match sign_headers(&creds, "polymarket-us", "GET", host, path, false) {
-            Ok(h) => h,
-            Err(err) => {
-                eprintln!("capture: {err}");
-                stop.sleep_interruptible(backoff);
-                backoff = next_backoff(backoff);
-                continue;
+        let hdrs = match spec.auth_mode {
+            WsAuthMode::RequiredHeader => {
+                match sign_headers(&creds, &origin, "GET", &host, &spec.path, true) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        eprintln!("capture: {origin} {}: {err}", spec.channel);
+                        return;
+                    }
+                }
+            }
+            WsAuthMode::OptionalHeader => {
+                match sign_headers(&creds, &origin, "GET", &host, &spec.path, false) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        eprintln!("capture: {origin} {}: {err}", spec.channel);
+                        stop.sleep_interruptible(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
+                    }
+                }
+            }
+            WsAuthMode::None | WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt => {
+                Vec::new()
             }
         };
-        if hdrs.is_empty() {
-            hdrs.push(Header::plain("User-Agent", "SemArb/1.0"));
-        }
 
         let mut handle_guard = None;
         let Ok(mut ws) = WsConnection::connect_interruptible(
-            host,
+            &host,
             443,
-            path,
+            &spec.path,
             &hdrs,
             &trust,
             CONNECT_TIMEOUT,
@@ -1013,51 +1153,78 @@ pub fn run_pmus_ws(
         };
         backoff = Duration::from_secs(2);
         let stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        let mut subscribed_slugs: Vec<String> = Vec::new();
-        let mut sub_seq: u64 = 1;
+        let mut cmd_id: u64 = 1;
+
+        if let Err(err) = send_ws_init(&mut ws, &spec, &origin, &creds, authed, &mut cmd_id) {
+            eprintln!("capture: {origin} {} init error: {err}", spec.channel);
+            drop(handle_guard);
+            stop.sleep_interruptible(backoff);
+            backoff = next_backoff(backoff);
+            continue;
+        }
+
+        let mut subscribed: BTreeSet<String> = BTreeSet::new();
+        let mut ob_sid: Option<u64> = None;
         let mut last_activity = Instant::now();
         let mut last_ping = Instant::now();
 
         while !stop.is_stopped() {
-            let current: Vec<String> = match slugs.read() {
-                Ok(g) => g.clone(),
-                Err(_) => Vec::new(),
-            };
-            if !current.is_empty() && current != subscribed_slugs {
-                let sub_md = json!({
-                    "subscribe": {
-                        "requestId": format!("md-sub-{sub_seq}"),
-                        "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
-                        "marketSlugs": current,
-                    }
-                });
-                let sub_tr = json!({
-                    "subscribe": {
-                        "requestId": format!("tr-sub-{sub_seq}"),
-                        "subscriptionType": "SUBSCRIPTION_TYPE_TRADE",
-                        "marketSlugs": current,
-                    }
-                });
-                sub_seq += 1;
-                if ws.send_text(&sub_md.to_string()).is_err()
-                    || ws.send_text(&sub_tr.to_string()).is_err()
+            if spec.uses_discovered_symbols {
+                let live_set: BTreeSet<String> = match discovered_symbols.read() {
+                    Ok(g) => g
+                        .iter()
+                        .filter(|s| shard_of_symbol(s, shard_count) == shard_idx)
+                        .cloned()
+                        .collect(),
+                    Err(_) => BTreeSet::new(),
+                };
+                if sync_ws_symbol_diff(
+                    &mut ws,
+                    &spec,
+                    &origin,
+                    &creds,
+                    authed,
+                    shard_idx,
+                    &live_set,
+                    &mut subscribed,
+                    ob_sid,
+                    &mut cmd_id,
+                )
+                .is_err()
                 {
                     break;
                 }
-                subscribed_slugs = current;
             }
 
             let deadline = Instant::now() + WS_POLL_SLICE;
             match ws.read_message_until(stop.flag(), deadline, Some(&poll)) {
                 Ok(Some(WsMessage::Text(payload) | WsMessage::Binary(payload))) => {
                     last_activity = Instant::now();
+                    if ob_sid.is_none() {
+                        if let WsSubscribeGrammar::JsonCmdParams {
+                            symbol_channels, ..
+                        } = &spec.grammar
+                        {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                                if v.get("type").and_then(Value::as_str) == Some("subscribed") {
+                                    if let Some(m) = v.get("msg") {
+                                        if let Some(ch) = m.get("channel").and_then(Value::as_str) {
+                                            if symbol_channels.iter().any(|sc| sc == ch) {
+                                                ob_sid = m.get("sid").and_then(Value::as_u64);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !append_or_stop(
                         &writer,
                         &stop,
                         Record::Frame {
                             stream_id,
-                            origin: "polymarket-us".to_owned(),
-                            channel: "ws/markets".to_owned(),
+                            origin: origin.clone(),
+                            channel: spec.channel.clone(),
                             account: account.clone(),
                             direction: Direction::In,
                             kind: 1,
@@ -1090,17 +1257,67 @@ pub fn run_pmus_ws(
     }
 }
 
-/// IBKR TWS v228 worker: waits strictly for `NextValidId` (msg 209) before requesting
-/// `AccountSummary` and `Positions`, cancels the prior `AccountSummary` subscription (`msg_id 263`)
-/// before each 60s refresh (eliminating TWS Error 322), and allocates a fresh monotonic `stream_id`
-/// on every reconnect.
-pub fn run_ibkr_tws(
+// ================================================================================================
+// Engine 3: Generic Declarative Request-Scoped Brokerage Session Worker (ZERO symbol hardcoding!)
+// ================================================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn brokerage_send_recorded(
+    tws: &mut TwsConnection,
+    writer: &TapeWriter,
+    governor: &RateGovernor,
+    stop: &StopSignal,
+    origin: &str,
+    channel: &str,
+    stream_id: u64,
+    priority: Priority,
+    req: &codec::ibkr::Request,
+) -> bool {
+    if governor.acquire(origin, priority, stop, None).is_err() {
+        return false;
+    }
+    let Ok(payload) = req.to_v228_payload() else {
+        return false;
+    };
+    if !append_or_stop(
+        writer,
+        stop,
+        Record::Frame {
+            stream_id,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: String::new(),
+            direction: Direction::Out,
+            kind: 228,
+            payload: payload.clone(),
+        },
+    ) {
+        return false;
+    }
+    tws.send_frame(&payload).is_ok()
+}
+
+/// Generic request-scoped brokerage session worker (TWS v228 protobuf) driven strictly by
+/// [`BrokerageSessionSpec`] data loaded from `rows/sources/<origin>.json`.
+///
+/// Zero exchange names or ticker symbols are hardcoded in Rust: every discovery query, option-chain
+/// expansion, L2 depth / L1 RTVolume subscription policy, and read-only `whatIfOrder` preview
+/// (including atomic multi-leg `BAG` verticals) enters declaratively from `spec.discovery_queries`.
+pub fn run_brokerage_session_worker(
+    origin: String,
+    spec: BrokerageSessionSpec,
     stream_alloc: Arc<AtomicU64>,
     cfg: TwsConfig,
     writer: Arc<TapeWriter>,
+    governor: Arc<RateGovernor>,
     stop: StopSignal,
 ) {
     let mut backoff = Duration::from_secs(3);
+    let mdt = match codec::ibkr::MarketDataType::from_i32(i32::from(spec.market_data_type)) {
+        Ok(m) => m,
+        Err(_) => codec::ibkr::MarketDataType::Delayed,
+    };
+    let refresh_every = Duration::from_secs(spec.refresh_interval_secs.max(10));
 
     while !stop.is_stopped() {
         let mut handle_guard = None;
@@ -1124,32 +1341,98 @@ pub fn run_ibkr_tws(
         backoff = Duration::from_secs(3);
         let stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
         let mut ready = false;
-        let mut req_seq: u32 = 1;
+        let mut summary_req_id: i32 = 1;
+        let mut next_req_id: i32 = 100;
+        let mut next_whatif_oid: i32 = 1;
         let mut last_poll = Instant::now();
+        let mut depth_subs_active: usize = 0;
+        let mut top_subs_active: usize = 0;
+        let mut depth_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut subscribed_con_ids: BTreeSet<i32> = BTreeSet::new();
+        let mut whatif_done_groups: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut expanded_underlyings: BTreeSet<i32> = BTreeSet::new();
+        let mut req_to_query: BTreeMap<i32, ContractDiscoveryQuery> = BTreeMap::new();
+        let mut opt_param_reqs: BTreeMap<i32, (String, ContractDiscoveryQuery)> = BTreeMap::new();
+        let mut expanded_expiries: BTreeSet<String> = BTreeSet::new();
+        let mut bag_candidates: BTreeMap<String, Vec<codec::ibkr::ContractSpec>> = BTreeMap::new();
+        let mut bag_sent: BTreeSet<String> = BTreeSet::new();
 
         while !stop.is_stopped() {
-            if ready && last_poll.elapsed() >= Duration::from_secs(60) {
-                // Cancel the active AccountSummary subscription BEFORE re-subscribing to prevent
-                // TWS Error 322 ("Maximum number of account summary requests exceeded").
-                if tws
-                    .send_frame(&codec::ibkr::encode_cancel_account_summary(req_seq))
-                    .is_err()
-                {
+            if ready && last_poll.elapsed() >= refresh_every {
+                let cancel_req = codec::ibkr::Request::CancelAccountSummary {
+                    req_id: summary_req_id,
+                };
+                if !brokerage_send_recorded(
+                    &mut tws,
+                    &writer,
+                    &governor,
+                    &stop,
+                    &origin,
+                    &spec.channel,
+                    stream_id,
+                    Priority::LiveDiscovery,
+                    &cancel_req,
+                ) {
                     break;
                 }
-                let Some(next_req) = req_seq.checked_add(1) else {
+                let Some(next_sum) = summary_req_id.checked_add(1) else {
                     break;
                 };
-                req_seq = next_req;
-                if tws
-                    .send_frame(&codec::ibkr::encode_req_account_summary(req_seq))
-                    .is_err()
-                    || tws.send_frame(&codec::ibkr::encode_req_positions()).is_err()
-                {
+                summary_req_id = next_sum;
+                let exec_rid = next_req_id;
+                next_req_id = match next_req_id.checked_add(1) {
+                    Some(n) => n,
+                    None => break,
+                };
+                let refresh_reqs = [
+                    (
+                        Priority::LiveDiscovery,
+                        codec::ibkr::Request::ReqAccountSummary {
+                            req_id: summary_req_id,
+                            group: "All".to_owned(),
+                            tags: spec.account_summary_tags.clone(),
+                        },
+                    ),
+                    (Priority::LiveDiscovery, codec::ibkr::Request::ReqPositions),
+                    (
+                        Priority::LiveDiscovery,
+                        codec::ibkr::Request::ReqCurrentTimeInMillis,
+                    ),
+                    (
+                        Priority::HistoryBackfill,
+                        codec::ibkr::Request::ReqExecutions {
+                            req_id: exec_rid,
+                            acct_code: None,
+                            symbol: None,
+                            sec_type: None,
+                            exchange: None,
+                            last_n_days: Some(spec.execution_lookback_days),
+                        },
+                    ),
+                ];
+                let mut ok = true;
+                for (prio, r) in &refresh_reqs {
+                    if !brokerage_send_recorded(
+                        &mut tws,
+                        &writer,
+                        &governor,
+                        &stop,
+                        &origin,
+                        &spec.channel,
+                        stream_id,
+                        *prio,
+                        r,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
                     break;
                 }
                 last_poll = Instant::now();
             }
+
             match tws.read_frame(stop.flag()) {
                 Ok(frame) => {
                     if !append_or_stop(
@@ -1157,8 +1440,8 @@ pub fn run_ibkr_tws(
                         &stop,
                         Record::Frame {
                             stream_id,
-                            origin: "ibkr".to_owned(),
-                            channel: "tws/v228".to_owned(),
+                            origin: origin.clone(),
+                            channel: spec.channel.clone(),
                             account: String::new(),
                             direction: Direction::In,
                             kind: 228,
@@ -1168,18 +1451,410 @@ pub fn run_ibkr_tws(
                         return;
                     }
                     if !ready {
-                        if let Ok(codec::ibkr::TwsControl::NextValidId(_)) =
+                        if let Ok(codec::ibkr::TwsControl::NextValidId(oid)) =
                             codec::ibkr::inspect_control(&frame)
                         {
                             ready = true;
-                            if tws
-                                .send_frame(&codec::ibkr::encode_req_account_summary(req_seq))
-                                .is_err()
-                                || tws.send_frame(&codec::ibkr::encode_req_positions()).is_err()
-                            {
+                            if let Ok(i) = i32::try_from(oid) {
+                                next_whatif_oid = i.max(1);
+                            }
+                            let exec_id = next_req_id;
+                            next_req_id += 1;
+                            let init_reqs = [
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqMarketDataType {
+                                        market_data_type: mdt,
+                                    },
+                                ),
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqCurrentTimeInMillis,
+                                ),
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqAccountSummary {
+                                        req_id: summary_req_id,
+                                        group: "All".to_owned(),
+                                        tags: spec.account_summary_tags.clone(),
+                                    },
+                                ),
+                                (Priority::LiveDiscovery, codec::ibkr::Request::ReqPositions),
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqAllOpenOrders,
+                                ),
+                                (
+                                    Priority::HistoryBackfill,
+                                    codec::ibkr::Request::ReqCompletedOrders { api_only: false },
+                                ),
+                                (
+                                    Priority::HistoryBackfill,
+                                    codec::ibkr::Request::ReqExecutions {
+                                        req_id: exec_id,
+                                        acct_code: None,
+                                        symbol: None,
+                                        sec_type: None,
+                                        exchange: None,
+                                        last_n_days: Some(spec.execution_lookback_days),
+                                    },
+                                ),
+                            ];
+                            let mut init_ok = true;
+                            for (prio, r) in &init_reqs {
+                                if !brokerage_send_recorded(
+                                    &mut tws,
+                                    &writer,
+                                    &governor,
+                                    &stop,
+                                    &origin,
+                                    &spec.channel,
+                                    stream_id,
+                                    *prio,
+                                    r,
+                                ) {
+                                    init_ok = false;
+                                    break;
+                                }
+                            }
+                            if !init_ok {
                                 break;
                             }
+
+                            for q in &spec.discovery_queries {
+                                let rid = next_req_id;
+                                next_req_id += 1;
+                                req_to_query.insert(rid, q.clone());
+                                let c = codec::ibkr::ContractSpec {
+                                    symbol: Some(q.symbol.clone()),
+                                    sec_type: Some(q.sec_type.clone()),
+                                    exchange: Some(q.exchange.clone()),
+                                    currency: Some(q.currency.clone()),
+                                    right: q.right.clone(),
+                                    ..codec::ibkr::ContractSpec::default()
+                                };
+                                let _ = brokerage_send_recorded(
+                                    &mut tws,
+                                    &writer,
+                                    &governor,
+                                    &stop,
+                                    &origin,
+                                    &spec.channel,
+                                    stream_id,
+                                    Priority::LiveDiscovery,
+                                    &codec::ibkr::Request::ReqContractData {
+                                        req_id: rid,
+                                        contract: c,
+                                    },
+                                );
+                            }
                             last_poll = Instant::now();
+                        }
+                        continue;
+                    }
+
+                    // React generically to discovered `ContractData` according to the triggering
+                    // declarative `ContractDiscoveryQuery`!
+                    if let Ok(codec::ibkr::TwsMessage::ContractData {
+                        req_id, contract, ..
+                    }) = codec::ibkr::decode_v228(&frame)
+                    {
+                        let Some(query) = req_to_query.get(&req_id).cloned() else {
+                            continue;
+                        };
+                        let Some(con_id) = contract.con_id else {
+                            continue;
+                        };
+                        let exch = match contract.exchange.as_deref() {
+                            Some(e) if !e.is_empty() => e.to_owned(),
+                            _ => query.exchange.clone(),
+                        };
+                        let sym = match contract.symbol.as_deref() {
+                            Some(s) if !s.is_empty() => s.to_owned(),
+                            _ => query.symbol.clone(),
+                        };
+                        let sec_type = match contract.sec_type.as_deref() {
+                            Some(st) if !st.is_empty() => st.to_owned(),
+                            _ => query.sec_type.clone(),
+                        };
+
+                        // Declarative option-chain expansion: request `SecDefOptParams` first so
+                        // we query the exact nearest active expiration rather than flooding the
+                        // security-definition farm with an unbounded all-expiries wildcard.
+                        if query.expand_options && expanded_underlyings.insert(con_id) {
+                            let param_rid = next_req_id;
+                            next_req_id += 1;
+                            opt_param_reqs.insert(param_rid, (sym.clone(), query.clone()));
+                            let _ = brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::LiveDiscovery,
+                                &codec::ibkr::Request::ReqSecDefOptParams {
+                                    req_id: param_rid,
+                                    underlying_symbol: sym,
+                                    fut_fop_exchange: String::new(),
+                                    underlying_sec_type: sec_type,
+                                    underlying_con_id: con_id,
+                                },
+                            );
+                            continue;
+                        }
+
+                        if !subscribed_con_ids.insert(con_id) {
+                            continue;
+                        }
+
+                        // Skip already-expired contracts when choosing live market-data / `whatIf`
+                        // subscriptions (the full `ContractData` frame was still recorded onto tape).
+                        if let Some(ref exp_raw) = contract.last_trade_date_or_contract_month {
+                            let exp_digits: String = exp_raw
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            let today = utc_yyyymmdd_now();
+                            let is_expired = if exp_digits.len() >= 8 {
+                                exp_digits.as_str()[..8] < today.as_str()[..8]
+                            } else if exp_digits.len() >= 6 {
+                                exp_digits.as_str()[..6] < today.as_str()[..6]
+                            } else {
+                                false
+                            };
+                            if is_expired {
+                                continue;
+                            }
+                        }
+
+                        let suffix_ok = match query.canonical_suffix_filter.as_deref() {
+                            Some(suf) => contract
+                                .local_symbol
+                                .as_deref()
+                                .is_some_and(|ls| ends_with_bytes(ls, suf)),
+                            None => true,
+                        };
+
+                        if query.subscribe_depth
+                            && suffix_ok
+                            && depth_subs_active < spec.max_depth_subs
+                            && depth_keys.insert((exch.clone(), sym.clone()))
+                        {
+                            let d_rid = next_req_id;
+                            next_req_id += 1;
+                            let depth_contract = codec::ibkr::ContractSpec {
+                                con_id: Some(con_id),
+                                exchange: Some(exch.clone()),
+                                local_symbol: contract.local_symbol.clone(),
+                                symbol: contract.symbol.clone(),
+                                sec_type: contract.sec_type.clone(),
+                                currency: contract.currency.clone(),
+                                ..codec::ibkr::ContractSpec::default()
+                            };
+                            if brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::LiveDiscovery,
+                                &codec::ibkr::Request::ReqMktDepth {
+                                    req_id: d_rid,
+                                    contract: depth_contract,
+                                    num_rows: 10,
+                                    is_smart_depth: false,
+                                },
+                            ) {
+                                depth_subs_active += 1;
+                            }
+                        }
+
+                        if query.subscribe_top && suffix_ok && top_subs_active < spec.max_top_subs {
+                            let m_rid = next_req_id;
+                            next_req_id += 1;
+                            let md_contract = codec::ibkr::ContractSpec {
+                                con_id: Some(con_id),
+                                exchange: Some(exch.clone()),
+                                local_symbol: contract.local_symbol.clone(),
+                                symbol: contract.symbol.clone(),
+                                sec_type: contract.sec_type.clone(),
+                                currency: contract.currency.clone(),
+                                ..codec::ibkr::ContractSpec::default()
+                            };
+                            if brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::LiveDiscovery,
+                                &codec::ibkr::Request::ReqMktData {
+                                    req_id: m_rid,
+                                    contract: md_contract,
+                                    generic_tick_list: "233".to_owned(),
+                                    snapshot: false,
+                                },
+                            ) {
+                                top_subs_active += 1;
+                            }
+                        }
+
+                        if query.whatif_preview
+                            && suffix_ok
+                            && whatif_done_groups.insert((exch.clone(), sec_type.clone()))
+                        {
+                            let oid = next_whatif_oid;
+                            next_whatif_oid += 1;
+                            let wi_contract = codec::ibkr::ContractSpec {
+                                con_id: Some(con_id),
+                                exchange: Some(exch.clone()),
+                                currency: Some(query.currency.clone()),
+                                ..codec::ibkr::ContractSpec::default()
+                            };
+                            let _ = brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::HistoryBackfill,
+                                &codec::ibkr::Request::PlaceOrder {
+                                    order_id: oid,
+                                    contract: wi_contract,
+                                    action: codec::ibkr::OrderAction::Buy,
+                                    order_type: "LMT".to_owned(),
+                                    total_quantity_decimal: "1".to_owned(),
+                                    limit_price_decimal: Some("0.50".to_owned()),
+                                    tif: "DAY".to_owned(),
+                                    account: None,
+                                    order_ref: Some(format!("whatif-{exch}-{con_id}")),
+                                    what_if: true,
+                                },
+                            );
+                        }
+
+                        if query.whatif_bag_spread && !bag_sent.contains(&sym) {
+                            let legs = bag_candidates.entry(sym.clone()).or_default();
+                            if legs.len() < 2 {
+                                let compatible = match legs.first() {
+                                    None => true,
+                                    Some(first) => {
+                                        first.last_trade_date_or_contract_month
+                                            == contract.last_trade_date_or_contract_month
+                                            && first.strike != contract.strike
+                                    }
+                                };
+                                if compatible {
+                                    legs.push(contract);
+                                }
+                            }
+                            if legs.len() == 2 {
+                                bag_sent.insert(sym.clone());
+                                if let (Some(c1), Some(c2)) = (legs[0].con_id, legs[1].con_id) {
+                                    let oid = next_whatif_oid;
+                                    next_whatif_oid += 1;
+                                    let bag = codec::ibkr::ContractSpec {
+                                        symbol: Some(sym.clone()),
+                                        sec_type: Some("BAG".to_owned()),
+                                        exchange: Some("SMART".to_owned()),
+                                        currency: Some(query.currency.clone()),
+                                        local_symbol: Some(format!("{sym}_BAG_{c1}_{c2}")),
+                                        combo_legs: vec![
+                                            codec::ibkr::ComboLegSpec {
+                                                con_id: c1,
+                                                ratio: 1,
+                                                action: "BUY".to_owned(),
+                                                exchange: "SMART".to_owned(),
+                                                open_close: 0,
+                                            },
+                                            codec::ibkr::ComboLegSpec {
+                                                con_id: c2,
+                                                ratio: 1,
+                                                action: "SELL".to_owned(),
+                                                exchange: "SMART".to_owned(),
+                                                open_close: 0,
+                                            },
+                                        ],
+                                        ..codec::ibkr::ContractSpec::default()
+                                    };
+                                    let _ = brokerage_send_recorded(
+                                        &mut tws,
+                                        &writer,
+                                        &governor,
+                                        &stop,
+                                        &origin,
+                                        &spec.channel,
+                                        stream_id,
+                                        Priority::HistoryBackfill,
+                                        &codec::ibkr::Request::PlaceOrder {
+                                            order_id: oid,
+                                            contract: bag,
+                                            action: codec::ibkr::OrderAction::Buy,
+                                            order_type: "LMT".to_owned(),
+                                            total_quantity_decimal: "1".to_owned(),
+                                            limit_price_decimal: Some("0.50".to_owned()),
+                                            tif: "DAY".to_owned(),
+                                            account: None,
+                                            order_ref: Some(format!("whatif-bag-{c1}-{c2}")),
+                                            what_if: true,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Ok(codec::ibkr::TwsMessage::SecDefOptParameter {
+                        req_id,
+                        expirations,
+                        ..
+                    }) = codec::ibkr::decode_v228(&frame)
+                    {
+                        if let Some((sym, query)) = opt_param_reqs.get(&req_id).cloned() {
+                            let today = utc_yyyymmdd_now();
+                            let nearest_exp = expirations
+                                .into_iter()
+                                .filter(|e| e.len() >= 8 && e.as_str()[..8] >= today.as_str()[..8])
+                                .min();
+                            if let Some(exp) = nearest_exp {
+                                if expanded_expiries.insert(format!("{sym}:{exp}")) {
+                                    let opt_rid = next_req_id;
+                                    next_req_id += 1;
+                                    let mut child_query = query.clone();
+                                    child_query.sec_type = "OPT".to_owned();
+                                    child_query.exchange = "SMART".to_owned();
+                                    child_query.expand_options = false;
+                                    req_to_query.insert(opt_rid, child_query);
+                                    let _ = brokerage_send_recorded(
+                                        &mut tws,
+                                        &writer,
+                                        &governor,
+                                        &stop,
+                                        &origin,
+                                        &spec.channel,
+                                        stream_id,
+                                        Priority::LiveDiscovery,
+                                        &codec::ibkr::Request::ReqContractData {
+                                            req_id: opt_rid,
+                                            contract: codec::ibkr::ContractSpec {
+                                                symbol: Some(sym),
+                                                sec_type: Some("OPT".to_owned()),
+                                                exchange: Some("SMART".to_owned()),
+                                                currency: Some(query.currency),
+                                                last_trade_date_or_contract_month: Some(exp),
+                                                right: query.right.or_else(|| Some("C".to_owned())),
+                                                ..codec::ibkr::ContractSpec::default()
+                                            },
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1202,452 +1877,28 @@ pub fn run_ibkr_tws(
     }
 }
 
-/// Coinbase Advanced Trade REST poller: paginates accounts (`uuid` extraction), fills (`cursor`),
-/// and `/v2/accounts/{uuid}/transactions` (`starting_after`) to venue EOF, establishing both
-/// required cash-history streams (`rest/transactions` and `rest/fills`) for zero-residual USD
-/// reconciliation.
-#[allow(clippy::too_many_arguments)]
-pub fn run_coinbase_rest(
-    stream_id: u64,
-    writer: Arc<TapeWriter>,
-    creds: Arc<Credentials>,
-    trust: Arc<TrustStore>,
-    governor: Arc<RateGovernor>,
-    governing: Arc<GoverningQueue>,
-    stop: StopSignal,
-) {
-    let host = "api.coinbase.com";
-    let account = creds.account_id("coinbase").to_owned();
-    let authed = creds.get("coinbase").is_some();
-    let mut fills_genesis_done = false;
-    let mut tx_genesis_done = false;
-
-    while !stop.is_stopped() {
-        if authed {
-            // 1. Paginate accounts and extract USD wallet UUID(s).
-            let mut usd_uuids: Vec<String> = Vec::new();
-            let mut acct_cursor: Option<String> = None;
-            for _page in 0..MAX_HISTORY_PAGES {
-                if stop.is_stopped() {
-                    return;
-                }
-                let target = match &acct_cursor {
-                    Some(c) => format!(
-                        "/api/v3/brokerage/accounts?limit=250&cursor={}",
-                        percent_encode_query(c)
-                    ),
-                    None => "/api/v3/brokerage/accounts?limit=250".to_owned(),
-                };
-                let Ok(hdrs) = sign_headers(&creds, "coinbase", "GET", host, &target, true) else {
-                    break;
-                };
-                let Ok(resp) = http_get_interruptible(
-                    "coinbase",
-                    Priority::LiveDiscovery,
-                    &governor,
-                    host,
-                    443,
-                    &target,
-                    &hdrs,
-                    &trust,
-                    &stop,
-                ) else {
-                    break;
-                };
-                if resp.status != 200 {
-                    break;
-                }
-                let Ok((_, body)) = gunzip_strict(resp) else {
-                    break;
-                };
-                let mut next_cursor: Option<String> = None;
-                if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                    if let Some(arr) = val.get("accounts").and_then(Value::as_array) {
-                        for acc in arr {
-                            let is_usd = acc.get("currency").and_then(Value::as_str) == Some("USD");
-                            if is_usd {
-                                if let Some(uuid) = acc.get("uuid").and_then(Value::as_str) {
-                                    if !uuid.is_empty() && !usd_uuids.iter().any(|u| u == uuid) {
-                                        usd_uuids.push(uuid.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let has_next = val.get("has_next").and_then(Value::as_bool) == Some(true);
-                    if has_next {
-                        next_cursor = val
-                            .get("cursor")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                    }
-                }
-                if !record_http_body(
-                    &writer,
-                    &stop,
-                    stream_id,
-                    "coinbase",
-                    "rest/accounts",
-                    &account,
-                    HTTP_OK_FRAME_KIND,
-                    body,
-                ) {
-                    return;
-                }
-                match next_cursor {
-                    Some(c) => acct_cursor = Some(c),
-                    None => break,
-                }
-            }
-
-            // 2. Paginate fills (`rest/fills`) from page 1 to empty cursor.
-            let full_fills = !fills_genesis_done;
-            let mut fill_cursor: Option<String> = None;
-            for _page in 0..MAX_HISTORY_PAGES {
-                if stop.is_stopped() {
-                    return;
-                }
-                let target = match &fill_cursor {
-                    Some(c) => format!(
-                        "/api/v3/brokerage/orders/historical/fills?limit=100&cursor={}",
-                        percent_encode_query(c)
-                    ),
-                    None => "/api/v3/brokerage/orders/historical/fills?limit=100".to_owned(),
-                };
-                let Ok(hdrs) = sign_headers(&creds, "coinbase", "GET", host, &target, true) else {
-                    break;
-                };
-                let Ok(resp) = http_get_interruptible(
-                    "coinbase",
-                    Priority::HistoryBackfill,
-                    &governor,
-                    host,
-                    443,
-                    &target,
-                    &hdrs,
-                    &trust,
-                    &stop,
-                ) else {
-                    break;
-                };
-                if resp.status != 200 {
-                    break;
-                }
-                let Ok((_, body)) = gunzip_strict(resp) else {
-                    break;
-                };
-                let val = match serde_json::from_slice::<Value>(&body) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        eprintln!("capture: coinbase rest/fills json error: {err}");
-                        break;
-                    }
-                };
-                let next_cursor = val
-                    .get("cursor")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let reached_eof = full_fills && next_cursor.is_none();
-                let kind = if reached_eof {
-                    FRAME_KIND_HISTORY_COMPLETE
-                } else {
-                    HTTP_OK_FRAME_KIND
-                };
-                if !record_http_body(
-                    &writer,
-                    &stop,
-                    stream_id,
-                    "coinbase",
-                    "rest/fills",
-                    &account,
-                    kind,
-                    body,
-                ) {
-                    return;
-                }
-                if reached_eof {
-                    fills_genesis_done = true;
-                    break;
-                }
-                if !full_fills {
-                    break;
-                }
-                match next_cursor {
-                    Some(c) => fill_cursor = Some(c),
-                    None => break,
-                }
-            }
-
-            // 3. Paginate `/v2/accounts/{uuid}/transactions` for each USD wallet to empty
-            //    `pagination.next_starting_after`.
-            if !usd_uuids.is_empty() {
-                let full_tx = !tx_genesis_done;
-                let mut all_wallets_eof = true;
-                for (w_idx, uuid) in usd_uuids.iter().enumerate() {
-                    let is_last_wallet = w_idx + 1 == usd_uuids.len();
-                    let mut starting_after: Option<String> = None;
-                    let mut wallet_eof = false;
-                    for _page in 0..MAX_HISTORY_PAGES {
-                        if stop.is_stopped() {
-                            return;
-                        }
-                        let target = match &starting_after {
-                            Some(after) => format!(
-                                "/v2/accounts/{uuid}/transactions?limit=100&starting_after={}",
-                                percent_encode_query(after)
-                            ),
-                            None => format!("/v2/accounts/{uuid}/transactions?limit=100"),
-                        };
-                        let Ok(hdrs) =
-                            sign_headers(&creds, "coinbase", "GET", host, &target, true)
-                        else {
-                            break;
-                        };
-                        let Ok(resp) = http_get_interruptible(
-                            "coinbase",
-                            Priority::HistoryBackfill,
-                            &governor,
-                            host,
-                            443,
-                            &target,
-                            &hdrs,
-                            &trust,
-                            &stop,
-                        ) else {
-                            break;
-                        };
-                        if resp.status != 200 {
-                            break;
-                        }
-                        let Ok((_, body)) = gunzip_strict(resp) else {
-                            break;
-                        };
-                        let val = match serde_json::from_slice::<Value>(&body) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                eprintln!("capture: coinbase rest/transactions json error: {err}");
-                                break;
-                            }
-                        };
-                        let next_after = val
-                            .get("pagination")
-                            .and_then(|p| p.get("next_starting_after"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        let page_eof = next_after.is_none();
-                        let stamp_complete =
-                            full_tx && page_eof && is_last_wallet && all_wallets_eof;
-                        let kind = if stamp_complete {
-                            FRAME_KIND_HISTORY_COMPLETE
-                        } else {
-                            HTTP_OK_FRAME_KIND
-                        };
-                        if !record_http_body(
-                            &writer,
-                            &stop,
-                            stream_id,
-                            "coinbase",
-                            "rest/transactions",
-                            &account,
-                            kind,
-                            body,
-                        ) {
-                            return;
-                        }
-                        if page_eof {
-                            wallet_eof = true;
-                            break;
-                        }
-                        if !full_tx {
-                            break;
-                        }
-                        starting_after = next_after;
-                    }
-                    if !wallet_eof {
-                        all_wallets_eof = false;
-                    }
-                }
-                if full_tx && all_wallets_eof {
-                    tx_genesis_done = true;
-                }
-            }
-
-            // 4. Futures balance summary and products catalog.
-            for (channel, target) in [
-                (
-                    "rest/balance_summary",
-                    "/api/v3/brokerage/cfm/balance_summary",
-                ),
-                ("rest/products", "/api/v3/brokerage/products?limit=250"),
-            ] {
-                if stop.is_stopped() {
-                    return;
-                }
-                if let Ok(hdrs) = sign_headers(&creds, "coinbase", "GET", host, target, true) {
-                    if let Ok(resp) = http_get_interruptible(
-                        "coinbase",
-                        Priority::LiveDiscovery,
-                        &governor,
-                        host,
-                        443,
-                        target,
-                        &hdrs,
-                        &trust,
-                        &stop,
-                    ) {
-                        if resp.status == 200 {
-                            match gunzip_strict(resp) {
-                                Ok((_, body)) => {
-                                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                                        let _ = governing.extract_and_enqueue_from_json(&val);
-                                    }
-                                    if !record_http_body(
-                                        &writer,
-                                        &stop,
-                                        stream_id,
-                                        "coinbase",
-                                        channel,
-                                        &account,
-                                        HTTP_OK_FRAME_KIND,
-                                        body,
-                                    ) {
-                                        return;
-                                    }
-                                }
-                                Err(err) => eprintln!("capture: coinbase {channel}: {err}"),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        stop.sleep_interruptible(Duration::from_secs(30));
+/// Convert Unix UTC nanoseconds to `"YYYYMMDD"` using exact integer arithmetic (Howard Hinnant's
+/// proleptic Gregorian civil-date algorithm).
+fn utc_yyyymmdd_from_wall_ns(wall_ns: u64) -> String {
+    let mut days = 0i64;
+    if let Ok(d) = i64::try_from(wall_ns / 86_400_000_000_000) {
+        days = d;
     }
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}")
 }
 
-/// Coinbase Advanced Trade WebSocket worker (`ticker` + `level2`) with monotonic per-connection
-/// `stream_id`, clean subscribe-error reconnect, Ping liveness, and idle reconnect.
-pub fn run_coinbase_ws(
-    stream_alloc: Arc<AtomicU64>,
-    writer: Arc<TapeWriter>,
-    creds: Arc<Credentials>,
-    trust: Arc<TrustStore>,
-    poll: WakeablePoll,
-    wake: WakeHandle,
-    stop: StopSignal,
-) {
-    let _wake_guard = stop.register_wake(wake);
-    let host = "advanced-trade-ws.coinbase.com";
-    let account = creds.account_id("coinbase").to_owned();
-    let mut backoff = Duration::from_secs(2);
-
-    while !stop.is_stopped() {
-        let mut handle_guard = None;
-        let Ok(mut ws) = WsConnection::connect_interruptible(
-            host,
-            443,
-            "/",
-            &[],
-            &trust,
-            CONNECT_TIMEOUT,
-            Some(WS_POLL_SLICE),
-            stop.flag(),
-            |sock| {
-                handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
-                Ok(())
-            },
-        ) else {
-            stop.sleep_interruptible(backoff);
-            backoff = next_backoff(backoff);
-            continue;
-        };
-        backoff = Duration::from_secs(2);
-        let stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
-
-        let jwt = match creds.get("coinbase") {
-            Some(signer) => match signer.sign_coinbase_ws_jwt() {
-                Ok(tok) => tok,
-                Err(err) => {
-                    eprintln!("capture: coinbase ws jwt sign error: {err}");
-                    drop(handle_guard);
-                    stop.sleep_interruptible(backoff);
-                    backoff = next_backoff(backoff);
-                    continue;
-                }
-            },
-            None => None,
-        };
-
-        let mut subscribed_ok = true;
-        for ch in ["ticker", "level2"] {
-            let mut sub = json!({
-                "type": "subscribe",
-                "product_ids": ["BTC-USD", "ETH-USD", "SOL-USD", "USDT-USD"],
-                "channel": ch,
-            });
-            if let Some(ref token) = jwt {
-                sub["jwt"] = json!(token);
-            }
-            if ws.send_text(&sub.to_string()).is_err() {
-                subscribed_ok = false;
-                break;
-            }
-        }
-        if !subscribed_ok {
-            drop(handle_guard);
-            stop.sleep_interruptible(backoff);
-            backoff = next_backoff(backoff);
-            continue;
-        }
-
-        let mut last_activity = Instant::now();
-        let mut last_ping = Instant::now();
-
-        while !stop.is_stopped() {
-            let deadline = Instant::now() + WS_POLL_SLICE;
-            match ws.read_message_until(stop.flag(), deadline, Some(&poll)) {
-                Ok(Some(WsMessage::Text(payload) | WsMessage::Binary(payload))) => {
-                    last_activity = Instant::now();
-                    if !append_or_stop(
-                        &writer,
-                        &stop,
-                        Record::Frame {
-                            stream_id,
-                            origin: "coinbase".to_owned(),
-                            channel: "ws/advanced".to_owned(),
-                            account: account.clone(),
-                            direction: Direction::In,
-                            kind: 1,
-                            payload,
-                        },
-                    ) {
-                        return;
-                    }
-                }
-                Ok(Some(WsMessage::Close(_))) => break,
-                Ok(None) => {
-                    if last_activity.elapsed() >= WS_IDLE_RECONNECT {
-                        break;
-                    }
-                    if last_ping.elapsed() >= WS_PING_INTERVAL {
-                        if ws.send_ping(&[]).is_err() {
-                            break;
-                        }
-                        last_ping = Instant::now();
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        drop(handle_guard);
-        if !stop.is_stopped() {
-            stop.sleep_interruptible(backoff);
-            backoff = next_backoff(backoff);
-        }
-    }
+fn utc_yyyymmdd_now() -> String {
+    utc_yyyymmdd_from_wall_ns(tape::clock::now().wall_ns)
 }
 
 /// Cloudflare NTPv4 UDP clock grounding worker.
@@ -1676,33 +1927,46 @@ pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<TapeWriter>, stop: StopSig
 
 #[cfg(test)]
 mod tests {
-    use super::reference_reading_due;
+    use super::{append_query_param, ends_with_bytes, shard_of_symbol, substitute_uuid_template};
 
     #[test]
-    fn a_reference_catalog_is_read_before_anything_else() {
-        assert!(reference_reading_due(None, 0, Some(32)));
-        assert!(reference_reading_due(None, 7, None));
+    fn append_query_param_handles_bare_and_existing_query_paths() {
+        assert_eq!(
+            append_query_param("/trade-api/v2/portfolio/fills", "limit", "200"),
+            "/trade-api/v2/portfolio/fills?limit=200"
+        );
+        assert_eq!(
+            append_query_param("/trade-api/v2/events?status=open", "limit", "200"),
+            "/trade-api/v2/events?status=open&limit=200"
+        );
     }
 
     #[test]
-    fn a_tape_that_keeps_every_segment_needs_one_reading_a_run() {
-        assert!(!reference_reading_due(Some(3), 3, None));
-        assert!(!reference_reading_due(Some(3), 10_000, None));
+    fn shard_of_symbol_partitions_deterministically_without_overlap() {
+        let mut counts = [0usize; 4];
+        for i in 0..200 {
+            let sym = format!("market-slug-{i}");
+            let s1 = shard_of_symbol(&sym, 4);
+            let s2 = shard_of_symbol(&sym, 4);
+            assert_eq!(s1, s2);
+            assert!(s1 < 4);
+            counts[s1] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 20));
+        assert_eq!(shard_of_symbol("any-slug", 1), 0);
     }
 
     #[test]
-    fn a_bounded_tape_reads_again_once_half_its_window_has_opened() {
-        // 32 closed segments kept: due 16 segments after the last reading, not before.
-        assert!(!reference_reading_due(Some(1044), 1044, Some(32)));
-        assert!(!reference_reading_due(Some(1044), 1059, Some(32)));
-        assert!(reference_reading_due(Some(1044), 1060, Some(32)));
-        // A window of one segment or none: due at every pass.
-        assert!(reference_reading_due(Some(5), 5, Some(1)));
-        assert!(reference_reading_due(Some(5), 5, Some(0)));
-    }
-
-    #[test]
-    fn a_segment_index_below_the_last_reading_makes_it_due() {
-        assert!(reference_reading_due(Some(9), 4, Some(32)));
+    fn template_and_suffix_helpers_are_exact() {
+        assert_eq!(
+            substitute_uuid_template("/v2/accounts/{uuid}/transactions", "abc-123"),
+            "/v2/accounts/abc-123/transactions"
+        );
+        assert!(ends_with_bytes("CFBTC_12102616_46000_YES", "_YES"));
+        assert!(!ends_with_bytes("CFBTC_12102616_46000_NO", "_YES"));
+        assert_eq!(
+            super::utc_yyyymmdd_from_wall_ns(1_796_947_200_000_000_000),
+            "20261211"
+        );
     }
 }

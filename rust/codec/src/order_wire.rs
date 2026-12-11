@@ -401,13 +401,19 @@ pub fn decode_order_wire(
             if !limit_price.is_positive() {
                 return Err("invalid_order_body_price");
             }
-            match obj.get("time_in_force").and_then(Value::as_str) {
-                Some("good_till_canceled" | "immediate_or_cancel" | "fill_or_kill") => {}
-                _ => return Err("invalid_order_time_in_force"),
-            }
-            match obj.get("self_trade_prevention_type").and_then(Value::as_str) {
-                Some("taker_at_cross" | "maker") => {}
-                _ => return Err("invalid_order_stp"),
+            let is_v2_amend = obj
+                .get("updated_client_order_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !is_v2_amend {
+                match obj.get("time_in_force").and_then(Value::as_str) {
+                    Some("good_till_canceled" | "immediate_or_cancel" | "fill_or_kill") => {}
+                    _ => return Err("invalid_order_time_in_force"),
+                }
+                match obj.get("self_trade_prevention_type").and_then(Value::as_str) {
+                    Some("taker_at_cross" | "maker") => {}
+                    _ => return Err("invalid_order_stp"),
+                }
             }
             Ok(DecodedOrderWire {
                 listing_code: ticker.to_owned(),

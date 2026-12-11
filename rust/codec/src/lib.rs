@@ -81,14 +81,54 @@ pub fn decode_frame(
     }
 }
 
+/// Unified stateful protocol session decoder for all origins and channels.
+///
+/// Encapsulates protocol-level handle-to-instrument bindings (`req_id`, `sid`, FIX `MDReqID`, etc.)
+/// and positional orderbook state strictly inside `codec` so `intake::Fold` and `view::View` remain
+/// 100% venue-agnostic and bit-identical between live capture and cold tape replay.
+#[derive(Default)]
+pub struct SessionDecoder {
+    tws_v228: ibkr::IbkrSessionFold,
+}
+
+impl SessionDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe any outbound (`Direction::Out`) wire frame to update protocol session bindings
+    /// (e.g., request-scoped `req_id -> contract` subscriptions).
+    pub fn observe_outbound(&mut self, _origin: &str, channel: &str, stream_id: u64, payload: &[u8]) {
+        if channel == "tws/v228" {
+            self.tws_v228.on_outbound(stream_id, payload);
+        }
+    }
+
+    /// Decode one inbound (`Direction::In`) wire frame using session-level protocol state where
+    /// applicable and stateless decoding otherwise.
+    pub fn decode_inbound(
+        &mut self,
+        origin: &str,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        payload: &[u8],
+    ) -> Result<Vec<Event>, DecodeError> {
+        if channel == "tws/v228" {
+            return self
+                .tws_v228
+                .decode_inbound(channel, account, stream_id, payload);
+        }
+        decode_frame(origin, channel, account, stream_id, payload)
+    }
+}
+
 /// Classify whether an inbound wire frame is strictly pure transient market data eligible for
 /// rolling retention (`true`), or must be stored permanently on the unpruned ledger (`false`).
 ///
 /// Uses the single canonical [`decode_frame`] parser and [`view::Event::is_permanent`] so mixed
-/// WebSocket channels (e.g. Kalshi `ws/v2` carrying both `orderbook_delta` and
-/// `market_lifecycle_v2`/`cfbenchmarks_value`/`milestone_updated`, or PMUS `ws/markets` carrying
-/// `EVENT_TIER_1` settlement candidates) route every permanent, mixed, history-completion, or
-/// unrecognized/error frame to permanent storage with its exact original bytes and identity.
+/// streaming channels route every permanent, mixed, history-completion, or unrecognized/error
+/// frame to permanent storage with its exact original bytes and identity.
 pub fn frame_is_rolling_market_data(
     origin: &str,
     channel: &str,
@@ -99,11 +139,11 @@ pub fn frame_is_rolling_market_data(
     if kind == FRAME_KIND_HISTORY_COMPLETE {
         return false;
     }
-    let is_market_ws = matches!(
-        (origin, channel),
-        ("kalshi", "ws/v2") | ("polymarket-us", "ws/markets") | ("coinbase", "ws/advanced")
-    );
-    if !is_market_ws {
+    if channel == "tws/v228" {
+        return ibkr::is_rolling_v228_frame(payload);
+    }
+    let is_streaming_ws = channel.split_once('/').is_some_and(|(pfx, _)| pfx == "ws");
+    if !is_streaming_ws {
         return false;
     }
     match decode_frame(origin, channel, account, 0, payload) {
@@ -354,5 +394,127 @@ mod tests {
             FRAME_KIND_HISTORY_COMPLETE,
             k_delta
         ));
+    }
+
+    #[test]
+    fn expanded_kalshi_pmus_coinbase_and_ibkr_codecs_decode_cleanly_with_correct_rolling_classes() {
+        // Kalshi: incentives, positions, historical_cutoff, subaccount_balances, account_limits,
+        // WS fill, market_position, user_order, communications RFQ/quote, pyth_value
+        let k_inc = br#"{"incentive_programs":[{"id":"p1","market_ticker":"KX-1","period_reward":900000,"target_size_fp":"1000","discount_factor_bps":5000}]}"#;
+        let evs = decode_frame("kalshi", "rest/incentives", "", 0, k_inc).expect("k incentives");
+        assert_eq!(evs.len(), 1);
+
+        let k_pos = br#"{"market_positions":[{"ticker":"KX-1","position_fp":"12.5","market_exposure_dollars":"5.00","realized_pnl_dollars":"1.25"}]}"#;
+        let evs = decode_frame("kalshi", "rest/positions", "k", 0, k_pos).expect("k positions");
+        assert!(matches!(
+            evs.as_slice(),
+            [Event::PositionAttested { qty, .. }] if *qty == q("12.5")
+        ));
+
+        let k_cut = br#"{"market_settled_ts":"2026-12-01T00:00:00Z","trades_created_ts":"2026-12-01T00:00:00Z"}"#;
+        assert_eq!(
+            decode_frame("kalshi", "rest/historical_cutoff", "k", 0, k_cut)
+                .expect("cutoff")
+                .len(),
+            1
+        );
+
+        let k_sub = br#"{"subaccount_balances":[{"subaccount_number":0,"balance":"22.6911"},{"subaccount_number":1,"balance":"5.0000"}]}"#;
+        let evs = decode_frame("kalshi", "rest/subaccount_balances", "k", 0, k_sub).expect("sub");
+        assert_eq!(evs.len(), 2);
+
+        let k_lim = br#"{"read_limit":20,"write_limit":10}"#;
+        assert_eq!(
+            decode_frame("kalshi", "rest/account_limits", "k", 0, k_lim)
+                .expect("limits")
+                .len(),
+            1
+        );
+
+        let k_rfq = br#"{"type":"rfq_created","msg":{"id":"rfq-1","market_ticker":"KX-1","contracts_fp":"50","target_cost_dollars":"25.00"}}"#;
+        assert!(frame_is_rolling_market_data("kalshi", "ws/v2", "k", 1, k_rfq));
+        let k_qexec = br#"{"type":"quote_executed","msg":{"quote_id":"q-1","rfq_id":"rfq-1","market_ticker":"KX-1"}}"#;
+        assert!(!frame_is_rolling_market_data("kalshi", "ws/v2", "k", 1, k_qexec));
+        let k_pyth = br#"{"type":"pyth_value","msg":{"underlying_ticker":"BTC","value_usd":"95000.50","source_ts_ms":1796155200500}}"#;
+        assert!(!frame_is_rolling_market_data("kalshi", "ws/v2", "k", 1, k_pyth));
+
+        // PMUS: private WS (rfqCreated rolling vs orderSubscriptionUpdate & positionSubscription permanent)
+        let p_rfq = br#"{"rfqEvent":{"rfqCreated":{"rfq":{"id":"r1","symbol":"slug-1","qtyDecimal":"10"}}}}"#;
+        assert!(frame_is_rolling_market_data("polymarket-us", "ws/private", "p", 1, p_rfq));
+        let p_pos = br#"{"positionSubscription":{"marketSlug":"slug-1","afterPosition":{"netPositionDecimal":"5.50","cost":{"value":"2.75"}}}}"#;
+        assert!(!frame_is_rolling_market_data("polymarket-us", "ws/private", "p", 1, p_pos));
+        let evs = decode_frame("polymarket-us", "ws/private", "p", 1, p_pos).expect("p pos");
+        assert!(matches!(
+            evs.as_slice(),
+            [Event::PositionAttested { qty, .. }] if *qty == q("5.50")
+        ));
+        let p_halt = br#"{"marketData":{"marketSlug":"slug-1","bids":[],"offers":[],"state":"MARKET_STATE_HALTED"}}"#;
+        assert!(!frame_is_rolling_market_data("polymarket-us", "ws/markets", "p", 1, p_halt));
+        let evs = decode_frame("polymarket-us", "ws/markets", "p", 1, p_halt).expect("p halt");
+        assert_eq!(evs.len(), 2);
+
+        // Coinbase: cfm_positions, cfm_margin_window HTTP 403, ws/advanced market_trades, ws/user
+        let cb_pos = br#"{"positions":[{"product_id":"BIP-20DEC30-CDE","side":"SHORT","number_of_contracts":"2","avg_entry_price":"95000","unrealized_pnl":"-12.50"}]}"#;
+        let evs = decode_frame("coinbase", "rest/cfm_positions", "cb", 0, cb_pos).expect("cb pos");
+        assert!(matches!(
+            evs.as_slice(),
+            [Event::PositionAttested { account, qty, realized_pnl: None,
+                unrealized_pnl: Some(pnl), .. }]
+                if account == "cb:fcm" && *qty == q("-2") && *pnl == q("-12.50")
+        ));
+        let cb_403 = br#"{"error":"PERMISSION_DENIED","code":7,"message":"unspecified margin profile"}"#;
+        assert_eq!(
+            decode_frame("coinbase", "rest/cfm_margin_window", "cb", 0, cb_403)
+                .expect("cb 403")
+                .len(),
+            1
+        );
+        let cb_tr = br#"{"channel":"market_trades","sequence_num":7,"events":[{"type":"update","trades":[{"trade_id":"t1","product_id":"BIP-20DEC30-CDE","price":"95000","size":"1","side":"BUY"}]}]}"#;
+        assert!(frame_is_rolling_market_data("coinbase", "ws/advanced", "cb", 1, cb_tr));
+        let cb_ufcm = br#"{"channel":"futures_balance_summary","events":[{"fcm_balance_summary":{"total_usd_balance":"100.00","futures_buying_power":"80.00"}}]}"#;
+        let evs = decode_frame("coinbase", "ws/user", "cb", 1, cb_ufcm).expect("cb user fcm");
+        assert!(matches!(
+            evs.as_slice(),
+            [Event::BalanceAttested { account, .. }] if account == "cb:fcm"
+        ));
+
+        // IBKR: atomic multi-leg BAG ComboLegSpec protobuf round-trip
+        let bag_req = ibkr::Request::PlaceOrder {
+            order_id: 77,
+            contract: ibkr::ContractSpec {
+                symbol: Some("XSP".to_owned()),
+                sec_type: Some("BAG".to_owned()),
+                exchange: Some("SMART".to_owned()),
+                currency: Some("USD".to_owned()),
+                combo_legs: vec![
+                    ibkr::ComboLegSpec {
+                        con_id: 1001,
+                        ratio: 1,
+                        action: "BUY".to_owned(),
+                        exchange: "SMART".to_owned(),
+                        open_close: 0,
+                    },
+                    ibkr::ComboLegSpec {
+                        con_id: 1002,
+                        ratio: 1,
+                        action: "SELL".to_owned(),
+                        exchange: "SMART".to_owned(),
+                        open_close: 0,
+                    },
+                ],
+                ..ibkr::ContractSpec::default()
+            },
+            action: ibkr::OrderAction::Buy,
+            order_type: "LMT".to_owned(),
+            total_quantity_decimal: "1".to_owned(),
+            limit_price_decimal: Some("0.5".to_owned()),
+            tif: "DAY".to_owned(),
+            account: None,
+            order_ref: Some("bag-test".to_owned()),
+            what_if: true,
+        };
+        let wire_bytes = bag_req.to_v228_payload().expect("encode bag");
+        let decoded_req = ibkr::decode_sent_v228(&wire_bytes).expect("decode bag");
+        assert_eq!(decoded_req, bag_req);
     }
 }

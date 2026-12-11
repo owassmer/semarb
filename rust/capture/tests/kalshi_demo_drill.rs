@@ -1094,13 +1094,14 @@ fn live_kalshi_demo_order_drill() {
     }
 
     // 2. Start OUR OWN real Rust custodian (`capture::run`) pointing at `external-api.demo.kalshi.co`!
+    let mut host_overrides = BTreeMap::new();
+    host_overrides.insert("kalshi".to_owned(), host.to_owned());
     let cfg = CaptureConfig {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: Arc::clone(&creds),
-        kalshi_rest_host: host.to_owned(),
-        kalshi_ws_hosts: Vec::new(),
-        host_overrides: BTreeMap::new(),
+        host_overrides,
+        server_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,

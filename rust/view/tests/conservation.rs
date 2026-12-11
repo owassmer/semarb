@@ -675,3 +675,59 @@ fn completion_identities_are_scoped_to_origin_account_and_asset() {
     assert_eq!(completion.first_received_cut, 1);
     assert!(matches!(original.check_inception_cash(), Verdict::Established { .. }));
 }
+
+#[test]
+fn keeper_snapshots_share_the_native_conservation_attestation() {
+    let mut view = admitted_account();
+    let listing = Agreement::of(Scoped::of(b"control", b"native-position"));
+    view.apply(2, stamp(), &Event::PositionAttested {
+        origin: "control".to_owned(), account: "account".to_owned(), asset: Some(usd()),
+        listing: listing.clone(), qty: q("5"), cost_basis: Some(q("2.50")),
+        realized_pnl: Some(q("0.25")), unrealized_pnl: Some(q("-0.50")),
+    });
+    assert!(matches!(view.check_account_conservation("control", "account"),
+        Verdict::Rejected { reason: RejectReason::IncompleteHistory }),
+        "a new keeper snapshot cannot live outside the conservation inventory");
+    assert!(matches!(view.check_funded("control", "account", &usd(), &q("1")),
+        Funded::Invalid { reason: FundingInvalid::ConservationRefused }));
+    let snapshots = view.positions();
+    assert_eq!(snapshots.len(), 1);
+    let recorded = snapshots.values().next().expect("keeper snapshot");
+    assert!(recorded.qty == q("5"));
+    assert!(recorded.asset == Some(usd()));
+    assert!(recorded.cost_basis == Some(q("2.50")));
+    assert!(recorded.realized_pnl == Some(q("0.25")));
+    assert!(recorded.unrealized_pnl == Some(q("-0.50")));
+    assert_eq!(recorded.cut, 2);
+
+    // A native quantity without a currency replaces that same attestation, without inventing
+    // a currency or retaining stale valuation metadata from the earlier snapshot.
+    position_fact(&mut view, 3, PositionFact::Attestation {
+        listing: listing.clone(), quantity: Q::zero(),
+    });
+    let snapshots = view.positions();
+    assert_eq!(snapshots.len(), 1);
+    let recorded = snapshots.values().next().expect("native snapshot");
+    assert!(recorded.qty.is_zero());
+    assert!(recorded.asset.is_none());
+    assert!(recorded.cost_basis.is_none());
+    assert!(recorded.realized_pnl.is_none());
+    assert!(recorded.unrealized_pnl.is_none());
+    assert_eq!(recorded.cut, 3);
+    position_fact(&mut view, 4, PositionFact::Inventory {
+        attestations: vec![(listing.clone(), 3)],
+    });
+    position_fact(&mut view, 4, PositionFact::InceptionCoverage {
+        inventory_cut: 4,
+        required: vec![CoverageRequirement { stream: 2, through: 20 }],
+        observed: vec![HistoryCoverage { stream: 2, from_inception: true, through: 20 }],
+    });
+    assert!(matches!(view.check_account_conservation("control", "account"), Verdict::Established { .. }));
+
+    view.apply(5, stamp(), &Event::PositionAttested {
+        origin: "control".to_owned(), account: "account".to_owned(), asset: None,
+        listing, qty: q("1"), cost_basis: None, realized_pnl: None, unrealized_pnl: None,
+    });
+    assert!(matches!(view.check_account_conservation("control", "account"),
+        Verdict::Rejected { reason: RejectReason::IncompleteHistory }));
+}

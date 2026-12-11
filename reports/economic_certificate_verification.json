@@ -9,7 +9,7 @@
     "static_growth": "Exact rational logarithm, lifted-real-credal lower LP and adverse-mixture tangent upper LP for the declared finite affine cash/cost model. Actual check_growth acceptance is connected to its mathematical bounds.",
     "policy_growth": "Actual check_policy_certificate acceptance yields cash-derived moments, prefix funding, identity consistency, common information policy, persistent laws, occupancy/Bellman bounds and finite-horizon bias-corrected expected-log-gain per expected-time bounds for the declared finite model.",
     "shared_liquidity": "Nineteen source-level theorems for shared resource capacity, cash and funding preservation, explicit feasible representatives, objective bounds, and distinct-resource/lot-size counterexamples. No Rust book-fold or source-identity refinement is claimed.",
-    "acceptance": "B2, C1, C2 and F1 remain open. No acceptance checkbox was completed. No live order, transfer, deployment or merge occurred."
+    "acceptance": "B2, C1, C2 and F1 remain open. No acceptance checkbox was completed. No live order, transfer, deployment or merge to main occurred."
   },
   "toolchain": {
     "lean": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
@@ -408,9 +408,10 @@
     "Compile the complete governing world and economic protocol into certificate inputs; source-byte retention alone does not establish interpretation.",
     "Drive desk decisions through the new static or policy certificate with actual fees, queues, latency, recovery times and calibrated coupled laws.",
     "Refine the canonical evidence/state fold, source selection and reserve interface, including shared-liquidity identity.",
-    "Meet the required microsecond latency and pass full private real-tape, live/replay and custody drills."
+    "Meet the required microsecond latency and pass full private real-tape, live/replay and custody drills.",
+    "Preserve native shared-book execution alternatives and observation identity; eliminate the d334821 lost-BUY-NO, late-licensing stale-book and source-halt invalidation defects."
   ],
-  "review": "reports/economic_certificate_review.md contains the unedited original independent review and the final independent repair re-review.",
+  "review": "reports/economic_certificate_review.md preserves the original independent review and final repair re-review, then appends the independent d334821 SharedBookMirror review. The final review is a read-only code/source examination; integration test execution is recorded separately.",
   "source_sha256": {
     "lean/Exact/Funs.lean": {
       "sha256": "f7954ca58b642b7e3e69fbb642abb4363c43a3eb7fd8f651ae5de426e051f64b",
@@ -688,5 +689,238 @@
       "sha256": "efc4f729e6a4e9ce15749e0750fe1f9a2575b66a3ecdb2bf34781de0ecc6f60c",
       "bytes": 4344
     }
+  },
+  "verified_component_commit": "a351726ff8aad071fb05d8c2eb7ccf7cf57f2e4d",
+  "source_sha256_scope": "The source_sha256 manifest and original verification results below describe verified_component_commit a351726, based on 5ffedcd. Subsequent integration results and changed-file hashes are recorded separately in upstream_integration.",
+  "upstream_integration": {
+    "head": "a351726ff8aad071fb05d8c2eb7ccf7cf57f2e4d",
+    "merge_head": "d3348211d568b93ebb6a796ca09ecc01f0348c00",
+    "resolved_sources": {
+      "rust/codec/src/ibkr.rs": {
+        "staged_blob": "35801c3b3048946ba7df42b18449ccc596a3c0e8",
+        "sha256": "c456bc98374a3e8b951b2d01f82cdaf2fd685d92ce3059e4850fa5547c5e7aeb"
+      },
+      "rust/codec/src/pmus.rs": {
+        "staged_blob": "81d12e427f508388b66ee8b65893fd67eeb28b92",
+        "sha256": "0b79af9d4a1a3efd56172a61ef249ebcb99f89880a8a963f6c6af1af2e2cf4b4"
+      },
+      "rust/view/src/lib.rs": {
+        "staged_blob": "ebbaff704fc365dec65d22cfb05953a46fd967db",
+        "sha256": "9fc070dc14da51e1ebcead1130b53d8a4ef62cace4b131427f61a25b2c4c4a7f"
+      },
+      "rust/view/src/state.rs": {
+        "staged_blob": "cf0f0e4e7692ee51756436cba9df512714d1d277",
+        "sha256": "39e87bd11a9de9e11d3254dfedd48f2ab184656e8fafcbe210b17f90cb0bcaf6"
+      },
+      "rust/codec/src/coinbase.rs": {
+        "staged_blob": "9a2a792ae543d585234fde03338acf73b606165a",
+        "sha256": "eb390e88f0c1f5f737df2d17f18f1d1deb55d3e86c738dcb7d4f2e8c74d6cb32"
+      },
+      "rust/codec/src/kalshi.rs": {
+        "staged_blob": "2dd9aea4e41496d7077746cdab38a5a37c30a88b",
+        "sha256": "d59dac0f253207ff04eac822ded82af6011552c85d6e25343b9ae15d6bea3f12"
+      },
+      "rust/codec/src/lib.rs": {
+        "staged_blob": "0640482c252200b43137733f91315880c3cf3d06",
+        "sha256": "12f6d6f1ddc7c4a35c8d7e650e315bce943db96703c00091433d5c65889d281c"
+      },
+      "rust/latent/src/encode.rs": {
+        "staged_blob": "7d5360f1ca1e320318ed6a91e24f75dc48802a36",
+        "sha256": "1621d2ecc7da8797752ca10f710822a582803dbf844550bb3a48f14c2fbf09d0"
+      },
+      "rust/latent/src/subject.rs": {
+        "staged_blob": "5f43971dec0534777f49c4f6668a15f7cd722a87",
+        "sha256": "69a0831b3177a7fcd23b3bf99f3374e39f494108fe02c81c018c722b73b5a519"
+      },
+      "rust/view/src/event.rs": {
+        "staged_blob": "a79e4650750c798a99132e0fbe5b24417f4a866a",
+        "sha256": "2fd0f1bd0ce286941e1beeba29ae8c911ae81e1e466f6da991945ab96577dc76"
+      },
+      "rust/view/tests/conservation.rs": {
+        "staged_blob": "0ba0002df3e6f86455b150bd0429207853652460",
+        "sha256": "4d1458c528593714ed0df7b41da869563ef27d3f4519722e26d06cd7eff0d7c2"
+      }
+    },
+    "checks": {
+      "move1-3a-view-codec-tests.log": {
+        "command": "cargo test -p view -p codec --lib --tests",
+        "exit_code": 0,
+        "passed_tests": 37,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-view-codec-tests.log",
+        "sha256": "40a008c75fcadc4f382281ed401a6ae69e7888f9bc2cc1ff5121c3a946d7399c"
+      },
+      "move1-3a-ibkr-session-replay.log": {
+        "command": "cargo test -p intake --test accounts ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end -- --exact",
+        "exit_code": 0,
+        "passed_tests": 1,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-ibkr-session-replay.log",
+        "sha256": "9a4168857f9e3131cf30f789a23f0ea443568582b15d2f17899fe96f073306ca"
+      },
+      "move1-3a-workspace-clippy.log": {
+        "command": "cargo clippy --workspace --all-targets -- -D warnings",
+        "exit_code": 0,
+        "passed_tests": null,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-workspace-clippy.log",
+        "sha256": "46e7a68f0be3e893f4e09f93276b49f9ce0a8d6aceb71e9056e672f48c601185"
+      },
+      "move1-3a-position-privacy.log": {
+        "command": "cargo test -p latent --lib subject::tests::private_position_snapshots_have_no_predictive_subject -- --exact",
+        "exit_code": 0,
+        "passed_tests": 1,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-position-privacy.log",
+        "sha256": "ccf7fb7a626f10a0fa251b8d11ed0749f2df22daff87e0d4ac9712f9729e8b87"
+      }
+    },
+    "cargo_cwd": "/workspace/scratch/2de98fa9bf81/semarb-latest-review/rust",
+    "environment": {
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_BUILD_JOBS": "1",
+      "PATH_prefix": "/home/agent/.cargo/bin"
+    },
+    "kernel_paths_changed": [],
+    "unmerged_paths": [],
+    "status": "focused_integration_verification_passed",
+    "recorded_at_utc": "2026-12-11T01:22:35Z",
+    "exact_and_lean_identical_to_component": true,
+    "original_component_manifest_verified_against_commit": true,
+    "focused_tests_passed": 39,
+    "shared_book_mirror_changed": false,
+    "changes": [
+      "Integrate the generic SessionDecoder and declarative acquisition changes from d334821.",
+      "Store keeper position snapshots in the same native position attestation used by conservation; derive snapshot queries from that record.",
+      "Preserve absent IBKR valuation currency and distinguish Coinbase unrealized from realized PnL.",
+      "Keep private position snapshots out of predictive subjects and retain one PMUS position decoder."
+    ],
+    "open_upstream_book_findings": [
+      "A NO ask projected to a YES bid loses its permitted BUY NO route under actual buy-only terms.",
+      "Late mirror licensing or applicability tags leave an earlier raw book active after a later canonical snapshot.",
+      "A source-listing halt does not retire the book whose stored identity was replaced by a canonical mirror."
+    ],
+    "acceptance_lock": {
+      "exit_code": 0,
+      "tests_passed": 4,
+      "runner": "Direct invocation of the four existing test_roadmap_lock functions; standard-library temporary directory supplies tmp_path.",
+      "log_sha256": "b2f239834621de3d3726b704db5ea9f3123d42497883b902a73defc07cf9b802",
+      "acceptance_sha256": "a3932704b80f8aea29489330c02bdc8258cd793c1a313236f1fb796c66ae6251"
+    },
+    "source_sha256": {
+      "rows/sources/coinbase.json": {
+        "sha256": "747a49370fdbf7f6359d9e313347efcd75e314bd2222fef0801898f83f143f44",
+        "bytes": 18765
+      },
+      "rows/sources/ibkr.json": {
+        "sha256": "df851dc677405b8932d7e4b12c8e973f4cc9aea256862d6f063547d97e505744",
+        "bytes": 19667
+      },
+      "rows/sources/kalshi.json": {
+        "sha256": "b442702034c0c2c855d10f23f4449293c57a50b6321b6303cacfa0cd6e6603c4",
+        "bytes": 26799
+      },
+      "rows/sources/polymarket-us.json": {
+        "sha256": "37123395070bceaeebc00bf15e07acea0587cfd89e9babcbe47f6882a109e9f0",
+        "bytes": 18008
+      },
+      "rust/capture/src/feeds.rs": {
+        "sha256": "2a4bb51a8c89644e562c882e21e6d7b3b8f1a5d6bc922baf55b5bacfc9e95ac2",
+        "bytes": 82011
+      },
+      "rust/capture/src/governor.rs": {
+        "sha256": "2a8fcebf8a809f71e56fd7a589fbe82daf3c5c5308301e36b26d449568ca611b",
+        "bytes": 23016
+      },
+      "rust/capture/src/lib.rs": {
+        "sha256": "411e02cd21daa6554d640e58fffa2d515f3fcbbb09fe632c9b710d1d30ed0892",
+        "bytes": 25473
+      },
+      "rust/capture/src/main.rs": {
+        "sha256": "a8854584eacb8607455d71c72bd0d071210bb8764599ea3ae36d9a5c5a67f669",
+        "bytes": 6834
+      },
+      "rust/capture/tests/ibkr_paper_probe.rs": {
+        "sha256": "accbd1504a991f3e67b2eedca0e5c12f68b5cf894502d9c706a85ce6eb3d40f2",
+        "bytes": 41339
+      },
+      "rust/capture/tests/kalshi_demo_drill.rs": {
+        "sha256": "b8258d2a2536e4462489ad291fa7a9b8dd9e244b57c8be046ebd7e48abed9315",
+        "bytes": 63168
+      },
+      "rust/capture/tests/run.rs": {
+        "sha256": "9472b4fb061a00a27a9806cf75b7c471d3823070db3d57da58653d343eb3514d",
+        "bytes": 56545
+      },
+      "rust/codec/src/coinbase.rs": {
+        "sha256": "eb390e88f0c1f5f737df2d17f18f1d1deb55d3e86c738dcb7d4f2e8c74d6cb32",
+        "bytes": 43164
+      },
+      "rust/codec/src/ibkr.rs": {
+        "sha256": "c456bc98374a3e8b951b2d01f82cdaf2fd685d92ce3059e4850fa5547c5e7aeb",
+        "bytes": 147242
+      },
+      "rust/codec/src/kalshi.rs": {
+        "sha256": "d59dac0f253207ff04eac822ded82af6011552c85d6e25343b9ae15d6bea3f12",
+        "bytes": 98136
+      },
+      "rust/codec/src/lib.rs": {
+        "sha256": "12f6d6f1ddc7c4a35c8d7e650e315bce943db96703c00091433d5c65889d281c",
+        "bytes": 25683
+      },
+      "rust/codec/src/order_wire.rs": {
+        "sha256": "f12412087a35fab30c9d92a7eebc91263a6141d05bcc66d9cd521acc69cf5c96",
+        "bytes": 35392
+      },
+      "rust/codec/src/pmus.rs": {
+        "sha256": "0b79af9d4a1a3efd56172a61ef249ebcb99f89880a8a963f6c6af1af2e2cf4b4",
+        "bytes": 47255
+      },
+      "rust/codec/src/terms.rs": {
+        "sha256": "d7487127cc2037f20792e34acd6d61ad9d754a24b2ba8f618af6231d152c1561",
+        "bytes": 70932
+      },
+      "rust/desk/tests/term_sensitivity.rs": {
+        "sha256": "a25633bd117eae60d61596daff139e7104b850c4cb9dab6a9e75878fe1a2312f",
+        "bytes": 81045
+      },
+      "rust/intake/src/fold.rs": {
+        "sha256": "34fc06cac18171424d6f1ce3ff2ff30054c82247d2656952eeafeb8ab61fe629",
+        "bytes": 16901
+      },
+      "rust/intake/tests/accounts.rs": {
+        "sha256": "bd004c060ab2816a1a75236adf395f951761a534f8ff0a91d7f465f1f99c2684",
+        "bytes": 63974
+      },
+      "rust/latent/src/encode.rs": {
+        "sha256": "1621d2ecc7da8797752ca10f710822a582803dbf844550bb3a48f14c2fbf09d0",
+        "bytes": 22791
+      },
+      "rust/latent/src/read.rs": {
+        "sha256": "97015bd481a13fd62cc22bab58f6415a929a67f9260a9406dd140d8ee3247201",
+        "bytes": 31995
+      },
+      "rust/latent/src/subject.rs": {
+        "sha256": "69a0831b3177a7fcd23b3bf99f3374e39f494108fe02c81c018c722b73b5a519",
+        "bytes": 7443
+      },
+      "rust/view/src/event.rs": {
+        "sha256": "2fd0f1bd0ce286941e1beeba29ae8c911ae81e1e466f6da991945ab96577dc76",
+        "bytes": 16609
+      },
+      "rust/view/src/lib.rs": {
+        "sha256": "9fc070dc14da51e1ebcead1130b53d8a4ef62cace4b131427f61a25b2c4c4a7f",
+        "bytes": 1810
+      },
+      "rust/view/src/state.rs": {
+        "sha256": "39e87bd11a9de9e11d3254dfedd48f2ab184656e8fafcbe210b17f90cb0bcaf6",
+        "bytes": 207476
+      },
+      "rust/view/src/terms.rs": {
+        "sha256": "0aa8b5dfec4223d74d40c68d38bea8f1088f25de17275dc050f9ea1094125509",
+        "bytes": 30738
+      },
+      "rust/view/tests/conservation.rs": {
+        "sha256": "4d1458c528593714ed0df7b41da869563ef27d3f4519722e26d06cd7eff0d7c2",
+        "bytes": 26764
+      }
+    },
+    "review_sha256": "ea4745ceb45c0e385172cf1a3a1511bcdd77b168e30f873175edc3490e7486fe"
   }
 }

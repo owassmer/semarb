@@ -163,3 +163,124 @@ I inspected the current Rust event, state and test changes; traced funding and r
 These constructed controls establish neither full venue history nor production admission on recorded accounts. No real venue history or production policy was newly admitted during this re-review.
 
 The original findings about production inception evidence, governing-source compilation, desk policy selection and refinement of the account-state fold remain outside this closure. The concrete duplicate, identity and replay defects are repaired; those broader connections still require their own evidence.
+
+---
+
+# 2026-12-11 UTC — SharedBookMirror review of d3348211d568b93ebb6a796ca09ecc01f0348c00
+
+`SharedBookMirror` has a sound source basis for inverse pricing, but the implementation crosses from sharing a book display into deleting an execution route. I found one definite loss of an allowed trade and two concrete stale-capacity paths in the fold. These are code-level counterexamples, not merely absent refinement proofs.
+
+Reviewed `origin/main` at `d3348211d568b93ebb6a796ca09ecc01f0348c00`, using `git show`; no edits, builds, live actions or network requests.
+
+## 1. High: an allowed BUY NO disappears because its canonical representation is treated as SELL YES
+
+The actual configured ForecastEx case triggers this.
+
+In [state.rs](../rust/view/src/state.rs), `View::apply(Event::BookSnapshot)` calls `shared_book_mirror`, replaces the NO listing with the canonical YES listing, and assigns:
+
+```rust
+eff_bids = mirror_levels(asks, &full_payout);
+eff_asks = mirror_levels(bids, &full_payout);
+```
+
+It then stores only that canonical key. The NO execution identity is absent from the resulting `Book`; the additional metadata is only `mirror_derived: bool`.
+
+But `ibkr.forecastex_contract_spec` in [ibkr.json](../rows/sources/ibkr.json) sets `admits_sell: false`. In [decide.rs](../rust/desk/src/decide.rs), `convert_book` adds bid-side liquidity only inside:
+
+```rust
+if terms.admits_sell {
+    // add book.bids
+}
+```
+
+Take a valid NO ask of $0.60 for one contract. You can buy that NO contract for $0.60 plus its fee. The fold turns it into a YES bid of $0.40. The desk then discards the bid because selling YES is prohibited, and there is no NO book from which to recover the permitted purchase. If that was the only level, `convert_book` returns `None`.
+
+The source confirms that these are different execution routes. ForecastEx Rule 401(c)–(d), PDF page 30, describes participants *buying* YES and NO positions through paired bids and posting their respective purchase-price collateral. The source is the archived [ForecastEx rulebook](../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf).
+
+Changing `admits_sell` to `true` would be the wrong repair. Rule 604(d)–(e), page 53, requires collateral even for bids that offset an existing position and specifies subsequent netting settlement. A BUY NO cannot silently become a native SELL YES or an immediately available release of cash.
+
+The actionable distinction is:
+
+- A canonical YES *ask* can provide a native BUY YES alternative.
+- A canonical YES *bid* can provide a native BUY NO alternative at \(1-\text{bid}\), but that alternative must retain the NO contract identity, permission, fee and funding path.
+
+One display is possible. One native order direction is not.
+
+This fails `SectionExecution.selected_routes` and preservation of feasible alternatives. It also lacks the execution cash-vector correspondence required to invoke `representatives_preserve_cash`.
+
+## 2. High: a late mirror declaration or listing tag leaves a stale raw book active
+
+Normalization happens only when a new book event is folded. The old keys are never reconciled when the applicable mapping changes.
+
+The exact event trace is:
+
+1. An `X_NO` snapshot arrives before its `SharedBookMirror` term is loaded, or before `exchange=FORECASTX` is known on the listing. `shared_book_mirror` returns `None`, so the snapshot is stored under `X_NO`.
+2. `VenueTermDeclared` adds the mirror rule, or `ListingDeclared` supplies the matching exchange tag.
+3. Another `X_NO` snapshot arrives. It now maps to `X_YES`.
+4. The old `X_NO` entry remains in `socket_books`, `full_books` or `top_quotes`.
+
+The relevant branches in `View::apply` are `ListingDeclared`, `AgreementTerms`, `VenueTermDeclared` and `BookSnapshot`. The declaration branches update their own maps; none migrates, invalidates or recomputes affected books. `books()` and `top_quotes()` return the retained maps directly.
+
+A particularly concrete stale-liquidity example uses an initial NO ask of $0.60 for one contract. After licensing becomes available, a subsequent empty NO snapshot correctly means that capacity is gone. The fold writes an empty canonical YES image but leaves the old raw NO ask active. The desk can still see the old, permitted BUY NO.
+
+This also leaves two representations of the same declared resource in the view. With the current buy-only ForecastEx terms, opposite bid and ask sides are not automatically double-counted by the desk, because its sell gate discards bids. The immediate demonstrated harm is *stale executable NO liquidity*. A broader consumer that treats the two stored books as independent can additionally double-count the shared resource.
+
+The repair needs a coherent response when terms or their applicability change. Preserve the raw observation identity and derive its current resource mapping, or atomically reconcile every affected stored representation when activating or changing the rule. Merely transforming future events does not establish `one_resource_one_capacity`.
+
+## 3. Medium: a halt on the source listing does not retire its projected book
+
+The fold also loses the identity needed for invalidation.
+
+After an `X_NO` snapshot has become an `X_YES` book, a `LifecycleSignal::Halted`, `Closed` or `Finalized` for `X_NO` removes only entries whose stored listing key equals `X_NO`. The canonical `X_YES` entry survives.
+
+The exact condition is visible in `View::apply(Event::LifecycleSignal)`:
+
+```rust
+let key = scoped_key(target.id());
+// ...
+.retain(|(o, lk, _), _| !(o == origin && lk == &key));
+```
+
+The corresponding full-book and top-quote filters use the same target-key comparison. Since projection overwrote the stored listing identity, the derived book is no longer found by this source-side retirement.
+
+This is a concrete trace through the generic event API; I did not observe a live ForecastEx halt. It nevertheless violates the API’s stated lifecycle semantics whenever that event sequence is supplied. A mirrored quote whose only observation came from a halted source remains represented as executable capacity.
+
+Retaining the originating listing, source stream and relevant mapping would allow retirement to remove its derived observations while preserving independently valid observations from other sources.
+
+## What the sources actually license
+
+The new rule is not based on payoff complementarity alone. That is a meaningful improvement.
+
+Rule 401(a) identifies YES and NO contracts of the same Forecast Market. Rule 401(c)–(d) explicitly establishes paired bid matching at a combined price of $1. Rule 401(f)’s trading-unit provision and Rule 604(b)’s one-pair offset support a one-for-one contract quantity transformation for a correctly identified pair.
+
+The following boundaries still matter:
+
+| LiquidityRepresentation hypothesis | What this implementation establishes |
+|---|---|
+| Positive unit conversion | `mirror_levels` and `mirror_updates` leave quantities unchanged, so the implemented conversion is exactly one. The current whole-contract source supports that choice for correctly paired ForecastEx contracts. |
+| Shared resource identity | The configuration asserts identity using origin, applicability tags and suffix replacement. The inverse-matching rule supports the economic relationship, but the code does not verify the target contract exists or is the other contract of the same Forecast Market. |
+| Single shared capacity | A canonical map key suppresses duplicate displays in the ordinary already-licensed snapshot case. It does not aggregate action uses, and the late-licensing trace leaves unreconciled aliases. |
+| Local cash-vector law | Not established by \(p\mapsto1-p\). Native order direction, purchase collateral, fees and later offset settlement remain separate facts. |
+| Executable representative section | Fails in the actual buy-only configuration: the surviving bid representation would require the desk’s prohibited SELL route. A generated canonical name is also not itself evidence of an available executable quotation. |
+| Quantity granularity | Current ForecastEx terms declare whole contracts and the transformation leaves quantities unchanged. This part is compatible with the theorem’s grid condition for the current pair, but it does not supply the missing route. |
+| Observation and lifecycle correspondence | Source listing identity is overwritten, producing the stale-key and halt-invalidation cases above. Shared execution capacity does not mean two observations have interchangeable histories. |
+
+The archived rulebook does not describe the synchronization or completeness of IBKR’s separately received YES and NO depth subscriptions. That does not invalidate inverse pricing, but it means “same economic resource” cannot be used as an unstated guarantee that any two book images are identical at a given receipt cut.
+
+## The citation needs a narrow correction too
+
+`ibkr.forecastex_shared_book_mirror` cites from “(d) Inverse Pricing.” through the sentence giving the $0.01–$0.99 bid range. It stops before the sentences that establish the combined-$1 pairing and collateral obligations.
+
+The full archived paragraph supplies the stronger matching evidence. Expanding the recorded passage would repair the citation; it would not repair the lost BUY NO route.
+
+`rust/codec/src/terms.rs::parse_rule` validates nonempty suffixes and positive `full_payout`. `decode_venue_terms` validates citation fields and digest syntax, then emits `VenueTermDeclared`. `load_venue_terms_file` reads the JSON, not the cited document. These are declaration checks, not checks that the economic transformation follows from the passage. The independently inspected archive bytes do match their recorded digest.
+
+## Focused repair controls
+
+The runtime repair should demonstrate these three outcomes:
+
+1. With the actual ForecastEx `admits_sell=false` term, a NO ask remains an executable BUY NO alternative with the original contract and purchase-cost semantics.
+2. A snapshot received before mirror licensing cannot remain as ghost liquidity after a later licensed snapshot removes its capacity.
+3. Retiring a source listing removes the book derived from that source, while preserving any independently supported replacement.
+
+Those controls exercise the missing economic properties directly. Preserving both native BUY alternatives and identifying their resource uses separately is consistent with the new Lean result; declaring a mirror rule and deleting a book is not sufficient to invoke it.

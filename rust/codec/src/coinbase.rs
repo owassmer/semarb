@@ -12,7 +12,7 @@ use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::{Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind};
 
 use crate::num::{asset, parse_q_value, parse_rfc3339, usd_asset};
 use crate::DecodeError;
@@ -28,21 +28,25 @@ fn source() -> Source {
 }
 
 fn quote_currency_of(channel: &str, product_id: &str) -> Result<String, DecodeError> {
-    let (_, quote) = product_id.rsplit_once('-').ok_or_else(|| {
+    let (_, suffix) = product_id.rsplit_once('-').ok_or_else(|| {
         DecodeError::new(
             ORIGIN,
             channel,
             format!("product_id {product_id:?} lacks quote currency suffix"),
         )
     })?;
-    if quote.is_empty() {
+    if suffix.is_empty() {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
             format!("empty quote currency in {product_id:?}"),
         ));
     }
-    Ok(quote.to_owned())
+    // US CFTC Coinbase Derivatives contracts carry `-CDE` suffix and settle in USD.
+    if suffix == "CDE" {
+        return Ok("USD".to_owned());
+    }
+    Ok(suffix.to_owned())
 }
 
 pub fn decode(
@@ -57,10 +61,14 @@ pub fn decode(
         "rest/accounts" => decode_accounts(channel, account, &val),
         "rest/products" | "rest/product" => decode_products(channel, &val),
         "rest/fills" => decode_fills(channel, account, &val),
+        "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
         "rest/transactions" => decode_transactions(channel, account, &val),
         "rest/transaction_summary" => decode_transaction_summary(channel, account, &val),
         "rest/fcm_balance" | "rest/balance_summary" => decode_fcm_balance(channel, account, &val),
+        "rest/cfm_positions" => decode_cfm_positions(channel, account, &val),
+        "rest/cfm_margin_window" => decode_cfm_margin_window(channel, account, &val),
         "ws/market" | "ws/advanced" => decode_ws_market(channel, stream_id, &val),
+        "ws/user" => decode_ws_user(channel, account, &val),
         other => Err(DecodeError::new(
             ORIGIN,
             other,
@@ -347,6 +355,240 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
     Ok(events)
 }
 
+fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let mut list: Vec<&Value> = Vec::new();
+    if let Some(arr) = val.get("orders").and_then(Value::as_array) {
+        for o in arr {
+            list.push(o);
+        }
+    } else if let Some(single) = val.get("order") {
+        list.push(single);
+    } else {
+        return Err(DecodeError::new(ORIGIN, channel, "missing orders/order"));
+    }
+    let mut events = Vec::new();
+    for o in list {
+        if let Some(ev) = parse_order_object(channel, account, o)? {
+            events.push(ev);
+        }
+    }
+    Ok(events)
+}
+
+fn parse_order_object(
+    channel: &str,
+    account: &str,
+    o: &Value,
+) -> Result<Option<Event>, DecodeError> {
+    let order_id = o
+        .get("order_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing order_id"))?;
+    let product_id = o
+        .get("product_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing product_id"))?;
+    let quote_code = quote_currency_of(channel, product_id)?;
+    let side = match o
+        .get("side")
+        .or_else(|| o.get("order_side"))
+        .and_then(Value::as_str)
+    {
+        Some("BUY") => Side::Buy,
+        Some("SELL") => Side::Sell,
+        other => {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                format!("unexpected Coinbase order side {other:?}"),
+            ))
+        }
+    };
+    let status = match o.get("status").and_then(Value::as_str) {
+        Some(s) => s.to_owned(),
+        None => "UNKNOWN".to_owned(),
+    };
+    let terminal = matches!(
+        status.as_str(),
+        "FILLED" | "CANCELLED" | "EXPIRED" | "FAILED" | "CANCEL_QUEUED"
+    );
+    let client_order_id = match o.get("client_order_id").and_then(Value::as_str) {
+        Some(s) => s.to_owned(),
+        None => String::new(),
+    };
+    let filled = match o
+        .get("filled_size")
+        .or_else(|| o.get("cumulative_quantity"))
+        .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+    {
+        Some(v) => Some(parse_q_value(ORIGIN, channel, "filled_size", v)?),
+        None => None,
+    };
+    let mut limit = Q::zero();
+    let mut qty = Q::zero();
+    if let Some(lp) = o
+        .get("limit_price")
+        .or_else(|| o.get("avg_price"))
+        .or_else(|| o.get("average_filled_price"))
+        .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+    {
+        limit = parse_q_value(ORIGIN, channel, "limit_price", lp)?;
+    }
+    if let Some(cfg) = o.get("order_configuration").and_then(Value::as_object) {
+        for inner in cfg.values() {
+            if let Some(v) = inner
+                .get("limit_price")
+                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+            {
+                limit = parse_q_value(ORIGIN, channel, "order_configuration.limit_price", v)?;
+            }
+            if let Some(v) = inner
+                .get("base_size")
+                .or_else(|| inner.get("quote_size"))
+                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+            {
+                qty = parse_q_value(ORIGIN, channel, "order_configuration.size", v)?;
+            }
+        }
+    }
+    if qty.is_zero() {
+        if let Some(v) = o
+            .get("leaves_quantity")
+            .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+        {
+            let leaves = parse_q_value(ORIGIN, channel, "leaves_quantity", v)?;
+            qty = match &filled {
+                Some(f) => f.add(&leaves),
+                None => leaves,
+            };
+        } else if let Some(f) = &filled {
+            qty = f.clone();
+        }
+    }
+    Ok(Some(Event::OrderState {
+        origin: ORIGIN.to_owned(),
+        account: account.to_owned(),
+        asset: asset(&quote_code),
+        listing: listing(product_id),
+        order_id: order_id.to_owned(),
+        client_order_id,
+        side,
+        limit,
+        qty,
+        filled,
+        terminal,
+        status,
+    }))
+}
+
+fn decode_cfm_positions(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let Some(positions) = val.get("positions").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "cfm/positions missing positions array",
+        ));
+    };
+    let mut events = Vec::new();
+    for pos in positions {
+        let pid = pos
+            .get("product_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "cfm position missing product_id"))?;
+        let raw_cnt = match pos.get("number_of_contracts").filter(|v| !v.is_null()) {
+            Some(v) => parse_q_value(ORIGIN, channel, "number_of_contracts", v)?,
+            None => Q::zero(),
+        };
+        let qty = match pos.get("side").and_then(Value::as_str) {
+            Some("SHORT") => raw_cnt.neg(),
+            _ => raw_cnt,
+        };
+        let cost_basis = match pos
+            .get("avg_entry_price")
+            .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+        {
+            Some(v) => Some(parse_q_value(ORIGIN, channel, "avg_entry_price", v)?),
+            None => None,
+        };
+        let unrealized_pnl = match pos
+            .get("unrealized_pnl")
+            .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+        {
+            Some(v) => Some(parse_q_value(ORIGIN, channel, "unrealized_pnl", v)?),
+            None => None,
+        };
+        events.push(Event::PositionAttested {
+            origin: ORIGIN.to_owned(),
+            account: format!("{account}:fcm"),
+            asset: Some(usd_asset()),
+            listing: listing(pid),
+            qty,
+            cost_basis,
+            realized_pnl: None,
+            unrealized_pnl,
+        });
+    }
+    Ok(events)
+}
+
+fn decode_cfm_margin_window(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let mut params = Vec::new();
+    if let Some(mw) = val.get("margin_window").filter(|v| v.is_object()) {
+        if let Some(mt) = mw.get("margin_window_type").and_then(Value::as_str) {
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"margin_window_type")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(
+                        b"coinbase margin_window_type",
+                        mt.as_bytes(),
+                    )),
+                },
+            });
+        }
+        return Ok(vec![Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(
+                b"coinbase fcm",
+                format!("{account}:fcm").as_bytes(),
+            )),
+            params,
+        }]);
+    }
+    // Published HTTP 403 error schema (`{"error":"PERMISSION_DENIED","code":7,"message":...}` or
+    // `{"error":"..."}`) returned when the account has no intraday futures margin profile.
+    if let Some(err_str) = val
+        .get("error")
+        .or_else(|| val.get("message"))
+        .and_then(Value::as_str)
+    {
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"fcm_margin_profile_error")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"coinbase error", err_str.as_bytes())),
+            },
+        });
+        return Ok(vec![Event::AgreementTerms {
+            agreement: Agreement::of(Scoped::of(
+                b"coinbase fcm",
+                format!("{account}:fcm").as_bytes(),
+            )),
+            params,
+        }]);
+    }
+    Err(DecodeError::new(
+        ORIGIN,
+        channel,
+        "cfm/margin_window missing margin_window or error object",
+    ))
+}
+
 fn decode_transaction_summary(
     channel: &str,
     account: &str,
@@ -631,10 +873,235 @@ fn decode_ws_market(
             }
             Ok(events)
         }
+        "market_trades" => {
+            let ev_list = val
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "market_trades missing events"))?;
+            for ev in ev_list {
+                let trades = ev
+                    .get("trades")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "market_trades missing trades")
+                    })?;
+                for tr in trades {
+                    let pid = tr
+                        .get("product_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(ORIGIN, channel, "market_trade missing product_id")
+                        })?;
+                    let price = parse_q_value(
+                        ORIGIN,
+                        channel,
+                        "trade.price",
+                        tr.get("price").ok_or_else(|| {
+                            DecodeError::new(ORIGIN, channel, "market_trade missing price")
+                        })?,
+                    )?;
+                    let qty = parse_q_value(
+                        ORIGIN,
+                        channel,
+                        "trade.size",
+                        tr.get("size").ok_or_else(|| {
+                            DecodeError::new(ORIGIN, channel, "market_trade missing size")
+                        })?,
+                    )?;
+                    let trade_id = match tr.get("trade_id").and_then(Value::as_str) {
+                        Some(s) => s.to_owned(),
+                        None => String::new(),
+                    };
+                    let side = match tr.get("side").and_then(Value::as_str) {
+                        Some("BUY") => Some(Side::Buy),
+                        Some("SELL") => Some(Side::Sell),
+                        _ => None,
+                    };
+                    events.push(Event::TradePrint {
+                        origin: ORIGIN.to_owned(),
+                        listing: listing(pid),
+                        side,
+                        price,
+                        qty,
+                        trade_id,
+                    });
+                }
+            }
+            Ok(events)
+        }
+        "status" => {
+            let ev_list = val
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "status missing events"))?;
+            for ev in ev_list {
+                if let Some(prods) = ev.get("products").and_then(Value::as_array) {
+                    for p in prods {
+                        let Some(pid) = p.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let mut st = "online";
+                        if let Some(s) = p.get("status").and_then(Value::as_str) {
+                            st = s;
+                        }
+                        let kind = match st {
+                            "online" => LifecycleKind::Activated,
+                            "delisted" | "internal" => LifecycleKind::Closed,
+                            _ => LifecycleKind::Halted,
+                        };
+                        events.push(Event::LifecycleSignal {
+                            origin: ORIGIN.to_owned(),
+                            target: listing(pid),
+                            kind,
+                            detail: st.to_owned(),
+                            effective_at: None,
+                        });
+                    }
+                }
+            }
+            Ok(events)
+        }
+        "error" => Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("Coinbase WS error frame: {val}"),
+        )),
         other => Err(DecodeError::new(
             ORIGIN,
             channel,
             format!("unhandled Coinbase WS channel {other:?}"),
+        )),
+    }
+}
+
+fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    if val.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("Coinbase user WS error: {val}"),
+        ));
+    }
+    let ws_channel = val
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "user WS message missing channel"))?;
+    let mut events = Vec::new();
+    match ws_channel {
+        "subscriptions" | "heartbeats" => Ok(events),
+        "user" => {
+            let ev_list = val
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "user channel missing events"))?;
+            for ev in ev_list {
+                if let Some(orders) = ev.get("orders").and_then(Value::as_array) {
+                    for o in orders {
+                        if let Some(oe) = parse_order_object(channel, account, o)? {
+                            events.push(oe);
+                        }
+                    }
+                }
+                if let Some(pos_obj) = ev.get("positions").filter(|v| v.is_object()) {
+                    if let Some(exp) = pos_obj
+                        .get("expiring_futures_positions")
+                        .and_then(Value::as_array)
+                    {
+                        for p in exp {
+                            let Some(pid) = p.get("product_id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let raw_cnt = match p
+                                .get("number_of_contracts")
+                                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+                            {
+                                Some(v) => parse_q_value(ORIGIN, channel, "number_of_contracts", v)?,
+                                None => Q::zero(),
+                            };
+                            let qty = match p.get("side").and_then(Value::as_str) {
+                                Some("SHORT") => raw_cnt.neg(),
+                                _ => raw_cnt,
+                            };
+                            let cost_basis = match p
+                                .get("entry_vwap")
+                                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+                            {
+                                Some(v) => Some(parse_q_value(ORIGIN, channel, "entry_vwap", v)?),
+                                None => None,
+                            };
+                            let unrealized_pnl = match p
+                                .get("unrealized_pnl")
+                                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+                            {
+                                Some(v) => Some(parse_q_value(ORIGIN, channel, "unrealized_pnl", v)?),
+                                None => None,
+                            };
+                            events.push(Event::PositionAttested {
+                                origin: ORIGIN.to_owned(),
+                                account: format!("{account}:fcm"),
+                                asset: Some(usd_asset()),
+                                listing: listing(pid),
+                                qty,
+                                cost_basis,
+                                realized_pnl: None,
+                                unrealized_pnl,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(events)
+        }
+        "futures_balance_summary" => {
+            let ev_list = val
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "futures_balance_summary missing events",
+                    )
+                })?;
+            for ev in ev_list {
+                let Some(fcm) = ev
+                    .get("fcm_balance_summary")
+                    .filter(|v| v.is_object())
+                else {
+                    continue;
+                };
+                let total_cash = match fcm
+                    .get("total_usd_balance")
+                    .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+                {
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "total_usd_balance", v)?),
+                    None => None,
+                };
+                let available = match fcm
+                    .get("futures_buying_power")
+                    .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+                {
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "futures_buying_power", v)?),
+                    None => None,
+                };
+                if total_cash.is_some() || available.is_some() {
+                    events.push(Event::BalanceAttested {
+                        origin: ORIGIN.to_owned(),
+                        account: format!("{account}:fcm"),
+                        asset: usd_asset(),
+                        total_cash,
+                        available,
+                        hold: None,
+                        net_liquidation: None,
+                    });
+                }
+            }
+            Ok(events)
+        }
+        other => Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("unhandled Coinbase user WS channel {other:?}"),
         )),
     }
 }

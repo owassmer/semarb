@@ -6,7 +6,7 @@ This document holds the full intended mechanism of SemArb and both sides of wher
 
 ---
 
-## Economic certificate contribution on `5ffedcd` — 10 December 2026
+## Economic certificate contribution `a351726`, integrated with `d334821` — 10 December 2026
 
 The contribution branch connects three executable admission paths to the actual Aeneas
 extraction: causal posting and account conservation with continuation reserves; exact
@@ -36,6 +36,15 @@ source-identified shared capacity, complete cash vectors, funding prefixes and e
 quantity restrictions must be preserved before quote representations can be removed.
 Complementary payoffs alone do not identify shared orders. No acceptance outcome is marked
 complete by these component results.
+
+The branch integrates `d334821`'s generic session and acquisition changes with one native
+position ledger, optional valuation currency, separate realized/unrealized PnL and private
+position isolation. The extracted kernel and Lean sources remain identical to `a351726`.
+The independent review identified three open defects in the upstream `SharedBookMirror`:
+loss of an allowed BUY NO route under buy-only terms, stale raw liquidity after late mirror
+licensing, and failure to retire a projected book on a source-listing halt. That behavior
+is preserved in this integration and remains a B1/C1/F1 blocker. The review records the
+exact event traces and the native-route/shared-capacity distinction required for repair.
 
 ---
 

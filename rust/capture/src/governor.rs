@@ -61,33 +61,15 @@ pub struct OriginQuota {
 }
 
 impl OriginQuota {
-    pub fn default_for_origin(origin: &str) -> Self {
-        match origin {
-            "kalshi" => Self {
-                permits_per_sec: 15,
-                burst: 20,
-                cancel_reserve: 6,
-            },
-            "polymarket-us" => Self {
-                permits_per_sec: 15,
-                burst: 20,
-                cancel_reserve: 6,
-            },
-            "coinbase" => Self {
-                permits_per_sec: 10,
-                burst: 15,
-                cancel_reserve: 4,
-            },
-            "issuer" => Self {
-                permits_per_sec: 8,
-                burst: 12,
-                cancel_reserve: 2,
-            },
-            _ => Self {
-                permits_per_sec: 10,
-                burst: 12,
-                cancel_reserve: 3,
-            },
+    /// Venue-agnostic conservative baseline used ONLY when an origin has no declared
+    /// `VenueTermRule::RateQuota` (e.g., ad-hoc external governing-document hosts); every
+    /// connected venue loads its published quota declaratively from `rows/sources/<venue>.json`
+    /// and updates it dynamically from live venue rate-limit endpoints and headers.
+    pub fn conservative_unconfigured() -> Self {
+        Self {
+            permits_per_sec: 8,
+            burst: 12,
+            cancel_reserve: 2,
         }
     }
 }
@@ -263,6 +245,55 @@ impl RateGovernor {
         self.cvar.notify_all();
     }
 
+    /// Load declarative `VenueTermRule::RateQuota` rules from decoded venue term events (typically
+    /// loaded from `rows/sources/*.json` at startup), returning how many origins were configured.
+    pub fn configure_from_term_events(&self, events: &[view::Event]) -> usize {
+        let mut configured = 0usize;
+        for ev in events {
+            if let view::Event::VenueTermDeclared(rec) = ev {
+                if let view::VenueTermRule::RateQuota(spec) = &rec.rule {
+                    self.configure_origin(
+                        &rec.origin,
+                        OriginQuota {
+                            permits_per_sec: spec.permits_per_sec,
+                            burst: spec.burst,
+                            cancel_reserve: spec.cancel_reserve,
+                        },
+                    );
+                    configured += 1;
+                }
+            }
+        }
+        configured
+    }
+
+    /// Dynamically adjust an origin's sustained refill rate from a live venue limit endpoint
+    /// (e.g., Kalshi `GET /trade-api/v2/account/limits`) while preserving emergency cancel reserve.
+    pub fn update_live_permits_per_sec(&self, origin: &str, permits_per_sec: u32) {
+        if permits_per_sec == 0 {
+            return;
+        }
+        let mut map = self.state.lock().expect("governor mutex");
+        let now = Instant::now();
+        let bucket = map
+            .entry(origin.to_owned())
+            .or_insert_with(|| Bucket::new(OriginQuota::conservative_unconfigured(), now));
+        bucket.quota.permits_per_sec = permits_per_sec;
+        if bucket.quota.burst < permits_per_sec {
+            bucket.quota.burst = permits_per_sec;
+        }
+        if bucket.quota.cancel_reserve >= bucket.quota.burst {
+            bucket.quota.cancel_reserve = bucket.quota.burst - 1;
+        }
+        self.cvar.notify_all();
+    }
+
+    /// Read the active configured quota for `origin`, if registered.
+    pub fn origin_quota(&self, origin: &str) -> Option<OriginQuota> {
+        let map = self.state.lock().expect("governor mutex");
+        map.get(origin).map(|b| b.quota)
+    }
+
     /// Acquire one request permit on `origin` at `priority`, respecting strict priority
     /// preemption, emergency cancel reserve, `Retry-After` cooldowns, `StopSignal`, and optional
     /// monotonic `deadline`.
@@ -278,7 +309,7 @@ impl RateGovernor {
         let mut map = self.state.lock().expect("governor mutex");
         let bucket = map
             .entry(origin.to_owned())
-            .or_insert_with(|| Bucket::new(OriginQuota::default_for_origin(origin), started));
+            .or_insert_with(|| Bucket::new(OriginQuota::conservative_unconfigured(), started));
         bucket.waiters_by_priority[p_idx] += 1;
 
         let result = loop {
@@ -389,7 +420,7 @@ impl RateGovernor {
         let mut map = self.state.lock().expect("governor mutex");
         let bucket = map
             .entry(origin.to_owned())
-            .or_insert_with(|| Bucket::new(OriginQuota::default_for_origin(origin), now));
+            .or_insert_with(|| Bucket::new(OriginQuota::conservative_unconfigured(), now));
 
         if status == 429 {
             bucket.metrics.rate_limit_429s += 1;
@@ -582,5 +613,27 @@ mod tests {
         stop.trigger("test_stop");
         gov.wake_all();
         assert_eq!(h.join().expect("join"), Err(AcquireError::Stopped));
+    }
+
+    #[test]
+    fn loads_declarative_rate_quotas_for_all_four_venues_from_sources_json() {
+        let dir = codec::terms::locate_sources_dir().expect("rows/sources dir exists");
+        let events = codec::terms::load_venue_terms_dir(&dir).expect("decode venue terms");
+        let gov = RateGovernor::new();
+        let count = gov.configure_from_term_events(&events);
+        assert_eq!(count, 4, "all 4 venues must declare a provenance-cited rate_quota");
+        assert_eq!(gov.origin_quota("kalshi").map(|q| q.permits_per_sec), Some(20));
+        assert_eq!(
+            gov.origin_quota("polymarket-us").map(|q| q.permits_per_sec),
+            Some(25)
+        );
+        assert_eq!(gov.origin_quota("coinbase").map(|q| q.permits_per_sec), Some(15));
+        assert_eq!(gov.origin_quota("ibkr").map(|q| q.permits_per_sec), Some(40));
+
+        // Live venue limit update overrides sustained rate cleanly while keeping emergency headroom.
+        gov.update_live_permits_per_sec("kalshi", 35);
+        let kq = gov.origin_quota("kalshi").expect("kalshi quota");
+        assert_eq!(kq.permits_per_sec, 35);
+        assert!(kq.burst >= 35 && kq.cancel_reserve < kq.burst);
     }
 }

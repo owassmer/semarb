@@ -507,6 +507,18 @@ pub(crate) fn event(
             b.q(qty);
             b.finish()
         }
+        Event::RfqSignal {
+            side, qty, price, ..
+        } => {
+            let mut b = Builder::new(Kind::TradePrint, subject, since_ns);
+            match side {
+                Some(s) => b.extend(&side_bits(*s)),
+                None => b.extend(&[0.0, 0.0]),
+            }
+            b.opt_q(price.as_ref());
+            b.opt_q(qty.as_ref());
+            b.finish()
+        }
         Event::Determination {
             value,
             unit,
@@ -594,7 +606,8 @@ pub(crate) fn event(
             b.opt_instant(effective_at.as_ref(), &wall);
             b.finish()
         }
-        Event::AccountEvidence { .. } | Event::PositionEvidence { .. } => {
+        Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
+        | Event::PositionAttested { .. } => {
             // Authoritative accounting evidence stays in the exact account fold and has no
             // predictive subject (Subject::of_event returns an empty set for this variant).
             let b = Builder::new(Kind::AccountEvidence, subject, since_ns);

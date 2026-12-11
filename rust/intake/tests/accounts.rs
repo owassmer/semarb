@@ -148,6 +148,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
 
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
@@ -374,6 +375,7 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
 
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
@@ -1304,6 +1306,327 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&arch);
+}
+
+#[test]
+fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserves_replay() {
+    // Proves two properties simultaneously:
+    // 1. WITH provenance-cited `SharedBookMirrorRule` (ForecastEx Rule 401(d) in rows/sources/ibkr.json),
+    //    mirrored `*_NO` depth projects onto canonical `*_YES` (`bid@0.40 -> ask@0.60`) and
+    //    deduplicates against primary `*_YES` depth with ZERO double-counting across live & replay.
+    // 2. WITHOUT `SharedBookMirrorRule` (negative control: complementary claims with A+B=1 but
+    //    independent CLOBs), BOTH `*_YES` and `*_NO` remain strictly separate books!
+    let yes_contract = codec::ibkr::ContractSpec {
+        con_id: Some(901),
+        symbol: Some("CFBTC".to_owned()),
+        sec_type: Some("OPT".to_owned()),
+        exchange: Some("FORECASTX".to_owned()),
+        currency: Some("USD".to_owned()),
+        local_symbol: Some("CFBTC_12102616_46000_YES".to_owned()),
+        ..codec::ibkr::ContractSpec::default()
+    };
+    let no_contract = codec::ibkr::ContractSpec {
+        con_id: Some(902),
+        symbol: Some("CFBTC".to_owned()),
+        sec_type: Some("OPT".to_owned()),
+        exchange: Some("FORECASTX".to_owned()),
+        currency: Some("USD".to_owned()),
+        local_symbol: Some("CFBTC_12102616_46000_NO".to_owned()),
+        ..codec::ibkr::ContractSpec::default()
+    };
+    let req_yes = codec::ibkr::Request::ReqMktDepth {
+        req_id: 501,
+        contract: yes_contract.clone(),
+        num_rows: 5,
+        is_smart_depth: false,
+    }
+    .to_v228_payload()
+    .expect("req yes");
+    let req_no = codec::ibkr::Request::ReqMktDepth {
+        req_id: 502,
+        contract: no_contract.clone(),
+        num_rows: 5,
+        is_smart_depth: false,
+    }
+    .to_v228_payload()
+    .expect("req no");
+
+    // Helper to build a TWS v228 MarketDepth frame (`MSG_MARKET_DEPTH = 212`,
+    // `MarketDepthData { position=1, operation=2, side=3, price=4(f64), size=5(str) }` on field 2).
+    fn encode_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = u8::try_from(v & 0x7f).expect("7 bits");
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn make_depth_frame(req_id: i32, pos: i32, side: i32, price: f64, size: &str) -> Vec<u8> {
+        let mut inner = Vec::new();
+        // field 1: position (varint)
+        encode_varint(&mut inner, 1 << 3);
+        encode_varint(&mut inner, u64::try_from(pos).expect("pos >= 0"));
+        // field 2: operation = 0 (Insert)
+        encode_varint(&mut inner, 2 << 3);
+        encode_varint(&mut inner, 0);
+        // field 3: side (0=Ask, 1=Bid)
+        encode_varint(&mut inner, 3 << 3);
+        encode_varint(&mut inner, u64::try_from(side).expect("side >= 0"));
+        // field 4: price (fixed64)
+        encode_varint(&mut inner, (4 << 3) | 1);
+        inner.extend_from_slice(&price.to_bits().to_le_bytes());
+        // field 5: size (bytes)
+        encode_varint(&mut inner, (5 << 3) | 2);
+        encode_varint(&mut inner, u64::try_from(size.len()).expect("len"));
+        inner.extend_from_slice(size.as_bytes());
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&codec::ibkr::MSG_MARKET_DEPTH.to_be_bytes());
+        // MarketDepth.reqId = field 1 (varint)
+        encode_varint(&mut frame, 1 << 3);
+        encode_varint(&mut frame, u64::try_from(req_id).expect("req_id >= 0"));
+        // MarketDepth.marketDepthData = field 2 (bytes)
+        encode_varint(&mut frame, (2 << 3) | 2);
+        encode_varint(&mut frame, u64::try_from(inner.len()).expect("len"));
+        frame.extend_from_slice(&inner);
+        frame
+    }
+
+    // Build ContractData-equivalent listing declarations + mirrored MarketDepth updates:
+    // NO bid @ $0.40 x 500 == YES ask @ $0.60 x 500!
+    let depth_no_bid = make_depth_frame(502, 0, 1, 0.40, "500");
+    let depth_yes_ask = make_depth_frame(501, 0, 0, 0.60, "500");
+    let depth_yes_bid = make_depth_frame(501, 0, 1, 0.58, "250");
+
+    let run_fold = |with_terms: bool| -> Fold {
+        let mut fold = Fold::new();
+        if with_terms {
+            fold.load_default_venue_terms().expect("load terms");
+        }
+        // Declare both listings with `exchange = FORECASTX` using the exact `b"ibkr"` / `b"exchange"`
+        // scoped names emitted by `codec::ibkr::contract_to_listing_event`.
+        let stamp = view::Stamp {
+            wall_ns: 1_796_880_000_000_000_000,
+            monotonic_ns: 1_000_000,
+        };
+        for ls in ["CFBTC_12102616_46000_YES", "CFBTC_12102616_46000_NO"] {
+            fold.view_mut().apply(
+                0,
+                stamp,
+                &view::Event::ListingDeclared {
+                    listing: exact::name::Agreement::of(exact::name::Scoped::of(
+                        b"ibkr",
+                        ls.as_bytes(),
+                    )),
+                    constituting_source: exact::name::Source::of(exact::name::Scoped::of(
+                        b"ibkr",
+                        b"tws/v228",
+                    )),
+                    params: vec![exact::schema::Param {
+                        quantity: exact::name::Quantity::of(exact::name::Scoped::of(
+                            b"term",
+                            b"exchange",
+                        )),
+                        value: exact::schema::ParamValue::Quantity {
+                            quantity: exact::name::Quantity::of(exact::name::Scoped::of(
+                                b"exchange",
+                                b"FORECASTX",
+                            )),
+                        },
+                    }],
+                    legs: Vec::new(),
+                },
+            );
+        }
+        let frames = [
+            (Direction::Out, req_no.clone()),
+            (Direction::Out, req_yes.clone()),
+            (Direction::In, depth_no_bid.clone()),
+            (Direction::In, depth_yes_ask.clone()),
+            (Direction::In, depth_yes_bid.clone()),
+            // Second mirror frame arriving AFTER primary YES book MUST NOT overwrite or duplicate!
+            (Direction::In, depth_no_bid.clone()),
+        ];
+        for (idx, (direction, payload)) in frames.into_iter().enumerate() {
+            let env = tape::record::Envelope {
+                seq: Seq(u64::try_from(idx + 1).expect("idx")),
+                stamp: tape::clock::Stamp {
+                    wall_ns: 1_796_880_000_000_000_000 + u64::try_from(idx).expect("idx"),
+                    monotonic_ns: 1_000_000 + u64::try_from(idx).expect("idx"),
+                },
+                record: Record::Frame {
+                    stream_id: 9,
+                    origin: "ibkr".to_owned(),
+                    channel: "tws/v228".to_owned(),
+                    account: String::new(),
+                    direction,
+                    kind: 228,
+                    payload,
+                },
+            };
+            let out = fold.take(&env);
+            assert!(out.decode_error.is_none(), "err: {:?}", out.decode_error);
+            if with_terms && idx == 2 {
+                // Before primary YES arrives, NO bid @ $0.40 x 500 projects to YES ask @ $0.60 x 500!
+                let yes_ag = exact::name::Agreement::of(exact::name::Scoped::of(
+                    b"ibkr",
+                    b"CFBTC_12102616_46000_YES",
+                ));
+                let mirrored = fold
+                    .view()
+                    .book("ibkr", &yes_ag)
+                    .expect("mirrored YES book before primary");
+                assert!(mirrored.mirror_derived, "expected mirror_derived = true");
+                assert_eq!(mirrored.asks.len(), 1);
+                assert!(mirrored.asks[0].qty == Q::from_u64(500));
+                let p06 = exact::decimal::read(b"0.6", exact::decimal::Exponents::None)
+                    .expect("0.6");
+                assert!(mirrored.asks[0].price == p06);
+            }
+        }
+        fold
+    };
+
+    // Case 1: WITH provenance-cited ForecastEx SharedBookMirror rule -> ONLY 1 canonical YES book!
+    let dedup_fold = run_fold(true);
+    assert_eq!(
+        dedup_fold.view().books().len(),
+        1,
+        "licensed SharedBookMirror must collapse YES+NO onto 1 canonical book"
+    );
+    let yes_ag = exact::name::Agreement::of(exact::name::Scoped::of(
+        b"ibkr",
+        b"CFBTC_12102616_46000_YES",
+    ));
+    let book = dedup_fold
+        .view()
+        .book("ibkr", &yes_ag)
+        .expect("canonical YES book");
+    assert!(!book.mirror_derived, "primary YES book supersedes mirror");
+    assert_eq!(book.bids.len(), 1);
+    assert_eq!(book.asks.len(), 1);
+    assert!(book.asks[0].qty == Q::from_u64(500));
+
+    // Case 2 (Negative control): WITHOUT SharedBookMirror rule -> 2 independent books preserved!
+    let indep_fold = run_fold(false);
+    assert_eq!(
+        indep_fold.view().books().len(),
+        2,
+        "without SharedBookMirror rule, complementary claims MUST keep independent books"
+    );
+
+    // Case 3: Disk TapeWriter -> TapeReader cold replay preserves identical deduplicated state!
+    let dir = std::env::temp_dir().join(format!(
+        "semarb-shared-book-mirror-replay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let writer =
+            tape::store::TapeWriter::open(&dir, tape::store::TapeConfig::unbounded())
+                .expect("open tape");
+        let ibkr_terms = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources/ibkr.json"),
+        )
+        .expect("read ibkr.json");
+        writer
+            .append(Record::Frame {
+                stream_id: 0,
+                origin: "ibkr".to_owned(),
+                channel: "venue/terms".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: ibkr_terms,
+            })
+            .expect("write ibkr terms");
+        let contract_yes = codec::ibkr::ContractSpec {
+            con_id: Some(700_001),
+            symbol: Some("CFBTC".to_owned()),
+            sec_type: Some("OPT".to_owned()),
+            exchange: Some("FORECASTX".to_owned()),
+            currency: Some("USD".to_owned()),
+            local_symbol: Some("CFBTC_12102616_46000_YES".to_owned()),
+            ..codec::ibkr::ContractSpec::default()
+        };
+        let contract_no = codec::ibkr::ContractSpec {
+            con_id: Some(700_002),
+            symbol: Some("CFBTC".to_owned()),
+            sec_type: Some("OPT".to_owned()),
+            exchange: Some("FORECASTX".to_owned()),
+            currency: Some("USD".to_owned()),
+            local_symbol: Some("CFBTC_12102616_46000_NO".to_owned()),
+            ..codec::ibkr::ContractSpec::default()
+        };
+        for (req_id, c) in [(401i32, &contract_yes), (402i32, &contract_no)] {
+            // `ContractDataRequest` (wire 209) and `ContractData` (wire 210) share identical
+            // proto fields `(1: reqId, 2: contract)`.
+            let mut payload = codec::ibkr::Request::ReqContractData {
+                req_id,
+                contract: c.clone(),
+            }
+            .to_v228_payload()
+            .expect("encode ContractDataRequest");
+            payload[0..4].copy_from_slice(&210i32.to_be_bytes());
+            writer
+                .append(Record::Frame {
+                    stream_id: 9,
+                    origin: "ibkr".to_owned(),
+                    channel: "tws/v228".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 228,
+                    payload,
+                })
+                .expect("write ContractData");
+        }
+        for (dir_f, payload) in [
+            (Direction::Out, req_no),
+            (Direction::Out, req_yes),
+            (Direction::In, depth_no_bid.clone()),
+            (Direction::In, depth_yes_ask),
+            (Direction::In, depth_yes_bid),
+            (Direction::In, depth_no_bid),
+        ] {
+            writer
+                .append(Record::Frame {
+                    stream_id: 9,
+                    origin: "ibkr".to_owned(),
+                    channel: "tws/v228".to_owned(),
+                    account: String::new(),
+                    direction: dir_f,
+                    kind: 228,
+                    payload,
+                })
+                .expect("write frame");
+        }
+        writer.close("mirror_replay_done").expect("close tape");
+    }
+    let mut reader = tape::store::TapeReader::open(&dir).expect("reopen tape");
+    let mut replay_fold = Fold::new();
+    while let Some(env) = reader.read_next().expect("read env") {
+        let out = replay_fold.take(&env);
+        assert!(
+            out.decode_error.is_none(),
+            "replay decode_error: {:?}",
+            out.decode_error
+        );
+    }
+    assert_eq!(replay_fold.view().books().len(), 1);
+    let rbook = replay_fold
+        .view()
+        .book("ibkr", &yes_ag)
+        .expect("replayed canonical YES book");
+    assert!(!rbook.mirror_derived);
+    assert_eq!(rbook.bids.len(), 1);
+    assert_eq!(rbook.asks.len(), 1);
+    assert!(rbook.asks[0].qty == Q::from_u64(500));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

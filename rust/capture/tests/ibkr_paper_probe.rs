@@ -556,9 +556,8 @@ fn live_ibkr_paper_custodian_order_drill() {
         directory: dir.clone(),
         public_origins: Vec::new(),
         credentials: Arc::new(Credentials::new()),
-        kalshi_rest_host: String::new(),
-        kalshi_ws_hosts: Vec::new(),
         host_overrides,
+        server_overrides: BTreeMap::new(),
         tws: Some(TwsConfig {
             addr: "127.0.0.1:4002".to_owned(),
             versions: "v228..228 +PACEAPI".to_owned(),
@@ -717,6 +716,263 @@ fn live_ibkr_paper_custodian_order_drill() {
     );
     println!(
         "IBKR PAPER CUSTODIAN DRILL COMPLETE: account={paper_account} listing={listing_code} order_id={tws_oid} open_reserves=0 tape_decode_errors=0"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::Arc;
+    use std::thread;
+
+    use capture::{run, CaptureConfig, StopSignal, TwsConfig};
+    use tape::store::TapeReader;
+    use wire::credentials::Credentials;
+    use wire::tls::TrustStore;
+
+    let run_id = clock::now().wall_ns;
+    let dir = std::env::temp_dir().join(format!("semarb-ibkr-generic-readonly-{run_id}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    // Strictly read-only production `capture::run` (`word_path: None` -> zero orders possible!).
+    let mut server_overrides = BTreeMap::new();
+    server_overrides.insert("ibkr/tws-api".to_owned(), vec!["127.0.0.1:4002".to_owned()]);
+    let cfg = CaptureConfig {
+        directory: dir.clone(),
+        public_origins: vec!["ibkr".to_owned()],
+        credentials: Arc::new(Credentials::new()),
+        host_overrides: BTreeMap::new(),
+        server_overrides,
+        tws: Some(TwsConfig {
+            addr: "127.0.0.1:4002".to_owned(),
+            versions: "v228..228 +PACEAPI".to_owned(),
+            minimum: 228,
+            client_id: 23,
+        }),
+        stop_file: None,
+        disk_floor_bytes: 1_024,
+        retain_closed_segments: None,
+        archive_dir: None,
+        word_path: None,
+        trust: Arc::new(TrustStore::webpki_mozilla()),
+        enable_feeds: true,
+    };
+
+    let stop = StopSignal::new();
+    let stop_bg = stop.clone();
+    let runner = thread::spawn(move || run(cfg, stop_bg));
+    thread::sleep(Duration::from_secs(10));
+    stop.trigger("readonly_probe_done");
+    let reason = runner.join().expect("join").expect("clean capture exit");
+    assert_eq!(reason, "readonly_probe_done");
+
+    let replay_once = |print_diag: bool| -> (intake::Fold, usize, usize) {
+        let mut reader = TapeReader::open(&dir).expect("open recorded IBKR tape");
+        let mut fold = intake::Fold::new();
+        let mut total = 0usize;
+        let mut errs = 0usize;
+        let mut tws_errors = 0usize;
+        let mut whatifs = 0usize;
+        let mut mkt_depth_in = 0usize;
+        let mut tick_in = 0usize;
+        let mut non_expired_contracts = 0usize;
+        let mut max_expiry = String::new();
+        while let Some(env) = reader.read_next().expect("read envelope") {
+            total += 1;
+            if print_diag {
+                if let Record::Frame {
+                    direction: Direction::In,
+                    channel,
+                    payload,
+                    ..
+                } = &env.record
+                {
+                    if channel == "tws/v228" {
+                        if let Ok(msg) = codec::ibkr::decode_v228(payload) {
+                            match msg {
+                                TwsMessage::ErrorMessage {
+                                    id,
+                                    error_code,
+                                    error_msg,
+                                    ..
+                                } => {
+                                    tws_errors += 1;
+                                    if tws_errors <= 15 {
+                                        println!("  TWS_ERR id={id:?} code={error_code:?} msg={error_msg:?}");
+                                    }
+                                }
+                                TwsMessage::OpenOrder(oo) if oo.order.what_if => {
+                                    whatifs += 1;
+                                    println!(
+                                        "  WHATIF_OK: {:?} init={:?} comm={:?}",
+                                        oo.contract.listing_code(),
+                                        oo.order_state.init_margin_change,
+                                        oo.order_state.commission_and_fees
+                                    );
+                                }
+                                TwsMessage::MarketDepth { .. } => mkt_depth_in += 1,
+                                TwsMessage::TickPrice { .. } | TwsMessage::TickSize { .. } => {
+                                    tick_in += 1
+                                }
+                                TwsMessage::ContractData { contract, .. } => {
+                                    if let Some(exp) = contract.last_trade_date_or_contract_month {
+                                        if exp.as_str() >= "20261210" {
+                                            non_expired_contracts += 1;
+                                        }
+                                        if exp > max_expiry {
+                                            max_expiry = exp;
+                                        }
+                                    }
+                                }
+                                TwsMessage::ManagedAccounts { .. }
+                                | TwsMessage::NextValidId { .. }
+                                | TwsMessage::TickString { .. }
+                                | TwsMessage::TickGeneric { .. }
+                                | TwsMessage::TickSnapshotEnd { .. }
+                                | TwsMessage::MarketDataType { .. }
+                                | TwsMessage::OrderStatus { .. }
+                                | TwsMessage::OpenOrder(_)
+                                | TwsMessage::AccountValue { .. }
+                                | TwsMessage::PortfolioValue { .. }
+                                | TwsMessage::AccountUpdateTime { .. }
+                                | TwsMessage::AccountDataEnd { .. }
+                                | TwsMessage::ContractDataEnd { .. }
+                                | TwsMessage::ExecutionDetails(_)
+                                | TwsMessage::ExecutionDetailsEnd { .. }
+                                | TwsMessage::CommissionReport { .. }
+                                | TwsMessage::Position { .. }
+                                | TwsMessage::PositionEnd
+                                | TwsMessage::OpenOrdersEnd
+                                | TwsMessage::CompletedOrdersEnd
+                                | TwsMessage::AccountSummary { .. }
+                                | TwsMessage::AccountSummaryEnd { .. }
+                                | TwsMessage::SecDefOptParameter { .. }
+                                | TwsMessage::SecDefOptParameterEnd { .. }
+                                | TwsMessage::CurrentTime { .. }
+                                | TwsMessage::CurrentTimeInMillis { .. }
+                                | TwsMessage::ConfigResponse { .. }
+                                | TwsMessage::OtherDocumented { .. } => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let out = fold.take(&env);
+            if let Some(ref e) = out.decode_error {
+                eprintln!("DECODE ERROR seq={}: {e}", env.seq.0);
+                errs += 1;
+            }
+        }
+        if print_diag {
+            println!(
+                "  DIAG: tws_errors={tws_errors} whatifs={whatifs} mkt_depth_in={mkt_depth_in} \
+                 tick_in={tick_in} non_expired_contracts={non_expired_contracts} max_expiry={max_expiry:?}"
+            );
+        }
+        (fold, total, errs)
+    };
+
+    let (fold_a, total_a, errs_a) = replay_once(true);
+    let (fold_b, total_b, errs_b) = replay_once(false);
+    assert_eq!(errs_a, 0, "zero decode errors across live IBKR generic manifest capture");
+    assert_eq!(total_a, total_b);
+    assert_eq!(errs_b, 0);
+
+    let va = fold_a.view();
+    let vb = fold_b.view();
+    assert_eq!(va.listings().len(), vb.listings().len());
+    assert_eq!(va.books().len(), vb.books().len());
+    assert_eq!(va.top_quotes().len(), vb.top_quotes().len());
+    assert_eq!(va.accounts().len(), vb.accounts().len());
+    assert_eq!(va.positions().len(), vb.positions().len());
+
+    let fmt_mag = |m: &exact::num::Mag| -> String {
+        if m.is_zero() {
+            return "0".to_owned();
+        }
+        let ten = exact::num::PosMag::from_u64(10).expect("10");
+        let mut digits = Vec::new();
+        let mut cur = m.clone();
+        while !cur.is_zero() {
+            let dr = cur.div_rem(&ten);
+            let d = match dr.rem {
+                exact::num::Mag::Small { value } => u8::try_from(value).expect("digit"),
+                exact::num::Mag::Wide { .. } => unreachable!(),
+            };
+            digits.push(b'0' + d);
+            cur = dr.quot;
+        }
+        digits.reverse();
+        String::from_utf8(digits).expect("ascii")
+    };
+    let fmt_q = |opt: Option<&Q>| -> String {
+        match opt {
+            None => "none".to_owned(),
+            Some(Q::Zero) => "0".to_owned(),
+            Some(Q::Of { sign, size }) => {
+                let s = match sign {
+                    exact::num::Sign::Pos => "",
+                    exact::num::Sign::Neg => "-",
+                };
+                format!(
+                    "{s}{}/{}",
+                    fmt_mag(size.numer().as_mag()),
+                    fmt_mag(size.denom().as_mag())
+                )
+            }
+        }
+    };
+    let mut acct_summary = Vec::new();
+    for ((orig, acct, _asset), led) in va.accounts() {
+        acct_summary.push(format!(
+            "{orig}/{acct}: total={} avail={} net_liq={}",
+            fmt_q(led.attested_total_cash.as_ref()),
+            fmt_q(led.attested_available.as_ref()),
+            fmt_q(led.attested_net_liquidation.as_ref()),
+        ));
+    }
+    println!(
+        "LIVE IBKR GENERIC MANIFEST CAPTURE: envelopes={total_a} decode_errors={errs_a} \
+         accounts={} listings={} books={} top_quotes={} positions={} open_rfqs={} \
+         venue_terms={} clock_uncertainty_ns={:?}",
+        va.accounts().len(),
+        va.listings().len(),
+        va.books().len(),
+        va.top_quotes().len(),
+        va.positions().len(),
+        va.open_rfqs().len(),
+        va.venue_terms().len(),
+        va.clock_uncertainty_ns(),
+    );
+    for line in &acct_summary {
+        println!("  ACCOUNT: {line}");
+    }
+    for l in va.listings().iter().take(15) {
+        println!(
+            "  LISTING: {}::{} params={}",
+            String::from_utf8_lossy(l.agreement.id().registry()),
+            String::from_utf8_lossy(l.agreement.id().code()),
+            l.params.len()
+        );
+    }
+    for ((o, k), b) in va.books().iter().take(10) {
+        println!(
+            "  BOOK: {o}/{} mirror_derived={} bids={} asks={}",
+            String::from_utf8_lossy(&k.1),
+            b.mirror_derived,
+            b.bids.len(),
+            b.asks.len()
+        );
+    }
+    assert!(
+        total_a > 10 && !va.accounts().is_empty(),
+        "expected live IBKR envelopes and attested account summary (got total={total_a}, accounts={})",
+        va.accounts().len()
     );
 
     let _ = fs::remove_dir_all(&dir);
