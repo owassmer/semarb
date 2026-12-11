@@ -10,7 +10,7 @@ small crate through Charon and Aeneas into Lean, and prints the disk each part t
     toolchain.py help      print the options of Aeneas and Charon
 
 The pins, and where each comes from:
-- Aeneas: the nightly release below, the macOS arm64 build, which bundles Charon.
+- Aeneas: the pinned release's native platform build, which bundles Charon.
 - Charon: the commit in that Aeneas commit's `charon-pin`.
 - Rust: the channel in that Charon commit's `charon/rust-toolchain`. The release's own
   `rust-toolchain` is checked against it after extraction. Charon runs rustc through
@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -36,8 +37,21 @@ HOME = Path.home()
 RUST_CHANNEL = "nightly-2026-11-25"
 RUST_COMPONENTS = ["rustc-dev", "llvm-tools", "rust-src", "miri", "clippy", "rustfmt"]
 AENEAS_TAG = "nightly-2026.12.06-7d2dc39"
-AENEAS_ASSET = "aeneas-macos-aarch64.tar.gz"
-AENEAS_SHA256 = "46422ac0c5bb2d4c70ab97ec31adb7a60412ce94aaf8446f55d19a68db448612"
+AENEAS_RELEASES = {
+    ("Darwin", "arm64"): ("aeneas-macos-aarch64.tar.gz",
+        "46422ac0c5bb2d4c70ab97ec31adb7a60412ce94aaf8446f55d19a68db448612",
+        "aarch64-apple-darwin"),
+    ("Linux", "x86_64"): ("aeneas-linux-x86_64.tar.gz",
+        "c9f6cd72aa7c83dee711df34cea76002f34b03729bc60b7f74166725226c6225",
+        "x86_64-unknown-linux-gnu"),
+    ("Linux", "aarch64"): ("aeneas-linux-aarch64.tar.gz",
+        "94f7589797ac381915c5b4478320ae91948d393463c877cae4c2641a07fcdfec",
+        "aarch64-unknown-linux-gnu"),
+}
+HOST_PLATFORM = (platform.system(), platform.machine())
+if HOST_PLATFORM not in AENEAS_RELEASES:
+    raise SystemExit(f"The pinned Aeneas release has no supported asset for {HOST_PLATFORM}")
+AENEAS_ASSET, AENEAS_SHA256, HOST_TRIPLE = AENEAS_RELEASES[HOST_PLATFORM]
 CHARON_COMMIT = "e24d723784bbaf54f33165d3b50ef1fe056de168"
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 
@@ -115,7 +129,7 @@ def install_rust() -> None:
     where = Path(tempfile.mkdtemp(prefix="rustup-init-"))
     try:
         init = where / "rustup-init"
-        base = "https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init"
+        base = f"https://static.rust-lang.org/rustup/dist/{HOST_TRIPLE}/rustup-init"
         got = download(base, init)
         stated_file = where / "rustup-init.sha256"
         download(base + ".sha256", stated_file)
@@ -158,7 +172,7 @@ def install_lean() -> None:
         return
     release = fetch_json("https://api.github.com/repos/leanprover/elan/releases/latest")
     assert isinstance(release, dict)
-    name = "elan-aarch64-apple-darwin.tar.gz"
+    name = f"elan-{HOST_TRIPLE}.tar.gz"
     asset = next(a for a in release["assets"] if a["name"] == name)
     stated = str(asset.get("digest", "")).removeprefix("sha256:")
     where = Path(tempfile.mkdtemp(prefix="elan-download-"))

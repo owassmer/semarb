@@ -8,10 +8,13 @@
 //! desk reconcile TAPE
 //! desk rulebooks TAPE
 //! desk streams TAPE
-//! desk decide TAPE [--with-latent] [--max-scopes N]
+//! desk decide TAPE [--economic-output PATH] [--persist-economic]
+//! desk shadow TAPE --persist-economic
+//! desk verify-economic TAPE [--archive PATH]
 //! ```
 
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -27,7 +30,15 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|compact|bench-compact> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|bench-compact> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--archive PATH] [--blob-dir PATH]";
+
+fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    output.write_all(b"ECONOMIC ").map_err(|e| e.to_string())?;
+    desk::persistence::write_canonical_payload(decision, &mut output)?;
+    output.write_all(b"\n").map_err(|e| e.to_string())
+}
 
 fn format_mag(m: &Mag) -> String {
     if m.is_zero() {
@@ -83,9 +94,25 @@ fn run() -> Result<(), String> {
     let mut max_rolling: Option<u64> = None;
     let mut segments_arg: Option<usize> = None;
     let mut level_arg: i32 = tape::segment::ZSTD_LEVEL_COMPACT;
+    let mut economic_output: Option<String> = None;
+    let mut persist_economic = false;
+    let mut archive: Option<String> = None;
     let mut blob_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--persist-economic" => persist_economic = true,
+            "--archive" => {
+                archive = Some(
+                    args.next()
+                        .ok_or_else(|| "--archive requires a path".to_owned())?,
+                );
+            }
+            "--economic-output" => {
+                economic_output = Some(
+                    args.next()
+                        .ok_or_else(|| "--economic-output requires a path".to_owned())?,
+                );
+            }
             "--with-latent" => with_latent = true,
             "--max-scopes" => {
                 let raw = args
@@ -202,7 +229,28 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut desk = if cmd == "decide" && with_latent {
+    if cmd == "verify-economic" {
+        let report = desk::persistence::verify_tape_with_blob_dir(
+            tape_dir,
+            archive.as_deref().map(Path::new),
+            blob_dir.as_deref(),
+        )?;
+        println!("{}", report.to_json());
+        if report.decisions == 0 {
+            return Err("tape contains no economic decisions to verify".to_owned());
+        }
+        return Ok(());
+    }
+    if (cmd == "decide" || cmd == "shadow") && (max_rolling.is_some() || max_records.is_some()) {
+        return Err("economic decisions require the complete available tape prefix; record limits apply only to inspection".to_owned());
+    }
+    if archive.is_some() && (with_latent || max_rolling.is_some()) {
+        return Err("verified archive replay uses the complete exact view".to_owned());
+    }
+
+    let mut desk = if let Some(path) = archive.as_deref() {
+        Desk::open_view_only_with_archive(tape_dir, Path::new(path)).map_err(|e| e.to_string())?
+    } else if cmd == "decide" && with_latent {
         Desk::open(tape_dir, Latent::new(0)).map_err(|err| format!("open desk: {err}"))?
     } else if let Some(limit) = max_rolling {
         Desk::open_view_only_with_rolling_limit(tape_dir, limit)
@@ -263,9 +311,7 @@ fn run() -> Result<(), String> {
                     Some(s) => s.as_str(),
                     None => "",
                 };
-                println!(
-                    "  ERROR x{count} [{origin}:{channel}] {detail} | sample={sample:?}"
-                );
+                println!("  ERROR x{count} [{origin}:{channel}] {detail} | sample={sample:?}");
             }
         }
         "streams" => {
@@ -354,8 +400,7 @@ fn run() -> Result<(), String> {
         "rulebooks" => {
             desk.catch_up().map_err(|err| err.to_string())?;
             let blobs = desk.blob_store();
-            let corpus =
-                Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
+            let corpus = Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
             let compiled = Compiled::at(desk.view(), &corpus);
             println!(
                 "declarations={} shared_values={} supplied_documents={}",
@@ -366,9 +411,14 @@ fn run() -> Result<(), String> {
         }
         "decide" => {
             desk.catch_up().map_err(|err| err.to_string())?;
+            if desk.counts().decode_errors != 0 {
+                return Err(format!(
+                    "decision evidence contains {} decode errors",
+                    desk.counts().decode_errors
+                ));
+            }
             let blobs = desk.blob_store();
-            let corpus =
-                Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
+            let corpus = Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
             let config = DecideConfig {
                 max_scopes,
                 ..DecideConfig::default()
@@ -378,6 +428,26 @@ fn run() -> Result<(), String> {
                 _ => None,
             };
             let summary = decide_view(desk.view(), &corpus, latent_ctx, &config);
+            if let Some(decision) = &summary.economic {
+                if let Some(path) = &economic_output {
+                    let file = std::fs::File::create(path)
+                        .map_err(|e| format!("create economic decision: {e}"))?;
+                    let mut writer = std::io::BufWriter::new(file);
+                    decision.write_json(&mut writer)?;
+                    std::io::Write::flush(&mut writer)
+                        .map_err(|e| format!("write economic decision: {e}"))?;
+                }
+                print_economic(decision)?;
+                if persist_economic {
+                    let seq = desk::persistence::persist_live_with_blob_store(
+                        tape_dir,
+                        &desk.blob_store(),
+                        desk.view(),
+                        decision,
+                    )?;
+                    println!("economic_record_seq={}", seq.0);
+                }
+            }
             let unpriced: usize = summary.unpriced_by_reason.values().sum();
             println!(
                 "cut={} active_full_books={} scopes={} certified={} dead={} open_gaps={} refuted={} rejected={} unpriced={} ranked_moves={} elapsed_us={}",
@@ -416,6 +486,42 @@ fn run() -> Result<(), String> {
                     q_to_ratio_string(&mv.net_gain),
                     q_to_ratio_string(&mv.net_gain_per_sec)
                 );
+            }
+        }
+        "shadow" => {
+            let mut last_source_records = None;
+            loop {
+                desk.catch_up().map_err(|e| e.to_string())?;
+                if desk.counts().decode_errors != 0 {
+                    return Err(format!(
+                        "shadow evidence contains {} decode errors",
+                        desk.counts().decode_errors
+                    ));
+                }
+                let source_records = desk.counts().records - desk.counts().economic_decisions;
+                if source_records > 0 && last_source_records != Some(source_records) {
+                    let decision = desk::persistence::recompute(desk.view())?;
+                    if let Some(path) = &economic_output {
+                        let file = std::fs::File::create(path)
+                            .map_err(|e| format!("create economic decision: {e}"))?;
+                        let mut writer = std::io::BufWriter::new(file);
+                        decision.write_json(&mut writer)?;
+                        std::io::Write::flush(&mut writer)
+                            .map_err(|e| format!("write economic decision: {e}"))?;
+                    }
+                    print_economic(&decision)?;
+                    if persist_economic {
+                        let seq = desk::persistence::persist_live_with_blob_store(
+                            tape_dir,
+                            &desk.blob_store(),
+                            desk.view(),
+                            &decision,
+                        )?;
+                        println!("economic_record_seq={}", seq.0);
+                    }
+                    last_source_records = Some(source_records);
+                }
+                thread::sleep(Duration::from_millis(10));
             }
         }
         "follow" => loop {

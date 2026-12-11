@@ -136,7 +136,8 @@ impl WakeablePoll {
             match poll(&mut fds, Some(&ts)) {
                 Ok(_) => {
                     let wake_rev = fds[sockets.len()].revents();
-                    let woken = wake_rev.contains(PollFlags::IN) || wake_rev.contains(PollFlags::HUP);
+                    let woken =
+                        wake_rev.contains(PollFlags::IN) || wake_rev.contains(PollFlags::HUP);
                     if wake_rev.contains(PollFlags::IN) {
                         self.drain_wake();
                     }

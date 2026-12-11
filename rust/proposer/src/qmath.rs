@@ -38,6 +38,24 @@ pub fn witness_kind_name(kind: WitnessKind) -> &'static str {
         WitnessKind::LpUnboundedRayNegative => "LpUnboundedRayNegative",
         WitnessKind::LpUnboundedRayEquality => "LpUnboundedRayEquality",
         WitnessKind::LpUnboundedObjective => "LpUnboundedObjective",
+        WitnessKind::CashResidual => "CashResidual",
+        WitnessKind::PositionResidual => "PositionResidual",
+        WitnessKind::PostingTermMismatch => "PostingTermMismatch",
+        WitnessKind::ReserveTransition => "ReserveTransition",
+        WitnessKind::NonPositiveWealth => "NonPositiveWealth",
+        WitnessKind::InvalidProbabilityProjection => "InvalidProbabilityProjection",
+        WitnessKind::PolicyProbabilityNegative => "PolicyProbabilityNegative",
+        WitnessKind::PolicyProbabilityMass => "PolicyProbabilityMass",
+        WitnessKind::PolicyOccupancyNegative => "PolicyOccupancyNegative",
+        WitnessKind::PolicyStationarity => "PolicyStationarity",
+        WitnessKind::PolicyTimeNormalization => "PolicyTimeNormalization",
+        WitnessKind::PolicyActionWeight => "PolicyActionWeight",
+        WitnessKind::PolicyBellmanLower => "PolicyBellmanLower",
+        WitnessKind::PolicyBellmanUpper => "PolicyBellmanUpper",
+        WitnessKind::PolicyGrowthGap => "PolicyGrowthGap",
+        WitnessKind::PolicySuccessorAllocation => "PolicySuccessorAllocation",
+        WitnessKind::LiquidityRouteCapacity => "LiquidityRouteCapacity",
+        WitnessKind::LiquidityResourceCapacity => "LiquidityResourceCapacity",
     }
 }
 
@@ -46,6 +64,17 @@ pub fn witness_loc_string(loc: WitnessLoc) -> String {
         WitnessLoc::Index { index } => format!("#{index}"),
         WitnessLoc::Pair { primary, secondary } => format!("({primary}, {secondary})"),
         WitnessLoc::Pool { pool_id } => format!("pool:{pool_id}"),
+        WitnessLoc::Triple {
+            primary,
+            secondary,
+            tertiary,
+        } => format!("({primary}, {secondary}, {tertiary})"),
+        WitnessLoc::PolicyPath {
+            action,
+            outcome,
+            pool,
+            prefix,
+        } => format!("action:{action}, outcome:{outcome}, pool:{pool}, prefix:{prefix}"),
     }
 }
 
@@ -93,6 +122,30 @@ pub fn reject_reason_name(reason: RejectReason) -> &'static str {
         RejectReason::VoiExceedsGap => "VoiExceedsGap",
         RejectReason::VoiNotExceedingCost => "VoiNotExceedingCost",
         RejectReason::InvalidFeeSchedule => "InvalidFeeSchedule",
+        RejectReason::IncompleteHistory => "IncompleteHistory",
+        RejectReason::AccountConflict => "AccountConflict",
+        RejectReason::AttestationMissing => "AttestationMissing",
+        RejectReason::PostingTermMissing => "PostingTermMissing",
+        RejectReason::DuplicatePosting => "DuplicatePosting",
+        RejectReason::InvalidContinuation => "InvalidContinuation",
+        RejectReason::LogDomain => "LogDomain",
+        RejectReason::GrowthGapTooWide => "GrowthGapTooWide",
+        RejectReason::InvalidProjection => "InvalidProjection",
+        RejectReason::PolicyInformationMismatch => "PolicyInformationMismatch",
+        RejectReason::PolicyModelMismatch => "PolicyModelMismatch",
+        RejectReason::PolicyDurationNonPositive => "PolicyDurationNonPositive",
+        RejectReason::PolicyWealthNonPositive => "PolicyWealthNonPositive",
+        RejectReason::PolicyLawUncovered => "PolicyLawUncovered",
+        RejectReason::PolicyScalingUnestablished => "PolicyScalingUnestablished",
+        RejectReason::PolicyTermConflict => "PolicyTermConflict",
+        RejectReason::PolicyOccurrenceConflict => "PolicyOccurrenceConflict",
+        RejectReason::LiquidityIdentityMissing => "LiquidityIdentityMissing",
+        RejectReason::LiquidityIdentityConflict => "LiquidityIdentityConflict",
+        RejectReason::LiquidityObservationMismatch => "LiquidityObservationMismatch",
+        RejectReason::LiquidityUnitNonPositive => "LiquidityUnitNonPositive",
+        RejectReason::LiquidityCapacityNegative => "LiquidityCapacityNegative",
+        RejectReason::LiquidityUseUnresolved => "LiquidityUseUnresolved",
+        RejectReason::SparseCoordinateOrder => "SparseCoordinateOrder",
     }
 }
 
@@ -476,95 +529,20 @@ pub fn q_pow_u64(base: &Q, mut exp: u64) -> Q {
     acc
 }
 
-/// Exact rational bracket `(lo, hi)` for `ln(u)` via `t = (u - 1) / (u + 1)`:
-/// `ln(u) = 2 * sum_{j=0}^infty t^{2j+1} / (2j+1)`.
-/// Because `|t| < 1`, the tail satisfies
-/// `|ln(u) - S_K(t)| <= 2 * |t|^{2K+1} / ((2K+1) * (1 - t^2))`,
-/// proving `lo <= ln(u) <= hi` with zero floating-point arithmetic.
-fn ln_bracket_reduced(u: &PosQ, terms: u64) -> (Q, Q) {
-    let u_q = u.to_q();
-    if u_q == Q::one() {
-        return (Q::zero(), Q::zero());
-    }
-    // Since `u > 0`, `den = u + 1 > 1 > 0` and `1 - t^2 = 4u / (u + 1)^2 > 0` identically.
-    let num = u_q.sub(&Q::one());
-    let den_q = u_q.add(&Q::one());
-    let den_pos = match den_q {
-        Q::Of {
-            sign: Sign::Pos,
-            size,
-        } => size,
-        Q::Zero | Q::Of { sign: Sign::Neg, .. } => unreachable!("PosQ + 1 is strictly positive"),
-    };
-    let t = num.over(Sign::Pos, &den_pos);
-    let t_sq = t.mul(&t);
-    let mut pow = t.clone();
-    let mut sum = Q::zero();
-    let mut j: u64 = 0;
-    while j < terms {
-        let odd_u64 = 2 * j + 1;
-        let denom_odd = PosQ::whole(PosMag::after(&Mag::from_u64(odd_u64 - 1)));
-        sum = sum.add(&pow.over(Sign::Pos, &denom_odd));
-        pow = pow.mul(&t_sq);
-        j += 1;
-    }
-    let two = Q::from_u64(2);
-    let approx = two.mul(&sum);
-
-    // Exact geometric remainder bound `rem = 2 * |t|^{2*terms+1} / ((2*terms+1) * (1 - t^2))`.
-    let next_odd = PosQ::whole(PosMag::after(&Mag::from_u64(2 * terms)));
-    let one_minus_t_sq = Q::one().sub(&t_sq);
-    let rem_denom = next_odd.to_q().mul(&one_minus_t_sq);
-    let abs_pow = pow.abs();
-    let rd_pos = match rem_denom {
-        Q::Of {
-            sign: Sign::Pos,
-            size,
-        } => size,
-        Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
-            unreachable!("(2K+1)*(1 - t^2) is strictly positive for u > 0")
-        }
-    };
-    let rem = two.mul(&abs_pow).over(Sign::Pos, &rd_pos);
-    if t.is_negative() {
-        (approx.sub(&rem), approx)
-    } else {
-        (approx.clone(), approx.add(&rem))
-    }
-}
-
-/// **Zero-float provably sound exact rational bracket `(ln_lo, ln_hi)` for `ln(u)` (`u > 0`):**
-/// Scales `u = 2^e * m` with `m in [2/3, 4/3]` so `|t| <= 1/5`, then adds `e * bracket(ln 2)`
-/// to `bracket(ln m)`. Guarantees `ln_lo <= ln(u) <= ln_hi` for EVERY positive rational `u`!
+/// The pure kernel computes the interval used by proposal construction and verification.
+/// Series order controls work; the returned interval, including dyadic scale error, controls
+/// precision. One additional term preserves the proposer's existing accuracy controls when
+/// using the kernel's proved symmetric geometric remainder. The caller never substitutes an
+/// unverified floating-point logarithm.
 pub fn q_ln_bracket(u: &PosQ, terms: u64) -> (Q, Q) {
-    let k = if terms == 0 { 1 } else { terms };
-    let two_pos = PosQ::whole(pos_mag_two());
-    let three_pos = PosQ::whole(PosMag::after(&Mag::from_u64(2)));
-    let lo_band = Q::from_u64(2).over(Sign::Pos, &three_pos); // 2/3
-    let hi_band = Q::from_u64(4).over(Sign::Pos, &three_pos); // 4/3
-
-    let mut m = u.clone();
-    let mut exp_two: i64 = 0;
-    let half_pos = two_pos.reciprocal();
-    while q_gt(&m.to_q(), &hi_band) {
-        m = m.times(&half_pos);
-        exp_two += 1;
-    }
-    while q_lt(&m.to_q(), &lo_band) {
-        m = m.times(&two_pos);
-        exp_two -= 1;
-    }
-
-    let (m_lo, m_hi) = ln_bracket_reduced(&m, k);
-    if exp_two == 0 {
-        return (m_lo, m_hi);
-    }
-    let (ln2_lo, ln2_hi) = ln_bracket_reduced(&two_pos, k + 2);
-    let e_q = q_from_i64(exp_two);
-    if exp_two > 0 {
-        (m_lo.add(&e_q.mul(&ln2_lo)), m_hi.add(&e_q.mul(&ln2_hi)))
-    } else {
-        // `e_q < 0` flips the inequality order!
-        (m_lo.add(&e_q.mul(&ln2_hi)), m_hi.add(&e_q.mul(&ln2_lo)))
+    let kernel_terms = match terms.checked_add(1) {
+        Some(value) => value,
+        None => panic!("logarithm series order exceeds the u64 work bound"),
+    };
+    match exact::logarithm::log_interval(&u.to_q(), kernel_terms) {
+        exact::opt::Opt::Some { value } => (value.lower, value.upper),
+        exact::opt::Opt::None => {
+            unreachable!("a positive canonical rational has a logarithm interval")
+        }
     }
 }

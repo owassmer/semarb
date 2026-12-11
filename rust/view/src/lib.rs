@@ -6,12 +6,18 @@
 //! orthogonal streams/official releases/lifecycle signals/clock truths, and `--word` reserves.
 
 pub mod event;
+pub mod liquidity;
+pub mod source;
 pub mod state;
 pub mod terms;
 
 pub use event::{
-    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind, ReconciliationWindow,
-    RfqAction, Stamp, StatedValue,
+    scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
+    PositionFact, ReconciliationWindow, RfqAction, Stamp, StatedValue,
+};
+pub use source::{
+    ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
+    PostingInputs, RetainedSourceDocument,
 };
 pub use state::{
     AccountKey, AccountLedger, AcquisitionGapSummary, AcquisitionObligation, Book, BookKey,
@@ -23,10 +29,10 @@ pub use state::{
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,
-    EndpointDecision, FeedManifestSpec, FeedPriority, FeeFormulaSpec, GoverningRootKind,
-    GoverningRootSpec, OrderEndpointConfig,
-    OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec, RateQuotaSpec,
-    RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind,
-    SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope,
-    VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind,
+    GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport,
+    PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming,
+    ResolvedVenueTerms, RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec,
+    TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode,
+    WsStreamSpec, WsSubscribeGrammar,
 };

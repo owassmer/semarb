@@ -1,0 +1,926 @@
+{
+  "schema_version": 1,
+  "status": "component_verification_passed",
+  "branch": "work/verified-economic-kernel",
+  "base_commit": "5ffedcd0b97de8ea469be593285566b432714cd9",
+  "recorded_at_utc": "2026-12-11T01:08:49Z",
+  "scope": {
+    "conservation": "Actual extracted causal-posting, coverage, uniqueness, zero-residual, prefix-funding and continuation-release checkers; retained-source and custody integration. The imperative View evidence fold is not newly refined.",
+    "static_growth": "Exact rational logarithm, lifted-real-credal lower LP and adverse-mixture tangent upper LP for the declared finite affine cash/cost model. Actual check_growth acceptance is connected to its mathematical bounds.",
+    "policy_growth": "Actual check_policy_certificate acceptance yields cash-derived moments, prefix funding, identity consistency, common information policy, persistent laws, occupancy/Bellman bounds and finite-horizon bias-corrected expected-log-gain per expected-time bounds for the declared finite model.",
+    "shared_liquidity": "Nineteen source-level theorems for shared resource capacity, cash and funding preservation, explicit feasible representatives, objective bounds, and distinct-resource/lot-size counterexamples. No Rust book-fold or source-identity refinement is claimed.",
+    "acceptance": "B2, C1, C2 and F1 remain open. No acceptance checkbox was completed. No live order, transfer, deployment or merge to main occurred."
+  },
+  "toolchain": {
+    "lean": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "mathlib_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+    "aeneas_release": "nightly-2026.12.06-7d2dc39",
+    "rust": "rustc 1.102.0-nightly (739adecd4 2026-11-24)",
+    "method": "Original repository sources linked into a local Lake overlay using the same pinned Lean, Mathlib and Aeneas. Only the machine-specific Aeneas installation path differs; the repository lakefile is unchanged."
+  },
+  "verification": {
+    "lean_phases": [
+      {
+        "name": "default_build",
+        "command": [
+          "/workspace/scratch/2de98fa9bf81/toolchains/lean-4.36.0-linux/bin/lake",
+          "build"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 26.579,
+        "log_sha256": "3b157907de07b082e51601f1744302a1c884cf33ff1cc8045a48c87bbddfe497"
+      },
+      {
+        "name": "foundation_audit",
+        "command": [
+          "/workspace/scratch/2de98fa9bf81/toolchains/lean-4.36.0-linux/bin/lake",
+          "build",
+          "FoundationsAudit"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 8.353,
+        "log_sha256": "0ec086742c6b5dad2a8fd6898c82d577b24daff896d3d7f2a399055a4849f9bb"
+      },
+      {
+        "name": "audit_negative_controls",
+        "command": [
+          "/workspace/scratch/2de98fa9bf81/toolchains/lean-4.36.0-linux/bin/lake",
+          "env",
+          "python3",
+          "/workspace/scratch/2de98fa9bf81/semarb-latest-review/tests/mathematics/verify_audit_controls.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 20.255,
+        "log_sha256": "e1751cdbbf002df1f36b3e27aef4d23c1ea91a56d030d8af5b061cb86bdccefa"
+      }
+    ],
+    "complete_axiom_audit": {
+      "audited_local_modules": 104,
+      "filesystem_modules": 103,
+      "missing_modules": 0,
+      "declarations": {
+        "semarb_theorems": 7711,
+        "world_theorems": 3337,
+        "realization_theorems": 3603,
+        "s1_theorems": 929,
+        "port_checks_theorems": 0,
+        "exact_theorems": 1738,
+        "exact_definitions": 5457,
+        "opaques": 0
+      },
+      "nonstandard_or_custom_axioms": 0,
+      "allowed_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "count_convention": "Kernel declaration counts include compiler-generated helper theorems, not just named mathematical statements.",
+      "warnings_in_changed_or_added_lean_files": [],
+      "warnings_in_existing_dependencies": 805,
+      "strict_zero_warning_lean_gate_claimed": false
+    },
+    "foundation_audit": {
+      "foundation_modules": 17,
+      "transitive_local_modules": 54,
+      "corpus_theorems": 520,
+      "transitive_theorems": 4577,
+      "definitions": 4119,
+      "opaques": 0,
+      "missing_modules": [],
+      "nonstandard_or_custom_axioms": []
+    },
+    "axiom_audit_negative_controls": {
+      "controls_rejected": {
+        "admitted_definition": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "sorryAx"
+        },
+        "admitted_opaque": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "sorryAx"
+        },
+        "admitted_theorem": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "sorryAx"
+        },
+        "compiler_backed_proof": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "native_decide.ax_"
+        },
+        "custom_axiom": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "CUSTOM_AXIOM"
+        },
+        "missing_expected_module": {
+          "audit_exit_code": 1,
+          "rejection_evidence": "Missing modules: [SemArb.World.ExpectedButAbsent]"
+        }
+      },
+      "negative_control_count": 6,
+      "status": "pass"
+    },
+    "fresh_extraction_parity": {
+      "byte_identical": true,
+      "files": {
+        "Types.lean": "912ba1007037d71169ec0bbe2fde06f5e759ee532f15be5319d06fae4a76a979",
+        "Funs.lean": "f7954ca58b642b7e3e69fbb642abb4363c43a3eb7fd8f651ae5de426e051f64b"
+      },
+      "fresh_extraction_exit_code": 0,
+      "approved_external_symbols": 54,
+      "external_templates": 0
+    },
+    "extraction_controls": {
+      "command": "cargo test -p xtask --locked --offline each_extraction_control_fails_for_its_own_reason -- --nocapture",
+      "exit_code": 0,
+      "controls": [
+        "unmodeled_external",
+        "signed_rem_divergence",
+        "release_cfg_probe"
+      ],
+      "log_sha256": "039b306a45404d61067807a1b8198751139697ba45b96da87fa64ae7820b65b8"
+    },
+    "no_os_graph_and_profile": {
+      "action": "check-graph-noos",
+      "crate_graph": {
+        "forbidden_edges_refused": 22,
+        "workspace": {
+          "exact_normal_dependencies": 0,
+          "internal_edges": [
+            "capture -> codec",
+            "capture -> exact",
+            "capture -> intake",
+            "capture -> tape",
+            "capture -> view",
+            "capture -> wire",
+            "codec -> exact",
+            "codec -> view",
+            "desk -> exact",
+            "desk -> intake",
+            "desk -> latent",
+            "desk -> proposer",
+            "desk -> reading",
+            "desk -> tape",
+            "desk -> view",
+            "intake -> codec",
+            "intake -> exact",
+            "intake -> tape",
+            "intake -> view",
+            "judge -> reading",
+            "latent -> exact",
+            "latent -> view",
+            "proposer -> exact",
+            "reading -> exact",
+            "reading -> view",
+            "view -> exact"
+          ],
+          "workspace_crates": [
+            "capture",
+            "codec",
+            "desk",
+            "evidence",
+            "exact",
+            "intake",
+            "judge",
+            "latent",
+            "proposer",
+            "reading",
+            "tape",
+            "view",
+            "wire",
+            "xtask"
+          ]
+        }
+      },
+      "no_os_build": {
+        "exact_built": true,
+        "std_in_noos_rejected": true,
+        "target": "aarch64-unknown-none"
+      },
+      "release_profile": {
+        "codegen_units": 1,
+        "default_profile_refused": true,
+        "overflow_checks": true,
+        "units_held": 18
+      },
+      "command": "cargo run -p xtask --locked --offline -- check-graph-noos",
+      "exit_code": 0
+    },
+    "workspace_clippy": {
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "profile": "dev",
+      "exit_code": 0,
+      "warnings": 0,
+      "log_sha256": "2a9a6a658e9d7460a46be1056ec20204fff4608a1a58726f7b30cbb763f0fc38"
+    },
+    "focused_rust_tests": {
+      "unique_latest_tests_passed": 76,
+      "failed": 0,
+      "runs": [
+        {
+          "command": "cargo test -p exact --test conservation --test policy_certificate",
+          "exit_code": 0,
+          "passed_by_target": [
+            4,
+            18
+          ],
+          "log_sha256": "a2da2a51889e5a85e3618bcc5fdcb01bc387055b8ea0ea03e1141d7a70fabcf1",
+          "supersedes_earlier_view_targets": false
+        },
+        {
+          "command": "cargo test -p view -p codec --lib --tests",
+          "exit_code": 0,
+          "passed_by_target": [
+            11,
+            2,
+            9,
+            7,
+            4
+          ],
+          "log_sha256": "ce1d142cb6de6e2f8020789f243ea804b4b32a31892ca666a17e183943ac704e",
+          "supersedes_earlier_view_targets": false
+        },
+        {
+          "command": "cargo test -p proposer --test controls --test policy_certificate --test scan",
+          "exit_code": 0,
+          "passed_by_target": [
+            7,
+            4,
+            8
+          ],
+          "log_sha256": "d28be26c71f4caf606a9ee209e2d243110a509b780fc32f68b35d1a1add9964b",
+          "supersedes_earlier_view_targets": false
+        },
+        {
+          "command": "cargo test -p view --lib --tests",
+          "exit_code": 0,
+          "passed_by_target": [
+            9,
+            9,
+            4
+          ],
+          "log_sha256": "2d4a9e0d2efb5f5a855ce3a0b81abf35c2f6c83b6d22fab993bbed596f4dce55",
+          "supersedes_earlier_view_targets": true
+        }
+      ],
+      "count_convention": "The later 22 View tests replace the earlier 20 View tests; the 13 codec tests, 22 exact tests and 19 proposer tests are counted once."
+    },
+    "acceptance_lock": {
+      "status": "pass",
+      "tests": [
+        "test_acceptance_matches_frozen_lock_and_checkbox_gates",
+        "test_negative_control_rejects_narrowing_acceptance_text",
+        "test_negative_control_rejects_splitting_track_item",
+        "test_negative_control_rejects_premature_checkoff_on_every_open_item"
+      ],
+      "count": 4,
+      "runner": "direct invocation of the four existing tests; standard-library temporary directory supplies tmp_path",
+      "exit_code": 0,
+      "acceptance_sha256": "a3932704b80f8aea29489330c02bdc8258cd793c1a313236f1fb796c66ae6251",
+      "identical_to_base": true
+    },
+    "whitespace": {
+      "source_diff_check_exit_code": 0,
+      "generated_exact_excluded": true,
+      "generated_trailing_spaces": 5,
+      "reason": "Generator output kept byte-identical to fresh Aeneas extraction."
+    }
+  },
+  "retained_evidence": [
+    {
+      "source": "tests/fixtures/exchange_truth/pmus_activities.json.gz",
+      "postings": 2676,
+      "cash": "1554499/10000",
+      "execution_principals": 1258,
+      "principal_mismatch_count": 0,
+      "method": "Independent rational replay plus exact-kernel principal controls with both signs of amount mutation."
+    },
+    {
+      "source": "tests/fixtures/exchange_truth/pmus_portfolio_positions.json",
+      "fills": 1258,
+      "resolutions": 154,
+      "position_coordinates": 228,
+      "all_residuals_zero": true
+    },
+    {
+      "source": "tests/fixtures/exchange_truth/kalshi_order_canceled_partial.json",
+      "filled_quantity": "1037/100",
+      "price": "13/25",
+      "debit": "13481/2500",
+      "method": "Independent rational replay of both recorded fills; no claim of zero-opening whole-account coverage."
+    },
+    {
+      "source": "rows/evidence/fixtures/coinbase/account/usd_order_settlement.json",
+      "transactions": 21,
+      "quote_commissions": 2,
+      "cash": "16029/100000",
+      "method": "Independent rational sum of the retained USD transactions less recorded quote commissions."
+    }
+  ],
+  "benchmark": {
+    "command": "cargo test -p exact --release --test growth_certificate growth_verifier_latency -- --nocapture",
+    "exit_code": 0,
+    "records": [
+      {
+        "growth_case": "PortfolioCertificateControl",
+        "outcomes": "2",
+        "portfolio_rows": "1",
+        "portfolio_columns": "2",
+        "lift_columns": "1",
+        "log_terms": "8",
+        "lower": "125500052295765964509718451/2131037828995759277343750000",
+        "upper": "878500366111226749733496347/14917264802970314941406250000",
+        "gap": "9525640598011/3477217902790283203125000"
+      },
+      {
+        "growth_latency": "PortfolioCertificateControl",
+        "samples": "1000",
+        "cpu_ns_p50": "1723502",
+        "cpu_ns_p99": "3801078",
+        "cpu_ns_p999": "5193841",
+        "wall_ns_p50": "1724030",
+        "wall_ns_p99": "3807882",
+        "wall_ns_p999": "5194724"
+      },
+      {
+        "growth_case": "PMUS_all_14_offer_levels_declared_fee_0_0001_cash_per_contract",
+        "outcomes": "2",
+        "portfolio_rows": "15",
+        "portfolio_columns": "29",
+        "lift_columns": "2",
+        "log_terms": "4",
+        "lower": "-33084115716257894074893576542242715776576766007/1636781311594311675651840549057569954722401400000",
+        "upper": "336627398469994664823667261097602771038086007/1636781311594311675651840549057569954722401400000",
+        "gap": "2387195936766277767122660271667165610543918001/116912950828165119689417182075540711051600100000"
+      },
+      {
+        "growth_latency": "PMUS_all_14_offer_levels_declared_fee_0_0001_cash_per_contract",
+        "samples": "1000",
+        "cpu_ns_p50": "18254561",
+        "cpu_ns_p99": "28481815",
+        "cpu_ns_p999": "41781348",
+        "wall_ns_p50": "18275232",
+        "wall_ns_p99": "30019919",
+        "wall_ns_p999": "43658677"
+      }
+    ],
+    "scope": "Each scope has 1000 admitted checks. The PMUS problem uses all 14 offer levels and a declared affine benchmark fee of 0.0001 cash per contract; this is not a proof of the venue fee schedule. CPU and wall latency are reported separately. Microsecond acceptance is not met."
+  },
+  "full_workspace_gate": {
+    "status": "not_passed",
+    "executed_command": "cargo test --workspace --exclude xtask --tests --locked --offline --no-fail-fast",
+    "exit_code": 101,
+    "remaining_failure_groups": [
+      {
+        "reason": "SEMARB_PRIVATE_EVIDENCE is unavailable",
+        "targets": [
+          "capture/fill_replay",
+          "capture/kalshi_demo_drill",
+          "capture/run real-order replay",
+          "desk/term_sensitivity",
+          "intake/accounts private tape cases",
+          "proposer/acceptance_c1 retained 148 baskets"
+        ]
+      },
+      {
+        "reason": "Socket binding denied in the execution environment",
+        "targets": [
+          "capture/run custody and loopback drills",
+          "tape/submission_roundtrip_waits_for_explicit_reply"
+        ]
+      },
+      {
+        "reason": "Unchanged latent/model.rs negative control expects row-alone floating-point bits to differ; observed equal bits on this host",
+        "target": "latent::model::tests::a_row_alone_takes_another_path_and_rows_beside_it_change_nothing",
+        "baseline_commit_execution_claimed": false
+      }
+    ],
+    "repaired_failure": "The q_ln_bracket precision failure from the broad run was repaired; the subsequent proposer controls pass 7/7.",
+    "repeat_policy": "Known unavailable private and socket targets were not rerun or weakened. Focused tests were rerun for modified behavior.",
+    "lean_warning_floor": "Default Lake compilation and axiom audits passed, but existing dependency warnings remain. No strict zero-warning Foundation gate claim is made."
+  },
+  "open_production_obligations": [
+    "Emit complete source-supported inception, causal-posting and position-inventory facts through actual acquisition and fold.",
+    "Compile the complete governing world and economic protocol into certificate inputs; source-byte retention alone does not establish interpretation.",
+    "Drive desk decisions through the new static or policy certificate with actual fees, queues, latency, recovery times and calibrated coupled laws.",
+    "Refine the canonical evidence/state fold, source selection and reserve interface, including shared-liquidity identity.",
+    "Meet the required microsecond latency and pass full private real-tape, live/replay and custody drills.",
+    "Preserve native shared-book execution alternatives and observation identity; eliminate the d334821 lost-BUY-NO, late-licensing stale-book and source-halt invalidation defects."
+  ],
+  "review": "reports/economic_certificate_review.md preserves the original independent review and final repair re-review, then appends the independent d334821 SharedBookMirror review. The final review is a read-only code/source examination; integration test execution is recorded separately.",
+  "source_sha256": {
+    "lean/Exact/Funs.lean": {
+      "sha256": "f7954ca58b642b7e3e69fbb642abb4363c43a3eb7fd8f651ae5de426e051f64b",
+      "bytes": 1342209
+    },
+    "lean/Exact/Types.lean": {
+      "sha256": "912ba1007037d71169ec0bbe2fde06f5e759ee532f15be5319d06fae4a76a979",
+      "bytes": 61774
+    },
+    "lean/FoundationsAudit.lean": {
+      "sha256": "7d99e43af2e66a3c706ac752f745df72b6c4127d5bdd41c3b0a2d085156546a4",
+      "bytes": 3501
+    },
+    "lean/SemArb.lean": {
+      "sha256": "0a020475316e98d2c2a6f13e1d89ef6678e7f3d924b5b5fa0577db5cc3dbd81e",
+      "bytes": 1459
+    },
+    "lean/SemArb/Realization/Conservation.lean": {
+      "sha256": "078f274159b21db219030d727a92b7ce6981e95373a08aed8a916adedab047d3",
+      "bytes": 38488
+    },
+    "lean/SemArb/Realization/ConservationAdmission.lean": {
+      "sha256": "e4fef3072da892831a74851540b25b81bc0dac9321a93e4337241ecc17a3ccfc",
+      "bytes": 29808
+    },
+    "lean/SemArb/Realization/GrowthAdmission.lean": {
+      "sha256": "646faa4bbc2a12ae002ec6fe1c066e6aa1cf6089ba22f4a872ff2e8f6a1b2678",
+      "bytes": 25284
+    },
+    "lean/SemArb/Realization/GrowthAdverse.lean": {
+      "sha256": "ff31711af012c035591c38a10ba7829258a9d1d93bb322791948c0185edc93cd",
+      "bytes": 15567
+    },
+    "lean/SemArb/Realization/GrowthCash.lean": {
+      "sha256": "bb8bddf91bc75bcf0c50e96604a37c3e04c7f2d1960b9c634f3811a9d2ee160b",
+      "bytes": 14559
+    },
+    "lean/SemArb/Realization/GrowthCertificate.lean": {
+      "sha256": "cd925fb0048c4e1529abc9af2399e3fffc9e722f5d476de4fe2b7d9d2ae57b37",
+      "bytes": 25884
+    },
+    "lean/SemArb/Realization/GrowthCertificateFacts.lean": {
+      "sha256": "1dfa4bf0c50eeb998124d6551e7bffe7299feb63c89530dad9477ea12d207fb4",
+      "bytes": 11521
+    },
+    "lean/SemArb/Realization/GrowthLinear.lean": {
+      "sha256": "9a4b1058bed207a34516644d68c6e5da15e91d8ae4b68d89d54fc0867c0c3b31",
+      "bytes": 15289
+    },
+    "lean/SemArb/Realization/GrowthSemantics.lean": {
+      "sha256": "df2e481058a3ad8b255c71429405148105884d973148dbb23619fa766cbe7212",
+      "bytes": 23136
+    },
+    "lean/SemArb/Realization/LinearCertificate.lean": {
+      "sha256": "f8a14f35a18a444743574820d74b5863794ec112b27bbb6e1102f64304af15d8",
+      "bytes": 2301
+    },
+    "lean/SemArb/Realization/LinearKernel.lean": {
+      "sha256": "0087c387a0917010382fcd64ea9d412ee9535c9da6b58d40284ea6db933b3c51",
+      "bytes": 22018
+    },
+    "lean/SemArb/Realization/Logarithm.lean": {
+      "sha256": "47e29c5fbcb48d71224088c964cd6a0bb14ed9920a9833a5beba921b6762a210",
+      "bytes": 32612
+    },
+    "lean/SemArb/Realization/PolicyAcceptance.lean": {
+      "sha256": "328700a7688f82fcf6477286dcc411811042f12bf61cc1fa88ef52080eac8819",
+      "bytes": 13780
+    },
+    "lean/SemArb/Realization/PolicyBellman.lean": {
+      "sha256": "553e2127df0afe0f4f0dcf57c6b64f94f350f85f5715bdec97e1bb19a2ec5104",
+      "bytes": 63029
+    },
+    "lean/SemArb/Realization/PolicyCertificate.lean": {
+      "sha256": "0db5fc3d3dfc3989216d4f39bb2df155f136fdbcda422a560a80518f78dcd88b",
+      "bytes": 13322
+    },
+    "lean/SemArb/Realization/PolicyEconomics.lean": {
+      "sha256": "32d38139b9c08985bed35d450b090738da9be5e154d4136e0a1db32f732a936a",
+      "bytes": 81538
+    },
+    "lean/SemArb/Realization/PolicyIdentity.lean": {
+      "sha256": "72f1ee100a4fa527801af367e5bfed3625a939cf19e4113256a6a9227aa9639d",
+      "bytes": 18186
+    },
+    "lean/SemArb/Realization/PolicyIdentityScans.lean": {
+      "sha256": "869567a21dc8fa600ec59b138f423bd9a24fe9056a2488a346911c5a3ad82a23",
+      "bytes": 6970
+    },
+    "lean/SemArb/Realization/PolicyInformation.lean": {
+      "sha256": "df8a93dd00873a5027943e54b8d22859efedc34f80f9ac7ad3c5e85fcb1729a8",
+      "bytes": 23565
+    },
+    "lean/SemArb/Realization/PolicyMomentPrimitives.lean": {
+      "sha256": "e18132b8083c376bf76c46571d9e359e11f15c20dd44926eaab67b46a7ef06fa",
+      "bytes": 7846
+    },
+    "lean/SemArb/Realization/PolicyMomentRows.lean": {
+      "sha256": "103a5c115c0a4e5f4b10ec439ac0e4f2707007f74bc009d2fd167e475525a382",
+      "bytes": 27185
+    },
+    "lean/SemArb/Realization/PolicyMoments.lean": {
+      "sha256": "5775f24ae6c77900cf77cab75066b3b388c8addd7ea77d799b3028cc972132a0",
+      "bytes": 27928
+    },
+    "lean/SemArb/Realization/PolicyPrimitives.lean": {
+      "sha256": "04a8c658d0772604a1e460c80fe91fd53b5dc752c803d67453c035300036c9a5",
+      "bytes": 24425
+    },
+    "lean/SemArb/Realization/PolicySemantics.lean": {
+      "sha256": "d184026d02d091351b1510232b1c02976b9e379e90fc3c42264f128dc694e052",
+      "bytes": 20134
+    },
+    "lean/SemArb/Realization/StructuralEquality.lean": {
+      "sha256": "a06d9cbaa6b9f9c5a77b9abcd1eafdc25bb1589f0fd8b22927d1ba97e0dbe98e",
+      "bytes": 8522
+    },
+    "lean/SemArb/World/Conservation.lean": {
+      "sha256": "61e57c53aac9020a910faf0f34b87e9a981b2d6023169f3378558f28b5f766f3",
+      "bytes": 4551
+    },
+    "lean/SemArb/World/GrowthCertificate.lean": {
+      "sha256": "d98421038ec87564ec0f10fea9765df7e3954aba203e96682b9721702a2450ad",
+      "bytes": 9539
+    },
+    "lean/SemArb/World/LiquidityRepresentation.lean": {
+      "sha256": "f7ae70ad25a9444e992d0e5262266f63f60978f5c744dfdfad581af10c4be393",
+      "bytes": 20387
+    },
+    "lean/SemArb/World/PolicyCertificate.lean": {
+      "sha256": "bab6018b7052b74a6f8876bf7d2f1eb01f86ac2a83523849e97e2e5f4f69f460",
+      "bytes": 7258
+    },
+    "lean/SemArb/World/PolicyFinite.lean": {
+      "sha256": "bb7fb559e174dfe4dee247cc0a54d53ecbb01a8be7c91683630608cc08dffc18",
+      "bytes": 9530
+    },
+    "rust/Cargo.lock": {
+      "sha256": "6b21f55db5700dc46d81d03152e737f9cadc5e6508fd230caef1dfe27bf2db15",
+      "bytes": 193351
+    },
+    "rust/capture/src/governing.rs": {
+      "sha256": "d3bc8bc2ce6f29893565a41f56be45913f38d5ddba788f6a1a18b70f0172a7ef",
+      "bytes": 24645
+    },
+    "rust/capture/src/orders.rs": {
+      "sha256": "d80f8fb0166f9a66aa4a56afdefc47fd75bdd875f69506d11aea69667f0f2800",
+      "bytes": 62240
+    },
+    "rust/codec/src/ibkr.rs": {
+      "sha256": "2519a7bb68a157b0ceddefb9c2b0943803037740e45967913b4b00de89b0d115",
+      "bytes": 119363
+    },
+    "rust/codec/src/lib.rs": {
+      "sha256": "fb9c59fdb8c56ff7e1892836675982cd7179cd47cec1f953f2b158a775bc9d09",
+      "bytes": 17550
+    },
+    "rust/codec/src/pmus.rs": {
+      "sha256": "e31f75f03a639ca2bb878fb0032065db72d85b4b190be152acbc672ce7cc140a",
+      "bytes": 31578
+    },
+    "rust/codec/src/sources.rs": {
+      "sha256": "cd3226ba85244724ae06b0935d828d05d35eade2e3083f9c41fb3c3493ef5c3c",
+      "bytes": 10484
+    },
+    "rust/codec/tests/source_documents.rs": {
+      "sha256": "b71e26b9dffa13055a6b5f56ce5c45505a394c33608673029fa5b8c261b7a900",
+      "bytes": 3519
+    },
+    "rust/exact/Cargo.toml": {
+      "sha256": "9cf72bc9d62a2844c9cb211407bb38f252bfb7b39748734988fcc76fa724b7f3",
+      "bytes": 1418
+    },
+    "rust/exact/src/certificate.rs": {
+      "sha256": "06e2f0d74902523116c4adb8a8c85ed91c2bf36309cc8c29b98d1c54c1525b18",
+      "bytes": 133227
+    },
+    "rust/exact/src/conservation.rs": {
+      "sha256": "337fdfd0b4861d09d31d9283aa6edfef6b11e409e24c0d8225a7f5fe099b8e08",
+      "bytes": 15086
+    },
+    "rust/exact/src/fees.rs": {
+      "sha256": "619bca9cd8afba26e5e65ac5db064c83e190ecbc861a9f43c23a1afc083e126e",
+      "bytes": 32945
+    },
+    "rust/exact/src/funding.rs": {
+      "sha256": "446aca80d5721f7a8e73ab692f94ce83d02b0674595037bfc9edc7d249052046",
+      "bytes": 51438
+    },
+    "rust/exact/src/growth_certificate.rs": {
+      "sha256": "1dde8f0cfdb289e0b2016ed2fc93e19743cdf3f9a37ebdf6757faabf60778c6c",
+      "bytes": 19274
+    },
+    "rust/exact/src/lib.rs": {
+      "sha256": "df5bd6293d86c79ff31a954886898f404ec426120139f120d7bf494d2bb3575c",
+      "bytes": 965
+    },
+    "rust/exact/src/logarithm.rs": {
+      "sha256": "5900bb99edb811b1ef10abdc2690edeba1d09e0e2d3819bfd9a8961958aade46",
+      "bytes": 4457
+    },
+    "rust/exact/src/policy_certificate.rs": {
+      "sha256": "391baf24103d425cf72f61f51714e3e07819fb66050d7edcb42027ab1a41b52f",
+      "bytes": 52475
+    },
+    "rust/exact/tests/conservation.rs": {
+      "sha256": "dbefc40ad98e36d0aec57365e8432c56fa27a3c1c014b596c613bff1264fde64",
+      "bytes": 11346
+    },
+    "rust/exact/tests/growth_certificate.rs": {
+      "sha256": "95bbccce69f4fa1ab70ee6def0f61296ffacf1c90c70b0c710f224f91eedfb63",
+      "bytes": 13183
+    },
+    "rust/exact/tests/logarithm.rs": {
+      "sha256": "dc12266ead1304f544dbe479b42d51dc0660a0eb0760b3091cd300e36a67aeb5",
+      "bytes": 2461
+    },
+    "rust/exact/tests/policy_certificate.rs": {
+      "sha256": "f37aced74c19854b62a6fab930a7dc506f9129cc26d9ed71f8192b52ec87149a",
+      "bytes": 21629
+    },
+    "rust/intake/src/fold.rs": {
+      "sha256": "68200b4447432e62c108255a515a586e6e80e0c01acf05ce4c197c268ac34ae2",
+      "bytes": 16518
+    },
+    "rust/latent/src/encode.rs": {
+      "sha256": "d125f9d89c7cba03aab8f54d358745c981c0063e6fc72d2f620772463f5197a2",
+      "bytes": 22356
+    },
+    "rust/latent/src/read.rs": {
+      "sha256": "e4e0037c27c03b05a4a7d1b9a308fb11b6ea702d80539386eba04ed9fdd858c8",
+      "bytes": 31920
+    },
+    "rust/latent/src/subject.rs": {
+      "sha256": "02e43d2b7a2c27ea84fc57921018dc3480f6086b62c0d35630e96bec05ce3c01",
+      "bytes": 6331
+    },
+    "rust/proposer/src/growth.rs": {
+      "sha256": "3035b2361dc255f92179e02c1413054afe8ce377bf354519f1e88551398bcf8a",
+      "bytes": 62921
+    },
+    "rust/proposer/src/qmath.rs": {
+      "sha256": "9b90ffbd6a2e8abf14ebe95c961d3ad23d09a4c58912e13b518f29fd77c5a16d",
+      "bytes": 19716
+    },
+    "rust/proposer/tests/policy_certificate.rs": {
+      "sha256": "a4d9a0d0dd254cfd5aff8a6265b5eb090f03ed1edeb95e07c885896fc13d37c1",
+      "bytes": 6629
+    },
+    "rust/view/Cargo.toml": {
+      "sha256": "23a9d43ac2267134c0fe26e56ee3e559ef83de3a962618ba747df1d1029ab4d7",
+      "bytes": 429
+    },
+    "rust/view/src/event.rs": {
+      "sha256": "b0ab9db75e94ee408dc3257d02954f2da97e755f17e95a251f1761bbee97c24f",
+      "bytes": 15278
+    },
+    "rust/view/src/lib.rs": {
+      "sha256": "09ef92221336963eca4c5086508bfb8472a395f0e4c1b1a47602544aa17502bd",
+      "bytes": 1494
+    },
+    "rust/view/src/source.rs": {
+      "sha256": "720d827022ea5993bd33b00df9e81f63781ef2eb96b5a5f41788db8408e6274d",
+      "bytes": 1748
+    },
+    "rust/view/src/state.rs": {
+      "sha256": "8b190ce4c055cea0b4b5c26d32e089eaee4138e4b4ab202b42e9da3c76f91f96",
+      "bytes": 195108
+    },
+    "rust/view/tests/conservation.rs": {
+      "sha256": "b027019a9f24c013f072ad84ec6464f2bef22e77cd3ba4abb5b703a9786adb1b",
+      "bytes": 23899
+    },
+    "rust/view/tests/source_documents.rs": {
+      "sha256": "efc4f729e6a4e9ce15749e0750fe1f9a2575b66a3ecdb2bf34781de0ecc6f60c",
+      "bytes": 4344
+    }
+  },
+  "verified_component_commit": "a351726ff8aad071fb05d8c2eb7ccf7cf57f2e4d",
+  "source_sha256_scope": "The source_sha256 manifest and original verification results below describe verified_component_commit a351726, based on 5ffedcd. Subsequent integration results and changed-file hashes are recorded separately in upstream_integration.",
+  "upstream_integration": {
+    "head": "a351726ff8aad071fb05d8c2eb7ccf7cf57f2e4d",
+    "merge_head": "d3348211d568b93ebb6a796ca09ecc01f0348c00",
+    "resolved_sources": {
+      "rust/codec/src/ibkr.rs": {
+        "staged_blob": "35801c3b3048946ba7df42b18449ccc596a3c0e8",
+        "sha256": "c456bc98374a3e8b951b2d01f82cdaf2fd685d92ce3059e4850fa5547c5e7aeb"
+      },
+      "rust/codec/src/pmus.rs": {
+        "staged_blob": "81d12e427f508388b66ee8b65893fd67eeb28b92",
+        "sha256": "0b79af9d4a1a3efd56172a61ef249ebcb99f89880a8a963f6c6af1af2e2cf4b4"
+      },
+      "rust/view/src/lib.rs": {
+        "staged_blob": "ebbaff704fc365dec65d22cfb05953a46fd967db",
+        "sha256": "9fc070dc14da51e1ebcead1130b53d8a4ef62cace4b131427f61a25b2c4c4a7f"
+      },
+      "rust/view/src/state.rs": {
+        "staged_blob": "cf0f0e4e7692ee51756436cba9df512714d1d277",
+        "sha256": "39e87bd11a9de9e11d3254dfedd48f2ab184656e8fafcbe210b17f90cb0bcaf6"
+      },
+      "rust/codec/src/coinbase.rs": {
+        "staged_blob": "9a2a792ae543d585234fde03338acf73b606165a",
+        "sha256": "eb390e88f0c1f5f737df2d17f18f1d1deb55d3e86c738dcb7d4f2e8c74d6cb32"
+      },
+      "rust/codec/src/kalshi.rs": {
+        "staged_blob": "2dd9aea4e41496d7077746cdab38a5a37c30a88b",
+        "sha256": "d59dac0f253207ff04eac822ded82af6011552c85d6e25343b9ae15d6bea3f12"
+      },
+      "rust/codec/src/lib.rs": {
+        "staged_blob": "0640482c252200b43137733f91315880c3cf3d06",
+        "sha256": "12f6d6f1ddc7c4a35c8d7e650e315bce943db96703c00091433d5c65889d281c"
+      },
+      "rust/latent/src/encode.rs": {
+        "staged_blob": "7d5360f1ca1e320318ed6a91e24f75dc48802a36",
+        "sha256": "1621d2ecc7da8797752ca10f710822a582803dbf844550bb3a48f14c2fbf09d0"
+      },
+      "rust/latent/src/subject.rs": {
+        "staged_blob": "5f43971dec0534777f49c4f6668a15f7cd722a87",
+        "sha256": "69a0831b3177a7fcd23b3bf99f3374e39f494108fe02c81c018c722b73b5a519"
+      },
+      "rust/view/src/event.rs": {
+        "staged_blob": "a79e4650750c798a99132e0fbe5b24417f4a866a",
+        "sha256": "2fd0f1bd0ce286941e1beeba29ae8c911ae81e1e466f6da991945ab96577dc76"
+      },
+      "rust/view/tests/conservation.rs": {
+        "staged_blob": "0ba0002df3e6f86455b150bd0429207853652460",
+        "sha256": "4d1458c528593714ed0df7b41da869563ef27d3f4519722e26d06cd7eff0d7c2"
+      }
+    },
+    "checks": {
+      "move1-3a-view-codec-tests.log": {
+        "command": "cargo test -p view -p codec --lib --tests",
+        "exit_code": 0,
+        "passed_tests": 37,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-view-codec-tests.log",
+        "sha256": "40a008c75fcadc4f382281ed401a6ae69e7888f9bc2cc1ff5121c3a946d7399c"
+      },
+      "move1-3a-ibkr-session-replay.log": {
+        "command": "cargo test -p intake --test accounts ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end -- --exact",
+        "exit_code": 0,
+        "passed_tests": 1,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-ibkr-session-replay.log",
+        "sha256": "9a4168857f9e3131cf30f789a23f0ea443568582b15d2f17899fe96f073306ca"
+      },
+      "move1-3a-workspace-clippy.log": {
+        "command": "cargo clippy --workspace --all-targets -- -D warnings",
+        "exit_code": 0,
+        "passed_tests": null,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-workspace-clippy.log",
+        "sha256": "46e7a68f0be3e893f4e09f93276b49f9ce0a8d6aceb71e9056e672f48c601185"
+      },
+      "move1-3a-position-privacy.log": {
+        "command": "cargo test -p latent --lib subject::tests::private_position_snapshots_have_no_predictive_subject -- --exact",
+        "exit_code": 0,
+        "passed_tests": 1,
+        "path": "/workspace/scratch/2de98fa9bf81/move1-3a-position-privacy.log",
+        "sha256": "ccf7fb7a626f10a0fa251b8d11ed0749f2df22daff87e0d4ac9712f9729e8b87"
+      }
+    },
+    "cargo_cwd": "/workspace/scratch/2de98fa9bf81/semarb-latest-review/rust",
+    "environment": {
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_BUILD_JOBS": "1",
+      "PATH_prefix": "/home/agent/.cargo/bin"
+    },
+    "kernel_paths_changed": [],
+    "unmerged_paths": [],
+    "status": "focused_integration_verification_passed",
+    "recorded_at_utc": "2026-12-11T01:22:35Z",
+    "exact_and_lean_identical_to_component": true,
+    "original_component_manifest_verified_against_commit": true,
+    "focused_tests_passed": 39,
+    "shared_book_mirror_changed": false,
+    "changes": [
+      "Integrate the generic SessionDecoder and declarative acquisition changes from d334821.",
+      "Store keeper position snapshots in the same native position attestation used by conservation; derive snapshot queries from that record.",
+      "Preserve absent IBKR valuation currency and distinguish Coinbase unrealized from realized PnL.",
+      "Keep private position snapshots out of predictive subjects and retain one PMUS position decoder."
+    ],
+    "open_upstream_book_findings": [
+      "A NO ask projected to a YES bid loses its permitted BUY NO route under actual buy-only terms.",
+      "Late mirror licensing or applicability tags leave an earlier raw book active after a later canonical snapshot.",
+      "A source-listing halt does not retire the book whose stored identity was replaced by a canonical mirror."
+    ],
+    "acceptance_lock": {
+      "exit_code": 0,
+      "tests_passed": 4,
+      "runner": "Direct invocation of the four existing test_roadmap_lock functions; standard-library temporary directory supplies tmp_path.",
+      "log_sha256": "b2f239834621de3d3726b704db5ea9f3123d42497883b902a73defc07cf9b802",
+      "acceptance_sha256": "a3932704b80f8aea29489330c02bdc8258cd793c1a313236f1fb796c66ae6251"
+    },
+    "source_sha256": {
+      "rows/sources/coinbase.json": {
+        "sha256": "747a49370fdbf7f6359d9e313347efcd75e314bd2222fef0801898f83f143f44",
+        "bytes": 18765
+      },
+      "rows/sources/ibkr.json": {
+        "sha256": "df851dc677405b8932d7e4b12c8e973f4cc9aea256862d6f063547d97e505744",
+        "bytes": 19667
+      },
+      "rows/sources/kalshi.json": {
+        "sha256": "b442702034c0c2c855d10f23f4449293c57a50b6321b6303cacfa0cd6e6603c4",
+        "bytes": 26799
+      },
+      "rows/sources/polymarket-us.json": {
+        "sha256": "37123395070bceaeebc00bf15e07acea0587cfd89e9babcbe47f6882a109e9f0",
+        "bytes": 18008
+      },
+      "rust/capture/src/feeds.rs": {
+        "sha256": "2a4bb51a8c89644e562c882e21e6d7b3b8f1a5d6bc922baf55b5bacfc9e95ac2",
+        "bytes": 82011
+      },
+      "rust/capture/src/governor.rs": {
+        "sha256": "2a8fcebf8a809f71e56fd7a589fbe82daf3c5c5308301e36b26d449568ca611b",
+        "bytes": 23016
+      },
+      "rust/capture/src/lib.rs": {
+        "sha256": "411e02cd21daa6554d640e58fffa2d515f3fcbbb09fe632c9b710d1d30ed0892",
+        "bytes": 25473
+      },
+      "rust/capture/src/main.rs": {
+        "sha256": "a8854584eacb8607455d71c72bd0d071210bb8764599ea3ae36d9a5c5a67f669",
+        "bytes": 6834
+      },
+      "rust/capture/tests/ibkr_paper_probe.rs": {
+        "sha256": "accbd1504a991f3e67b2eedca0e5c12f68b5cf894502d9c706a85ce6eb3d40f2",
+        "bytes": 41339
+      },
+      "rust/capture/tests/kalshi_demo_drill.rs": {
+        "sha256": "b8258d2a2536e4462489ad291fa7a9b8dd9e244b57c8be046ebd7e48abed9315",
+        "bytes": 63168
+      },
+      "rust/capture/tests/run.rs": {
+        "sha256": "9472b4fb061a00a27a9806cf75b7c471d3823070db3d57da58653d343eb3514d",
+        "bytes": 56545
+      },
+      "rust/codec/src/coinbase.rs": {
+        "sha256": "eb390e88f0c1f5f737df2d17f18f1d1deb55d3e86c738dcb7d4f2e8c74d6cb32",
+        "bytes": 43164
+      },
+      "rust/codec/src/ibkr.rs": {
+        "sha256": "c456bc98374a3e8b951b2d01f82cdaf2fd685d92ce3059e4850fa5547c5e7aeb",
+        "bytes": 147242
+      },
+      "rust/codec/src/kalshi.rs": {
+        "sha256": "d59dac0f253207ff04eac822ded82af6011552c85d6e25343b9ae15d6bea3f12",
+        "bytes": 98136
+      },
+      "rust/codec/src/lib.rs": {
+        "sha256": "12f6d6f1ddc7c4a35c8d7e650e315bce943db96703c00091433d5c65889d281c",
+        "bytes": 25683
+      },
+      "rust/codec/src/order_wire.rs": {
+        "sha256": "f12412087a35fab30c9d92a7eebc91263a6141d05bcc66d9cd521acc69cf5c96",
+        "bytes": 35392
+      },
+      "rust/codec/src/pmus.rs": {
+        "sha256": "0b79af9d4a1a3efd56172a61ef249ebcb99f89880a8a963f6c6af1af2e2cf4b4",
+        "bytes": 47255
+      },
+      "rust/codec/src/terms.rs": {
+        "sha256": "d7487127cc2037f20792e34acd6d61ad9d754a24b2ba8f618af6231d152c1561",
+        "bytes": 70932
+      },
+      "rust/desk/tests/term_sensitivity.rs": {
+        "sha256": "a25633bd117eae60d61596daff139e7104b850c4cb9dab6a9e75878fe1a2312f",
+        "bytes": 81045
+      },
+      "rust/intake/src/fold.rs": {
+        "sha256": "34fc06cac18171424d6f1ce3ff2ff30054c82247d2656952eeafeb8ab61fe629",
+        "bytes": 16901
+      },
+      "rust/intake/tests/accounts.rs": {
+        "sha256": "bd004c060ab2816a1a75236adf395f951761a534f8ff0a91d7f465f1f99c2684",
+        "bytes": 63974
+      },
+      "rust/latent/src/encode.rs": {
+        "sha256": "1621d2ecc7da8797752ca10f710822a582803dbf844550bb3a48f14c2fbf09d0",
+        "bytes": 22791
+      },
+      "rust/latent/src/read.rs": {
+        "sha256": "97015bd481a13fd62cc22bab58f6415a929a67f9260a9406dd140d8ee3247201",
+        "bytes": 31995
+      },
+      "rust/latent/src/subject.rs": {
+        "sha256": "69a0831b3177a7fcd23b3bf99f3374e39f494108fe02c81c018c722b73b5a519",
+        "bytes": 7443
+      },
+      "rust/view/src/event.rs": {
+        "sha256": "2fd0f1bd0ce286941e1beeba29ae8c911ae81e1e466f6da991945ab96577dc76",
+        "bytes": 16609
+      },
+      "rust/view/src/lib.rs": {
+        "sha256": "9fc070dc14da51e1ebcead1130b53d8a4ef62cace4b131427f61a25b2c4c4a7f",
+        "bytes": 1810
+      },
+      "rust/view/src/state.rs": {
+        "sha256": "39e87bd11a9de9e11d3254dfedd48f2ab184656e8fafcbe210b17f90cb0bcaf6",
+        "bytes": 207476
+      },
+      "rust/view/src/terms.rs": {
+        "sha256": "0aa8b5dfec4223d74d40c68d38bea8f1088f25de17275dc050f9ea1094125509",
+        "bytes": 30738
+      },
+      "rust/view/tests/conservation.rs": {
+        "sha256": "4d1458c528593714ed0df7b41da869563ef27d3f4519722e26d06cd7eff0d7c2",
+        "bytes": 26764
+      }
+    },
+    "review_sha256": "ea4745ceb45c0e385172cf1a3a1511bcdd77b168e30f873175edc3490e7486fe"
+  }
+}

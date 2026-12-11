@@ -274,10 +274,12 @@ impl SymbolBus {
             } => g
                 .iter()
                 .any(|s| shard_of_symbol(s, shard_count) == shard_idx),
-            WsSlotAssignment::RangeSlot { slot_idx, capacity } => match slot_idx.checked_mul(capacity) {
-                Some(start) => start < g.len(),
-                None => false,
-            },
+            WsSlotAssignment::RangeSlot { slot_idx, capacity } => {
+                match slot_idx.checked_mul(capacity) {
+                    Some(start) => start < g.len(),
+                    None => false,
+                }
+            }
         }
     }
 }
@@ -325,8 +327,14 @@ impl WalletBus {
 /// Deterministic symbol ownership assignment for a WebSocket worker connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsSlotAssignment {
-    HashShard { shard_idx: usize, shard_count: usize },
-    RangeSlot { slot_idx: usize, capacity: usize },
+    HashShard {
+        shard_idx: usize,
+        shard_count: usize,
+    },
+    RangeSlot {
+        slot_idx: usize,
+        capacity: usize,
+    },
 }
 
 impl WsSlotAssignment {
@@ -478,6 +486,7 @@ fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bo
         | Record::OrderIntent { .. }
         | Record::OrderOutcome { .. }
         | Record::Forecast { .. }
+        | Record::EconomicDecision { .. }
         | Record::Frame { .. } => StorageClass::Permanent,
     };
     append_with_known_class(sink, stop, stamp, record, class)
@@ -894,6 +903,8 @@ fn semantic_catalog_event_hash(ev: &view::Event) -> Option<(Vec<u8>, [u8; 32])> 
         | view::Event::WordStated { .. }
         | view::Event::OrderSubmitted { .. }
         | view::Event::OrderDispatched { .. }
+        | view::Event::AccountEvidence { .. }
+        | view::Event::PositionEvidence { .. }
         | view::Event::ForecastIssued { .. } => None,
     }
 }
@@ -1194,7 +1205,9 @@ pub fn run_rest_manifest_poller(
                     full_walk_once,
                     stamp_genesis,
                 } => {
-                    let full_walk = !*full_walk_once || !genesis_done[ep_idx];
+                    let full_walk = *stamp_genesis || !*full_walk_once || !genesis_done[ep_idx];
+                    let history_walk_id =
+                        format!("{origin}:{stream_id}:{ep_idx}:{}", clock::now().wall_ns);
                     let mut cursor: Option<String> = None;
                     let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
                     let mut page_num: usize = 0;
@@ -1203,8 +1216,7 @@ pub fn run_rest_manifest_poller(
                         if stop.is_stopped() {
                             return;
                         }
-                        let with_limit =
-                            append_query_param(&ep.path, "limit", &limit.to_string());
+                        let with_limit = append_query_param(&ep.path, "limit", &limit.to_string());
                         let target = match &cursor {
                             Some(c) => append_query_param(
                                 &with_limit,
@@ -1218,8 +1230,32 @@ pub fn run_rest_manifest_poller(
                         else {
                             break;
                         };
+                        if *stamp_genesis
+                            && !append_or_stop(
+                                &writer,
+                                &stop,
+                                Record::Frame {
+                                    stream_id,
+                                    origin: "capture".to_owned(),
+                                    channel: "history/request".to_owned(),
+                                    account: account.clone(),
+                                    direction: Direction::Out,
+                                    kind: 1,
+                                    payload: serde_json::to_vec(
+                                        &json!({ "schema": 1, "origin": origin,
+                                "channel": ep.channel, "target": target, "base_path": ep.path,
+                                "cursor": cursor, "cursor_param": cursor_param, "limit": limit,
+                                "walk_id": history_walk_id, "page": page_num + 1 }),
+                                    )
+                                    .expect("history request JSON"),
+                                },
+                            )
+                        {
+                            return;
+                        }
                         let Ok(resp) = pool.get(
-                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
+                            &stop,
                         ) else {
                             break;
                         };
@@ -1268,7 +1304,8 @@ pub fn run_rest_manifest_poller(
                             status
                         };
                         let pk = format!("{ep_idx}:p{page_num}");
-                        let must_record = reached_genesis
+                        let must_record = *stamp_genesis
+                            || reached_genesis
                             || page_dedup.should_record_page(
                                 ep.dedup_unchanged,
                                 &origin,
@@ -1324,17 +1361,16 @@ pub fn run_rest_manifest_poller(
                         if stop.is_stopped() {
                             return;
                         }
-                        let with_limit =
-                            append_query_param(&ep.path, "limit", &limit.to_string());
-                        let target =
-                            append_query_param(&with_limit, "offset", &offset.to_string());
+                        let with_limit = append_query_param(&ep.path, "limit", &limit.to_string());
+                        let target = append_query_param(&with_limit, "offset", &offset.to_string());
                         let Ok(hdrs) =
                             sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
                         else {
                             break;
                         };
                         let Ok(resp) = pool.get(
-                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
+                            &stop,
                         ) else {
                             break;
                         };
@@ -1428,7 +1464,8 @@ pub fn run_rest_manifest_poller(
                             break;
                         };
                         let Ok(resp) = pool.get(
-                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
+                            &stop,
                         ) else {
                             break;
                         };
@@ -1510,9 +1547,8 @@ pub fn run_rest_manifest_poller(
                     if wallets.is_empty() {
                         continue;
                     }
-                    let any_needs_genesis = wallets
-                        .iter()
-                        .any(|u| !wallet_genesis_done.contains(u));
+                    let any_needs_genesis =
+                        wallets.iter().any(|u| !wallet_genesis_done.contains(u));
                     let mut all_wallets_eof = true;
                     for (w_idx, uuid) in wallets.iter().enumerate() {
                         let is_last_wallet = w_idx + 1 == wallets.len();
@@ -1827,10 +1863,12 @@ fn sync_ws_symbol_diff(
     if !to_add.is_empty() {
         let channels_per_chunk = match &spec.grammar {
             WsSubscribeGrammar::JsonCmdParams { .. } => 1usize,
-            WsSubscribeGrammar::NestedSubscribeObject { symbol_channels, .. }
-            | WsSubscribeGrammar::TypedChannelEnvelope { symbol_channels, .. } => {
-                symbol_channels.len()
+            WsSubscribeGrammar::NestedSubscribeObject {
+                symbol_channels, ..
             }
+            | WsSubscribeGrammar::TypedChannelEnvelope {
+                symbol_channels, ..
+            } => symbol_channels.len(),
         };
         let msgs_needed = to_add.len().div_ceil(chunk_size) * channels_per_chunk;
         if let Some(max_subs) = spec.max_subs_per_connection {
@@ -2145,7 +2183,13 @@ fn process_ws_payload(
     let first_frame = !*seen_first_in;
     *seen_first_in = true;
     let is_rolling = !first_frame
-        && codec::frame_is_rolling_market_data(origin, &spec.channel, account, frame_kind, &payload);
+        && codec::frame_is_rolling_market_data(
+            origin,
+            &spec.channel,
+            account,
+            frame_kind,
+            &payload,
+        );
     if !is_rolling && frame_kind == 1 && payload.windows(4).any(|w| w == b"http") {
         enqueue_governing_from_frame(
             governing,
@@ -2301,7 +2345,10 @@ pub fn run_dynamic_ws_pool(
                 Err(err) => {
                     if !dial_err_logged && !stop.is_stopped() {
                         dial_err_logged = true;
-                        eprintln!("capture: {origin} {} ws pool dial {host}: {err}", spec.channel);
+                        eprintln!(
+                            "capture: {origin} {} ws pool dial {host}: {err}",
+                            spec.channel
+                        );
                     }
                     if slot.slot_idx == 0 && primary_stream_id.is_none() {
                         primary_stream_id = slot_primary;
@@ -3035,10 +3082,8 @@ pub fn run_brokerage_session_worker(
                         // Skip already-expired contracts when choosing live market-data / `whatIf`
                         // subscriptions (the full `ContractData` frame was still recorded onto tape).
                         if let Some(ref exp_raw) = contract.last_trade_date_or_contract_month {
-                            let exp_digits: String = exp_raw
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .collect();
+                            let exp_digits: String =
+                                exp_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
                             let today = utc_yyyymmdd_now();
                             let is_expired = if exp_digits.len() >= 8 {
                                 exp_digits.as_str()[..8] < today.as_str()[..8]
@@ -3322,24 +3367,24 @@ pub fn run_brokerage_session_worker(
                         };
                         if let Some(c) = active_contract {
                             if let Some(cid) = c.con_id {
-                                let not_expired = match c.last_trade_date_or_contract_month.as_deref()
-                                {
-                                    Some(exp_raw) => {
-                                        let exp_digits: String = exp_raw
-                                            .chars()
-                                            .take_while(|ch| ch.is_ascii_digit())
-                                            .collect();
-                                        let today = utc_yyyymmdd_now();
-                                        if exp_digits.len() >= 8 {
-                                            exp_digits.as_str()[..8] >= today.as_str()[..8]
-                                        } else if exp_digits.len() >= 6 {
-                                            exp_digits.as_str()[..6] >= today.as_str()[..6]
-                                        } else {
-                                            true
+                                let not_expired =
+                                    match c.last_trade_date_or_contract_month.as_deref() {
+                                        Some(exp_raw) => {
+                                            let exp_digits: String = exp_raw
+                                                .chars()
+                                                .take_while(|ch| ch.is_ascii_digit())
+                                                .collect();
+                                            let today = utc_yyyymmdd_now();
+                                            if exp_digits.len() >= 8 {
+                                                exp_digits.as_str()[..8] >= today.as_str()[..8]
+                                            } else if exp_digits.len() >= 6 {
+                                                exp_digits.as_str()[..6] >= today.as_str()[..6]
+                                            } else {
+                                                true
+                                            }
                                         }
-                                    }
-                                    None => true,
-                                };
+                                        None => true,
+                                    };
                                 if not_expired
                                     && top_subs_active < spec.max_top_subs
                                     && subscribed_con_ids.insert(cid)
@@ -3348,9 +3393,7 @@ pub fn run_brokerage_session_worker(
                                     next_req_id += 1;
                                     let md_contract = codec::ibkr::ContractSpec {
                                         con_id: Some(cid),
-                                        exchange: c
-                                            .exchange
-                                            .or_else(|| Some("SMART".to_owned())),
+                                        exchange: c.exchange.or_else(|| Some("SMART".to_owned())),
                                         local_symbol: c.local_symbol,
                                         symbol: c.symbol,
                                         sec_type: c.sec_type,

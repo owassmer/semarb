@@ -26,6 +26,117 @@ use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::tls::TrustStore;
 
+/// Constructed issuer evidence for the loopback custodian. Production codec builds do not
+/// include this channel. The bank instruction, posted amount, keeper snapshot and complete
+/// inception/position assertion are separately represented so each can fail independently.
+fn seed_conserved_drill_account(
+    writer: &TapeWriter,
+    balance_cut: tape::record::Seq,
+    balance_payload: &[u8],
+    amount: &str,
+) {
+    let balance_sha256 =
+        String::from_utf8(view::source::sha256_digest(balance_payload).lower_hex()).expect("hex");
+    writer
+        .append(Record::Frame {
+            stream_id: 1,
+            origin: "loopback-test-issuer".to_owned(),
+            channel: "complete-account".to_owned(),
+            account: "drill-key".to_owned(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: serde_json::to_vec(&json!({
+                "origin": "kalshi", "account": "drill-key", "from_account_opening": true,
+                "all_cash_streams": true, "complete_position_inventory": [],
+                "attestation_cut": balance_cut.0, "inventory_cut": balance_cut.0 + 1,
+                "balance_sha256": balance_sha256,
+                "payment_instruction": { "id": "loopback-initial-transfer", "amount": amount },
+                "cash_posting": amount,
+                "payment_term": "A completed transfer credits its signed instructed amount."
+            }))
+            .expect("fixture JSON"),
+        })
+        .expect("seed constructed conservation evidence");
+}
+
+fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
+    writer.append(Record::Frame { stream_id: 11, origin: "kalshi".to_owned(), channel: "ws/v2".to_owned(),
+        account: String::new(), direction: tape::record::Direction::In, kind: 1,
+        payload: serde_json::to_vec(&json!({"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{
+            "market_ticker":ticker,"yes_dollars_fp":[["0.49","1000.00"]],"no_dollars_fp":[["0.50","1000.00"]]
+        }})).expect("book JSON"),
+    }).expect("seed actual full liquidity");
+}
+
+#[test]
+fn constructed_loopback_statement_requires_inception_scope_and_the_real_balance_source() {
+    let dir = scratch("conservation-statement-control");
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("writer");
+    let payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
+    let balance = writer
+        .append(Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/balance".to_owned(),
+            account: "drill-key".to_owned(),
+            direction: tape::record::Direction::In,
+            kind: 200,
+            payload: payload.clone(),
+        })
+        .expect("balance");
+    seed_conserved_drill_account(&writer, balance.seq, &payload, "50.0000");
+    writer.close("control complete").expect("close");
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut records = Vec::new();
+    while let Some(record) = reader.read_next().expect("record") {
+        records.push(record);
+    }
+    for control in [
+        "positive",
+        "missing_inception",
+        "wrong_balance_source",
+        "wrong_keeper_posting",
+    ] {
+        let mut fold = intake::Fold::new();
+        let mut errors = 0;
+        for original in &records {
+            let mut record = original.clone();
+            if let Record::Frame {
+                origin, payload, ..
+            } = &mut record.record
+            {
+                if origin == "loopback-test-issuer" {
+                    let mut statement: serde_json::Value =
+                        serde_json::from_slice(payload).expect("statement");
+                    match control {
+                        "missing_inception" => {
+                            statement
+                                .as_object_mut()
+                                .expect("object")
+                                .remove("from_account_opening");
+                        }
+                        "wrong_balance_source" => {
+                            statement["balance_sha256"] = json!("00".repeat(32))
+                        }
+                        "wrong_keeper_posting" => statement["cash_posting"] = json!("51"),
+                        _ => {}
+                    }
+                    *payload = serde_json::to_vec(&statement).expect("statement");
+                }
+            }
+            errors += usize::from(fold.take(&record).decode_error.is_some());
+        }
+        let admitted = exact::conservation::conservation_admits(
+            &fold
+                .view()
+                .check_account_conservation("kalshi", "drill-key"),
+        );
+        assert_eq!(admitted, control == "positive", "{control}");
+        assert_eq!(errors > 0, control == "missing_inception", "{control}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Read one HTTP/1.1 request (its head and its `Content-Length` body) from a loopback stream:
 /// `(method, target, body)`, or `None` where the peer sent no complete request. A request with no
 /// `Content-Length` has no body (RFC 9112 §6.3).
@@ -99,9 +210,8 @@ fn streaming_tls_http_aborts_under_one_second_on_stop() {
             let mut tls = StreamOwned::new(conn, stream);
             let mut req = [0u8; 512];
             let _ = tls.read(&mut req);
-            let _ = tls.write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
-            );
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
             let _ = tls.flush();
             thread::sleep(Duration::from_secs(20));
         }
@@ -234,7 +344,8 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             account: String::new(),
             direction: tape::record::Direction::In,
             kind: 200,
-            payload: br#"{"series":{"ticker":"KXTEST","fee_type":"quadratic","fee_multiplier":1}}"#.to_vec(),
+            payload: br#"{"series":{"ticker":"KXTEST","fee_type":"quadratic","fee_multiplier":1}}"#
+                .to_vec(),
         })
         .expect("seed KXTEST series");
         w.append(Record::Frame {
@@ -306,7 +417,10 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             .expect("json"),
         )
         .expect_err("ord-1 must be refused");
-    assert_eq!(r1.to_string(), "submission refused: word_loss_room_exceeded");
+    assert_eq!(
+        r1.to_string(),
+        "submission refused: word_loss_room_exceeded"
+    );
 
     // 2. Non-allowlisted withdrawal endpoint MUST be refused
     let r_wd = submitter
@@ -468,7 +582,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             .expect("json"),
         )
         .expect_err("ord-2 must be refused");
-    assert_eq!(r2.to_string(), "submission refused: balance_unproven");
+    assert_eq!(r2.to_string(), "submission refused: account_conservation_refused");
 
     let t0 = Instant::now();
     fs::write(&stop_file, b"stop").expect("write stop");
@@ -504,14 +618,15 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             | Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
-            | Record::Stopped { .. } => {}
+            | Record::Stopped { .. }
+            | Record::EconomicDecision { .. } => {}
         }
     }
     assert!(saw_began);
     assert!(saw_word);
     assert!(saw_stopped);
     assert_eq!(ord1_refusal.as_deref(), Some("word_loss_room_exceeded"));
-    assert_eq!(ord2_refusal.as_deref(), Some("balance_unproven"));
+    assert_eq!(ord2_refusal.as_deref(), Some("account_conservation_refused"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -553,16 +668,19 @@ fn loopback_order_boundary_fault_injection_drill() {
     // funding admission and zero-fallback listing lookup pass cleanly.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
-        w.append(Record::Frame {
-            stream_id: 1,
-            origin: "kalshi".to_owned(),
-            channel: "rest/balance".to_owned(),
-            account: "drill-key".to_owned(),
-            direction: tape::record::Direction::In,
-            kind: 200,
-            payload: br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec(),
-        })
-        .expect("seed balance");
+        let balance_payload = br#"{"balance":5000,"balance_dollars":"50.0000"}"#.to_vec();
+        let balance_cut = w
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/balance".to_owned(),
+                account: "drill-key".to_owned(),
+                direction: tape::record::Direction::In,
+                kind: 200,
+                payload: balance_payload.clone(),
+            })
+            .expect("seed balance");
+        seed_conserved_drill_account(&w, balance_cut.seq, &balance_payload, "50.0000");
         w.append(Record::Frame {
             stream_id: 1,
             origin: "kalshi".to_owned(),
@@ -570,7 +688,9 @@ fn loopback_order_boundary_fault_injection_drill() {
             account: String::new(),
             direction: tape::record::Direction::In,
             kind: 200,
-            payload: br#"{"series":{"ticker":"KXDRILL","fee_type":"quadratic","fee_multiplier":1}}"#.to_vec(),
+            payload:
+                br#"{"series":{"ticker":"KXDRILL","fee_type":"quadratic","fee_multiplier":1}}"#
+                    .to_vec(),
         })
         .expect("seed series");
         w.append(Record::Frame {
@@ -583,6 +703,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             payload: br#"{"events":[{"event_ticker":"KXDRILL-EV","series_ticker":"KXDRILL","markets":[{"ticker":"KXDRILL","event_ticker":"KXDRILL-EV","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
         })
         .expect("seed market terms");
+        seed_drill_book(&w, "KXDRILL");
         w.close("seed").expect("seed close");
     }
 
@@ -625,7 +746,9 @@ fn loopback_order_boundary_fault_injection_drill() {
     // - DELETE `ex-1`:     HTTP 200 OK, a risk-reducing cancel admitted even at tight room
     // Any other request is dropped unanswered; the request count below catches it.
     let server = thread::spawn(move || {
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let give_up = Instant::now() + Duration::from_secs(60);
         while !server_stop.load(Ordering::SeqCst) && Instant::now() < give_up {
             let stream = match listener.accept() {
@@ -708,6 +831,12 @@ fn loopback_order_boundary_fault_injection_drill() {
             break;
         }
         thread::sleep(Duration::from_millis(25));
+    }
+    if !sock.exists() && runner.is_finished() {
+        panic!(
+            "capture stopped before binding order socket: {:?}",
+            runner.join().expect("capture thread")
+        );
     }
     assert!(sock.exists(), "socket did not bind");
 
@@ -1086,7 +1215,14 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     };
     let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
     for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
-        view.apply(0, view::Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+        view.apply(
+            0,
+            view::Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            &ev,
+        );
     }
     for ev in codec::pmus::decode("rest/activities", "pmus-acct", 1, &pmus_bytes)
         .expect("decode PMUS activities")
@@ -1098,7 +1234,7 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         "rest/markets",
         "",
         1,
-        br#"{"markets":[{"slug":"test-slug","orderPriceMinTickSize":0.01,"minimumTradeQty":0.01,"feeCoefficient":0.11}]}"#,
+        br#"{"markets":[{"slug":"test-slug","orderPriceMinTickSize":0.01,"minimumTradeQty":0.01,"feeCoefficient":0.11,"bestBidQuote":{"value":"0.10","currency":"USD"}}]}"#,
     )
     .expect("decode pmus market")
     {
@@ -1157,14 +1293,14 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         view.apply(cut, mk_stamp(cut), &ev);
         cut += 1;
     }
-    let tx_summary_fixture: serde_json::Value = serde_json::from_slice(
-        &fs::read(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../rows/evidence/fixtures/coinbase/account/rest_transaction_summary.json"),
+    let tx_summary_fixture: serde_json::Value =
+        serde_json::from_slice(
+            &fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                "../../rows/evidence/fixtures/coinbase/account/rest_transaction_summary.json",
+            ))
+            .expect("read Coinbase transaction_summary fixture"),
         )
-        .expect("read Coinbase transaction_summary fixture"),
-    )
-    .expect("parse tx summary");
+        .expect("parse tx summary");
     for ev in codec::coinbase::decode(
         "rest/transaction_summary",
         "cb-acct",
@@ -1468,6 +1604,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
         let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed tape");
         let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
         let kalshi_terms = fs::read(sources_dir.join("kalshi.json")).expect("read kalshi.json");
+        let balance_payload = br#"{"balance":10000,"portfolio_value":0}"#.to_vec();
         writer
             .append(Record::Frame {
                 stream_id: 0,
@@ -1479,7 +1616,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                 payload: kalshi_terms,
             })
             .expect("seed terms");
-        writer
+        let balance_cut = writer
             .append(Record::Frame {
                 stream_id: 1,
                 origin: "kalshi".to_owned(),
@@ -1487,9 +1624,10 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                 account: "drill-key".to_owned(),
                 direction: tape::record::Direction::In,
                 kind: 200,
-                payload: br#"{"balance":10000,"portfolio_value":0}"#.to_vec(),
+                payload: balance_payload.clone(),
             })
             .expect("seed balance");
+        seed_conserved_drill_account(&writer, balance_cut.seq, &balance_payload, "100");
         writer
             .append(Record::Frame {
                 stream_id: 1,
@@ -1498,8 +1636,9 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                 account: String::new(),
                 direction: tape::record::Direction::In,
                 kind: 200,
-                payload: br#"{"series":{"ticker":"S-KA","fee_type":"quadratic","fee_multiplier":1}}"#
-                    .to_vec(),
+                payload:
+                    br#"{"series":{"ticker":"S-KA","fee_type":"quadratic","fee_multiplier":1}}"#
+                        .to_vec(),
             })
             .expect("seed series");
         writer
@@ -1513,6 +1652,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                 payload: br#"{"events":[{"event_ticker":"EV-KA","series_ticker":"S-KA","markets":[{"ticker":"KXKA","event_ticker":"EV-KA","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
             })
             .expect("seed market");
+        seed_drill_book(&writer, "KXKA");
         writer.close("seed").expect("close seed");
     }
 
@@ -1573,8 +1713,8 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                     break;
                 };
                 let req_idx = requests_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                let cid = serde_json::from_slice::<serde_json::Value>(&body)
-                    .expect("json body")["client_order_id"]
+                let cid = serde_json::from_slice::<serde_json::Value>(&body).expect("json body")
+                    ["client_order_id"]
                     .as_str()
                     .expect("cid")
                     .to_owned();

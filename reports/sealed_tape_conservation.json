@@ -1,0 +1,117 @@
+{
+  "by_origin": {
+    "coinbase": {
+      "account_count": 2,
+      "cash_coordinates": 12,
+      "cash_inception_established": 0,
+      "obligation_counts": {
+        "ApplicablePostingTerm": 112,
+        "CompletePositionInventory": 2,
+        "InceptionCoverage": 12,
+        "RecordedOccurrence": 112,
+        "RetainedOccurrenceSource": 112
+      },
+      "position_attestations": 0,
+      "position_coordinates": 0,
+      "position_posting_sums_zero": 0,
+      "position_zero_arithmetic_residuals": 0,
+      "posting_count": 112,
+      "posting_terms_established": 0,
+      "posting_terms_missing": 112,
+      "posting_terms_refuted": 0,
+      "whole_account_established": 0,
+      "zero_arithmetic_residuals": 12
+    },
+    "ibkr": {
+      "account_count": 1,
+      "cash_coordinates": 1,
+      "cash_inception_established": 0,
+      "obligation_counts": {
+        "ApplicablePostingTerm": 1,
+        "CompletePositionInventory": 1,
+        "HistoryScopeDeclaration": 1,
+        "InceptionCoverage": 1,
+        "KeeperAttestation": 1,
+        "RecordedOccurrence": 1,
+        "RetainedOccurrenceSource": 1
+      },
+      "position_attestations": 0,
+      "position_coordinates": 0,
+      "position_posting_sums_zero": 0,
+      "position_zero_arithmetic_residuals": 0,
+      "posting_count": 1,
+      "posting_terms_established": 0,
+      "posting_terms_missing": 1,
+      "posting_terms_refuted": 0,
+      "whole_account_established": 0,
+      "zero_arithmetic_residuals": 0
+    },
+    "kalshi": {
+      "account_count": 1,
+      "cash_coordinates": 1,
+      "cash_inception_established": 0,
+      "obligation_counts": {
+        "ApplicablePostingTerm": 689,
+        "CompletePositionInventory": 1,
+        "HistoryScopeDeclaration": 1,
+        "InceptionCoverage": 2,
+        "RecordedOccurrence": 689,
+        "RetainedOccurrenceSource": 689
+      },
+      "position_attestations": 108,
+      "position_coordinates": 108,
+      "position_posting_sums_zero": 27,
+      "position_zero_arithmetic_residuals": 27,
+      "posting_count": 689,
+      "posting_terms_established": 0,
+      "posting_terms_missing": 689,
+      "posting_terms_refuted": 0,
+      "whole_account_established": 0,
+      "zero_arithmetic_residuals": 0
+    },
+    "polymarket-us": {
+      "account_count": 1,
+      "cash_coordinates": 1,
+      "cash_inception_established": 0,
+      "obligation_counts": {
+        "ApplicablePostingTerm": 1557,
+        "CompletePositionInventory": 1,
+        "ConflictingRecords": 1,
+        "InceptionCoverage": 2,
+        "KeeperAttestation": 228,
+        "RecordedOccurrence": 1418,
+        "RetainedOccurrenceSource": 1572
+      },
+      "position_attestations": 0,
+      "position_coordinates": 228,
+      "position_posting_sums_zero": 228,
+      "position_zero_arithmetic_residuals": 0,
+      "posting_count": 2676,
+      "posting_terms_established": 1258,
+      "posting_terms_missing": 1418,
+      "posting_terms_refuted": 0,
+      "whole_account_established": 0,
+      "zero_arithmetic_residuals": 1
+    }
+  },
+  "decode_error_channels": {},
+  "decode_error_count": 0,
+  "eof_diagnostic_frames": 3,
+  "evaluation_basis": {
+    "claim_scope": "The posting-law counts include subsequently supplied source evidence; they are not tape-alone results at the original cut.",
+    "current_production_reader": "Starts from an empty fold. New source evidence must be recorded at a later cut.",
+    "original_tape_governing_document_namespace_frames": 0,
+    "original_tape_issuer_http_governing_frames": 40,
+    "original_tape_issuer_http_governing_sha256_verified": 40,
+    "original_tape_modified": false,
+    "original_tape_posting_formula_declarations": 0,
+    "runtime_source_mode": "historical diagnostic with explicitly supplied checkout declarations and retained publisher documents",
+    "source_bundle_recorded_on_original_tape": false
+  },
+  "last_cut": 443223,
+  "recorded_request_lineage_frames": 0,
+  "records": 443223,
+  "scope": "all permanent and rolling sealed segments, read-only",
+  "tape_commit": "779d81d1d5dc15e878c5a3951fc2f3499a704da5",
+  "warning": "zero-opening arithmetic diagnostics are not source-backed inception or one-term-per-posting admission"
+}

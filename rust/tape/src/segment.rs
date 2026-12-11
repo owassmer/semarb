@@ -90,10 +90,7 @@ impl SegmentWriter {
     }
 
     pub fn create_with_level(path: &Path, level: i32) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)?;
+        let file = OpenOptions::new().create_new(true).write(true).open(path)?;
         if let Err(err) = sync_parent_dir(path) {
             drop(file);
             let _ = fs::remove_file(path);
@@ -120,10 +117,7 @@ impl SegmentWriter {
     /// for append-only `retention.zst`). Creates the file if absent.
     pub fn open_append(path: &Path) -> io::Result<Self> {
         let existed = path.exists();
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         if !existed {
             sync_parent_dir(path)?;
         }
@@ -952,10 +946,7 @@ where
 /// rewrite ONLY the valid decoded prefix into a sealed `xxHash64`-checksummed zstd segment via
 /// `<path>.repaired.tmp` -> `fsync` -> `rename` -> `sync_parent_dir` (or unlink if 0 valid
 /// records survived).
-pub fn recover_raw_segment_tail<T, F>(
-    path: &Path,
-    mut decode: F,
-) -> io::Result<SegmentRecovery<T>>
+pub fn recover_raw_segment_tail<T, F>(path: &Path, mut decode: F) -> io::Result<SegmentRecovery<T>>
 where
     F: FnMut(&[u8]) -> io::Result<T>,
 {

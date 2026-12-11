@@ -31,6 +31,7 @@ pub struct Count {
     pub order_outcomes: u64,
     pub forecasts: u64,
     pub words: u64,
+    pub economic_decisions: u64,
     pub channels: BTreeMap<(String, String), ChannelStats>,
 }
 
@@ -47,6 +48,7 @@ pub struct Fold {
     view: View,
     count: Count,
     decoder: SessionDecoder,
+    history: crate::history::HistoryCompiler,
     blob_store: Option<BlobStore>,
 }
 
@@ -65,6 +67,52 @@ fn map_dispatch_status(status: DispatchStatus) -> DispatchOutcome {
     }
 }
 
+/// Compact headers promise a body of a particular length. Keep the observed revision even
+/// when that body cannot be obtained, but never let a storage assertion stand in for its bytes.
+fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Result<(), String> {
+    let Event::SourceServed {
+        digest,
+        body,
+        body_len,
+        body_stored,
+        ..
+    } = event
+    else {
+        return Ok(());
+    };
+    if body.is_some() || body_len.is_none() {
+        return Ok(());
+    }
+    *body_stored = false;
+    let expected_len = body_len.expect("compact header has a declared length");
+    let bytes = digest.bytes();
+    let mut address = [0u8; 32];
+    address.copy_from_slice(bytes);
+    let unavailable = |reason: &str| {
+        format!(
+            "governing body unavailable: sha256={} expected_bytes={expected_len} reason={reason}",
+            tape::blob::digest_hex(&address)
+        )
+    };
+    let store = store.ok_or_else(|| unavailable("archive_not_attached"))?;
+    let verified = store.get_verified(&address).map_err(|error| {
+        let reason = if error.kind() == std::io::ErrorKind::NotFound {
+            "missing".to_owned()
+        } else if error.kind() == std::io::ErrorKind::InvalidData {
+            "digest_mismatch".to_owned()
+        } else {
+            format!("io_{:?}", error.kind())
+        };
+        unavailable(&reason)
+    })?;
+    if u64::try_from(verified.len()).map_err(|_| unavailable("length_overflow"))? != expected_len {
+        return Err(unavailable("length_mismatch"));
+    }
+    *body = Some(verified);
+    *body_stored = true;
+    Ok(())
+}
+
 /// Resolve required balance-affecting genesis streams strictly from declarative
 /// `VenueTermRule::CashHistoryStreams` data folded into `view` (zero hardcoded venue names).
 fn required_cash_streams(
@@ -81,11 +129,13 @@ fn required_cash_streams(
             "missing declarative cash_history_streams term for origin",
         ));
     };
-    if !spec.supports_genesis_from_api || !spec.required_streams.iter().any(|s| s == channel) {
+    if !spec.required_streams.iter().any(|s| s == channel)
+        && spec.position_inventory_stream.as_deref() != Some(channel)
+    {
         return Err(DecodeError::new(
             origin,
             channel,
-            "FRAME_KIND_HISTORY_COMPLETE set on channel that does not establish genesis coverage",
+            "FRAME_KIND_HISTORY_COMPLETE set on an undeclared history stream",
         ));
     }
     Ok(spec.required_streams.clone())
@@ -97,20 +147,17 @@ impl Fold {
             view: View::new(),
             count: Count::default(),
             decoder: SessionDecoder::new(),
+            history: crate::history::HistoryCompiler::default(),
             blob_store: None,
         }
     }
 
-    /// Construct a fold bound to a content-addressed [`BlobStore`] so governing SHA-256 headers
-    /// confirm physical blob presence (`body_stored = true`) strictly when the immutable blob file
-    /// exists on disk with exact declared length.
+    /// Construct a fold that verifies and retains each named governing body at its recorded cut.
+    /// Storage paths do not enter the source identity or the reconstructed economic state.
     pub fn with_blob_store(blob_store: BlobStore) -> Self {
-        Self {
-            view: View::new(),
-            count: Count::default(),
-            decoder: SessionDecoder::new(),
-            blob_store: Some(blob_store),
-        }
+        let mut fold = Self::new();
+        fold.blob_store = Some(blob_store);
+        fold
     }
 
     /// Attach or replace the content-addressed [`BlobStore`] checked on governing headers.
@@ -146,7 +193,9 @@ impl Fold {
 
     /// Load every `*.json` venue term file in `dir` directly into `self.view`.
     pub fn load_venue_terms_dir(&mut self, dir: &Path) -> Result<usize, DecodeError> {
-        let evs = terms::load_venue_terms_dir(dir)?;
+        let mut evs = terms::load_venue_terms_dir(dir)?;
+        let mut documents = codec::accounting::archived_documents(dir, &evs);
+        evs.append(&mut documents);
         let n = evs.len();
         let zero_stamp = Stamp {
             wall_ns: 0,
@@ -188,6 +237,15 @@ impl Fold {
         self.count.records += 1;
         let mut events = Vec::new();
         let mut decode_error = None;
+        match self.history.request(env, &self.view) {
+            Ok(recorded) => {
+                for event in recorded {
+                    self.view.apply(cut, stamp, &event);
+                    events.push(event);
+                }
+            }
+            Err(error) => decode_error = Some(error),
+        }
 
         match &env.record {
             Record::Began { .. } => {
@@ -228,12 +286,13 @@ impl Fold {
                         {
                             Ok(mut decoded) => {
                                 if *kind == FRAME_KIND_HISTORY_COMPLETE {
-                                    // A complete cursor-to-EOF pass starting at page 1 establishes
-                                    // this stream's coverage of `CompleteFromGenesis` across every
+                                    // A cursor-to-EOF marker records traversal progress across every
                                     // asset posted in this frame AND every attested asset ledger
                                     // already known for `(origin, account)` (so multi-asset fill
                                     // streams and all-wallet transaction traversals cleanly cover
                                     // every currency/token wallet including zero-activity wallets).
+                                    // Inception coverage additionally requires retained request
+                                    // lineage and a source declaration covering the whole account.
                                     match required_cash_streams(&self.view, origin, channel, stamp)
                                     {
                                         Ok(required_streams) => {
@@ -241,6 +300,7 @@ impl Fold {
                                             for ev in &decoded {
                                                 match ev {
                                                     Event::CashPosting { asset, .. }
+                                                    | Event::AccountEvidence { asset, .. }
                                                     | Event::Fill { asset, .. } => {
                                                         if !seen_assets.contains(asset) {
                                                             seen_assets.push(asset.clone());
@@ -264,6 +324,7 @@ impl Fold {
                                                     | Event::HistoryWindow { .. }
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }
+                                                    | Event::PositionEvidence { .. }
                                                     | Event::SourceUnavailable { .. }
                                                     | Event::Maintenance { .. }
                                                     | Event::WordStated { .. }
@@ -290,8 +351,7 @@ impl Fold {
                                                     asset,
                                                     stream: channel.clone(),
                                                     required_streams: required_streams.clone(),
-                                                    window:
-                                                        ReconciliationWindow::CompleteFromGenesis,
+                                                    window: ReconciliationWindow::CompleteTraversal,
                                                 });
                                             }
                                         }
@@ -301,27 +361,26 @@ impl Fold {
                                         }
                                     }
                                 }
-                                if let Some(store) = &self.blob_store {
-                                    for ev in &mut decoded {
-                                        if let Event::SourceServed {
-                                            digest,
-                                            body,
-                                            body_len,
-                                            body_stored,
+                                let compile_accounting = decoded.iter().any(|event| {
+                                    matches!(
+                                        event,
+                                        Event::AccountEvidence {
+                                            fact: view::AccountFact::PostingInputs { .. },
                                             ..
-                                        } = ev
-                                        {
-                                            if body.is_none() && !*body_stored {
-                                                let bytes = digest.bytes();
-                                                if bytes.len() == 32 {
-                                                    let mut arr = [0u8; 32];
-                                                    arr.copy_from_slice(bytes);
-                                                    if store.has_blob(&arr, *body_len) {
-                                                        *body_stored = true;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        } | Event::PositionEvidence {
+                                            fact: view::PositionFact::PostingInputs { .. },
+                                            ..
+                                        } | Event::VenueTermDeclared(_)
+                                            | Event::SourceServed { .. }
+                                    )
+                                });
+                                for event in &mut decoded {
+                                    if let Err(reason) =
+                                        hydrate_source(event, self.blob_store.as_ref())
+                                    {
+                                        stats.errors += 1;
+                                        decode_error =
+                                            Some(DecodeError::new(origin, channel, &reason));
                                     }
                                 }
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
@@ -332,10 +391,23 @@ impl Fold {
                                         applied_any = true;
                                     }
                                 }
+                                if compile_accounting {
+                                    let compiled =
+                                        codec::accounting::compile_pending(&self.view);
+                                    stats.events +=
+                                        u64::try_from(compiled.len()).expect("len fits u64");
+                                    for event in &compiled {
+                                        if keep(event) {
+                                            self.view.apply(cut, stamp, event);
+                                            applied_any = true;
+                                        }
+                                    }
+                                    decoded.extend(compiled);
+                                }
                                 if !applied_any {
                                     self.view.advance(cut, stamp);
                                 }
-                                events = decoded;
+                                events.extend(decoded);
                             }
                             Err(err) => {
                                 stats.errors += 1;
@@ -345,6 +417,10 @@ impl Fold {
                         }
                     }
                 }
+            }
+            Record::EconomicDecision { .. } => {
+                self.count.economic_decisions += 1;
+                self.view.advance(cut, stamp);
             }
             Record::Word {
                 bound_asset,
@@ -380,6 +456,7 @@ impl Fold {
                 asset,
                 worst_debit,
                 worst_loss,
+                payload,
                 ..
             } => {
                 self.count.order_intents += 1;
@@ -403,6 +480,29 @@ impl Fold {
                             self.view.advance(cut, stamp);
                         }
                         events.push(ev);
+                        match codec::liquidity::reservation_from_intent(payload, &self.view, cut) {
+                            Ok(Some(reservation)) => {
+                                if self
+                                    .view
+                                    .record_liquidity_reservation(
+                                        (origin.clone(), account.clone(), client_order_id.clone()),
+                                        reservation,
+                                    )
+                                    .is_err()
+                                {
+                                    decode_error = Some(DecodeError::new(
+                                        origin,
+                                        "order_intent",
+                                        "conflicting durable liquidity reservation",
+                                    ));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                decode_error =
+                                    Some(DecodeError::new(origin, "order_intent", error));
+                            }
+                        }
                     }
                     (Err(err), _) | (_, Err(err)) => {
                         self.view.advance(cut, stamp);
@@ -440,7 +540,8 @@ impl Fold {
                 ..
             } => {
                 self.count.forecasts += 1;
-                let mut parsed: Result<Vec<Q>, DecodeError> = Ok(Vec::with_capacity(probabilities.len()));
+                let mut parsed: Result<Vec<Q>, DecodeError> =
+                    Ok(Vec::with_capacity(probabilities.len()));
                 for raw_p in probabilities {
                     match codec::num::parse_q_str("desk", "forecast", "probability", raw_p) {
                         Ok(q) => {
@@ -477,6 +578,26 @@ impl Fold {
                         decode_error = Some(err);
                     }
                 }
+            }
+        }
+
+        let mut coverage_changed = events
+            .iter()
+            .any(|event| matches!(event, Event::BalanceAttested { .. }));
+        match self.history.response(env, decode_error.is_none(), &events) {
+            Ok(recorded) => {
+                coverage_changed |= !recorded.is_empty();
+                for event in recorded {
+                    self.view.apply(cut, stamp, &event);
+                    events.push(event);
+                }
+            }
+            Err(error) => decode_error = Some(error),
+        }
+        if coverage_changed {
+            for event in self.history.coverage(&self.view, cut) {
+                self.view.apply(cut, stamp, &event);
+                events.push(event);
             }
         }
 
@@ -557,7 +678,9 @@ mod tests {
             | Event::OrderDispatched { .. }
             | Event::ForecastIssued { .. }
             | Event::CashPosting { .. }
-            | Event::Fill { .. } => false,
+            | Event::Fill { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. } => false,
         });
         assert_eq!(out_f0.events.len(), out_p0.events.len());
         assert_eq!(out_f0.cut, out_p0.cut);

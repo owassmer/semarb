@@ -8,9 +8,37 @@ It stands alongside [`ACCEPTANCE.md`](ACCEPTANCE.md), [`AGENTS.md`](../AGENTS.md
 
 ---
 
-## Measured State (`483ee0f`, 2026-12-10 01:38 UTC)
+## Current integration with `806137a`
 
-*Facts observed directly on the repository and live tapes; open defects and legacy prototype bottlenecks are logged as work to eliminate, never as permanent constraints.*
+The economic path now consumes the canonical View, compiles a sparse joint static allocation,
+and verifies its numerical witnesses in the extracted exact kernel. Shared-liquidity admission
+preserves native execution alternatives and authoritative capacity, including persistent holds.
+The previous BUY NO, late-licensing and source-listing retirement defects have dedicated positive
+and adverse controls. Mirror laws additionally require their actual named source bytes.
+
+The conservation bridge now produces native occurrence inputs, retained source identities,
+source-selected posting laws, exact request/cursor coverage and complete-inventory evidence.
+It does not yet establish every live account from inception: missing posting causes, source
+laws, inventory/history coverage and production-capital correspondence remain acquisition work.
+
+Permanent economic records and cold replay use the same exclusive evidence prefix. Capture
+records the declaration/source bundle, and production readers import no later checkout at
+sequence zero. The full Lean build, complete module/axiom audit and strict release Clippy pass.
+The actual runtime, extraction, private-tape and independent-review results are maintained in
+[ECONOMIC_INTEGRATION.md](ECONOMIC_INTEGRATION.md), the
+[verification receipt](../reports/economic_integration_verification.json), and
+[NORTH_STAR_AND_REALITY.md](NORTH_STAR_AND_REALITY.md).
+
+The next connected work is complete source-supported account admission, native semantic/credal
+scope compilation and continuing-policy correspondence, followed by realistic all-act shadow
+valuation and the full custody drills. Static certificate upper bounds remain explicitly scoped
+to their supplied model; they do not establish the full-universe continuing-growth ceiling.
+No acceptance item is checked by these component results.
+
+## Historical measured state (`483ee0f`, 2026-12-10 01:38 UTC)
+
+The following measurements describe that earlier commit and tape. They are retained as dated
+evidence; the integration above and its verification receipt state the current contribution.
 
 - **Realized strategy cash (Rust desk):** `$0.00` across `0` fills and `0` live orders (strictly read-only capture; live `--word` execution remains off until `B1`–`B3` and `C1`–`C3` satisfy locked [`ACCEPTANCE.md`](ACCEPTANCE.md) and Owen authorizes a live turn).
 - **Reconciled accounts (retained tie-outs vs. live gap):** `$183.128451` tied out on 2026-12-07 retained fixtures (PMUS `$155.4499`, Kalshi `$22.6911`, Coinbase `$4.987451` [`$0.16029` USD + `$4.827161` USDC]; plus IBKR `$59.00` separately attested — `$242.13` combined; all four retained fixtures pass in [`rust/intake/tests/accounts.rs`](../rust/intake/tests/accounts.rs)). On live rolling tape `/Volumes/SemArbTape/tape_20261210T011341Z-qu69pfkc`, `B2` is **not yet met**: rolling `--retain-segments 32` pruned one-shot genesis pages after ~10 minutes, Kalshi/IBKR did not reconcile live, and the overlapping review caught a PMUS `BUY_SHORT`/`SELL_SHORT` `$1.00/ct` cash-flow bug, Kalshi balance-basis/pair-netting mismatches, and Coinbase commission/FCM/CDE defects. **Root fix (no shortcuts):** Permanently decouple the non-pruned account/custody/provenance ledger from rolling market-data segment retention so live reconciliation holds strictly **from account inception (`0` opening)** across restarts forever — never downgrading to rolling-anchor delta reconciliation.

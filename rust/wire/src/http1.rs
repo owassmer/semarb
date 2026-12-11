@@ -383,23 +383,22 @@ impl HttpConnection {
             }
         }
 
-        let resp_body =
-            if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
-                Vec::new()
-            } else if is_chunked {
-                self.read_chunked_body(stop)?
-            } else if let Some(len) = content_length {
-                if len > MAX_HTTP_BODY_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP Content-Length exceeds MAX_HTTP_BODY_BYTES",
-                    ));
-                }
-                self.read_exact_body(len, stop)?
-            } else {
-                self.closed = true;
-                self.read_until_eof(stop)?
-            };
+        let resp_body = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+            Vec::new()
+        } else if is_chunked {
+            self.read_chunked_body(stop)?
+        } else if let Some(len) = content_length {
+            if len > MAX_HTTP_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP Content-Length exceeds MAX_HTTP_BODY_BYTES",
+                ));
+            }
+            self.read_exact_body(len, stop)?
+        } else {
+            self.closed = true;
+            self.read_until_eof(stop)?
+        };
 
         Ok(Response {
             status,

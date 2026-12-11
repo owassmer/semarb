@@ -162,15 +162,59 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
         .expect("pmus ledger");
     assert_eq!(ledger.fills.len(), 1_258);
     assert!(ledger.conflicts.is_empty());
-    match ledger.reconcile() {
-        CashCheck::Reconciled { balance, postings } => {
-            assert_eq!(postings, 2_676);
-            assert!(balance == q(1_554_499, 10_000), "expected $155.4499");
-        }
-        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => {
-            panic!("PMUS did not reconcile cleanly: {}", describe_check(&other))
-        }
+    assert!(
+        matches!(
+            ledger.reconcile(),
+            CashCheck::Unestablished { postings: 2676, .. }
+        ),
+        "EOF is traversal progress, not an inception source"
+    );
+    let total = exact::conservation::sum_postings(
+        &ledger
+            .postings
+            .values()
+            .map(|posting| posting.amount.clone())
+            .collect::<Vec<_>>(),
+    );
+    assert!(total == q(1_554_499, 10_000));
+    assert_eq!(
+        ledger.posting_terms.len(),
+        1_258,
+        "every native execution principal acquired a published source-bound cause"
+    );
+    for (id, cause) in &ledger.posting_terms {
+        let occurrence = &ledger.occurrences[&cause.occurrence_id];
+        let (term, source) = &ledger.published_posting_terms[&cause.term_id];
+        assert!(fold.view().has_retained_source(source));
+        assert!(ledger.occurrence_sources[&cause.occurrence_id]
+            .iter()
+            .any(|source| fold.view().has_retained_source(&source.source)));
+        let posting = exact::conservation::TermPosting {
+            occurrence_id: cause.occurrence_id,
+            term_id: cause.term_id,
+            amount: ledger.postings[id].amount.clone(),
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&posting, occurrence, term),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        let wrong = exact::conservation::TermPosting {
+            amount: posting.amount.add(&q(1, 100)),
+            ..posting
+        };
+        assert!(
+            matches!(
+                exact::conservation::check_posting_term(&wrong, occurrence, term),
+                exact::certificate::Verdict::Refuted { .. }
+            ),
+            "keeper cost must not determine the expected principal"
+        );
     }
+    assert!(!exact::conservation::conservation_admits(
+        &fold
+            .view()
+            .check_account_conservation("polymarket-us", "pmus-retail")
+    ));
 }
 
 #[test]
@@ -297,7 +341,10 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
             assert!(balance == q(226_911, 10_000), "expected $22.6911");
         }
         other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => {
-            panic!("Kalshi did not reconcile cleanly: {}", describe_check(&other))
+            panic!(
+                "Kalshi did not reconcile cleanly: {}",
+                describe_check(&other)
+            )
         }
     }
     assert!(
@@ -388,16 +435,26 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
         .account("coinbase", "cb-retail", &usd)
         .expect("coinbase ledger");
     assert!(ledger.conflicts.is_empty());
-    match ledger.reconcile() {
-        CashCheck::Reconciled { balance, postings } => {
-            assert_eq!(postings, 23); // 21 USD txns + 2 quote-size fill commissions
-            assert!(balance == q(16_029, 100_000), "expected $0.16029 exact");
-        }
-        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => panic!(
-            "Coinbase did not reconcile cleanly: {}",
-            describe_check(&other)
-        ),
-    }
+    assert!(matches!(
+        ledger.reconcile(),
+        CashCheck::Unestablished { postings: 23, .. }
+    ));
+    let total = exact::conservation::sum_postings(
+        &ledger
+            .postings
+            .values()
+            .map(|posting| posting.amount.clone())
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        total == q(16_029, 100_000),
+        "21 native transactions and two quote-sized commissions have zero arithmetic residual"
+    );
+    assert!(!exact::conservation::conservation_admits(
+        &fold
+            .view()
+            .check_account_conservation("coinbase", "cb-retail")
+    ));
 }
 
 #[test]
@@ -523,7 +580,8 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
     let usd = codec::num::usd_asset();
     // Exact 30 USD reserve survived replay + WireUncertain -> only 20 USD remaining on $50 word!
     assert!(
-        fold.view().check_loss_room("kalshi", &usd, &Q::from_u64(21))
+        fold.view()
+            .check_loss_room("kalshi", &usd, &Q::from_u64(21))
             == Some(exact::funding::LossRoom::Exceeded { over: Q::one() })
     );
     assert_eq!(fold.view().forecasts().len(), 1);
@@ -566,7 +624,8 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         kind: 200,
         payload: kx_bal,
     });
-    let kx_ord = evidence::read("20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json");
+    let kx_ord =
+        evidence::read("20261205T0700Z/kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json");
     feed_live(Record::Frame {
         stream_id: 1,
         origin: "kalshi".to_owned(),
@@ -713,7 +772,11 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
 
     let lv = live_fold.view();
     let rv = replay_fold.view();
-    assert_eq!(live_cut + 1, rv.cut_u64(), "only Record::Stopped follows live_cut");
+    assert_eq!(
+        live_cut + 1,
+        rv.cut_u64(),
+        "only Record::Stopped follows live_cut"
+    );
     assert_eq!(lv.accounts().len(), rv.accounts().len());
     assert!(lv.accounts().len() >= 4, "expected all 4 venues folded");
     for (k, la) in lv.accounts() {
@@ -787,6 +850,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             | Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
             | Record::Frame { .. } => StorageClass::Permanent,
         };
         let env = writer.append_with_class(rec, class).expect("append");
@@ -852,7 +916,10 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
                     account: "pmus-acct".to_owned(),
                     direction: Direction::In,
                     kind,
-                    payload: evidence::read(&format!("{cap}/{}", entry["file"].as_str().expect("f"))),
+                    payload: evidence::read(&format!(
+                        "{cap}/{}",
+                        entry["file"].as_str().expect("f")
+                    )),
                 },
             );
         }
@@ -963,7 +1030,10 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             .filter(|(_, ex)| {
                 let t = ex["target"].as_str().expect("t");
                 let mut s = t.split('/');
-                matches!((s.next(), s.next(), s.next()), (Some(""), Some("v2"), Some("accounts")))
+                matches!(
+                    (s.next(), s.next(), s.next()),
+                    (Some(""), Some("v2"), Some("accounts"))
+                )
             })
             .map(|(i, _)| i)
             .next_back()
@@ -1239,14 +1309,32 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         .account("polymarket-us", "pmus-acct", &usd)
         .expect("pmus account");
     assert!(
-        matches!(pmus_ledger.reconcile(), CashCheck::Reconciled { balance, postings: 2676 } if balance == q(1_554_499, 10_000)),
-        "PMUS inception conservation broke after pruning+restart: {}",
+        matches!(
+            pmus_ledger.reconcile(),
+            CashCheck::Unestablished { postings: 2676, .. }
+        ) && exact::conservation::sum_postings(
+            &pmus_ledger
+                .postings
+                .values()
+                .map(|p| p.amount.clone())
+                .collect::<Vec<_>>()
+        ) == q(1_554_499, 10_000),
+        "PMUS retained posting arithmetic changed after pruning+restart: {}",
         describe_check(&pmus_ledger.reconcile())
     );
     let cb_ledger = rv.account("coinbase", "cb-acct", &usd).expect("cb account");
     assert!(
-        matches!(cb_ledger.reconcile(), CashCheck::Reconciled { balance, postings: 23 } if balance == q(16_029, 100_000)),
-        "Coinbase inception conservation broke after pruning+restart: {}",
+        matches!(
+            cb_ledger.reconcile(),
+            CashCheck::Unestablished { postings: 23, .. }
+        ) && exact::conservation::sum_postings(
+            &cb_ledger
+                .postings
+                .values()
+                .map(|p| p.amount.clone())
+                .collect::<Vec<_>>()
+        ) == q(16_029, 100_000),
+        "Coinbase retained posting arithmetic changed after pruning+restart: {}",
         describe_check(&cb_ledger.reconcile())
     );
     // Verify custody exposure, Word authorization, forecasts, listings, determinations & pinned book!
@@ -1430,18 +1518,31 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
                         b"ibkr",
                         b"tws/v228",
                     )),
-                    params: vec![exact::schema::Param {
-                        quantity: exact::name::Quantity::of(exact::name::Scoped::of(
-                            b"term",
-                            b"exchange",
-                        )),
-                        value: exact::schema::ParamValue::Quantity {
+                    params: vec![
+                        exact::schema::Param {
                             quantity: exact::name::Quantity::of(exact::name::Scoped::of(
+                                b"term",
                                 b"exchange",
-                                b"FORECASTX",
                             )),
+                            value: exact::schema::ParamValue::Quantity {
+                                quantity: exact::name::Quantity::of(exact::name::Scoped::of(
+                                    b"exchange",
+                                    b"FORECASTX",
+                                )),
+                            },
                         },
-                    }],
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(exact::name::Scoped::of(
+                                b"term",
+                                b"quote_currency",
+                            )),
+                            value: exact::schema::ParamValue::Asset {
+                                asset: exact::name::Asset::of(exact::name::Scoped::of(
+                                    b"asset", b"USD",
+                                )),
+                            },
+                        },
+                    ],
                     legs: Vec::new(),
                 },
             );
@@ -1482,10 +1583,8 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         b"ibkr",
         b"CFBTC_12102616_46000_YES",
     ));
-    let no_ag = exact::name::Agreement::of(exact::name::Scoped::of(
-        b"ibkr",
-        b"CFBTC_12102616_46000_NO",
-    ));
+    let no_ag =
+        exact::name::Agreement::of(exact::name::Scoped::of(b"ibkr", b"CFBTC_12102616_46000_NO"));
     let at = view::terms::utc_from_wall_ns(1_796_880_000_000_000_000);
     let p04 = exact::decimal::read(b"0.4", exact::decimal::Exponents::None).expect("0.4");
     let p06 = exact::decimal::read(b"0.6", exact::decimal::Exponents::None).expect("0.6");
@@ -1531,6 +1630,79 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     assert!(
         res_yes_ask == res_no_bid,
         "provenance-cited SharedBookMirror must bind mirrored quotes to ONE shared capacity resource"
+    );
+
+    // Actual source-backed admission, beyond equal keys: the legal BUY NO route is derived
+    // from the canonical YES bid, whose quantity is 250, even though no NO ask callback was
+    // received. The unrelated NO bid callback has a different receipt cut and quantity 500.
+    let inventory = licensed_fold.view().liquidity_inventory(&at);
+    let buy_no_key = view::liquidity::NativeRouteKey {
+        origin: "ibkr".to_owned(),
+        listing: no_ag.clone(),
+        side: exact::schema::Side::Buy,
+        price: exact::decimal::read(b"0.42", exact::decimal::Exponents::None).expect("0.42"),
+    };
+    let sell_yes_key = view::liquidity::NativeRouteKey {
+        origin: "ibkr".to_owned(),
+        listing: yes_ag.clone(),
+        side: exact::schema::Side::Sell,
+        price: exact::decimal::read(b"0.58", exact::decimal::Exponents::None).expect("0.58"),
+    };
+    let buy_no = inventory
+        .route(&buy_no_key)
+        .expect("source-derived native BUY NO");
+    let sell_yes = inventory
+        .route(&sell_yes_key)
+        .expect("canonical YES bid resource");
+    assert!(buy_no.resource_key == sell_yes.resource_key);
+    assert!(
+        inventory
+            .route_capacity(buy_no.id)
+            .expect("native route cap")
+            .capacity
+            == Q::from_u64(250)
+    );
+    assert_ne!(
+        buy_no.authoritative.cut,
+        buy_no
+            .native_observation
+            .as_ref()
+            .expect("independent alias callback")
+            .cut
+    );
+    let mirror = buy_no.mirror.as_ref().expect("explicit inverse-book law");
+    assert_eq!(mirror.term.id, "ibkr.forecastex_shared_book_mirror");
+    assert_eq!(mirror.term.provenance[0].doc_key, "forecastex_rulebook_pdf");
+    assert!(buy_no.records.contains(&exact::num::Mag::from_u64(4)));
+    assert!(buy_no.records.contains(&exact::num::Mag::from_u64(5)));
+    // The second positional TWS callback is an incremental source dependency, not a new
+    // independent raw snapshot. Both callbacks must survive evidence retention.
+    assert!(yes_book.records == vec![exact::num::Mag::from_u64(4), exact::num::Mag::from_u64(5)]);
+    assert!(matches!(
+        exact::liquidity::check_shared_liquidity(
+            &inventory.resources,
+            &inventory.routes,
+            &[exact::liquidity::RouteUse {
+                route_id: sell_yes.id,
+                quantity: Q::from_u64(100)
+            }],
+            &[exact::liquidity::RouteUse {
+                route_id: buy_no.id,
+                quantity: Q::from_u64(151)
+            }]
+        ),
+        exact::certificate::Verdict::Refuted {
+            kind: exact::certificate::WitnessKind::LiquidityResourceCapacity,
+            ..
+        }
+    ));
+    let no_terms = licensed_fold
+        .view()
+        .resolve_venue_terms("ibkr", "paper", "CFBTC_12102616_46000_NO", None, &[], &at)
+        .expect("source-declared buy-only native terms");
+    assert!(
+        !no_terms.admits_sell,
+        "native BUY NO must remain available when direct SELL is prohibited"
     );
 
     // Defect #3 regression: halting `X_NO` retires `X_NO` cleanly without missing a projected key
@@ -1619,9 +1791,8 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     ));
     let _ = std::fs::remove_dir_all(&dir);
     {
-        let writer =
-            tape::store::TapeWriter::open(&dir, tape::store::TapeConfig::unbounded())
-                .expect("open tape");
+        let writer = tape::store::TapeWriter::open(&dir, tape::store::TapeConfig::unbounded())
+            .expect("open tape");
         let ibkr_terms = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources/ibkr.json"),
         )
@@ -1637,6 +1808,13 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
                 payload: ibkr_terms,
             })
             .expect("write ibkr terms");
+        writer.append(Record::Frame {
+            stream_id: 0,
+            origin: codec::provenance::DOCUMENT_ORIGIN.to_owned(),
+            channel: "forecastex_rulebook_pdf".to_owned(),
+            account: String::new(), direction: Direction::In, kind: 200,
+            payload: include_bytes!("../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf").to_vec(),
+        }).expect("record the original matching-rule source for independent cold replay");
         let contract_yes = codec::ibkr::ContractSpec {
             con_id: Some(700_001),
             symbol: Some("CFBTC".to_owned()),

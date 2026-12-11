@@ -235,8 +235,7 @@ impl WsConnection {
                     .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
             {
                 has_connection = true;
-            } else if h.name.eq_ignore_ascii_case("sec-websocket-accept")
-                && val == expected_accept
+            } else if h.name.eq_ignore_ascii_case("sec-websocket-accept") && val == expected_accept
             {
                 accept_ok = true;
             } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol") {
@@ -621,13 +620,16 @@ impl WsConnection {
                             "continuation frame without start",
                         ));
                     }
-                    let new_len = self
-                        .assembled
-                        .len()
-                        .checked_add(payload.len())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "WS message size overflow")
-                        })?;
+                    let new_len =
+                        self.assembled
+                            .len()
+                            .checked_add(payload.len())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "WS message size overflow",
+                                )
+                            })?;
                     if new_len > MAX_WS_MESSAGE_BYTES {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -782,13 +784,16 @@ impl WsConnection {
                             "continuation frame without start",
                         ));
                     }
-                    let new_len = self
-                        .assembled
-                        .len()
-                        .checked_add(payload.len())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "WS message size overflow")
-                        })?;
+                    let new_len =
+                        self.assembled
+                            .len()
+                            .checked_add(payload.len())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "WS message size overflow",
+                                )
+                            })?;
                     if new_len > MAX_WS_MESSAGE_BYTES {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,

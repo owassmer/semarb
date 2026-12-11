@@ -1,9 +1,10 @@
 //! Canonical domain events emitted by typed venue/source decoders and folded into [`crate::View`].
 
+use exact::conservation::{CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
 use exact::num::Q;
-use exact::schema::{BookExtent, BookLevel, Digest, FixBasis, Leg, Param, Side};
+use exact::schema::{BookExtent, BookLevel, Digest, FixBasis, Leg, Param, Side, SourceVersion};
 use exact::unit::UnitSpec;
 
 use crate::terms::VenueTermRecord;
@@ -72,8 +73,11 @@ pub enum DispatchOutcome {
 pub enum ReconciliationWindow {
     /// Neither a complete genesis traversal nor a witnessed opening has been established yet.
     Unestablished,
-    /// Venue history was traversed completely from start to venue EOF (`eof == true`), establishing
-    /// opening balance `0` from genesis.
+    /// A recorded cursor traversal ended. This is acquisition progress and supplies no opening
+    /// balance or inception assertion by itself.
+    CompleteTraversal,
+    /// Legacy explicitly asserted zero opening. New acquisition uses source-bound
+    /// `AccountFact::InceptionCoverage`; receipt of an EOF frame never supplies this variant.
     CompleteFromGenesis,
     /// Witnessed opening balance at `effective_from`; postings strictly after `effective_from`
     /// reconcile against `opening`.
@@ -93,6 +97,123 @@ pub enum ReconciliationWindow {
 pub struct StatedValue {
     pub text: String,
     pub value: Option<Q>,
+}
+
+/// Positive account evidence consumed by the exact conservation kernel. Acquisition progress is
+/// not a world fact: only the completed, source-supported coverage assertion enters here.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AccountFact {
+    AttestationSource {
+        source: SourceVersion,
+    },
+    /// Independently decoded occurrence inputs awaiting the applicable published formula.
+    PostingInputs {
+        posting: crate::source::PostingInputs,
+    },
+    /// Binds occurrence values to the retained native wire record, not merely its receipt time.
+    OccurrenceSource {
+        occurrence_id: u64,
+        source: SourceVersion,
+        record_id: String,
+    },
+    InceptionCoverage {
+        /// Stable identity of this completed acquisition, scoped to `(origin, account, asset)`.
+        /// The acquisition retains this identity across retries and restart; redelivery must
+        /// never allocate a new identity from its receipt cut.
+        completion_id: u64,
+        required: Vec<CoverageRequirement>,
+        observed: Vec<HistoryCoverage>,
+        /// Tape cut of the keeper attestation whose history this coverage establishes.
+        attestation_cut: u64,
+        /// Retained governing scope, request/response lineage and bound keeper attestation.
+        sources: Vec<SourceVersion>,
+    },
+    /// An occurrence is recorded independently of the keeper amount it is later compared with.
+    Occurrence {
+        occurrence: Occurrence,
+    },
+    /// Original published term, independently bound to its immutable governing source.
+    PostingTerm {
+        term: PostingTerm,
+        source: SourceVersion,
+    },
+    /// The keeper cash posting's references to its cause and applicable published term.
+    PostingCause {
+        posting_id: String,
+        occurrence_id: u64,
+        term_id: u64,
+        order_id: Option<String>,
+    },
+    /// The matching engine canceled this remaining quantity. This closes future executable
+    /// quantity only; it supplies neither lifetime executions nor complete cash postings.
+    OrderCancellation {
+        order_id: String,
+        client_order_id: String,
+        canceled_quantity: Q,
+        effective_at: UtcInstant,
+        source: SourceVersion,
+    },
+    /// A keeper's complete settlement record for an order: all its posting IDs and the remaining
+    /// continuation requirement. A terminal order status alone must never emit this event.
+    OrderPostingClosure {
+        client_order_id: String,
+        posting_ids: Vec<String>,
+        remaining_debit: Q,
+    },
+}
+
+/// Native instrument quantities belong to an account and instrument, independent of cash currency.
+/// The inventory pins every constituent attestation by tape cut; coverage separately binds the
+/// completed history to that inventory. An EOF packet alone establishes neither assertion.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PositionFact {
+    /// A complete issuer inventory attests that an omitted instrument has no holding. The
+    /// source receipt is pinned explicitly because the proof may finish after the raw page.
+    AbsentFromInventory {
+        listing: Agreement,
+        inventory_source: SourceVersion,
+        source_cut: u64,
+        source_stamp: Stamp,
+    },
+    PostingInputs {
+        posting: crate::source::PostingInputs,
+    },
+    OccurrenceSource {
+        occurrence_id: u64,
+        source: SourceVersion,
+        record_id: String,
+    },
+    Posting {
+        listing: Agreement,
+        posting_id: String,
+        quantity: Q,
+    },
+    Attestation {
+        listing: Agreement,
+        quantity: Q,
+    },
+    Inventory {
+        attestations: Vec<(Agreement, u64)>,
+    },
+    InceptionCoverage {
+        required: Vec<CoverageRequirement>,
+        observed: Vec<HistoryCoverage>,
+        inventory_cut: u64,
+        sources: Vec<SourceVersion>,
+    },
+    Occurrence {
+        occurrence: Occurrence,
+    },
+    PostingTerm {
+        term: PostingTerm,
+        source: SourceVersion,
+    },
+    PostingCause {
+        listing: Agreement,
+        posting_id: String,
+        occurrence_id: u64,
+        term_id: u64,
+    },
 }
 
 /// One typed domain occurrence across every connected venue, external primary source, and desk act.
@@ -224,15 +345,16 @@ pub enum Event {
         net_liquidation: Option<Q>,
     },
     /// Keeper instrument position attestation for `(origin, account, listing)` at exact rational
-    /// quantity, optional cost basis, and optional realized PnL.
+    /// quantity, optional valuation currency, cost basis, and separate realized/unrealized PnL.
     PositionAttested {
         origin: String,
         account: String,
-        asset: Asset,
+        asset: Option<Asset>,
         listing: Agreement,
         qty: Q,
         cost_basis: Option<Q>,
         realized_pnl: Option<Q>,
+        unrealized_pnl: Option<Q>,
     },
     /// One signed cash posting (fill debit/credit, fee, settlement, rebate, deposit, withdrawal).
     CashPosting {
@@ -244,6 +366,20 @@ pub enum Event {
         kind: String,
         effective_at: Option<UtcInstant>,
     },
+    /// Account evidence retained on the same logical timeline as postings and attestations.
+    AccountEvidence {
+        origin: String,
+        account: String,
+        asset: Asset,
+        fact: AccountFact,
+    },
+    /// Private native position evidence. No cash quote currency is inferred or required.
+    PositionEvidence {
+        origin: String,
+        account: String,
+        fact: PositionFact,
+    },
+
     /// Establishes one balance-affecting stream's coverage of a reconciliation window (e.g.
     /// cursor-to-EOF genesis traversal or witnessed opening) for `(origin, account, asset)`.
     /// Reconciliation activates only once EVERY stream in `required_streams` has completed for the
@@ -298,8 +434,8 @@ pub enum Event {
         body: Option<Vec<u8>>,
         /// Declared byte length of an immutable content-addressed blob stored under `digest`.
         body_len: Option<u64>,
-        /// True strictly once the fold confirms the content-addressed blob file exists in the
-        /// attached `BlobStore` with exact `body_len` (false until verified on disk).
+        /// True strictly once the fold verifies the content-addressed blob's SHA-256 and
+        /// declared `body_len` (false until verified on disk).
         body_stored: bool,
     },
     /// Genuine external-world unavailability explicitly returned by an issuer archive (e.g. HTTP
@@ -360,13 +496,12 @@ impl Event {
     /// as evidence by any permanent decision, forecast, or order.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Event::BookSnapshot { .. }
-            | Event::BookUpdates { .. }
-            | Event::TradePrint { .. } => false,
-            Event::RfqSignal { action, .. } => matches!(
-                action,
-                RfqAction::QuoteAccepted | RfqAction::QuoteExecuted
-            ),
+            Event::BookSnapshot { .. } | Event::BookUpdates { .. } | Event::TradePrint { .. } => {
+                false
+            }
+            Event::RfqSignal { action, .. } => {
+                matches!(action, RfqAction::QuoteAccepted | RfqAction::QuoteExecuted)
+            }
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
             | Event::VenueTermDeclared(_)
@@ -379,6 +514,8 @@ impl Event {
             | Event::BalanceAttested { .. }
             | Event::PositionAttested { .. }
             | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
             | Event::HistoryWindow { .. }
             | Event::Fill { .. }
             | Event::OrderState { .. }

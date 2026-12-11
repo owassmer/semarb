@@ -8,6 +8,8 @@
 //! [`Desk::open_view_only`] so zero neural steps are wasted when no latent read is requested.
 
 pub mod decide;
+pub mod economic;
+pub mod persistence;
 pub mod settlement;
 
 pub use proposer;
@@ -56,6 +58,7 @@ pub struct DeclaredStream {
 #[derive(Debug, Default, Clone)]
 pub struct DeskCounts {
     pub records: u64,
+    pub economic_decisions: u64,
     pub events: u64,
     pub decode_errors: u64,
     pub stepped: u64,
@@ -108,8 +111,7 @@ impl Desk {
     /// Open a desk with both exact `View` folding and `Latent` stepping enabled.
     pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let mut fold = Fold::with_blob_store(reader.blob_store());
-        let _ = fold.load_default_venue_terms();
+        let fold = Fold::with_blob_store(reader.blob_store());
         Ok(Self {
             reader,
             fold,
@@ -122,8 +124,24 @@ impl Desk {
     /// Open a pure exact `View` desk without instantiating or stepping `Latent` weights.
     pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let mut fold = Fold::with_blob_store(reader.blob_store());
-        let _ = fold.load_default_venue_terms();
+        let fold = Fold::with_blob_store(reader.blob_store());
+        Ok(Self {
+            reader,
+            fold,
+            latent: None,
+            counts: DeskCounts::default(),
+            stopped_reason: None,
+        })
+    }
+
+    /// Reconstruct the full timeline using SHA-256-verified archived rolling segments.
+    pub fn open_view_only_with_archive(
+        tape_dir: &Path,
+        archive_dir: &Path,
+    ) -> Result<Self, DeskError> {
+        let reader =
+            TapeReader::open_with_archive(tape_dir, archive_dir).map_err(DeskError::Tape)?;
+        let fold = Fold::with_blob_store(reader.blob_store());
         Ok(Self {
             reader,
             fold,
@@ -139,10 +157,9 @@ impl Desk {
         tape_dir: &Path,
         max_rolling: u64,
     ) -> Result<Self, DeskError> {
-        let reader = TapeReader::open_with_rolling_limit(tape_dir, max_rolling)
-            .map_err(DeskError::Tape)?;
-        let mut fold = Fold::with_blob_store(reader.blob_store());
-        let _ = fold.load_default_venue_terms();
+        let reader =
+            TapeReader::open_with_rolling_limit(tape_dir, max_rolling).map_err(DeskError::Tape)?;
+        let fold = Fold::with_blob_store(reader.blob_store());
         Ok(Self {
             reader,
             fold,
@@ -191,7 +208,9 @@ impl Desk {
                 payload,
                 ..
             } => {
-                if origin == "capture" && channel == "runtime/streams" && *direction == Direction::In
+                if origin == "capture"
+                    && channel == "runtime/streams"
+                    && *direction == Direction::In
                 {
                     if let Ok(v) = serde_json::from_slice::<Value>(payload) {
                         if let Some(arr) = v.get("streams").and_then(Value::as_array) {
@@ -202,8 +221,8 @@ impl Desk {
                                     item.get("channel").and_then(Value::as_str),
                                     item.get("kind").and_then(Value::as_str),
                                 ) {
-                                    let req = item.get("required").and_then(Value::as_bool)
-                                        == Some(true);
+                                    let req =
+                                        item.get("required").and_then(Value::as_bool) == Some(true);
                                     self.counts.declared_streams.insert(
                                         id,
                                         DeclaredStream {
@@ -235,6 +254,10 @@ impl Desk {
             }
             Record::Stopped { reason } => {
                 self.stopped_reason = Some(reason.clone());
+                None
+            }
+            Record::EconomicDecision { .. } => {
+                self.counts.economic_decisions += 1;
                 None
             }
             Record::Began { .. }
@@ -269,11 +292,7 @@ impl Desk {
 
         if let Some(ref err) = out.decode_error {
             self.counts.decode_errors += 1;
-            let key = (
-                err.origin.clone(),
-                err.channel.clone(),
-                err.detail.clone(),
-            );
+            let key = (err.origin.clone(), err.channel.clone(), err.detail.clone());
             *self
                 .counts
                 .decode_error_counts
@@ -303,13 +322,7 @@ impl Desk {
         } else if !out.events.is_empty() {
             if let Some((latent, state)) = &mut self.latent {
                 latent
-                    .step(
-                        state,
-                        self.fold.view(),
-                        stamp,
-                        flow.as_deref(),
-                        &out.events,
-                    )
+                    .step(state, self.fold.view(), stamp, flow.as_deref(), &out.events)
                     .map_err(DeskError::Latent)?;
                 self.counts.stepped += 1;
             }

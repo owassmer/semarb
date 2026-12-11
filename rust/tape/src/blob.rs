@@ -5,14 +5,25 @@
 //! while every blob read cryptographically verifies `sha256(bytes) == digest` before returning.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::segment::{flush_process, sync_parent_dir};
+use crate::segment::flush_process;
 use crate::sha256::{hash_file, Sha256};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Persist every directory entry needed to find a blob after a crash. A shard fsync alone
+/// cannot establish a newly created shard/root entry in its containing directory. Resolve the
+/// actual path so relative roots and externally located archives use the same durability barrier.
+fn sync_blob_ancestors(path: &Path) -> io::Result<()> {
+    let absolute = fs::canonicalize(path)?;
+    for directory in absolute.ancestors().skip(1) {
+        flush_process(&File::open(directory)?)?;
+    }
+    Ok(())
+}
 
 /// Default subdirectory inside a tape directory when no external `--blob-dir` is configured.
 pub const DEFAULT_BLOBS_SUBDIR: &str = "blobs";
@@ -41,6 +52,51 @@ pub struct BlobStore {
     root: PathBuf,
 }
 
+/// A bounded-memory reader whose final check binds exactly the consumed bytes to the reference.
+/// Call `finish` after consuming EOF, before relying on any parsed or compared result.
+pub struct VerifiedBlobReader {
+    file: File,
+    expected_digest: [u8; 32],
+    expected_len: u64,
+    digest: Sha256,
+    bytes: u64,
+}
+
+impl Read for VerifiedBlobReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.digest.update(&buffer[..count]);
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(count).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "blob read length exceeds u64")
+            })?)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "blob read length overflow")
+            })?;
+        Ok(count)
+    }
+}
+
+impl VerifiedBlobReader {
+    pub fn finish(mut self) -> io::Result<()> {
+        let mut trailing = [0u8; 1];
+        if self.read(&mut trailing)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "blob reader did not reach EOF",
+            ));
+        }
+        if self.bytes != self.expected_len || self.digest.finalize() != self.expected_digest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "consumed blob digest or length mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl BlobStore {
     /// Open a content-addressed blob store rooted at `root`.
     pub fn new(root: PathBuf) -> Self {
@@ -63,11 +119,30 @@ impl BlobStore {
         self.root.join(&hex[..2]).join(&hex)
     }
 
+    /// Open a named body and verify its full digest and length through the returned reader's
+    /// `finish` method. Wrap the reader in `BufReader` when a parser requests small reads.
+    pub fn reader(&self, digest: [u8; 32], expected_len: u64) -> io::Result<VerifiedBlobReader> {
+        let file = File::open(self.path_for(&digest))?;
+        if file.metadata()?.len() != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "blob declared length mismatch",
+            ));
+        }
+        Ok(VerifiedBlobReader {
+            file,
+            expected_digest: digest,
+            expected_len,
+            digest: Sha256::new(),
+            bytes: 0,
+        })
+    }
+
     /// Atomically persist `bytes` under its SHA-256 digest (`tmp -> fsync -> rename -> sync_dir`).
     ///
-    /// If the target file already exists and passes exact SHA-256 + length verification, returns
-    /// immediately without rewriting. If an existing file is corrupt or wrong-sized, atomically
-    /// heals it with the verified bytes.
+    /// An existing verified file is synchronized without rewriting, including its directory
+    /// ancestry: another writer may have renamed it before finishing its own directory sync.
+    /// If an existing file is corrupt or wrong-sized, atomically heals it with the verified bytes.
     pub fn put(&self, bytes: &[u8]) -> io::Result<[u8; 32]> {
         let digest = sha256_bytes(bytes);
         let expected_len = u64::try_from(bytes.len())
@@ -76,6 +151,8 @@ impl BlobStore {
         if final_path.is_file() {
             if let Ok((existing_sha, existing_len)) = hash_file(&final_path) {
                 if existing_sha == digest && existing_len == expected_len {
+                    flush_process(&File::open(&final_path)?)?;
+                    sync_blob_ancestors(&final_path)?;
                     return Ok(digest);
                 }
             }
@@ -101,7 +178,7 @@ impl BlobStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        sync_parent_dir(&final_path)?;
+        sync_blob_ancestors(&final_path)?;
         Ok(digest)
     }
 
@@ -137,6 +214,16 @@ impl BlobStore {
             ));
         }
         Ok(bytes)
+    }
+
+    /// Establish content, length and durability before another process records a blob reference.
+    /// Hashing is streamed, so a derived outcome need not fit within a tape or IPC frame.
+    pub fn sync_verified(&self, digest: &[u8; 32], expected_len: u64) -> io::Result<u64> {
+        let len = self.verify_blob(digest, Some(expected_len))?;
+        let path = self.path_for(digest);
+        flush_process(&File::open(&path)?)?;
+        sync_blob_ancestors(&path)?;
+        Ok(len)
     }
 
     /// Cryptographically verify a stored blob on disk against `digest` and optional `expected_len`
@@ -193,7 +280,9 @@ mod tests {
         assert!(store.has_blob(&digest, Some(u64::try_from(payload.len()).expect("len"))));
         assert!(!store.has_blob(&digest, Some(1)));
         assert_eq!(
-            store.verify_blob(&digest, Some(u64::try_from(payload.len()).expect("len"))).expect("verify"),
+            store
+                .verify_blob(&digest, Some(u64::try_from(payload.len()).expect("len")))
+                .expect("verify"),
             u64::try_from(payload.len()).expect("len"),
         );
         assert_eq!(store.get_verified(&digest).expect("get"), payload);
@@ -208,9 +297,13 @@ mod tests {
         let mut tampered = payload.to_vec();
         tampered[0] ^= 0x01;
         fs::write(&path, &tampered).expect("tamper blob");
-        let err = store.get_verified(&digest).expect_err("tamper must fail closed");
+        let err = store
+            .get_verified(&digest)
+            .expect_err("tamper must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        let err2 = store.verify_blob(&digest, None).expect_err("verify must reject tamper");
+        let err2 = store
+            .verify_blob(&digest, None)
+            .expect_err("verify must reject tamper");
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
 
         // Re-putting the genuine bytes atomically heals the corrupt blob on disk.

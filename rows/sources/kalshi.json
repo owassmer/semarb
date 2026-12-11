@@ -966,6 +966,43 @@
         ],
         "brokerage_session": null
       }
+    },
+    {
+      "id": "kalshi.execution_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome side this fill positioned the user for. buy-yes and sell-no produce 'yes'; buy-no and sell-yes produce 'no'.",
+          "through": "String representation of the number of contracts bought or sold in this fill"
+        }
+      ],
+      "why": "The published canonical outcome_side is directional YES exposure. A fill changes native YES quantity by count_fp in that direction, independently of any cash posting or fee.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_position",
+        "inputs": [
+          "quantity",
+          "position_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "position_direction"
+            }
+          ]
+        }
+      }
     }
   ]
 }

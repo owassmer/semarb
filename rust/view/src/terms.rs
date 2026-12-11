@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use exact::amount::Rounding;
+use exact::amount::ScalarExpr;
 use exact::fees::FeeSchedule;
 use exact::instant::{Precision, UtcInstant};
 use exact::name::{Clock, Scoped};
@@ -193,13 +194,16 @@ pub struct SharedBookMirrorRule {
     pub full_payout: Q,
 }
 
-/// Declarative per-origin balance-affecting cash history specification establishing which live
-/// endpoints must complete cursor-to-EOF traversal from inception to license
-/// `ReconciliationWindow::CompleteFromGenesis`.
+/// Publisher-declared account history scope. A completed recorded unfiltered request/response
+/// chain under this law can establish inception coverage bound to a keeper attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CashHistorySpec {
     pub supports_genesis_from_api: bool,
     pub required_streams: Vec<String>,
+    /// Exact unfiltered endpoint paths governed by the coverage assertion. Pagination controls
+    /// may be appended; arbitrary account/type/market/time filters cannot establish inception.
+    pub unfiltered_paths: BTreeMap<String, String>,
+    pub position_inventory_stream: Option<String>,
 }
 
 /// Request priority tier declared on a feed endpoint (mapped directly onto `RateGovernor`).
@@ -479,6 +483,7 @@ pub struct FeedManifestSpec {
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum VenueTermRule {
+    PostingFormula(PostingFormulaSpec),
     FeeFormula(FeeFormulaSpec),
     OrderFeeFold(OrderFeeFoldSpec),
     Rebate(RebateSpec),
@@ -491,6 +496,15 @@ pub enum VenueTermRule {
     SharedBookMirror(SharedBookMirrorRule),
     CashHistoryStreams(CashHistorySpec),
     FeedManifest(FeedManifestSpec),
+}
+
+/// A published posting law evaluated on named, independently recorded occurrence values.
+/// The declaration's normal provenance, time window and listing scope govern applicability.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PostingFormulaSpec {
+    pub posting_kind: String,
+    pub inputs: Vec<String>,
+    pub expression: ScalarExpr<usize>,
 }
 
 /// One source-attributed, effective-dated venue term record folded into [`crate::View`].

@@ -12,12 +12,14 @@ codec = { path = "../codec" }
 exact = { path = "../exact" }
 intake = { path = "../intake" }
 rustix = { version = "1", features = ["fs", "process"] }
+serde = "1"
 serde_json = "1"
 tape = { path = "../tape" }
 view = { path = "../view" }
 wire = { path = "../wire" }
 
 [dev-dependencies]
+codec = { path = "../codec", features = ["test-fixtures"] }
 evidence = { path = "../evidence" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

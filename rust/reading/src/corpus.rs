@@ -392,8 +392,7 @@ impl Corpus {
         for lineage in view.source_lineages().values() {
             if let Some(active) = lineage.revisions.get(lineage.active_index) {
                 if let Some(ref bytes) = active.body {
-                    if let Ok(doc) =
-                        Document::of(active.version.clone(), Arc::from(bytes.as_slice()))
+                    if let Ok(doc) = Document::of(active.version.clone(), Arc::from(bytes.bytes()))
                     {
                         let _ = corpus.receive(doc);
                     }
@@ -419,7 +418,7 @@ impl Corpus {
                 continue;
             };
             let bytes: Arc<[u8]> = if let Some(ref inline) = active.body {
-                Arc::from(inline.as_slice())
+                Arc::from(inline.bytes())
             } else if active.body_stored {
                 let raw = active.version.digest.bytes();
                 if raw.len() != 32 {
@@ -432,6 +431,13 @@ impl Corpus {
             } else {
                 continue;
             };
+            if active.body_len.is_some_and(
+                |length| !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length),
+            ) {
+                return Err(
+                    "document byte length differs from its recorded source header".to_owned(),
+                );
+            }
             let doc = Document::of(active.version.clone(), bytes)
                 .map_err(|err| format!("document digest verification failed: {err}"))?;
             let _ = corpus.receive(doc);
@@ -765,5 +771,60 @@ impl Corpus {
             }
         }
         scope
+    }
+}
+
+#[cfg(test)]
+mod retained_blob_tests {
+    use super::*;
+    use exact::name::Scoped;
+    use view::{Event, Stamp};
+
+    #[test]
+    fn blob_loader_checks_the_complete_recorded_document_length() {
+        let bytes = include_bytes!(
+            "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+        );
+        let source = Source::of(Scoped::of(
+            b"governing-document",
+            b"forecastex_rulebook_pdf",
+        ));
+        let digest = view::source::sha256_digest(bytes);
+        let length = u64::try_from(bytes.len()).expect("publisher document length");
+        for declared_length in [length, length + 1] {
+            let mut view = View::new();
+            view.apply(
+                0,
+                Stamp {
+                    wall_ns: 1,
+                    monotonic_ns: 1,
+                },
+                &Event::SourceServed {
+                    source: source.clone(),
+                    digest: digest.clone(),
+                    version_tag: None,
+                    published_at: None,
+                    effective_at: None,
+                    supersedes: None,
+                    content_type: Some("application/pdf".to_owned()),
+                    body: None,
+                    body_len: Some(declared_length),
+                    body_stored: true,
+                },
+            );
+            let result = Corpus::from_view_with_loader(&view, |requested| {
+                assert_eq!(requested.as_slice(), digest.bytes());
+                Ok::<_, &'static str>(bytes.to_vec())
+            });
+            if declared_length == length {
+                let corpus = result.expect("complete publisher bytes");
+                let closure = corpus.close(std::slice::from_ref(&source));
+                assert_eq!(closure.documents.len(), 1);
+                assert_eq!(closure.documents[0].bytes(), bytes.as_slice());
+            } else {
+                assert!(matches!(result, Err(ref reason)
+                    if reason == "document byte length differs from its recorded source header"));
+            }
+        }
     }
 }

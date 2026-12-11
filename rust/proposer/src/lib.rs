@@ -39,11 +39,13 @@ pub mod bracket;
 pub mod credal;
 pub mod execution;
 pub mod growth;
+pub mod portfolio;
 pub mod qmath;
 pub mod replication;
 pub mod scan;
 pub mod semantic;
 pub mod simplex;
+pub mod sparse_portfolio;
 
 pub use bracket::{
     certify_dated_calendar_arb, check_tier1_bracket_verdict, evaluate_fee_expr,
@@ -63,9 +65,10 @@ pub use execution::{
     joint_cash_inventory_min_pnl, mutually_exclusive_short_margin, optimal_fragility_order,
     plan_originating_event_capacity, plan_self_financing_tranches, verify_clearing_margin,
     verify_disjoint_rfq_exit_partition, verify_funding_witness, verify_partial_fill_exposure,
-    verify_phase2_prefix_release, verify_sequential_prefix_exposure, AsyncLegFundingSpec, EscrowStatus, EscrowTransfer,
-    FundingSpec, FundingWitness, OriginatingEventCapacityPlan, OriginatingEventSpec,
-    PendingOrderInterval, PoolBalance, PoolKey, SequentialLegSpec, TreasuryState,
+    verify_phase2_prefix_release, verify_sequential_prefix_exposure, AsyncLegFundingSpec,
+    EscrowStatus, EscrowTransfer, FundingSpec, FundingWitness, OriginatingEventCapacityPlan,
+    OriginatingEventSpec, PendingOrderInterval, PoolBalance, PoolKey, SequentialLegSpec,
+    TreasuryState,
 };
 pub use growth::{
     allocate_across_pools, clears_davis_norman_transfer_wedge, counterfactual_pool_shadow_price,

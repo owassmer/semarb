@@ -1,0 +1,274 @@
+//! Compile recorded native occurrences against source-attributed posting declarations.
+//!
+//! Native decoders supply quantities, prices and directions; they do not supply expected
+//! posting amounts. This compiler only binds those inputs to an applicable retained term.
+//! `exact::conservation` evaluates it against the independently recorded keeper amount.
+//! Cursor completion is deliberately absent from this module's evidence vocabulary.
+
+use exact::conservation::{Occurrence, PostingTerm};
+use exact::name::{Scoped, Source};
+use exact::schema::SourceVersion;
+use view::{
+    AccountFact, Event, PositionFact, PostingInputs, RetainedSourceDocument, VenueTermRecord,
+    VenueTermRule, View,
+};
+
+/// Domain-separated deterministic identities survive pagination, restart and repeated delivery.
+/// The view also checks the full native identity and rejects conflicting integer identities.
+pub use view::source::evidence_identity as identity;
+
+/// Retain the exact raw frame once and bind every decoded posting occurrence to it. A frame's
+/// content identity is part of its source name, so successive account pages are observations,
+/// not accidental competing revisions of one governing document.
+pub fn retain_native_sources(
+    origin: &str,
+    channel: &str,
+    account: &str,
+    payload: &[u8],
+    events: &mut Vec<Event>,
+) {
+    let digest = view::source::sha256_digest(payload);
+    let hex = String::from_utf8(digest.lower_hex()).expect("hex is UTF-8");
+    let code = format!("{origin}/{account}/{channel}/{hex}");
+    let document = RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(b"venue-frame", code.as_bytes())),
+        payload.to_vec(),
+    );
+    let source = document.version().clone();
+    let mut evidence = Vec::new();
+    for event in events.iter() {
+        match event {
+            Event::BalanceAttested {
+                origin,
+                account,
+                asset,
+                ..
+            } => {
+                evidence.push(Event::AccountEvidence {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    asset: asset.clone(),
+                    fact: AccountFact::AttestationSource {
+                        source: source.clone(),
+                    },
+                });
+            }
+            Event::AccountEvidence {
+                origin,
+                account,
+                asset,
+                fact: AccountFact::PostingInputs { posting },
+            } => {
+                evidence.push(Event::AccountEvidence {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource {
+                        occurrence_id: posting.occurrence_id,
+                        source: source.clone(),
+                        record_id: posting.record_id.clone(),
+                    },
+                });
+            }
+            Event::PositionEvidence {
+                origin,
+                account,
+                fact: PositionFact::PostingInputs { posting },
+            } => {
+                evidence.push(Event::PositionEvidence {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    fact: PositionFact::OccurrenceSource {
+                        occurrence_id: posting.occurrence_id,
+                        source: source.clone(),
+                        record_id: posting.record_id.clone(),
+                    },
+                });
+            }
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::HistoryWindow { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => {}
+        }
+    }
+    if !evidence.is_empty() {
+        events.push(document.into_event());
+        events.append(&mut evidence);
+    }
+}
+
+pub fn retained_governing_source(
+    view: &View,
+    declaration: &VenueTermRecord,
+) -> Option<SourceVersion> {
+    view.retained_governing_source(declaration)
+}
+
+fn compile_one(
+    view: &View,
+    origin: &str,
+    posting: &PostingInputs,
+) -> Option<(Occurrence, PostingTerm, SourceVersion)> {
+    let declaration = view.posting_formula(origin, posting)?;
+    let VenueTermRule::PostingFormula(formula) = &declaration.rule else {
+        return None;
+    };
+    let source = retained_governing_source(view, declaration)?;
+    let mut inputs = Vec::new();
+    for name in &formula.inputs {
+        let mut matching = posting.inputs.iter().filter(|(field, _)| field == name);
+        inputs.push(matching.next()?.1.clone());
+        if matching.next().is_some() {
+            return None;
+        }
+    }
+    // Reject unused raw values too: changes to the decoder's semantic input contract must be
+    // reviewed alongside the declaration, rather than silently altering its interpretation.
+    if inputs.len() != posting.inputs.len() {
+        return None;
+    }
+    let digest = String::from_utf8(source.digest.lower_hex()).expect("hex is UTF-8");
+    let term_id = identity(&["posting-term", origin, &declaration.id, &digest]);
+    Some((
+        Occurrence {
+            id: posting.occurrence_id,
+            inputs,
+        },
+        PostingTerm {
+            id: term_id,
+            input_count: formula.inputs.len(),
+            expression: formula.expression.clone(),
+        },
+        source,
+    ))
+}
+
+/// Revisit pending inputs when account records or governing sources arrive. Missing time,
+/// provenance, applicability or inputs leave a precise unbound posting; they never acquire a
+/// fallback formula or an expected amount copied from the keeper.
+pub fn compile_pending(view: &View) -> Vec<Event> {
+    let mut events = Vec::new();
+    for ledger in view.accounts().values() {
+        for posting in ledger.posting_inputs.values() {
+            if ledger.posting_terms.contains_key(&posting.posting_id) {
+                continue;
+            }
+            let Some((occurrence, term, source)) = compile_one(view, &ledger.origin, posting)
+            else {
+                continue;
+            };
+            let term_id = term.id;
+            for fact in [
+                AccountFact::Occurrence { occurrence },
+                AccountFact::PostingTerm { term, source },
+                AccountFact::PostingCause {
+                    posting_id: posting.posting_id.clone(),
+                    occurrence_id: posting.occurrence_id,
+                    term_id,
+                    order_id: posting.order_id.clone(),
+                },
+            ] {
+                events.push(Event::AccountEvidence {
+                    origin: ledger.origin.clone(),
+                    account: ledger.account.clone(),
+                    asset: ledger.asset.clone(),
+                    fact,
+                });
+            }
+        }
+    }
+    for ((origin, account), ledger) in view.all_account_positions() {
+        for posting in ledger.posting_inputs.values() {
+            if ledger.posting_terms.contains_key(&(
+                view::scoped_key(posting.listing.id()),
+                posting.posting_id.clone(),
+            )) {
+                continue;
+            }
+            let Some((occurrence, term, source)) = compile_one(view, origin, posting) else {
+                continue;
+            };
+            let term_id = term.id;
+            for fact in [
+                PositionFact::Occurrence { occurrence },
+                PositionFact::PostingTerm { term, source },
+                PositionFact::PostingCause {
+                    listing: posting.listing.clone(),
+                    posting_id: posting.posting_id.clone(),
+                    occurrence_id: posting.occurrence_id,
+                    term_id,
+                },
+            ] {
+                events.push(Event::PositionEvidence {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    fact,
+                });
+            }
+        }
+    }
+    events
+}
+
+/// Retain locally archived governing documents while loading their declarations. Missing files
+/// stay acquisition obligations; bytes with the wrong digest are never retained as support for
+/// the requested version. Text posting terms additionally check their citation anchors when
+/// compiled. Binary governing artifacts retain their original bytes, not a text approximation.
+pub fn archived_documents(sources_dir: &std::path::Path, declarations: &[Event]) -> Vec<Event> {
+    let Some(rows) = sources_dir.parent() else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    let mut retained = std::collections::BTreeSet::new();
+    for event in declarations {
+        let Event::VenueTermDeclared(declaration) = event else {
+            continue;
+        };
+        for citation in &declaration.provenance {
+            let path = rows.join("evidence").join(&citation.file);
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if view::source::sha256_digest(&bytes) != citation.sha256 {
+                continue;
+            }
+            if !retained.insert((citation.doc_key.clone(), citation.sha256.bytes().to_vec())) {
+                continue;
+            }
+            events.push(
+                RetainedSourceDocument::from_bytes(
+                    Source::of(Scoped::of(
+                        b"governing-document",
+                        citation.doc_key.as_bytes(),
+                    )),
+                    bytes,
+                )
+                .into_event(),
+            );
+        }
+    }
+    events
+}

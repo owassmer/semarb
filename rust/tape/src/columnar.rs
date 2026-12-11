@@ -1202,6 +1202,7 @@ pub fn encode_columnar_block<W: Write>(
             | Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
             | Record::Word { .. }
             | Record::Stopped { .. } => {
                 let framed = encode_envelope(env)?;

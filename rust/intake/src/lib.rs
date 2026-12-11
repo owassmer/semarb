@@ -4,7 +4,9 @@
 //! equivalence across every record.
 
 pub mod fold;
+mod history;
 
 pub use codec::order_wire;
+pub use codec::provenance;
 pub use codec::terms;
 pub use fold::{ChannelStats, Count, Fold, FoldOutcome};

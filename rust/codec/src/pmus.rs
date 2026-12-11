@@ -11,12 +11,12 @@
 //!   COMPLETED posts signed `amount.value`, PENDING posts signed `advancedAmount.value`, REJECTED
 //!   posts `0`.
 
-use exact::name::{Agreement, Quantity, Scoped, Source};
+use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
 use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{Event, LifecycleKind, RfqAction};
+use view::{AccountFact, Event, LifecycleKind, PositionFact, PostingInputs, RfqAction};
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 use crate::DecodeError;
@@ -99,7 +99,11 @@ fn decode_balances(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
 
 fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let Some(activities) = val.get("activities").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing activities array"));
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing activities array",
+        ));
     };
     let mut events = Vec::new();
     for a in activities {
@@ -121,9 +125,9 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 } else {
                     ("passiveExecution", "passive")
                 };
-                let ex = tr
-                    .get(ex_key)
-                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("missing {ex_key}")))?;
+                let ex = tr.get(ex_key).ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, format!("missing {ex_key}"))
+                })?;
                 let ex_id = ex
                     .get("id")
                     .and_then(Value::as_str)
@@ -194,10 +198,62 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         ))
                     }
                 };
+                let cash_direction =
+                    if matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT") {
+                        Q::one().neg()
+                    } else {
+                        Q::one()
+                    };
+                let position_direction = match side {
+                    Side::Buy => Q::one(),
+                    Side::Sell => Q::one().neg(),
+                };
+                let no_contract =
+                    if matches!(intent, "ORDER_INTENT_BUY_SHORT" | "ORDER_INTENT_SELL_SHORT") {
+                        Q::one()
+                    } else {
+                        Q::zero()
+                    };
+                let occurrence_id =
+                    crate::accounting::identity(&[ORIGIN, account, "execution", ex_id]);
+                let principal_inputs = PostingInputs {
+                    occurrence_id,
+                    record_id: ex_id.to_owned(),
+                    posting_id: format!("trade_p:{ex_id}"),
+                    kind: "execution_principal".to_owned(),
+                    listing: listing(slug),
+                    inputs: vec![
+                        ("quantity".to_owned(), qty.clone()),
+                        ("yes_price".to_owned(), price.clone()),
+                        ("cash_direction".to_owned(), cash_direction),
+                        ("position_direction".to_owned(), position_direction),
+                        ("no_contract".to_owned(), no_contract),
+                    ],
+                    effective_at: effective_at.clone(),
+                    order_id: Some(order_id.to_owned()),
+                };
+                let mut position_inputs = principal_inputs.clone();
+                position_inputs.posting_id = format!("position:{ex_id}");
+                position_inputs.kind = "execution_position".to_owned();
                 if let Some(mkt) = tr.get("market").filter(|m| m.is_object()) {
                     if mkt.get("slug").and_then(Value::as_str).is_some() {
                         push_pmus_market(channel, &mut events, mkt)?;
                     }
+                }
+                if let Some(currency) = quote_currency(
+                    channel,
+                    [
+                        tr.get("price"),
+                        ex.get("lastPx"),
+                        ex.get("order").and_then(|order| order.get("price")),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                )? {
+                    events.push(Event::AgreementTerms {
+                        agreement: listing(slug),
+                        params: vec![currency],
+                    });
                 }
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
@@ -226,26 +282,94 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     trade_id: ex_id.to_owned(),
                     side,
                     price,
-                    qty,
+                    qty: qty.clone(),
                     fee,
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    fact: PositionFact::Posting {
+                        listing: listing(slug),
+                        posting_id: format!("position:{ex_id}"),
+                        quantity: match side {
+                            Side::Buy => qty,
+                            Side::Sell => qty.neg(),
+                        },
+                    },
+                });
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd_asset(),
+                    fact: AccountFact::PostingInputs {
+                        posting: principal_inputs,
+                    },
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    fact: PositionFact::PostingInputs {
+                        posting: position_inputs,
+                    },
                 });
             }
             "ACTIVITY_TYPE_POSITION_RESOLUTION" => {
-                let pr = a
-                    .get("positionResolution")
-                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing positionResolution"))?;
+                let pr = a.get("positionResolution").ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "missing positionResolution")
+                })?;
                 let slug = pr
                     .get("marketSlug")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing marketSlug"))?;
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "resolution missing nonempty marketSlug")
+                    })?;
+                let update_time = pr
+                    .get("updateTime")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "resolution missing nonempty updateTime")
+                    })?;
+                let effective_at = Some(parse_rfc3339(ORIGIN, update_time).ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "resolution invalid updateTime")
+                })?);
+                // PositionResolution publishes no resolution ID. Its tradeId is an associated
+                // trade and can be empty; use the exact native market and resolution timestamp
+                // together with any nonempty trade ID. The tuple preserves field boundaries,
+                // while a changed quantity under this identity remains a ledger conflict.
+                let trade_id = pr
+                    .get("tradeId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let record_id =
+                    serde_json::to_string(&(slug, update_time, trade_id)).map_err(|err| {
+                        DecodeError::new(ORIGIN, channel, format!("resolution identity: {err}"))
+                    })?;
                 let before = pr
                     .get("beforePosition")
                     .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing beforePosition"))?;
                 let net_val = before
                     .get("netPositionDecimal")
                     .or_else(|| before.get("netPosition"))
-                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing netPositionDecimal"))?;
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "missing netPositionDecimal")
+                    })?;
                 let net = parse_q_value(ORIGIN, channel, "netPositionDecimal", net_val)?;
+                let after = pr.get("afterPosition").ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "resolution missing afterPosition")
+                })?;
+                let after_qty = parse_q_value(
+                    ORIGIN,
+                    channel,
+                    "afterPosition.netPositionDecimal",
+                    after
+                        .get("netPositionDecimal")
+                        .or_else(|| after.get("netPosition"))
+                        .ok_or_else(|| {
+                            DecodeError::new(ORIGIN, channel, "resolution missing after quantity")
+                        })?,
+                )?;
                 let sides = pr
                     .get("market")
                     .and_then(|m| m.get("marketSides"))
@@ -263,10 +387,6 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         .get("price")
                         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing side price"))?,
                 )?;
-                let effective_at = before
-                    .get("updateTime")
-                    .and_then(Value::as_str)
-                    .and_then(|t| parse_rfc3339("polymarket-us", t));
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -274,7 +394,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     posting_id: format!("res:{slug}"),
                     amount: net.mul(&yes_px),
                     kind: "position_resolution".to_owned(),
-                    effective_at,
+                    effective_at: effective_at.clone(),
                 });
                 events.push(Event::Determination {
                     listing: listing(slug),
@@ -284,6 +404,39 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     label: "resolved".to_owned(),
                     preliminary: false,
                     stated_underlying: None,
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    fact: PositionFact::Posting {
+                        listing: listing(slug),
+                        posting_id: format!("resolution:{slug}"),
+                        quantity: after_qty.sub(&net),
+                    },
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    fact: PositionFact::PostingInputs {
+                        posting: PostingInputs {
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                account,
+                                "position-resolution",
+                                &record_id,
+                            ]),
+                            record_id,
+                            posting_id: format!("resolution:{slug}"),
+                            kind: "settlement_position".to_owned(),
+                            listing: listing(slug),
+                            inputs: vec![
+                                ("before_quantity".to_owned(), net),
+                                ("after_quantity".to_owned(), after_qty),
+                            ],
+                            effective_at,
+                            order_id: None,
+                        },
+                    },
                 });
             }
             "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
@@ -370,12 +523,80 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
     Ok(events)
 }
 
+/// Money objects carry their denomination independently of their numeric value. A missing
+/// currency supplies no declaration; competing currencies in one native contract frame reject.
+fn quote_currency<'a>(
+    channel: &str,
+    quotes: impl Iterator<Item = &'a Value>,
+) -> Result<Option<Param>, DecodeError> {
+    let mut currency: Option<&str> = None;
+    for quote in quotes {
+        let Some(declared) = quote.get("currency").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let declared = declared
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid native quote currency"))?;
+        if currency.is_some_and(|previous| previous != declared) {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                "conflicting native quote currencies",
+            ));
+        }
+        currency = Some(declared);
+    }
+    Ok(currency.map(|currency| Param {
+        quantity: Quantity::of(Scoped::of(b"term", b"quote_currency")),
+        value: ParamValue::Asset {
+            asset: Asset::of(Scoped::of(b"asset", currency.as_bytes())),
+        },
+    }))
+}
+
+fn book_quote_currency(channel: &str, book: &Value) -> Result<Option<Param>, DecodeError> {
+    let quotes = ["bids", "offers"]
+        .into_iter()
+        .filter_map(|side| book.get(side).and_then(Value::as_array))
+        .flatten()
+        .flat_map(|level| {
+            ["px", "price"]
+                .into_iter()
+                .filter_map(move |field| level.get(field))
+        });
+    quote_currency(channel, quotes)
+}
+
+fn book_currency_event(channel: &str, book: &Value, slug: &str) -> Result<Vec<Event>, DecodeError> {
+    Ok(match book_quote_currency(channel, book)? {
+        Some(currency) => vec![Event::AgreementTerms {
+            agreement: listing(slug),
+            params: vec![currency],
+        }],
+        None => Vec::new(),
+    })
+}
+
 fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result<(), DecodeError> {
     let slug = m
         .get("slug")
         .and_then(Value::as_str)
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "market missing slug"))?;
     let mut params = Vec::new();
+    let quotes = ["bestBidQuote", "bestAskQuote"]
+        .into_iter()
+        .filter_map(|field| m.get(field))
+        .chain(
+            m.get("marketSides")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|side| side.get("quote")),
+        );
+    if let Some(currency) = quote_currency(channel, quotes)? {
+        params.push(currency);
+    }
     if let Some(desc) = m.get("description").and_then(Value::as_str) {
         if !desc.is_empty() {
             params.push(Param {
@@ -498,11 +719,7 @@ fn parse_pmus_book_levels(
     Ok(out)
 }
 
-fn decode_rest_book(
-    channel: &str,
-    stream_id: u64,
-    val: &Value,
-) -> Result<Vec<Event>, DecodeError> {
+fn decode_rest_book(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let md = match val.get("marketData") {
         Some(v) => v,
         None => val,
@@ -513,7 +730,8 @@ fn decode_rest_book(
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "book missing marketSlug"))?;
     let bids = parse_pmus_book_levels(channel, md.get("bids").and_then(Value::as_array))?;
     let asks = parse_pmus_book_levels(channel, md.get("offers").and_then(Value::as_array))?;
-    Ok(vec![Event::BookSnapshot {
+    let mut events = book_currency_event(channel, md, slug)?;
+    events.push(Event::BookSnapshot {
         origin: ORIGIN.to_owned(),
         stream_id,
         listing: listing(slug),
@@ -521,7 +739,8 @@ fn decode_rest_book(
         bids,
         asks,
         sequence: None,
-    }])
+    });
+    Ok(events)
 }
 
 fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
@@ -606,6 +825,12 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
                 | "ORDER_STATE_REJECTED"
                 | "ORDER_STATE_EXPIRED"
         );
+        if let Some(currency) = quote_currency(channel, o.get("price").into_iter())? {
+            events.push(Event::AgreementTerms {
+                agreement: listing(slug),
+                params: vec![currency],
+            });
+        }
         events.push(Event::OrderState {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -624,6 +849,8 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
     Ok(events)
 }
 
+/// Per-position attestations are facts of each page. A terminal page alone is deliberately not
+/// promoted to a complete inventory: acquisition must establish the entire pagination scope.
 fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     if let Some(pos_map) = val.get("positions").and_then(Value::as_object) {
@@ -654,11 +881,12 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(slug),
                 qty,
                 cost_basis,
                 realized_pnl,
+                unrealized_pnl: None,
             });
         }
         return Ok(events);
@@ -687,11 +915,12 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(slug),
                 qty,
                 cost_basis,
                 realized_pnl: None,
+                unrealized_pnl: None,
             });
         }
         return Ok(events);
@@ -781,7 +1010,8 @@ fn decode_ws_markets(
             .get("sequence")
             .or_else(|| val.get("sequence"))
             .and_then(Value::as_u64);
-        let mut events = vec![Event::BookSnapshot {
+        let mut events = book_currency_event(channel, md, slug)?;
+        events.push(Event::BookSnapshot {
             origin: ORIGIN.to_owned(),
             stream_id,
             listing: listing(slug),
@@ -789,7 +1019,7 @@ fn decode_ws_markets(
             bids,
             asks,
             sequence: seq,
-        }];
+        });
         if let Some(state_s) = md.get("state").and_then(Value::as_str) {
             let lifecycle = match state_s {
                 "MARKET_STATE_SUSPENDED" | "MARKET_STATE_HALTED" => Some(LifecycleKind::Halted),
@@ -821,7 +1051,8 @@ fn decode_ws_markets(
             })?;
         let bids = parse_pmus_book_levels(channel, mdl.get("bids").and_then(Value::as_array))?;
         let asks = parse_pmus_book_levels(channel, mdl.get("offers").and_then(Value::as_array))?;
-        return Ok(vec![Event::BookSnapshot {
+        let mut events = book_currency_event(channel, mdl, slug)?;
+        events.push(Event::BookSnapshot {
             origin: ORIGIN.to_owned(),
             stream_id,
             listing: listing(slug),
@@ -829,7 +1060,8 @@ fn decode_ws_markets(
             bids,
             asks,
             sequence: None,
-        }]);
+        });
+        return Ok(events);
     }
     if let Some(tr) = val.get("trade") {
         let slug = tr
@@ -922,11 +1154,8 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
         let mut events = Vec::new();
         if let Some(exec) = upd.get("execution") {
             if let Some(ord) = exec.get("order").filter(|o| o.is_object()) {
-                let mut ord_events = decode_orders(
-                    channel,
-                    account,
-                    &serde_json::json!({ "order": ord }),
-                )?;
+                let mut ord_events =
+                    decode_orders(channel, account, &serde_json::json!({ "order": ord }))?;
                 events.append(&mut ord_events);
                 let ex_type = exec.get("type").and_then(Value::as_str);
                 if matches!(
@@ -985,7 +1214,11 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
     if let Some(pos_sub) = val.get("positionSubscription") {
         let slug = pos_sub
             .get("marketSlug")
-            .or_else(|| pos_sub.get("afterPosition").and_then(|p| p.get("marketSlug")))
+            .or_else(|| {
+                pos_sub
+                    .get("afterPosition")
+                    .and_then(|p| p.get("marketSlug"))
+            })
             .and_then(Value::as_str);
         if let (Some(slug), Some(after)) = (slug, pos_sub.get("afterPosition")) {
             let net_v = after
@@ -1006,11 +1239,12 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
             return Ok(vec![Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(slug),
                 qty,
                 cost_basis,
                 realized_pnl: None,
+                unrealized_pnl: None,
             }]);
         }
         return Ok(Vec::new());

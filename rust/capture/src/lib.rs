@@ -18,9 +18,11 @@
 //!   worst-case loss room, endpoint allowlist, unique `client_order_id`, pre-write monotonic
 //!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
 
+pub mod decisions;
 pub mod feeds;
 pub mod governing;
 pub mod governor;
+pub mod liquidity;
 pub mod orders;
 
 use std::collections::BTreeMap;
@@ -262,7 +264,8 @@ impl AsyncTapeSink {
         writer: Arc<TapeWriter>,
         stop: StopSignal,
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
-        let (tx, rx) = mpsc::sync_channel::<(clock::Stamp, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
+        let (tx, rx) =
+            mpsc::sync_channel::<(clock::Stamp, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
         let jh = thread::Builder::new()
             .name("tape-writer".to_owned())
             .spawn(move || {
@@ -435,56 +438,60 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
     if let Some(sources_dir) = codec::terms::locate_sources_dir() {
-        if let Ok(entries) = fs::read_dir(&sources_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|e| match e {
-                    Ok(ent) => Some(ent.path()),
-                    Err(_) => None,
-                })
-                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-                .collect();
-            paths.sort();
-            let terms_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-            for path in paths {
-                if let Ok(raw_bytes) = fs::read(&path) {
-                    match codec::terms::decode_venue_terms(&raw_bytes) {
-                        Ok(term_events) => {
-                            let _ = rate_governor.configure_from_term_events(&term_events);
-                            let mut file_origin: Option<String> = None;
-                            for ev in &term_events {
-                                if let view::Event::VenueTermDeclared(rec) = ev {
-                                    if file_origin.is_none() {
-                                        file_origin = Some(rec.origin.clone());
-                                    }
-                                    if let VenueTermRule::FeedManifest(mf) = &rec.rule {
-                                        manifests.insert(rec.origin.clone(), mf.clone());
-                                    }
-                                }
-                            }
-                            if let Some(origin) = file_origin {
-                                let _ = writer.append_with_class(
-                                    Record::Frame {
-                                        stream_id: terms_stream,
-                                        origin,
-                                        channel: "venue/terms".to_owned(),
-                                        account: String::new(),
-                                        direction: Direction::In,
-                                        kind: 200,
-                                        payload: raw_bytes,
-                                    },
-                                    StorageClass::Permanent,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "capture: venue terms load warning ({}): {err}",
-                                path.display()
-                            );
-                        }
-                    }
+        let bundle = match codec::provenance::load_source_bundle(&sources_dir) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("capture source bundle: {error}"),
+                ))
+            }
+        };
+        let _ = rate_governor.configure_from_term_events(&bundle.declarations);
+        for event in &bundle.declarations {
+            if let view::Event::VenueTermDeclared(term) = event {
+                if let VenueTermRule::FeedManifest(manifest) = &term.rule {
+                    manifests.insert(term.origin.clone(), manifest.clone());
                 }
             }
+        }
+        let terms_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+        for source in bundle.frames {
+            if let Err(error) = writer.append_with_class(
+                Record::Frame {
+                    stream_id: terms_stream,
+                    origin: source.origin,
+                    channel: source.channel,
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: source.payload,
+                },
+                StorageClass::Permanent,
+            ) {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("record source bundle: {error}"),
+                ));
+            }
+        }
+        if let Err(error) = writer.flush() {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("flush source bundle: {error}"),
+            ));
         }
     }
 
@@ -538,6 +545,42 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     format!("spawn governing-fetcher: {err}"),
                 ))
             }
+        }
+    }
+
+    // Derived decisions use a separate read-only local lane. Slow witness persistence never
+    // occupies the money-moving order admission queue and needs no order authorization.
+    let decision_submissions =
+        match tape::submission::Submissions::bind_decisions(&config.directory) {
+            Ok(listener) => listener,
+            Err(error) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("bind decision socket: {error}"),
+                ))
+            }
+        };
+    let decision_writer = Arc::clone(&writer);
+    let decision_stop = stop.clone();
+    match thread::Builder::new()
+        .name("decision-records".to_owned())
+        .spawn(move || {
+            decisions::serve(decision_submissions, decision_writer, decision_stop);
+        }) {
+        Ok(handle) => handles.push(handle),
+        Err(error) => {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("spawn decision recorder: {error}"),
+            ))
         }
     }
 
@@ -598,16 +641,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
-                orders::serve_order_boundary(
-                    submissions,
-                    w,
-                    c,
-                    t,
-                    host_overrides,
-                    tws_cfg,
-                    gov,
-                    s,
-                );
+                orders::serve_order_boundary(submissions, w, c, t, host_overrides, tws_cfg, gov, s);
             }) {
             Ok(h) => handles.push(h),
             Err(err) => {
@@ -711,10 +745,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                         symbol_requires_auth,
                         ..
                     } => !symbol_channels.is_empty() && (!*symbol_requires_auth || has_creds),
-                    WsSubscribeGrammar::NestedSubscribeObject { symbol_channels, .. }
-                    | WsSubscribeGrammar::TypedChannelEnvelope { symbol_channels, .. } => {
-                        !symbol_channels.is_empty()
+                    WsSubscribeGrammar::NestedSubscribeObject {
+                        symbol_channels, ..
                     }
+                    | WsSubscribeGrammar::TypedChannelEnvelope {
+                        symbol_channels, ..
+                    } => !symbol_channels.is_empty(),
                 };
             if !has_init && !has_sym {
                 continue;

@@ -77,8 +77,13 @@ pub fn format_q_decimal_ceil(q: &Q, decimals: u32) -> Result<String, String> {
     let scaled_q = aligned.mul(&Q::from_u64(scale_u64));
     let whole_mag = match scaled_q.floored().floor {
         Int::Zero => Mag::zero(),
-        Int::Of { sign: Sign::Pos, mag } => mag.into_mag(),
-        Int::Of { sign: Sign::Neg, .. } => {
+        Int::Of {
+            sign: Sign::Pos,
+            mag,
+        } => mag.into_mag(),
+        Int::Of {
+            sign: Sign::Neg, ..
+        } => {
             return Err("unexpected negative scaled value".to_owned());
         }
     };
@@ -126,7 +131,12 @@ pub fn encode_order_submission(
 ) -> Result<Vec<u8>, String> {
     let (method, target) = view
         .primary_submit_endpoint(&intent.origin, at)
-        .ok_or_else(|| format!("no active submit endpoint declared for origin {:?}", intent.origin))?;
+        .ok_or_else(|| {
+            format!(
+                "no active submit endpoint declared for origin {:?}",
+                intent.origin
+            )
+        })?;
     let tags = [("order_entry".to_owned(), "api".to_owned())];
     let terms = view
         .resolve_venue_terms(
@@ -199,7 +209,9 @@ pub fn encode_order_submission(
             };
             let tif_str = match intent.time_in_force {
                 TimeInForce::ImmediateOrCancel => "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
-                TimeInForce::GoodTillCanceled | TimeInForce::Day => "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+                TimeInForce::GoodTillCanceled | TimeInForce::Day => {
+                    "TIME_IN_FORCE_GOOD_TILL_CANCEL"
+                }
             };
             json!({
                 "marketSlug": intent.listing_code,
@@ -253,8 +265,14 @@ pub fn encode_order_submission(
                 TimeInForce::Day => "DAY",
             };
             let mut con_id: Option<i64> = None;
-            if let Some(q) = view.listing_param_scalar(&intent.origin, &intent.listing_code, b"con_id") {
-                if let Int::Of { sign: Sign::Pos, mag } = q.floored().floor {
+            if let Some(q) =
+                view.listing_param_scalar(&intent.origin, &intent.listing_code, b"con_id")
+            {
+                if let Int::Of {
+                    sign: Sign::Pos,
+                    mag,
+                } = q.floored().floor
+                {
                     if let Mag::Small { value } = mag.into_mag() {
                         if let Ok(v) = i64::try_from(value) {
                             con_id = Some(v);
@@ -266,7 +284,9 @@ pub fn encode_order_submission(
                 l.params.iter().find_map(|p| {
                     if p.quantity.id().code() == b"exchange" {
                         if let ParamValue::Quantity { quantity } = &p.value {
-                            return Some(String::from_utf8_lossy(quantity.id().code()).into_owned());
+                            return Some(
+                                String::from_utf8_lossy(quantity.id().code()).into_owned(),
+                            );
                         }
                     }
                     None
@@ -276,7 +296,9 @@ pub fn encode_order_submission(
                 l.params.iter().find_map(|p| {
                     if p.quantity.id().code() == b"sec_type" {
                         if let ParamValue::Quantity { quantity } = &p.value {
-                            return Some(String::from_utf8_lossy(quantity.id().code()).into_owned());
+                            return Some(
+                                String::from_utf8_lossy(quantity.id().code()).into_owned(),
+                            );
                         }
                     }
                     None
@@ -410,7 +432,10 @@ pub fn decode_order_wire(
                     Some("good_till_canceled" | "immediate_or_cancel" | "fill_or_kill") => {}
                     _ => return Err("invalid_order_time_in_force"),
                 }
-                match obj.get("self_trade_prevention_type").and_then(Value::as_str) {
+                match obj
+                    .get("self_trade_prevention_type")
+                    .and_then(Value::as_str)
+                {
                     Some("taker_at_cross" | "maker") => {}
                     _ => return Err("invalid_order_stp"),
                 }
@@ -462,7 +487,11 @@ pub fn decode_order_wire(
             }
             let limit_price = obj
                 .get("price")
-                .and_then(|p| p.get("value").and_then(read_json_q).or_else(|| read_json_q(p)))
+                .and_then(|p| {
+                    p.get("value")
+                        .and_then(read_json_q)
+                        .or_else(|| read_json_q(p))
+                })
                 .ok_or("invalid_order_body_price")?;
             Ok(DecodedOrderWire {
                 listing_code: slug.to_owned(),
@@ -651,7 +680,7 @@ mod tests {
         }
 
         // Declare one listing per venue (kalshi, polymarket-us, coinbase, ibkr).
-        let setup = [
+        let mut setup = [
             // Kalshi
             Event::AgreementTerms {
                 agreement: Agreement::of(Scoped::of(b"kalshi series", b"KXRT")),
@@ -788,7 +817,15 @@ mod tests {
                 legs: Vec::new(),
             },
         ];
-        for (idx, ev) in setup.iter().enumerate() {
+        for (idx, ev) in setup.iter_mut().enumerate() {
+            if let Event::ListingDeclared { params, .. } = ev {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"quote_currency")),
+                    value: ParamValue::Asset {
+                        asset: exact::name::Asset::of(Scoped::of(b"asset", b"USD")),
+                    },
+                });
+            }
             let cut = u64::try_from(idx + 1).expect("u64");
             view.apply(
                 cut,
@@ -802,10 +839,50 @@ mod tests {
         let at = crate::num::parse_rfc3339("test", "2026-12-10T07:00:00Z").expect("utc");
 
         let cases = [
-            ("kalshi", "k-acct", "KXRT-1", Side::Sell, "2.00", "0.45", "1.15", "POST", "/trade-api/v2/portfolio/events/orders"),
-            ("polymarket-us", "p-acct", "pm-rt-1", Side::Buy, "5.00", "0.40", "2.10", "POST", "/v1/orders"),
-            ("coinbase", "cb-acct", "BTC-USD", Side::Buy, "0.0100", "1000.00", "10.09", "POST", "/api/v3/brokerage/orders"),
-            ("ibkr", "DUR426496", "CFBTC_12102616_46000_YES", Side::Buy, "1", "0.01", "0.02", "TWS", "PlaceOrder"),
+            (
+                "kalshi",
+                "k-acct",
+                "KXRT-1",
+                Side::Sell,
+                "2.00",
+                "0.45",
+                "1.15",
+                "POST",
+                "/trade-api/v2/portfolio/events/orders",
+            ),
+            (
+                "polymarket-us",
+                "p-acct",
+                "pm-rt-1",
+                Side::Buy,
+                "5.00",
+                "0.40",
+                "2.10",
+                "POST",
+                "/v1/orders",
+            ),
+            (
+                "coinbase",
+                "cb-acct",
+                "BTC-USD",
+                Side::Buy,
+                "0.0100",
+                "1000.00",
+                "10.09",
+                "POST",
+                "/api/v3/brokerage/orders",
+            ),
+            (
+                "ibkr",
+                "DUR426496",
+                "CFBTC_12102616_46000_YES",
+                Side::Buy,
+                "1",
+                "0.01",
+                "0.02",
+                "TWS",
+                "PlaceOrder",
+            ),
         ];
         for (origin, acct, code, side, qty_s, px_s, debit_s, exp_m, exp_t) in cases {
             let intent = OutboundOrderIntent {
@@ -829,11 +906,17 @@ mod tests {
             let decoded = decode_order_wire(origin, &env["body"], &view).expect("decode roundtrip");
             assert_eq!(decoded.listing_code, code);
             assert!(decoded.side == side, "{origin} side round-trip mismatch");
-            let OrderQtyWire::ContractsAtLimit { qty, limit_price, .. } = decoded.qty else {
+            let OrderQtyWire::ContractsAtLimit {
+                qty, limit_price, ..
+            } = decoded.qty
+            else {
                 panic!("expected ContractsAtLimit");
             };
             assert!(qty == intent.qty, "{origin} qty round-trip mismatch");
-            assert!(limit_price == intent.limit_price, "{origin} price round-trip mismatch");
+            assert!(
+                limit_price == intent.limit_price,
+                "{origin} price round-trip mismatch"
+            );
         }
 
         // Direct SELL on FORECASTX MUST be refused cleanly by encoder (`admits_sell = false`)!

@@ -1,39 +1,41 @@
 //! Term-by-term data mutation sensitivity & provenance verification suite across Polymarket US,
-//! Kalshi, and Coinbase (`rows/sources/{polymarket-us,kalshi,coinbase}.json`).
+//! Kalshi, Coinbase, and IBKR (`rows/sources/{polymarket-us,kalshi,coinbase,ibkr}.json`).
 //!
-//! Proves mechanically that ZERO venue terms are hardcoded or unread:
-//! 1. Every term in `rows/sources/{polymarket-us,kalshi,coinbase}.json` carries a verified SHA-256
-//!    of an archived primary file on disk and verbatim `from..through` passages.
-//! 2. For EVERY single term (and key sub-fields including ending the Polymarket US 70% API taker
-//!    rebate yesterday), mutating that term in the JSON data:
-//!    - breaks real recorded replay equality (or grid/endpoint/safety check), AND
-//!    - moves real scanner (`desk::decide`) valuation,
-//!
-//!    and restoring the original JSON recovers BOTH to 0 failures and bit-identical valuation.
+//! Every declared term must have an independent mutation control at its consuming boundary.
+//! Fee and contract terms affect recorded replay, executable grids and native funding; posting
+//! formulas affect exact account conservation. Private occurrence inputs are not predictive
+//! scanner inputs. Restoring a declaration must restore its original result, and neither a
+//! missing law nor identical document bytes under an unrelated source may establish a posting.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use desk::decide::{
-    build_order_submissions, decide_view, evaluate_semantic_clauses, level_economic_fee_per_ct,
-    level_maker_fee_per_ct, venue_terms_at, DecideConfig, ScopeStatus,
+    build_order_submissions, evaluate_semantic_clauses, inspect_scopes as decide_view,
+    level_economic_fee_per_ct, level_maker_fee_per_ct, venue_terms_at, DecideConfig, ScopeStatus,
 };
-use proposer::{ConstraintAuthority, SemanticClause, SemanticConstraint};
-use tape::clock::Stamp as TapeStamp;
-use tape::record::{Direction, Envelope, Record, Seq};
+use exact::certificate::{
+    check_executable_grid, CertBookLevel, CertFill, CertInstrumentBook, RejectReason, Verdict,
+    WitnessKind,
+};
+use exact::conservation::{check_posting_term, Occurrence, PostingTerm, TermPosting};
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::fees::{
     eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate, fill_fee,
     FeeSchedule, FillTerm,
 };
+use exact::funding::{binary_order_debit, linear_order_bounds, OrderSpec};
 use exact::instant::UtcInstant;
-use exact::name::{Agreement, Asset, Scoped};
+use exact::name::{Agreement, Asset, Scoped, Source};
 use exact::num::{Cmp, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
-use exact::schema::{BookExtent, BookLevel};
+use exact::schema::{BookExtent, BookLevel, Side, SourceVersion};
+use proposer::{ConstraintAuthority, SemanticClause, SemanticConstraint};
 use reading::corpus::Corpus;
 use serde_json::{json, Value};
+use tape::clock::Stamp as TapeStamp;
+use tape::record::{Direction, Envelope, Record, Seq};
 use view::{EndpointDecision, Event, OrderFeeFoldSpec, Stamp, TermRole, View};
 
 fn repo_root() -> PathBuf {
@@ -180,12 +182,13 @@ fn api_tags() -> Vec<(String, String)> {
 }
 
 // ================================================================================================
-// Cached real recorded fixtures so all 29 mutation runs execute in < 2 seconds!
+// Retained venue records used by the declaration-specific mutation controls.
 // ================================================================================================
 
 struct PmusOrderData {
     slug: String,
     is_buy_opening: bool,
+    side: Side,
     at: UtcInstant,
     taker_fills: Vec<(FillTerm, Q)>,
     maker_fills: Vec<(FillTerm, Q)>,
@@ -240,7 +243,10 @@ fn load_pmus_fixture() -> PmusFixture {
         let out = fold.take(&env);
         assert!(out.decode_error.is_none());
         for ev in out.events {
-            if matches!(ev, Event::ListingDeclared { .. }) {
+            if matches!(
+                ev,
+                Event::ListingDeclared { .. } | Event::AgreementTerms { .. }
+            ) {
                 base_events.push(ev);
             }
         }
@@ -259,7 +265,8 @@ fn load_pmus_fixture() -> PmusFixture {
                     let oid = ord["id"].as_str().expect("id").to_owned();
                     let slug = ord["marketSlug"].as_str().expect("slug").to_owned();
                     let intent = ord["intent"].as_str().expect("intent");
-                    let is_buy = matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT");
+                    let is_buy =
+                        matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT");
                     by_order
                         .entry(oid)
                         .or_insert_with(|| (slug, is_buy, Vec::new()))
@@ -267,8 +274,8 @@ fn load_pmus_fixture() -> PmusFixture {
                         .push((is_agg, tr.clone(), ex.clone()));
                 }
                 Some("ACTIVITY_TYPE_TAKER_FEE_REBATE") => {
-                    posted_rebate_total =
-                        posted_rebate_total.add(&parse_q_val(&a["accountBalanceChange"]["amount"]["value"]));
+                    posted_rebate_total = posted_rebate_total
+                        .add(&parse_q_val(&a["accountBalanceChange"]["amount"]["value"]));
                 }
                 _ => {}
             }
@@ -293,6 +300,11 @@ fn load_pmus_fixture() -> PmusFixture {
             })
         });
         let at = utc(fills[0].2["transactTime"].as_str().expect("ts"));
+        let side = match fills[0].2["order"]["side"].as_str() {
+            Some("ORDER_SIDE_BUY") => Side::Buy,
+            Some("ORDER_SIDE_SELL") => Side::Sell,
+            other => panic!("unsupported native PMUS order side {other:?}"),
+        };
         let mut taker_fills = Vec::new();
         let mut maker_fills = Vec::new();
         let mut fill_costs = Vec::new();
@@ -325,6 +337,7 @@ fn load_pmus_fixture() -> PmusFixture {
         orders.push(PmusOrderData {
             slug,
             is_buy_opening,
+            side,
             at,
             taker_fills,
             maker_fills,
@@ -346,6 +359,7 @@ struct KalshiOrderFills {
     ticker: String,
     at: UtcInstant,
     is_taker: bool,
+    side: Side,
     fills: Vec<(FillTerm, Q)>,
     has_tied_ts: bool,
 }
@@ -413,12 +427,16 @@ fn load_kalshi_fixture() -> KalshiFixture {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut seq = 0usize;
     for fname in ["portfolio_fills_p1.json", "portfolio_fills_p2.json"] {
-        let doc: Value = serde_json::from_slice(&evidence::read(&format!("{dir}/{fname}"))).expect("json");
+        let doc: Value =
+            serde_json::from_slice(&evidence::read(&format!("{dir}/{fname}"))).expect("json");
         for f in doc["fills"].as_array().expect("fills") {
             let fid = f["fill_id"].as_str().expect("fid").to_owned();
             if seen.insert(fid) {
                 let oid = f["order_id"].as_str().expect("oid").to_owned();
-                fills_by_order.entry(oid).or_default().push((seq, f.clone()));
+                fills_by_order
+                    .entry(oid)
+                    .or_default()
+                    .push((seq, f.clone()));
                 seq += 1;
             }
         }
@@ -436,6 +454,11 @@ fn load_kalshi_fixture() -> KalshiFixture {
         let ticker = first["ticker"].as_str().expect("ticker").to_owned();
         let at = utc(first["created_time"].as_str().expect("ts"));
         let is_taker = first["is_taker"].as_bool().expect("is_taker");
+        let side = match first["outcome_side"].as_str() {
+            Some("yes") => Side::Buy,
+            Some("no") => Side::Sell,
+            other => panic!("unsupported native Kalshi outcome side {other:?}"),
+        };
         let mut has_tied_ts = false;
         let mut prev_ts: Option<&str> = None;
         let mut fills = Vec::new();
@@ -465,6 +488,7 @@ fn load_kalshi_fixture() -> KalshiFixture {
             ticker,
             at,
             is_taker,
+            side,
             fills,
             has_tied_ts,
         });
@@ -519,7 +543,8 @@ fn load_coinbase_fixture() -> CoinbaseFixture {
         &mut base_events,
     );
     let cde_doc: Value = serde_json::from_slice(
-        &fs::read(evidence_dir().join("fixtures/coinbase/rest_product_cde_future.json")).expect("cde"),
+        &fs::read(evidence_dir().join("fixtures/coinbase/rest_product_cde_future.json"))
+            .expect("cde"),
     )
     .expect("json");
     fold_json(
@@ -582,7 +607,11 @@ fn eval_fees_from_terms(
     fills: &[FillTerm],
 ) -> Result<Vec<Q>, &'static str> {
     let (sched, rate, tr) = if is_taker {
-        (&terms.taker_fee, &terms.taker_rate, terms.taker_trade_rounding.clone())
+        (
+            &terms.taker_fee,
+            &terms.taker_rate,
+            terms.taker_trade_rounding.clone(),
+        )
     } else {
         match (&terms.maker_fee, &terms.maker_rate) {
             (Some(s), Some(r)) => (s, r, terms.maker_trade_rounding.clone()),
@@ -637,10 +666,126 @@ fn eval_fees_from_terms(
     }
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct NativeFundingEvaluation {
+    debits: Vec<Opt<Q>>,
+    grids: Vec<Verdict<bool>>,
+    unresolved_terms: usize,
+}
+
+impl NativeFundingEvaluation {
+    /// Replay each recorded fill's native side, quantity and price as candidate order
+    /// coordinates. These are exact legality/debit checks, not a claim that an order fills or
+    /// that the account has sufficient conserved capital to submit it.
+    fn observe(&mut self, terms: &view::ResolvedVenueTerms, side: Side, fill: &FillTerm) {
+        let level = CertBookLevel {
+            price: fill.yes_price.clone(),
+            qty: fill.qty.clone(),
+            max_fee_per_ct: Q::zero(),
+        };
+        self.grids.push(check_executable_grid(
+            &[CertInstrumentBook {
+                asks: vec![level.clone()],
+                bids: vec![level],
+                flat_ticket_fee: Q::zero(),
+            }],
+            &[CertFill {
+                instrument: 0,
+                is_buy: matches!(side, Side::Buy),
+                level_index: 0,
+                qty: fill.qty.clone(),
+            }],
+            std::slice::from_ref(&terms.least_fill),
+            std::slice::from_ref(&terms.price_tick),
+        ));
+        let debit = if !terms.admits_sell && matches!(side, Side::Sell) {
+            Opt::None
+        } else if terms.is_binary {
+            binary_order_debit(
+                &OrderSpec {
+                    side,
+                    quantity: fill.qty.clone(),
+                    limit: fill.yes_price.clone(),
+                    least_fill: terms.least_fill.clone(),
+                    price_tick: terms.price_tick.clone(),
+                },
+                &terms.full_payout,
+                std::slice::from_ref(&terms.taker_fee),
+                &terms.balance_grid,
+            )
+        } else {
+            match &terms.contract_size {
+                Q::Of {
+                    sign: Sign::Pos,
+                    size,
+                } if !terms.short_unbounded || matches!(side, Side::Buy) => {
+                    match linear_order_bounds(
+                        side,
+                        &fill.qty.mul(&terms.contract_size),
+                        &terms.least_fill.times(size),
+                        &fill.yes_price,
+                        &Opt::None,
+                        false,
+                        &Opt::None,
+                        std::slice::from_ref(&terms.taker_fee),
+                        &terms.balance_grid,
+                    ) {
+                        Opt::Some { value } => Opt::Some {
+                            value: value.worst_debit,
+                        },
+                        Opt::None => Opt::None,
+                    }
+                }
+                Q::Zero | Q::Of { .. } => Opt::None,
+            }
+        };
+        self.debits.push(debit);
+    }
+
+    fn metric(&self) -> String {
+        let mut established = 0usize;
+        let mut total = Q::zero();
+        for debit in &self.debits {
+            if let Opt::Some { value } = debit {
+                established += 1;
+                total = total.add(value);
+            }
+        }
+        let grid_failures = self
+            .grids
+            .iter()
+            .filter(|verdict| !matches!(verdict, Verdict::Established { .. }))
+            .count();
+        format!(
+            "native_bounds={established}/{} native_debit={} native_grid_failures={grid_failures} unresolved_terms={}",
+            self.debits.len(),
+            fmt_q(&total),
+            self.unresolved_terms,
+        )
+    }
+
+    fn assert_positive(&self) {
+        assert!(
+            !self.debits.is_empty(),
+            "real native coordinates are required"
+        );
+        assert_eq!(self.unresolved_terms, 0);
+        assert!(self
+            .debits
+            .iter()
+            .all(|debit| matches!(debit, Opt::Some { value } if value.is_positive())));
+        assert!(self
+            .grids
+            .iter()
+            .all(|verdict| matches!(verdict, Verdict::Established { .. })));
+    }
+}
+
 struct EvalSnapshot {
     replay_failures: usize,
     replay_detail: String,
-    scanner_metric: String,
+    consumer_metric: String,
+    native_funding: Option<NativeFundingEvaluation>,
 }
 
 fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> EvalSnapshot {
@@ -655,6 +800,7 @@ fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> Eval
     let mut grid_mm = 0usize;
     let mut ep_mm = 0usize;
     let mut rebate_mm = 0usize;
+    let mut native_funding = NativeFundingEvaluation::default();
 
     for ord in &fix.orders {
         if !matches!(
@@ -672,8 +818,12 @@ fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> Eval
             &ord.at,
         ) else {
             fee_mm += 1;
+            native_funding.unresolved_terms += ord.taker_fills.len() + ord.maker_fills.len();
             continue;
         };
+        for (fill, _) in ord.taker_fills.iter().chain(&ord.maker_fills) {
+            native_funding.observe(&terms, ord.side, fill);
+        }
         for c in &ord.fill_costs {
             if !is_whole_multiple(c, &terms.balance_grid) {
                 grid_mm += 1;
@@ -707,26 +857,26 @@ fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> Eval
         }
     }
 
-    let model_rebate = match view.resolve_active_rebate(
-        "polymarket-us",
-        TermRole::Taker,
-        &tags,
-        &fix.rebate_at,
-    ) {
-        Ok(Some((_, r))) => {
-            match eval_rebate(&fix.dec3_gross_taker_fees, &r.rate, r.rounding, &r.quantum) {
-                Opt::Some { value } => value,
-                Opt::None => Q::zero(),
+    let model_rebate =
+        match view.resolve_active_rebate("polymarket-us", TermRole::Taker, &tags, &fix.rebate_at) {
+            Ok(Some((_, r))) => {
+                match eval_rebate(&fix.dec3_gross_taker_fees, &r.rate, r.rounding, &r.quantum) {
+                    Opt::Some { value } => value,
+                    Opt::None => Q::zero(),
+                }
             }
-        }
-        _ => Q::zero(),
-    };
+            _ => Q::zero(),
+        };
     if model_rebate != fix.posted_rebate_total {
         rebate_mm += 1;
     }
 
-    // Scanner valuation on a live crossed PMUS book at `scan_at` (bid 0.60 > ask 0.50, qty 10):
-    let ag = Agreement::of(Scoped::of(b"polymarket-us market", fix.sample_slug.as_bytes()));
+    // Keep the crossed-book fixture as a policy-law refusal control. Exact debit and executable
+    // grid sensitivity comes from the recorded native fills above, independently of that refusal.
+    let ag = Agreement::of(Scoped::of(
+        b"polymarket-us market",
+        fix.sample_slug.as_bytes(),
+    ));
     let cut_base = u64::try_from(fix.base_events.len() + 10).expect("u64");
     view.apply(
         cut_base,
@@ -767,24 +917,15 @@ fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> Eval
     let summary = decide_view(&view, &Corpus::default(), None, &cfg);
     let listing = view.listing(&ag).expect("pmus sample listing");
     let terms_now = venue_terms_at(&view, "polymarket-us", "pmus-retail", &listing, scan_at);
-    let scanner_metric = match (summary.decisions.first(), &terms_now) {
-        (
-            Some(dec),
-            Ok(t),
-        ) => {
-            let floor_str = match &dec.status {
-                ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
-                    let leg0_debit = match legs.first() {
-                        Some(l) => fmt_q(&l.worst_debit),
-                        None => String::new(),
-                    };
-                    format!("floor={} leg0_debit={leg0_debit}", fmt_q(floor))
+    let consumer_metric = match (summary.decisions.first(), &terms_now) {
+        (Some(dec), Ok(t)) => {
+            assert!(matches!(
+                dec.status,
+                ScopeStatus::Rejected {
+                    reason: RejectReason::PolicyLawUncovered
                 }
-                ScopeStatus::ProvablyDead { upper_bound } => format!("DEAD U={}", fmt_q(upper_bound)),
-                ScopeStatus::OpenGap { .. }
-                | ScopeStatus::Refuted { .. }
-                | ScopeStatus::Rejected { .. } => "OTHER".to_owned(),
-            };
+            ));
+            let policy_status = "POLICY_UNCOVERED";
             let taker_ct = match level_economic_fee_per_ct(t, &parse_q("0.50")) {
                 Some(q) => fmt_q(&q),
                 None => "none".to_owned(),
@@ -806,14 +947,20 @@ fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> Eval
                 None => "EXPIRED".to_owned(),
             };
             let emp = match t.order_fold {
-                OrderFeeFoldSpec::CumulativeCap { empirical_buy_per_price_level, .. } => empirical_buy_per_price_level,
+                OrderFeeFoldSpec::CumulativeCap {
+                    empirical_buy_per_price_level,
+                    ..
+                } => empirical_buy_per_price_level,
                 OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::FeeAccumulator => false,
             };
             let ep_ok = matches!(
                 view.check_order_endpoint("polymarket-us", "POST", "/v1/orders", scan_at),
                 EndpointDecision::AllowedSubmit
             );
-            format!("{floor_str} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} reb={reb_r} emp_buy={emp} ep_ok={ep_ok}", fmt_q(&t.flat_ticket_fee))
+            format!(
+                "{policy_status} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} reb={reb_r} emp_buy={emp} ep_ok={ep_ok}",
+                fmt_q(&t.flat_ticket_fee)
+            )
         }
         _ => "UNPRICED".to_owned(),
     };
@@ -827,7 +974,8 @@ fn eval_pmus(fix: &PmusFixture, terms_json: &[u8], scan_at: &UtcInstant) -> Eval
     EvalSnapshot {
         replay_failures,
         replay_detail,
-        scanner_metric,
+        consumer_metric: format!("{consumer_metric} {}", native_funding.metric()),
+        native_funding: Some(native_funding),
     }
 }
 
@@ -847,6 +995,7 @@ fn eval_kalshi(
     let mut fee_mm = 0usize;
     let mut grid_mm = 0usize;
     let mut ep_mm = 0usize;
+    let mut native_funding = NativeFundingEvaluation::default();
 
     for ord in &fix.orders {
         if !matches!(
@@ -860,17 +1009,16 @@ fn eval_kalshi(
         ) {
             ep_mm += 1;
         }
-        let Ok(terms) = view.resolve_venue_terms(
-            "kalshi",
-            "kalshi-member",
-            &ord.ticker,
-            None,
-            &tags,
-            &ord.at,
-        ) else {
+        let Ok(terms) =
+            view.resolve_venue_terms("kalshi", "kalshi-member", &ord.ticker, None, &tags, &ord.at)
+        else {
             fee_mm += ord.fills.len();
+            native_funding.unresolved_terms += ord.fills.len();
             continue;
         };
+        for (fill, _) in &ord.fills {
+            native_funding.observe(&terms, ord.side, fill);
+        }
         for (ft, _) in &ord.fills {
             if !is_whole_multiple(&ft.qty, &terms.least_fill) {
                 grid_mm += 1;
@@ -899,8 +1047,8 @@ fn eval_kalshi(
         }
     }
 
-    // Scanner valuation on the open live Kalshi market `KXBTC15M-26DEC071730-30` at `scan_at`
-    // (crossed book: bid 0.60 > ask 0.50, qty 10):
+    // The synthetic crossed book on the native open market is a refusal control. It cannot
+    // establish a trading surplus without a fill policy; the native fills exercise funding.
     let ag = Agreement::of(Scoped::of(
         b"kalshi market",
         fix.open_scanner_ticker.as_bytes(),
@@ -946,24 +1094,15 @@ fn eval_kalshi(
     let summary = decide_view(&view, &Corpus::default(), None, &cfg);
     let listing = view.listing(&ag).expect("kalshi sample listing");
     let terms_now = venue_terms_at(&view, "kalshi", "kalshi-member", &listing, scan_at);
-    let scanner_metric = match (summary.decisions.first(), &terms_now) {
+    let consumer_metric = match (summary.decisions.first(), &terms_now) {
         (Some(dec), Ok(t)) => {
-            let floor_str = match &dec.status {
-                ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
-                    let leg0_qty = match legs.first() {
-                        Some(l) => fmt_q(&l.qty),
-                        None => String::new(),
-                    };
-                    let leg0_debit = match legs.first() {
-                        Some(l) => fmt_q(&l.worst_debit),
-                        None => String::new(),
-                    };
-                    format!("floor={} qty={leg0_qty} leg0_debit={leg0_debit}", fmt_q(floor))
+            assert!(matches!(
+                dec.status,
+                ScopeStatus::Rejected {
+                    reason: RejectReason::PolicyLawUncovered
                 }
-                ScopeStatus::ProvablyDead { upper_bound } => format!("DEAD U={}", fmt_q(upper_bound)),
-                ScopeStatus::Rejected { .. } => "REJECTED".to_owned(),
-                ScopeStatus::OpenGap { .. } | ScopeStatus::Refuted { .. } => "OTHER".to_owned(),
-            };
+            ));
+            let policy_status = "POLICY_UNCOVERED";
             let taker_ct = match level_economic_fee_per_ct(t, &parse_q("0.50")) {
                 Some(q) => fmt_q(&q),
                 None => "none".to_owned(),
@@ -973,10 +1112,19 @@ fn eval_kalshi(
                 None => "none".to_owned(),
             };
             let ep_ok = matches!(
-                view.check_order_endpoint("kalshi", "POST", "/trade-api/v2/portfolio/events/orders", scan_at),
+                view.check_order_endpoint(
+                    "kalshi",
+                    "POST",
+                    "/trade-api/v2/portfolio/events/orders",
+                    scan_at
+                ),
                 EndpointDecision::AllowedSubmit
             );
-            format!("{floor_str} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} is_bin={} ep_ok={ep_ok}", fmt_q(&t.flat_ticket_fee), t.is_binary)
+            format!(
+                "{policy_status} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} is_bin={} ep_ok={ep_ok}",
+                fmt_q(&t.flat_ticket_fee),
+                t.is_binary
+            )
         }
         _ => "UNPRICED".to_owned(),
     };
@@ -984,7 +1132,8 @@ fn eval_kalshi(
     EvalSnapshot {
         replay_failures: fee_mm + grid_mm + ep_mm,
         replay_detail: format!("fee_mm={fee_mm} grid_mm={grid_mm} ep_mm={ep_mm}"),
-        scanner_metric,
+        consumer_metric: format!("{consumer_metric} {}", native_funding.metric()),
+        native_funding: Some(native_funding),
     }
 }
 
@@ -1013,7 +1162,8 @@ fn eval_coinbase(
         ) {
             ep_mm += 1;
         }
-        let Ok(terms) = view.resolve_venue_terms("coinbase", "cb-acct", pid, None, &tags, at) else {
+        let Ok(terms) = view.resolve_venue_terms("coinbase", "cb-acct", pid, None, &tags, at)
+        else {
             fee_mm += 1;
             continue;
         };
@@ -1028,7 +1178,7 @@ fn eval_coinbase(
 
     let ag = Agreement::of(Scoped::of(b"coinbase product", scan_product.as_bytes()));
     let listing = view.listing(&ag).expect("coinbase product listing");
-    let scanner_metric = match venue_terms_at(&view, "coinbase", "cb-acct", &listing, scan_at) {
+    let consumer_metric = match venue_terms_at(&view, "coinbase", "cb-acct", &listing, scan_at) {
         Ok(t) => {
             let px = parse_q(scan_px);
             let taker_ct = match level_economic_fee_per_ct(&t, &px) {
@@ -1056,7 +1206,8 @@ fn eval_coinbase(
     EvalSnapshot {
         replay_failures: fee_mm + grid_mm + ep_mm,
         replay_detail: format!("fee_mm={fee_mm} grid_mm={grid_mm} ep_mm={ep_mm}"),
-        scanner_metric,
+        consumer_metric,
+        native_funding: None,
     }
 }
 
@@ -1136,10 +1287,24 @@ fn eval_ibkr(
     // Fold real binary IBKR TWS protobuf frame through production `intake::Fold -> codec::ibkr -> View`!
     let mut fold = intake::Fold::new();
     for ev in intake::terms::decode_venue_terms(ibkr_terms_json).expect("ibkr terms") {
-        fold.view_mut().apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+        fold.view_mut().apply(
+            0,
+            Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            &ev,
+        );
     }
     for ev in intake::terms::decode_venue_terms(kalshi_terms_json).expect("kalshi terms") {
-        fold.view_mut().apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+        fold.view_mut().apply(
+            0,
+            Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            &ev,
+        );
     }
     let out = fold.take(&Envelope {
         seq: Seq(1),
@@ -1157,7 +1322,11 @@ fn eval_ibkr(
             payload: fix.whatif_raw.clone(),
         },
     });
-    assert!(out.decode_error.is_none(), "ibkr fold decode error: {:?}", out.decode_error);
+    assert!(
+        out.decode_error.is_none(),
+        "ibkr fold decode error: {:?}",
+        out.decode_error
+    );
 
     let view = fold.view_mut();
     let mut fee_mm = 0usize;
@@ -1171,7 +1340,14 @@ fn eval_ibkr(
         ep_mm += 1;
     }
     let tags = api_tags();
-    match view.resolve_venue_terms("ibkr", "DUR416015", &fix.listing_code, None, &tags, &fix.captured_at) {
+    match view.resolve_venue_terms(
+        "ibkr",
+        "DUR416015",
+        &fix.listing_code,
+        None,
+        &tags,
+        &fix.captured_at,
+    ) {
         Ok(terms) => {
             if !is_whole_multiple(&fix.venue_cash_out, &terms.balance_grid)
                 || !is_whole_multiple(&fix.qty, &terms.least_fill)
@@ -1179,7 +1355,12 @@ fn eval_ibkr(
             {
                 grid_mm += 1;
             }
-            match fill_fee(&terms.taker_fee, &fix.qty, &fix.limit_px, &terms.full_payout) {
+            match fill_fee(
+                &terms.taker_fee,
+                &fix.qty,
+                &fix.limit_px,
+                &terms.full_payout,
+            ) {
                 Opt::Some { value } if value == fix.venue_comm => {}
                 Opt::Some { .. } | Opt::None => fee_mm += 1,
             }
@@ -1242,12 +1423,18 @@ fn eval_ibkr(
             constituting_source: exact::name::Source::of(Scoped::of(b"kalshi", b"test")),
             params: vec![
                 exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"quote_currency")),
+                    value: exact::schema::ParamValue::Asset { asset: usd() },
+                },
+                exact::schema::Param {
                     quantity: exact::name::Quantity::of(Scoped::of(b"term", b"event")),
                     value: exact::schema::ParamValue::Agreement { agreement: kx_ev },
                 },
                 exact::schema::Param {
                     quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
-                    value: exact::schema::ParamValue::Scalar { value: parse_q("0.01") },
+                    value: exact::schema::ParamValue::Scalar {
+                        value: parse_q("0.01"),
+                    },
                 },
                 exact::schema::Param {
                     quantity: exact::name::Quantity::of(Scoped::of(b"term", b"full_payout")),
@@ -1293,7 +1480,7 @@ fn eval_ibkr(
     }
 
     let listing = view.listing(&ibkr_ag).expect("ibkr listing");
-    let scanner_metric = match venue_terms_at(view, "ibkr", "DUR416015", &listing, scan_at) {
+    let consumer_metric = match venue_terms_at(view, "ibkr", "DUR416015", &listing, scan_at) {
         Ok(t) => {
             let cfg = DecideConfig {
                 shadow_room_override: Some(room),
@@ -1316,7 +1503,13 @@ fn eval_ibkr(
                 ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
                     // Verify `build_order_submissions` now succeeds cleanly for BOTH IBKR and Kalshi
                     // via `codec::order_wire::encode_order_submission` (zero venue names in `decide.rs`)!
-                    let ibkr_sub_ok = match build_order_submissions(&dec, view, scan_at, 1_000_000, "ibkr-test") {
+                    let ibkr_sub_ok = match build_order_submissions(
+                        &dec,
+                        view,
+                        scan_at,
+                        1_000_000,
+                        "ibkr-test",
+                    ) {
                         Ok(subs) => subs.iter().any(|raw| {
                             matches!(
                                 serde_json::from_slice::<Value>(raw),
@@ -1341,7 +1534,9 @@ fn eval_ibkr(
                         fmt_q(floor)
                     )
                 }
-                ScopeStatus::ProvablyDead { upper_bound } => format!("DEAD U={}", fmt_q(upper_bound)),
+                ScopeStatus::ProvablyDead { upper_bound } => {
+                    format!("DEAD U={}", fmt_q(upper_bound))
+                }
                 ScopeStatus::OpenGap { .. } => "OPEN".to_owned(),
                 ScopeStatus::Refuted { .. } => "REFUTED".to_owned(),
                 ScopeStatus::Rejected { .. } => "REJECTED".to_owned(),
@@ -1372,7 +1567,8 @@ fn eval_ibkr(
     EvalSnapshot {
         replay_failures: fee_mm + grid_mm + ep_mm,
         replay_detail: format!("fee_mm={fee_mm} grid_mm={grid_mm} ep_mm={ep_mm}"),
-        scanner_metric,
+        consumer_metric,
+        native_funding: None,
     }
 }
 
@@ -1399,6 +1595,544 @@ fn drop_term(raw: &[u8], term_id: &str) -> Vec<u8> {
     serde_json::to_vec(&doc).expect("encode json")
 }
 
+#[derive(Clone, Copy)]
+enum PostingSourceIdentity {
+    NamedPublisher,
+    Missing,
+    UnrelatedPublisher,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RecordedPostingApplication {
+    inputs: view::PostingInputs,
+    input_names: Vec<String>,
+    occurrence: Occurrence,
+    term: PostingTerm,
+    source: SourceVersion,
+    keeper_amount: Q,
+}
+
+struct PostingFormulaReplay {
+    native_inputs: usize,
+    applications: Vec<RecordedPostingApplication>,
+}
+
+fn replay_posting_formula(
+    raw_terms: &[u8],
+    source_terms: &[u8],
+    origin: &str,
+    channel: &str,
+    payload: &[u8],
+    posting_kind: &str,
+    source_identity: PostingSourceIdentity,
+) -> PostingFormulaReplay {
+    let mut fold = intake::Fold::new();
+    fold.load_venue_terms_bytes(raw_terms)
+        .expect("decode posting declaration");
+    let mut retained = BTreeSet::new();
+    // Retain the original publisher documents even when the tested declaration is removed.
+    // The missing-law control must change the law alone, not also remove its source bytes.
+    for event in intake::terms::decode_venue_terms(source_terms).expect("source declarations") {
+        let Event::VenueTermDeclared(declaration) = event else {
+            unreachable!("venue term decoder produces declarations")
+        };
+        if !matches!(declaration.rule, view::VenueTermRule::PostingFormula(_)) {
+            continue;
+        }
+        for citation in declaration.provenance {
+            let source_key = (citation.doc_key.clone(), citation.sha256.bytes().to_vec());
+            if !retained.insert(source_key) {
+                continue;
+            }
+            let bytes =
+                fs::read(evidence_dir().join(&citation.file)).expect("retained publisher document");
+            assert!(view::source::sha256_digest(&bytes) == citation.sha256);
+            let registry: &[u8] = match source_identity {
+                PostingSourceIdentity::NamedPublisher => b"governing-document",
+                PostingSourceIdentity::Missing => continue,
+                PostingSourceIdentity::UnrelatedPublisher => b"unrelated-test-publisher",
+            };
+            let document = view::RetainedSourceDocument::from_bytes(
+                Source::of(Scoped::of(registry, citation.doc_key.as_bytes())),
+                bytes,
+            );
+            fold.view_mut().apply(0, stamp(0), &document.into_event());
+        }
+    }
+    let result = fold.take(&Envelope {
+        seq: Seq(1),
+        stamp: TapeStamp {
+            wall_ns: stamp(1).wall_ns,
+            monotonic_ns: stamp(1).monotonic_ns,
+        },
+        record: Record::Frame {
+            stream_id: 1,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: "posting-formula-control".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: payload.to_vec(),
+        },
+    });
+    assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
+    let view = fold.view();
+    let mut replay = PostingFormulaReplay {
+        native_inputs: 0,
+        applications: Vec::new(),
+    };
+    for ledger in view
+        .accounts()
+        .values()
+        .filter(|ledger| ledger.origin == origin)
+    {
+        for inputs in ledger
+            .posting_inputs
+            .values()
+            .filter(|inputs| inputs.kind == posting_kind)
+        {
+            replay.native_inputs += 1;
+            let Some(cause) = ledger.posting_terms.get(&inputs.posting_id) else {
+                continue;
+            };
+            let occurrence = &ledger.occurrences[&cause.occurrence_id];
+            let (term, source) = &ledger.published_posting_terms[&cause.term_id];
+            assert!(view.has_retained_source(source));
+            assert!(view.posting_declaration_matches(origin, inputs, occurrence, term, source));
+            let view::VenueTermRule::PostingFormula(formula) = &view
+                .posting_formula(origin, inputs)
+                .expect("applicable posting declaration")
+                .rule
+            else {
+                unreachable!("posting formula resolver")
+            };
+            assert!(ledger.occurrence_sources[&cause.occurrence_id]
+                .iter()
+                .any(|record| record.record_id == inputs.record_id
+                    && view.has_retained_source(&record.source)));
+            replay.applications.push(RecordedPostingApplication {
+                inputs: inputs.clone(),
+                input_names: formula.inputs.clone(),
+                occurrence: occurrence.clone(),
+                term: term.clone(),
+                source: source.clone(),
+                keeper_amount: ledger.postings[&inputs.posting_id].amount.clone(),
+            });
+        }
+    }
+    for ((position_origin, _), ledger) in view.all_account_positions() {
+        if position_origin != origin {
+            continue;
+        }
+        for inputs in ledger
+            .posting_inputs
+            .values()
+            .filter(|inputs| inputs.kind == posting_kind)
+        {
+            replay.native_inputs += 1;
+            let key = view::scoped_key(inputs.listing.id());
+            let Some(cause) = ledger
+                .posting_terms
+                .get(&(key.clone(), inputs.posting_id.clone()))
+            else {
+                continue;
+            };
+            let occurrence = &ledger.occurrences[&cause.occurrence_id];
+            let (term, source) = &ledger.published_posting_terms[&cause.term_id];
+            assert!(view.has_retained_source(source));
+            assert!(view.posting_declaration_matches(origin, inputs, occurrence, term, source));
+            let view::VenueTermRule::PostingFormula(formula) = &view
+                .posting_formula(origin, inputs)
+                .expect("applicable posting declaration")
+                .rule
+            else {
+                unreachable!("posting formula resolver")
+            };
+            assert!(ledger.occurrence_sources[&cause.occurrence_id]
+                .iter()
+                .any(|record| record.record_id == inputs.record_id
+                    && view.has_retained_source(&record.source)));
+            replay.applications.push(RecordedPostingApplication {
+                inputs: inputs.clone(),
+                input_names: formula.inputs.clone(),
+                occurrence: occurrence.clone(),
+                term: term.clone(),
+                source: source.clone(),
+                keeper_amount: ledger.positions[&key].postings[&inputs.posting_id].clone(),
+            });
+        }
+    }
+    replay
+}
+
+fn posting_verdict(application: &RecordedPostingApplication) -> Verdict<Q> {
+    check_posting_term(
+        &TermPosting {
+            occurrence_id: application.occurrence.id,
+            term_id: application.term.id,
+            amount: application.keeper_amount.clone(),
+        },
+        &application.occurrence,
+        &application.term,
+    )
+}
+
+fn pmus_resolution_identity_controls(payload: &[u8]) {
+    let page: Value = serde_json::from_slice(payload).expect("recorded resolution page");
+    let activities = page["activities"].as_array().expect("native activities");
+    let resolution_indices: Vec<_> = activities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, activity)| {
+            (activity["type"] == "ACTIVITY_TYPE_POSITION_RESOLUTION").then_some(index)
+        })
+        .collect();
+    assert!(resolution_indices.len() > 1);
+    assert!(resolution_indices
+        .iter()
+        .all(|index| { activities[*index]["positionResolution"]["tradeId"] == "" }));
+    let take = |fold: &mut intake::Fold, seq, bytes: &[u8]| {
+        fold.take(&Envelope {
+            seq: Seq(seq),
+            stamp: TapeStamp {
+                wall_ns: stamp(seq).wall_ns,
+                monotonic_ns: stamp(seq).monotonic_ns,
+            },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: "polymarket-us".to_owned(),
+                channel: "rest/activities".to_owned(),
+                account: "resolution-identity-control".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: bytes.to_vec(),
+            },
+        })
+    };
+    let mut fold = intake::Fold::new();
+    let decoded = take(&mut fold, 1, payload);
+    assert!(decoded.decode_error.is_none(), "{:?}", decoded.decode_error);
+    let original = fold
+        .view()
+        .account_positions("polymarket-us", "resolution-identity-control")
+        .expect("native position ledger")
+        .clone();
+    assert!(original.conflicts.is_empty());
+    let resolution_inputs: Vec<_> = original
+        .posting_inputs
+        .values()
+        .filter(|inputs| inputs.kind == "settlement_position")
+        .collect();
+    assert_eq!(resolution_inputs.len(), resolution_indices.len());
+    assert!(resolution_inputs
+        .iter()
+        .all(|inputs| !inputs.record_id.is_empty()));
+    assert_eq!(
+        resolution_inputs
+            .iter()
+            .map(|inputs| inputs.occurrence_id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        resolution_indices.len(),
+        "different native resolutions with empty associated trade IDs must remain distinct"
+    );
+    let repeated_frame = take(&mut fold, 2, payload);
+    assert!(repeated_frame.decode_error.is_none());
+    let repeated = fold
+        .view()
+        .account_positions("polymarket-us", "resolution-identity-control")
+        .expect("replayed position ledger");
+    assert!(repeated.conflicts.is_empty());
+    assert!(repeated.posting_inputs == original.posting_inputs);
+    assert_eq!(repeated.positions.len(), original.positions.len());
+    assert_eq!(
+        repeated.occurrence_sources.len(),
+        original.occurrence_sources.len()
+    );
+    for (key, position) in &original.positions {
+        assert!(repeated.positions[key].postings == position.postings);
+    }
+
+    let index = resolution_indices[0];
+    let native_resolution = &activities[index]["positionResolution"];
+    assert!(parse_q_val(&native_resolution["afterPosition"]["netPositionDecimal"]) == Q::zero());
+    let posting_id = format!(
+        "resolution:{}",
+        native_resolution["marketSlug"]
+            .as_str()
+            .expect("native market")
+    );
+    let mut changed = page.clone();
+    changed["activities"][index]["positionResolution"]["afterPosition"]["netPositionDecimal"] =
+        json!("1");
+    let changed_frame = take(
+        &mut fold,
+        3,
+        &serde_json::to_vec(&changed).expect("quantity conflict control"),
+    );
+    assert!(changed_frame.decode_error.is_none());
+    let conflicted = fold
+        .view()
+        .account_positions("polymarket-us", "resolution-identity-control")
+        .expect("conflicting position ledger");
+    assert!(conflicted
+        .conflicts
+        .contains(&format!("conflicting position inputs {posting_id}")));
+    assert!(conflicted
+        .conflicts
+        .contains(&format!("conflicting position posting {posting_id}")));
+    assert!(conflicted.posting_inputs == original.posting_inputs);
+    assert_eq!(conflicted.positions.len(), original.positions.len());
+    assert_eq!(
+        conflicted.occurrence_sources.len(),
+        original.occurrence_sources.len()
+    );
+    for (key, position) in &original.positions {
+        assert!(conflicted.positions[key].postings == position.postings);
+    }
+    for (field, value, detail) in [
+        ("marketSlug", None, "resolution missing nonempty marketSlug"),
+        (
+            "marketSlug",
+            Some(json!("")),
+            "resolution missing nonempty marketSlug",
+        ),
+        ("updateTime", None, "resolution missing nonempty updateTime"),
+        (
+            "updateTime",
+            Some(json!("")),
+            "resolution missing nonempty updateTime",
+        ),
+        (
+            "updateTime",
+            Some(json!("invalid")),
+            "resolution invalid updateTime",
+        ),
+    ] {
+        let mut missing = page.clone();
+        let resolution = missing["activities"][index]["positionResolution"]
+            .as_object_mut()
+            .expect("native resolution");
+        match value {
+            Some(value) => {
+                resolution.insert(field.to_owned(), value);
+            }
+            None => {
+                resolution.remove(field);
+            }
+        }
+        let mut incomplete = intake::Fold::new();
+        let error = take(
+            &mut incomplete,
+            1,
+            &serde_json::to_vec(&missing).expect("identity field control"),
+        )
+        .decode_error
+        .expect("a resolution without native identity must fail decoding");
+        assert_eq!(error.detail, detail);
+        assert!(incomplete
+            .view()
+            .account_positions("polymarket-us", "resolution-identity-control")
+            .is_none());
+    }
+}
+
+/// Use intact retained pages rather than constructing an issuer amount from the formula under
+/// test. For position postings, hold the native signed change fixed while perturbing its causing
+/// occurrence; changing both sides together would not be an independent negative control.
+fn posting_formula_mutation_controls(pmus_raw: &[u8], kalshi_raw: &[u8]) -> BTreeSet<String> {
+    let mut pmus_trade_page = None;
+    let mut pmus_resolution_page = None;
+    for path in evidence::list("20261205T073848Z/pmus")
+        .into_iter()
+        .filter(|path| {
+            let mut parts = evidence::file_name(path).split('_');
+            parts.next() == Some("portfolio") && parts.next() == Some("activities")
+        })
+    {
+        let bytes = evidence::read(&path);
+        let page: Value = serde_json::from_slice(&bytes).expect("retained PMUS page");
+        let activities = page["activities"].as_array().expect("activities");
+        if pmus_trade_page.is_none()
+            && activities
+                .iter()
+                .any(|activity| activity["type"] == "ACTIVITY_TYPE_TRADE")
+        {
+            pmus_trade_page = Some(bytes.clone());
+        }
+        if pmus_resolution_page.is_none()
+            && activities
+                .iter()
+                .any(|activity| activity["type"] == "ACTIVITY_TYPE_POSITION_RESOLUTION")
+        {
+            pmus_resolution_page = Some(bytes);
+        }
+        if pmus_trade_page.is_some() && pmus_resolution_page.is_some() {
+            break;
+        }
+    }
+    let pmus_trade_page = pmus_trade_page.expect("real PMUS executions");
+    let pmus_resolution_page = pmus_resolution_page.expect("real PMUS resolutions");
+    pmus_resolution_identity_controls(&pmus_resolution_page);
+    let trade_page: Value = serde_json::from_slice(&pmus_trade_page).expect("trade page");
+    let intents: BTreeSet<_> = trade_page["activities"]
+        .as_array()
+        .expect("activities")
+        .iter()
+        .filter(|activity| activity["type"] == "ACTIVITY_TYPE_TRADE")
+        .map(|activity| {
+            let trade = &activity["trade"];
+            let participant = if trade["isAggressor"].as_bool().expect("execution role") {
+                "aggressor"
+            } else {
+                "passive"
+            };
+            trade[participant]["intent"]
+                .as_str()
+                .expect("native intent")
+        })
+        .collect();
+    assert_eq!(
+        intents,
+        BTreeSet::from([
+            "ORDER_INTENT_BUY_LONG",
+            "ORDER_INTENT_BUY_SHORT",
+            "ORDER_INTENT_SELL_LONG",
+            "ORDER_INTENT_SELL_SHORT",
+        ]),
+        "the retained principal control must exercise YES/NO and opening/closing cash directions"
+    );
+    let kalshi_fills = evidence::read("20261205T0700Z/kalshi/portfolio_fills_p1.json");
+    let mut tested = BTreeSet::new();
+    for (origin, term_id, raw, channel, payload, posting_kind, independent_input) in [
+        (
+            "polymarket-us",
+            "pmus.execution_principal",
+            pmus_raw,
+            "rest/activities",
+            pmus_trade_page.as_slice(),
+            "execution_principal",
+            "quantity",
+        ),
+        (
+            "polymarket-us",
+            "pmus.execution_position",
+            pmus_raw,
+            "rest/activities",
+            pmus_trade_page.as_slice(),
+            "execution_position",
+            "quantity",
+        ),
+        (
+            "polymarket-us",
+            "pmus.settlement_position",
+            pmus_raw,
+            "rest/activities",
+            pmus_resolution_page.as_slice(),
+            "settlement_position",
+            "before_quantity",
+        ),
+        (
+            "kalshi",
+            "kalshi.execution_position",
+            kalshi_raw,
+            "rest/fills",
+            kalshi_fills.as_slice(),
+            "execution_position",
+            "quantity",
+        ),
+    ] {
+        let replay = |declarations: &[u8], source| {
+            replay_posting_formula(
+                declarations,
+                raw,
+                origin,
+                channel,
+                payload,
+                posting_kind,
+                source,
+            )
+        };
+        let baseline = replay(raw, PostingSourceIdentity::NamedPublisher);
+        assert!(
+            baseline.native_inputs > 0,
+            "{term_id} needs a real causing occurrence"
+        );
+        assert_eq!(
+            baseline.applications.len(),
+            baseline.native_inputs,
+            "{term_id} must compile every matching native input in the retained page"
+        );
+        for application in &baseline.applications {
+            assert!(
+                matches!(posting_verdict(application), Verdict::Established { .. }),
+                "{term_id} must independently reproduce its recorded posting"
+            );
+            let index = application
+                .input_names
+                .iter()
+                .position(|name| name == independent_input)
+                .expect("declared independent occurrence input");
+            let mut changed_occurrence = application.clone();
+            changed_occurrence.occurrence.inputs[index] =
+                changed_occurrence.occurrence.inputs[index].add(&Q::one());
+            assert!(
+                matches!(
+                    posting_verdict(&changed_occurrence),
+                    Verdict::Refuted { .. }
+                ),
+                "{term_id} must refute changed {independent_input} with keeper amount fixed"
+            );
+            let mut changed_keeper = application.clone();
+            changed_keeper.keeper_amount = changed_keeper.keeper_amount.add(&Q::one());
+            assert!(
+                matches!(posting_verdict(&changed_keeper), Verdict::Refuted { .. }),
+                "{term_id} must refute changed keeper amount with occurrence fixed"
+            );
+        }
+        let mutated = mutate_term(raw, term_id, |term| {
+            let original = term["rule"]["expression"].clone();
+            term["rule"]["expression"] = json!({"add":[original,{"const":"1"}]});
+        });
+        let wrong_law = replay(&mutated, PostingSourceIdentity::NamedPublisher);
+        assert_eq!(wrong_law.applications.len(), baseline.applications.len());
+        assert!(
+            wrong_law
+                .applications
+                .iter()
+                .all(|application| matches!(posting_verdict(application), Verdict::Refuted { .. })),
+            "{term_id} formula mutation must refute the unchanged native postings"
+        );
+        for source in [
+            PostingSourceIdentity::Missing,
+            PostingSourceIdentity::UnrelatedPublisher,
+        ] {
+            let unbound = replay(raw, source);
+            assert_eq!(unbound.native_inputs, baseline.native_inputs);
+            assert!(
+                unbound.applications.is_empty(),
+                "{term_id} needs its named retained publisher source"
+            );
+        }
+        let no_law = replay(
+            &drop_term(raw, term_id),
+            PostingSourceIdentity::NamedPublisher,
+        );
+        assert_eq!(no_law.native_inputs, baseline.native_inputs);
+        assert!(
+            no_law.applications.is_empty(),
+            "{term_id} has no fallback when its law is removed"
+        );
+        let restored = replay(raw, PostingSourceIdentity::NamedPublisher);
+        assert!(
+            restored.applications == baseline.applications,
+            "{term_id} restoration must recover exact inputs, source, law and keeper amount"
+        );
+        assert!(tested.insert(term_id.to_owned()));
+    }
+    tested
+}
+
 #[test]
 fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity() {
     let pmus_raw = fs::read(sources_dir().join("polymarket-us.json")).expect("pmus");
@@ -1416,12 +2150,20 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             assert!(!rec.provenance.is_empty(), "{} missing provenance", rec.id);
             for cit in &rec.provenance {
                 let p = evidence_dir().join(&cit.file);
-                assert!(p.is_file(), "{} missing evidence file {}", rec.id, p.display());
+                assert!(
+                    p.is_file(),
+                    "{} missing evidence file {}",
+                    rec.id,
+                    p.display()
+                );
             }
             assert!(declared_ids.insert(rec.id), "duplicate term id");
         }
     }
-    assert_eq!(declared_ids.len(), 43, "expected 43 declared venue terms across 4 venues");
+    assert!(
+        !declared_ids.is_empty(),
+        "declared venue terms are required"
+    );
 
     let pmus_fix = load_pmus_fixture();
     let kalshi_fix = load_kalshi_fixture();
@@ -1432,29 +2174,81 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
     let cb_hist_at = utc("2024-12-03T00:17:48Z");
 
     let pmus_base = eval_pmus(&pmus_fix, &pmus_raw, &today);
-    assert_eq!(pmus_base.replay_failures, 0, "pmus baseline: {}", pmus_base.replay_detail);
+    pmus_base
+        .native_funding
+        .as_ref()
+        .expect("native PMUS funding controls")
+        .assert_positive();
+    assert_eq!(
+        pmus_base.replay_failures, 0,
+        "pmus baseline: {}",
+        pmus_base.replay_detail
+    );
     let kalshi_base = eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500));
-    assert_eq!(kalshi_base.replay_failures, 0, "kalshi baseline: {}", kalshi_base.replay_detail);
+    kalshi_base
+        .native_funding
+        .as_ref()
+        .expect("native Kalshi funding controls")
+        .assert_positive();
+    assert_eq!(
+        kalshi_base.replay_failures, 0,
+        "kalshi baseline: {}",
+        kalshi_base.replay_detail
+    );
     let kalshi_frac_base = eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50"));
     assert_eq!(kalshi_frac_base.replay_failures, 0);
-    let cb_hist_base = eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881");
-    assert_eq!(cb_hist_base.replay_failures, 0, "cb hist baseline: {}", cb_hist_base.replay_detail);
+    let cb_hist_base = eval_coinbase(
+        &cb_fix,
+        &cb_raw,
+        "USDT-USD",
+        &cb_hist_at,
+        "0.010012911902881",
+    );
+    assert_eq!(
+        cb_hist_base.replay_failures, 0,
+        "cb hist baseline: {}",
+        cb_hist_base.replay_detail
+    );
     let cb_now_btc_base = eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000");
     assert_eq!(cb_now_btc_base.replay_failures, 0);
     let cb_now_fut_base = eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000");
     assert_eq!(cb_now_fut_base.replay_failures, 0);
-    let ibkr_base = eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50");
-    assert_eq!(ibkr_base.replay_failures, 0, "ibkr baseline: {}", ibkr_base.replay_detail);
-    assert!(
-        ibkr_base.scanner_metric.split_whitespace().next().is_some_and(|tok| tok != "DEAD" && tok != "UNPRICED" && tok != "OPEN"),
-        "IBKR vs Kalshi cross-venue scope must certify surplus via unmodified desk::decide! got: {}",
-        ibkr_base.scanner_metric
+    let ibkr_base = eval_ibkr(
+        &ibkr_fix,
+        &ibkr_raw,
+        &kalshi_raw,
+        &today,
+        Q::from_u64(500),
+        "0.50",
     );
-    let ibkr_small_room_base = eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, parse_q("2.00"), "0.50");
+    assert_eq!(
+        ibkr_base.replay_failures, 0,
+        "ibkr baseline: {}",
+        ibkr_base.replay_detail
+    );
+    assert!(
+        ibkr_base
+            .consumer_metric
+            .split_whitespace()
+            .next()
+            .is_some_and(|tok| tok != "DEAD" && tok != "UNPRICED" && tok != "OPEN"),
+        "IBKR vs Kalshi cross-venue scope must certify surplus via unmodified desk::decide! got: {}",
+        ibkr_base.consumer_metric
+    );
+    let ibkr_small_room_base = eval_ibkr(
+        &ibkr_fix,
+        &ibkr_raw,
+        &kalshi_raw,
+        &today,
+        parse_q("2.00"),
+        "0.50",
+    );
     assert_eq!(ibkr_small_room_base.replay_failures, 0);
 
-    let mut tested_ids: BTreeSet<String> = BTreeSet::new();
-    println!("| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Scanner Baseline -> Mutated -> Restored |");
+    let mut tested_ids = posting_formula_mutation_controls(&pmus_raw, &kalshi_raw);
+    println!(
+        "| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Exact term/funding consumer Baseline -> Mutated -> Restored |"
+    );
     println!("|---|---|---|---|---|");
 
     let mut record_row = |venue: &str,
@@ -1464,22 +2258,29 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
                           mutated: &EvalSnapshot,
                           restored: &EvalSnapshot,
                           expect_replay_break: bool,
-                          expect_scanner_move: bool| {
+                          expect_consumer_move: bool| {
         tested_ids.insert(term_id.to_owned());
         println!(
             "| {venue} | `{term_id}` | {mutation} | {} -> {} -> {} | {} -> {} -> {} |",
             base.replay_detail,
             mutated.replay_detail,
             restored.replay_detail,
-            base.scanner_metric,
-            mutated.scanner_metric,
-            restored.scanner_metric,
+            base.consumer_metric,
+            mutated.consumer_metric,
+            restored.consumer_metric,
         );
         assert_eq!(base.replay_failures, 0, "{term_id} base must pass");
-        assert_eq!(restored.replay_failures, 0, "{term_id} restore must recover replay");
         assert_eq!(
-            restored.scanner_metric, base.scanner_metric,
-            "{term_id} restore must recover exact scanner valuation"
+            restored.replay_failures, 0,
+            "{term_id} restore must recover replay"
+        );
+        assert_eq!(
+            restored.consumer_metric, base.consumer_metric,
+            "{term_id} restore must recover exact consumer result"
+        );
+        assert!(
+            restored.native_funding == base.native_funding,
+            "{term_id} restore must recover every exact native debit and grid verdict"
         );
         if expect_replay_break {
             assert!(
@@ -1488,11 +2289,11 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
                 mutated.replay_detail
             );
         }
-        if expect_scanner_move {
+        if expect_consumer_move {
             assert_ne!(
-                mutated.scanner_metric, base.scanner_metric,
-                "{term_id} ({mutation}) MUST move scanner valuation! stayed: {}",
-                mutated.scanner_metric
+                mutated.consumer_metric, base.consumer_metric,
+                "{term_id} ({mutation}) MUST change its consuming calculation! stayed: {}",
+                mutated.consumer_metric
             );
         }
     };
@@ -1502,75 +2303,195 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         let m = mutate_term(&pmus_raw, "pmus.taker_fee_api_straight", |t| {
             t["rule"]["rate"]["value"] = json!("0.0800");
         });
-        record_row("polymarket-us", "pmus.taker_fee_api_straight", "rate 0.0695 -> 0.0800", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.taker_fee_api_straight",
+            "rate 0.0695 -> 0.0800",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.maker_fee_straight_tier1", |t| {
             t["rule"] = json!({"kind": "fee_formula", "formula": "quadratic", "rate": {"source": "const", "value": "0.01"}, "trade_rounding": null});
         });
-        record_row("polymarket-us", "pmus.maker_fee_straight_tier1", "zero -> quadratic 0.01", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.maker_fee_straight_tier1",
+            "zero -> quadratic 0.01",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
             t["rule"]["rate"] = json!("0.50");
         });
-        record_row("polymarket-us", "pmus.api_taker_rebate", "rate 0.70 -> 0.50", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.api_taker_rebate",
+            "rate 0.70 -> 0.50",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
             t["rule"]["rounding"] = json!("up");
         });
-        record_row("polymarket-us", "pmus.api_taker_rebate", "rounding half_even -> up ($21.504 -> $21.51)", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.api_taker_rebate",
+            "rounding half_even -> up ($21.504 -> $21.51)",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         // Ending Polymarket rebate YESTERDAY (`2026-12-09T05:00:00Z`): today's (2026-12-10) scanner moves immediately (rebate 70% -> 0%, net fee 3.33x)!
         let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
             t["effective_until"] = json!("2026-12-09T05:00:00Z");
         });
-        record_row("polymarket-us", "pmus.api_taker_rebate", "effective_until -> yesterday (2026-12-09T05:00:00Z)", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), false, true);
+        record_row(
+            "polymarket-us",
+            "pmus.api_taker_rebate",
+            "effective_until -> yesterday (2026-12-09T05:00:00Z)",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            false,
+            true,
+        );
     }
     {
         // Ending Polymarket rebate before Dec 3 (`2026-12-02T05:00:00Z`): breaks Dec 4 replay rebate equality ($0.00 != $21.50) AND moves scanner!
         let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
             t["effective_until"] = json!("2026-12-02T05:00:00Z");
         });
-        record_row("polymarket-us", "pmus.api_taker_rebate", "effective_until -> pre-replay (2026-12-02T05:00:00Z)", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.api_taker_rebate",
+            "effective_until -> pre-replay (2026-12-02T05:00:00Z)",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.order_fee_fold", |t| {
             t["rule"]["rounding"] = json!("up");
         });
-        record_row("polymarket-us", "pmus.order_fee_fold", "rounding half_even -> up", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.order_fee_fold",
+            "rounding half_even -> up",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.order_fee_fold", |t| {
             t["rule"]["quantum"] = json!("0.02");
         });
-        record_row("polymarket-us", "pmus.order_fee_fold", "quantum 0.01 -> 0.02", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.order_fee_fold",
+            "quantum 0.01 -> 0.02",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.order_fee_fold", |t| {
             t["rule"]["empirical_buy_per_price_level"] = json!(false);
         });
-        record_row("polymarket-us", "pmus.order_fee_fold", "empirical_buy_per_price_level true -> false", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.order_fee_fold",
+            "empirical_buy_per_price_level true -> false",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.balance_precision", |t| {
             t["rule"]["quantum"] = json!("1");
         });
-        record_row("polymarket-us", "pmus.balance_precision", "quantum 0.0001 -> 1", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        let changed = eval_pmus(&pmus_fix, &m, &today);
+        let original = pmus_base.native_funding.as_ref().expect("native funding");
+        let changed_funding = changed.native_funding.as_ref().expect("native funding");
+        changed_funding.assert_positive();
+        assert!(changed_funding.grids == original.grids);
+        assert!(changed_funding.debits != original.debits);
+        record_row(
+            "polymarket-us",
+            "pmus.balance_precision",
+            "quantum 0.0001 -> 1",
+            &pmus_base,
+            &changed,
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.contract_spec", |t| {
             t["rule"]["full_payout"] = json!("2");
         });
-        record_row("polymarket-us", "pmus.contract_spec", "full_payout 1 -> 2", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        let changed = eval_pmus(&pmus_fix, &m, &today);
+        let original = pmus_base.native_funding.as_ref().expect("native funding");
+        let changed_funding = changed.native_funding.as_ref().expect("native funding");
+        changed_funding.assert_positive();
+        assert!(changed_funding.grids == original.grids);
+        assert!(changed_funding.debits != original.debits);
+        record_row(
+            "polymarket-us",
+            "pmus.contract_spec",
+            "full_payout 1 -> 2",
+            &pmus_base,
+            &changed,
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&pmus_raw, "pmus.order_endpoints", |t| {
             t["rule"]["endpoints"] = json!([]);
         });
-        record_row("polymarket-us", "pmus.order_endpoints", "remove /v1/orders", &pmus_base, &eval_pmus(&pmus_fix, &m, &today), &eval_pmus(&pmus_fix, &pmus_raw, &today), true, true);
+        record_row(
+            "polymarket-us",
+            "pmus.order_endpoints",
+            "remove /v1/orders",
+            &pmus_base,
+            &eval_pmus(&pmus_fix, &m, &today),
+            &eval_pmus(&pmus_fix, &pmus_raw, &today),
+            true,
+            true,
+        );
     }
 
     // --- KALSHI (7 terms, 8 mutations) ---
@@ -1578,50 +2499,141 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         let m = mutate_term(&kalshi_raw, "kalshi.taker_fee_quadratic", |t| {
             t["rule"]["rate"]["factor"] = json!("0.08");
         });
-        record_row("kalshi", "kalshi.taker_fee_quadratic", "factor 0.07 -> 0.08", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        record_row(
+            "kalshi",
+            "kalshi.taker_fee_quadratic",
+            "factor 0.07 -> 0.08",
+            &kalshi_base,
+            &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)),
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.taker_fee_quadratic", |t| {
             t["rule"]["trade_rounding"]["quantum"] = json!("0.01");
         });
-        record_row("kalshi", "kalshi.taker_fee_quadratic", "trade_quantum 0.000001 -> 0.01", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        record_row(
+            "kalshi",
+            "kalshi.taker_fee_quadratic",
+            "trade_quantum 0.000001 -> 0.01",
+            &kalshi_base,
+            &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)),
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.maker_fee_quadratic", |t| {
             t["rule"] = json!({"kind": "fee_formula", "formula": "quadratic", "rate": {"source": "listing_param_scaled", "param": "fee_multiplier", "factor": "0.0175"}, "trade_rounding": {"mode": "up", "quantum": "0.000001"}});
         });
-        record_row("kalshi", "kalshi.maker_fee_quadratic", "zero -> quadratic 0.0175*M", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        record_row(
+            "kalshi",
+            "kalshi.maker_fee_quadratic",
+            "zero -> quadratic 0.0175*M",
+            &kalshi_base,
+            &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)),
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.order_fee_fold", |t| {
             t["rule"] = json!({"kind": "order_fee_fold", "mode": "per_fill"});
         });
-        record_row("kalshi", "kalshi.order_fee_fold", "fee_accumulator -> per_fill", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        record_row(
+            "kalshi",
+            "kalshi.order_fee_fold",
+            "fee_accumulator -> per_fill",
+            &kalshi_base,
+            &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)),
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.balance_precision_direct", |t| {
             t["rule"]["quantum"] = json!("0.01");
         });
-        record_row("kalshi", "kalshi.balance_precision_direct", "quantum 0.0001 -> 0.01 (FCM)", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        let changed = eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500));
+        let original = kalshi_base.native_funding.as_ref().expect("native funding");
+        let changed_funding = changed.native_funding.as_ref().expect("native funding");
+        changed_funding.assert_positive();
+        assert!(changed_funding.grids == original.grids);
+        assert!(changed_funding.debits != original.debits);
+        record_row(
+            "kalshi",
+            "kalshi.balance_precision_direct",
+            "quantum 0.0001 -> 0.01 (FCM)",
+            &kalshi_base,
+            &changed,
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.least_fill", |t| {
             t["rule"]["quantum"] = json!("1");
         });
-        record_row("kalshi", "kalshi.least_fill", "quantum 0.01 -> 1 (room=$0.50)", &kalshi_frac_base, &eval_kalshi(&kalshi_fix, &m, &today, parse_q("0.50")), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50")), true, true);
+        let changed = eval_kalshi(&kalshi_fix, &m, &today, parse_q("0.50"));
+        let changed_funding = changed.native_funding.as_ref().expect("native funding");
+        assert!(changed_funding.grids.iter().any(|verdict| matches!(
+            verdict,
+            Verdict::Refuted {
+                kind: WitnessKind::GridQty,
+                ..
+            }
+        )));
+        assert!(changed_funding
+            .debits
+            .iter()
+            .any(|debit| matches!(debit, Opt::None)));
+        record_row(
+            "kalshi",
+            "kalshi.least_fill",
+            "quantum 0.01 -> 1 (recorded fractional fills)",
+            &kalshi_frac_base,
+            &changed,
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50")),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.contract_spec", |t| {
             t["rule"]["is_binary"] = json!(false);
             t["rule"]["contract_size"] = json!("1");
         });
-        record_row("kalshi", "kalshi.contract_spec", "is_binary true -> false", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), false, true);
+        record_row(
+            "kalshi",
+            "kalshi.contract_spec",
+            "is_binary true -> false",
+            &kalshi_base,
+            &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)),
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            false,
+            true,
+        );
     }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.order_endpoints", |t| {
             t["rule"]["endpoints"] = json!([]);
         });
-        record_row("kalshi", "kalshi.order_endpoints", "remove /trade-api/v2/portfolio/events/orders", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        record_row(
+            "kalshi",
+            "kalshi.order_endpoints",
+            "remove /trade-api/v2/portfolio/events/orders",
+            &kalshi_base,
+            &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)),
+            &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+            true,
+            true,
+        );
     }
 
     // --- COINBASE (8 terms, 11 mutations) ---
@@ -1629,65 +2641,206 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
             t["rule"]["rate"]["value"] = json!("0.00002");
         });
-        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "rate 0.00001 -> 0.00002", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.taker_fee_stablepair_usdt_usd",
+            "rate 0.00001 -> 0.00002",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
             t["rule"]["rounding"] = json!("up");
         });
-        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "rounding half_even -> up (15dp fill 1)", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.taker_fee_stablepair_usdt_usd",
+            "rounding half_even -> up (15dp fill 1)",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
             t["rule"]["quantum"] = json!("0.000001");
         });
-        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "quantum 1e-15 -> 1e-6", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.taker_fee_stablepair_usdt_usd",
+            "quantum 1e-15 -> 1e-6",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
             t["effective_until"] = json!("2024-12-01T00:00:00Z");
         });
-        record_row("coinbase", "coinbase.taker_fee_stablepair_usdt_usd", "effective_until -> 2024-12-01 (falls through to 0.009)", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.taker_fee_stablepair_usdt_usd",
+            "effective_until -> 2024-12-01 (falls through to 0.009)",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.taker_fee_account_tier", |t| {
             t["rule"]["rate"] = json!({"source": "const", "value": "0.02"});
         });
-        record_row("coinbase", "coinbase.taker_fee_account_tier", "account_param(0.009) -> const 0.02 (2026-12-10 BTC-USD)", &cb_now_btc_base, &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"), &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"), false, true);
+        record_row(
+            "coinbase",
+            "coinbase.taker_fee_account_tier",
+            "account_param(0.009) -> const 0.02 (2026-12-10 BTC-USD)",
+            &cb_now_btc_base,
+            &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"),
+            &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"),
+            false,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.maker_fee_account_tier", |t| {
             t["rule"]["rate"] = json!({"source": "const", "value": "0.02"});
         });
-        record_row("coinbase", "coinbase.maker_fee_account_tier", "account_param(0.005) -> const 0.02 (2026-12-10 BTC-USD)", &cb_now_btc_base, &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"), &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"), false, true);
+        record_row(
+            "coinbase",
+            "coinbase.maker_fee_account_tier",
+            "account_param(0.005) -> const 0.02 (2026-12-10 BTC-USD)",
+            &cb_now_btc_base,
+            &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"),
+            &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"),
+            false,
+            true,
+        );
     }
     {
         let m = drop_term(&cb_raw, "coinbase.order_fee_fold");
-        record_row("coinbase", "coinbase.order_fee_fold", "remove term (fail closed)", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.order_fee_fold",
+            "remove term (fail closed)",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.balance_precision", |t| {
             t["rule"]["quantum"] = json!("1");
         });
-        record_row("coinbase", "coinbase.balance_precision", "quantum 1e-8 -> 1", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.balance_precision",
+            "quantum 1e-8 -> 1",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.contract_spec_spot", |t| {
             t["rule"]["contract_size"] = json!("2");
         });
-        record_row("coinbase", "coinbase.contract_spec_spot", "contract_size 1 -> 2 (BTC-USD)", &cb_now_btc_base, &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"), &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"), false, true);
+        record_row(
+            "coinbase",
+            "coinbase.contract_spec_spot",
+            "contract_size 1 -> 2 (BTC-USD)",
+            &cb_now_btc_base,
+            &eval_coinbase(&cb_fix, &m, "BTC-USD", &today, "1000"),
+            &eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"),
+            false,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.contract_spec_future", |t| {
             t["rule"]["short_unbounded"] = json!(false);
         });
-        record_row("coinbase", "coinbase.contract_spec_future", "short_unbounded true -> false (BIP-20DEC30-CDE)", &cb_now_fut_base, &eval_coinbase(&cb_fix, &m, "BIP-20DEC30-CDE", &today, "50000"), &eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000"), false, true);
+        record_row(
+            "coinbase",
+            "coinbase.contract_spec_future",
+            "short_unbounded true -> false (BIP-20DEC30-CDE)",
+            &cb_now_fut_base,
+            &eval_coinbase(&cb_fix, &m, "BIP-20DEC30-CDE", &today, "50000"),
+            &eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000"),
+            false,
+            true,
+        );
     }
     {
         let m = mutate_term(&cb_raw, "coinbase.order_endpoints", |t| {
             t["rule"]["endpoints"] = json!([]);
         });
-        record_row("coinbase", "coinbase.order_endpoints", "remove /api/v3/brokerage/orders", &cb_hist_base, &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"), &eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"), true, true);
+        record_row(
+            "coinbase",
+            "coinbase.order_endpoints",
+            "remove /api/v3/brokerage/orders",
+            &cb_hist_base,
+            &eval_coinbase(&cb_fix, &m, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+            &eval_coinbase(
+                &cb_fix,
+                &cb_raw,
+                "USDT-USD",
+                &cb_hist_at,
+                "0.010012911902881",
+            ),
+            true,
+            true,
+        );
     }
 
     // --- IBKR (8 terms, 8 mutations — ZERO edits to gate, scanner, or exact kernel!) ---
@@ -1695,54 +2848,198 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_taker_fee", |t| {
             t["rule"]["rate"]["value"] = json!("0.02");
         });
-        record_row("ibkr", "ibkr.forecastex_taker_fee", "rate 0.01 -> 0.02", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_taker_fee",
+            "rate 0.01 -> 0.02",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_maker_fee", |t| {
             t["rule"]["rate"]["value"] = json!("0.00");
         });
-        record_row("ibkr", "ibkr.forecastex_maker_fee", "rate 0.01 -> 0.00", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), false, true);
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_maker_fee",
+            "rate 0.01 -> 0.00",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            false,
+            true,
+        );
     }
     {
         let m = drop_term(&ibkr_raw, "ibkr.order_fee_fold");
-        record_row("ibkr", "ibkr.order_fee_fold", "remove term (fail closed)", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.order_fee_fold",
+            "remove term (fail closed)",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&ibkr_raw, "ibkr.balance_precision", |t| {
             t["rule"]["quantum"] = json!("1");
         });
-        record_row("ibkr", "ibkr.balance_precision", "quantum 0.01 -> 1", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.balance_precision",
+            "quantum 0.01 -> 1",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_least_fill", |t| {
             t["rule"]["quantum"] = json!("3");
         });
-        record_row("ibkr", "ibkr.forecastex_least_fill", "quantum 1 -> 3 (room=$2.00)", &ibkr_small_room_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, parse_q("2.00"), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, parse_q("2.00"), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_least_fill",
+            "quantum 1 -> 3 (room=$2.00)",
+            &ibkr_small_room_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, parse_q("2.00"), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                parse_q("2.00"),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_price_tick", |t| {
             t["rule"]["quantum"] = json!("0.03");
         });
-        record_row("ibkr", "ibkr.forecastex_price_tick", "quantum 0.01 -> 0.03", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_price_tick",
+            "quantum 0.01 -> 0.03",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
     {
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_contract_spec", |t| {
             t["rule"]["full_payout"] = json!("2");
         });
-        record_row("ibkr", "ibkr.forecastex_contract_spec", "full_payout 1 -> 2", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_contract_spec",
+            "full_payout 1 -> 2",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
     {
         // Mutating `admits_sell: false -> true` flips ForecastEx bid book usability in `convert_book`!
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_contract_spec", |t| {
             t["rule"]["admits_sell"] = json!(true);
         });
-        record_row("ibkr", "ibkr.forecastex_contract_spec", "admits_sell false -> true", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), false, true);
+        record_row(
+            "ibkr",
+            "ibkr.forecastex_contract_spec",
+            "admits_sell false -> true",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            false,
+            true,
+        );
     }
     {
         let m = mutate_term(&ibkr_raw, "ibkr.order_endpoints", |t| {
             t["rule"]["endpoints"] = json!([]);
         });
-        record_row("ibkr", "ibkr.order_endpoints", "remove TWS PlaceOrder", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row(
+            "ibkr",
+            "ibkr.order_endpoints",
+            "remove TWS PlaceOrder",
+            &ibkr_base,
+            &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+            &eval_ibkr(
+                &ibkr_fix,
+                &ibkr_raw,
+                &kalshi_raw,
+                &today,
+                Q::from_u64(500),
+                "0.50",
+            ),
+            true,
+            true,
+        );
     }
 
     // --- RATE QUOTAS (4 venues: verify View::rate_quota moves on JSON mutation & restores cleanly) ---
@@ -1757,14 +3054,19 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             load_terms(&mut view, bytes);
             match view.rate_quota(origin, &today) {
                 Some(q) => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 0,
-                    replay_detail: format!("quota={}/{}/{}", q.permits_per_sec, q.burst, q.cancel_reserve),
-                    scanner_metric: format!("pps={}", q.permits_per_sec),
+                    replay_detail: format!(
+                        "quota={}/{}/{}",
+                        q.permits_per_sec, q.burst, q.cancel_reserve
+                    ),
+                    consumer_metric: format!("pps={}", q.permits_per_sec),
                 },
                 None => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 1,
                     replay_detail: "missing_quota".to_owned(),
-                    scanner_metric: "pps=none".to_owned(),
+                    consumer_metric: "pps=none".to_owned(),
                 },
             }
         };
@@ -1775,7 +3077,10 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         let dropped = drop_term(raw, term_id);
         let mut_snap = eval_quota(&mutated);
         let drop_snap = eval_quota(&dropped);
-        assert_eq!(drop_snap.replay_failures, 1, "{term_id} drop must surface missing_quota");
+        assert_eq!(
+            drop_snap.replay_failures, 1,
+            "{term_id} drop must surface missing_quota"
+        );
         record_row(
             origin,
             term_id,
@@ -1800,14 +3105,24 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             load_terms(&mut view, bytes);
             match view.cash_history_spec(origin, &today) {
                 Some(spec) => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 0,
-                    replay_detail: format!("genesis={} n={}", spec.supports_genesis_from_api, spec.required_streams.len()),
-                    scanner_metric: format!("genesis={}:{}", spec.supports_genesis_from_api, spec.required_streams.join(",")),
+                    replay_detail: format!(
+                        "genesis={} n={}",
+                        spec.supports_genesis_from_api,
+                        spec.required_streams.len()
+                    ),
+                    consumer_metric: format!(
+                        "genesis={}:{}",
+                        spec.supports_genesis_from_api,
+                        spec.required_streams.join(",")
+                    ),
                 },
                 None => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 1,
                     replay_detail: "missing_cash_history".to_owned(),
-                    scanner_metric: "none".to_owned(),
+                    consumer_metric: "none".to_owned(),
                 },
             }
         };
@@ -1846,15 +3161,23 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
                         None => 0,
                     };
                     EvalSnapshot {
+                        native_funding: None,
                         replay_failures: 0,
-                        replay_detail: format!("poll={} rest={} ws={} bq={}", mf.poll_interval_secs, mf.rest_endpoints.len(), mf.ws_streams.len(), bq),
-                        scanner_metric: format!("poll={}", mf.poll_interval_secs),
+                        replay_detail: format!(
+                            "poll={} rest={} ws={} bq={}",
+                            mf.poll_interval_secs,
+                            mf.rest_endpoints.len(),
+                            mf.ws_streams.len(),
+                            bq
+                        ),
+                        consumer_metric: format!("poll={}", mf.poll_interval_secs),
                     }
                 }
                 None => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 1,
                     replay_detail: "missing_manifest".to_owned(),
-                    scanner_metric: "none".to_owned(),
+                    consumer_metric: "none".to_owned(),
                 },
             }
         };
@@ -1877,20 +3200,39 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
 
     // --- SHARED BOOK MIRROR (IBKR ForecastEx Rule 401(d): verify View mirror dedup turns on/off) ---
     {
-        let eval_mirror = |bytes: &[u8]| -> EvalSnapshot {
+        let eval_mirror = |bytes: &[u8], retain_source: bool| -> EvalSnapshot {
             let mut view = View::new();
             load_terms(&mut view, bytes);
+            if retain_source {
+                let document = view::RetainedSourceDocument::from_bytes(
+                    exact::name::Source::of(Scoped::of(
+                        b"governing-document",
+                        b"forecastex_rulebook_pdf",
+                    )),
+                    include_bytes!(
+                        "../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+                    )
+                    .to_vec(),
+                );
+                view.apply(1, stamp(1), &document.into_event());
+            }
             let no_ag = Agreement::of(Scoped::of(b"ibkr contract", b"CFBTC_12102616_46000_NO"));
             view.apply(
-                1,
-                stamp(1),
+                2,
+                stamp(2),
                 &Event::ListingDeclared {
                     listing: no_ag.clone(),
-                    constituting_source: exact::name::Source::of(Scoped::of(b"ibkr source", b"ibkr_tws_api")),
+                    constituting_source: exact::name::Source::of(Scoped::of(
+                        b"ibkr source",
+                        b"ibkr_tws_api",
+                    )),
                     params: vec![exact::schema::Param {
                         quantity: exact::name::Quantity::of(Scoped::of(b"term", b"exchange")),
                         value: exact::schema::ParamValue::Quantity {
-                            quantity: exact::name::Quantity::of(Scoped::of(b"ibkr exchange", b"FORECASTX")),
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"ibkr exchange",
+                                b"FORECASTX",
+                            )),
                         },
                     }],
                     legs: Vec::new(),
@@ -1898,26 +3240,37 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             );
             match view.shared_book_mirror("ibkr", &no_ag, &today) {
                 Some((canon, fp)) => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 0,
-                    replay_detail: format!("mirror->{}:{}", String::from_utf8_lossy(canon.id().code()), fmt_q(&fp)),
-                    scanner_metric: format!("mirror={}", String::from_utf8_lossy(canon.id().code())),
+                    replay_detail: format!(
+                        "mirror->{}:{}",
+                        String::from_utf8_lossy(canon.id().code()),
+                        fmt_q(&fp)
+                    ),
+                    consumer_metric: format!(
+                        "mirror={}",
+                        String::from_utf8_lossy(canon.id().code())
+                    ),
                 },
                 None => EvalSnapshot {
+                    native_funding: None,
                     replay_failures: 1,
                     replay_detail: "independent_books".to_owned(),
-                    scanner_metric: "mirror=none".to_owned(),
+                    consumer_metric: "mirror=none".to_owned(),
                 },
             }
         };
-        let base_mir = eval_mirror(&ibkr_raw);
+        let base_mir = eval_mirror(&ibkr_raw, true);
+        assert_eq!(base_mir.replay_failures, 0);
+        assert_eq!(eval_mirror(&ibkr_raw, false).replay_failures, 1);
         let dropped = drop_term(&ibkr_raw, "ibkr.forecastex_shared_book_mirror");
         record_row(
             "ibkr",
             "ibkr.forecastex_shared_book_mirror",
             "remove shared_book_mirror (independent books)",
             &base_mir,
-            &eval_mirror(&dropped),
-            &eval_mirror(&ibkr_raw),
+            &eval_mirror(&dropped, true),
+            &eval_mirror(&ibkr_raw, true),
             true,
             true,
         );

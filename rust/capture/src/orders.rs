@@ -189,10 +189,7 @@ pub fn load_word(path: &Path) -> Result<WordSpec, String> {
     let raw = fs::read(path).map_err(|err| format!("read word {}: {err}", path.display()))?;
     let val: Value = serde_json::from_slice(&raw)
         .map_err(|err| format!("parse word {}: {err}", path.display()))?;
-    let said = val["said"]
-        .as_str()
-        .ok_or("word missing said")?
-        .to_owned();
+    let said = val["said"].as_str().ok_or("word missing said")?.to_owned();
     let at = val["at"].as_str().ok_or("word missing at")?.to_owned();
     let given_in = val["given_in"]
         .as_str()
@@ -353,7 +350,10 @@ pub fn recompute_wire_order_bounds_at(
                         sign: Sign::Pos,
                         size,
                     } => size,
-                    Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                    Q::Zero
+                    | Q::Of {
+                        sign: Sign::Neg, ..
+                    } => {
                         return Err("invalid_order_body_bounds");
                     }
                 };
@@ -403,7 +403,13 @@ fn catch_up_tape(reader: &mut TapeReader, fold: &mut Fold) -> Result<(), String>
     loop {
         match reader.read_next() {
             Ok(Some(env)) => {
-                let _ = fold.take(&env);
+                let outcome = fold.take(&env);
+                if let Some(error) = outcome.decode_error {
+                    return Err(format!(
+                        "order-boundary source decode failed at {}: {error}",
+                        env.seq.0
+                    ));
+                }
             }
             Ok(None) => return Ok(()),
             Err(err) => return Err(format!("order-boundary tape catch-up failed: {err}")),
@@ -525,7 +531,10 @@ impl TwsOrderSession {
 
     fn alloc_order_id(&mut self) -> i32 {
         let id = self.next_order_id;
-        self.next_order_id = self.next_order_id.checked_add(1).expect("tws order_id overflow");
+        self.next_order_id = self
+            .next_order_id
+            .checked_add(1)
+            .expect("tws order_id overflow");
         id
     }
 }
@@ -578,12 +587,7 @@ pub fn serve_order_boundary(
             return;
         }
     };
-    let mut fold = Fold::new();
-    if let Err(err) = fold.load_default_venue_terms() {
-        eprintln!("capture: order-boundary failed to load venue terms: {err}");
-        stop.trigger("order_boundary_venue_terms_failed");
-        return;
-    }
+    let mut fold = Fold::with_blob_store(writer.blob_store());
     if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
         eprintln!("capture: {err}");
         stop.trigger("order_boundary_replay_failed");
@@ -1161,6 +1165,21 @@ fn handle_order(
                 return;
             }
         }
+        if !matches!(
+            fold.view().check_account_conservation(origin, account),
+            Verdict::Established { .. }
+        ) {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "account_conservation_refused",
+            );
+            return;
+        }
 
         match fold
             .view()
@@ -1218,6 +1237,40 @@ fn handle_order(
         }
     }
 
+    // Independently derive capacity use from the decoded wire payload and the current source
+    // inventory. The caller cannot omit existing reservations or substitute a larger book.
+    let liquidity = if is_cancel {
+        None
+    } else {
+        let Some(body) = req.get("body") else {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "missing_order_body",
+            );
+            return;
+        };
+        match crate::liquidity::admit_wire_liquidity(fold.view(), origin, body, &now_utc) {
+            Ok(admission) => Some(admission),
+            Err(reason) => {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    &reason,
+                );
+                return;
+            }
+        }
+    };
+
     if resolved_host.is_empty() {
         refuse_pre_send(
             pending,
@@ -1251,14 +1304,7 @@ fn handle_order(
             ack_ch = ch;
         }
         if !tws_sessions.contains_key(&resolved_host) {
-            match TwsOrderSession::connect(
-                &resolved_host,
-                tws_cfg,
-                writer,
-                origin,
-                ack_ch,
-                stop,
-            ) {
+            match TwsOrderSession::connect(&resolved_host, tws_cfg, writer, origin, ack_ch, stop) {
                 Ok(sess) => {
                     let _ = catch_up_tape(reader, fold);
                     tws_sessions.insert(resolved_host.clone(), sess);
@@ -1277,10 +1323,7 @@ fn handle_order(
                 }
             }
         }
-        let live_acct = &tws_sessions
-            .get(&resolved_host)
-            .expect("connected")
-            .account;
+        let live_acct = &tws_sessions.get(&resolved_host).expect("connected").account;
         if !account.is_empty() && live_acct != account {
             refuse_pre_send(
                 pending,
@@ -1332,7 +1375,10 @@ fn handle_order(
 
     // Collect explicit evidence dependencies cited by the caller (if any) so rolling retention
     // preserves the exact frames supporting this order decision verbatim.
-    let mut evidence_seqs: Vec<Seq> = Vec::new();
+    let mut evidence_seqs: Vec<Seq> = match &liquidity {
+        Some(admission) => admission.evidence_seqs.clone(),
+        None => Vec::new(), // A cancel consumes no new displayed liquidity.
+    };
     if let Some(raw_deps) = req.get("evidence_seqs") {
         let Some(arr) = raw_deps.as_array() else {
             refuse_pre_send(
@@ -1367,13 +1413,32 @@ fn handle_order(
     }
 
     // 1. Write-ahead F_FULLFSYNC durable typed intent (plus evidence pins) BEFORE touching wire!
-    let intent_meta = json!({
+    let mut intent_meta = json!({
         "method": method,
         "target": target,
         "body": req.get("body"),
-    })
-    .to_string()
-    .into_bytes();
+    });
+    if let Some(admission) = &liquidity {
+        match codec::liquidity::encode_reservation(&admission.reservation) {
+            Ok(reservation) => intent_meta["liquidity"] = reservation,
+            Err(reason) => {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    &reason,
+                );
+                return;
+            }
+        }
+    }
+    if let Some(decision) = req.get("economic_decision") {
+        intent_meta["economic_decision"] = decision.clone();
+    }
+    let intent_meta = intent_meta.to_string().into_bytes();
     let intent = Record::OrderIntent {
         client_order_id: client_order_id.to_owned(),
         origin: origin.to_owned(),
@@ -1595,7 +1660,10 @@ fn handle_order(
             };
             let (tws_order_id, wire_res) = if is_cancel {
                 let oid = resolved_tws_cancel_id.expect("pre-resolved pre-WAL");
-                (oid, TwsRequest::CancelOrder { order_id: oid }.to_v228_payload())
+                (
+                    oid,
+                    TwsRequest::CancelOrder { order_id: oid }.to_v228_payload(),
+                )
             } else {
                 let Some(raw_body) = req.get("body") else {
                     refuse_pre_send(
@@ -1810,7 +1878,15 @@ fn handle_order(
         }
     };
 
-    record_outcome(writer, stop, client_order_id, origin, account, status, &detail);
+    record_outcome(
+        writer,
+        stop,
+        client_order_id,
+        origin,
+        account,
+        status,
+        &detail,
+    );
     if let Some(ack_ch) = ep_cfg.ack_channel.as_deref() {
         for (frame_kind, ack_body) in ack_frames {
             let _ = writer.append(Record::Frame {

@@ -9,8 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use desk::decide::{
-    build_order_submissions, decide_view, evaluate_semantic_clauses, format_q_decimal_ceil,
-    DecideConfig, ScopeStatus,
+    build_order_submissions, evaluate_semantic_clauses, format_q_decimal_ceil,
+    inspect_scopes as decide_view, DecideConfig, ScopeStatus,
 };
 use desk::Desk;
 use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
@@ -61,7 +61,14 @@ fn seed_funded_kalshi_view() -> View {
     let mut view = View::new();
     let sources_dir = intake::terms::locate_sources_dir().expect("rows/sources dir");
     for ev in intake::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
-        view.apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+        view.apply(
+            0,
+            Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            &ev,
+        );
     }
     view.apply(
         1,
@@ -121,6 +128,7 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
                 listing: kalshi_market(ticker),
                 constituting_source: src.clone(),
                 params: vec![
+                    term_param(b"quote_currency", ParamValue::Asset { asset: usd() }),
                     term_param(
                         b"event",
                         ParamValue::Agreement {
@@ -179,6 +187,7 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
                 listing: kalshi_market(ticker),
                 constituting_source: src.clone(),
                 params: vec![
+                    term_param(b"quote_currency", ParamValue::Asset { asset: usd() }),
                     term_param(
                         b"event",
                         ParamValue::Agreement {
@@ -284,7 +293,7 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
 }
 
 #[test]
-fn compiled_shared_value_ladder_certifies_inversion_and_maintenance_excludes_venue() {
+fn conditional_shared_value_does_not_certify_and_maintenance_excludes_venue() {
     let mut view = seed_funded_kalshi_view();
     let src = Source::of(Scoped::of(b"kalshi", b"rulebook"));
 
@@ -316,6 +325,7 @@ fn compiled_shared_value_ladder_certifies_inversion_and_maintenance_excludes_ven
                 listing: kalshi_market(ticker),
                 constituting_source: src.clone(),
                 params: vec![
+                    term_param(b"quote_currency", ParamValue::Asset { asset: usd() }),
                     term_param(
                         b"market type",
                         ParamValue::Quantity {
@@ -390,20 +400,19 @@ fn compiled_shared_value_ladder_certifies_inversion_and_maintenance_excludes_ven
     }
 
     let summary = decide_view(&view, &Corpus::default(), None, &DecideConfig::default());
-    assert_eq!(summary.certified_surplus, 1);
+    assert_eq!(summary.certified_surplus, 0);
+    let economic = summary.economic.as_ref().expect("joint native decision");
+    assert!(!economic.admitted);
+    assert!(economic
+        .obligations
+        .iter()
+        .any(|o| o.required == "all governing payout bases and source closure"));
     let lad = summary
         .decisions
         .iter()
         .find(|d| d.id == "ladder:0")
         .expect("compiled ladder scope");
-    assert!(matches!(
-        lad.status,
-        ScopeStatus::CertifiedSurplus {
-            pool_funded: true,
-            word_admitted: true,
-            ..
-        }
-    ));
+    assert!(matches!(lad.status, ScopeStatus::Rejected { .. }));
 
     // Activating exchange maintenance must suppress the venue completely.
     view.apply(
@@ -446,6 +455,7 @@ fn cross_venue_semantic_clauses_certify_equivalence_and_monotone_void_kills_phan
             listing: k_mkt.clone(),
             constituting_source: k_src,
             params: vec![
+                term_param(b"quote_currency", ParamValue::Asset { asset: usd() }),
                 term_param(b"full_payout", ParamValue::Scalar { value: Q::one() }),
                 term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                 term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
@@ -462,6 +472,7 @@ fn cross_venue_semantic_clauses_certify_equivalence_and_monotone_void_kills_phan
             listing: p_mkt.clone(),
             constituting_source: p_src,
             params: vec![
+                term_param(b"quote_currency", ParamValue::Asset { asset: usd() }),
                 term_param(b"price_tick", ParamValue::Scalar { value: q(1, 100) }),
                 term_param(b"least_fill", ParamValue::Scalar { value: q(1, 100) }),
                 term_param(
@@ -565,9 +576,12 @@ fn cross_venue_semantic_clauses_certify_equivalence_and_monotone_void_kills_phan
 }
 
 #[test]
-fn decimal_ceil_formatting_and_tape_backed_crossed_book_work() {
+fn decimal_ceil_formatting_and_tape_backed_self_cross_refusal_work() {
     assert_eq!(format_q_decimal_ceil(&q(1, 3), 4).expect("dec"), "0.3334");
-    assert_eq!(format_q_decimal_ceil(&q(46, 100), 4).expect("dec"), "0.4600");
+    assert_eq!(
+        format_q_decimal_ceil(&q(46, 100), 4).expect("dec"),
+        "0.4600"
+    );
     assert_eq!(format_q_decimal_ceil(&Q::zero(), 4).expect("dec"), "0.0000");
 
     let dir = PathBuf::from("/tmp").join(format!(
@@ -576,6 +590,23 @@ fn decimal_ceil_formatting_and_tape_backed_crossed_book_work() {
     ));
     let _ = fs::remove_dir_all(&dir);
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+    let bundle = intake::provenance::load_source_bundle(
+        &intake::terms::locate_sources_dir().expect("source declarations"),
+    )
+    .expect("recordable source bundle");
+    for frame in bundle.frames {
+        writer
+            .append(Record::Frame {
+                stream_id: 0,
+                origin: frame.origin,
+                channel: frame.channel,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: frame.payload,
+            })
+            .expect("record source evidence before dependent books");
+    }
     // Write a Kalshi balance + crossed full L2 orderbook_snapshot (yes=0.60, no=0.60 -> bid 0.60 > ask 0.40!).
     writer
         .append(Record::Frame {
@@ -596,7 +627,9 @@ fn decimal_ceil_formatting_and_tape_backed_crossed_book_work() {
             account: String::new(),
             direction: Direction::In,
             kind: 200,
-            payload: br#"{"series":{"ticker":"KXCROSS","fee_type":"quadratic","fee_multiplier":1}}"#.to_vec(),
+            payload:
+                br#"{"series":{"ticker":"KXCROSS","fee_type":"quadratic","fee_multiplier":1}}"#
+                    .to_vec(),
         })
         .expect("series");
     writer
@@ -631,11 +664,15 @@ fn decimal_ceil_formatting_and_tape_backed_crossed_book_work() {
         None,
         &DecideConfig::default(),
     );
-    assert_eq!(summary.certified_surplus, 1);
+    assert_eq!(summary.certified_surplus, 0);
     assert!(summary
         .decisions
         .iter()
         .any(|d| d.id == "crossed:kalshi:KXCROSS-1"
-            && matches!(d.status, ScopeStatus::CertifiedSurplus { .. })));
+            && matches!(d.status, ScopeStatus::Rejected { .. })));
+    assert!(summary
+        .economic
+        .as_ref()
+        .is_some_and(|d| !d.admitted && d.selected.is_empty()));
     let _ = fs::remove_dir_all(&dir);
 }

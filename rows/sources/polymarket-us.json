@@ -252,14 +252,14 @@
       "effective_until": null,
       "provenance": [
         {
-          "doc_key": "pmus_changelog",
-          "sha256": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
-          "file": "sources/528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f.md",
-          "from": "eof: true",
-          "through": "eof: true"
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "The Portfolio API provides access to user positions, account balances, and trading activity history.",
+          "through": "When `eof` is `true`, there are no more results."
         }
       ],
-      "why": "Unbroken cursor-to-EOF pagination of /v1/portfolio/activities (`eof: true`) supplies complete lifetime cash postings (trades, fees, rebates, resolutions, deposits, withdrawals) from account inception.",
+      "why": "The authenticated, unfiltered portfolio activities endpoint enumerates trade execution, settlement and account balance changes. A complete recorded first-page-to-EOF cursor chain licenses coverage of that declared account history only when pinned to the actual keeper attestation. Execution-report retention is a different service; a bare EOF marker or a filtered request is insufficient.",
       "scope": {
         "role": null,
         "when": []
@@ -267,7 +267,14 @@
       "rule": {
         "kind": "cash_history_streams",
         "supports_genesis_from_api": true,
-        "required_streams": ["rest/activities"]
+        "required_streams": [
+          "rest/activities"
+        ],
+        "unfiltered_paths": {
+          "rest/activities": "/v1/portfolio/activities",
+          "rest/positions": "/v1/portfolio/positions"
+        },
+        "position_inventory_stream": "rest/positions"
       }
     },
     {
@@ -330,7 +337,7 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 100, "array_field": "positions", "full_walk_once": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "nextCursor", "limit": 100, "eof_field": "eof", "full_walk_once": false, "stamp_genesis": true },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -435,6 +442,154 @@
           }
         ],
         "brokerage_session": null
+      }
+    },
+    {
+      "id": "pmus.execution_principal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional—\\$0.08 in this example."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Native execution quantity, YES price and intent determine the signed principal independently of the keeper trade.cost and commission fields. A NO contract uses the published one-dollar complement. This law establishes neither a historical fee nor account-inception coverage.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_principal",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "mul": [
+                {
+                  "input": "quantity"
+                },
+                {
+                  "input": "cash_direction"
+                }
+              ]
+            },
+            {
+              "if_le": [
+                {
+                  "input": "no_contract"
+                },
+                {
+                  "const": "0"
+                },
+                {
+                  "input": "yes_price"
+                },
+                {
+                  "add": [
+                    {
+                      "const": "1"
+                    },
+                    {
+                      "neg": {
+                        "input": "yes_price"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.execution_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional—\\$0.08 in this example."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native fill changes the YES-terms position by signed quantity. The published NO-to-YES equivalence preserves quantity and reverses its direction; cash currency is a separate coordinate.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_position",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "position_direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.settlement_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Position Resolution Object",
+          "through": "Resolution timestamp"
+        }
+      ],
+      "why": "A position resolution records the instrument holding before and after settlement. Their signed difference is the native quantity posting; this does not license a cash payout or fee formula.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_position",
+        "inputs": [
+          "before_quantity",
+          "after_quantity"
+        ],
+        "expression": {
+          "add": [
+            {
+              "input": "after_quantity"
+            },
+            {
+              "neg": {
+                "input": "before_quantity"
+              }
+            }
+          ]
+        }
       }
     }
   ]

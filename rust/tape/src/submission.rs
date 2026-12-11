@@ -9,9 +9,15 @@ use std::time::Duration;
 
 /// Socket filename inside a tape directory.
 pub const SOCKET_NAME: &str = "submissions";
+/// Independent derived-record lane. Persisting shadow decisions must never require order
+/// authorization or occupy the order admission queue.
+pub const DECISIONS_SOCKET_NAME: &str = "decisions";
 
 /// Maximum size of one submission message (4 MiB).
 const MAX_SUBMISSION_BYTES: usize = 4 * 1024 * 1024;
+/// The derived-record lane accepts up to the tape's record bound. The order lane keeps its own
+/// smaller wire-message bound; whole-view witnesses do not occupy the order admission queue.
+const MAX_DECISION_BYTES: usize = crate::record::MAX_ENVELOPE_BYTES;
 /// Maximum size of one reply message (64 KiB).
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// Bounded socket I/O timeout so a stalled client can never hang `order-boundary` or shutdown.
@@ -45,20 +51,33 @@ impl PendingSubmission {
 pub struct Submissions {
     path: PathBuf,
     listener: UnixListener,
+    max_bytes: usize,
 }
 
 impl Submissions {
     pub fn bind(tape_dir: &Path) -> io::Result<Self> {
+        Self::bind_at(tape_dir, SOCKET_NAME, MAX_SUBMISSION_BYTES)
+    }
+
+    pub fn bind_decisions(tape_dir: &Path) -> io::Result<Self> {
+        Self::bind_at(tape_dir, DECISIONS_SOCKET_NAME, MAX_DECISION_BYTES)
+    }
+
+    fn bind_at(tape_dir: &Path, name: &str, max_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(tape_dir)?;
         let _ = fs::set_permissions(tape_dir, fs::Permissions::from_mode(0o700));
-        let path = tape_dir.join(SOCKET_NAME);
+        let path = tape_dir.join(name);
         if path.exists() {
             let _ = fs::remove_file(&path);
         }
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { path, listener })
+        Ok(Self {
+            path,
+            listener,
+            max_bytes,
+        })
     }
 
     /// Non-blocking accept of one length-prefixed submission payload. The caller MUST validate
@@ -74,7 +93,7 @@ impl Submissions {
                 let len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "submission length overflow")
                 })?;
-                if len > MAX_SUBMISSION_BYTES {
+                if len > self.max_bytes {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "submission exceeds maximum size",
@@ -99,18 +118,27 @@ impl Drop for Submissions {
 /// Client used by `desk` to submit a payload to `capture`.
 pub struct Submitter {
     path: PathBuf,
+    max_bytes: usize,
 }
 
 impl Submitter {
     pub fn new(tape_dir: &Path) -> Self {
         Self {
             path: tape_dir.join(SOCKET_NAME),
+            max_bytes: MAX_SUBMISSION_BYTES,
+        }
+    }
+
+    pub fn decisions(tape_dir: &Path) -> Self {
+        Self {
+            path: tape_dir.join(DECISIONS_SOCKET_NAME),
+            max_bytes: MAX_DECISION_BYTES,
         }
     }
 
     /// Submit `payload` and wait for `capture`'s post-validation, post-WAL reply.
     pub fn send(&self, payload: &[u8]) -> io::Result<String> {
-        if payload.len() > MAX_SUBMISSION_BYTES {
+        if payload.len() > self.max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "submission exceeds maximum size",

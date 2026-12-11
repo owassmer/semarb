@@ -44,6 +44,8 @@ pub struct OrderBounds {
 /// Positive typed reason why a funding admission input was invalid (zero `Unshown` variants).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FundingInvalid {
+    /// The account lacks a complete, consistent conservation proof.
+    ConservationRefused,
     BalanceMissing,
     ReserveMissing,
     ReserveNegative,

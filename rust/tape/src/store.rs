@@ -207,8 +207,9 @@ impl DirLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|err| io::Error::new(io::ErrorKind::WouldBlock, format!("tape LOCK: {err}")))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |err| io::Error::new(io::ErrorKind::WouldBlock, format!("tape LOCK: {err}")),
+        )?;
         Ok(Self { _file: file })
     }
 }
@@ -383,9 +384,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                 if !retention.pruned_segments.contains(&missing) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "unreceipted missing initial rolling segment seg_{missing:08}.zst"
-                        ),
+                        format!("unreceipted missing initial rolling segment seg_{missing:08}.zst"),
                     ));
                 }
             }
@@ -845,11 +844,7 @@ impl TapeWriter {
     ///
     /// Non-`Frame` records (`Began`, `Stopped`, `Word`, `OrderIntent`, `OrderOutcome`, `Forecast`)
     /// are strictly forbidden from `StorageClass::Rolling` and return `InvalidInput`.
-    pub fn append_with_class(
-        &self,
-        record: Record,
-        class: StorageClass,
-    ) -> io::Result<Envelope> {
+    pub fn append_with_class(&self, record: Record, class: StorageClass) -> io::Result<Envelope> {
         if class == StorageClass::Rolling && !matches!(record, Record::Frame { .. }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -980,11 +975,13 @@ impl TapeWriter {
             }
 
             if !guard.subscribers.is_empty() {
-                guard.subscribers.retain(|sub| match sub.try_send(env.clone()) {
-                    Ok(()) => true,
-                    Err(mpsc::TrySendError::Full(_)) => true,
-                    Err(mpsc::TrySendError::Disconnected(_)) => false,
-                });
+                guard
+                    .subscribers
+                    .retain(|sub| match sub.try_send(env.clone()) {
+                        Ok(()) => true,
+                        Err(mpsc::TrySendError::Full(_)) => true,
+                        Err(mpsc::TrySendError::Disconnected(_)) => false,
+                    });
             }
         }
 
@@ -1209,11 +1206,13 @@ impl TapeWriter {
             }
         }
 
-        guard.subscribers.retain(|sub| match sub.try_send(env.clone()) {
-            Ok(()) => true,
-            Err(mpsc::TrySendError::Full(_)) => true,
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
-        });
+        guard
+            .subscribers
+            .retain(|sub| match sub.try_send(env.clone()) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            });
 
         Ok(env)
     }
@@ -1354,7 +1353,11 @@ impl TapeWriter {
         // 2. Promote any dependency-pinned envelopes verbatim into retention.zst before unlinking.
         let cached_runs = guard.closed_market_runs.get(&seg_idx);
         let needs_scan_for_pins = match cached_runs {
-            Some(runs) => guard.retention.pinned_seqs.iter().any(|&s| runs.contains(s)),
+            Some(runs) => guard
+                .retention
+                .pinned_seqs
+                .iter()
+                .any(|&s| runs.contains(s)),
             None => true,
         };
 
@@ -1932,20 +1935,17 @@ impl TapeReader {
 
         // Verify strict uniqueness across stores (with exact byte-equality deduplication ONLY for
         // a promoted envelope overlapping its not-yet-unlinked rolling segment).
-        let from_ledger = self
-            .peek_ledger
-            .as_ref()
-            .is_some_and(|e| e.seq == min_seq);
-        let from_market = self
-            .peek_market
-            .as_ref()
-            .is_some_and(|e| e.seq == min_seq);
+        let from_ledger = self.peek_ledger.as_ref().is_some_and(|e| e.seq == min_seq);
+        let from_market = self.peek_market.as_ref().is_some_and(|e| e.seq == min_seq);
         let from_promoted = self.retention.promoted.contains_key(&min_seq);
 
         if from_ledger && from_market {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("duplicate seq {} in both ledger and market stores", min_seq.0),
+                format!(
+                    "duplicate seq {} in both ledger and market stores",
+                    min_seq.0
+                ),
             ));
         }
         if from_ledger && from_promoted {
@@ -2032,7 +2032,8 @@ mod tests {
             account: String::new(),
             direction: Direction::In,
             kind: 1,
-            payload: format!("{{\"tag\":\"{tag}\",\"pad\":\"{}\"}}", "x".repeat(bytes)).into_bytes(),
+            payload: format!("{{\"tag\":\"{tag}\",\"pad\":\"{}\"}}", "x".repeat(bytes))
+                .into_bytes(),
         }
     }
 
@@ -2077,7 +2078,10 @@ mod tests {
             .expect("large frame");
         let e0 = reader.read_next().expect("read0").expect("began");
         assert_eq!(e0.seq, Seq(0));
-        let e1 = reader.read_next().expect("read1").expect("large live frame");
+        let e1 = reader
+            .read_next()
+            .expect("read1")
+            .expect("large live frame");
         assert_eq!(e1.seq, Seq(1));
         assert!(matches!(e1.record, Record::Frame { payload, .. } if payload == large_payload));
 
@@ -2446,7 +2450,11 @@ mod tests {
             (t0, rolling_frame("roll-2", 1), StorageClass::Rolling),
             (t0, rolling_frame("roll-3", 1), StorageClass::Rolling),
             (t0, rolling_frame("roll-4", 1), StorageClass::Rolling),
-            (t0, rolling_frame("perm-5-late-error", 1), StorageClass::Permanent),
+            (
+                t0,
+                rolling_frame("perm-5-late-error", 1),
+                StorageClass::Permanent,
+            ),
         ];
         writer.append_batch_stamped(batch).expect("batch");
         writer.close("clean").expect("close");

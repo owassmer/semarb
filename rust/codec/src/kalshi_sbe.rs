@@ -300,7 +300,8 @@ impl<'a> SbeCursor<'a> {
 
     fn group_header(&mut self) -> Result<(usize, usize), DecodeError> {
         let block_len = usize::from(self.u16()?);
-        let count = usize::try_from(self.u32()?).map_err(|_| self.err("sbe group count overflow"))?;
+        let count =
+            usize::try_from(self.u32()?).map_err(|_| self.err("sbe group count overflow"))?;
         Ok((block_len, count))
     }
 
@@ -366,9 +367,7 @@ fn advance_block_tail(
     min_len: usize,
 ) -> Result<(), DecodeError> {
     if block_len < min_len {
-        return Err(cur.err(format!(
-            "sbe blockLength {block_len} < minimum {min_len}"
-        )));
+        return Err(cur.err(format!("sbe blockLength {block_len} < minimum {min_len}")));
     }
     let target = block_start
         .checked_add(block_len)
@@ -590,8 +589,8 @@ pub fn decode_sbe(
             let _legacy_side = cur.u8()?;
             let purchased_side = cur.u8()?;
             let _action = cur.u8()?;
-            let _sub_present = cur.u8()?;
-            let _subaccount = cur.i64()?;
+            let subaccount = cur.opt_i64()?;
+            let account = crate::kalshi::subaccount_identity(channel, account, subaccount)?;
             let trade_uuid = cur.uuid()?;
             let order_uuid = cur.uuid()?;
             advance_block_tail(&mut cur, block_start, block_len, 121)?;
@@ -667,7 +666,8 @@ pub fn decode_sbe(
             let _created = cur.opt_i64()?;
             let _updated = cur.opt_i64()?;
             let _exp = cur.opt_i64()?;
-            let _sub = cur.opt_i64()?;
+            let subaccount = cur.opt_i64()?;
+            let account = crate::kalshi::subaccount_identity(channel, account, subaccount)?;
             advance_block_tail(&mut cur, block_start, block_len, 173)?;
             let ticker = cur.utf8_data()?;
             let client_order_id = cur.utf8_data()?;
@@ -709,17 +709,19 @@ pub fn decode_sbe(
             let _fees_paid = cur.i64()?;
             let _pos_fee_cost = cur.i64()?;
             let _vol = cur.i64()?;
-            let _sub = cur.opt_i64()?;
+            let subaccount = cur.opt_i64()?;
+            let account = crate::kalshi::subaccount_identity(channel, account, subaccount)?;
             advance_block_tail(&mut cur, block_start, block_len, 105)?;
             let ticker = cur.utf8_data()?;
             Ok(vec![Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
                 listing: listing(ticker),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 qty,
                 cost_basis,
                 realized_pnl,
+                unrealized_pnl: None,
             }])
         }
         T_ORDER_GROUP_UPDATES => {
@@ -1309,6 +1311,94 @@ mod tests {
         out.extend_from_slice(s.as_bytes());
     }
 
+    fn push_optional(out: &mut Vec<u8>, value: Option<i64>) {
+        match value {
+            Some(value) => {
+                out.push(1);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            None => out.extend_from_slice(&[0; 9]), // Absent-field tag plus its unused wire slot.
+        }
+    }
+
+    #[test]
+    fn private_sbe_records_preserve_subaccounts_across_cash_orders_and_positions() {
+        for subaccount in [None, Some(0), Some(7), Some(-1)] {
+            let mut fill = Vec::new();
+            push_header(&mut fill, 121, T_FILL);
+            push_delivery(&mut fill, 1, 1, 1_796_957_000_000, 0);
+            fill.extend_from_slice(&0i32.to_le_bytes());
+            for value in [1_796_957_000_000i64, 4000, 200, 0, 200] {
+                fill.extend_from_slice(&value.to_le_bytes());
+            }
+            fill.extend_from_slice(&[1, 1, 1, 1]);
+            push_optional(&mut fill, subaccount);
+            fill.extend_from_slice(&[0x11; 16]);
+            fill.extend_from_slice(&[0x22; 16]);
+            push_utf8(&mut fill, "KXCONTROL");
+            push_utf8(&mut fill, "control-order");
+
+            let mut order = Vec::new();
+            push_header(&mut order, 173, T_USER_ORDER);
+            push_delivery(&mut order, 1, 2, 1_796_957_000_000, 0);
+            order.extend_from_slice(&[0x22; 16]);
+            order.extend_from_slice(&[0x33; 16]);
+            order.extend_from_slice(&0i32.to_le_bytes());
+            order.extend_from_slice(&[1, 1, 1]);
+            order.extend_from_slice(&4000i64.to_le_bytes());
+            for value in [0u64, 200, 200] {
+                order.extend_from_slice(&value.to_le_bytes());
+            }
+            for _ in 0..4 {
+                order.extend_from_slice(&0i64.to_le_bytes());
+            }
+            order.extend_from_slice(&[0, 0]);
+            for _ in 0..3 {
+                push_optional(&mut order, None);
+            }
+            push_optional(&mut order, subaccount);
+            push_utf8(&mut order, "KXCONTROL");
+            push_utf8(&mut order, "control-order");
+            push_utf8(&mut order, "");
+
+            let mut position = Vec::new();
+            push_header(&mut position, 105, T_MARKET_POSITION);
+            push_delivery(&mut position, 1, 3, 1_796_957_000_000, 0);
+            position.extend_from_slice(&[0x33; 16]);
+            for value in [200i64, 800_000, 0, 0, 0, 200] {
+                position.extend_from_slice(&value.to_le_bytes());
+            }
+            push_optional(&mut position, subaccount);
+            push_utf8(&mut position, "KXCONTROL");
+
+            for frame in [&fill, &order, &position] {
+                let result = decode_sbe("ws/v2", "account", 1, frame);
+                if subaccount == Some(-1) {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let expected = if subaccount == Some(7) {
+                    "account:sub:7"
+                } else {
+                    "account"
+                };
+                let events = result.expect("valid private frame");
+                assert!(!events.is_empty());
+                for event in events {
+                    if let Event::CashPosting { account, .. }
+                    | Event::Fill { account, .. }
+                    | Event::OrderState { account, .. }
+                    | Event::PositionAttested { account, .. } = event
+                    {
+                        assert_eq!(account, expected);
+                    } else {
+                        panic!("unexpected private event");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn decodes_sbe_trade_orderbook_delta_and_cfbenchmarks_5hz_exactly() {
         // Template 4: Trade (blockLength = 68)
@@ -1407,7 +1497,10 @@ mod tests {
                     }
                 }
             }
-            xml_entries.push((tid.expect("sbe:message id"), bl.expect("sbe:message blockLength")));
+            xml_entries.push((
+                tid.expect("sbe:message id"),
+                bl.expect("sbe:message blockLength"),
+            ));
         }
         assert_eq!(
             xml_entries, KALSHI_SBE_SCHEMA_TABLE,

@@ -5,9 +5,10 @@
 //! [`GoverningQueue`] and this isolated worker wakes immediately via [`WakeablePoll`] — never
 //! blocking L2 orderbook or order-boundary hot paths — acquires a [`Priority::GoverningFetch`]
 //! permit from the shared [`RateGovernor`], fetches the immutable artifact over TLS, verifies its
-//! SHA-256 content digest, parses HTTP `ETag` / `Last-Modified` / `Content-Type`, and commits a
-//! self-contained permanent provenance envelope (`origin = "issuer"`, `channel = "http/governing"`)
-//! onto the unpruned `ledger_*` tape store.
+//! SHA-256 content digest, parses HTTP `ETag` / `Last-Modified` / `Content-Type`, and persists the
+//! original bytes in the tape's content-addressed blob archive before committing a permanent
+//! provenance header (`origin = "issuer"`, `channel = "http/governing"`) to the unpruned `ledger_*`
+//! tape store. Replay verifies the archived bytes against that recorded digest and length.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -389,7 +390,9 @@ impl GoverningQueue {
                 | view::Event::WordStated { .. }
                 | view::Event::OrderSubmitted { .. }
                 | view::Event::OrderDispatched { .. }
-                | view::Event::ForecastIssued { .. } => continue,
+                | view::Event::ForecastIssued { .. }
+                | view::Event::AccountEvidence { .. }
+                | view::Event::PositionEvidence { .. } => continue,
             };
             for p in params {
                 if let exact::schema::ParamValue::Source { source } = &p.value {
@@ -594,13 +597,7 @@ pub fn fetch_and_record_governing_url(
 ) -> Result<(), String> {
     let mut pool = BTreeMap::new();
     fetch_and_record_governing_url_pooled(
-        stream_id,
-        source_url,
-        writer,
-        governor,
-        trust,
-        &mut pool,
-        stop,
+        stream_id, source_url, writer, governor, trust, &mut pool, stop,
     )
 }
 
@@ -1650,8 +1647,8 @@ mod tests {
     }
 
     #[test]
-    fn governing_worker_fetches_verifies_sha256_closes_obligation_and_handles_ordered_amendment_and_404()
-    {
+    fn governing_worker_fetches_verifies_sha256_closes_obligation_and_handles_ordered_amendment_and_404(
+    ) {
         let cert = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
         let cert_der = cert.cert.der().to_vec();
         let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
@@ -1842,40 +1839,91 @@ mod tests {
         ));
         let lineage = fold.view().source_lineage(&src_ok).expect("lineage");
         let active = lineage.active().expect("active");
-        assert!(active.body.is_none(), "View must not retain PDF bytes inline in RAM");
+        let active_version = active.version.clone();
+        let active_cut = active.observed_cut;
+        let revision_cuts: Vec<u64> = lineage
+            .revisions
+            .iter()
+            .map(|revision| revision.observed_cut)
+            .collect();
         assert!(active.body_stored);
         let mut active_sha = [0u8; 32];
         active_sha.copy_from_slice(active.version.digest.bytes());
+        assert_eq!(
+            active
+                .body
+                .as_ref()
+                .map(view::RetainedSourceDocument::bytes),
+            Some(b"Kalshi CPI Official Rulebook v2 Amended".as_slice())
+        );
         assert_eq!(
             blobs.get_verified(&active_sha).expect("verified v2 blob"),
             b"Kalshi CPI Official Rulebook v2 Amended"
         );
         assert!(matches!(
             fold.view().source_resolution(&src_404),
-            SourceResolution::Unavailable { status_code: 404, .. }
+            SourceResolution::Unavailable {
+                status_code: 404,
+                ..
+            }
         ));
 
-        // Adversarial control 1: replaying without an attached BlobStore MUST surface missing body.
-        let mut fold_no_blobs = Fold::new();
-        fold_no_blobs.view_mut().apply(
-            0,
-            Stamp {
-                wall_ns: 1,
-                monotonic_ns: 1,
-            },
-            &listing_ev,
-        );
-        for env in &envelopes {
-            let out = fold_no_blobs.take(env);
-            assert!(out.decode_error.is_none());
-        }
-        assert_eq!(
-            fold_no_blobs
-                .view()
-                .acquisition_gap_summary()
-                .governing_bodies_missing,
-            1
-        );
+        let assert_unavailable_replay =
+            |mut replay: Fold, expected_failure_cuts: &[u64], retained_revisions: usize| {
+                replay.view_mut().apply(
+                    0,
+                    Stamp {
+                        wall_ns: 1,
+                        monotonic_ns: 1,
+                    },
+                    &listing_ev,
+                );
+                let mut failure_cuts = Vec::new();
+                for env in &envelopes {
+                    let out = replay.take(env);
+                    if let Some(error) = out.decode_error {
+                        assert_eq!(error.origin, "issuer");
+                        assert_eq!(error.channel, "http/governing");
+                        let (kind, detail) = error
+                            .detail
+                            .split_once(':')
+                            .expect("body failure diagnostic");
+                        assert_eq!(kind, "governing body unavailable");
+                        assert!(!detail.trim().is_empty());
+                        failure_cuts.push(out.cut);
+                    }
+                }
+                assert_eq!(failure_cuts, expected_failure_cuts);
+                assert_eq!(
+                    replay
+                        .view()
+                        .acquisition_gap_summary()
+                        .governing_bodies_missing,
+                    1
+                );
+                assert!(matches!(
+                    replay.view().source_resolution(&src_ok),
+                    SourceResolution::Active {
+                        version,
+                        has_body: false,
+                        revision_count: 2,
+                        ..
+                    } if version == active_version
+                ));
+                assert!(!replay.view().has_retained_source(&active_version));
+                let replay_lineage = replay.view().source_lineage(&src_ok).expect("lineage");
+                assert_eq!(
+                    replay_lineage
+                        .revisions
+                        .iter()
+                        .filter(|revision| revision.has_body())
+                        .count(),
+                    retained_revisions
+                );
+            };
+
+        // Adversarial control 1: neither header can supply its body without the tape archive.
+        assert_unavailable_replay(Fold::new(), &revision_cuts, 0);
 
         // Adversarial control 2: 1-bit corruption in blob file (same length) MUST fail SHA-256.
         let blob_path = blobs.path_for(&active_sha);
@@ -1886,29 +1934,12 @@ mod tests {
             .get_verified(&active_sha)
             .expect_err("corrupted blob must fail SHA-256 verification");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // The healthy v1 remains available, but cannot replace the recorded v2 amendment.
+        assert_unavailable_replay(Fold::with_blob_store(blobs.clone()), &[active_cut], 1);
 
         // Adversarial control 3: deleting the blob file makes Fold fail closed on body_missing.
         std::fs::remove_file(&blob_path).expect("delete blob");
-        let mut fold_missing_blob = Fold::with_blob_store(blobs);
-        fold_missing_blob.view_mut().apply(
-            0,
-            Stamp {
-                wall_ns: 1,
-                monotonic_ns: 1,
-            },
-            &listing_ev,
-        );
-        for env in &envelopes {
-            let out = fold_missing_blob.take(env);
-            assert!(out.decode_error.is_none());
-        }
-        assert_eq!(
-            fold_missing_blob
-                .view()
-                .acquisition_gap_summary()
-                .governing_bodies_missing,
-            1
-        );
+        assert_unavailable_replay(Fold::with_blob_store(blobs), &[active_cut], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
