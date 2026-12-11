@@ -5,6 +5,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::sign::Header;
@@ -44,11 +45,13 @@ fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// HTTPS/1.1 connection with immediate stop interruption and strict RFC 9112 framing.
+/// HTTPS/1.1 connection with immediate stop interruption, RFC 9112 keep-alive reuse, and idle
+/// socket liveness detection.
 pub struct HttpConnection {
     tls: StreamOwned<ClientConnection, TcpStream>,
     host: String,
     buf: Vec<u8>,
+    closed: bool,
 }
 
 impl HttpConnection {
@@ -79,7 +82,75 @@ impl HttpConnection {
             tls,
             host: host.to_owned(),
             buf: Vec::with_capacity(16 * 1024),
+            closed: false,
         })
+    }
+
+    /// Whether this HTTP/1.1 connection completed its last exchange cleanly without closing and
+    /// has zero leftover bytes in its read buffer.
+    pub fn is_reusable(&self) -> bool {
+        !self.closed && self.buf.is_empty()
+    }
+
+    /// Non-blocking zero-timeout TLS-aware liveness check on an idle pooled connection.
+    ///
+    /// Returns `true` strictly when the connection is reusable AND genuinely alive:
+    /// - If `poll(2)` sees no events (`Ok(0)`), the idle socket is alive.
+    /// - If `poll(2)` reports `HUP`/`ERR`/`NVAL`, the socket is dead (`false`).
+    /// - If `poll(2)` reports `IN` (readable bytes), drains non-blocking through `rustls` so
+    ///   TLS 1.3 post-handshake control records (e.g. `NewSessionTicket`) are consumed cleanly
+    ///   (`WouldBlock` -> `true`), whereas TLS `close_notify`, TCP FIN (`Ok(0)`), RST/alert
+    ///   (`Err`), or unexpected unsolicited HTTP bytes (`Ok(n > 0)`) mark the socket closed
+    ///   (`false`) BEFORE any request bytes are written.
+    pub fn check_idle_alive(&mut self) -> bool {
+        if !self.is_reusable() {
+            return false;
+        }
+        let mut fds = [PollFd::new(
+            &self.tls.sock,
+            PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+        )];
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        match poll(&mut fds, Some(&zero)) {
+            Ok(0) => return true,
+            Ok(_) => {
+                let rev = fds[0].revents();
+                if rev.contains(PollFlags::HUP)
+                    || rev.contains(PollFlags::ERR)
+                    || rev.contains(PollFlags::NVAL)
+                {
+                    self.closed = true;
+                    return false;
+                }
+            }
+            Err(_) => {
+                self.closed = true;
+                return false;
+            }
+        }
+        if self.tls.sock.set_nonblocking(true).is_err() {
+            self.closed = true;
+            return false;
+        }
+        let mut tmp = [0u8; 64];
+        let alive = loop {
+            match self.tls.read(&mut tmp) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break true,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(0) | Ok(_) | Err(_) => {
+                    self.closed = true;
+                    break false;
+                }
+            }
+        };
+        if self.tls.sock.set_nonblocking(false).is_err() {
+            self.closed = true;
+            return false;
+        }
+        alive
     }
 
     pub fn connect(
@@ -164,12 +235,17 @@ impl HttpConnection {
             return (false, Err(err));
         }
 
+        let has_connection_hdr = headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("connection"));
         let mut req = Vec::with_capacity(512);
         if let Err(err) = (|| -> io::Result<()> {
             write!(req, "{method} {target} HTTP/1.1\r\n")?;
             write!(req, "Host: {}\r\n", self.host)?;
             write!(req, "Accept: application/json\r\n")?;
-            write!(req, "Connection: close\r\n")?;
+            if !has_connection_hdr {
+                write!(req, "Connection: keep-alive\r\n")?;
+            }
             for h in headers {
                 write!(req, "{}: {}\r\n", h.name, h.value)?;
             }
@@ -212,21 +288,34 @@ impl HttpConnection {
 
         if let Err(err) = self.tls.write_all(&req).and_then(|()| self.tls.flush()) {
             // Partial write may have reached the peer; treat write failure as wire-uncertain.
+            self.closed = true;
             return (true, Err(err));
         }
 
-        (true, self.read_response(method, stop))
+        match self.read_response(method, stop) {
+            Ok(resp) => (true, Ok(resp)),
+            Err(err) => {
+                self.closed = true;
+                (true, Err(err))
+            }
+        }
     }
 
     fn read_response(&mut self, method: &str, stop: &AtomicBool) -> io::Result<Response> {
-        let (status, resp_headers) = loop {
+        let (status, http_minor, resp_headers) = loop {
             let head_end = self.read_until_head_end(stop)?;
             let mut parsed_headers = [httparse::EMPTY_HEADER; 96];
             let mut parsed = httparse::Response::new(&mut parsed_headers);
-            let status_code = match parsed.parse(&self.buf[..head_end]) {
-                Ok(httparse::Status::Complete(_)) => parsed.code.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status")
-                })?,
+            let (status_code, minor) = match parsed.parse(&self.buf[..head_end]) {
+                Ok(httparse::Status::Complete(_)) => {
+                    let code = parsed.code.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status")
+                    })?;
+                    let minor = parsed.version.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP version")
+                    })?;
+                    (code, minor)
+                }
                 Ok(httparse::Status::Partial) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -249,8 +338,22 @@ impl HttpConnection {
             if (100..200).contains(&status_code) {
                 continue;
             }
-            break (status_code, hdrs);
+            break (status_code, minor, hdrs);
         };
+
+        let server_close = resp_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("connection")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        });
+        let server_keep_alive = resp_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("connection")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
+        });
+        if server_close || (http_minor == 0 && !server_keep_alive) {
+            self.closed = true;
+        }
 
         let is_chunked = resp_headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("transfer-encoding")
@@ -280,22 +383,22 @@ impl HttpConnection {
             }
         }
 
-        let resp_body =
-            if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
-                Vec::new()
-            } else if is_chunked {
-                self.read_chunked_body(stop)?
-            } else if let Some(len) = content_length {
-                if len > MAX_HTTP_BODY_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP Content-Length exceeds MAX_HTTP_BODY_BYTES",
-                    ));
-                }
-                self.read_exact_body(len, stop)?
-            } else {
-                self.read_until_eof(stop)?
-            };
+        let resp_body = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+            Vec::new()
+        } else if is_chunked {
+            self.read_chunked_body(stop)?
+        } else if let Some(len) = content_length {
+            if len > MAX_HTTP_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP Content-Length exceeds MAX_HTTP_BODY_BYTES",
+                ));
+            }
+            self.read_exact_body(len, stop)?
+        } else {
+            self.closed = true;
+            self.read_until_eof(stop)?
+        };
 
         Ok(Response {
             status,

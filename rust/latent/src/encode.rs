@@ -200,10 +200,9 @@ fn leg_row(leg: &Leg) -> Vec<f32> {
 fn param_is_subject_agreement(subject: &Subject, agreement: &Agreement) -> bool {
     match subject {
         Subject::Agreement(own) => own == agreement,
-        Subject::Account { .. }
-        | Subject::Source(_)
-        | Subject::Reported { .. }
-        | Subject::Desk => false,
+        Subject::Account { .. } | Subject::Source(_) | Subject::Reported { .. } | Subject::Desk => {
+            false
+        }
     }
 }
 
@@ -606,7 +605,8 @@ pub(crate) fn event(
             b.opt_instant(effective_at.as_ref(), &wall);
             b.finish()
         }
-        Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
+        Event::AccountEvidence { .. }
+        | Event::PositionEvidence { .. }
         | Event::PositionAttested { .. } => {
             // Authoritative accounting evidence stays in the exact account fold and has no
             // predictive subject (Subject::of_event returns an empty set for this variant).
@@ -621,7 +621,7 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::HistoryWindow, subject, since_ns);
             b.push(count_of(required_streams.len()));
             match window {
-                ReconciliationWindow::Unestablished => {
+                ReconciliationWindow::Unestablished | ReconciliationWindow::CompleteTraversal => {
                     b.extend(&[1.0, 0.0, 0.0]);
                     b.opt_q(None);
                     b.opt_instant(None, &wall);

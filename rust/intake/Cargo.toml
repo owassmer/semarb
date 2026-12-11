@@ -11,10 +11,10 @@ codec = { path = "../codec" }
 exact = { path = "../exact" }
 tape = { path = "../tape" }
 view = { path = "../view" }
+serde_json = "1"
 
 [dev-dependencies]
 evidence = { path = "../evidence" }
-serde_json = "1"
 
 [lints]
 workspace = true

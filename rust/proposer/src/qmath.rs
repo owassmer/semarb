@@ -54,6 +54,8 @@ pub fn witness_kind_name(kind: WitnessKind) -> &'static str {
         WitnessKind::PolicyBellmanUpper => "PolicyBellmanUpper",
         WitnessKind::PolicyGrowthGap => "PolicyGrowthGap",
         WitnessKind::PolicySuccessorAllocation => "PolicySuccessorAllocation",
+        WitnessKind::LiquidityRouteCapacity => "LiquidityRouteCapacity",
+        WitnessKind::LiquidityResourceCapacity => "LiquidityResourceCapacity",
     }
 }
 
@@ -62,8 +64,17 @@ pub fn witness_loc_string(loc: WitnessLoc) -> String {
         WitnessLoc::Index { index } => format!("#{index}"),
         WitnessLoc::Pair { primary, secondary } => format!("({primary}, {secondary})"),
         WitnessLoc::Pool { pool_id } => format!("pool:{pool_id}"),
-        WitnessLoc::Triple { primary, secondary, tertiary } => format!("({primary}, {secondary}, {tertiary})"),
-        WitnessLoc::PolicyPath { action, outcome, pool, prefix } => format!("action:{action}, outcome:{outcome}, pool:{pool}, prefix:{prefix}"),
+        WitnessLoc::Triple {
+            primary,
+            secondary,
+            tertiary,
+        } => format!("({primary}, {secondary}, {tertiary})"),
+        WitnessLoc::PolicyPath {
+            action,
+            outcome,
+            pool,
+            prefix,
+        } => format!("action:{action}, outcome:{outcome}, pool:{pool}, prefix:{prefix}"),
     }
 }
 
@@ -128,6 +139,13 @@ pub fn reject_reason_name(reason: RejectReason) -> &'static str {
         RejectReason::PolicyScalingUnestablished => "PolicyScalingUnestablished",
         RejectReason::PolicyTermConflict => "PolicyTermConflict",
         RejectReason::PolicyOccurrenceConflict => "PolicyOccurrenceConflict",
+        RejectReason::LiquidityIdentityMissing => "LiquidityIdentityMissing",
+        RejectReason::LiquidityIdentityConflict => "LiquidityIdentityConflict",
+        RejectReason::LiquidityObservationMismatch => "LiquidityObservationMismatch",
+        RejectReason::LiquidityUnitNonPositive => "LiquidityUnitNonPositive",
+        RejectReason::LiquidityCapacityNegative => "LiquidityCapacityNegative",
+        RejectReason::LiquidityUseUnresolved => "LiquidityUseUnresolved",
+        RejectReason::SparseCoordinateOrder => "SparseCoordinateOrder",
     }
 }
 
@@ -523,6 +541,8 @@ pub fn q_ln_bracket(u: &PosQ, terms: u64) -> (Q, Q) {
     };
     match exact::logarithm::log_interval(&u.to_q(), kernel_terms) {
         exact::opt::Opt::Some { value } => (value.lower, value.upper),
-        exact::opt::Opt::None => unreachable!("a positive canonical rational has a logarithm interval"),
+        exact::opt::Opt::None => {
+            unreachable!("a positive canonical rational has a logarithm interval")
+        }
     }
 }

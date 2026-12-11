@@ -7,6 +7,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -213,9 +214,14 @@ impl WsConnection {
                 ))
             }
         }
+        let requested_subprotocol = headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("sec-websocket-protocol"))
+            .map(|h| h.value.trim());
         let mut has_upgrade = false;
         let mut has_connection = false;
         let mut accept_ok = false;
+        let mut echoed_subprotocol: Option<String> = None;
         for h in parsed.headers.iter() {
             let Ok(raw_val) = std::str::from_utf8(h.value) else {
                 continue;
@@ -229,10 +235,11 @@ impl WsConnection {
                     .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
             {
                 has_connection = true;
-            } else if h.name.eq_ignore_ascii_case("sec-websocket-accept")
-                && val == expected_accept
+            } else if h.name.eq_ignore_ascii_case("sec-websocket-accept") && val == expected_accept
             {
                 accept_ok = true;
+            } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                echoed_subprotocol = Some(val.to_owned());
             }
         }
         if !has_upgrade || !has_connection || !accept_ok {
@@ -240,6 +247,17 @@ impl WsConnection {
                 io::ErrorKind::InvalidData,
                 "WS 101 response failed RFC 6455 Upgrade/Connection/Sec-WebSocket-Accept check",
             ));
+        }
+        if let Some(req_proto) = requested_subprotocol {
+            if echoed_subprotocol.as_deref() != Some(req_proto) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WS 101 failed to negotiate Sec-WebSocket-Protocol {req_proto:?} (got {:?})",
+                        echoed_subprotocol
+                    ),
+                ));
+            }
         }
 
         tls.sock.set_read_timeout(read_timeout)?;
@@ -427,6 +445,218 @@ impl WsConnection {
         Ok(true)
     }
 
+    /// Borrow the underlying TCP socket file descriptor for multiplexed `poll(2)` reactors.
+    pub fn socket_fd(&self) -> BorrowedFd<'_> {
+        self.tls.sock.as_fd()
+    }
+
+    /// Toggle non-blocking mode on the underlying TCP socket for multiplexed reactors.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.tls.sock.set_nonblocking(nonblocking)
+    }
+
+    /// Write a WebSocket text message cleanly even when the socket is configured non-blocking
+    /// (temporarily uses blocking write with write timeout so partial TLS records never fail with
+    /// `WouldBlock`, then restores non-blocking mode).
+    pub fn send_text_nonblocking_safe(&mut self, text: &str) -> io::Result<()> {
+        self.tls.sock.set_nonblocking(false)?;
+        let res = self.send_text(text);
+        let restore = self.tls.sock.set_nonblocking(true);
+        res?;
+        restore
+    }
+
+    /// Write a WebSocket ping cleanly when the socket is configured non-blocking.
+    pub fn send_ping_nonblocking_safe(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.tls.sock.set_nonblocking(false)?;
+        let res = self.send_ping(payload);
+        let restore = self.tls.sock.set_nonblocking(true);
+        res?;
+        restore
+    }
+
+    /// Non-blocking burst drain for multiplexed `poll(2)` reactors: reads every TLS-decrypted byte
+    /// currently ready on the socket until `WouldBlock`, parses EVERY complete RFC 6455 message
+    /// into `out` using an `O(1)` read cursor (zero quadratic `memmove`), and auto-answers `Ping`
+    /// frames immediately.
+    pub fn drain_available(&mut self, out: &mut Vec<WsMessage>) -> io::Result<()> {
+        let mut tmp = [0u8; 32 * 1024];
+        loop {
+            match self.tls.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "WS socket closed",
+                    ));
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let mut offset: usize = 0;
+        let pop_res = loop {
+            match self.try_pop_buffered_message(&mut offset) {
+                Ok(Some(msg)) => out.push(msg),
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+        if offset == self.buf.len() {
+            self.buf.clear();
+        } else if offset > 0 {
+            self.buf.drain(..offset);
+        }
+        pop_res
+    }
+
+    fn try_pop_buffered_message(&mut self, offset: &mut usize) -> io::Result<Option<WsMessage>> {
+        loop {
+            let slice = &self.buf[*offset..];
+            if slice.len() < 2 {
+                return Ok(None);
+            }
+            let b0 = slice[0];
+            let b1 = slice[1];
+            let fin = (b0 & 0x80) != 0;
+            let opcode = b0 & 0x0F;
+            let masked = (b1 & 0x80) != 0;
+            let len7 = b1 & 0x7F;
+
+            let is_control = opcode >= 0x8;
+            if is_control && (!fin || len7 > 125) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid WS control frame (fragmented or >125 bytes)",
+                ));
+            }
+
+            let mut header_len: usize = 2;
+            let payload_len: usize = if len7 < 126 {
+                usize::from(len7)
+            } else if len7 == 126 {
+                header_len += 2;
+                if slice.len() < header_len {
+                    return Ok(None);
+                }
+                usize::from(u16::from_be_bytes([slice[2], slice[3]]))
+            } else {
+                header_len += 8;
+                if slice.len() < header_len {
+                    return Ok(None);
+                }
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&slice[2..10]);
+                usize::try_from(u64::from_be_bytes(arr)).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "WS frame exceeds usize")
+                })?
+            };
+            if payload_len > MAX_WS_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WS frame exceeds MAX_WS_MESSAGE_BYTES",
+                ));
+            }
+            let mask_offset = header_len;
+            if masked {
+                header_len += 4;
+            }
+            let total = header_len
+                .checked_add(payload_len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WS length overflow"))?;
+            if slice.len() < total {
+                return Ok(None);
+            }
+
+            let mut payload = slice[header_len..total].to_vec();
+            if masked {
+                let mask = [
+                    slice[mask_offset],
+                    slice[mask_offset + 1],
+                    slice[mask_offset + 2],
+                    slice[mask_offset + 3],
+                ];
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+            }
+            *offset += total;
+
+            match opcode {
+                0x9 => {
+                    self.tls.sock.set_nonblocking(false)?;
+                    let res = self.send_pong(&payload);
+                    let restore = self.tls.sock.set_nonblocking(true);
+                    res?;
+                    restore?;
+                }
+                0xA => {}
+                0x8 => return Ok(Some(WsMessage::Close(payload))),
+                0x1 | 0x2 => {
+                    if self.msg_opcode.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "new WS data frame received before fragmented message finished",
+                        ));
+                    }
+                    if fin {
+                        return Ok(Some(if opcode == 0x1 {
+                            WsMessage::Text(payload)
+                        } else {
+                            WsMessage::Binary(payload)
+                        }));
+                    }
+                    self.msg_opcode = Some(opcode);
+                    self.assembled.clear();
+                    self.assembled.extend_from_slice(&payload);
+                }
+                0x0 => {
+                    if self.msg_opcode.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "continuation frame without start",
+                        ));
+                    }
+                    let new_len =
+                        self.assembled
+                            .len()
+                            .checked_add(payload.len())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "WS message size overflow",
+                                )
+                            })?;
+                    if new_len > MAX_WS_MESSAGE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "reassembled WS message exceeds MAX_WS_MESSAGE_BYTES",
+                        ));
+                    }
+                    self.assembled.extend_from_slice(&payload);
+                    if fin {
+                        let op = self.msg_opcode.take().expect("checked is_some");
+                        let msg = std::mem::take(&mut self.assembled);
+                        return Ok(Some(if op == 0x1 {
+                            WsMessage::Text(msg)
+                        } else {
+                            WsMessage::Binary(msg)
+                        }));
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported WS opcode 0x{other:x}"),
+                    ));
+                }
+            }
+        }
+    }
+
     /// Read the next complete WebSocket message before `deadline` (or until `wake` signals),
     /// returning `Ok(None)` on deadline or wakeup while preserving any partial frame/fragments.
     ///
@@ -554,13 +784,16 @@ impl WsConnection {
                             "continuation frame without start",
                         ));
                     }
-                    let new_len = self
-                        .assembled
-                        .len()
-                        .checked_add(payload.len())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "WS message size overflow")
-                        })?;
+                    let new_len =
+                        self.assembled
+                            .len()
+                            .checked_add(payload.len())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "WS message size overflow",
+                                )
+                            })?;
                     if new_len > MAX_WS_MESSAGE_BYTES {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,

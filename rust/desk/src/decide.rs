@@ -20,8 +20,8 @@ use std::time::Instant;
 use exact::amount::Rounding;
 use exact::certificate::{
     check_executable_grid, check_fills_against_fee_schedules, check_partial_fill_exposure,
-    check_pool_funding, check_voi_claim, CertConditioningWitness, CertFill, CertInstrumentBook,
-    CertPoolBalance, CertPoolEntry, RejectReason, Verdict, WitnessKind, WitnessLoc,
+    check_pool_funding, CertConditioningWitness, CertFill, CertInstrumentBook, CertPoolBalance,
+    CertPoolEntry, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };
 use exact::fees::{fill_fee, raw_quadratic_fee, FeeSchedule};
 use exact::funding::{binary_order_debit, linear_order_bounds, LossRoom, OrderSpec};
@@ -35,12 +35,10 @@ use intake::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInFor
 use latent::{Latent, LatentState, Paid as LatentPaid, Payout};
 use proposer::qmath::{reject_reason_name, witness_kind_name, witness_loc_string};
 use proposer::{
-    check_tier1_bracket_verdict, compile_semantic_scope, optimal_fragility_order,
-    propose_credal_transport, propose_desk_work_voi, q_to_ratio_string,
-    rank_candidates_by_growth_rate, solve_tier1_bracket, stated_worlds, BookLevel, Budget,
-    CandidateMove, CanonicalLegFill, CredalTransportRequest, DeskWorkVoiRequest, DiscreteLaw,
-    InstrumentBook, PoolBalance, PoolKey, PrimalFillPlan, ProposalTier, SemanticClause,
-    SequentialLegSpec, Stated, Tier1Bracket,
+    check_tier1_bracket_verdict, compile_semantic_scope, propose_credal_transport,
+    q_to_ratio_string, solve_tier1_bracket, stated_worlds, BookLevel, Budget, CanonicalLegFill,
+    CredalTransportRequest, DiscreteLaw, InstrumentBook, PoolKey, PrimalFillPlan, ProposalTier,
+    SemanticClause, Stated, Tier1Bracket,
 };
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
@@ -100,8 +98,13 @@ pub fn format_q_decimal_ceil(q: &Q, decimals: u32) -> Result<String, String> {
     let scaled_q = aligned.mul(&Q::from_u64(scale_u64));
     let whole_mag = match scaled_q.floored().floor {
         Int::Zero => Mag::zero(),
-        Int::Of { sign: Sign::Pos, mag } => mag.into_mag(),
-        Int::Of { sign: Sign::Neg, .. } => {
+        Int::Of {
+            sign: Sign::Pos,
+            mag,
+        } => mag.into_mag(),
+        Int::Of {
+            sign: Sign::Neg, ..
+        } => {
             return Err("unexpected negative scaled value".to_owned());
         }
     };
@@ -297,7 +300,8 @@ fn convert_book(book: &Book, terms: &VenueTerms) -> Option<InstrumentBook> {
             if !lvl.qty.is_positive() {
                 continue;
             }
-            if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, &terms.full_payout)) {
+            if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, &terms.full_payout))
+            {
                 return None;
             }
             let fee = level_economic_fee_per_ct(terms, &lvl.price)?;
@@ -325,12 +329,6 @@ pub struct DecideConfig {
     pub max_scopes: Option<usize>,
     /// Maximum legs per single LP scope (guards exponential/degenerate huge events cleanly).
     pub max_legs_per_scope: usize,
-    /// Estimated inquiry cost for a funded VoI `DeskWork` source read (e.g., `$0.001`).
-    pub inquiry_cost: Q,
-    /// Expected liquidity decay cost during a source read.
-    pub inquiry_decay_cost: Q,
-    /// Default capital recovery horizon in seconds when close_time is not declared.
-    pub default_recovery_secs: PosQ,
     /// Conservative fallback loss budget when no `--word` is active (read-only shadow sizing).
     /// When `None`, sizes directly to each venue's live free buying power.
     pub shadow_room_override: Option<Q>,
@@ -343,10 +341,7 @@ impl Default for DecideConfig {
     fn default() -> Self {
         Self {
             max_scopes: None,
-            max_legs_per_scope: 64,
-            inquiry_cost: q_ratio(1, 1_000),
-            inquiry_decay_cost: q_ratio(5, 1_000),
-            default_recovery_secs: PosQ::whole(PosMag::from_u64(3_600).expect("nz")),
+            max_legs_per_scope: usize::MAX,
             shadow_room_override: None,
             evaluation_time: None,
         }
@@ -357,14 +352,18 @@ impl Default for DecideConfig {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ScopeKind {
     CrossedBook,
-    MutuallyExclusiveEvent { event_code: String },
+    MutuallyExclusiveEvent {
+        event_code: String,
+    },
     CompiledSharedValue {
         group_index: usize,
         owed_sources: usize,
         disputed_sources: usize,
         unread_docs: usize,
     },
-    SemanticRelation { label: String },
+    SemanticRelation {
+        label: String,
+    },
 }
 
 /// One certified, grid-rounded execution leg.
@@ -449,14 +448,15 @@ pub struct DecisionSummary {
     pub rejected: usize,
     /// Active books the view could not price, counted by the reason it states.
     pub unpriced_by_reason: BTreeMap<&'static str, usize>,
+    /// Retained for older report readers; selection is the checked joint economic decision.
     pub ranked_moves: Vec<RankedMove>,
+    pub economic: Option<crate::economic::EconomicDecision>,
     pub decisions: Vec<ScopeDecision>,
     pub total_elapsed_us: u128,
 }
 
 /// Segregated pool context extracted from `view::View`.
 struct PoolContext {
-    pools: Vec<PoolBalance>,
     /// Map `origin -> (account_id, PoolKey, free_headroom, pool_id)`.
     usd_by_origin: BTreeMap<String, (String, PoolKey, Q, u64)>,
     cert_pools: Vec<CertPoolBalance>,
@@ -469,7 +469,6 @@ fn usd_asset() -> Asset {
 
 fn build_pool_context(view: &View) -> PoolContext {
     let usd = usd_asset();
-    let mut pools = Vec::new();
     let mut usd_by_origin = BTreeMap::new();
     let mut cert_pools = Vec::new();
     let mut total_usd_headroom = Q::zero();
@@ -497,11 +496,6 @@ fn build_pool_context(view: &View) -> PoolContext {
         );
         let pool_id = next_id;
         next_id += 1;
-        pools.push(PoolBalance {
-            pool: pk.clone(),
-            cash: cash.clone(),
-            existing_encumbrance: encumbrance.clone(),
-        });
         cert_pools.push(CertPoolBalance {
             pool_id,
             cash,
@@ -514,7 +508,6 @@ fn build_pool_context(view: &View) -> PoolContext {
     }
 
     PoolContext {
-        pools,
         usd_by_origin,
         cert_pools,
         total_usd_headroom,
@@ -531,7 +524,7 @@ fn effective_loss_room(view: &View, pool_ctx: &PoolContext, config: &DecideConfi
             match view.check_loss_room(first_origin, &word.bound_asset, &Q::zero()) {
                 Some(LossRoom::Within { remaining }) => return remaining,
                 Some(LossRoom::Exceeded { .. } | LossRoom::Invalid { .. }) | None => {
-                    return Q::zero()
+                    return Q::zero();
                 }
             }
         }
@@ -546,19 +539,18 @@ fn effective_loss_room(view: &View, pool_ctx: &PoolContext, config: &DecideConfi
     }
 }
 
-struct AssembledLeg<'a> {
+struct AssembledLeg {
     origin: String,
     listing_code: String,
     listing_agreement: Agreement,
-    book: &'a Book,
     terms: VenueTerms,
     inst_book: InstrumentBook,
 }
 
-struct AssembledScope<'a> {
+struct AssembledScope {
     id: String,
     kind: ScopeKind,
-    legs: Vec<AssembledLeg<'a>>,
+    legs: Vec<AssembledLeg>,
     world_payoffs: Vec<Vec<Q>>,
 }
 
@@ -566,15 +558,35 @@ struct AssembledScope<'a> {
 /// `exact::certificate::check_tier1_bracket`, grid rounding, partial-fill & fragility planning,
 /// multi-pool funding verification, optional funded VoI, and optional Tier-2 credal checking.
 fn evaluate_scope(
-    scope: &AssembledScope<'_>,
+    scope: &AssembledScope,
     view: &View,
     pool_ctx: &PoolContext,
     latent_ctx: Option<(&Latent, &LatentState)>,
     room: &Q,
-    config: &DecideConfig,
-    candidate_moves: &mut Vec<(String, CandidateMove)>,
+    _config: &DecideConfig,
 ) -> ScopeDecision {
     let t0 = Instant::now();
+    if matches!(
+        scope.kind,
+        ScopeKind::CrossedBook | ScopeKind::CompiledSharedValue { .. }
+    ) {
+        return ScopeDecision {
+            id: scope.id.clone(),
+            kind: scope.kind.clone(),
+            listings: scope
+                .legs
+                .iter()
+                .map(|l| (l.origin.clone(), l.listing_code.clone()))
+                .collect(),
+            worlds: scope.world_payoffs.len(),
+            bracket_lower: Q::zero(),
+            bracket_upper: Q::zero(),
+            status: ScopeStatus::Rejected {
+                reason: RejectReason::PolicyLawUncovered,
+            },
+            elapsed_us: t0.elapsed().as_micros(),
+        };
+    }
     let n = scope.legs.len();
     let listings_meta: Vec<(String, String)> = scope
         .legs
@@ -589,32 +601,28 @@ fn evaluate_scope(
         .collect();
     let budget = Budget::new(room.clone(), caps.clone());
 
-    let bracket: Tier1Bracket = match solve_tier1_bracket(&books, &scope.world_payoffs, &[], Some(&budget)) {
-        Ok(b) => b,
-        Err(_) => {
-            return ScopeDecision {
-                id: scope.id.clone(),
-                kind: scope.kind.clone(),
-                listings: listings_meta,
-                worlds: scope.world_payoffs.len(),
-                bracket_lower: Q::zero(),
-                bracket_upper: Q::zero(),
-                status: ScopeStatus::Rejected {
-                    reason: RejectReason::EmptyInput,
-                },
-                elapsed_us: t0.elapsed().as_micros(),
-            };
-        }
-    };
+    let bracket: Tier1Bracket =
+        match solve_tier1_bracket(&books, &scope.world_payoffs, &[], Some(&budget)) {
+            Ok(b) => b,
+            Err(_) => {
+                return ScopeDecision {
+                    id: scope.id.clone(),
+                    kind: scope.kind.clone(),
+                    listings: listings_meta,
+                    worlds: scope.world_payoffs.len(),
+                    bracket_lower: Q::zero(),
+                    bracket_upper: Q::zero(),
+                    status: ScopeStatus::Rejected {
+                        reason: RejectReason::EmptyInput,
+                    },
+                    elapsed_us: t0.elapsed().as_micros(),
+                };
+            }
+        };
 
     // Mandatory `#![no_std]` kernel verification!
-    let verdict = check_tier1_bracket_verdict(
-        &books,
-        &scope.world_payoffs,
-        &[],
-        Some(&budget),
-        &bracket,
-    );
+    let verdict =
+        check_tier1_bracket_verdict(&books, &scope.world_payoffs, &[], Some(&budget), &bracket);
     let checked = match verdict {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
@@ -646,7 +654,7 @@ fn evaluate_scope(
                 bracket_lower: bracket.primal.lower_bound,
                 bracket_upper: bracket.dual.upper_bound,
                 status: ScopeStatus::Rejected { reason },
-            elapsed_us: t0.elapsed().as_micros(),
+                elapsed_us: t0.elapsed().as_micros(),
             };
         }
     };
@@ -673,7 +681,6 @@ fn evaluate_scope(
         let mut grid_fills: Vec<CanonicalLegFill> = Vec::new();
         let mut exec_cost = Q::zero();
         let mut decided_legs = Vec::new();
-        let mut seq_legs = Vec::new();
         let mut leg_costs = vec![Q::zero(); n];
         let mut leg_flat_fees: Vec<Q> = scope
             .legs
@@ -757,7 +764,10 @@ fn evaluate_scope(
                             sign: Sign::Pos,
                             size,
                         } => size,
-                        Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                        Q::Zero
+                        | Q::Of {
+                            sign: Sign::Neg, ..
+                        } => {
                             grid_ok = false;
                             break;
                         }
@@ -783,27 +793,8 @@ fn evaluate_scope(
                     }
                 };
 
-                // Book-derived unwind cost per unit for fragility ordering: live two-sided
-                // spread when both sides are quoted, 0 on locked/crossed books, or full
-                // worst-case side loss when the opposite side has zero resting liquidity.
-                let spread = match (leg.book.asks.first(), leg.book.bids.first()) {
-                    (Some(a), Some(b)) if gt_q(&a.price, &b.price) => a.price.sub(&b.price),
-                    (Some(_), Some(_)) => Q::zero(),
-                    (Some(_), None) | (None, Some(_)) | (None, None) => {
-                        if is_buy {
-                            worst_px.clone()
-                        } else {
-                            leg.terms.full_payout.sub(&worst_px).max(&Q::zero())
-                        }
-                    }
-                };
-                seq_legs.push(SequentialLegSpec {
-                    id: decided_legs.len(),
-                    fill_prob: q_ratio(8, 10),
-                    unwind_cost: qty.mul(&spread),
-                });
-
-                if let Some((acct, pk, _headroom, pool_id)) = pool_ctx.usd_by_origin.get(&leg.origin)
+                if let Some((acct, pk, _headroom, pool_id)) =
+                    pool_ctx.usd_by_origin.get(&leg.origin)
                 {
                     pool_entries.push(CertPoolEntry {
                         pool_id: *pool_id,
@@ -874,10 +865,16 @@ fn evaluate_scope(
                     qty: f.qty.clone(),
                 })
                 .collect();
-            let least_fills: Vec<PosQ> =
-                scope.legs.iter().map(|l| l.terms.least_fill.clone()).collect();
-            let price_ticks: Vec<PosQ> =
-                scope.legs.iter().map(|l| l.terms.price_tick.clone()).collect();
+            let least_fills: Vec<PosQ> = scope
+                .legs
+                .iter()
+                .map(|l| l.terms.least_fill.clone())
+                .collect();
+            let price_ticks: Vec<PosQ> = scope
+                .legs
+                .iter()
+                .map(|l| l.terms.price_tick.clone())
+                .collect();
             let schedules_by_leg: Vec<Vec<FeeSchedule>> = scope
                 .legs
                 .iter()
@@ -913,7 +910,12 @@ fn evaluate_scope(
                 Verdict::Established { .. }
             );
             let fees_certified = matches!(
-                check_fills_against_fee_schedules(&cert_books, &cert_fills, &caps, &schedules_by_leg),
+                check_fills_against_fee_schedules(
+                    &cert_books,
+                    &cert_fills,
+                    &caps,
+                    &schedules_by_leg
+                ),
                 Verdict::Established { .. }
             );
             let post_grid_bracket = Tier1Bracket {
@@ -957,10 +959,8 @@ fn evaluate_scope(
                     Verdict::Refuted { .. } | Verdict::Rejected { .. } => None,
                 };
 
-                let fragility_order = match optimal_fragility_order(&seq_legs) {
-                    Ok((ord, _)) => ord,
-                    Err(_) => (0..decided_legs.len()).collect(),
-                };
+                // Native order sequence only; no fill law has been supplied for a fragility claim.
+                let fragility_order = (0..decided_legs.len()).collect();
 
                 let pool_funded = all_pools_known
                     && matches!(
@@ -989,24 +989,6 @@ fn evaluate_scope(
                     None => false,
                 };
 
-                if pool_funded {
-                    let funding = proposer::FundingWitness {
-                        per_pool_additional_reserve: pool_lockup.clone(),
-                        per_pool_post_encumbrance_floor: BTreeMap::new(),
-                    };
-                    candidate_moves.push((
-                        scope.id.clone(),
-                        CandidateMove {
-                            id: scope.id.clone(),
-                            tier: ProposalTier::Tier1CertifiedSurplus,
-                            net_gain: floor.clone(),
-                            recovery_seconds: config.default_recovery_secs.clone(),
-                            pool_lockup,
-                            funding,
-                        },
-                    ));
-                }
-
                 return ScopeDecision {
                     id: scope.id.clone(),
                     kind: scope.kind.clone(),
@@ -1033,47 +1015,8 @@ fn evaluate_scope(
 
     // Open gap (`L <= 0 < U`): evaluate funded VoI when governing sources are owed/unread, and
     // optional Tier-2 credal KR bounds when `latent` is active.
-    let mut voi_net = None;
-    let has_open_sources = match &scope.kind {
-        ScopeKind::CompiledSharedValue {
-            owed_sources,
-            unread_docs,
-            ..
-        } => *owed_sources > 0 || *unread_docs > 0,
-        ScopeKind::CrossedBook
-        | ScopeKind::MutuallyExclusiveEvent { .. }
-        | ScopeKind::SemanticRelation { .. } => false,
-    };
-    if has_open_sources && gt_q(&checked.upper_bound, &checked.lower_bound) {
-        if let Some(first_pool) = pool_ctx.pools.first() {
-            let gap = checked.upper_bound.sub(&checked.lower_bound);
-            // Conservative VoI estimate = 1/4 of bracket gap (bounded strictly <= U - L).
-            let est_voi = gap.mul(&q_ratio(1, 4));
-            let headroom = first_pool.free_headroom();
-            if let Verdict::Established { .. } = check_voi_claim(
-                &checked.lower_bound,
-                &checked.upper_bound,
-                &est_voi,
-                &config.inquiry_cost,
-                &headroom,
-            ) {
-                let req = DeskWorkVoiRequest {
-                    id: format!("voi:{}", scope.id),
-                    cost_pool: first_pool.pool.clone(),
-                    current_lower_bound: checked.lower_bound.clone(),
-                    current_upper_bound: checked.upper_bound.clone(),
-                    expected_voi_gain: est_voi,
-                    liquidity_decay_cost: config.inquiry_decay_cost.clone(),
-                    max_cost: config.inquiry_cost.clone(),
-                    expected_latency_secs: PosQ::whole(PosMag::from_u64(2).expect("nz")),
-                };
-                if let Ok(Some(mv)) = propose_desk_work_voi(&pool_ctx.pools, req) {
-                    voi_net = Some(mv.net_gain.clone());
-                    candidate_moves.push((scope.id.clone(), mv));
-                }
-            }
-        }
-    }
+    // The source gap is an acquisition obligation. Its value and duration require evidence.
+    let voi_net = None;
 
     // Optional Tier-2 credal KR check via `latent::Latent::payout` on 1-leg binary scopes,
     // preserving all three graded completion states (`Whole`, `Part`, `Nothing`) without binary
@@ -1192,7 +1135,6 @@ pub fn evaluate_semantic_clauses(
             origin: origin.clone(),
             listing_code: String::from_utf8_lossy(agreement.id().code()).into_owned(),
             listing_agreement: agreement.clone(),
-            book,
             terms,
             inst_book,
         });
@@ -1220,22 +1162,56 @@ pub fn evaluate_semantic_clauses(
         legs: assembled_legs,
         world_payoffs: scaled_worlds,
     };
-    let mut moves = Vec::new();
-    Ok(evaluate_scope(
-        &scope,
-        view,
-        &pool_ctx,
-        None,
-        &room,
-        config,
-        &mut moves,
-    ))
+    Ok(evaluate_scope(&scope, view, &pool_ctx, None, &room, config))
 }
 
-/// Run the unified whole-view decision engine over `view` and `corpus` (plus optional `latent`),
-/// assembling all connected scopes across every venue, certifying every claim through `#![no_std]`
-/// `exact::certificate`, and ranking surviving moves under compound bankroll growth.
+/// The production decision path: current native inventory, one joint sparse portfolio, and exact
+/// static/funding/capacity certificates. Conditional scope reports never select production acts.
 pub fn decide_view(
+    view: &View,
+    corpus: &Corpus,
+    _latent_ctx: Option<(&Latent, &LatentState)>,
+    config: &DecideConfig,
+) -> DecisionSummary {
+    let start = Instant::now();
+    let at = config
+        .evaluation_time
+        .clone()
+        .or_else(|| view.current_utc());
+    let economic = at.as_ref().map(|at| {
+        crate::economic::decide_input_owned(crate::economic::compile_view(view, corpus, at))
+    });
+    let active_full_books = view
+        .books()
+        .iter()
+        .filter(|((origin, key), _)| {
+            !view.is_in_maintenance(origin) && !view.payout_fixes().contains_key(key)
+        })
+        .count();
+    let mut unpriced_by_reason = BTreeMap::new();
+    if at.is_none() {
+        unpriced_by_reason.insert("no_evaluation_time", active_full_books);
+    }
+    DecisionSummary {
+        cut: view.cut_u64(),
+        active_full_books,
+        scopes_evaluated: 0,
+        certified_surplus: 0,
+        provably_dead: 0,
+        open_gaps: 0,
+        refuted: 0,
+        rejected: 0,
+        unpriced_by_reason,
+        ranked_moves: Vec::new(),
+        economic,
+        decisions: Vec::new(),
+        total_elapsed_us: start.elapsed().as_micros(),
+    }
+}
+
+/// Explicit compatibility inspection of historical local models. This is outside production
+/// selection; callers needing a funded joint decision use `decide_view`.
+pub fn inspect_scopes(
     view: &View,
     corpus: &Corpus,
     latent_ctx: Option<(&Latent, &LatentState)>,
@@ -1257,7 +1233,7 @@ pub fn decide_view(
 
     let mut active_full_books = 0usize;
     let mut unpriced_by_reason: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut scopes: Vec<AssembledScope<'_>> = Vec::new();
+    let mut scopes: Vec<AssembledScope> = Vec::new();
 
     // Group active full-book listings by `(origin, parent_event_code)` for venue-enforced
     // `mutually_exclusive` events.
@@ -1319,7 +1295,6 @@ pub fn decide_view(
                                 origin: origin.clone(),
                                 listing_code: code.clone(),
                                 listing_agreement: book.listing.clone(),
-                                book,
                                 terms: terms.clone(),
                                 inst_book: ask_only,
                             },
@@ -1327,7 +1302,6 @@ pub fn decide_view(
                                 origin: origin.clone(),
                                 listing_code: code,
                                 listing_agreement: book.listing.clone(),
-                                book,
                                 terms: terms.clone(),
                                 inst_book: bid_only,
                             },
@@ -1373,15 +1347,15 @@ pub fn decide_view(
                 tally_unpriced(&mut unpriced_by_reason, "no_evaluation_time");
                 break;
             };
-            let terms =
-                match resolve_listing_terms(view, &pool_ctx, &org, Some(&listing), eval_at) {
-                    Ok(terms) => terms,
-                    Err(reason) => {
-                        valid = false;
-                        tally_unpriced(&mut unpriced_by_reason, reason);
-                        break;
-                    }
-                };
+            let terms = match resolve_listing_terms(view, &pool_ctx, &org, Some(&listing), eval_at)
+            {
+                Ok(terms) => terms,
+                Err(reason) => {
+                    valid = false;
+                    tally_unpriced(&mut unpriced_by_reason, reason);
+                    break;
+                }
+            };
             let Some(inst_book) = convert_book(book, &terms) else {
                 valid = false;
                 break;
@@ -1391,7 +1365,6 @@ pub fn decide_view(
                 origin: org,
                 listing_code: String::from_utf8_lossy(book.listing.id().code()).into_owned(),
                 listing_agreement: book.listing.clone(),
-                book,
                 terms,
                 inst_book,
             });
@@ -1443,7 +1416,13 @@ pub fn decide_view(
                             resolve_listing_terms(view, &pool_ctx, origin, listing_opt, eval_at)
                         {
                             if let Some(inst_book) = convert_book(book, &terms) {
-                                active_indices.push((l_idx, origin.clone(), book, terms, inst_book));
+                                active_indices.push((
+                                    l_idx,
+                                    origin.clone(),
+                                    book,
+                                    terms,
+                                    inst_book,
+                                ));
                             }
                         }
                     }
@@ -1481,13 +1460,12 @@ pub fn decide_view(
         if !all_exact || world_payoffs.is_empty() {
             continue;
         }
-        let legs: Vec<AssembledLeg<'_>> = active_indices
+        let legs: Vec<AssembledLeg> = active_indices
             .into_iter()
             .map(|(_, origin, book, terms, inst_book)| AssembledLeg {
                 origin,
                 listing_code: String::from_utf8_lossy(book.listing.id().code()).into_owned(),
                 listing_agreement: book.listing.clone(),
-                book,
                 terms,
                 inst_book,
             })
@@ -1510,7 +1488,6 @@ pub fn decide_view(
     }
 
     let mut decisions = Vec::with_capacity(scopes.len());
-    let mut candidate_moves: Vec<(String, CandidateMove)> = Vec::new();
     let mut certified_surplus = 0usize;
     let mut provably_dead = 0usize;
     let mut open_gaps = 0usize;
@@ -1518,15 +1495,7 @@ pub fn decide_view(
     let mut rejected = 0usize;
 
     for scope in &scopes {
-        let dec = evaluate_scope(
-            scope,
-            view,
-            &pool_ctx,
-            latent_ctx,
-            &room,
-            config,
-            &mut candidate_moves,
-        );
+        let dec = evaluate_scope(scope, view, &pool_ctx, latent_ctx, &room, config);
         match dec.status {
             ScopeStatus::CertifiedSurplus { .. } => certified_surplus += 1,
             ScopeStatus::ProvablyDead { .. } => provably_dead += 1,
@@ -1537,20 +1506,11 @@ pub fn decide_view(
         decisions.push(dec);
     }
 
-    let moves_only: Vec<CandidateMove> = candidate_moves.iter().map(|(_, m)| m.clone()).collect();
-    let order = rank_candidates_by_growth_rate(&moves_only);
-    let ranked_moves: Vec<RankedMove> = order
-        .into_iter()
-        .map(|idx| {
-            let (ref sid, ref mv) = candidate_moves[idx];
-            RankedMove {
-                scope_id: sid.clone(),
-                tier: mv.tier,
-                net_gain: mv.net_gain.clone(),
-                net_gain_per_sec: mv.net_gain_per_second(),
-            }
-        })
-        .collect();
+    let economic = eval_at_opt.as_ref().map(|at| {
+        let input = crate::economic::compile_view(view, corpus, at);
+        crate::economic::decide_input(&input)
+    });
+    let ranked_moves = Vec::new();
 
     DecisionSummary {
         cut: view.cut_u64(),
@@ -1563,6 +1523,7 @@ pub fn decide_view(
         rejected,
         unpriced_by_reason,
         ranked_moves,
+        economic,
         decisions,
         total_elapsed_us: t_start.elapsed().as_micros(),
     }
@@ -1578,6 +1539,12 @@ pub fn build_order_submissions(
     deadline_monotonic_ns: u64,
     id_prefix: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
+    if matches!(
+        decision.kind,
+        ScopeKind::CrossedBook | ScopeKind::CompiledSharedValue { .. }
+    ) {
+        return Err("scope does not establish executable native payoff support".to_owned());
+    }
     let ScopeStatus::CertifiedSurplus {
         ref legs,
         ref fragility_order,
@@ -1609,6 +1576,48 @@ pub fn build_order_submissions(
         payloads.push(encode_order_submission(view, &intent, at)?);
     }
     Ok(payloads)
+}
+
+/// Emit the jointly checked native selection through the existing source-declared wire encoder.
+/// A static completed-portfolio valuation alone cannot authorize a growth act. Custody still
+/// recomputes native funding, source conservation, shared capacity and the current loss word.
+pub fn build_economic_order_submissions(
+    decision: &crate::economic::EconomicDecision,
+    view: &View,
+    at: &UtcInstant,
+    deadline_monotonic_ns: u64,
+    id_prefix: &str,
+) -> Result<Vec<Vec<u8>>, String> {
+    if decision.cut != view.cut_u64() {
+        return Err(
+            "economic decision requires recompilation at the current evidence cut".to_owned(),
+        );
+    }
+    if !decision.admitted || decision.portfolio.is_none() || decision.policy.is_none() {
+        return Err("joint growth admission requires conserved cash, all-fill-path funding and a source-bound release/transition policy".to_owned());
+    }
+    decision
+        .selected
+        .iter()
+        .enumerate()
+        .map(|(index, order)| {
+            let intent = OutboundOrderIntent {
+                origin: order.origin.clone(),
+                account: order.account.clone(),
+                client_order_id: format!("{id_prefix}-{index}"),
+                listing_code: String::from_utf8_lossy(order.listing.id().code()).into_owned(),
+                side: order.side,
+                qty: order.quantity.clone(),
+                limit_price: order.limit_price.clone(),
+                worst_debit: order.worst_debit.clone(),
+                worst_loss: order.worst_debit.clone(),
+                time_in_force: TimeInForce::ImmediateOrCancel,
+                post_only: false,
+                deadline_monotonic_ns,
+            };
+            encode_order_submission(view, &intent, at)
+        })
+        .collect()
 }
 
 /// Format a human-readable one-line summary for one `ScopeDecision`.

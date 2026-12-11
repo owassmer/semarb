@@ -1,0 +1,598 @@
+//! Source-licensed whole-account coverage from recorded request/response cursor lineage.
+
+use codec::accounting::{identity, retained_governing_source};
+use codec::DecodeError;
+use exact::conservation::{CoverageRequirement, HistoryCoverage};
+use exact::name::{Agreement, Scoped, Source};
+use exact::schema::SourceVersion;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use tape::record::{Direction, Envelope, Record};
+use view::terms::{is_term_active_at, utc_from_wall_ns};
+use view::{
+    AccountFact, Event, Key, PaginationSpec, PositionFact, RetainedSourceDocument, VenueTermRule,
+    View,
+};
+
+type RequestKey = (u64, String, String, String);
+type StreamKey = (String, String, String);
+
+struct Request {
+    key: RequestKey,
+    walk_id: String,
+    page: u64,
+    cursor: Option<String>,
+    cursor_field: String,
+    eof_field: Option<String>,
+    has_next_field: Option<String>,
+    source: SourceVersion,
+    position_inventory: bool,
+}
+
+struct Walk {
+    id: String,
+    next_page: u64,
+    next_cursor: Option<String>,
+    seen_cursors: BTreeSet<String>,
+    sources: Vec<SourceVersion>,
+    attestations: BTreeMap<Key, u64>,
+    positions: BTreeMap<Key, (Agreement, u64)>,
+    first_request_cut: u64,
+}
+
+struct Completion {
+    id: String,
+    sources: Vec<SourceVersion>,
+    attestations: BTreeMap<Key, u64>,
+    positions: BTreeMap<Key, (Agreement, u64)>,
+    first_request_cut: u64,
+    source_cut: u64,
+    source_stamp: view::Stamp,
+    ending_source: SourceVersion,
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryCompiler {
+    pending: BTreeMap<RequestKey, Request>,
+    walks: BTreeMap<RequestKey, Walk>,
+    complete: BTreeMap<StreamKey, Completion>,
+}
+
+fn document(
+    kind: &str,
+    origin: &str,
+    account: &str,
+    channel: &str,
+    payload: &[u8],
+) -> RetainedSourceDocument {
+    let digest = view::source::sha256_digest(payload);
+    let hex = String::from_utf8(digest.lower_hex()).expect("hex is UTF-8");
+    let name = format!("{origin}/{account}/{channel}/{hex}");
+    RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(kind.as_bytes(), name.as_bytes())),
+        payload.to_vec(),
+    )
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(&mut out, "%{byte:02X}").expect("write string");
+        }
+    }
+    out
+}
+
+impl HistoryCompiler {
+    /// Requests name their actual unfiltered path and cursor. The source declaration and the
+    /// feed grammar both have to agree; a terminal response by itself cannot start a walk.
+    pub fn request(&mut self, env: &Envelope, view: &View) -> Result<Vec<Event>, DecodeError> {
+        let Record::Frame {
+            stream_id,
+            origin,
+            channel,
+            account,
+            direction: Direction::Out,
+            payload,
+            ..
+        } = &env.record
+        else {
+            return Ok(Vec::new());
+        };
+        if origin != "capture" || channel != "history/request" {
+            return Ok(Vec::new());
+        }
+        let error = |detail: &str| DecodeError::new(origin, channel, detail);
+        let value: Value = serde_json::from_slice(payload)
+            .map_err(|_| error("invalid recorded history request"))?;
+        if value["schema"] != 1 {
+            return Err(error("unsupported history request schema"));
+        }
+        let text = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error("history request missing named field"))
+        };
+        let native_origin = text("origin")?;
+        let native_channel = text("channel")?;
+        let path = text("base_path")?;
+        let target = text("target")?;
+        let walk_id = text("walk_id")?;
+        let cursor_param = text("cursor_param")?;
+        let page = value
+            .get("page")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| error("invalid history page"))?;
+        let limit = value
+            .get("limit")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| error("missing history limit"))?;
+        let cursor = match value.get("cursor") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => return Err(error("invalid history cursor")),
+        };
+        let at = utc_from_wall_ns(env.stamp.wall_ns);
+        let declarations: Vec<_> = view.venue_terms().values().filter(|declaration| {
+            declaration.origin == native_origin && is_term_active_at(declaration, &at)
+                && matches!(&declaration.rule, VenueTermRule::CashHistoryStreams(spec)
+                    if spec.supports_genesis_from_api && spec.unfiltered_paths.get(native_channel).is_some_and(|p| p == path))
+        }).collect();
+        // Retain ordinary traversal diagnostics even when no publisher has licensed inception.
+        if declarations.is_empty() {
+            return Ok(Vec::new());
+        }
+        if declarations.len() != 1 {
+            return Err(error("ambiguous history coverage declaration"));
+        }
+        let Some(governing) = retained_governing_source(view, declarations[0]) else {
+            return Ok(Vec::new());
+        };
+        let position_inventory = matches!(&declarations[0].rule, VenueTermRule::CashHistoryStreams(spec) if spec.position_inventory_stream.as_deref() == Some(native_channel));
+        let Some(manifest) = view.feed_manifest(native_origin, &at) else {
+            return Ok(Vec::new());
+        };
+        let endpoints: Vec<_> = manifest
+            .rest_endpoints
+            .iter()
+            .filter(|endpoint| endpoint.channel == native_channel && endpoint.path == path)
+            .collect();
+        if endpoints.len() != 1 {
+            return Err(error("history request has no unique declared endpoint"));
+        }
+        let PaginationSpec::Cursor {
+            cursor_param: declared_param,
+            cursor_field,
+            limit: declared_limit,
+            eof_field,
+            has_next_field,
+            ..
+        } = &endpoints[0].pagination
+        else {
+            return Ok(Vec::new());
+        };
+        if declared_param != cursor_param
+            || u64::from(*declared_limit) != limit
+            || path.split_once('?').is_some()
+        {
+            return Err(error("history request changes declared unfiltered scope"));
+        }
+        let expected = match &cursor {
+            None => format!("{path}?limit={limit}"),
+            Some(cursor) => format!("{path}?limit={limit}&{cursor_param}={}", escape(cursor)),
+        };
+        if expected != target {
+            return Err(error(
+                "recorded target disagrees with unfiltered cursor request",
+            ));
+        }
+        let key = (
+            *stream_id,
+            native_origin.to_owned(),
+            account.clone(),
+            native_channel.to_owned(),
+        );
+        if self.pending.remove(&key).is_some() {
+            self.walks.remove(&key);
+        }
+        if page == 1 && cursor.is_none() {
+            self.walks.insert(
+                key.clone(),
+                Walk {
+                    id: walk_id.to_owned(),
+                    next_page: 1,
+                    next_cursor: None,
+                    seen_cursors: BTreeSet::new(),
+                    sources: vec![governing],
+                    positions: BTreeMap::new(),
+                    first_request_cut: env.seq.0,
+                    attestations: view
+                        .accounts()
+                        .values()
+                        .filter(|ledger| {
+                            ledger.origin == native_origin && ledger.account == *account
+                        })
+                        .filter_map(|ledger| {
+                            ledger
+                                .attested_cut
+                                .map(|cut| (view::scoped_key(ledger.asset.id()), cut))
+                        })
+                        .collect(),
+                },
+            );
+        }
+        let Some(walk) = self.walks.get(&key) else {
+            return Err(error("history starts after first page"));
+        };
+        if walk.id != walk_id || walk.next_page != page || walk.next_cursor != cursor {
+            self.walks.remove(&key);
+            return Err(error("broken history request cursor lineage"));
+        }
+        let doc = document(
+            "history-request",
+            native_origin,
+            account,
+            native_channel,
+            payload,
+        );
+        self.pending.insert(
+            key.clone(),
+            Request {
+                key,
+                walk_id: walk_id.to_owned(),
+                page,
+                cursor,
+                cursor_field: cursor_field.clone(),
+                eof_field: eof_field.clone(),
+                has_next_field: has_next_field.clone(),
+                source: doc.version().clone(),
+                position_inventory,
+            },
+        );
+        Ok(vec![doc.into_event()])
+    }
+
+    pub fn response(
+        &mut self,
+        env: &Envelope,
+        decoded: bool,
+        events: &[Event],
+    ) -> Result<Vec<Event>, DecodeError> {
+        let Record::Frame {
+            stream_id,
+            origin,
+            channel,
+            account,
+            direction: Direction::In,
+            payload,
+            ..
+        } = &env.record
+        else {
+            return Ok(Vec::new());
+        };
+        let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
+        let Some(request) = self.pending.remove(&key) else {
+            return Ok(Vec::new());
+        };
+        let error = |detail: &str| DecodeError::new(origin, channel, detail);
+        let Some(mut walk) = self.walks.remove(&key) else {
+            return Err(error("history response lost its request"));
+        };
+        if !decoded {
+            return Ok(Vec::new());
+        }
+        if request.key != key
+            || request.walk_id != walk.id
+            || request.page != walk.next_page
+            || request.cursor != walk.next_cursor
+        {
+            return Err(error("history response disagrees with pending request"));
+        }
+        let value: Value =
+            serde_json::from_slice(payload).map_err(|_| error("invalid history response JSON"))?;
+        let flag = |field: &Option<String>| -> Result<Option<bool>, DecodeError> {
+            match field {
+                None => Ok(None),
+                Some(name) => value
+                    .get(name)
+                    .and_then(Value::as_bool)
+                    .map(Some)
+                    .ok_or_else(|| error("history response missing declared pagination flag")),
+            }
+        };
+        let eof = flag(&request.eof_field)?;
+        let has_next = flag(&request.has_next_field)?;
+        let next = match value.get(&request.cursor_field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => return Err(error("history response cursor has wrong type")),
+        };
+        let finished = eof == Some(true)
+            || has_next == Some(false)
+            || (eof.is_none() && has_next.is_none() && next.is_none());
+        if !finished && next.is_none() {
+            return Err(error(
+                "history response has neither continuation nor explicit EOF",
+            ));
+        }
+        let doc = document("history-response", origin, account, channel, payload);
+        for event in events {
+            if let Event::PositionAttested {
+                origin: position_origin,
+                account: position_account,
+                listing,
+                ..
+            } = event
+            {
+                if position_origin == origin && position_account == account {
+                    let key = view::scoped_key(listing.id());
+                    if walk
+                        .positions
+                        .insert(key, (listing.clone(), env.seq.0))
+                        .is_some()
+                    {
+                        return Err(error(
+                            "duplicate instrument in paginated position inventory",
+                        ));
+                    }
+                }
+            }
+        }
+        walk.sources.push(request.source);
+        walk.sources.push(doc.version().clone());
+        let mut emitted = Vec::new();
+        if finished {
+            let stream = (origin.clone(), account.clone(), channel.clone());
+            if self
+                .complete
+                .get(&stream)
+                .is_none_or(|old| old.id != walk.id)
+            {
+                if request.position_inventory {
+                    emitted.push(Event::PositionEvidence {
+                        origin: origin.clone(),
+                        account: account.clone(),
+                        fact: PositionFact::Inventory {
+                            attestations: walk.positions.values().cloned().collect(),
+                        },
+                    });
+                }
+                self.complete.insert(
+                    stream,
+                    Completion {
+                        id: walk.id,
+                        sources: walk.sources,
+                        attestations: walk.attestations,
+                        positions: walk.positions,
+                        first_request_cut: walk.first_request_cut,
+                        source_cut: env.seq.0,
+                        source_stamp: view::Stamp {
+                            wall_ns: env.stamp.wall_ns,
+                            monotonic_ns: env.stamp.monotonic_ns,
+                        },
+                        ending_source: doc.version().clone(),
+                    },
+                );
+            }
+        } else {
+            let next = next.expect("continuation checked");
+            if !walk.seen_cursors.insert(next.clone()) {
+                return Err(error("history cursor cycle"));
+            }
+            walk.next_page += 1;
+            walk.next_cursor = Some(next);
+            self.walks.insert(key, walk);
+        }
+        emitted.insert(0, doc.into_event());
+        Ok(emitted)
+    }
+
+    pub fn coverage(&self, view: &View, receipt_cut: u64) -> Vec<Event> {
+        let Some(at) = view.current_utc() else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for ledger in view.accounts().values() {
+            let Some(spec) = view.cash_history_spec(&ledger.origin, &at) else {
+                continue;
+            };
+            if !spec.supports_genesis_from_api || spec.required_streams.is_empty() {
+                continue;
+            }
+            let Some(attestation_cut) = ledger.attested_cut else {
+                continue;
+            };
+            let Some(attestation_source) = ledger.attestation_sources.get(&attestation_cut) else {
+                continue;
+            };
+            let Some(attestation_stamp) = ledger.attested_stamp else {
+                continue;
+            };
+            let attested_at = utc_from_wall_ns(attestation_stamp.wall_ns);
+            // The raw records must belong to the bound keeper snapshot. Post-snapshot activity
+            // cannot silently be used to certify an earlier balance, even if it nets to zero.
+            if ledger.postings.values().any(|posting| {
+                posting
+                    .effective_at
+                    .as_ref()
+                    .is_none_or(|at| attested_at.strictly_before(at))
+            }) {
+                continue;
+            }
+            let mut sources = vec![attestation_source.clone()];
+            let mut ids = Vec::new();
+            let mut required = Vec::new();
+            let mut observed = Vec::new();
+            for channel in &spec.required_streams {
+                let Some(completion) = self.complete.get(&(
+                    ledger.origin.clone(),
+                    ledger.account.clone(),
+                    channel.clone(),
+                )) else {
+                    break;
+                };
+                if completion
+                    .attestations
+                    .get(&view::scoped_key(ledger.asset.id()))
+                    != Some(&attestation_cut)
+                {
+                    break;
+                }
+                sources.extend(completion.sources.iter().cloned());
+                ids.push(completion.id.as_str());
+                let stream = identity(&[&ledger.origin, channel]);
+                required.push(CoverageRequirement {
+                    stream,
+                    through: attestation_cut,
+                });
+                observed.push(HistoryCoverage {
+                    stream,
+                    from_inception: true,
+                    through: attestation_cut,
+                });
+            }
+            if required.len() != spec.required_streams.len() {
+                continue;
+            }
+            let completion_id = identity(&ids);
+            if ledger.inception_completions.contains_key(&completion_id) {
+                continue;
+            }
+            events.push(Event::AccountEvidence {
+                origin: ledger.origin.clone(),
+                account: ledger.account.clone(),
+                asset: ledger.asset.clone(),
+                fact: AccountFact::InceptionCoverage {
+                    completion_id,
+                    required,
+                    observed,
+                    attestation_cut,
+                    sources,
+                },
+            });
+        }
+        for ((origin, account), ledger) in view.all_account_positions() {
+            let Some(spec) = view.cash_history_spec(origin, &at) else {
+                continue;
+            };
+            let Some(channel) = &spec.position_inventory_stream else {
+                continue;
+            };
+            let Some(inventory) =
+                self.complete
+                    .get(&(origin.clone(), account.clone(), channel.clone()))
+            else {
+                continue;
+            };
+            if ledger.inventory_cut == ledger.covered_inventory_cut
+                && ledger
+                    .inventory_cut
+                    .is_some_and(|cut| cut >= inventory.source_cut)
+            {
+                continue;
+            }
+            let mut sources = inventory.sources.clone();
+            let mut required = Vec::new();
+            let mut observed = Vec::new();
+            for history_channel in &spec.required_streams {
+                let Some(history) =
+                    self.complete
+                        .get(&(origin.clone(), account.clone(), history_channel.clone()))
+                else {
+                    break;
+                };
+                if history.first_request_cut < inventory.source_cut {
+                    break;
+                }
+                sources.extend(history.sources.iter().cloned());
+                let stream = identity(&[origin, history_channel]);
+                required.push(CoverageRequirement {
+                    stream,
+                    through: inventory.source_cut,
+                });
+                observed.push(HistoryCoverage {
+                    stream,
+                    from_inception: true,
+                    through: inventory.source_cut,
+                });
+            }
+            if required.len() != spec.required_streams.len() || required.is_empty() {
+                continue;
+            }
+            let inventory_at = utc_from_wall_ns(inventory.source_stamp.wall_ns);
+            if ledger.posting_inputs.values().any(|posting| {
+                posting
+                    .effective_at
+                    .as_ref()
+                    .is_none_or(|at| inventory_at.strictly_before(at))
+            }) {
+                continue;
+            }
+            if ledger.positions.values().any(|position| {
+                position
+                    .postings
+                    .keys()
+                    .any(|id| !ledger.posting_inputs.contains_key(id))
+            }) {
+                continue;
+            }
+            let mut attestations = inventory.positions.values().cloned().collect::<Vec<_>>();
+            let mut position_events = Vec::new();
+            let mut stale_inventory = false;
+            // A complete current portfolio inventory is also the issuer's zero assertion for a
+            // previously recorded instrument omitted from that inventory. Preserve the raw
+            // inventory's source cut rather than pretending it arrived with later backfill.
+            for (key, position) in &ledger.positions {
+                if !inventory.positions.contains_key(key) {
+                    if position
+                        .attestation
+                        .as_ref()
+                        .is_some_and(|attestation| attestation.cut > inventory.source_cut)
+                    {
+                        stale_inventory = true;
+                        break;
+                    }
+                    position_events.push(Event::PositionEvidence {
+                        origin: origin.clone(),
+                        account: account.clone(),
+                        fact: PositionFact::AbsentFromInventory {
+                            listing: position.listing.clone(),
+                            inventory_source: inventory.ending_source.clone(),
+                            source_cut: inventory.source_cut,
+                            source_stamp: inventory.source_stamp,
+                        },
+                    });
+                    attestations.push((position.listing.clone(), inventory.source_cut));
+                }
+            }
+            if stale_inventory {
+                continue;
+            }
+            events.extend(position_events);
+            events.push(Event::PositionEvidence {
+                origin: origin.clone(),
+                account: account.clone(),
+                fact: PositionFact::Inventory { attestations },
+            });
+            events.push(Event::PositionEvidence {
+                origin: origin.clone(),
+                account: account.clone(),
+                fact: PositionFact::InceptionCoverage {
+                    required,
+                    observed,
+                    inventory_cut: receipt_cut,
+                    sources,
+                },
+            });
+        }
+        events
+    }
+}

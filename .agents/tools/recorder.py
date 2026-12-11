@@ -174,8 +174,12 @@ def publish(path: Path, config: dict) -> None:
             pending.unlink(missing_ok=True)
 
 
-def parse_desk_count(output: str) -> tuple[int, int, int] | None:
-    """Parse `(records, events, decode_errors)` from the first line of `desk count`."""
+def parse_desk_count(output: str) -> dict[str, int] | None:
+    """Parse counts from the first line of `desk count`.
+
+    Returns a dict carrying at least `records`, `events`, and `decode_errors`, plus
+    `streams_answered` and `streams_declared` when emitted (`streams_answered=X/Y`).
+    """
     lines = output.splitlines()
     first = lines[0] if lines else ""
     values: dict[str, int] = {}
@@ -183,10 +187,16 @@ def parse_desk_count(output: str) -> tuple[int, int, int] | None:
         if "=" not in token:
             continue
         key, raw = token.split("=", 1)
+        if key == "streams_answered" and "/" in raw:
+            left, right = raw.split("/", 1)
+            if left.isascii() and left.isdecimal() and right.isascii() and right.isdecimal():
+                values["streams_answered"] = int(left)
+                values["streams_declared"] = int(right)
+            continue
         if raw.isascii() and raw.isdecimal():
             values[key] = int(raw)
     if "records" in values and "events" in values and "decode_errors" in values:
-        return values["records"], values["events"], values["decode_errors"]
+        return values
     return None
 
 
@@ -243,23 +253,57 @@ class Run:
         return "(disk_floor)" in text
 
     def ready_cut(self) -> int | None:
+        """Verify 100% of permanent `ledger_*` (all declared stream subscription answers and any
+        errors) plus a bounded 5,000-record rolling `seg_*` sample in <1s without timing out on
+        high-rate tapes.
+
+        Never promotes on a tiny 6-record startup prefix: requires EVERY declared stream in the
+        candidate run to have subscribed and answered cleanly (`streams_answered == streams_declared`
+        with `streams_declared > 0`), `events >= 1`, and `decode_errors == 0`. Sets
+        `self.reject_reason` immediately on any `decode_errors > 0` so broken candidates fail fast.
+        """
+        self.reject_reason = None
         if self.capture.poll() is not None:
             return None
         desk_bin = self.root / self.config["desk"]
         try:
             proc = subprocess.run(
-                [desk_bin, "count", self.tape],
-                cwd=self.root, capture_output=True, text=True, timeout=5, check=False,
+                [desk_bin, "count", self.tape, "--max-rolling", "5000"],
+                cwd=self.root, capture_output=True, text=True, timeout=10, check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
         if proc.returncode != 0:
-            return None
+            # Backward-compatible bounded fallback if checking an older binary that supports
+            # `--max-records` but not `--max-rolling`. Never fall back to an unbounded full-tape
+            # scan that can time out after minutes of high-rate recording.
+            try:
+                proc = subprocess.run(
+                    [desk_bin, "count", self.tape, "--max-records", "5000"],
+                    cwd=self.root, capture_output=True, text=True, timeout=10, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if proc.returncode != 0:
+                return None
         parsed = parse_desk_count(proc.stdout)
         if parsed is None:
             return None
-        records, events, decode_errors = parsed
-        if records >= 5 and events >= 1 and decode_errors == 0:
+        records = parsed["records"]
+        events = parsed["events"]
+        decode_errors = parsed["decode_errors"]
+        if decode_errors > 0:
+            self.reject_reason = f"decode_errors={decode_errors} in {records} checked records"
+            return None
+        if "streams_declared" in parsed:
+            declared = parsed["streams_declared"]
+            answered = parsed["streams_answered"]
+            if declared > 0 and answered == declared and events >= 1:
+                return records
+            return None
+        # Legacy desk binary without `streams_answered=X/Y`: refuse tiny startup cuts (e.g. 6
+        # records before subscriptions answer).
+        if records >= 500 and events >= 100:
             return records
         return None
 
@@ -416,20 +460,38 @@ def supervise(config_path: Path) -> None:
                     candidate.stop()
                     candidate = None
                     candidate_retry = time.monotonic() + candidate_pause
-                elif now >= candidate_retry and (cut := candidate.ready_cut()) is not None:
-                    try:
-                        publish(config_path, candidate.config)
-                    except OSError as error:
-                        say(f"{candidate.tape}: could not publish the pin: {error}")
-                        candidate_retry = now + RETRY_MIN
-                    else:
-                        say(f"{candidate.tape}: verified live cut {cut}; {candidate.revision[:12]} is active")
-                        old, run = run, candidate
-                        run.candidate = False
-                        active, candidate = run.config, None
+                elif now - candidate.began >= 90.0:
+                    say(
+                        f"{candidate.tape}: candidate {candidate.revision[:12]} failed to verify "
+                        "within 90s; rejecting to protect disk & quota"
+                    )
+                    candidate.stop()
+                    candidate = None
+                    passed = None
+                elif now >= candidate_retry:
+                    cut = candidate.ready_cut()
+                    if cut is not None:
+                        try:
+                            publish(config_path, candidate.config)
+                        except OSError as error:
+                            say(f"{candidate.tape}: could not publish the pin: {error}")
+                            candidate_retry = now + RETRY_MIN
+                        else:
+                            say(f"{candidate.tape}: verified live cut {cut}; {candidate.revision[:12]} is active")
+                            old, run = run, candidate
+                            run.candidate = False
+                            active, candidate = run.config, None
+                            passed = None
+                            if old is not None:
+                                old.stop()
+                    elif getattr(candidate, "reject_reason", None):
+                        say(
+                            f"{candidate.tape}: candidate {candidate.revision[:12]} rejected "
+                            f"({candidate.reject_reason}); keeping active production"
+                        )
+                        candidate.stop()
+                        candidate = None
                         passed = None
-                        if old is not None:
-                            old.stop()
 
             if worker is not None and worker.poll() is not None:
                 if worker.returncode == 0:

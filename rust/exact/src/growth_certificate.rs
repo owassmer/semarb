@@ -134,7 +134,7 @@ pub fn probability_law(p: &[Q]) -> bool {
 }
 
 /// Normalize actual after-cost affine cash flows by the declared starting bankroll.
-fn after_cost_row(
+pub(crate) fn after_cost_row(
     cash_flow: &[Q],
     unit_cost: &[Q],
     bankroll: &PosQ,
@@ -243,7 +243,7 @@ fn candidate_log(
     }
 }
 
-fn candidate_logs(
+pub(crate) fn candidate_logs(
     base: &[Q],
     contribution: &[Q],
     reference: &[Q],
@@ -341,7 +341,7 @@ fn check_adverse_law(credal: &ProjectedCredalDomain, lift: &[Q]) -> Verdict<Vec<
     Verdict::Established { checked: law }
 }
 
-fn check_adverse_laws(
+pub(crate) fn check_adverse_laws(
     credal: &ProjectedCredalDomain,
     adverse_lifts: &[Vec<Q>],
 ) -> Verdict<Vec<Vec<Q>>> {
@@ -383,7 +383,7 @@ fn check_adverse_laws(
     }
 }
 
-fn tangent_data(
+pub(crate) fn tangent_data(
     base: &[Q],
     reference: &[Q],
     reference_upper: &[Q],
@@ -425,7 +425,7 @@ fn tangent_data(
     }
 }
 
-fn negate_vector(values: &[Q]) -> Vec<Q> {
+pub(crate) fn negate_vector(values: &[Q]) -> Vec<Q> {
     let mut out = Vec::new();
     let mut j = 0usize;
     while j < values.len() {

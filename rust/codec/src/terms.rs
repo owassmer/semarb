@@ -8,17 +8,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use exact::amount::Rounding;
+use exact::amount::{Rounding, ScalarExpr};
 use exact::num::{PosQ, Sign, Q};
 use exact::schema::Digest;
 use serde_json::Value;
 use view::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, Event,
-    FeedManifestSpec, FeedPriority, FeeFormulaSpec, OrderEndpointConfig, OrderEndpointRule,
-    OrderFeeFoldSpec, OrderTransport, PaginationSpec, RateQuotaSpec, RateSource, RebateSpec,
-    RebateTiming, RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec,
-    TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode,
-    WsStreamSpec, WsSubscribeGrammar,
+    FeeFormulaSpec, FeedManifestSpec, FeedPriority, OrderEndpointConfig, OrderEndpointRule,
+    OrderFeeFoldSpec, OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec,
+    RateSource, RebateSpec, RebateTiming, RestEndpointSpec, RestHostKind, SharedBookMirrorRule,
+    SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
+    VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339};
@@ -41,7 +41,10 @@ fn parse_pos_q(origin: &str, field: &str, v: &Value) -> Result<PosQ, DecodeError
             sign: Sign::Pos,
             size,
         } => Ok(size),
-        Q::Zero | Q::Of { sign: Sign::Neg, .. } => Err(DecodeError::new(
+        Q::Zero
+        | Q::Of {
+            sign: Sign::Neg, ..
+        } => Err(DecodeError::new(
             origin,
             "venue/terms",
             format!("{field} must be strictly positive"),
@@ -73,9 +76,9 @@ fn parse_rate_source(origin: &str, v: &Value) -> Result<RateSource, DecodeError>
         .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rate missing source"))?;
     match src {
         "const" => {
-            let val = obj
-                .get("value")
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "const rate missing value"))?;
+            let val = obj.get("value").ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "const rate missing value")
+            })?;
             Ok(RateSource::Const(parse_q_value(
                 origin,
                 "venue/terms",
@@ -84,21 +87,15 @@ fn parse_rate_source(origin: &str, v: &Value) -> Result<RateSource, DecodeError>
             )?))
         }
         "listing_param" => {
-            let p = obj
-                .get("param")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "listing_param missing param")
-                })?;
+            let p = obj.get("param").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "listing_param missing param")
+            })?;
             Ok(RateSource::ListingParam(p.to_owned()))
         }
         "listing_param_scaled" => {
-            let p = obj
-                .get("param")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "listing_param_scaled missing param")
-                })?;
+            let p = obj.get("param").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "listing_param_scaled missing param")
+            })?;
             let f = obj.get("factor").ok_or_else(|| {
                 DecodeError::new(origin, "venue/terms", "listing_param_scaled missing factor")
             })?;
@@ -108,12 +105,9 @@ fn parse_rate_source(origin: &str, v: &Value) -> Result<RateSource, DecodeError>
             })
         }
         "account_param" => {
-            let p = obj
-                .get("param")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "account_param missing param")
-                })?;
+            let p = obj.get("param").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "account_param missing param")
+            })?;
             Ok(RateSource::AccountParam(p.to_owned()))
         }
         other => Err(DecodeError::new(
@@ -185,11 +179,48 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
         .and_then(Value::as_str)
         .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rule missing kind"))?;
     match kind {
-        "fee_formula" => {
-            let formula = obj
-                .get("formula")
+        "posting_formula" => {
+            let posting_kind = obj
+                .get("posting_kind")
                 .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "fee_formula missing formula"))?;
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "posting formula missing posting_kind",
+                    )
+                })?;
+            let inputs = parse_str_array(origin, "inputs", obj.get("inputs"))?;
+            if inputs.is_empty()
+                || inputs
+                    .iter()
+                    .enumerate()
+                    .any(|(i, name)| name.is_empty() || inputs[..i].contains(name))
+            {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    "posting formula inputs must be nonempty and unique",
+                ));
+            }
+            let expression = parse_posting_expression(
+                origin,
+                obj.get("expression").ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "posting formula missing expression")
+                })?,
+                &inputs,
+            )?;
+            Ok(VenueTermRule::PostingFormula(PostingFormulaSpec {
+                posting_kind: posting_kind.to_owned(),
+                inputs,
+                expression,
+            }))
+        }
+        "fee_formula" => {
+            let formula = obj.get("formula").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "fee_formula missing formula")
+            })?;
             let spec = match formula {
                 "zero" => FeeFormulaSpec::Zero,
                 "quadratic" => {
@@ -202,16 +233,13 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     let trade_rounding = match obj.get("trade_rounding") {
                         None | Some(Value::Null) => None,
                         Some(tr) => {
-                            let mode = tr
-                                .get("mode")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "trade_rounding missing mode",
-                                    )
-                                })?;
+                            let mode = tr.get("mode").and_then(Value::as_str).ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    "trade_rounding missing mode",
+                                )
+                            })?;
                             let qv = tr.get("quantum").ok_or_else(|| {
                                 DecodeError::new(
                                     origin,
@@ -350,10 +378,9 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             Ok(VenueTermRule::FeeFormula(spec))
         }
         "order_fee_fold" => {
-            let mode = obj
-                .get("mode")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "order_fee_fold missing mode"))?;
+            let mode = obj.get("mode").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "order_fee_fold missing mode")
+            })?;
             let spec = match mode {
                 "per_fill" => OrderFeeFoldSpec::PerFill,
                 "fee_accumulator" => OrderFeeFoldSpec::FeeAccumulator,
@@ -395,13 +422,13 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 origin,
                 "venue/terms",
                 "rebate.rate",
-                obj.get("rate")
-                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rebate missing rate"))?,
+                obj.get("rate").ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "rebate missing rate")
+                })?,
             )?;
-            let r_str = obj
-                .get("rounding")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rebate missing rounding"))?;
+            let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "rebate missing rounding")
+            })?;
             let qv = obj
                 .get("quantum")
                 .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rebate missing quantum"))?;
@@ -428,12 +455,9 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             }))
         }
         "balance_precision" => {
-            let asset = obj
-                .get("asset")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "balance_precision missing asset")
-                })?;
+            let asset = obj.get("asset").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "balance_precision missing asset")
+            })?;
             let qv = obj.get("quantum").ok_or_else(|| {
                 DecodeError::new(origin, "venue/terms", "balance_precision missing quantum")
             })?;
@@ -529,7 +553,11 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 .get("default_host")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "order_endpoints missing default_host")
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "order_endpoints missing default_host",
+                    )
                 })?
                 .to_owned();
             let ack_channel = match obj.get("ack_channel") {
@@ -564,14 +592,12 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 })?;
             let mut out = Vec::with_capacity(arr.len());
             for ep in arr {
-                let method = ep
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "endpoint missing method"))?;
-                let path = ep
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "endpoint missing path"))?;
+                let method = ep.get("method").and_then(Value::as_str).ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "endpoint missing method")
+                })?;
+                let path = ep.get("path").and_then(Value::as_str).ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "endpoint missing path")
+                })?;
                 let is_cancel = ep
                     .get("is_cancel")
                     .and_then(Value::as_bool)
@@ -613,12 +639,9 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 .ok_or_else(|| {
                     DecodeError::new(origin, "venue/terms", "rate_quota missing permits_per_sec")
                 })?;
-            let burst_u64 = obj
-                .get("burst")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", "rate_quota missing burst")
-                })?;
+            let burst_u64 = obj.get("burst").and_then(Value::as_u64).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "rate_quota missing burst")
+            })?;
             let reserve_u64 = obj
                 .get("cancel_reserve")
                 .and_then(Value::as_u64)
@@ -679,8 +702,12 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     "shared_book_mirror missing full_payout",
                 )
             })?;
-            let full_payout =
-                parse_q_value(origin, "venue/terms", "shared_book_mirror.full_payout", fp_v)?;
+            let full_payout = parse_q_value(
+                origin,
+                "venue/terms",
+                "shared_book_mirror.full_payout",
+                fp_v,
+            )?;
             if !full_payout.is_positive() {
                 return Err(DecodeError::new(
                     origin,
@@ -729,6 +756,18 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             Ok(VenueTermRule::CashHistoryStreams(CashHistorySpec {
                 supports_genesis_from_api,
                 required_streams,
+                unfiltered_paths: match obj.get("unfiltered_paths") {
+                    None => std::collections::BTreeMap::new(),
+                    Some(value) => value.as_object().ok_or_else(|| DecodeError::new(origin, "venue/terms", "unfiltered_paths must be an object"))?
+                        .iter().map(|(channel, path)| path.as_str().filter(|path| path.as_bytes().first() == Some(&b'/') && path.split_once('?').is_none())
+                            .map(|path| (channel.clone(), path.to_owned()))
+                            .ok_or_else(|| DecodeError::new(origin, "venue/terms", "unfiltered history path must be an absolute path without query filters")))
+                        .collect::<Result<_, _>>()?,
+                },
+                position_inventory_stream: match obj.get("position_inventory_stream") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| DecodeError::new(origin, "venue/terms", "position inventory stream must be named"))?.to_owned()),
+                },
             }))
         }
         "feed_manifest" => parse_feed_manifest(origin, obj).map(VenueTermRule::FeedManifest),
@@ -738,6 +777,89 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             format!("unsupported rule kind {other:?}"),
         )),
     }
+}
+
+/// Decode the exact expression tree; names must resolve to the declaration's input inventory.
+/// Arithmetic is evaluated only by `exact::conservation::check_posting_term`.
+fn parse_posting_expression(
+    origin: &str,
+    value: &Value,
+    inputs: &[String],
+) -> Result<ScalarExpr<usize>, DecodeError> {
+    let err = |detail: &str| DecodeError::new(origin, "venue/terms", detail);
+    let object = value
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .ok_or_else(|| err("posting expression must contain exactly one operator"))?;
+    let (operator, arg) = object.iter().next().expect("one operator");
+    if operator == "const" {
+        return Ok(ScalarExpr::Const {
+            value: parse_q_value(origin, "venue/terms", "constant", arg)?,
+        });
+    }
+    if operator == "input" {
+        let name = arg
+            .as_str()
+            .ok_or_else(|| err("posting input must be a name"))?;
+        return inputs
+            .iter()
+            .position(|input| input == name)
+            .map(|name| ScalarExpr::Input { name })
+            .ok_or_else(|| err("posting expression references undeclared input"));
+    }
+    if operator == "neg" {
+        return Ok(ScalarExpr::Neg {
+            a: Box::new(parse_posting_expression(origin, arg, inputs)?),
+        });
+    }
+    if operator == "round" {
+        let mode = arg
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err("round missing mode"))?;
+        let quantum = arg
+            .get("quantum")
+            .ok_or_else(|| err("round missing quantum"))?;
+        let value = arg.get("value").ok_or_else(|| err("round missing value"))?;
+        return Ok(ScalarExpr::Round {
+            mode: parse_rounding(origin, "round.mode", mode)?,
+            quantum: parse_pos_q(origin, "round.quantum", quantum)?,
+            a: Box::new(parse_posting_expression(origin, value, inputs)?),
+        });
+    }
+    let args = arg
+        .as_array()
+        .ok_or_else(|| err("posting operator expects an argument array"))?;
+    let arity = match operator.as_str() {
+        "add" | "mul" | "least" | "greatest" => 2,
+        "div_or" => 3,
+        "if_le" => 4,
+        _ => return Err(err("unsupported posting expression operator")),
+    };
+    if args.len() != arity {
+        return Err(err("posting expression operator has wrong arity"));
+    }
+    let at = |index: usize| parse_posting_expression(origin, &args[index], inputs).map(Box::new);
+    let a = at(0)?;
+    let b = at(1)?;
+    Ok(match operator.as_str() {
+        "add" => ScalarExpr::Add { a, b },
+        "mul" => ScalarExpr::Mul { a, b },
+        "least" => ScalarExpr::Least { a, b },
+        "greatest" => ScalarExpr::Greatest { a, b },
+        "div_or" => ScalarExpr::DivOr {
+            a,
+            b,
+            otherwise: at(2)?,
+        },
+        "if_le" => ScalarExpr::IfLe {
+            a,
+            b,
+            when_le: at(2)?,
+            otherwise: at(3)?,
+        },
+        _ => unreachable!("operator validated"),
+    })
 }
 
 fn parse_str_array(
@@ -819,7 +941,9 @@ fn parse_feed_manifest(
             let path = ep
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "rest_endpoint missing path"))?
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "rest_endpoint missing path")
+                })?
                 .to_owned();
             let host_kind = match ep.get("host_kind").and_then(Value::as_str) {
                 None | Some("primary") => RestHostKind::Primary,
@@ -833,7 +957,8 @@ fn parse_feed_manifest(
                 }
             };
             let require_auth = ep.get("require_auth").and_then(Value::as_bool) == Some(true);
-            let auth_only = ep.get("auth_only").and_then(Value::as_bool) == Some(true) || require_auth;
+            let auth_only =
+                ep.get("auth_only").and_then(Value::as_bool) == Some(true) || require_auth;
             let priority = match ep.get("priority").and_then(Value::as_str) {
                 None | Some("live_discovery") => FeedPriority::LiveDiscovery,
                 Some("history_backfill") => FeedPriority::HistoryBackfill,
@@ -848,10 +973,9 @@ fn parse_feed_manifest(
             let pg = ep.get("pagination").ok_or_else(|| {
                 DecodeError::new(origin, "venue/terms", "rest_endpoint missing pagination")
             })?;
-            let pg_kind = pg
-                .get("kind")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "pagination missing kind"))?;
+            let pg_kind = pg.get("kind").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "pagination missing kind")
+            })?;
             let pagination = match pg_kind {
                 "single" => PaginationSpec::Single,
                 "cursor" => {
@@ -869,7 +993,10 @@ fn parse_feed_manifest(
                     let limit = u32::try_from(limit_u64).map_err(|_| {
                         DecodeError::new(origin, "venue/terms", "cursor pagination limit overflow")
                     })?;
-                    let eof_field = pg.get("eof_field").and_then(Value::as_str).map(str::to_owned);
+                    let eof_field = pg
+                        .get("eof_field")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     let has_next_field = pg
                         .get("has_next_field")
                         .and_then(Value::as_str)
@@ -906,7 +1033,13 @@ fn parse_feed_manifest(
                             )
                         })?
                         .to_owned();
-                    PaginationSpec::Offset { limit, array_field }
+                    let full_walk_once =
+                        pg.get("full_walk_once").and_then(Value::as_bool) == Some(true);
+                    PaginationSpec::Offset {
+                        limit,
+                        array_field,
+                        full_walk_once,
+                    }
                 }
                 "page_token" => {
                     let token_param = pg
@@ -959,7 +1092,8 @@ fn parse_feed_manifest(
                             )
                         })?
                         .to_owned();
-                    let cursor_path = parse_str_array(origin, "cursor_path", pg.get("cursor_path"))?;
+                    let cursor_path =
+                        parse_str_array(origin, "cursor_path", pg.get("cursor_path"))?;
                     let limit_u64 = pg.get("limit").and_then(Value::as_u64).ok_or_else(|| {
                         DecodeError::new(origin, "venue/terms", "per_account_wallet missing limit")
                     })?;
@@ -1019,19 +1153,90 @@ fn parse_feed_manifest(
                 ep.get("extract_governing_urls").and_then(Value::as_bool) == Some(true);
             let extract_wallet_uuids =
                 ep.get("extract_wallet_uuids").and_then(Value::as_bool) == Some(true);
-            let live_rate_limit_field = ep
-                .get("live_rate_limit_field")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let live_rate_limit_path = match ep.get("live_rate_limit_path") {
+                None | Some(Value::Null) => ep
+                    .get("live_rate_limit_field")
+                    .and_then(Value::as_str)
+                    .map(|s| vec![s.to_owned()]),
+                Some(v) => Some(parse_str_array(origin, "live_rate_limit_path", Some(v))?),
+            };
+            let live_rate_limit_divisor =
+                match ep.get("live_rate_limit_divisor").and_then(Value::as_u64) {
+                    Some(n) if n > 0 => u32::try_from(n).map_err(|_| {
+                        DecodeError::new(origin, "venue/terms", "live_rate_limit_divisor overflow")
+                    })?,
+                    None => 1,
+                    Some(_) => {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "live_rate_limit_divisor must be > 0",
+                        ))
+                    }
+                };
+            let dedup_unchanged = ep.get("dedup_unchanged").and_then(Value::as_bool) == Some(true);
+            let dedicated_quota = match ep.get("dedicated_quota") {
+                None | Some(Value::Null) => None,
+                Some(dq) => {
+                    let pps = dq
+                        .get("permits_per_sec")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota permits_per_sec must be > 0",
+                            )
+                        })?;
+                    let burst = dq
+                        .get("burst")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota burst must be > 0",
+                            )
+                        })?;
+                    let cancel_reserve = dq
+                        .get("cancel_reserve")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota missing cancel_reserve",
+                            )
+                        })?;
+                    Some(RateQuotaSpec {
+                        permits_per_sec: u32::try_from(pps).map_err(|_| {
+                            DecodeError::new(origin, "venue/terms", "dedicated_quota pps overflow")
+                        })?,
+                        burst: u32::try_from(burst).map_err(|_| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota burst overflow",
+                            )
+                        })?,
+                        cancel_reserve: u32::try_from(cancel_reserve).map_err(|_| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "dedicated_quota cancel_reserve overflow",
+                            )
+                        })?,
+                    })
+                }
+            };
             let extract_symbols = match ep.get("extract_symbols") {
                 None | Some(Value::Null) => None,
                 Some(es) => {
-                    let kind = es
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            DecodeError::new(origin, "venue/terms", "extract_symbols missing kind")
-                        })?;
+                    let kind = es.get("kind").and_then(Value::as_str).ok_or_else(|| {
+                        DecodeError::new(origin, "venue/terms", "extract_symbols missing kind")
+                    })?;
                     match kind {
                         "nested_event_markets" => Some(SymbolExtractSpec::NestedEventMarkets {
                             events_field: es
@@ -1147,7 +1352,10 @@ fn parse_feed_manifest(
                 extract_governing_urls,
                 extract_symbols,
                 extract_wallet_uuids,
-                live_rate_limit_field,
+                live_rate_limit_path,
+                live_rate_limit_divisor,
+                dedup_unchanged,
+                dedicated_quota,
             });
         }
     }
@@ -1158,7 +1366,9 @@ fn parse_feed_manifest(
             let channel = ws
                 .get("channel")
                 .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "ws_stream missing channel"))?
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "ws_stream missing channel")
+                })?
                 .to_owned();
             let default_hosts = parse_str_array(origin, "default_hosts", ws.get("default_hosts"))?;
             let server_override_key = ws
@@ -1170,6 +1380,17 @@ fn parse_feed_manifest(
                 .and_then(Value::as_str)
                 .ok_or_else(|| DecodeError::new(origin, "venue/terms", "ws_stream missing path"))?
                 .to_owned();
+            let subprotocol = match ws.get("subprotocol") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "ws_stream subprotocol must be non-empty string or null",
+                    ))
+                }
+            };
             let auth_mode = match ws.get("auth_mode").and_then(Value::as_str) {
                 None | Some("none") => WsAuthMode::None,
                 Some("optional_header") => WsAuthMode::OptionalHeader,
@@ -1185,9 +1406,8 @@ fn parse_feed_manifest(
                 }
             };
             let shards = match ws.get("shards").and_then(Value::as_u64) {
-                Some(n) if n > 0 => usize::try_from(n).map_err(|_| {
-                    DecodeError::new(origin, "venue/terms", "ws shards overflow")
-                })?,
+                Some(n) if n > 0 => usize::try_from(n)
+                    .map_err(|_| DecodeError::new(origin, "venue/terms", "ws shards overflow"))?,
                 None => 1,
                 Some(_) => {
                     return Err(DecodeError::new(
@@ -1207,6 +1427,40 @@ fn parse_feed_manifest(
                         origin,
                         "venue/terms",
                         "ws chunk_size must be > 0",
+                    ))
+                }
+            };
+            let max_symbols_per_connection =
+                match ws.get("max_symbols_per_connection").and_then(Value::as_u64) {
+                    Some(n) if n > 0 => Some(usize::try_from(n).map_err(|_| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "ws max_symbols_per_connection overflow",
+                        )
+                    })?),
+                    None => None,
+                    Some(_) => {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "ws max_symbols_per_connection must be > 0",
+                        ))
+                    }
+                };
+            let max_subs_per_connection = match ws
+                .get("max_subs_per_connection")
+                .and_then(Value::as_u64)
+            {
+                Some(n) if n > 0 => Some(usize::try_from(n).map_err(|_| {
+                    DecodeError::new(origin, "venue/terms", "ws max_subs_per_connection overflow")
+                })?),
+                None => None,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "ws max_subs_per_connection must be > 0",
                     ))
                 }
             };
@@ -1231,22 +1485,35 @@ fn parse_feed_manifest(
                     })
             };
             let grammar = match grammar_obj.get("kind").and_then(Value::as_str) {
-                Some("json_cmd_params") => WsSubscribeGrammar::JsonCmdParams {
-                    symbol_field: req_str("symbol_field")?,
-                    symbol_channels: parse_str_array(
-                        origin,
-                        "symbol_channels",
-                        grammar_obj.get("symbol_channels"),
-                    )?,
-                    symbol_requires_auth: grammar_obj
-                        .get("symbol_requires_auth")
-                        .and_then(Value::as_bool)
-                        == Some(true),
-                    delete_action: grammar_obj
-                        .get("delete_action")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                },
+                Some("json_cmd_params") => {
+                    let mut extra_params = std::collections::BTreeMap::new();
+                    if let Some(ep_obj) = grammar_obj.get("extra_params").and_then(Value::as_object)
+                    {
+                        for (k, v) in ep_obj {
+                            extra_params.insert(k.clone(), parse_str_array(origin, k, Some(v))?);
+                        }
+                    }
+                    let server_shard =
+                        grammar_obj.get("server_shard").and_then(Value::as_bool) == Some(true);
+                    WsSubscribeGrammar::JsonCmdParams {
+                        symbol_field: req_str("symbol_field")?,
+                        symbol_channels: parse_str_array(
+                            origin,
+                            "symbol_channels",
+                            grammar_obj.get("symbol_channels"),
+                        )?,
+                        symbol_requires_auth: grammar_obj
+                            .get("symbol_requires_auth")
+                            .and_then(Value::as_bool)
+                            == Some(true),
+                        delete_action: grammar_obj
+                            .get("delete_action")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        extra_params,
+                        server_shard,
+                    }
+                }
                 Some("nested_subscribe_object") => WsSubscribeGrammar::NestedSubscribeObject {
                     type_field: req_str("type_field")?,
                     symbol_field: req_str("symbol_field")?,
@@ -1290,9 +1557,12 @@ fn parse_feed_manifest(
                 default_hosts,
                 server_override_key,
                 path,
+                subprotocol,
                 auth_mode,
                 shards,
                 chunk_size,
+                max_symbols_per_connection,
+                max_subs_per_connection,
                 grammar,
                 global_channels,
                 authed_channels,
@@ -1324,18 +1594,17 @@ fn parse_feed_manifest(
                     })?,
             )
             .map_err(|_| DecodeError::new(origin, "venue/terms", "max_depth_subs overflow"))?;
-            let max_top_subs = usize::try_from(
-                bs.get("max_top_subs")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| {
+            let max_top_subs =
+                usize::try_from(bs.get("max_top_subs").and_then(Value::as_u64).ok_or_else(
+                    || {
                         DecodeError::new(
                             origin,
                             "venue/terms",
                             "brokerage_session missing max_top_subs",
                         )
-                    })?,
-            )
-            .map_err(|_| DecodeError::new(origin, "venue/terms", "max_top_subs overflow"))?;
+                    },
+                )?)
+                .map_err(|_| DecodeError::new(origin, "venue/terms", "max_top_subs overflow"))?;
             let market_data_type = u8::try_from(
                 bs.get("market_data_type")
                     .and_then(Value::as_u64)
@@ -1555,36 +1824,41 @@ pub fn decode_venue_terms(bytes: &[u8]) -> Result<Vec<Event>, DecodeError> {
         }
         let mut provenance = Vec::with_capacity(prov_arr.len());
         for c in prov_arr {
-            let doc_key = c
-                .get("doc_key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", format!("{id}: citation missing doc_key"))
-                })?;
-            let sha_str = c
-                .get("sha256")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", format!("{id}: citation missing sha256"))
-                })?;
-            let file = c
-                .get("file")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", format!("{id}: citation missing file"))
-                })?;
-            let from = c
-                .get("from")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", format!("{id}: citation missing from"))
-                })?;
-            let through = c
-                .get("through")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DecodeError::new(origin, "venue/terms", format!("{id}: citation missing through"))
-                })?;
+            let doc_key = c.get("doc_key").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{id}: citation missing doc_key"),
+                )
+            })?;
+            let sha_str = c.get("sha256").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{id}: citation missing sha256"),
+                )
+            })?;
+            let file = c.get("file").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{id}: citation missing file"),
+                )
+            })?;
+            let from = c.get("from").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{id}: citation missing from"),
+                )
+            })?;
+            let through = c.get("through").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{id}: citation missing through"),
+                )
+            })?;
             if from.is_empty() || through.is_empty() {
                 return Err(DecodeError::new(
                     origin,
@@ -1653,9 +1927,8 @@ pub fn load_venue_terms_dir(dir: &Path) -> Result<Vec<Event>, DecodeError> {
     })?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|err| {
-            DecodeError::new("terms", "venue/terms", format!("dir entry: {err}"))
-        })?;
+        let entry = entry
+            .map_err(|err| DecodeError::new("terms", "venue/terms", format!("dir entry: {err}")))?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             paths.push(path);
@@ -1681,6 +1954,16 @@ pub fn locate_sources_dir() -> Option<PathBuf> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         let mut cur = Some(cwd.as_path());
+        while let Some(dir) = cur {
+            let cand = dir.join("rows/sources");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
         while let Some(dir) = cur {
             let cand = dir.join("rows/sources");
             if cand.is_dir() {

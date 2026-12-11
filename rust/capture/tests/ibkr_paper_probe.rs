@@ -81,7 +81,11 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                         payload: raw,
                     },
                 });
-                assert!(out.decode_error.is_none(), "startup decode_error: {:?}", out.decode_error);
+                assert!(
+                    out.decode_error.is_none(),
+                    "startup decode_error: {:?}",
+                    out.decode_error
+                );
                 seq += 1;
                 if next_valid_id.is_some() && paper_account.is_some() {
                     break;
@@ -134,7 +138,13 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
         match tws.read_frame(&stop) {
             Ok(raw) => {
                 let msg = codec::ibkr::decode_v228(&raw).expect("decode live query frame");
-                if let TwsMessage::AccountSummary { tag, value, currency, .. } = &msg {
+                if let TwsMessage::AccountSummary {
+                    tag,
+                    value,
+                    currency,
+                    ..
+                } = &msg
+                {
                     summary_tags.push((tag.clone(), value.clone(), currency.clone()));
                 } else if let TwsMessage::AccountSummaryEnd { req_id: 9001 } = &msg {
                     summary_done = true;
@@ -181,7 +191,11 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                         payload: raw,
                     },
                 });
-                assert!(out.decode_error.is_none(), "query decode_error: {:?}", out.decode_error);
+                assert!(
+                    out.decode_error.is_none(),
+                    "query decode_error: {:?}",
+                    out.decode_error
+                );
                 seq += 1;
             }
             Err(err)
@@ -195,7 +209,10 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
     }
     let _ = tws.send_frame(&codec::ibkr::encode_cancel_account_summary(9001));
     println!("IBKR PAPER ACCOUNT SUMMARY: {summary_tags:?}");
-    assert!(!summary_tags.is_empty(), "must receive live AccountSummary tags");
+    assert!(
+        !summary_tags.is_empty(),
+        "must receive live AccountSummary tags"
+    );
 
     // 3. If an active FORECASTX contract was returned, run a strictly read-only `whatIf = true`
     //    PlaceOrder margin/commission preview and compare exact equality against our UNMODIFIED gate!
@@ -403,7 +420,8 @@ fn live_ibkr_paper_custodian_order_drill() {
     while t0.elapsed() < Duration::from_secs(4) {
         match seed_tws.read_frame(&stop) {
             Ok(raw) => {
-                if let Ok(TwsMessage::ManagedAccounts { accounts }) = codec::ibkr::decode_v228(&raw) {
+                if let Ok(TwsMessage::ManagedAccounts { accounts }) = codec::ibkr::decode_v228(&raw)
+                {
                     if let Some(a) = accounts.first() {
                         paper_account = a.clone();
                     }
@@ -530,10 +548,8 @@ fn live_ibkr_paper_custodian_order_drill() {
 
     let fold_tape_fresh = |tape_dir: &Path| -> (intake::Fold, usize) {
         let mut f = intake::Fold::new();
-        f.load_venue_terms_dir(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources"),
-        )
-        .expect("load venue terms");
+        f.load_venue_terms_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources"))
+            .expect("load venue terms");
         let mut r = TapeReader::open(tape_dir).expect("open reader");
         let mut errs = 0usize;
         while let Some(env) = r.read_next().expect("read") {
@@ -676,7 +692,10 @@ fn live_ibkr_paper_custodian_order_drill() {
     println!("IBKR PAPER LIVE ORDER 1 ACCEPTED: listing={listing_code} reply={buy_ack}");
 
     let (after_buy_fold, errs1) = fold_tape_fresh(&dir);
-    assert_eq!(errs1, 0, "zero decode errors after live IBKR Paper order ack");
+    assert_eq!(
+        errs1, 0,
+        "zero decode errors after live IBKR Paper order ack"
+    );
     let tws_oid = after_buy_fold
         .view()
         .exchange_order_id_for("ibkr", &paper_account, &cid_buy)
@@ -708,7 +727,10 @@ fn live_ibkr_paper_custodian_order_drill() {
     assert_eq!(exit_reason, "stop_file");
 
     let (after_cxl_fold, errs2) = fold_tape_fresh(&dir);
-    assert_eq!(errs2, 0, "zero decode errors on complete IBKR Paper drill tape");
+    assert_eq!(
+        errs2, 0,
+        "zero decode errors on complete IBKR Paper drill tape"
+    );
     assert_eq!(
         after_cxl_fold.view().open_reserves().len(),
         0,
@@ -879,7 +901,10 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
 
     let (fold_a, total_a, errs_a) = replay_once(true);
     let (fold_b, total_b, errs_b) = replay_once(false);
-    assert_eq!(errs_a, 0, "zero decode errors across live IBKR generic manifest capture");
+    assert_eq!(
+        errs_a, 0,
+        "zero decode errors across live IBKR generic manifest capture"
+    );
     assert_eq!(total_a, total_b);
     assert_eq!(errs_b, 0);
 
@@ -962,9 +987,8 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
     }
     for ((o, k), b) in va.books().iter().take(10) {
         println!(
-            "  BOOK: {o}/{} mirror_derived={} bids={} asks={}",
+            "  BOOK: {o}/{} bids={} asks={}",
             String::from_utf8_lossy(&k.1),
-            b.mirror_derived,
             b.bids.len(),
             b.asks.len()
         );

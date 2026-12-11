@@ -30,6 +30,7 @@ pub struct Count {
     pub order_outcomes: u64,
     pub forecasts: u64,
     pub words: u64,
+    pub economic_decisions: u64,
     pub channels: BTreeMap<(String, String), ChannelStats>,
 }
 
@@ -46,6 +47,7 @@ pub struct Fold {
     view: View,
     count: Count,
     decoder: SessionDecoder,
+    history: crate::history::HistoryCompiler,
 }
 
 impl Default for Fold {
@@ -79,11 +81,13 @@ fn required_cash_streams(
             "missing declarative cash_history_streams term for origin",
         ));
     };
-    if !spec.supports_genesis_from_api || !spec.required_streams.iter().any(|s| s == channel) {
+    if !spec.required_streams.iter().any(|s| s == channel)
+        && spec.position_inventory_stream.as_deref() != Some(channel)
+    {
         return Err(DecodeError::new(
             origin,
             channel,
-            "FRAME_KIND_HISTORY_COMPLETE set on channel that does not establish genesis coverage",
+            "FRAME_KIND_HISTORY_COMPLETE set on an undeclared history stream",
         ));
     }
     Ok(spec.required_streams.clone())
@@ -95,6 +99,7 @@ impl Fold {
             view: View::new(),
             count: Count::default(),
             decoder: SessionDecoder::new(),
+            history: crate::history::HistoryCompiler::default(),
         }
     }
 
@@ -126,7 +131,9 @@ impl Fold {
 
     /// Load every `*.json` venue term file in `dir` directly into `self.view`.
     pub fn load_venue_terms_dir(&mut self, dir: &Path) -> Result<usize, DecodeError> {
-        let evs = terms::load_venue_terms_dir(dir)?;
+        let mut evs = terms::load_venue_terms_dir(dir)?;
+        let mut documents = codec::accounting::archived_documents(dir, &evs);
+        evs.append(&mut documents);
         let n = evs.len();
         let zero_stamp = Stamp {
             wall_ns: 0,
@@ -156,6 +163,15 @@ impl Fold {
         self.count.records += 1;
         let mut events = Vec::new();
         let mut decode_error = None;
+        match self.history.request(env, &self.view) {
+            Ok(recorded) => {
+                for event in recorded {
+                    self.view.apply(cut, stamp, &event);
+                    events.push(event);
+                }
+            }
+            Err(error) => decode_error = Some(error),
+        }
 
         match &env.record {
             Record::Began { .. } => {
@@ -196,10 +212,13 @@ impl Fold {
                         {
                             Ok(mut decoded) => {
                                 if *kind == FRAME_KIND_HISTORY_COMPLETE {
-                                    // A complete cursor-to-EOF pass starting at page 1 establishes
-                                    // this stream's coverage of `CompleteFromGenesis` for every
-                                    // asset posted in the history (and USD for primary cash
-                                    // endpoints whose final page had zero additional postings).
+                                    // A cursor-to-EOF marker records traversal progress across every
+                                    // asset posted in this frame AND every attested asset ledger
+                                    // already known for `(origin, account)` (so multi-asset fill
+                                    // streams and all-wallet transaction traversals cleanly cover
+                                    // every currency/token wallet including zero-activity wallets).
+                                    // Inception coverage additionally requires retained request
+                                    // lineage and a source declaration covering the whole account.
                                     match required_cash_streams(&self.view, origin, channel, stamp)
                                     {
                                         Ok(required_streams) => {
@@ -240,6 +259,14 @@ impl Fold {
                                                     | Event::ForecastIssued { .. } => {}
                                                 }
                                             }
+                                            for ledger in self.view.accounts().values() {
+                                                if ledger.origin == *origin
+                                                    && ledger.account == *account
+                                                    && !seen_assets.contains(&ledger.asset)
+                                                {
+                                                    seen_assets.push(ledger.asset.clone());
+                                                }
+                                            }
                                             if seen_assets.is_empty() {
                                                 seen_assets.push(codec::num::usd_asset());
                                             }
@@ -250,8 +277,7 @@ impl Fold {
                                                     asset,
                                                     stream: channel.clone(),
                                                     required_streams: required_streams.clone(),
-                                                    window:
-                                                        ReconciliationWindow::CompleteFromGenesis,
+                                                    window: ReconciliationWindow::CompleteTraversal,
                                                 });
                                             }
                                         }
@@ -261,6 +287,19 @@ impl Fold {
                                         }
                                     }
                                 }
+                                let compile_accounting = decoded.iter().any(|event| {
+                                    matches!(
+                                        event,
+                                        Event::AccountEvidence {
+                                            fact: view::AccountFact::PostingInputs { .. },
+                                            ..
+                                        } | Event::PositionEvidence {
+                                            fact: view::PositionFact::PostingInputs { .. },
+                                            ..
+                                        } | Event::VenueTermDeclared(_)
+                                            | Event::SourceServed { .. }
+                                    )
+                                });
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 if decoded.is_empty() {
                                     self.view.advance(cut, stamp);
@@ -268,7 +307,17 @@ impl Fold {
                                     for ev in &decoded {
                                         self.view.apply(cut, stamp, ev);
                                     }
-                                    events = decoded;
+                                    if compile_accounting {
+                                        let compiled =
+                                            codec::accounting::compile_pending(&self.view);
+                                        stats.events +=
+                                            u64::try_from(compiled.len()).expect("len fits u64");
+                                        for event in &compiled {
+                                            self.view.apply(cut, stamp, event);
+                                        }
+                                        decoded.extend(compiled);
+                                    }
+                                    events.extend(decoded);
                                 }
                             }
                             Err(err) => {
@@ -279,6 +328,10 @@ impl Fold {
                         }
                     }
                 }
+            }
+            Record::EconomicDecision { .. } => {
+                self.count.economic_decisions += 1;
+                self.view.advance(cut, stamp);
             }
             Record::Word {
                 bound_asset,
@@ -310,6 +363,7 @@ impl Fold {
                 asset,
                 worst_debit,
                 worst_loss,
+                payload,
                 ..
             } => {
                 self.count.order_intents += 1;
@@ -329,6 +383,29 @@ impl Fold {
                         };
                         self.view.apply(cut, stamp, &ev);
                         events.push(ev);
+                        match codec::liquidity::reservation_from_intent(payload, &self.view, cut) {
+                            Ok(Some(reservation)) => {
+                                if self
+                                    .view
+                                    .record_liquidity_reservation(
+                                        (origin.clone(), account.clone(), client_order_id.clone()),
+                                        reservation,
+                                    )
+                                    .is_err()
+                                {
+                                    decode_error = Some(DecodeError::new(
+                                        origin,
+                                        "order_intent",
+                                        "conflicting durable liquidity reservation",
+                                    ));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                decode_error =
+                                    Some(DecodeError::new(origin, "order_intent", error));
+                            }
+                        }
                     }
                     (Err(err), _) | (_, Err(err)) => {
                         self.view.advance(cut, stamp);
@@ -362,7 +439,8 @@ impl Fold {
                 ..
             } => {
                 self.count.forecasts += 1;
-                let mut parsed: Result<Vec<Q>, DecodeError> = Ok(Vec::with_capacity(probabilities.len()));
+                let mut parsed: Result<Vec<Q>, DecodeError> =
+                    Ok(Vec::with_capacity(probabilities.len()));
                 for raw_p in probabilities {
                     match codec::num::parse_q_str("desk", "forecast", "probability", raw_p) {
                         Ok(q) => {
@@ -395,6 +473,26 @@ impl Fold {
                         decode_error = Some(err);
                     }
                 }
+            }
+        }
+
+        let mut coverage_changed = events
+            .iter()
+            .any(|event| matches!(event, Event::BalanceAttested { .. }));
+        match self.history.response(env, decode_error.is_none(), &events) {
+            Ok(recorded) => {
+                coverage_changed |= !recorded.is_empty();
+                for event in recorded {
+                    self.view.apply(cut, stamp, &event);
+                    events.push(event);
+                }
+            }
+            Err(error) => decode_error = Some(error),
+        }
+        if coverage_changed {
+            for event in self.history.coverage(&self.view, cut) {
+                self.view.apply(cut, stamp, &event);
+                events.push(event);
             }
         }
 

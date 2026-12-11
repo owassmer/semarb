@@ -2481,6 +2481,7 @@ dependencies = [
  "latent",
  "proposer",
  "reading",
+ "serde",
  "serde_json",
  "tape",
  "view",

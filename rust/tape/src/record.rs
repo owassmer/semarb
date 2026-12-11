@@ -93,6 +93,15 @@ pub enum Record {
         probabilities: Vec<String>,
         weights_sha256: [u8; 32],
     },
+    /// A derived economic decision at an explicitly identified exclusive evidence cut. The payload is
+    /// versioned by the decision compiler, contains exact rational witnesses and their source
+    /// identities, and is retained permanently. Recording a decision grants no execution
+    /// authority and contributes no new market or account evidence to the canonical view.
+    EconomicDecision {
+        cut: Seq,
+        schema: u16,
+        payload: Vec<u8>,
+    },
     /// Operator authorization word binding the worst-case loss cap for a live run.
     Word {
         said: String,
@@ -121,6 +130,7 @@ const TAG_ORDER_OUTCOME: u8 = 4;
 const TAG_FORECAST: u8 = 5;
 const TAG_WORD: u8 = 6;
 const TAG_STOPPED: u8 = 7;
+const TAG_ECONOMIC_DECISION: u8 = 8;
 
 fn put_u16(out: &mut Vec<u8>, val: u16) {
     out.extend_from_slice(&val.to_le_bytes());
@@ -372,6 +382,22 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             body.push(TAG_STOPPED);
             put_str(&mut body, reason)?;
         }
+        Record::EconomicDecision {
+            cut,
+            schema,
+            payload,
+        } => {
+            if cut.0 > env.seq.0 || *schema == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "economic decision requires a recorded evidence prefix and nonzero schema",
+                ));
+            }
+            body.push(TAG_ECONOMIC_DECISION);
+            put_u64(&mut body, cut.0);
+            put_u16(&mut body, *schema);
+            put_bytes(&mut body, payload)?;
+        }
     }
     if body.len() > MAX_ENVELOPE_BYTES {
         return Err(io::Error::new(
@@ -429,7 +455,7 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid direction tag {other}"),
-                    ))
+                    ));
                 }
             };
             let kind = cur.u16()?;
@@ -467,7 +493,7 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid dispatch status tag {other}"),
-                    ))
+                    ));
                 }
             };
             let detail = cur.string()?;
@@ -515,11 +541,27 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
         TAG_STOPPED => Record::Stopped {
             reason: cur.string()?,
         },
+        TAG_ECONOMIC_DECISION => {
+            let cut = Seq(cur.u64()?);
+            let schema = cur.u16()?;
+            let payload = cur.bytes()?;
+            if cut.0 > seq.0 || schema == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "economic decision requires a recorded evidence prefix and nonzero schema",
+                ));
+            }
+            Record::EconomicDecision {
+                cut,
+                schema,
+                payload,
+            }
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown record tag {other}"),
-            ))
+            ));
         }
     };
     if cur.pos != body.len() {
@@ -529,4 +571,41 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
         ));
     }
     Ok(Envelope { seq, stamp, record })
+}
+
+#[cfg(test)]
+mod economic_decision_tests {
+    use super::*;
+
+    #[test]
+    fn decision_roundtrip_preserves_exact_payload_and_prior_cut() {
+        let env = Envelope {
+            seq: Seq(12),
+            stamp: Stamp {
+                wall_ns: 17,
+                monotonic_ns: 19,
+            },
+            record: Record::EconomicDecision {
+                cut: Seq(11),
+                schema: 1,
+                payload: br#"{"lower":"1/3","upper":"2/3","source":["s",7,3,11]}"#.to_vec(),
+            },
+        };
+        let bytes = encode_envelope(&env).expect("encode decision");
+        assert_eq!(decode_body(&bytes[4..]).expect("decode decision"), env);
+        let mut future = env.clone();
+        if let Record::EconomicDecision { cut, .. } = &mut future.record {
+            *cut = Seq(13);
+        }
+        assert!(encode_envelope(&future).is_err());
+        let mut forged = bytes[4..].to_vec();
+        // Sequence, two timestamps, tag, then the evidence cut.
+        forged[25..33].copy_from_slice(&13u64.to_le_bytes());
+        assert!(decode_body(&forged).is_err());
+        let mut unknown = env;
+        if let Record::EconomicDecision { schema, .. } = &mut unknown.record {
+            *schema = 0;
+        }
+        assert!(encode_envelope(&unknown).is_err());
+    }
 }

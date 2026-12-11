@@ -128,6 +128,7 @@ where
     F: FnOnce(&TcpStream) -> io::Result<()>,
 {
     let tcp = connect_tcp_interruptible(addr, connect_timeout, stop)?;
+    let _ = tcp.set_nodelay(true);
     on_socket(&tcp)?;
     if stop.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));

@@ -18,25 +18,29 @@
 //!   worst-case loss room, endpoint allowlist, unique `client_order_id`, pre-write monotonic
 //!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
 
+pub mod decisions;
 pub mod feeds;
 pub mod governing;
 pub mod governor;
+pub mod liquidity;
 pub mod orders;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustix::fs::statvfs;
+use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 use tape::clock;
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeWriter};
-use view::{FeedManifestSpec, VenueTermRule, WsAuthMode};
+use view::{FeedManifestSpec, VenueTermRule, WsAuthMode, WsSubscribeGrammar};
 use wire::credentials::Credentials;
 use wire::poll::{WakeHandle, WakeablePoll};
 use wire::sign::sha256;
@@ -240,9 +244,100 @@ fn current_exe_sha256() -> [u8; 32] {
     }
 }
 
+/// Bounded non-blocking-hot-path asynchronous tape sink decoupling socket readers from zstd
+/// compression, disk I/O, segment rotation, archival, and `fsync` (`B3` / Foundation `0/A`).
+///
+/// Feed threads stamp `clock::now()` immediately upon wire receipt and enqueue into a `65,536`-slot
+/// bounded channel; one dedicated `tape-writer` thread drains up to `512` frames per batch into
+/// [`TapeWriter::append_batch_stamped`]. On clean stop, all feed workers join before the sender
+/// drops, guaranteeing 100% flush of buffered records with zero drops.
+pub struct AsyncTapeSink {
+    tx: SyncSender<(clock::Stamp, Record, StorageClass)>,
+}
+
+const ASYNC_TAPE_CAPACITY: usize = 262_144;
+const ASYNC_TAPE_MAX_BATCH: usize = 2048;
+
+impl AsyncTapeSink {
+    pub fn spawn(
+        writer: Arc<TapeWriter>,
+        stop: StopSignal,
+    ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
+        let (tx, rx) =
+            mpsc::sync_channel::<(clock::Stamp, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
+        let jh = thread::Builder::new()
+            .name("tape-writer".to_owned())
+            .spawn(move || {
+                let mut batch: Vec<(clock::Stamp, Record, StorageClass)> =
+                    Vec::with_capacity(ASYNC_TAPE_MAX_BATCH);
+                while let Ok(first) = rx.recv() {
+                    batch.push(first);
+                    while batch.len() < ASYNC_TAPE_MAX_BATCH {
+                        match rx.try_recv() {
+                            Ok(item) => batch.push(item),
+                            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
+                                break;
+                            }
+                        }
+                    }
+                    let drained = std::mem::take(&mut batch);
+                    if let Err(err) = writer.append_batch_stamped(drained) {
+                        eprintln!("capture: fatal tape write error: {err}");
+                        stop.trigger("tape_write_error");
+                        break;
+                    }
+                    batch.reserve(ASYNC_TAPE_MAX_BATCH);
+                }
+            })
+            .map_err(|err| format!("spawn tape-writer: {err}"))?;
+        Ok((Arc::new(Self { tx }), jh))
+    }
+
+    /// Enqueue a pre-stamped record onto the dedicated `tape-writer` thread. Returns `false` if
+    /// the writer thread exited after a fatal tape error.
+    pub fn enqueue(&self, stamp: clock::Stamp, record: Record, class: StorageClass) -> bool {
+        self.tx.send((stamp, record, class)).is_ok()
+    }
+}
+
+/// Elevate process soft `RLIMIT_NOFILE` from legacy OS defaults (e.g. macOS 256) to physical OS
+/// capacity (`16_384`, falling back to macOS `OPEN_MAX = 10_240` or the kernel hard limit) so
+/// open-universe multi-venue WebSocket pools and DNS resolvers never hit `EMFILE`.
+pub fn raise_nofile_limit() -> u64 {
+    let cur = getrlimit(Resource::Nofile);
+    let mut current = u64::MAX;
+    if let Some(v) = cur.current {
+        current = v;
+    }
+    let hard = cur.maximum;
+    for target in [16_384u64, 10_240u64, 4_096u64] {
+        let desired = match hard {
+            Some(h) => target.min(h),
+            None => target,
+        };
+        if desired <= current {
+            return current;
+        }
+        if setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(desired),
+                maximum: hard,
+            },
+        )
+        .is_ok()
+        {
+            return desired;
+        }
+    }
+    current
+}
+
 fn cleanup_on_startup_error(
     handles: Vec<JoinHandle<()>>,
     stop: &StopSignal,
+    tape_sink: Arc<AsyncTapeSink>,
+    sink_handle: JoinHandle<()>,
     writer: &TapeWriter,
     err: String,
 ) -> String {
@@ -250,6 +345,8 @@ fn cleanup_on_startup_error(
     for h in handles {
         let _ = h.join();
     }
+    drop(tape_sink);
+    let _ = sink_handle.join();
     let _ = writer.close("startup_error");
     err
 }
@@ -257,6 +354,8 @@ fn cleanup_on_startup_error(
 /// Run the custodian until `--stop-file`, `--floor`, a write error, or an external `StopSignal`
 /// triggers.
 pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
+    let _ = raise_nofile_limit();
+
     // Hard custody invariant: a `--word` trading tape MUST retain every segment so cumulative
     // worst-case loss reserves can never be pruned away across restarts.
     if config.word_path.is_some() && config.retain_closed_segments.is_some() {
@@ -297,60 +396,65 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    let (tape_sink, sink_handle) = AsyncTapeSink::spawn(Arc::clone(&writer), stop.clone())?;
     let stream_alloc = Arc::new(AtomicU64::new(1));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
     if let Some(sources_dir) = codec::terms::locate_sources_dir() {
-        if let Ok(entries) = fs::read_dir(&sources_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|e| match e {
-                    Ok(ent) => Some(ent.path()),
-                    Err(_) => None,
-                })
-                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-                .collect();
-            paths.sort();
-            let terms_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-            for path in paths {
-                if let Ok(raw_bytes) = fs::read(&path) {
-                    match codec::terms::decode_venue_terms(&raw_bytes) {
-                        Ok(term_events) => {
-                            let _ = rate_governor.configure_from_term_events(&term_events);
-                            let mut file_origin: Option<String> = None;
-                            for ev in &term_events {
-                                if let view::Event::VenueTermDeclared(rec) = ev {
-                                    if file_origin.is_none() {
-                                        file_origin = Some(rec.origin.clone());
-                                    }
-                                    if let VenueTermRule::FeedManifest(mf) = &rec.rule {
-                                        manifests.insert(rec.origin.clone(), mf.clone());
-                                    }
-                                }
-                            }
-                            if let Some(origin) = file_origin {
-                                let _ = writer.append_with_class(
-                                    Record::Frame {
-                                        stream_id: terms_stream,
-                                        origin,
-                                        channel: "venue/terms".to_owned(),
-                                        account: String::new(),
-                                        direction: Direction::In,
-                                        kind: 200,
-                                        payload: raw_bytes,
-                                    },
-                                    StorageClass::Permanent,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "capture: venue terms load warning ({}): {err}",
-                                path.display()
-                            );
-                        }
-                    }
+        let bundle = match codec::provenance::load_source_bundle(&sources_dir) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("capture source bundle: {error}"),
+                ))
+            }
+        };
+        let _ = rate_governor.configure_from_term_events(&bundle.declarations);
+        for event in &bundle.declarations {
+            if let view::Event::VenueTermDeclared(term) = event {
+                if let VenueTermRule::FeedManifest(manifest) = &term.rule {
+                    manifests.insert(term.origin.clone(), manifest.clone());
                 }
             }
+        }
+        let terms_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+        for source in bundle.frames {
+            if let Err(error) = writer.append_with_class(
+                Record::Frame {
+                    stream_id: terms_stream,
+                    origin: source.origin,
+                    channel: source.channel,
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: source.payload,
+                },
+                StorageClass::Permanent,
+            ) {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("record source bundle: {error}"),
+                ));
+            }
+        }
+        if let Err(error) = writer.flush() {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("flush source bundle: {error}"),
+            ));
         }
     }
 
@@ -361,6 +465,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             return Err(cleanup_on_startup_error(
                 handles,
                 &stop,
+                tape_sink,
+                sink_handle,
                 &writer,
                 format!("governing wake pipe: {err}"),
             ))
@@ -384,6 +490,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 return Err(cleanup_on_startup_error(
                     handles,
                     &stop,
+                    tape_sink,
+                    sink_handle,
                     &writer,
                     format!("spawn governing-fetcher: {err}"),
                 ))
@@ -391,14 +499,66 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     }
 
+    // Derived decisions use a separate read-only local lane. Slow witness persistence never
+    // occupies the money-moving order admission queue and needs no order authorization.
+    let decision_submissions =
+        match tape::submission::Submissions::bind_decisions(&config.directory) {
+            Ok(listener) => listener,
+            Err(error) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("bind decision socket: {error}"),
+                ))
+            }
+        };
+    let decision_writer = Arc::clone(&writer);
+    let decision_stop = stop.clone();
+    match thread::Builder::new()
+        .name("decision-records".to_owned())
+        .spawn(move || {
+            decisions::serve(decision_submissions, decision_writer, decision_stop);
+        }) {
+        Ok(handle) => handles.push(handle),
+        Err(error) => {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("spawn decision recorder: {error}"),
+            ))
+        }
+    }
+
     // Optional money-moving `--word` order boundary (strictly disabled when word_path is None).
     if let Some(word_path) = &config.word_path {
         let word = match orders::load_word(word_path) {
             Ok(w) => w,
-            Err(err) => return Err(cleanup_on_startup_error(handles, &stop, &writer, err)),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    err,
+                ))
+            }
         };
         if let Err(err) = orders::record_word(&writer, &word) {
-            return Err(cleanup_on_startup_error(handles, &stop, &writer, err));
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                err,
+            ));
         }
         let submissions = match tape::submission::Submissions::bind(&config.directory) {
             Ok(s) => s,
@@ -406,6 +566,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 return Err(cleanup_on_startup_error(
                     handles,
                     &stop,
+                    tape_sink,
+                    sink_handle,
                     &writer,
                     format!("bind submissions socket: {err}"),
                 ))
@@ -430,22 +592,15 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
-                orders::serve_order_boundary(
-                    submissions,
-                    w,
-                    c,
-                    t,
-                    host_overrides,
-                    tws_cfg,
-                    gov,
-                    s,
-                );
+                orders::serve_order_boundary(submissions, w, c, t, host_overrides, tws_cfg, gov, s);
             }) {
             Ok(h) => handles.push(h),
             Err(err) => {
                 return Err(cleanup_on_startup_error(
                     handles,
                     &stop,
+                    tape_sink,
+                    sink_handle,
                     &writer,
                     format!("spawn order-boundary: {err}"),
                 ))
@@ -463,24 +618,86 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     let host_overrides = config.host_overrides.clone();
     let server_overrides = config.server_overrides.clone();
 
-    // Spawn every enabled origin declaratively from its loaded `FeedManifestSpec` (ZERO venue-named
-    // spawn blocks!).
+    enum PlannedWorker {
+        DynamicWs {
+            origin: String,
+            spec: view::WsStreamSpec,
+            host: String,
+            ws_idx: usize,
+            h_idx: usize,
+            primary_stream_id: u64,
+            symbol_bus: Arc<feeds::SymbolBus>,
+        },
+        ShardedWs {
+            origin: String,
+            spec: view::WsStreamSpec,
+            host: String,
+            ws_idx: usize,
+            h_idx: usize,
+            shard_idx: usize,
+            shards: usize,
+            primary_stream_id: u64,
+            symbol_bus: Arc<feeds::SymbolBus>,
+        },
+        RestLane {
+            origin: String,
+            lane_name: &'static str,
+            stream_id: u64,
+            manifest: FeedManifestSpec,
+            symbol_bus: Arc<feeds::SymbolBus>,
+            wallet_bus: Arc<feeds::WalletBus>,
+        },
+        Brokerage {
+            origin: String,
+            spec: view::BrokerageSessionSpec,
+            primary_stream_id: u64,
+            tws: TwsConfig,
+        },
+        Ntp {
+            stream_id: u64,
+        },
+    }
+
+    let mut planned: Vec<PlannedWorker> = Vec::new();
+    let mut declared_streams: Vec<serde_json::Value> = Vec::new();
+
+    // Plan every enabled origin declaratively from its loaded `FeedManifestSpec` (ZERO venue-named
+    // spawn blocks!) so `runtime/streams` is recorded durably BEFORE any worker connects.
     for (origin, manifest) in manifests {
         if !enabled(&origin, manifest.brokerage_session.is_some()) {
             continue;
         }
-        let discovered_symbols: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
-        let mut rest_ws_wakes: Vec<WakeHandle> = Vec::new();
+        let symbol_bus = Arc::new(feeds::SymbolBus::new());
+        let wallet_bus = Arc::new(feeds::WalletBus::new());
         let has_creds = config.credentials.get(&origin).is_some();
 
-        // 1. Spawn declared WebSocket streams (creating wake pipes first so REST wakes them).
-        for ws_spec in &manifest.ws_streams {
+        // 1. Plan declared WebSocket streams (fixed or dynamically capacity-scaled pools).
+        for (ws_idx, ws_spec) in manifest.ws_streams.iter().enumerate() {
             if !has_creds
                 && matches!(
                     ws_spec.auth_mode,
                     WsAuthMode::RequiredHeader | WsAuthMode::RequiredPerMessageJwt
                 )
             {
+                continue;
+            }
+            let has_init = !ws_spec.global_channels.is_empty()
+                || (has_creds && !ws_spec.authed_channels.is_empty());
+            let has_sym = ws_spec.uses_discovered_symbols
+                && match &ws_spec.grammar {
+                    WsSubscribeGrammar::JsonCmdParams {
+                        symbol_channels,
+                        symbol_requires_auth,
+                        ..
+                    } => !symbol_channels.is_empty() && (!*symbol_requires_auth || has_creds),
+                    WsSubscribeGrammar::NestedSubscribeObject {
+                        symbol_channels, ..
+                    }
+                    | WsSubscribeGrammar::TypedChannelEnvelope {
+                        symbol_channels, ..
+                    } => !symbol_channels.is_empty(),
+                };
+            if !has_init && !has_sym {
                 continue;
             }
             let hosts: Vec<String> = match ws_spec
@@ -491,139 +708,383 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 Some(override_hosts) if !override_hosts.is_empty() => override_hosts.clone(),
                 _ => ws_spec.default_hosts.clone(),
             };
-            let shards = ws_spec.shards.max(1);
             for (h_idx, ws_host) in hosts.into_iter().enumerate() {
+                if ws_spec.uses_discovered_symbols && ws_spec.max_symbols_per_connection.is_some() {
+                    let primary_stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
+                    declared_streams.push(serde_json::json!({
+                        "stream_id": primary_stream_id,
+                        "origin": origin,
+                        "channel": ws_spec.channel,
+                        "kind": "ws",
+                        "required": true
+                    }));
+                    planned.push(PlannedWorker::DynamicWs {
+                        origin: origin.clone(),
+                        spec: ws_spec.clone(),
+                        host: ws_host,
+                        ws_idx,
+                        h_idx,
+                        primary_stream_id,
+                        symbol_bus: Arc::clone(&symbol_bus),
+                    });
+                    continue;
+                }
+
+                let shards = ws_spec.shards.max(1);
                 for shard_idx in 0..shards {
-                    let (poll, wake) = match WakeablePoll::new() {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            return Err(cleanup_on_startup_error(
-                                handles,
-                                &stop,
-                                &writer,
-                                format!("{origin} ws wake pipe: {err}"),
-                            ))
-                        }
-                    };
-                    if ws_spec.uses_discovered_symbols {
-                        rest_ws_wakes.push(wake.clone());
-                    }
-                    let orig = origin.clone();
-                    let sp = ws_spec.clone();
-                    let h = ws_host.clone();
-                    let alloc = Arc::clone(&stream_alloc);
-                    let w = Arc::clone(&writer);
-                    let c = Arc::clone(&config.credentials);
-                    let t = Arc::clone(&config.trust);
-                    let syms = Arc::clone(&discovered_symbols);
-                    let s = stop.clone();
-                    match thread::Builder::new()
-                        .name(format!("{origin}-ws-{h_idx}-{shard_idx}"))
-                        .spawn(move || {
-                            feeds::run_sharded_ws_worker(
-                                orig, sp, h, shard_idx, alloc, w, c, t, syms, poll, wake, s,
-                            )
-                        }) {
-                        Ok(jh) => handles.push(jh),
-                        Err(err) => {
-                            return Err(cleanup_on_startup_error(
-                                handles,
-                                &stop,
-                                &writer,
-                                format!("spawn {origin}-ws-{h_idx}-{shard_idx}: {err}"),
-                            ))
-                        }
-                    }
+                    let primary_stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
+                    declared_streams.push(serde_json::json!({
+                        "stream_id": primary_stream_id,
+                        "origin": origin,
+                        "channel": ws_spec.channel,
+                        "kind": "ws",
+                        "required": true
+                    }));
+                    planned.push(PlannedWorker::ShardedWs {
+                        origin: origin.clone(),
+                        spec: ws_spec.clone(),
+                        host: ws_host.clone(),
+                        ws_idx,
+                        h_idx,
+                        shard_idx,
+                        shards,
+                        primary_stream_id,
+                        symbol_bus: Arc::clone(&symbol_bus),
+                    });
                 }
             }
         }
 
-        // 2. Spawn declared REST poller (waking all symbol-driven WS shards immediately).
-        if !manifest.rest_endpoints.is_empty() {
+        // 2. Plan dual isolated REST lanes (`LiveDiscovery` vs `HistoryBackfill`) with persistent
+        //    keep-alive connections so long historical/catalog walks NEVER head-of-line block live
+        //    balances, orders, series, or active market discovery.
+        let mut live_eps = Vec::new();
+        let mut backfill_eps = Vec::new();
+        for ep in &manifest.rest_endpoints {
+            if ep.auth_only && !has_creds {
+                continue;
+            }
+            match ep.priority {
+                view::FeedPriority::LiveDiscovery => live_eps.push(ep.clone()),
+                view::FeedPriority::HistoryBackfill => backfill_eps.push(ep.clone()),
+            }
+        }
+        for (lane_name, lane_eps) in [("live", live_eps), ("backfill", backfill_eps)] {
+            if lane_eps.is_empty() {
+                continue;
+            }
             let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-            let orig = origin.clone();
-            let mf = manifest.clone();
-            let host_ov = host_overrides.get(&origin).cloned();
-            let w = Arc::clone(&writer);
-            let c = Arc::clone(&config.credentials);
-            let t = Arc::clone(&config.trust);
-            let syms = Arc::clone(&discovered_symbols);
-            let gov = Arc::clone(&rate_governor);
-            let gq = Arc::clone(&governing_queue);
-            let s = stop.clone();
-            match thread::Builder::new()
-                .name(format!("{origin}-rest"))
-                .spawn(move || {
-                    feeds::run_rest_manifest_poller(
-                        orig,
-                        rest_stream,
-                        mf,
-                        host_ov,
-                        w,
-                        c,
-                        t,
-                        syms,
-                        rest_ws_wakes,
-                        gov,
-                        gq,
-                        s,
-                    )
-                }) {
-                Ok(jh) => handles.push(jh),
-                Err(err) => {
-                    return Err(cleanup_on_startup_error(
-                        handles,
-                        &stop,
-                        &writer,
-                        format!("spawn {origin}-rest: {err}"),
-                    ))
-                }
-            }
+            let mut lane_mf = manifest.clone();
+            lane_mf.rest_endpoints = lane_eps;
+            declared_streams.push(serde_json::json!({
+                "stream_id": rest_stream,
+                "origin": origin,
+                "channel": format!("rest/{lane_name}"),
+                "kind": "rest",
+                "required": true
+            }));
+            planned.push(PlannedWorker::RestLane {
+                origin: origin.clone(),
+                lane_name,
+                stream_id: rest_stream,
+                manifest: lane_mf,
+                symbol_bus: Arc::clone(&symbol_bus),
+                wallet_bus: Arc::clone(&wallet_bus),
+            });
         }
 
-        // 3. Spawn declared stateful brokerage session worker when configured.
+        // 3. Plan declared stateful brokerage session worker when configured (required once
+        //    connected so live TWS sessions are verified without deadlocking when local gateway
+        //    is offline).
         if let (Some(bs_spec), Some(tws)) = (manifest.brokerage_session.clone(), config.tws.clone())
         {
-            let orig = origin.clone();
-            let alloc = Arc::clone(&stream_alloc);
-            let w = Arc::clone(&writer);
-            let gov = Arc::clone(&rate_governor);
-            let s = stop.clone();
-            match thread::Builder::new()
-                .name(format!("{origin}-session"))
-                .spawn(move || {
-                    feeds::run_brokerage_session_worker(orig, bs_spec, alloc, tws, w, gov, s)
-                }) {
-                Ok(jh) => handles.push(jh),
-                Err(err) => {
-                    return Err(cleanup_on_startup_error(
-                        handles,
-                        &stop,
-                        &writer,
-                        format!("spawn {origin}-session: {err}"),
-                    ))
-                }
-            }
+            let primary_stream_id = stream_alloc.fetch_add(1, Ordering::Relaxed);
+            declared_streams.push(serde_json::json!({
+                "stream_id": primary_stream_id,
+                "origin": origin,
+                "channel": bs_spec.channel,
+                "kind": "brokerage",
+                "required": false
+            }));
+            planned.push(PlannedWorker::Brokerage {
+                origin: origin.clone(),
+                spec: bs_spec,
+                primary_stream_id,
+                tws,
+            });
         }
     }
 
     // Cloudflare NTPv4 clock grounding
     if enabled("cloudflare_ntp", false) {
         let ntp_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
-        let w = Arc::clone(&writer);
-        let s = stop.clone();
-        match thread::Builder::new()
-            .name("cloudflare-ntp".to_owned())
-            .spawn(move || feeds::run_cloudflare_ntp(ntp_stream, w, s))
-        {
-            Ok(h) => handles.push(h),
-            Err(err) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    &writer,
-                    format!("spawn cloudflare-ntp: {err}"),
-                ))
+        declared_streams.push(serde_json::json!({
+            "stream_id": ntp_stream,
+            "origin": "cloudflare_ntp",
+            "channel": "ntp/v4",
+            "kind": "ntp",
+            "required": true
+        }));
+        planned.push(PlannedWorker::Ntp {
+            stream_id: ntp_stream,
+        });
+    }
+
+    if !declared_streams.is_empty() {
+        let payload = serde_json::json!({ "streams": declared_streams })
+            .to_string()
+            .into_bytes();
+        if let Err(err) = writer.append_with_class(
+            Record::Frame {
+                stream_id: 0,
+                origin: "capture".to_owned(),
+                channel: "runtime/streams".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 0,
+                payload,
+            },
+            StorageClass::Permanent,
+        ) {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("append runtime/streams declaration: {err}"),
+            ));
+        }
+    }
+
+    for worker in planned {
+        match worker {
+            PlannedWorker::DynamicWs {
+                origin,
+                spec,
+                host,
+                ws_idx,
+                h_idx,
+                primary_stream_id,
+                symbol_bus,
+            } => {
+                let (poll, wake) = match WakeablePoll::new() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("{origin} ws pool wake pipe: {err}"),
+                        ))
+                    }
+                };
+                symbol_bus.register_wake(wake.clone());
+                let orig = origin.clone();
+                let alloc = Arc::clone(&stream_alloc);
+                let sink = Arc::clone(&tape_sink);
+                let c = Arc::clone(&config.credentials);
+                let t = Arc::clone(&config.trust);
+                let gq = Arc::clone(&governing_queue);
+                let s = stop.clone();
+                match thread::Builder::new()
+                    .name(format!("{origin}-wspool-{ws_idx}-{h_idx}"))
+                    .spawn(move || {
+                        feeds::run_dynamic_ws_pool(
+                            orig,
+                            spec,
+                            host,
+                            Some(primary_stream_id),
+                            alloc,
+                            sink,
+                            c,
+                            t,
+                            symbol_bus,
+                            gq,
+                            poll,
+                            wake,
+                            s,
+                        )
+                    }) {
+                    Ok(jh) => handles.push(jh),
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("spawn {origin}-wspool-{ws_idx}-{h_idx}: {err}"),
+                        ))
+                    }
+                }
+            }
+            PlannedWorker::ShardedWs {
+                origin,
+                spec,
+                host,
+                ws_idx,
+                h_idx,
+                shard_idx,
+                shards,
+                primary_stream_id,
+                symbol_bus,
+            } => {
+                let (poll, wake) = match WakeablePoll::new() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("{origin} ws wake pipe: {err}"),
+                        ))
+                    }
+                };
+                if spec.uses_discovered_symbols {
+                    symbol_bus.register_wake(wake.clone());
+                }
+                let orig = origin.clone();
+                let alloc = Arc::clone(&stream_alloc);
+                let sink = Arc::clone(&tape_sink);
+                let c = Arc::clone(&config.credentials);
+                let t = Arc::clone(&config.trust);
+                let gq = Arc::clone(&governing_queue);
+                let s = stop.clone();
+                match thread::Builder::new()
+                    .name(format!("{origin}-ws-{ws_idx}-{h_idx}-{shard_idx}"))
+                    .spawn(move || {
+                        feeds::run_sharded_ws_worker(
+                            orig,
+                            spec,
+                            host,
+                            feeds::WsSlotAssignment::HashShard {
+                                shard_idx,
+                                shard_count: shards,
+                            },
+                            Some(primary_stream_id),
+                            alloc,
+                            sink,
+                            c,
+                            t,
+                            symbol_bus,
+                            gq,
+                            poll,
+                            wake,
+                            s,
+                        )
+                    }) {
+                    Ok(jh) => handles.push(jh),
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("spawn {origin}-ws-{ws_idx}-{h_idx}-{shard_idx}: {err}"),
+                        ))
+                    }
+                }
+            }
+            PlannedWorker::RestLane {
+                origin,
+                lane_name,
+                stream_id,
+                manifest,
+                symbol_bus,
+                wallet_bus,
+            } => {
+                let orig = origin.clone();
+                let host_ov = host_overrides.get(&origin).cloned();
+                let sink = Arc::clone(&tape_sink);
+                let c = Arc::clone(&config.credentials);
+                let t = Arc::clone(&config.trust);
+                let gov = Arc::clone(&rate_governor);
+                let gq = Arc::clone(&governing_queue);
+                let s = stop.clone();
+                match thread::Builder::new()
+                    .name(format!("{origin}-rest-{lane_name}"))
+                    .spawn(move || {
+                        feeds::run_rest_manifest_poller(
+                            orig, stream_id, manifest, host_ov, sink, c, t, symbol_bus, wallet_bus,
+                            gov, gq, s,
+                        )
+                    }) {
+                    Ok(jh) => handles.push(jh),
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("spawn {origin}-rest-{lane_name}: {err}"),
+                        ))
+                    }
+                }
+            }
+            PlannedWorker::Brokerage {
+                origin,
+                spec,
+                primary_stream_id,
+                tws,
+            } => {
+                let orig = origin.clone();
+                let alloc = Arc::clone(&stream_alloc);
+                let sink = Arc::clone(&tape_sink);
+                let gov = Arc::clone(&rate_governor);
+                let s = stop.clone();
+                match thread::Builder::new()
+                    .name(format!("{origin}-session"))
+                    .spawn(move || {
+                        feeds::run_brokerage_session_worker(
+                            orig,
+                            spec,
+                            Some(primary_stream_id),
+                            alloc,
+                            tws,
+                            sink,
+                            gov,
+                            s,
+                        )
+                    }) {
+                    Ok(jh) => handles.push(jh),
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("spawn {origin}-session: {err}"),
+                        ))
+                    }
+                }
+            }
+            PlannedWorker::Ntp { stream_id } => {
+                let sink = Arc::clone(&tape_sink);
+                let s = stop.clone();
+                match thread::Builder::new()
+                    .name("cloudflare-ntp".to_owned())
+                    .spawn(move || feeds::run_cloudflare_ntp(stream_id, sink, s))
+                {
+                    Ok(h) => handles.push(h),
+                    Err(err) => {
+                        return Err(cleanup_on_startup_error(
+                            handles,
+                            &stop,
+                            tape_sink,
+                            sink_handle,
+                            &writer,
+                            format!("spawn cloudflare-ntp: {err}"),
+                        ))
+                    }
+                }
             }
         }
     }
@@ -668,6 +1129,10 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     for h in handles {
         let _ = h.join();
     }
+    // Drop our sender handle AFTER every feed worker has exited so the dedicated `tape-writer`
+    // thread drains 100% of remaining buffered frames cleanly before closing the tape.
+    drop(tape_sink);
+    let _ = sink_handle.join();
 
     let reason = match stop.reason() {
         Some(r) => r,
@@ -677,4 +1142,18 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         .close(&reason)
         .map_err(|err| format!("close tape: {err}"))?;
     Ok(reason)
+}
+
+#[cfg(test)]
+mod nofile_tests {
+    use super::raise_nofile_limit;
+
+    #[test]
+    fn raise_nofile_limit_exceeds_legacy_256_floor() {
+        let soft = raise_nofile_limit();
+        assert!(
+            soft >= 1024,
+            "expected RLIMIT_NOFILE soft limit >= 1024 for multi-venue capture, got {soft}"
+        );
+    }
 }

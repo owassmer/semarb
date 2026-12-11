@@ -9,8 +9,11 @@ use zstd::stream::raw::{Decoder as RawDecoder, InBuffer, Operation, OutBuffer};
 
 use crate::record::{decode_body, encode_envelope, Envelope, MAX_ENVELOPE_BYTES};
 
-/// Zstd compression level 3: >900 MB/s throughput, strong ratio on market JSON/protobuf streams.
-const ZSTD_LEVEL: i32 = 3;
+/// Zstd compression level 1 for permanent ledger segments (`xxHash64` checksummed, lossless).
+pub const ZSTD_LEVEL: i32 = 1;
+/// Zstd fast mode (`-1`) for high-rate rolling market-data segments (>600 MB/s single-core
+/// lossless throughput with `xxHash64` checksums, preventing hot-path compression backpressure).
+pub const ZSTD_LEVEL_ROLLING: i32 = -1;
 
 /// Flush the underlying file descriptor all the way to non-volatile storage (`F_FULLFSYNC` on
 /// macOS, `fsync` on Linux). Used exclusively on money-moving `OrderIntent`, `Word`, `OrderOutcome`,
@@ -36,8 +39,8 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn new_encoder(file: File) -> io::Result<zstd::stream::write::Encoder<'static, File>> {
-    let mut encoder = zstd::stream::write::Encoder::new(file, ZSTD_LEVEL)?;
+fn new_encoder(file: File, level: i32) -> io::Result<zstd::stream::write::Encoder<'static, File>> {
+    let mut encoder = zstd::stream::write::Encoder::new(file, level)?;
     encoder.include_checksum(true)?;
     Ok(encoder)
 }
@@ -65,20 +68,33 @@ fn frame_raw_body(body: &[u8]) -> io::Result<Vec<u8>> {
 /// next concatenated zstd frame on the same file.
 pub struct SegmentWriter {
     encoder: Option<zstd::stream::write::Encoder<'static, File>>,
+    level: i32,
     uncompressed_bytes: u64,
     dirty_unsealed: bool,
 }
 
 impl SegmentWriter {
     pub fn create(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)?;
-        sync_parent_dir(path)?;
-        let encoder = new_encoder(file)?;
+        Self::create_with_level(path, ZSTD_LEVEL)
+    }
+
+    pub fn create_with_level(path: &Path, level: i32) -> io::Result<Self> {
+        let file = OpenOptions::new().create_new(true).write(true).open(path)?;
+        if let Err(err) = sync_parent_dir(path) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        let encoder = match new_encoder(file, level) {
+            Ok(enc) => enc,
+            Err(err) => {
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
+        };
         Ok(Self {
             encoder: Some(encoder),
+            level,
             uncompressed_bytes: 0,
             dirty_unsealed: false,
         })
@@ -88,16 +104,14 @@ impl SegmentWriter {
     /// for append-only `retention.zst`). Creates the file if absent.
     pub fn open_append(path: &Path) -> io::Result<Self> {
         let existed = path.exists();
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         if !existed {
             sync_parent_dir(path)?;
         }
-        let encoder = new_encoder(file)?;
+        let encoder = new_encoder(file, ZSTD_LEVEL)?;
         Ok(Self {
             encoder: Some(encoder),
+            level: ZSTD_LEVEL,
             uncompressed_bytes: 0,
             dirty_unsealed: false,
         })
@@ -151,7 +165,7 @@ impl SegmentWriter {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
         let file = enc.finish()?;
         flush_process(&file)?;
-        self.encoder = Some(new_encoder(file)?);
+        self.encoder = Some(new_encoder(file, self.level)?);
         self.dirty_unsealed = false;
         Ok(())
     }
@@ -179,7 +193,7 @@ impl SegmentWriter {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
         let file = enc.finish()?;
         flush_drive(&file)?;
-        self.encoder = Some(new_encoder(file)?);
+        self.encoder = Some(new_encoder(file, self.level)?);
         self.dirty_unsealed = false;
         Ok(())
     }
@@ -417,10 +431,7 @@ where
 /// rewrite ONLY the valid decoded prefix into a sealed `xxHash64`-checksummed zstd segment via
 /// `<path>.repaired.tmp` -> `fsync` -> `rename` -> `sync_parent_dir` (or unlink if 0 valid
 /// records survived).
-pub fn recover_raw_segment_tail<T, F>(
-    path: &Path,
-    mut decode: F,
-) -> io::Result<SegmentRecovery<T>>
+pub fn recover_raw_segment_tail<T, F>(path: &Path, mut decode: F) -> io::Result<SegmentRecovery<T>>
 where
     F: FnMut(&[u8]) -> io::Result<T>,
 {

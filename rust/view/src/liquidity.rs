@@ -1,0 +1,1385 @@
+//! One source-bound execution inventory shared by the economic compiler and custody.
+//!
+//! An inverse-book law permits deriving an alternative native route from one canonical book
+//! observation. A later or earlier callback for the alias is retained as separate evidence; its
+//! quantity is not combined with the authoritative quantity. Without that cited law, distinct
+//! native books remain distinct resources even when their terminal payouts are complementary.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use exact::instant::UtcInstant;
+use exact::liquidity::{ResourceCapacity, RouteCapacity, RouteUse};
+use exact::name::Agreement;
+use exact::num::{Cmp, Mag, Q};
+use exact::schema::{ParamValue, Side};
+
+use crate::{
+    scoped_key, Book, DispatchOutcome, Key, LifecycleKind, Listing, ReserveKey, SharedResourceKey,
+    VenueTermRecord, VenueTermRule, View,
+};
+
+/// Collision-free native execution identity. The rational price and scoped name remain values,
+/// not hashes or formatted strings; the quantity belongs to the inventory and its observation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeRouteKey {
+    pub origin: String,
+    pub listing: Agreement,
+    pub side: Side,
+    pub price: Q,
+}
+
+impl Ord for NativeRouteKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.origin
+            .cmp(&other.origin)
+            .then_with(|| {
+                self.listing
+                    .id()
+                    .registry()
+                    .cmp(other.listing.id().registry())
+            })
+            .then_with(|| self.listing.id().code().cmp(other.listing.id().code()))
+            .then_with(|| matches!(self.side, Side::Buy).cmp(&matches!(other.side, Side::Buy)))
+            .then_with(|| rational_order(&self.price, &other.price))
+    }
+}
+
+impl PartialOrd for NativeRouteKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn rational_order(left: &Q, right: &Q) -> Ordering {
+    match left.compare(right) {
+        Cmp::Less => Ordering::Less,
+        Cmp::Equal => Ordering::Equal,
+        Cmp::Greater => Ordering::Greater,
+    }
+}
+
+fn flip(side: Side) -> Side {
+    match side {
+        Side::Buy => Side::Sell,
+        Side::Sell => Side::Buy,
+    }
+}
+
+fn resource_key(key: &NativeRouteKey) -> SharedResourceKey {
+    SharedResourceKey {
+        origin: key.origin.clone(),
+        canonical_listing: key.listing.clone(),
+        canonical_side: key.side,
+        canonical_price: key.price.clone(),
+    }
+}
+
+fn native_resource_key(key: &SharedResourceKey) -> NativeRouteKey {
+    NativeRouteKey {
+        origin: key.origin.clone(),
+        listing: key.canonical_listing.clone(),
+        side: key.canonical_side,
+        price: key.canonical_price.clone(),
+    }
+}
+
+/// Complete source context of the current canonical book. Numeric counters from different
+/// streams or epochs are never treated as comparable observations.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BookObservation {
+    pub origin: String,
+    pub listing: Agreement,
+    pub stream_id: u64,
+    pub epoch: u64,
+    pub cut: u64,
+    pub sequence: Option<u64>,
+}
+
+impl BookObservation {
+    pub fn of(book: &Book) -> Self {
+        Self {
+            origin: book.origin.clone(),
+            listing: book.listing.clone(),
+            stream_id: book.stream_id,
+            epoch: book.epoch,
+            cut: book.cut,
+            sequence: book.last_sequence,
+        }
+    }
+}
+
+impl Ord for BookObservation {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.origin
+            .cmp(&other.origin)
+            .then_with(|| {
+                self.listing
+                    .id()
+                    .registry()
+                    .cmp(other.listing.id().registry())
+            })
+            .then_with(|| self.listing.id().code().cmp(other.listing.id().code()))
+            .then_with(|| self.stream_id.cmp(&other.stream_id))
+            .then_with(|| self.epoch.cmp(&other.epoch))
+            .then_with(|| self.cut.cmp(&other.cut))
+            .then_with(|| self.sequence.cmp(&other.sequence))
+    }
+}
+
+impl PartialOrd for BookObservation {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The selected effective, scoped governing term and its recorded declaration lineage.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharedBookMirrorBinding {
+    pub canonical_listing: Agreement,
+    pub term: VenueTermRecord,
+    pub records: Vec<Mag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorResolutionError {
+    ConflictingRules { term_ids: Vec<String> },
+    MissingProvenance { term_id: String },
+    InvalidRule { term_id: String },
+    MissingRetainedSource { term_id: String, doc_key: String },
+    ConflictingSource { term_id: String, doc_key: String },
+    SupersededSource { term_id: String, doc_key: String },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResourceBinding {
+    pub id: u64,
+    pub key: SharedResourceKey,
+    pub observation: BookObservation,
+    pub records: Arc<[Mag]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RouteBinding {
+    pub id: u64,
+    pub key: NativeRouteKey,
+    pub resource_key: SharedResourceKey,
+    pub authoritative: BookObservation,
+    pub native_observation: Option<BookObservation>,
+    pub mirror: Option<Arc<SharedBookMirrorBinding>>,
+    pub records: Arc<[Mag]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum LiquidityObligationKind {
+    ListingMissing,
+    AuthoritativeBookMissing { canonical_listing: Agreement },
+    GoverningRule { error: MirrorResolutionError },
+    ResourceConflict { key: SharedResourceKey },
+    RouteConflict { key: NativeRouteKey },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiquidityObligation {
+    pub origin: String,
+    pub listing: Agreement,
+    pub kind: LiquidityObligationKind,
+    pub records: Vec<Mag>,
+}
+
+/// Immutable identity of the resource consumed by a recorded native order intent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordedRouteUse {
+    pub native: NativeRouteKey,
+    pub resource: SharedResourceKey,
+    pub observation: BookObservation,
+    pub quantity: Q,
+    pub mirror_term: Option<VenueTermRecord>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordedLiquidityReservation {
+    pub cut: u64,
+    pub uses: Vec<RecordedRouteUse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiquidityReservationConflict {
+    pub key: ReserveKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationBindingReason {
+    ConflictingRecord,
+    MissingRecord,
+    MissingNativeRoute,
+    ResourceChanged,
+    MirrorRuleChanged,
+    InvalidQuantity,
+    ObservationRegressed,
+    ClosureEvidenceMissing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationBindingError {
+    pub reservation: ReserveKey,
+    pub use_index: Option<usize>,
+    pub reason: ReservationBindingReason,
+}
+
+impl std::fmt::Display for ReservationBindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "liquidity reservation {:?}, use {:?}: {:?}",
+            self.reservation, self.use_index, self.reason
+        )
+    }
+}
+
+impl std::error::Error for ReservationBindingError {}
+
+/// Positive integer IDs are local indices of this complete inventory. Persistence uses the
+/// full bindings, so discovering another resource cannot change an outstanding order's identity.
+#[derive(Clone, Default)]
+pub struct LiquidityInventory {
+    pub resources: Vec<ResourceCapacity>,
+    pub routes: Vec<RouteCapacity>,
+    pub resource_bindings: Vec<ResourceBinding>,
+    pub route_bindings: Vec<RouteBinding>,
+    pub obligations: Vec<LiquidityObligation>,
+    eligible_books: BTreeMap<(String, Key), Agreement>,
+}
+
+#[derive(Clone)]
+struct PendingResource {
+    observation: BookObservation,
+    capacity: Q,
+    records: Arc<[Mag]>,
+}
+
+#[derive(Clone)]
+struct PendingRoute {
+    resource: NativeRouteKey,
+    capacity: Q,
+    observation: BookObservation,
+    native_observation: Option<BookObservation>,
+    mirror: Option<Arc<SharedBookMirrorBinding>>,
+    records: Arc<[Mag]>,
+}
+
+fn extend_records(target: &mut Vec<Mag>, additional: &[Mag]) {
+    target.extend_from_slice(additional);
+    target.sort_unstable_by(|a, b| match a.compare(b) {
+        Cmp::Less => Ordering::Less,
+        Cmp::Equal => Ordering::Equal,
+        Cmp::Greater => Ordering::Greater,
+    });
+    target.dedup_by(|a, b| matches!(a.compare(b), Cmp::Equal));
+}
+
+fn listing_records(listing: &Listing, book: &Book) -> Vec<Mag> {
+    let mut records = listing.records.clone();
+    extend_records(&mut records, &book.records);
+    records
+}
+
+/// Lifecycle is checked at query time as well as when frames are folded. A delayed snapshot
+/// after a halt cannot make the listing executable again without an observed activation/resume.
+fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> bool {
+    if view.is_in_maintenance(origin) || view.payout_fix(&listing.agreement).is_some() {
+        return true;
+    }
+    let mut targets = vec![scoped_key(listing.agreement.id())];
+    for param in &listing.params {
+        if let ParamValue::Agreement { agreement } = &param.value {
+            let key = scoped_key(agreement.id());
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
+    }
+    targets.iter().any(|key| {
+        view.lifecycle_signals()
+            .get(key)
+            .and_then(|history| {
+                history
+                    .iter()
+                    .filter(|event| {
+                        event.origin == origin
+                            && !matches!(event.kind, LifecycleKind::CorporateAction)
+                            && event.effective_at.as_ref().is_none_or(|effective| {
+                                !matches!(effective.ticks_ns().compare(at.ticks_ns()), Cmp::Greater)
+                            })
+                    })
+                    .max_by_key(|event| event.cut)
+            })
+            .is_some_and(|event| {
+                matches!(
+                    event.kind,
+                    LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
+                )
+            })
+    })
+}
+
+impl LiquidityInventory {
+    pub fn at(view: &View, at: &UtcInstant) -> Self {
+        let mut inventory = Self::default();
+        let listings: BTreeMap<Key, Listing> = view
+            .listings()
+            .into_iter()
+            .map(|listing| (scoped_key(listing.agreement.id()), listing))
+            .collect();
+        let mut origins: BTreeSet<String> = view
+            .books()
+            .keys()
+            .map(|(origin, _)| origin.clone())
+            .collect();
+        origins.extend(view.venue_terms().keys().map(|(origin, _)| origin.clone()));
+        let mut resources: BTreeMap<NativeRouteKey, PendingResource> = BTreeMap::new();
+        let mut routes: BTreeMap<NativeRouteKey, PendingRoute> = BTreeMap::new();
+        // A raw snapshot/delta ancestry belongs to its source observation, not to every
+        // displayed level. Share the complete immutable chain across all capacities/routes.
+        let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
+        let mut conflicting_resources = BTreeSet::new();
+        let mut conflicting_routes = BTreeSet::new();
+        for (origin, listing_key) in view.books().keys() {
+            if !listings.contains_key(listing_key) {
+                if let Some(book) = view.books().get(&(origin.clone(), listing_key.clone())) {
+                    inventory.obligations.push(LiquidityObligation {
+                        origin: origin.clone(),
+                        listing: book.listing.clone(),
+                        kind: LiquidityObligationKind::ListingMissing,
+                        records: book.records.clone(),
+                    });
+                }
+            }
+        }
+        for origin in origins {
+            if view.is_in_maintenance(&origin) {
+                continue;
+            }
+            for listing in listings.values() {
+                if retired(view, &origin, listing, at) {
+                    continue;
+                }
+                let mirror = match view.shared_book_mirror_binding(&origin, &listing.agreement, at)
+                {
+                    Ok(binding) => binding.map(Arc::new),
+                    Err(error) => {
+                        inventory.obligations.push(LiquidityObligation {
+                            origin: origin.clone(),
+                            listing: listing.agreement.clone(),
+                            kind: LiquidityObligationKind::GoverningRule { error },
+                            records: listing.records.clone(),
+                        });
+                        continue;
+                    }
+                };
+                let native_book = view.book(&origin, &listing.agreement);
+                let canonical_listing = match &mirror {
+                    Some(binding) => &binding.canonical_listing,
+                    None => &listing.agreement,
+                };
+                let Some(authority) = view.book(&origin, canonical_listing) else {
+                    if mirror.is_some() {
+                        inventory.obligations.push(LiquidityObligation {
+                            origin: origin.clone(),
+                            listing: listing.agreement.clone(),
+                            kind: LiquidityObligationKind::AuthoritativeBookMissing {
+                                canonical_listing: canonical_listing.clone(),
+                            },
+                            records: listing.records.clone(),
+                        });
+                    }
+                    continue;
+                };
+                let Some(canonical) = listings.get(&scoped_key(canonical_listing.id())) else {
+                    inventory.obligations.push(LiquidityObligation {
+                        origin: origin.clone(),
+                        listing: canonical_listing.clone(),
+                        kind: LiquidityObligationKind::ListingMissing,
+                        records: authority.records.clone(),
+                    });
+                    continue;
+                };
+                if retired(view, &origin, canonical, at) {
+                    continue;
+                }
+                inventory.eligible_books.insert(
+                    (origin.clone(), scoped_key(listing.agreement.id())),
+                    listing.agreement.clone(),
+                );
+                let observation = BookObservation::of(authority);
+                let authority_records = canonical_records
+                    .entry(observation.clone())
+                    .or_insert_with(|| Arc::from(listing_records(canonical, authority)))
+                    .clone();
+                let records: Arc<[Mag]> = if mirror.is_none() {
+                    authority_records.clone()
+                } else {
+                    let mut records = authority_records.as_ref().to_vec();
+                    extend_records(&mut records, &listing.records);
+                    if let Some(book) = native_book {
+                        extend_records(&mut records, &book.records);
+                    }
+                    if let Some(binding) = &mirror {
+                        extend_records(&mut records, &binding.records);
+                    }
+                    Arc::from(records)
+                };
+                for side in [Side::Buy, Side::Sell] {
+                    let levels = if matches!(side, Side::Buy) {
+                        &authority.asks
+                    } else {
+                        &authority.bids
+                    };
+                    for level in levels {
+                        let canonical_key = NativeRouteKey {
+                            origin: origin.clone(),
+                            listing: canonical_listing.clone(),
+                            side,
+                            price: level.price.clone(),
+                        };
+                        let (native_side, native_price) =
+                            match mirror.as_ref().map(|binding| &binding.term.rule) {
+                                Some(VenueTermRule::SharedBookMirror(rule)) => {
+                                    (flip(side), rule.full_payout.sub(&level.price))
+                                }
+                                _ => (side, level.price.clone()),
+                            };
+                        let key = NativeRouteKey {
+                            origin: origin.clone(),
+                            listing: listing.agreement.clone(),
+                            side: native_side,
+                            price: native_price,
+                        };
+                        if let Some(existing) = resources.get(&canonical_key) {
+                            if existing.observation != observation || existing.capacity != level.qty
+                            {
+                                conflicting_resources.insert(canonical_key.clone());
+                                inventory.obligations.push(LiquidityObligation {
+                                    origin: origin.clone(),
+                                    listing: listing.agreement.clone(),
+                                    kind: LiquidityObligationKind::ResourceConflict {
+                                        key: resource_key(&canonical_key),
+                                    },
+                                    records: records.as_ref().to_vec(),
+                                });
+                            }
+                        } else {
+                            resources.insert(
+                                canonical_key.clone(),
+                                PendingResource {
+                                    observation: observation.clone(),
+                                    capacity: level.qty.clone(),
+                                    records: authority_records.clone(),
+                                },
+                            );
+                        }
+                        let pending = PendingRoute {
+                            resource: canonical_key,
+                            capacity: level.qty.clone(),
+                            observation: observation.clone(),
+                            native_observation: native_book.map(BookObservation::of),
+                            mirror: mirror.clone(),
+                            records: records.clone(),
+                        };
+                        if let Some(existing) = routes.get(&key) {
+                            if existing.resource != pending.resource
+                                || existing.capacity != pending.capacity
+                                || existing.observation != pending.observation
+                            {
+                                conflicting_routes.insert(key.clone());
+                                inventory.obligations.push(LiquidityObligation {
+                                    origin: origin.clone(),
+                                    listing: listing.agreement.clone(),
+                                    kind: LiquidityObligationKind::RouteConflict {
+                                        key: key.clone(),
+                                    },
+                                    records: records.as_ref().to_vec(),
+                                });
+                            }
+                        } else {
+                            routes.insert(key, pending);
+                        }
+                    }
+                }
+            }
+        }
+        resources.retain(|key, _| !conflicting_resources.contains(key));
+        routes.retain(|key, route| {
+            !conflicting_routes.contains(key) && resources.contains_key(&route.resource)
+        });
+        let mut ids = BTreeMap::new();
+        let mut source_ids: BTreeMap<(String, Key, u64, u64), u64> = BTreeMap::new();
+        let mut observation_ids: BTreeMap<BookObservation, u64> = BTreeMap::new();
+        for (key, pending) in resources {
+            let id =
+                u64::try_from(inventory.resources.len()).expect("resource inventory fits u64") + 1;
+            let source_key = (
+                pending.observation.origin.clone(),
+                scoped_key(pending.observation.listing.id()),
+                pending.observation.stream_id,
+                pending.observation.epoch,
+            );
+            let next_source =
+                u64::try_from(source_ids.len()).expect("source inventory fits u64") + 1;
+            let source = *source_ids.entry(source_key).or_insert(next_source);
+            let observation = match observation_ids.get(&pending.observation) {
+                Some(id) => *id,
+                None => {
+                    let id = u64::try_from(observation_ids.len())
+                        .expect("observation inventory fits u64")
+                        + 1;
+                    observation_ids.insert(pending.observation.clone(), id);
+                    id
+                }
+            };
+            inventory.resources.push(ResourceCapacity {
+                id,
+                source,
+                observation,
+                capacity: pending.capacity,
+            });
+            inventory.resource_bindings.push(ResourceBinding {
+                id,
+                key: resource_key(&key),
+                observation: pending.observation,
+                records: pending.records,
+            });
+            ids.insert(key, id);
+        }
+        for (key, pending) in routes {
+            let id = u64::try_from(inventory.routes.len()).expect("route inventory fits u64") + 1;
+            let resource_id = ids[&pending.resource];
+            let resource =
+                &inventory.resources[usize::try_from(resource_id - 1).expect("resource index")];
+            inventory.routes.push(RouteCapacity {
+                id,
+                resource_id,
+                source: resource.source,
+                observation: resource.observation,
+                units: Q::one(),
+                capacity: pending.capacity,
+            });
+            inventory.route_bindings.push(RouteBinding {
+                id,
+                key,
+                resource_key: resource_key(&pending.resource),
+                authoritative: pending.observation,
+                native_observation: pending.native_observation,
+                mirror: pending.mirror,
+                records: pending.records,
+            });
+        }
+        inventory
+    }
+
+    pub fn route(&self, key: &NativeRouteKey) -> Option<&RouteBinding> {
+        match self
+            .route_bindings
+            .binary_search_by(|binding| binding.key.cmp(key))
+        {
+            Ok(index) => Some(&self.route_bindings[index]),
+            Err(_) => None,
+        }
+    }
+
+    pub fn route_capacity(&self, id: u64) -> Option<&RouteCapacity> {
+        let index = id.checked_sub(1)?;
+        let index = match usize::try_from(index) {
+            Ok(index) => index,
+            Err(_) => return None,
+        };
+        self.routes.get(index).filter(|route| route.id == id)
+    }
+
+    pub fn resource(&self, key: &SharedResourceKey) -> Option<&ResourceBinding> {
+        let native = native_resource_key(key);
+        match self
+            .resource_bindings
+            .binary_search_by(|binding| native_resource_key(&binding.key).cmp(&native))
+        {
+            Ok(index) => Some(&self.resource_bindings[index]),
+            Err(_) => None,
+        }
+    }
+
+    pub fn routes_for<'a>(
+        &'a self,
+        origin: &str,
+        listing: &Agreement,
+    ) -> std::slice::Iter<'a, RouteBinding> {
+        let compare = |binding: &RouteBinding| {
+            binding
+                .key
+                .origin
+                .as_str()
+                .cmp(origin)
+                .then_with(|| {
+                    binding
+                        .key
+                        .listing
+                        .id()
+                        .registry()
+                        .cmp(listing.id().registry())
+                })
+                .then_with(|| binding.key.listing.id().code().cmp(listing.id().code()))
+        };
+        let start = self
+            .route_bindings
+            .partition_point(|binding| compare(binding) == Ordering::Less);
+        let stop = start
+            + self.route_bindings[start..]
+                .partition_point(|binding| compare(binding) == Ordering::Equal);
+        self.route_bindings[start..stop].iter()
+    }
+
+    /// A live, source-bound book exists for this native listing, including an explicitly empty
+    /// book or a licensed mirror derived from one authoritative canonical observation.
+    pub fn has_native_book(&self, origin: &str, listing: &Agreement) -> bool {
+        self.eligible_books
+            .contains_key(&(origin.to_owned(), scoped_key(listing.id())))
+    }
+
+    pub fn eligible_listings(&self) -> impl Iterator<Item = (&str, &Agreement)> {
+        self.eligible_books
+            .iter()
+            .map(|((origin, _), listing)| (origin.as_str(), listing))
+    }
+}
+
+impl View {
+    pub fn liquidity_inventory(&self, at: &UtcInstant) -> LiquidityInventory {
+        LiquidityInventory::at(self, at)
+    }
+}
+
+/// Rebind every outstanding use to the current complete inventory. Integer IDs never persist
+/// across this boundary. A source-generation change preserves the full held quantity; it does
+/// not release it. A closed cash reserve is not by itself a liquidity-release certificate.
+pub fn reserved_uses(
+    view: &View,
+    inventory: &LiquidityInventory,
+) -> Result<Vec<RouteUse>, ReservationBindingError> {
+    if let Some(key) = view.liquidity_reservation_conflicts().iter().next() {
+        return Err(ReservationBindingError {
+            reservation: key.clone(),
+            use_index: None,
+            reason: ReservationBindingReason::ConflictingRecord,
+        });
+    }
+    for (key, reserve) in view.open_reserves() {
+        if reserve.original_debit.is_positive() && !view.liquidity_reservations().contains_key(key)
+        {
+            return Err(ReservationBindingError {
+                reservation: key.clone(),
+                use_index: None,
+                reason: ReservationBindingReason::MissingRecord,
+            });
+        }
+    }
+    let mut uses = Vec::new();
+    for (key, reservation) in view.liquidity_reservations() {
+        if !view.open_reserves().contains_key(key) {
+            let dispatches = match view.liquidity_dispatches().get(key) {
+                Some(dispatches) => dispatches.as_slice(),
+                None => &[],
+            };
+            let acted = dispatches.iter().any(|(_, outcome)| {
+                matches!(
+                    outcome,
+                    DispatchOutcome::Accepted | DispatchOutcome::WireUncertain
+                )
+            });
+            let refused = dispatches.iter().any(|(cut, outcome)| {
+                *cut >= reservation.cut
+                    && matches!(
+                        outcome,
+                        DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected
+                    )
+            });
+            if !acted && refused {
+                continue;
+            }
+            return Err(ReservationBindingError {
+                reservation: key.clone(),
+                use_index: None,
+                reason: ReservationBindingReason::ClosureEvidenceMissing,
+            });
+        }
+        for (index, usage) in reservation.uses.iter().enumerate() {
+            let fail = |reason| ReservationBindingError {
+                reservation: key.clone(),
+                use_index: Some(index),
+                reason,
+            };
+            if usage.quantity.is_negative() {
+                return Err(fail(ReservationBindingReason::InvalidQuantity));
+            }
+            let Some(route) = inventory.route(&usage.native) else {
+                return Err(fail(ReservationBindingReason::MissingNativeRoute));
+            };
+            if route.resource_key != usage.resource
+                || usage.native.origin != key.0
+                || usage.observation.origin != usage.resource.origin
+                || usage.observation.listing != usage.resource.canonical_listing
+            {
+                return Err(fail(ReservationBindingReason::ResourceChanged));
+            }
+            if route.mirror.as_ref().map(|mirror| &mirror.term) != usage.mirror_term.as_ref() {
+                return Err(fail(ReservationBindingReason::MirrorRuleChanged));
+            }
+            if route.authoritative.cut < usage.observation.cut {
+                return Err(fail(ReservationBindingReason::ObservationRegressed));
+            }
+            uses.push(RouteUse {
+                route_id: route.id,
+                quantity: usage.quantity.clone(),
+            });
+        }
+    }
+    Ok(uses)
+}
+
+/// Checked totals for the inventory actually named by reserved and proposed native uses.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InventoryAdmission {
+    pub resource_used: Vec<(u64, Q)>,
+    pub route_used: Vec<(u64, Q)>,
+}
+
+/// Project inventory with identically zero use before the general exact identity checker.
+/// Every reserved/proposed use, every matching native route (including conflicting duplicate
+/// IDs), and each whole authoritative resource capacity remains. Both custody and portfolio
+/// selection consume this operation; no detached caller capacity replaces the source inventory.
+pub fn check_inventory_uses(
+    resources: &[ResourceCapacity],
+    routes: &[RouteCapacity],
+    reserved: &[RouteUse],
+    proposed: &[RouteUse],
+) -> exact::certificate::Verdict<InventoryAdmission> {
+    use exact::certificate::Verdict;
+    let route_ids: BTreeSet<u64> = reserved
+        .iter()
+        .chain(proposed)
+        .map(|u| u.route_id)
+        .collect();
+    let routes: Vec<RouteCapacity> = routes
+        .iter()
+        .filter(|r| route_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    let resource_ids: BTreeSet<u64> = routes.iter().map(|r| r.resource_id).collect();
+    let resources: Vec<ResourceCapacity> = resources
+        .iter()
+        .filter(|r| resource_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    match exact::liquidity::check_shared_liquidity(&resources, &routes, reserved, proposed) {
+        Verdict::Established { checked } => Verdict::Established {
+            checked: InventoryAdmission {
+                resource_used: resources
+                    .iter()
+                    .zip(checked.resource_used)
+                    .map(|(r, q)| (r.id, q))
+                    .collect(),
+                route_used: routes
+                    .iter()
+                    .zip(checked.route_used)
+                    .map(|(r, q)| (r.id, q))
+                    .collect(),
+            },
+        },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        },
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Event, LevelOp, LevelUpdate, SharedBookMirrorRule, Stamp, TermCitation, TermCondition,
+        TermScope,
+    };
+    use exact::certificate::{Verdict, WitnessKind};
+    use exact::liquidity::check_shared_liquidity;
+    use exact::name::{Asset, Quantity, Scoped, Source};
+    use exact::schema::{BookExtent, BookLevel, Digest, Param};
+
+    fn q(value: &str) -> Q {
+        exact::decimal::read(value.as_bytes(), exact::decimal::Exponents::None)
+            .expect("exact fixture quantity")
+    }
+    fn agreement(code: &str) -> Agreement {
+        Agreement::of(Scoped::of(b"contract", code.as_bytes()))
+    }
+    fn stamp(cut: u64) -> Stamp {
+        Stamp {
+            wall_ns: 1_796_880_000_000_000_000 + cut,
+            monotonic_ns: cut,
+        }
+    }
+    fn declare(view: &mut View, code: &str, cut: u64) {
+        view.apply(
+            cut,
+            stamp(cut),
+            &Event::ListingDeclared {
+                listing: agreement(code),
+                constituting_source: Source::of(Scoped::of(b"publisher", b"contracts")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"exchange")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"exchange", b"FORECASTX")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"full_payout")),
+                        value: ParamValue::Scalar { value: Q::one() },
+                    },
+                ],
+                legs: vec![],
+            },
+        );
+    }
+    fn mirror() -> VenueTermRecord {
+        VenueTermRecord {
+            id: "inverse-pricing".to_owned(),
+            origin: "venue".to_owned(),
+            effective_from: None,
+            effective_until: None,
+            provenance: vec![TermCitation {
+                doc_key: "forecastex_rulebook_pdf".to_owned(),
+                sha256: Digest::from_lower_hex(
+                    b"0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+                )
+                .expect("source digest"),
+                file:
+                    "sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf"
+                        .to_owned(),
+                from: "(d) Inverse Pricing.".to_owned(),
+                through: "Market Participants Bid prices between $0.01 and $0.99.".to_owned(),
+            }],
+            why: "Source-declared inverse matching capacity".to_owned(),
+            scope: TermScope {
+                role: None,
+                when: vec![TermCondition {
+                    term: "exchange".to_owned(),
+                    values: vec!["FORECASTX".to_owned()],
+                }],
+            },
+            rule: VenueTermRule::SharedBookMirror(SharedBookMirrorRule {
+                canonical_suffix: "_YES".to_owned(),
+                mirror_suffix: "_NO".to_owned(),
+                full_payout: Q::one(),
+            }),
+        }
+    }
+    fn book(view: &mut View, code: &str, cut: u64, bid: (&str, &str), ask: (&str, &str)) {
+        view.apply(
+            cut,
+            stamp(cut),
+            &Event::BookSnapshot {
+                origin: "venue".to_owned(),
+                stream_id: 7,
+                listing: agreement(code),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: q(bid.0),
+                    qty: q(bid.1),
+                }],
+                asks: vec![BookLevel {
+                    price: q(ask.0),
+                    qty: q(ask.1),
+                }],
+                sequence: Some(cut),
+            },
+        );
+    }
+    fn retain_mirror_source(view: &mut View) {
+        let document = crate::source::RetainedSourceDocument::from_bytes(
+            Source::of(Scoped::of(b"governing-document", b"forecastex_rulebook_pdf")),
+            include_bytes!("../../../rows/evidence/sources/0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a.pdf").to_vec(),
+        );
+        assert!(document.version().digest == mirror().provenance[0].sha256);
+        view.apply(0, stamp(0), &document.into_event());
+    }
+
+    fn setup(with_mirror: bool) -> View {
+        let mut view = View::new();
+        retain_mirror_source(&mut view);
+        declare(&mut view, "X_YES", 1);
+        declare(&mut view, "X_NO", 2);
+        if with_mirror {
+            view.apply(3, stamp(3), &Event::VenueTermDeclared(mirror()));
+        }
+        book(&mut view, "X_YES", 10, ("0.6", "3"), ("0.7", "8"));
+        book(&mut view, "X_NO", 20, ("0.3", "99"), ("0.4", "99"));
+        view
+    }
+    fn inventory(view: &View) -> LiquidityInventory {
+        view.liquidity_inventory(&crate::terms::utc_from_wall_ns(stamp(100).wall_ns))
+    }
+    fn key(code: &str, side: Side, price: &str) -> NativeRouteKey {
+        NativeRouteKey {
+            origin: "venue".to_owned(),
+            listing: agreement(code),
+            side,
+            price: q(price),
+        }
+    }
+
+    #[test]
+    fn asynchronous_alias_uses_one_authoritative_asymmetric_book_and_keeps_native_buy() {
+        let view = setup(true);
+        let inventory = inventory(&view);
+        assert!(inventory.obligations.is_empty());
+        assert_eq!(inventory.resources.len(), 2);
+        assert_eq!(inventory.routes.len(), 4);
+        let buy_no = inventory
+            .route(&key("X_NO", Side::Buy, "0.4"))
+            .expect("native BUY NO alternative");
+        let sell_yes = inventory
+            .route(&key("X_YES", Side::Sell, "0.6"))
+            .expect("native SELL YES alternative");
+        assert!(buy_no.resource_key == sell_yes.resource_key);
+        assert_eq!(buy_no.authoritative.cut, 10);
+        assert_eq!(
+            buy_no
+                .native_observation
+                .as_ref()
+                .expect("alias callback")
+                .cut,
+            20
+        );
+        assert!(inventory.route_capacity(buy_no.id).expect("route").capacity == q("3"));
+        assert!(
+            view.book("venue", &agreement("X_NO"))
+                .expect("native history remains")
+                .asks[0]
+                .qty
+                == q("99")
+        );
+        assert!(matches!(
+            check_shared_liquidity(
+                &inventory.resources,
+                &inventory.routes,
+                &[RouteUse {
+                    route_id: sell_yes.id,
+                    quantity: q("2")
+                }],
+                &[RouteUse {
+                    route_id: buy_no.id,
+                    quantity: q("2")
+                }]
+            ),
+            Verdict::Refuted {
+                kind: WitnessKind::LiquidityResourceCapacity,
+                ..
+            }
+        ));
+        let buy_yes = inventory
+            .route(&key("X_YES", Side::Buy, "0.7"))
+            .expect("opposite native side");
+        assert!(matches!(
+            check_shared_liquidity(
+                &inventory.resources,
+                &inventory.routes,
+                &[],
+                &[
+                    RouteUse {
+                        route_id: buy_no.id,
+                        quantity: q("3")
+                    },
+                    RouteUse {
+                        route_id: buy_yes.id,
+                        quantity: q("8")
+                    }
+                ]
+            ),
+            Verdict::Established { .. }
+        ));
+    }
+
+    #[test]
+    fn derived_native_buy_does_not_require_alias_callback_and_payoffs_do_not_merge_books() {
+        let mut view = View::new();
+        retain_mirror_source(&mut view);
+        declare(&mut view, "X_YES", 1);
+        declare(&mut view, "X_NO", 2);
+        view.apply(3, stamp(3), &Event::VenueTermDeclared(mirror()));
+        book(&mut view, "X_YES", 10, ("0.6", "3"), ("0.7", "8"));
+        let derived = inventory(&view);
+        let buy = derived
+            .route(&key("X_NO", Side::Buy, "0.4"))
+            .expect("derived BUY NO");
+        assert!(buy.native_observation.is_none());
+        assert!(buy.mirror.is_some());
+        let independent = inventory(&setup(false));
+        assert_eq!(independent.resources.len(), 4);
+        assert!(
+            independent
+                .route(&key("X_NO", Side::Buy, "0.4"))
+                .expect("independent no")
+                .resource_key
+                != independent
+                    .route(&key("X_YES", Side::Sell, "0.6"))
+                    .expect("independent yes")
+                    .resource_key
+        );
+    }
+
+    #[test]
+    fn uncited_and_competing_mirror_laws_are_obligations_not_independent_alias_capacity() {
+        let mut view = setup(false);
+        let mut uncited = mirror();
+        uncited.provenance.clear();
+        view.apply(21, stamp(21), &Event::VenueTermDeclared(uncited));
+        let invalid = inventory(&view);
+        assert!(invalid
+            .routes_for("venue", &agreement("X_NO"))
+            .next()
+            .is_none());
+        assert!(invalid.obligations.iter().any(|obligation| matches!(
+            &obligation.kind,
+            LiquidityObligationKind::GoverningRule {
+                error: MirrorResolutionError::MissingProvenance { .. }
+            }
+        )));
+        let mut view = setup(true);
+        let mut competing = mirror();
+        competing.id = "competing-inverse".to_owned();
+        view.apply(21, stamp(21), &Event::VenueTermDeclared(competing));
+        let conflict = inventory(&view);
+        assert!(conflict
+            .routes_for("venue", &agreement("X_NO"))
+            .next()
+            .is_none());
+        assert!(conflict.obligations.iter().any(|obligation| matches!(
+            &obligation.kind,
+            LiquidityObligationKind::GoverningRule {
+                error: MirrorResolutionError::ConflictingRules { .. }
+            }
+        )));
+    }
+
+    #[test]
+    fn query_boundary_retires_late_snapshots_and_canonical_retirement_retires_aliases() {
+        let mut view = setup(true);
+        view.apply(
+            21,
+            stamp(21),
+            &Event::LifecycleSignal {
+                origin: "venue".to_owned(),
+                target: agreement("X_NO"),
+                kind: LifecycleKind::Halted,
+                detail: "halt".to_owned(),
+                effective_at: None,
+            },
+        );
+        book(&mut view, "X_NO", 22, ("0.3", "99"), ("0.4", "99"));
+        assert!(view.book("venue", &agreement("X_NO")).is_some());
+        assert!(inventory(&view)
+            .routes_for("venue", &agreement("X_NO"))
+            .next()
+            .is_none());
+        view.apply(
+            23,
+            stamp(23),
+            &Event::LifecycleSignal {
+                origin: "venue".to_owned(),
+                target: agreement("X_YES"),
+                kind: LifecycleKind::Closed,
+                detail: "closed".to_owned(),
+                effective_at: None,
+            },
+        );
+        book(&mut view, "X_YES", 24, ("0.6", "3"), ("0.7", "8"));
+        assert!(inventory(&view).routes.is_empty());
+    }
+
+    #[test]
+    fn full_book_lineage_keeps_every_delta_and_a_real_snapshot_replaces_the_base() {
+        let mut view = setup(true);
+        for cut in [21, 22] {
+            view.apply(
+                cut,
+                stamp(cut),
+                &Event::BookUpdates {
+                    origin: "venue".to_owned(),
+                    stream_id: 7,
+                    listing: agreement("X_YES"),
+                    updates: vec![LevelUpdate {
+                        side: Side::Buy,
+                        price: q("0.6"),
+                        qty: q("4"),
+                        op: LevelOp::SetLevel,
+                    }],
+                    sequence: Some(cut),
+                },
+            );
+        }
+        assert!(
+            view.book("venue", &agreement("X_YES"))
+                .expect("book")
+                .records
+                == vec![Mag::from_u64(10), Mag::from_u64(21), Mag::from_u64(22)]
+        );
+        let before = inventory(&view);
+        assert!(Arc::ptr_eq(
+            &before.resource_bindings[0].records,
+            &before.resource_bindings[1].records
+        ));
+        let native = before
+            .route(&key("X_YES", Side::Sell, "0.6"))
+            .expect("canonical route");
+        assert!(Arc::ptr_eq(
+            &native.records,
+            &before.resource_bindings[0].records
+        ));
+        let mirror = before.route(&key("X_NO", Side::Buy, "0.4")).expect("alias");
+        let other_alias = before
+            .route(&key("X_NO", Side::Sell, "0.3"))
+            .expect("other alias side");
+        assert!(Arc::ptr_eq(&mirror.records, &other_alias.records));
+        assert!(Arc::ptr_eq(
+            mirror.mirror.as_ref().expect("rule"),
+            other_alias.mirror.as_ref().expect("rule")
+        ));
+        assert!(mirror.records.contains(&Mag::from_u64(3)));
+        assert!(mirror.records.contains(&Mag::from_u64(10)));
+        assert!(mirror.records.contains(&Mag::from_u64(21)));
+        book(&mut view, "X_YES", 23, ("0.6", "5"), ("0.7", "8"));
+        assert!(
+            view.book("venue", &agreement("X_YES"))
+                .expect("new base")
+                .records
+                == vec![Mag::from_u64(23)]
+        );
+    }
+
+    fn reserve(view: &mut View, inventory: &LiquidityInventory) -> ReserveKey {
+        let native = key("X_NO", Side::Buy, "0.4");
+        let route = inventory.route(&native).expect("route");
+        let key = ("venue".to_owned(), "account".to_owned(), "order".to_owned());
+        view.apply(
+            30,
+            stamp(30),
+            &Event::OrderSubmitted {
+                client_order_id: key.2.clone(),
+                origin: key.0.clone(),
+                account: key.1.clone(),
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                worst_debit: q("1"),
+                worst_loss: q("1"),
+            },
+        );
+        view.record_liquidity_reservation(
+            key.clone(),
+            RecordedLiquidityReservation {
+                cut: 30,
+                uses: vec![RecordedRouteUse {
+                    native,
+                    resource: route.resource_key.clone(),
+                    observation: route.authoritative.clone(),
+                    quantity: q("2"),
+                    mirror_term: route.mirror.as_ref().map(|m| m.term.clone()),
+                }],
+            },
+        )
+        .expect("record immutable use");
+        key
+    }
+
+    #[test]
+    fn reservations_survive_reindexing_and_generation_changes_and_only_safe_refusals_release() {
+        let mut view = setup(true);
+        let before = inventory(&view);
+        let key = reserve(&mut view, &before);
+        declare(&mut view, "A", 31);
+        book(&mut view, "A", 32, ("0.1", "10"), ("0.2", "10"));
+        book(&mut view, "X_YES", 33, ("0.6", "3"), ("0.7", "8"));
+        let after = inventory(&view);
+        let uses = reserved_uses(&view, &after).expect("rebound full native identity");
+        assert_eq!(uses.len(), 1);
+        assert!(uses[0].quantity == q("2"));
+        assert_ne!(
+            uses[0].route_id,
+            before.route(&key_for_reserve()).expect("original").id
+        );
+        view.apply(
+            34,
+            stamp(34),
+            &Event::OrderDispatched {
+                client_order_id: key.2,
+                origin: key.0,
+                account: key.1,
+                outcome: DispatchOutcome::PreSendRefused,
+            },
+        );
+        assert!(reserved_uses(&view, &after).expect("not sent").is_empty());
+    }
+
+    fn key_for_reserve() -> NativeRouteKey {
+        key("X_NO", Side::Buy, "0.4")
+    }
+
+    #[test]
+    fn reservation_conflicts_and_missing_records_do_not_disappear_after_new_market_data() {
+        let mut view = setup(true);
+        let inventory = inventory(&view);
+        let key = reserve(&mut view, &inventory);
+        let mut conflicting = view.liquidity_reservations()[&key].clone();
+        conflicting.uses[0].quantity = q("1");
+        assert!(view
+            .record_liquidity_reservation(key.clone(), conflicting)
+            .is_err());
+        assert!(matches!(
+            reserved_uses(&view, &inventory),
+            Err(ReservationBindingError {
+                reason: ReservationBindingReason::ConflictingRecord,
+                ..
+            })
+        ));
+        let mut missing = setup(true);
+        missing.apply(
+            30,
+            stamp(30),
+            &Event::OrderSubmitted {
+                client_order_id: "unrecorded".to_owned(),
+                origin: "venue".to_owned(),
+                account: "account".to_owned(),
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                worst_debit: q("1"),
+                worst_loss: q("1"),
+            },
+        );
+        assert!(matches!(
+            reserved_uses(&missing, &inventory),
+            Err(ReservationBindingError {
+                reason: ReservationBindingReason::MissingRecord,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn zero_cash_reserve_disappearance_does_not_release_accepted_liquidity() {
+        let mut view = setup(true);
+        let inventory = inventory(&view);
+        let native = key_for_reserve();
+        let route = inventory.route(&native).expect("route");
+        let key = (
+            "venue".to_owned(),
+            "account".to_owned(),
+            "zero-cash-order".to_owned(),
+        );
+        view.apply(
+            30,
+            stamp(30),
+            &Event::OrderSubmitted {
+                client_order_id: key.2.clone(),
+                origin: key.0.clone(),
+                account: key.1.clone(),
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                worst_debit: Q::zero(),
+                worst_loss: Q::zero(),
+            },
+        );
+        view.record_liquidity_reservation(
+            key.clone(),
+            RecordedLiquidityReservation {
+                cut: 30,
+                uses: vec![RecordedRouteUse {
+                    native,
+                    resource: route.resource_key.clone(),
+                    observation: route.authoritative.clone(),
+                    quantity: q("2"),
+                    mirror_term: route.mirror.as_ref().map(|m| m.term.clone()),
+                }],
+            },
+        )
+        .expect("source-bound order");
+        view.apply(
+            31,
+            stamp(31),
+            &Event::OrderDispatched {
+                client_order_id: key.2.clone(),
+                origin: key.0.clone(),
+                account: key.1.clone(),
+                outcome: DispatchOutcome::Accepted,
+            },
+        );
+        assert!(!view.open_reserves().contains_key(&key));
+        assert!(matches!(
+            reserved_uses(&view, &inventory),
+            Err(ReservationBindingError {
+                reason: ReservationBindingReason::ClosureEvidenceMissing,
+                ..
+            })
+        ));
+        // A late refusal cannot erase an earlier accepted order's source obligation.
+        view.apply(
+            32,
+            stamp(32),
+            &Event::OrderDispatched {
+                client_order_id: key.2,
+                origin: key.0,
+                account: key.1,
+                outcome: DispatchOutcome::PreSendRefused,
+            },
+        );
+        assert!(matches!(
+            reserved_uses(&view, &inventory),
+            Err(ReservationBindingError {
+                reason: ReservationBindingReason::ClosureEvidenceMissing,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn active_empty_book_is_distinct_from_missing_or_retired_book() {
+        let mut view = setup(true);
+        view.apply(
+            21,
+            stamp(21),
+            &Event::BookSnapshot {
+                origin: "venue".to_owned(),
+                stream_id: 7,
+                listing: agreement("X_YES"),
+                extent: BookExtent::Full,
+                bids: vec![],
+                asks: vec![],
+                sequence: Some(21),
+            },
+        );
+        let empty = inventory(&view);
+        assert!(empty.routes.is_empty());
+        assert!(empty.has_native_book("venue", &agreement("X_YES")));
+        assert!(empty.has_native_book("venue", &agreement("X_NO")));
+        assert!(!empty.has_native_book("venue", &agreement("undeclared")));
+        view.apply(
+            22,
+            stamp(22),
+            &Event::Maintenance {
+                origin: "venue".to_owned(),
+                active: true,
+            },
+        );
+        assert!(!inventory(&view).has_native_book("venue", &agreement("X_YES")));
+    }
+}

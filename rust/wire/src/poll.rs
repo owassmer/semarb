@@ -4,7 +4,7 @@
 //! to send on its stream, or an orderly stop wakes it in microseconds with zero timeout polling.
 
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,58 @@ impl WakeablePoll {
                         woken,
                         wake_closed,
                     });
+                }
+                Err(err) if err == rustix::io::Errno::INTR => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+    }
+
+    /// Multiplexed `poll(2)` waiting simultaneously on an arbitrary slice of socket file
+    /// descriptors plus this single shared wake pipe (`N` sockets + `1` wake pipe on `1` thread).
+    ///
+    /// Returns `(ready_indices, woken)` where `ready_indices` lists every index in `sockets` that
+    /// reported `IN`, `HUP`, `ERR`, or `NVAL`.
+    pub fn wait_many(
+        &self,
+        sockets: &[BorrowedFd<'_>],
+        timeout: Duration,
+    ) -> io::Result<(Vec<usize>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = match deadline.checked_duration_since(Instant::now()) {
+                Some(d) => d,
+                None => Duration::ZERO,
+            };
+            let ts = Timespec {
+                tv_sec: i64::try_from(rem.as_secs()).expect("timeout seconds fit i64"),
+                tv_nsec: i64::from(rem.subsec_nanos()),
+            };
+            let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(sockets.len() + 1);
+            for fd in sockets {
+                fds.push(PollFd::new(fd, PollFlags::IN));
+            }
+            fds.push(PollFd::new(&self.read_end, PollFlags::IN));
+            match poll(&mut fds, Some(&ts)) {
+                Ok(_) => {
+                    let wake_rev = fds[sockets.len()].revents();
+                    let woken =
+                        wake_rev.contains(PollFlags::IN) || wake_rev.contains(PollFlags::HUP);
+                    if wake_rev.contains(PollFlags::IN) {
+                        self.drain_wake();
+                    }
+                    let mut ready = Vec::new();
+                    for (idx, pfd) in fds[..sockets.len()].iter().enumerate() {
+                        let rev = pfd.revents();
+                        if rev.contains(PollFlags::IN)
+                            || rev.contains(PollFlags::HUP)
+                            || rev.contains(PollFlags::ERR)
+                            || rev.contains(PollFlags::NVAL)
+                        {
+                            ready.push(idx);
+                        }
+                    }
+                    return Ok((ready, woken));
                 }
                 Err(err) if err == rustix::io::Errno::INTR => continue,
                 Err(err) => return Err(io::Error::from(err)),

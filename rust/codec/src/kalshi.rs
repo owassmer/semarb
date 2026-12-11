@@ -36,13 +36,17 @@ fn source(code: &str) -> Source {
     Source::of(Scoped::of(b"kalshi source", code.as_bytes()))
 }
 
-/// Decode one Kalshi REST or WebSocket JSON payload by exact channel name.
+/// Decode one Kalshi REST or WebSocket (JSON or Predictions SBE v1 binary) payload by exact
+/// channel name.
 pub fn decode(
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
+    if channel == "ws/v2" && !payload.is_empty() && payload[0] != b'{' {
+        return crate::kalshi_sbe::decode_sbe(channel, account, stream_id, payload);
+    }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match channel {
@@ -53,7 +57,7 @@ pub fn decode(
         "rest/withdrawals" => decode_withdrawals(channel, account, &val),
         "rest/credit_history" => decode_credit_history(channel, account, &val),
         "rest/orders" | "rest/order" | "rest/historical_orders" | "rest/orders/batched" => {
-            decode_orders(channel, account, &val)
+            decode_orders(channel, account, &val, payload)
         }
         "rest/positions" | "rest/historical_positions" => decode_positions(channel, account, &val),
         "rest/historical_cutoff" => decode_historical_cutoff(channel, &val),
@@ -258,10 +262,106 @@ fn decode_credit_history(
     Ok(events)
 }
 
-fn resolve_kalshi_side(
+/// A private message's native subaccount is shared by cash, fills, orders and positions.
+pub(crate) fn subaccount_identity(
     channel: &str,
-    obj: &Value,
-) -> Result<(Side, &'static str), DecodeError> {
+    account: &str,
+    subaccount: Option<i64>,
+) -> Result<String, DecodeError> {
+    match subaccount {
+        Some(n) if n < 0 => Err(DecodeError::new(ORIGIN, channel, "negative subaccount")),
+        Some(n) if n > 0 => Ok(format!("{account}:sub:{n}")),
+        Some(_) | None => Ok(account.to_owned()),
+    }
+}
+
+fn json_subaccount(channel: &str, account: &str, value: &Value) -> Result<String, DecodeError> {
+    let number = value
+        .get("subaccount")
+        .or_else(|| value.get("subaccount_number"));
+    let parsed = match number {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid subaccount number"))?,
+        ),
+    };
+    subaccount_identity(channel, account, parsed)
+}
+
+/// Canonical fill direction is native YES exposure. The same occurrence identity deduplicates
+/// REST and private JSON/SBE delivery; price and fee accounting remain separate cash postings.
+pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
+    let mut positions = Vec::new();
+    for event in events.iter() {
+        let Event::Fill {
+            origin,
+            account,
+            listing,
+            trade_id,
+            order_id,
+            qty,
+            side,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let direction = match side {
+            Side::Buy => Q::one(),
+            Side::Sell => Q::one().neg(),
+        };
+        let posting_id = format!("position:{trade_id}");
+        let effective_at = events.iter().find_map(|event| {
+            let Event::CashPosting {
+                posting_id,
+                effective_at,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            if posting_id == &format!("fill_p:{trade_id}") {
+                effective_at.clone()
+            } else {
+                None
+            }
+        });
+        positions.push(Event::PositionEvidence {
+            origin: origin.clone(),
+            account: account.clone(),
+            fact: view::PositionFact::Posting {
+                listing: listing.clone(),
+                posting_id: posting_id.clone(),
+                quantity: qty.mul(&direction),
+            },
+        });
+        positions.push(Event::PositionEvidence {
+            origin: origin.clone(),
+            account: account.clone(),
+            fact: view::PositionFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[
+                        origin, account, "fill", trade_id,
+                    ]),
+                    record_id: trade_id.clone(),
+                    posting_id,
+                    kind: "execution_position".to_owned(),
+                    listing: listing.clone(),
+                    inputs: vec![
+                        ("quantity".to_owned(), qty.clone()),
+                        ("position_direction".to_owned(), direction),
+                    ],
+                    effective_at,
+                    order_id: Some(order_id.clone()),
+                },
+            },
+        });
+    }
+    events.extend(positions);
+}
+
+fn resolve_kalshi_side(channel: &str, obj: &Value) -> Result<(Side, &'static str), DecodeError> {
     if let Some(outcome) = obj.get("outcome_side").and_then(Value::as_str) {
         return match outcome {
             "yes" => Ok((Side::Buy, "yes_price_dollars")),
@@ -299,6 +399,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         return Err(DecodeError::new(ORIGIN, channel, "missing fills array"));
     };
     for f in fills {
+        let account = json_subaccount(channel, account, f)?;
         let fill_id = f
             .get("fill_id")
             .and_then(Value::as_str)
@@ -327,13 +428,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         let price = parse_q_value(ORIGIN, channel, px_field, px_val)?;
         let fee = match f.get("fee_cost") {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "fee_cost", v)?,
-            _ => {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    "fill missing fee_cost",
-                ))
-            }
+            _ => return Err(DecodeError::new(ORIGIN, channel, "fill missing fee_cost")),
         };
         // Prefer microsecond-precision `created_time` RFC 3339 over whole-second `ts`.
         let effective_at = f
@@ -380,10 +475,18 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
     Ok(events)
 }
 
-fn decode_settlements(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_settlements(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     let Some(settlements) = val.get("settlements").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing settlements array"));
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing settlements array",
+        ));
     };
     for s in settlements {
         let ticker = s
@@ -468,7 +571,12 @@ fn decode_settlements(channel: &str, account: &str, val: &Value) -> Result<Vec<E
     Ok(events)
 }
 
-fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_orders(
+    channel: &str,
+    account: &str,
+    val: &Value,
+    raw_payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     // Live Kalshi V2 `CreateOrderV2Response`: `{order_id, client_order_id?, fill_count, remaining_count, average_fill_price?, ts_ms}`
     if val.get("order_id").and_then(Value::as_str).is_some()
         && val.get("fill_count").is_some()
@@ -531,9 +639,17 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
 
     // Live Kalshi V2 `CancelOrderV2Response`: `{order_id, reduced_by, client_order_id?, ts_ms}`
     if val.get("order_id").and_then(Value::as_str).is_some() && val.get("reduced_by").is_some() {
+        if val.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                "cancel response carries an error",
+            ));
+        }
         let order_id = val
             .get("order_id")
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "v2 cancel ack missing order_id"))?;
         let client_order_id = match val.get("client_order_id").and_then(Value::as_str) {
             Some(s) => s.to_owned(),
@@ -545,20 +661,49 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
             "reduced_by",
             val.get("reduced_by").expect("checked is_some"),
         )?;
-        return Ok(vec![Event::OrderState {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            listing: listing(""),
-            order_id: order_id.to_owned(),
-            client_order_id,
-            side: Side::Buy,
-            limit: Q::zero(),
-            qty: reduced_by,
-            filled: None,
-            terminal: true,
-            status: "canceled".to_owned(),
-        }]);
+        if reduced_by.is_negative() {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                "negative canceled quantity",
+            ));
+        }
+        let ts_ms = val
+            .get("ts_ms")
+            .and_then(Value::as_i64)
+            .filter(|time| *time >= 0)
+            .ok_or_else(|| {
+                DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "cancel response missing matching-engine ts_ms",
+                )
+            })?;
+        let digest =
+            String::from_utf8(view::source::sha256_digest(raw_payload).lower_hex()).expect("hex");
+        let document = view::RetainedSourceDocument::from_bytes(
+            Source::of(Scoped::of(
+                b"order-cancellation",
+                format!("{ORIGIN}/{account}/{channel}/{order_id}/{ts_ms}/{digest}").as_bytes(),
+            )),
+            raw_payload.to_vec(),
+        );
+        let source = document.version().clone();
+        return Ok(vec![
+            document.into_event(),
+            Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                fact: view::AccountFact::OrderCancellation {
+                    order_id: order_id.to_owned(),
+                    client_order_id,
+                    canceled_quantity: reduced_by,
+                    effective_at: unix_millis_instant(ORIGIN, ts_ms),
+                    source,
+                },
+            },
+        ]);
     }
 
     let mut list: Vec<&Value> = Vec::new();
@@ -601,10 +746,7 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
                 ))
             }
         };
-        let qty = match o
-            .get("initial_count_fp")
-            .or_else(|| o.get("initial_count"))
-        {
+        let qty = match o.get("initial_count_fp").or_else(|| o.get("initial_count")) {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "initial_count", v)?,
             _ => {
                 return Err(DecodeError::new(
@@ -659,7 +801,10 @@ fn push_event_terms(channel: &str, events: &mut Vec<Event>, ev: &Value) -> Resul
             params.push(term_param(
                 b"series",
                 ParamValue::Agreement {
-                    agreement: Agreement::of(Scoped::of(b"kalshi series", series_ticker.as_bytes())),
+                    agreement: Agreement::of(Scoped::of(
+                        b"kalshi series",
+                        series_ticker.as_bytes(),
+                    )),
                 },
             ));
         }
@@ -692,7 +837,10 @@ fn push_event_terms(channel: &str, events: &mut Vec<Event>, ev: &Value) -> Resul
     }
     if let Some(fm) = ev.get("fee_multiplier_override").filter(|v| !v.is_null()) {
         let q = parse_q_value(ORIGIN, channel, "fee_multiplier_override", fm)?;
-        params.push(term_param(b"fee_multiplier", ParamValue::Scalar { value: q }));
+        params.push(term_param(
+            b"fee_multiplier",
+            ParamValue::Scalar { value: q },
+        ));
     }
     events.push(Event::AgreementTerms {
         agreement: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
@@ -779,6 +927,13 @@ fn push_market(
                 ParamValue::Scalar { value: q.clone() },
             ));
             params.push(term_param(b"full_payout", ParamValue::Scalar { value: q }));
+            // The publisher's FixedPointDollars schema explicitly means US dollars. Retain
+            // that unit when its native notional field is present, rather than inferring a
+            // denomination from an unrelated balance-precision rule downstream.
+            params.push(term_param(
+                b"quote_currency",
+                ParamValue::Asset { asset: usd_asset() },
+            ));
         }
     }
     if let Some(ranges) = m.get("price_ranges").and_then(Value::as_array) {
@@ -795,7 +950,10 @@ fn push_market(
             }
         }
         if let Some(tick) = min_step {
-            params.push(term_param(b"price_tick", ParamValue::Scalar { value: tick }));
+            params.push(term_param(
+                b"price_tick",
+                ParamValue::Scalar { value: tick },
+            ));
         }
     }
     match m.get("fractional_trading_enabled").and_then(Value::as_bool) {
@@ -821,7 +979,10 @@ fn push_market(
     }
     if let Some(close_time) = m.get("close_time").and_then(Value::as_str) {
         if let Some(inst) = parse_rfc3339("kalshi", close_time) {
-            params.push(term_param(b"close time", ParamValue::Instant { value: inst }));
+            params.push(term_param(
+                b"close time",
+                ParamValue::Instant { value: inst },
+            ));
         }
     }
     if let Some(rules_p) = m.get("rules_primary").and_then(Value::as_str) {
@@ -964,7 +1125,10 @@ fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), 
     }
     if let Some(fm) = s.get("fee_multiplier").filter(|v| !v.is_null()) {
         let q = parse_q_value(ORIGIN, channel, "fee_multiplier", fm)?;
-        params.push(term_param(b"fee_multiplier", ParamValue::Scalar { value: q }));
+        params.push(term_param(
+            b"fee_multiplier",
+            ParamValue::Scalar { value: q },
+        ));
     }
     events.push(Event::AgreementTerms {
         agreement: Agreement::of(Scoped::of(b"kalshi series", ticker.as_bytes())),
@@ -1106,7 +1270,10 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             let mut params = Vec::new();
             if let Some(v) = ep.get("event_exposure_dollars").filter(|v| !v.is_null()) {
                 let q = parse_q_value(ORIGIN, channel, "event_exposure_dollars", v)?;
-                params.push(term_param(b"event_exposure", ParamValue::Scalar { value: q }));
+                params.push(term_param(
+                    b"event_exposure",
+                    ParamValue::Scalar { value: q },
+                ));
             }
             if let Some(v) = ep.get("realized_pnl_dollars").filter(|v| !v.is_null()) {
                 let q = parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?;
@@ -1252,16 +1419,27 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
             Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.contracts", v)?),
             None => None,
         };
-        let price = match r
-            .get("target_cost_dollars")
-            .filter(|v| !v.is_null())
-        {
-            Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.target_cost_dollars", v)?),
+        let price = match r.get("target_cost_dollars").filter(|v| !v.is_null()) {
+            Some(v) => Some(parse_q_value(
+                ORIGIN,
+                channel,
+                "rfq.target_cost_dollars",
+                v,
+            )?),
             None => None,
         };
         let action = match r.get("status").and_then(Value::as_str) {
-            Some("closed" | "deleted" | "canceled") => RfqAction::Deleted,
-            _ => RfqAction::Created,
+            Some("open") | None => RfqAction::Created,
+            Some("closed" | "deleted" | "canceled" | "cancelled" | "expired") => RfqAction::Deleted,
+            Some("executed" | "filled") => RfqAction::QuoteExecuted,
+            Some("accepted") => RfqAction::QuoteAccepted,
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("unexpected Kalshi RFQ status {other:?}"),
+                ))
+            }
         };
         events.push(Event::RfqSignal {
             origin: ORIGIN.to_owned(),
@@ -1294,7 +1472,11 @@ fn decode_subaccount_balances(
             .get("subaccount_number")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "subaccount balance missing subaccount_number")
+                DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "subaccount balance missing subaccount_number",
+                )
             })?;
         let bal = if let Some(s) = entry.get("balance").and_then(Value::as_str) {
             parse_q_str(ORIGIN, channel, "subaccount.balance", s)?
@@ -1397,6 +1579,31 @@ fn decode_account_limits(
     val: &Value,
 ) -> Result<Vec<Event>, DecodeError> {
     let mut params = Vec::new();
+    // Current Kalshi V2 live schema: `{"read":{"bucket_capacity":600,"refill_rate":200},"write":{...},"usage_tier":"basic"}`.
+    for (section, cap_key, rate_key) in [
+        (
+            "read",
+            b"read_bucket_capacity".as_slice(),
+            b"read_refill_rate".as_slice(),
+        ),
+        (
+            "write",
+            b"write_bucket_capacity".as_slice(),
+            b"write_refill_rate".as_slice(),
+        ),
+    ] {
+        if let Some(obj) = val.get(section).and_then(Value::as_object) {
+            if let Some(v) = obj.get("bucket_capacity").filter(|v| !v.is_null()) {
+                let q = parse_q_value(ORIGIN, channel, "bucket_capacity", v)?;
+                params.push(term_param(cap_key, ParamValue::Scalar { value: q }));
+            }
+            if let Some(v) = obj.get("refill_rate").filter(|v| !v.is_null()) {
+                let q = parse_q_value(ORIGIN, channel, "refill_rate", v)?;
+                params.push(term_param(rate_key, ParamValue::Scalar { value: q }));
+            }
+        }
+    }
+    // Legacy flat schema (`read_limit` / `write_limit`).
     for (field, key) in [
         ("read_limit", b"read_limit".as_slice()),
         ("write_limit", b"write_limit".as_slice()),
@@ -1406,11 +1613,21 @@ fn decode_account_limits(
             params.push(term_param(key, ParamValue::Scalar { value: q }));
         }
     }
+    if let Some(tier) = val.get("usage_tier").and_then(Value::as_str) {
+        if !tier.is_empty() {
+            params.push(term_param(
+                b"usage_tier",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi usage_tier", tier.as_bytes())),
+                },
+            ));
+        }
+    }
     if params.is_empty() {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
-            "account/limits missing read_limit/write_limit",
+            "account/limits missing read/write limits",
         ));
     }
     Ok(vec![Event::AgreementTerms {
@@ -1420,12 +1637,16 @@ fn decode_account_limits(
 }
 
 fn decode_order_groups(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(groups) = val.get("order_groups").and_then(Value::as_array) else {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            "missing order_groups array",
-        ));
+    let groups = match val.get("order_groups") {
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(Value::Null) | None if val.is_object() => return Ok(Vec::new()),
+        _ => {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                "invalid order_groups payload",
+            ))
+        }
     };
     let mut events = Vec::new();
     for g in groups {
@@ -1627,9 +1848,7 @@ fn decode_ws(
                 trade_id,
             }])
         }
-        "market_lifecycle_v2"
-        | "multivariate_market_lifecycle"
-        | "cover_market_lifecycle" => {
+        "market_lifecycle_v2" | "multivariate_market_lifecycle" | "cover_market_lifecycle" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
             let ticker = m
                 .get("market_ticker")
@@ -1749,12 +1968,9 @@ fn decode_ws(
                     }])
                 }
                 "close_date_updated" => {
-                    let close_ts = m
-                        .get("close_ts")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| {
-                            DecodeError::new(ORIGIN, channel, "close_date_updated missing close_ts")
-                        })?;
+                    let close_ts = m.get("close_ts").and_then(Value::as_i64).ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "close_date_updated missing close_ts")
+                    })?;
                     Ok(vec![Event::ListingDeclared {
                         listing: listing(ticker),
                         constituting_source: source("kalshi_rulebook"),
@@ -1783,7 +1999,8 @@ fn decode_ws(
                     if let Some(floor) = m.get("floor_strike") {
                         if !floor.is_null() {
                             let q = parse_q_value(ORIGIN, channel, "floor_strike", floor)?;
-                            params.push(term_param(b"floor strike", ParamValue::Scalar { value: q }));
+                            params
+                                .push(term_param(b"floor strike", ParamValue::Scalar { value: q }));
                         }
                     }
                     if let Some(cap) = m.get("cap_strike") {
@@ -1991,9 +2208,7 @@ fn decode_ws(
                 }
             }
             for field in ["value", "score", "primary_event_score"] {
-                if let Some(raw_val) = m
-                    .get(field)
-                    .or_else(|| ms_obj.and_then(|ms| ms.get(field)))
+                if let Some(raw_val) = m.get(field).or_else(|| ms_obj.and_then(|ms| ms.get(field)))
                 {
                     if raw_val.is_number() || raw_val.is_string() {
                         if let Ok(q) = parse_q_value(ORIGIN, channel, field, raw_val) {
@@ -2035,16 +2250,53 @@ fn decode_ws(
         }
         "cfbenchmarks_value" | "cfbenchmarks_value_5hz" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
+            // Live Kalshi sends `"data"` (and optional `"avg_60s_data"`) either as a JSON-encoded
+            // string (`"{\"type\":\"value\",\"time\":...,\"id\":\"NEARUSD_RTI\",\"value\":\"2.6253\"}"`)
+            // or as a nested JSON object. Malformed JSON fails explicitly.
+            let parse_embedded_obj = |field_name: &str| -> Result<Option<Value>, DecodeError> {
+                match m.get(field_name) {
+                    Some(Value::String(s)) => {
+                        let v = serde_json::from_str::<Value>(s).map_err(|err| {
+                            DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                format!("cfb malformed {field_name} json: {err}"),
+                            )
+                        })?;
+                        if !v.is_object() {
+                            return Err(DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                format!("cfb {field_name} json is not an object"),
+                            ));
+                        }
+                        Ok(Some(v))
+                    }
+                    Some(Value::Object(_)) => Ok(m.get(field_name).cloned()),
+                    Some(Value::Null) | None => Ok(None),
+                    Some(_) => Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("cfb unexpected non-object {field_name} field"),
+                    )),
+                }
+            };
+            let parsed_data = parse_embedded_obj("data")?;
+            let parsed_avg = parse_embedded_obj("avg_60s_data")?;
+            let data_obj = parsed_data.as_ref();
+            let avg_obj = parsed_avg.as_ref();
             let index = m
                 .get("index_id")
                 .and_then(Value::as_str)
                 .or_else(|| m.get("symbol").and_then(Value::as_str))
+                .or_else(|| data_obj.and_then(|d| d.get("id").and_then(Value::as_str)))
+                .or_else(|| avg_obj.and_then(|a| a.get("id").and_then(Value::as_str)))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "cfb missing index_id"))?;
-            let data_obj = m.get("data");
             let val_field = m
                 .get("value_usd")
                 .or_else(|| m.get("value"))
                 .or_else(|| data_obj.and_then(|d| d.get("value_usd").or_else(|| d.get("value"))))
+                .or_else(|| avg_obj.and_then(|a| a.get("value_usd").or_else(|| a.get("value"))))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "cfb missing value_usd"))?;
             let value = parse_q_value(ORIGIN, channel, "cfb.value_usd", val_field)?;
             let valid_at = m
@@ -2054,6 +2306,11 @@ fn decode_ws(
                 .or_else(|| {
                     data_obj
                         .and_then(|d| d.get("time").or_else(|| d.get("timestamp")))
+                        .and_then(Value::as_i64)
+                        .map(|ms| unix_millis_instant("cfbenchmarks", ms))
+                })
+                .or_else(|| {
+                    m.get("received_at")
                         .and_then(Value::as_i64)
                         .map(|ms| unix_millis_instant("cfbenchmarks", ms))
                 })
@@ -2076,7 +2333,9 @@ fn decode_ws(
             let sym = m
                 .get("underlying_ticker")
                 .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "pyth_value missing underlying_ticker"))?;
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "pyth_value missing underlying_ticker")
+                })?;
             let vf = m
                 .get("value_usd")
                 .or_else(|| m.get("value"))
@@ -2101,7 +2360,9 @@ fn decode_ws(
                 .get("match_id")
                 .or_else(|| m.get("event_id"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ebattle_scores missing match_id"))?;
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "ebattle_scores missing match_id")
+                })?;
             let mut events = Vec::new();
             if let Some(data) = m.get("data").and_then(Value::as_object) {
                 for (field, rv) in data {
@@ -2135,6 +2396,7 @@ fn decode_ws(
         }
         "fill" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
+            let account = json_subaccount(channel, account, m)?;
             let fill_id = m
                 .get("trade_id")
                 .or_else(|| m.get("fill_id"))
@@ -2148,7 +2410,9 @@ fn decode_ws(
                 .get("market_ticker")
                 .or_else(|| m.get("ticker"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ws fill missing market_ticker"))?;
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "ws fill missing market_ticker")
+                })?;
             let (side, px_field) = resolve_kalshi_side(channel, m)?;
             let qty_v = m
                 .get("count_fp")
@@ -2232,10 +2496,7 @@ fn decode_ws(
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?),
                 None => None,
             };
-            let sub_acct = match m.get("subaccount").and_then(Value::as_u64) {
-                Some(n) if n > 0 => format!("{account}:sub:{n}"),
-                _ => account.to_owned(),
-            };
+            let sub_acct = json_subaccount(channel, account, m)?;
             Ok(vec![Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: sub_acct,
@@ -2249,6 +2510,7 @@ fn decode_ws(
         }
         "user_order" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
+            let account = json_subaccount(channel, account, m)?;
             let order_id = m
                 .get("order_id")
                 .and_then(Value::as_str)
@@ -2356,12 +2618,28 @@ fn decode_ws(
                 "rfq_deleted" | "rfq_batch_deleted" => RfqAction::Deleted,
                 "quote_created" | "batch_quote_created" => RfqAction::QuoteCreated,
                 "quote_accepted" | "batch_quote_accepted" => RfqAction::QuoteAccepted,
-                _ => RfqAction::QuoteExecuted,
+                "quote_executed" | "batch_quote_executed" | "rfq_batch_executed" => {
+                    RfqAction::QuoteExecuted
+                }
+                other => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected Kalshi communications msg_type {other:?}"),
+                    ))
+                }
             };
             let side = match m.get("accepted_side").and_then(Value::as_str) {
                 Some("yes") => Some(Side::Buy),
                 Some("no") => Some(Side::Sell),
-                _ => None,
+                None | Some("") => None,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected Kalshi RFQ accepted_side {other:?}"),
+                    ))
+                }
             };
             let qty = match m
                 .get("contracts_fp")
@@ -2396,26 +2674,36 @@ fn decode_ws(
                 .get("order_group_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    DecodeError::new(ORIGIN, channel, "order_group_updates missing order_group_id")
+                    DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "order_group_updates missing order_group_id",
+                    )
                 })?;
-            let detail = match m.get("event_type").and_then(Value::as_str) {
-                Some(et) => et.to_owned(),
-                None => "order_group_update".to_owned(),
-            };
+            let event_type = m.get("event_type").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "order_group_updates missing event_type")
+            })?;
             let effective_at = m
                 .get("ts_ms")
                 .and_then(Value::as_i64)
                 .map(|ms| unix_millis_instant("kalshi", ms));
-            let kind = match detail.as_str() {
+            let kind = match event_type {
                 "triggered" | "deleted" => LifecycleKind::Halted,
                 "reset" => LifecycleKind::Resumed,
-                _ => LifecycleKind::Activated,
+                "created" | "limit_updated" => LifecycleKind::Activated,
+                other => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected Kalshi order_group event_type {other:?}"),
+                    ))
+                }
             };
             Ok(vec![Event::LifecycleSignal {
                 origin: ORIGIN.to_owned(),
                 target: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
                 kind,
-                detail,
+                detail: event_type.to_owned(),
                 effective_at,
             }])
         }

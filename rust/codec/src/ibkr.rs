@@ -549,7 +549,10 @@ pub fn decode_handshake(payload: &[u8]) -> Result<HandshakeReply, DecodeError> {
         return Err(DecodeError::new(
             ORIGIN,
             "tws",
-            format!("handshake reply expected 2 NUL fields, got {}", fields.len()),
+            format!(
+                "handshake reply expected 2 NUL fields, got {}",
+                fields.len()
+            ),
         ));
     }
     let server_version = fields[0].parse::<u32>().map_err(|_| {
@@ -593,7 +596,11 @@ fn validate_decimal_str(raw: &str, field: &str) -> Result<(), DecodeError> {
 fn parse_wire_double(raw: &str, field: &str) -> Result<f64, DecodeError> {
     validate_decimal_str(raw, field)?;
     let parsed = raw.parse::<f64>().map_err(|_| {
-        DecodeError::new(ORIGIN, "tws", format!("invalid finite decimal {raw:?} in {field}"))
+        DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("invalid finite decimal {raw:?} in {field}"),
+        )
     })?;
     if !parsed.is_finite() {
         return Err(DecodeError::new(
@@ -1090,8 +1097,7 @@ pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
                             pb_as_str(v, "SecDefOptParamsRequest.underlyingSecType")?.to_owned()
                     }
                     5 => {
-                        underlying_con_id =
-                            pb_as_i32(v, "SecDefOptParamsRequest.underlyingConId")?
+                        underlying_con_id = pb_as_i32(v, "SecDefOptParamsRequest.underlyingConId")?
                     }
                     _ => {}
                 }
@@ -1195,11 +1201,25 @@ pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
                         let raw = pb_as_bytes(v, "ExecutionRequest.executionFilter")?;
                         for (ff, fv) in parse_proto_fields(raw)? {
                             match ff {
-                                2 => acct_code = Some(pb_as_str(fv, "ExecutionFilter.acctCode")?.to_owned()),
-                                4 => symbol = Some(pb_as_str(fv, "ExecutionFilter.symbol")?.to_owned()),
-                                5 => sec_type = Some(pb_as_str(fv, "ExecutionFilter.secType")?.to_owned()),
-                                6 => exchange = Some(pb_as_str(fv, "ExecutionFilter.exchange")?.to_owned()),
-                                8 => last_n_days = Some(pb_as_i32(fv, "ExecutionFilter.lastNDays")?),
+                                2 => {
+                                    acct_code =
+                                        Some(pb_as_str(fv, "ExecutionFilter.acctCode")?.to_owned())
+                                }
+                                4 => {
+                                    symbol =
+                                        Some(pb_as_str(fv, "ExecutionFilter.symbol")?.to_owned())
+                                }
+                                5 => {
+                                    sec_type =
+                                        Some(pb_as_str(fv, "ExecutionFilter.secType")?.to_owned())
+                                }
+                                6 => {
+                                    exchange =
+                                        Some(pb_as_str(fv, "ExecutionFilter.exchange")?.to_owned())
+                                }
+                                8 => {
+                                    last_n_days = Some(pb_as_i32(fv, "ExecutionFilter.lastNDays")?)
+                                }
                                 _ => {}
                             }
                         }
@@ -1240,7 +1260,10 @@ pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
             for (f, v) in parse_proto_fields(body)? {
                 match f {
                     1 => order_id = pb_as_i32(v, "PlaceOrderRequest.orderId")?,
-                    2 => contract = decode_contract_proto(pb_as_bytes(v, "PlaceOrderRequest.contract")?)?,
+                    2 => {
+                        contract =
+                            decode_contract_proto(pb_as_bytes(v, "PlaceOrderRequest.contract")?)?
+                    }
                     3 => order = decode_order_proto(pb_as_bytes(v, "PlaceOrderRequest.order")?)?,
                     _ => {}
                 }
@@ -1596,9 +1619,7 @@ fn decode_order_state_proto(raw: &[u8]) -> Result<OrderStateMsg, DecodeError> {
                 s.commission_currency =
                     Some(pb_as_str(v, "OrderState.commissionAndFeesCurrency")?.to_owned())
             }
-            30 => {
-                s.completed_status = Some(pb_as_str(v, "OrderState.completedStatus")?.to_owned())
-            }
+            30 => s.completed_status = Some(pb_as_str(v, "OrderState.completedStatus")?.to_owned()),
             _ => {}
         }
     }
@@ -1697,9 +1718,8 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
             Ok(TwsMessage::TickPrice {
                 req_id: req_id
                     .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickPrice missing reqId"))?,
-                tick_type: tick_type.ok_or_else(|| {
-                    DecodeError::new(ORIGIN, "tws", "TickPrice missing tickType")
-                })?,
+                tick_type: tick_type
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "TickPrice missing tickType"))?,
                 price,
             })
         }
@@ -1818,8 +1838,10 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                                 3 => side = Some(pb_as_i32(dv, "MarketDepthData.side")?),
                                 4 => {
                                     let d = pb_as_f64(dv, "MarketDepthData.price")?;
-                                    price =
-                                        Some(f64_to_exact_decimal_string(d, "MarketDepthData.price")?);
+                                    price = Some(f64_to_exact_decimal_string(
+                                        d,
+                                        "MarketDepthData.price",
+                                    )?);
                                 }
                                 5 => size = Some(pb_as_str(dv, "MarketDepthData.size")?.to_owned()),
                                 _ => {}
@@ -1830,9 +1852,8 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                 }
             }
             Ok(TwsMessage::MarketDepth {
-                req_id: req_id.ok_or_else(|| {
-                    DecodeError::new(ORIGIN, "tws", "MarketDepth missing reqId")
-                })?,
+                req_id: req_id
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "MarketDepth missing reqId"))?,
                 is_l2: canonical_id == 13,
                 position,
                 operation,
@@ -1924,7 +1945,10 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
             let mut contract = ContractSpec::default();
             for (f, v) in parse_proto_fields(body)? {
                 match f {
-                    1 => contract = decode_contract_proto(pb_as_bytes(v, "PortfolioValue.contract")?)?,
+                    1 => {
+                        contract =
+                            decode_contract_proto(pb_as_bytes(v, "PortfolioValue.contract")?)?
+                    }
                     8 => account = Some(pb_as_str(v, "PortfolioValue.accountName")?.to_owned()),
                     _ => {}
                 }
@@ -1947,7 +1971,9 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
             for (f, v) in parse_proto_fields(body)? {
                 match f {
                     1 => req_id = Some(pb_as_i32(v, "ContractData.reqId")?),
-                    2 => contract = decode_contract_proto(pb_as_bytes(v, "ContractData.contract")?)?,
+                    2 => {
+                        contract = decode_contract_proto(pb_as_bytes(v, "ContractData.contract")?)?
+                    }
                     3 => {
                         for (df, dv) in
                             parse_proto_fields(pb_as_bytes(v, "ContractData.contractDetails")?)?
@@ -1972,9 +1998,8 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                 }
             }
             Ok(TwsMessage::ContractData {
-                req_id: req_id.ok_or_else(|| {
-                    DecodeError::new(ORIGIN, "tws", "ContractData missing reqId")
-                })?,
+                req_id: req_id
+                    .ok_or_else(|| DecodeError::new(ORIGIN, "tws", "ContractData missing reqId"))?,
                 contract,
                 min_tick,
             })
@@ -1995,7 +2020,8 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                             match ef {
                                 1 => msg.order_id = Some(pb_as_i32(ev, "Execution.orderId")?),
                                 2 => {
-                                    msg.exec_id = Some(pb_as_str(ev, "Execution.execId")?.to_owned())
+                                    msg.exec_id =
+                                        Some(pb_as_str(ev, "Execution.execId")?.to_owned())
                                 }
                                 3 => msg.time = Some(pb_as_str(ev, "Execution.time")?.to_owned()),
                                 4 => {
@@ -2018,7 +2044,8 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                                 9 => msg.perm_id = Some(pb_as_i64(ev, "Execution.permId")?),
                                 10 => msg.client_id = Some(pb_as_i32(ev, "Execution.clientId")?),
                                 12 => {
-                                    msg.cum_qty = Some(pb_as_str(ev, "Execution.cumQty")?.to_owned())
+                                    msg.cum_qty =
+                                        Some(pb_as_str(ev, "Execution.cumQty")?.to_owned())
                                 }
                                 13 => {
                                     let d = pb_as_f64(ev, "Execution.avgPrice")?;
@@ -2206,8 +2233,9 @@ pub fn decode_v228(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                         trading_class =
                             Some(pb_as_str(v, "SecDefOptParameter.tradingClass")?.to_owned())
                     }
-                    6 => expirations
-                        .push(pb_as_str(v, "SecDefOptParameter.expirations")?.to_owned()),
+                    6 => {
+                        expirations.push(pb_as_str(v, "SecDefOptParameter.expirations")?.to_owned())
+                    }
                     _ => {}
                 }
             }
@@ -2359,7 +2387,11 @@ pub fn decode_v187_text(payload: &[u8]) -> Result<TwsMessage, DecodeError> {
                 ));
             }
             let id = fields[2].parse::<i32>().map_err(|_| {
-                DecodeError::new(ORIGIN, "tws/v187", format!("invalid Error.id {:?}", fields[2]))
+                DecodeError::new(
+                    ORIGIN,
+                    "tws/v187",
+                    format!("invalid Error.id {:?}", fields[2]),
+                )
             })?;
             let error_code = fields[3].parse::<i32>().map_err(|_| {
                 DecodeError::new(
@@ -2403,10 +2435,16 @@ pub fn inspect_control(payload: &[u8]) -> Result<TwsControl, DecodeError> {
             })?;
             Ok(TwsControl::NextValidId(oid))
         }
-        TwsMessage::ManagedAccounts { accounts } => Ok(TwsControl::ManagedAccounts(accounts.join(","))),
+        TwsMessage::ManagedAccounts { accounts } => {
+            Ok(TwsControl::ManagedAccounts(accounts.join(",")))
+        }
         TwsMessage::AccountSummaryEnd { req_id } => {
             let rid = u64::try_from(req_id).map_err(|_| {
-                DecodeError::new(ORIGIN, "tws", format!("negative AccountSummaryEnd {req_id}"))
+                DecodeError::new(
+                    ORIGIN,
+                    "tws",
+                    format!("negative AccountSummaryEnd {req_id}"),
+                )
             })?;
             Ok(TwsControl::AccountSummaryEnd(rid))
         }
@@ -2651,12 +2689,12 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 Some(a) if !a.is_empty() => a,
                 _ => account.to_owned(),
             };
-            let tag_s = tag.as_deref().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "AccountSummary missing tag")
-            })?;
-            let val_s = value.as_deref().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "AccountSummary missing value")
-            })?;
+            let tag_s = tag
+                .as_deref()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "AccountSummary missing tag"))?;
+            let val_s = value
+                .as_deref()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "AccountSummary missing value"))?;
             let ccy_s = currency.as_deref().ok_or_else(|| {
                 DecodeError::new(ORIGIN, channel, "AccountSummary missing currency")
             })?;
@@ -2672,12 +2710,12 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 Some(a) if !a.is_empty() => a,
                 _ => account.to_owned(),
             };
-            let key_s = key.as_deref().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "AccountValue missing key")
-            })?;
-            let val_s = value.as_deref().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "AccountValue missing value")
-            })?;
+            let key_s = key
+                .as_deref()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "AccountValue missing key"))?;
+            let val_s = value
+                .as_deref()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "AccountValue missing value"))?;
             let ccy_s = match currency.as_deref() {
                 Some(c) if !c.is_empty() => c,
                 _ => return Ok(Vec::new()),
@@ -2762,7 +2800,13 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             })?;
             let side = match order.action.as_deref() {
                 Some(a) => OrderAction::from_str_strict(a)?.to_side(),
-                None => return Err(DecodeError::new(ORIGIN, channel, "OpenOrder missing action")),
+                None => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "OpenOrder missing action",
+                    ))
+                }
             };
             let qty = match order.total_quantity.as_deref() {
                 Some(q) => parse_q_str(ORIGIN, channel, "Order.totalQuantity", q)?,
@@ -2821,11 +2865,12 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             let oid = order_id
                 .map(|id| id.to_string())
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OrderStatus missing orderId"))?;
-            let status_s = status.ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "OrderStatus missing status")
-            })?;
+            let status_s = status
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OrderStatus missing status"))?;
             let filled_q = match filled.as_deref() {
-                Some(s) if !s.is_empty() => Some(parse_q_str(ORIGIN, channel, "OrderStatus.filled", s)?),
+                Some(s) if !s.is_empty() => {
+                    Some(parse_q_str(ORIGIN, channel, "OrderStatus.filled", s)?)
+                }
                 _ => None,
             };
             let rem_q = match remaining.as_deref() {
@@ -2841,7 +2886,9 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 (None, None) => Q::zero(),
             };
             let limit = match avg_fill_price.as_deref() {
-                Some(p) if !p.is_empty() => parse_q_str(ORIGIN, channel, "OrderStatus.avgFillPrice", p)?,
+                Some(p) if !p.is_empty() => {
+                    parse_q_str(ORIGIN, channel, "OrderStatus.avgFillPrice", p)?
+                }
                 _ => Q::zero(),
             };
             let terminal = matches!(
@@ -2870,15 +2917,18 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 evs.push(ev);
             }
             let code = exec.contract.listing_code().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing contract identifier")
+                DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "ExecutionDetails missing contract identifier",
+                )
             })?;
             let exec_id = exec.exec_id.ok_or_else(|| {
                 DecodeError::new(ORIGIN, channel, "ExecutionDetails missing execId")
             })?;
-            let order_id = exec
-                .order_id
-                .map(|id| id.to_string())
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ExecutionDetails missing orderId"))?;
+            let order_id = exec.order_id.map(|id| id.to_string()).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing orderId")
+            })?;
             let acct = match exec.account {
                 Some(a) if !a.is_empty() => a,
                 _ => account.to_owned(),
@@ -2924,9 +2974,18 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 DecodeError::new(ORIGIN, channel, "CommissionReport missing execId")
             })?;
             let comm_s = commission_and_fees.as_deref().ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "CommissionReport missing commissionAndFees")
+                DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "CommissionReport missing commissionAndFees",
+                )
             })?;
-            let comm = parse_q_str(ORIGIN, channel, "CommissionReport.commissionAndFees", comm_s)?;
+            let comm = parse_q_str(
+                ORIGIN,
+                channel,
+                "CommissionReport.commissionAndFees",
+                comm_s,
+            )?;
             let ccy = match currency.as_deref() {
                 Some(c) if !c.is_empty() => asset(c),
                 _ => usd_asset(),
@@ -3030,9 +3089,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
 /// `UNSET_INTEGER` sentinel values that IBKR emits for unavailable fields.
 fn is_ibkr_unset_sentinel(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() >= 12
-        && &bytes[..8] == b"1.797693"
-        && bytes.iter().any(|&b| b == b'e' || b == b'E')
+    bytes.len() >= 12 && &bytes[..8] == b"1.797693" && bytes.iter().any(|&b| b == b'e' || b == b'E')
 }
 
 /// Returns `true` when an inbound IBKR TWS v228 frame is strictly transient market data
@@ -3062,6 +3119,56 @@ struct DepthSubState {
     listing_code: String,
     bids_by_pos: BTreeMap<i32, BookLevel>,
     asks_by_pos: BTreeMap<i32, BookLevel>,
+    emitted_snapshot: bool,
+}
+
+/// Emit the exact change in the reconstructed price ladder, retaining the dependency on every
+/// earlier positional callback. A reconstructed ladder is not a new independent source snapshot.
+fn depth_price_changes(
+    before: &[BookLevel],
+    after: &[BookLevel],
+    side: Side,
+) -> Vec<view::LevelUpdate> {
+    let mut changes = Vec::new();
+    for old in before {
+        if !after.iter().any(|new| new.price == old.price) {
+            changes.push(view::LevelUpdate {
+                side,
+                price: old.price.clone(),
+                qty: Q::zero(),
+                op: view::LevelOp::SetLevel,
+            });
+        }
+    }
+    for new in after {
+        if !before
+            .iter()
+            .any(|old| old.price == new.price && old.qty == new.qty)
+        {
+            changes.push(view::LevelUpdate {
+                side,
+                price: new.price.clone(),
+                qty: new.qty.clone(),
+                op: view::LevelOp::SetLevel,
+            });
+        }
+    }
+    changes
+}
+
+fn depth_price_levels(positions: &BTreeMap<i32, BookLevel>) -> Vec<BookLevel> {
+    let mut levels: Vec<BookLevel> = Vec::new();
+    for level in positions.values() {
+        if let Some(existing) = levels
+            .iter_mut()
+            .find(|existing| existing.price == level.price)
+        {
+            *existing = level.clone();
+        } else {
+            levels.push(level.clone());
+        }
+    }
+    levels
 }
 
 #[derive(Clone)]
@@ -3110,6 +3217,7 @@ impl IbkrSessionFold {
                             listing_code,
                             bids_by_pos: BTreeMap::new(),
                             asks_by_pos: BTreeMap::new(),
+                            emitted_snapshot: false,
                         },
                     );
                 }
@@ -3182,6 +3290,8 @@ impl IbkrSessionFold {
                 let Some(sub) = self.depth_subs.get_mut(&(stream_id, req_id)) else {
                     return Ok(Vec::new());
                 };
+                let before_bids = depth_price_levels(&sub.bids_by_pos);
+                let before_asks = depth_price_levels(&sub.asks_by_pos);
                 let ladder = match tws_side {
                     1 => &mut sub.bids_by_pos,
                     0 => &mut sub.asks_by_pos,
@@ -3204,8 +3314,20 @@ impl IbkrSessionFold {
                     }
                     _ => {}
                 }
-                let bids: Vec<BookLevel> = sub.bids_by_pos.values().cloned().collect();
-                let asks: Vec<BookLevel> = sub.asks_by_pos.values().cloned().collect();
+                let bids = depth_price_levels(&sub.bids_by_pos);
+                let asks = depth_price_levels(&sub.asks_by_pos);
+                if sub.emitted_snapshot {
+                    let mut updates = depth_price_changes(&before_bids, &bids, Side::Buy);
+                    updates.extend(depth_price_changes(&before_asks, &asks, Side::Sell));
+                    return Ok(vec![Event::BookUpdates {
+                        origin: ORIGIN.to_owned(),
+                        stream_id,
+                        listing: listing_agreement(&sub.listing_code),
+                        updates,
+                        sequence: None,
+                    }]);
+                }
+                sub.emitted_snapshot = true;
                 Ok(vec![Event::BookSnapshot {
                     origin: ORIGIN.to_owned(),
                     stream_id,
@@ -3386,7 +3508,8 @@ impl IbkrSessionFold {
                 if let Some(ref a) = exec.account {
                     if !a.is_empty() {
                         if let Some(ref eid) = exec.exec_id {
-                            self.exec_accounts.insert((stream_id, eid.clone()), a.clone());
+                            self.exec_accounts
+                                .insert((stream_id, eid.clone()), a.clone());
                         }
                         eff = a.as_str();
                     }
@@ -3468,7 +3591,13 @@ enum ProtoVal<'a> {
 fn proto_utf8(channel: &str, bytes: &[u8]) -> Result<String, DecodeError> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
-        .map_err(|err| DecodeError::new(ORIGIN, channel, format!("invalid UTF-8 in TWS field: {err}")))
+        .map_err(|err| {
+            DecodeError::new(
+                ORIGIN,
+                channel,
+                format!("invalid UTF-8 in TWS field: {err}"),
+            )
+        })
 }
 
 fn pb_as_i32(val: ProtoVal<'_>, field: &str) -> Result<i32, DecodeError> {
@@ -3476,21 +3605,29 @@ fn pb_as_i32(val: ProtoVal<'_>, field: &str) -> Result<i32, DecodeError> {
         ProtoVal::Varint(v) => {
             let signed = i64::from_le_bytes(v.to_le_bytes());
             i32::try_from(signed).map_err(|_| {
-                DecodeError::new(ORIGIN, "tws", format!("int32 overflow in {field}: {signed}"))
+                DecodeError::new(
+                    ORIGIN,
+                    "tws",
+                    format!("int32 overflow in {field}: {signed}"),
+                )
             })
         }
-        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
-            Err(DecodeError::new(ORIGIN, "tws", format!("expected varint in {field}")))
-        }
+        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("expected varint in {field}"),
+        )),
     }
 }
 
 fn pb_as_i64(val: ProtoVal<'_>, field: &str) -> Result<i64, DecodeError> {
     match val {
         ProtoVal::Varint(v) => Ok(i64::from_le_bytes(v.to_le_bytes())),
-        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
-            Err(DecodeError::new(ORIGIN, "tws", format!("expected varint in {field}")))
-        }
+        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("expected varint in {field}"),
+        )),
     }
 }
 
@@ -3503,27 +3640,33 @@ fn pb_as_bool(val: ProtoVal<'_>, field: &str) -> Result<bool, DecodeError> {
             "tws",
             format!("invalid bool varint {v} in {field}"),
         )),
-        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
-            Err(DecodeError::new(ORIGIN, "tws", format!("expected bool varint in {field}")))
-        }
+        ProtoVal::Bytes(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("expected bool varint in {field}"),
+        )),
     }
 }
 
 fn pb_as_f64(val: ProtoVal<'_>, field: &str) -> Result<f64, DecodeError> {
     match val {
         ProtoVal::Fixed64(bits) => Ok(f64::from_bits(bits)),
-        ProtoVal::Varint(_) | ProtoVal::Bytes(_) | ProtoVal::Fixed32 => {
-            Err(DecodeError::new(ORIGIN, "tws", format!("expected fixed64 in {field}")))
-        }
+        ProtoVal::Varint(_) | ProtoVal::Bytes(_) | ProtoVal::Fixed32 => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("expected fixed64 in {field}"),
+        )),
     }
 }
 
 fn pb_as_bytes<'a>(val: ProtoVal<'a>, field: &str) -> Result<&'a [u8], DecodeError> {
     match val {
         ProtoVal::Bytes(b) => Ok(b),
-        ProtoVal::Varint(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => {
-            Err(DecodeError::new(ORIGIN, "tws", format!("expected bytes in {field}")))
-        }
+        ProtoVal::Varint(_) | ProtoVal::Fixed64(_) | ProtoVal::Fixed32 => Err(DecodeError::new(
+            ORIGIN,
+            "tws",
+            format!("expected bytes in {field}"),
+        )),
     }
 }
 
@@ -3544,8 +3687,9 @@ fn split_nul_fields(payload: &[u8]) -> Result<Vec<&str>, DecodeError> {
     let body = &payload[..payload.len() - 1];
     let mut fields = Vec::new();
     for seg in body.split(|&b| b == 0) {
-        let s = std::str::from_utf8(seg)
-            .map_err(|err| DecodeError::new(ORIGIN, "tws", format!("invalid UTF-8 in text field: {err}")))?;
+        let s = std::str::from_utf8(seg).map_err(|err| {
+            DecodeError::new(ORIGIN, "tws", format!("invalid UTF-8 in text field: {err}"))
+        })?;
         fields.push(s);
     }
     Ok(fields)
@@ -3719,8 +3863,8 @@ mod tests {
 
     #[test]
     fn ported_ibkr_tws_grammar_decodes_all_21_archived_fixtures_and_roundtrips_requests() {
-        let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../rows/evidence/fixtures/ibkr");
+        let fixtures_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/ibkr");
 
         // 1. Handshake encode + decode (v187 & v228)
         let hs_wire = encode_handshake(228, 228, true).expect("handshake");
@@ -3823,21 +3967,43 @@ mod tests {
                     assert_eq!(size.as_deref(), Some("900"));
                 }
                 "account/tws_v228_execution_details.json" => {
-                    assert_eq!(evs.len(), 2, "ExecutionDetails emits ListingDeclared + Fill");
+                    assert_eq!(
+                        evs.len(),
+                        2,
+                        "ExecutionDetails emits ListingDeclared + Fill"
+                    );
                 }
                 "account/tws_v228_position.json" => {
-                    let TwsMessage::Position { contract, position, .. } = msg else {
+                    let TwsMessage::Position {
+                        contract, position, ..
+                    } = msg
+                    else {
                         panic!("expected Position");
                     };
-                    assert!(contract.currency.is_none(), "retained native position has no quote currency");
+                    assert!(
+                        contract.currency.is_none(),
+                        "retained native position has no quote currency"
+                    );
                     assert_eq!(position.as_deref(), Some("5"), "retained native quantity");
-                    let expected = parse_q_str(ORIGIN, "ibkr/tws-api", "Position.position",
-                        position.as_deref().expect("native position quantity")).expect("exact native quantity");
-                    assert!(evs.iter().any(|event| matches!(event, Event::PositionAttested {
+                    let expected = parse_q_str(
+                        ORIGIN,
+                        "ibkr/tws-api",
+                        "Position.position",
+                        position.as_deref().expect("native position quantity"),
+                    )
+                    .expect("exact native quantity");
+                    assert!(evs
+                        .iter()
+                        .any(|event| matches!(event, Event::PositionAttested {
                         asset: None, qty, ..
                     } if qty == &expected)));
-                    assert!(!evs.iter().any(|event| matches!(event, Event::StreamTick { .. } | Event::OfficialRelease { .. })),
-                        "private native holdings never become predictive reports");
+                    assert!(
+                        !evs.iter().any(|event| matches!(
+                            event,
+                            Event::StreamTick { .. } | Event::OfficialRelease { .. }
+                        )),
+                        "private native holdings never become predictive reports"
+                    );
                 }
                 _ => {}
             }
@@ -3905,6 +4071,9 @@ mod tests {
         let cancel = Request::CancelOrder { order_id: 18 };
         assert_eq!(cancel.operation_kind(), OperationKind::CancelOrder);
         let cwire = cancel.to_v228_payload().expect("encode CancelOrder");
-        assert_eq!(decode_sent_v228(&cwire).expect("decode CancelOrder"), cancel);
+        assert_eq!(
+            decode_sent_v228(&cwire).expect("decode CancelOrder"),
+            cancel
+        );
     }
 }

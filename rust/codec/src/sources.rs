@@ -16,8 +16,10 @@ pub fn decode(origin: &str, channel: &str, payload: &[u8]) -> Result<Vec<Event>,
     match origin {
         "cloudflare_ntp" => decode_ntp(origin, channel, payload),
         "issuer_document" => Ok(vec![view::RetainedSourceDocument::from_bytes(
-            Source::of(Scoped::of(b"url", channel.as_bytes())), payload.to_vec(),
-        ).into_event()]),
+            Source::of(Scoped::of(b"url", channel.as_bytes())),
+            payload.to_vec(),
+        )
+        .into_event()]),
         "issuer" => decode_issuer(origin, channel, payload),
         other => Err(DecodeError::new(
             other,
@@ -209,16 +211,16 @@ fn decode_governing_envelope(
         .get("effective_unix_ns")
         .and_then(Value::as_u64)
         .map(|ns| unix_nanos_instant("issuer", u128::from(ns)));
-    let supersedes = match val.get("supersedes_sha256_hex").and_then(Value::as_str) {
-        Some(hex) if !hex.is_empty() => {
-            let bytes = parse_hex_32(origin, channel, hex)?;
-            Some(
-                Digest::from_bytes(&bytes)
-                    .ok_or_else(|| DecodeError::new(origin, channel, "invalid supersedes digest"))?,
-            )
-        }
-        _ => None,
-    };
+    let supersedes =
+        match val.get("supersedes_sha256_hex").and_then(Value::as_str) {
+            Some(hex) if !hex.is_empty() => {
+                let bytes = parse_hex_32(origin, channel, hex)?;
+                Some(Digest::from_bytes(&bytes).ok_or_else(|| {
+                    DecodeError::new(origin, channel, "invalid supersedes digest")
+                })?)
+            }
+            _ => None,
+        };
     let content_type = val
         .get("content_type")
         .and_then(Value::as_str)

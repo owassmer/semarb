@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use exact::amount::Rounding;
+use exact::amount::ScalarExpr;
 use exact::fees::FeeSchedule;
 use exact::instant::{Precision, UtcInstant};
 use exact::name::{Clock, Scoped};
@@ -193,13 +194,16 @@ pub struct SharedBookMirrorRule {
     pub full_payout: Q,
 }
 
-/// Declarative per-origin balance-affecting cash history specification establishing which live
-/// endpoints must complete cursor-to-EOF traversal from inception to license
-/// `ReconciliationWindow::CompleteFromGenesis`.
+/// Publisher-declared account history scope. A completed recorded unfiltered request/response
+/// chain under this law can establish inception coverage bound to a keeper attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CashHistorySpec {
     pub supports_genesis_from_api: bool,
     pub required_streams: Vec<String>,
+    /// Exact unfiltered endpoint paths governed by the coverage assertion. Pagination controls
+    /// may be appended; arbitrary account/type/market/time filters cannot establish inception.
+    pub unfiltered_paths: BTreeMap<String, String>,
+    pub position_inventory_stream: Option<String>,
 }
 
 /// Request priority tier declared on a feed endpoint (mapped directly onto `RateGovernor`).
@@ -239,6 +243,8 @@ pub enum PaginationSpec {
     Offset {
         limit: usize,
         array_field: String,
+        /// If `true`, walk all pages once at startup (then page 1 incrementally).
+        full_walk_once: bool,
     },
     PageToken {
         token_param: String,
@@ -297,8 +303,18 @@ pub struct RestEndpointSpec {
     pub extract_symbols: Option<SymbolExtractSpec>,
     /// Extract wallet UUIDs from `accounts[].uuid` into the poller's wallet set.
     pub extract_wallet_uuids: bool,
-    /// JSON integer field carrying a live sustained read rate-limit override (requests/sec).
-    pub live_rate_limit_field: Option<String>,
+    /// JSON path to an integer carrying a live sustained read rate-limit override (e.g.
+    /// `["read", "refill_rate"]`), divided by `live_rate_limit_divisor` to yield requests/sec.
+    pub live_rate_limit_path: Option<Vec<String>>,
+    pub live_rate_limit_divisor: u32,
+    /// When `true`, skip re-recording byte-identical catalog/discovery pages onto permanent
+    /// storage if the page's SHA-256 matches the last recorded page for that endpoint/key.
+    pub dedup_unchanged: bool,
+    /// Optional endpoint-specific dedicated rate-limit bucket published by the venue (e.g.
+    /// Kalshi `GET /portfolio/balance` is metered in its own 1 req/s bucket separate from the
+    /// general read bucket). When `Some`, requests acquire from a dedicated bucket instead of
+    /// drawing down the shared origin read quota.
+    pub dedicated_quota: Option<RateQuotaSpec>,
 }
 
 /// Authentication mechanism for a WebSocket stream.
@@ -323,6 +339,14 @@ pub enum WsSubscribeGrammar {
         symbol_channels: Vec<String>,
         symbol_requires_auth: bool,
         delete_action: Option<String>,
+        /// Additional declarative key -> string-array parameters merged into `params` on initial
+        /// subscribe (e.g., `{"index_ids": ["all"]}` for CF Benchmarks or
+        /// `{"underlying_tickers": ["all"]}` for Pyth feeds).
+        extra_params: BTreeMap<String, Vec<String>>,
+        /// When `true` and `shards > 1`, pass server-side sharding coordinates
+        /// (`"shard_factor": shard_count, "shard_key": shard_idx`) in initial `params` so high-rate
+        /// global streams partition natively on the venue server with zero duplication.
+        server_shard: bool,
     },
     /// Nested subscribe envelope:
     /// `{"subscribe": {"requestId": "...", "<type_field>": ch, "<symbol_field>"?: [...]}}`.
@@ -347,9 +371,22 @@ pub struct WsStreamSpec {
     pub default_hosts: Vec<String>,
     pub server_override_key: Option<String>,
     pub path: String,
+    /// Optional RFC 6455 `Sec-WebSocket-Protocol` subprotocol to negotiate on handshake (e.g.
+    /// `"kalshi.predictions.sbe.v1"` for zero-JSON SBE binary frames). Verified strictly on HTTP
+    /// 101 response echo.
+    pub subprotocol: Option<String>,
     pub auth_mode: WsAuthMode,
     pub shards: usize,
     pub chunk_size: usize,
+    /// Optional per-connection symbol capacity ceiling published/enforced by the venue. When set,
+    /// the generic WS connection pool dynamically scales connections to
+    /// `max(shards, ceil(symbols / max_symbols_per_connection))` with zero fixed universe cap.
+    pub max_symbols_per_connection: Option<usize>,
+    /// Optional per-connection cumulative subscribe-message limit enforced by the venue (e.g.
+    /// PMUS enforces 10 subscribe messages per WS connection). When incremental symbol discovery
+    /// would exceed this budget due to prior partial chunks, the worker cleanly reconnects to
+    /// consolidate into full `chunk_size` messages without ever triggering a venue error frame.
+    pub max_subs_per_connection: Option<usize>,
     pub grammar: WsSubscribeGrammar,
     pub global_channels: Vec<String>,
     pub authed_channels: Vec<String>,
@@ -408,6 +445,7 @@ pub struct FeedManifestSpec {
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum VenueTermRule {
+    PostingFormula(PostingFormulaSpec),
     FeeFormula(FeeFormulaSpec),
     OrderFeeFold(OrderFeeFoldSpec),
     Rebate(RebateSpec),
@@ -420,6 +458,15 @@ pub enum VenueTermRule {
     SharedBookMirror(SharedBookMirrorRule),
     CashHistoryStreams(CashHistorySpec),
     FeedManifest(FeedManifestSpec),
+}
+
+/// A published posting law evaluated on named, independently recorded occurrence values.
+/// The declaration's normal provenance, time window and listing scope govern applicability.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PostingFormulaSpec {
+    pub posting_kind: String,
+    pub inputs: Vec<String>,
+    pub expression: ScalarExpr<usize>,
 }
 
 /// One source-attributed, effective-dated venue term record folded into [`crate::View`].

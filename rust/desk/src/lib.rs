@@ -8,11 +8,13 @@
 //! [`Desk::open_view_only`] so zero neural steps are wasted when no latent read is requested.
 
 pub mod decide;
+pub mod economic;
+pub mod persistence;
 pub mod settlement;
 
 pub use proposer;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -20,7 +22,8 @@ use std::path::Path;
 use exact::num::Mag;
 use intake::Fold;
 use latent::{Latent, LatentError, LatentState};
-use tape::record::Record;
+use serde_json::Value;
+use tape::record::{Direction, Record};
 use tape::store::TapeReader;
 use view::{Stamp, View};
 
@@ -41,15 +44,57 @@ impl fmt::Display for DeskError {
 
 impl std::error::Error for DeskError {}
 
+/// One declared capture stream announced in `capture:runtime/streams`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredStream {
+    pub origin: String,
+    pub channel: String,
+    pub kind: String,
+    pub required: bool,
+}
+
 /// Live record and frame counts folded by the desk.
 #[derive(Debug, Default, Clone)]
 pub struct DeskCounts {
     pub records: u64,
+    pub economic_decisions: u64,
     pub events: u64,
     pub decode_errors: u64,
     pub stepped: u64,
     pub by_origin: BTreeMap<String, u64>,
     pub by_channel: BTreeMap<(String, String), u64>,
+    pub decode_error_counts: BTreeMap<(String, String, String), u64>,
+    pub decode_error_samples: BTreeMap<(String, String, String), String>,
+    pub declared_streams: BTreeMap<u64, DeclaredStream>,
+    pub subscribed_streams: BTreeSet<u64>,
+    pub answered_streams: BTreeSet<u64>,
+}
+
+impl DeskCounts {
+    /// Count of declared streams required to answer before promotion.
+    pub fn streams_declared(&self) -> usize {
+        self.declared_streams
+            .values()
+            .filter(|d| d.required)
+            .count()
+    }
+
+    /// Count of required declared streams that have answered cleanly after subscribing.
+    pub fn streams_answered(&self) -> usize {
+        self.declared_streams
+            .iter()
+            .filter(|(id, d)| d.required && self.answered_streams.contains(id))
+            .count()
+    }
+
+    /// Every required declared stream that has not yet answered cleanly.
+    pub fn pending_streams(&self) -> Vec<(u64, &DeclaredStream, bool)> {
+        self.declared_streams
+            .iter()
+            .filter(|(id, d)| d.required && !self.answered_streams.contains(id))
+            .map(|(id, d)| (*id, d, self.subscribed_streams.contains(id)))
+            .collect()
+    }
 }
 
 /// The desk following a tape through `intake::Fold` and optional `latent::Latent`.
@@ -65,8 +110,7 @@ impl Desk {
     /// Open a desk with both exact `View` folding and `Latent` stepping enabled.
     pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let mut fold = Fold::new();
-        let _ = fold.load_default_venue_terms();
+        let fold = Fold::new();
         Ok(Self {
             reader,
             fold,
@@ -79,8 +123,42 @@ impl Desk {
     /// Open a pure exact `View` desk without instantiating or stepping `Latent` weights.
     pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let mut fold = Fold::new();
-        let _ = fold.load_default_venue_terms();
+        let fold = Fold::new();
+        Ok(Self {
+            reader,
+            fold,
+            latent: None,
+            counts: DeskCounts::default(),
+            stopped_reason: None,
+        })
+    }
+
+    /// Reconstruct the full timeline using SHA-256-verified archived rolling segments.
+    pub fn open_view_only_with_archive(
+        tape_dir: &Path,
+        archive_dir: &Path,
+    ) -> Result<Self, DeskError> {
+        let reader =
+            TapeReader::open_with_archive(tape_dir, archive_dir).map_err(DeskError::Tape)?;
+        let fold = Fold::new();
+        Ok(Self {
+            reader,
+            fold,
+            latent: None,
+            counts: DeskCounts::default(),
+            stopped_reason: None,
+        })
+    }
+
+    /// Open a pure exact `View` desk reading 100% of permanent `ledger_*` records to live EOF
+    /// while capping rolling `seg_*` frames at `max_rolling` (for fast promotion readiness checks).
+    pub fn open_view_only_with_rolling_limit(
+        tape_dir: &Path,
+        max_rolling: u64,
+    ) -> Result<Self, DeskError> {
+        let reader =
+            TapeReader::open_with_rolling_limit(tape_dir, max_rolling).map_err(DeskError::Tape)?;
+        let fold = Fold::new();
         Ok(Self {
             reader,
             fold,
@@ -110,18 +188,63 @@ impl Desk {
         };
         let flow = match &env.record {
             Record::Frame {
-                origin, channel, ..
+                stream_id,
+                origin,
+                channel,
+                direction,
+                payload,
+                ..
             } => {
-                *self.counts.by_origin.entry(origin.clone()).or_insert(0) += 1;
-                *self
-                    .counts
-                    .by_channel
-                    .entry((origin.clone(), channel.clone()))
-                    .or_insert(0) += 1;
+                if origin == "capture"
+                    && channel == "runtime/streams"
+                    && *direction == Direction::In
+                {
+                    if let Ok(v) = serde_json::from_slice::<Value>(payload) {
+                        if let Some(arr) = v.get("streams").and_then(Value::as_array) {
+                            for item in arr {
+                                if let (Some(id), Some(orig), Some(ch), Some(kind)) = (
+                                    item.get("stream_id").and_then(Value::as_u64),
+                                    item.get("origin").and_then(Value::as_str),
+                                    item.get("channel").and_then(Value::as_str),
+                                    item.get("kind").and_then(Value::as_str),
+                                ) {
+                                    let req =
+                                        item.get("required").and_then(Value::as_bool) == Some(true);
+                                    self.counts.declared_streams.insert(
+                                        id,
+                                        DeclaredStream {
+                                            origin: orig.to_owned(),
+                                            channel: ch.to_owned(),
+                                            kind: kind.to_owned(),
+                                            required: req,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if *direction == Direction::Out {
+                        self.counts.subscribed_streams.insert(*stream_id);
+                        if let Some(ds) = self.counts.declared_streams.get_mut(stream_id) {
+                            ds.required = true;
+                        }
+                    }
+                    *self.counts.by_origin.entry(origin.clone()).or_insert(0) += 1;
+                    *self
+                        .counts
+                        .by_channel
+                        .entry((origin.clone(), channel.clone()))
+                        .or_insert(0) += 1;
+                }
                 Some(format!("{origin}:{channel}"))
             }
             Record::Stopped { reason } => {
                 self.stopped_reason = Some(reason.clone());
+                None
+            }
+            Record::EconomicDecision { .. } => {
+                self.counts.economic_decisions += 1;
                 None
             }
             Record::Began { .. }
@@ -135,8 +258,45 @@ impl Desk {
         self.counts.records += 1;
         self.counts.events += u64::try_from(out.events.len()).expect("len fits u64");
 
-        if out.decode_error.is_some() {
+        if out.decode_error.is_none() {
+            if let Record::Frame {
+                stream_id,
+                origin,
+                direction: Direction::In,
+                ..
+            } = &env.record
+            {
+                if origin != "capture" {
+                    if let Some(ds) = self.counts.declared_streams.get(stream_id) {
+                        let needs_sub = ds.kind == "ws" || ds.kind == "brokerage";
+                        if !needs_sub || self.counts.subscribed_streams.contains(stream_id) {
+                            self.counts.answered_streams.insert(*stream_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref err) = out.decode_error {
             self.counts.decode_errors += 1;
+            let key = (err.origin.clone(), err.channel.clone(), err.detail.clone());
+            *self
+                .counts
+                .decode_error_counts
+                .entry(key.clone())
+                .or_insert(0) += 1;
+            if let std::collections::btree_map::Entry::Vacant(vac) =
+                self.counts.decode_error_samples.entry(key)
+            {
+                if let Record::Frame { payload, .. } = &env.record {
+                    let slice = if payload.len() > 240 {
+                        &payload[..240]
+                    } else {
+                        payload.as_slice()
+                    };
+                    vac.insert(String::from_utf8_lossy(slice).into_owned());
+                }
+            }
             if let Some((latent, state)) = &mut self.latent {
                 if let Some(ref f) = flow {
                     latent
@@ -149,13 +309,7 @@ impl Desk {
         } else if !out.events.is_empty() {
             if let Some((latent, state)) = &mut self.latent {
                 latent
-                    .step(
-                        state,
-                        self.fold.view(),
-                        stamp,
-                        flow.as_deref(),
-                        &out.events,
-                    )
+                    .step(state, self.fold.view(), stamp, flow.as_deref(), &out.events)
                     .map_err(DeskError::Latent)?;
                 self.counts.stepped += 1;
             }
@@ -169,6 +323,16 @@ impl Desk {
     pub fn catch_up(&mut self) -> Result<u64, DeskError> {
         let mut n = 0u64;
         while self.step_one()?.is_some() {
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Consume up to `max_records` currently available records on the tape, returning the count
+    /// processed (used by bounded live cut checks on high-volume tapes).
+    pub fn catch_up_limit(&mut self, max_records: u64) -> Result<u64, DeskError> {
+        let mut n = 0u64;
+        while n < max_records && self.step_one()?.is_some() {
             n += 1;
         }
         Ok(n)

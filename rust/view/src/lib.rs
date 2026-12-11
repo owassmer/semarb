@@ -6,6 +6,7 @@
 //! orthogonal streams/official releases/lifecycle signals/clock truths, and `--word` reserves.
 
 pub mod event;
+pub mod liquidity;
 pub mod source;
 pub mod state;
 pub mod terms;
@@ -14,20 +15,23 @@ pub use event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
     PositionFact, ReconciliationWindow, RfqAction, Stamp,
 };
-pub use source::RetainedSourceDocument;
+pub use source::{
+    ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
+    PostingInputs, RetainedSourceDocument,
+};
 pub use state::{
     AccountKey, AccountLedger, AcquisitionGapSummary, AcquisitionObligation, Book, BookKey,
     ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing, NormativeConflict,
     ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix, PositionKey,
     PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve, ReserveKey, RfqRecord,
-    SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision, StreamTickKey,
-    StreamTickState, TopQuote, View, WordState,
+    SharedResourceKey, SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision,
+    StreamTickKey, StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,
-    EndpointDecision, FeedManifestSpec, FeedPriority, FeeFormulaSpec, OrderEndpointConfig,
-    OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec, RateQuotaSpec,
-    RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind,
-    SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope,
-    VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority, OrderEndpointConfig,
+    OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec, PostingFormulaSpec,
+    RateQuotaSpec, RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec,
+    RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole,
+    TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
 };

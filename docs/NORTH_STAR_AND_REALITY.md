@@ -6,45 +6,52 @@ This document holds the full intended mechanism of SemArb and both sides of wher
 
 ---
 
-## Economic certificate contribution `a351726`, integrated with `d334821` — 10 December 2026
+## Economic integration with `779d81d` — 11 December 2026 UTC
 
-The contribution branch connects three executable admission paths to the actual Aeneas
-extraction: causal posting and account conservation with continuation reserves; exact
-nonlinear portfolio growth over projected real credal laws; and cash-derived policy growth
-per expected elapsed time under persistent whole laws. The policy result retains finite-horizon
-bias terms and checks one information-consistent policy, every structural funding prefix,
-and consistent occurrence and term identities. [Interfaces and proof scope](ECONOMIC_CERTIFICATES.md)
+The production decision path now compiles the canonical View into one sparse joint static
+portfolio problem per declared native currency and sends its witnesses through the exact
+kernel. The same capacity inventory feeds custody: distinct native BUY/SELL alternatives can
+share one source-bound resource without adding asynchronous mirror depth, and outstanding
+reservations survive restart and book-generation changes. Native route identities, governing
+rules, every snapshot/delta dependency and full declared program dimensions remain present.
+[Implementation and domain](ECONOMIC_INTEGRATION.md)
 
-The retained PMUS activities independently reconstruct $155.4499 from 2,676 postings; 1,258
-execution principals agree with signed native quantity and price, and fills plus 154
-resolutions leave the 228 observed position coordinates at zero. These are retained-data
-identities. The production collector still does not produce all facts required for the new
-source-supported inception admission, and neither new growth certificate yet determines the
-desk's production decision path. [Independent review](../reports/economic_certificate_review.md)
+The new shared-liquidity and sparse-certificate refinements contain 59 theorem declarations
+in ten modular files. They target the actual Aeneas-generated Rust functions. The complete Lean
+build and an independent direct audit passed: 114 audited modules, every one of the 113 local
+filesystem modules included, and zero custom or non-standard axioms. The general sparse growth
+result covers the supplied projected real credal family, including hard positivity in outcomes
+assigned zero probability. Source interpretation and the entire Rust state fold still require
+separate refinement; those are not consequences of the numerical certificate theorem.
+[Verification receipt](../reports/economic_integration_verification.json)
 
-The static precision control returns a gap below `3e-12`. Across 1,000 release checks, wall
-time was 1.724 ms median / 5.195 ms observed p99.9. A retained PMUS book with all 14 offers
-was 18.275 ms / 43.659 ms; that problem uses a declared benchmark fee of $0.0001 per contract
-and returns a candidate gap of about 0.02042. The microsecond requirement remains open.
-[Verification receipt](../reports/economic_certificate_verification.json)
+Native currency comes from contract evidence; it is no longer inferred from a USD balance
+rounding rule. Static brackets identify their own completed-fill domain and actual gap. They
+are not the full-universe continuing-growth bracket: semantic scope closure, calibrated joint
+laws, execution/queue/latency correspondence, capital recovery and all act kinds remain open.
+The supplied tape also lacks authenticated production/simulation capital correspondence, so
+its recorded account attestations are not labeled a reconciled live bankroll.
 
-The existing Lean world vocabulary already covers venue-neutral protocols, coverage and
-clearing declarations. `DeskFold` specifies concrete faithfulness obligations; it is not a
-proved instance for the current Rust fold. The added
-[LiquidityRepresentation](../lean/SemArb/World/LiquidityRepresentation.lean) proves how
-source-identified shared capacity, complete cash vectors, funding prefixes and executable
-quantity restrictions must be preserved before quote representations can be removed.
-Complementary payoffs alone do not identify shared orders. No acceptance outcome is marked
-complete by these component results.
+The conservation bridge retains original occurrence frames, selects independent source-bound
+posting formulas and verifies actual request/cursor coverage at the keeper's attestation cut.
+The retained PMUS controls reconstruct $155.4499 from 2,676 postings, with 1,258 native
+execution principals independently checked. This arithmetic identity does not establish all
+posting laws, inception coverage or complete position inventory. None of the supplied tape's
+accounts establishes the full production conservation admission. The later reported live IBKR
+$59 statement is distinct evidence and is not substituted for the IBKR balance on this tape.
+[Conservation measurement](../reports/sealed_tape_conservation.json)
 
-The branch integrates `d334821`'s generic session and acquisition changes with one native
-position ledger, optional valuation currency, separate realized/unrealized PnL and private
-position isolation. The extracted kernel and Lean sources remain identical to `a351726`.
-The independent review identified three open defects in the upstream `SharedBookMirror`:
-loss of an allowed BUY NO route under buy-only terms, stale raw liquidity after late mirror
-licensing, and failure to retire a projected book on a source-listing halt. That behavior
-is preserved in this integration and remains a B1/C1/F1 blocker. The review records the
-exact event traces and the native-route/shared-capacity distinction required for repair.
+Permanent economic records carry the exclusive source cut, exact witnesses, named domain and
+input commitment. Cold replay starts from a blank fold and reconstructs the same prefix.
+Capture records declaration JSON and original governing bytes; the current checkout supplies
+no hidden historical evidence. The real PMUS control reproduces the recorded decision and
+rejects changed input commitments and admission claims. Historical rolling archives must be
+available to the reader: the current archive interface reads a local verified archive directory,
+so cloud-only objects need restoration before historical replay.
+
+The complete test, extraction, timing and independent-review results are recorded in the
+verification receipt and [independent review](../reports/economic_integration_review.md).
+No acceptance outcome is marked complete by these component results.
 
 ---
 

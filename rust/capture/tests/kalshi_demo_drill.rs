@@ -3,8 +3,11 @@
 //!    (`20261210-kalshi-demo-order-drill/exchanges.jsonl` in the private evidence store, read
 //!    through `evidence`), proving
 //!    exact decoding, pre-send refusal of legacy `410` v1 endpoints and unfunded shards, V2
-//!    resting-create + cancel reserve lifecycle, exact fee equality (`$0.002100`), and exact
+//!    recorded create/cancel transport, exact fee equality (`$0.002100`), and exact
 //!    `$0.000000` balance tie-out (`$100.0000 -> $99.9679`).
+//!    A successful cancellation closes the reported remaining quantity, but these captures do
+//!    not establish complete amendment/execution lineage or a complete posting closure. Cash
+//!    and liquidity reservations stay held; this is not a completed C3 release-lifecycle drill.
 //! 2. `#[ignore]` live Kalshi demo exchange drill (`external-api.demo.kalshi.co`) executing real
 //!    V2 orders & cancels through `capture::run` (our own custodian, `--word` bound, `F_FULLFSYNC`
 //!    WAL, `wire` RSA-PSS signer, `Submitter` Unix socket, `codec::kalshi`, `intake::Fold`, `View`,
@@ -120,21 +123,373 @@ fn fmt_q_6(q: &Q) -> String {
     }
 }
 
+fn assert_recorded_cancellation_needs_closure(
+    view: &View,
+    account: &str,
+    client_order_id: &str,
+    response: &Value,
+) {
+    use view::state::OrderCancellationObligation as Need;
+    let order_id = response["order_id"].as_str().expect("cancel order id");
+    let ledger = view.account("kalshi", account, &usd()).expect("account");
+    let records = ledger
+        .order_cancellations
+        .get(order_id)
+        .expect("native cancellation evidence");
+    let record = records.last().expect("matching-engine cancellation");
+    assert_eq!(record.order_id, order_id);
+    assert_eq!(record.client_order_id.as_deref(), Some(client_order_id));
+    assert!(
+        record.canceled_quantity
+            == parse_q(response["reduced_by"].as_str().expect("canceled quantity"))
+    );
+    assert!(
+        record.effective_at
+            == codec::num::unix_millis_instant(
+                "kalshi",
+                response["ts_ms"].as_i64().expect("engine time")
+            )
+    );
+    assert!(view.has_retained_source(&record.source));
+    assert!(
+        record.source.digest
+            == view::source::sha256_digest(&serde_json::to_vec(response).expect("native response"))
+    );
+    let order = &ledger.orders[order_id];
+    assert!(order.terminal);
+    assert!(
+        order.filled.is_none(),
+        "a cancel response does not state lifetime executions"
+    );
+    assert!(
+        order.stated_filled_lower_bound.is_some(),
+        "prior execution observations stay recorded"
+    );
+    assert!(matches!(
+        ledger.check_order_cumulative(order_id),
+        Some(exact::cumulative::Cumulative::MissingStatedFilled { .. })
+    ));
+    assert_eq!(
+        view.order_cancellation_obligations("kalshi", account, &usd(), order_id),
+        vec![
+            Need::FinalExecutionCountAndQuantityLineage,
+            Need::CompletePostingClosure
+        ]
+    );
+    let reserve = view
+        .open_reserves()
+        .get(&(
+            "kalshi".to_owned(),
+            account.to_owned(),
+            client_order_id.to_owned(),
+        ))
+        .expect("unresolved order reserve");
+    assert!(
+        reserve.worst_debit == reserve.original_debit,
+        "no inferred debit release"
+    );
+    assert!(
+        view.has_client_order_id("kalshi", account, client_order_id),
+        "order tombstone survives"
+    );
+}
+
+#[test]
+fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure() {
+    let raw = String::from_utf8(evidence::read(
+        "20261210-kalshi-demo-order-drill/exchanges.jsonl",
+    ))
+    .expect("capture");
+    let exchanges: Vec<Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("exchange"))
+        .collect();
+    let original_create = exchanges[3]["response_body"].clone();
+    let original_cancel = exchanges[6]["response_body"].clone();
+    let account = "cancel-evidence-control";
+    let client = original_create["client_order_id"]
+        .as_str()
+        .expect("client id");
+    let order_id = original_create["order_id"].as_str().expect("order id");
+    for (prior_filled, reduced_by, dispatch) in [
+        ("0.00", "1.00", DispatchOutcome::Accepted),
+        ("0.00", "0.50", DispatchOutcome::Accepted),
+        ("0.50", "1.00", DispatchOutcome::Accepted),
+        ("0.00", "1.00", DispatchOutcome::WireUncertain),
+    ] {
+        let mut view = View::new();
+        let mut cut = 0;
+        let mut apply = |view: &mut View, events: Vec<Event>| {
+            for event in events {
+                cut += 1;
+                view.apply(
+                    cut,
+                    Stamp {
+                        wall_ns: 1_796_885_212_000_000_000 + cut,
+                        monotonic_ns: cut,
+                    },
+                    &event,
+                );
+            }
+        };
+        apply(
+            &mut view,
+            vec![
+                Event::OrderSubmitted {
+                    client_order_id: client.to_owned(),
+                    origin: "kalshi".to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    worst_debit: parse_q("1"),
+                    worst_loss: parse_q("1"),
+                },
+                Event::OrderDispatched {
+                    client_order_id: client.to_owned(),
+                    origin: "kalshi".to_owned(),
+                    account: account.to_owned(),
+                    outcome: dispatch,
+                },
+            ],
+        );
+        // Constructed counterfactuals change one native response field at a time; the positive
+        // transport/control fields and order identities come from the retained exchange.
+        let mut create = original_create.clone();
+        create["fill_count"] = json!(prior_filled);
+        apply(
+            &mut view,
+            codec::kalshi::decode(
+                "rest/order",
+                account,
+                0,
+                &serde_json::to_vec(&create).expect("create"),
+            )
+            .expect("create ack"),
+        );
+        let lower_bound_cut = view
+            .account("kalshi", account, &usd())
+            .expect("account")
+            .orders[order_id]
+            .stated_filled_lower_bound
+            .as_ref()
+            .expect("observed count")
+            .1;
+        let mut cancel = original_cancel.clone();
+        cancel["reduced_by"] = json!(reduced_by);
+        let bytes = serde_json::to_vec(&cancel).expect("cancel");
+        apply(
+            &mut view,
+            codec::kalshi::decode("rest/order", account, 0, &bytes).expect("cancel ack"),
+        );
+        assert_recorded_cancellation_needs_closure(&view, account, client, &cancel);
+        let order = &view
+            .account("kalshi", account, &usd())
+            .expect("account")
+            .orders[order_id];
+        let (lower, at) = order
+            .stated_filled_lower_bound
+            .as_ref()
+            .expect("count lower bound");
+        assert!(*lower == parse_q(prior_filled));
+        assert_eq!(
+            *at, lower_bound_cut,
+            "cancellation must preserve the original observation cut"
+        );
+
+        apply(
+            &mut view,
+            codec::kalshi::decode("rest/order", account, 0, &bytes).expect("duplicate cancel"),
+        );
+        assert_eq!(
+            view.account("kalshi", account, &usd())
+                .expect("account")
+                .order_cancellations[order_id]
+                .len(),
+            1
+        );
+        apply(
+            &mut view,
+            codec::kalshi::decode(
+                "rest/order",
+                account,
+                0,
+                &serde_json::to_vec(&original_create).expect("stale create"),
+            )
+            .expect("stale ack"),
+        );
+        apply(
+            &mut view,
+            vec![Event::Fill {
+                origin: "kalshi".to_owned(),
+                account: account.to_owned(),
+                asset: usd(),
+                listing: exact::name::Agreement::of(Scoped::of(
+                    b"kalshi market",
+                    b"late-fill-control",
+                )),
+                order_id: order_id.to_owned(),
+                trade_id: "late-fill-control".to_owned(),
+                side: exact::schema::Side::Buy,
+                price: parse_q("0.01"),
+                qty: parse_q("0.25"),
+                fee: Q::zero(),
+            }],
+        );
+        assert_recorded_cancellation_needs_closure(&view, account, client, &cancel);
+        assert!(matches!(
+            view.account("kalshi", account, &usd())
+                .expect("account")
+                .check_order_cumulative(order_id),
+            Some(exact::cumulative::Cumulative::MissingStatedFilled { fills: 1, .. })
+        ));
+
+        let mut wrong_order = cancel.clone();
+        wrong_order["order_id"] = json!("unmatched-cancellation-control");
+        wrong_order
+            .as_object_mut()
+            .expect("object")
+            .remove("client_order_id");
+        apply(
+            &mut view,
+            codec::kalshi::decode(
+                "rest/order",
+                account,
+                0,
+                &serde_json::to_vec(&wrong_order).expect("wrong order"),
+            )
+            .expect("unmatched cancel record"),
+        );
+        assert!(view
+            .order_cancellation_obligations(
+                "kalshi",
+                account,
+                &usd(),
+                "unmatched-cancellation-control"
+            )
+            .contains(&view::state::OrderCancellationObligation::OrderIdentityUnbound));
+        assert_recorded_cancellation_needs_closure(&view, account, client, &cancel);
+    }
+
+    // The older generic terminal/None representation cannot preserve an exact zero merely
+    // because an earlier snapshot said zero, especially when canceled and prior quantities differ.
+    let mut view = View::new();
+    for event in codec::kalshi::decode(
+        "rest/order",
+        account,
+        0,
+        &serde_json::to_vec(&original_create).expect("create"),
+    )
+    .expect("create ack")
+    {
+        view.apply(
+            1,
+            Stamp {
+                wall_ns: 1,
+                monotonic_ns: 1,
+            },
+            &event,
+        );
+    }
+    view.apply(
+        2,
+        Stamp {
+            wall_ns: 2,
+            monotonic_ns: 2,
+        },
+        &Event::OrderState {
+            origin: "kalshi".to_owned(),
+            account: account.to_owned(),
+            asset: usd(),
+            listing: exact::name::Agreement::of(Scoped::of(b"kalshi market", b"")),
+            order_id: order_id.to_owned(),
+            client_order_id: client.to_owned(),
+            side: exact::schema::Side::Buy,
+            limit: Q::zero(),
+            qty: parse_q("0.50"),
+            filled: None,
+            terminal: true,
+            status: "canceled".to_owned(),
+        },
+    );
+    assert!(view
+        .account("kalshi", account, &usd())
+        .expect("account")
+        .orders[order_id]
+        .filled
+        .is_none());
+    for event in codec::kalshi::decode(
+        "rest/order",
+        account,
+        0,
+        &serde_json::to_vec(&original_cancel).expect("cancel"),
+    )
+    .expect("cancel evidence")
+    .into_iter()
+    .filter(|event| !matches!(event, Event::SourceServed { .. }))
+    {
+        view.apply(
+            3,
+            Stamp {
+                wall_ns: 3,
+                monotonic_ns: 3,
+            },
+            &event,
+        );
+    }
+    assert!(view
+        .order_cancellation_obligations("kalshi", account, &usd(), order_id)
+        .contains(&view::state::OrderCancellationObligation::RetainedCancellationSourceMissing));
+    let mut missing_time = original_cancel.clone();
+    missing_time
+        .as_object_mut()
+        .expect("object")
+        .remove("ts_ms");
+    assert!(codec::kalshi::decode(
+        "rest/order",
+        account,
+        0,
+        &serde_json::to_vec(&missing_time).expect("missing time")
+    )
+    .is_err());
+    let mut rejected = original_cancel;
+    rejected["error"] = json!({"code":"request_timeout"});
+    assert!(codec::kalshi::decode(
+        "rest/order",
+        account,
+        0,
+        &serde_json::to_vec(&rejected).expect("error reply")
+    )
+    .is_err());
+}
+
 #[test]
 fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
-    let raw = String::from_utf8(evidence::read("20261210-kalshi-demo-order-drill/exchanges.jsonl"))
-        .expect("reviewer kalshi demo exchanges.jsonl is UTF-8");
+    let raw = String::from_utf8(evidence::read(
+        "20261210-kalshi-demo-order-drill/exchanges.jsonl",
+    ))
+    .expect("reviewer kalshi demo exchanges.jsonl is UTF-8");
     let exchanges: Vec<Value> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse exchange json"))
         .collect();
-    assert_eq!(exchanges.len(), 20, "expected all 20 captured demo exchanges");
+    assert_eq!(
+        exchanges.len(),
+        20,
+        "expected all 20 captured demo exchanges"
+    );
 
     let mut view = View::new();
     let sources_dir = repo_root().join("rows/sources");
     for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
-        view.apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+        view.apply(
+            0,
+            Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            &ev,
+        );
     }
     let mut cut: u64 = 1;
     let mut apply = |v: &mut View, evs: Vec<Event>| {
@@ -253,7 +608,8 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
         codec::kalshi::decode("rest/order", account, 0, &rsp_04).expect("decode #04 V2 create ack"),
     );
     assert_eq!(
-        view.exchange_order_id_for("kalshi", account, &cid_04).as_deref(),
+        view.exchange_order_id_for("kalshi", account, &cid_04)
+            .as_deref(),
         Some("01a25eb4-bd68-7eef-97cf-de7215aba516")
     );
     assert_eq!(view.open_reserves().len(), 1);
@@ -288,8 +644,14 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
     );
     assert_eq!(
         view.open_reserves().len(),
-        0,
-        "confirmed full zero-fill V2 cancel must release buying-power reserve"
+        1,
+        "cancel quantity alone does not establish lifetime executions or complete postings"
+    );
+    assert_recorded_cancellation_needs_closure(
+        &view,
+        account,
+        &cid_04,
+        &exchanges[6]["response_body"],
     );
 
     // #09, #10, #15, #11, #12, #13: Real filled IOC order on KXTEMPNYCHS-26DEC1002-T38.99
@@ -426,19 +788,32 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
 
 #[test]
 fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
-    let raw = String::from_utf8(evidence::read("20261210-kalshi-demo-rust-drill/exchanges.jsonl"))
-        .expect("rust custodian demo exchanges.jsonl is UTF-8");
+    let raw = String::from_utf8(evidence::read(
+        "20261210-kalshi-demo-rust-drill/exchanges.jsonl",
+    ))
+    .expect("rust custodian demo exchanges.jsonl is UTF-8");
     let entries: Vec<Value> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse jsonl"))
         .collect();
-    assert_eq!(entries.len(), 27, "expected all 27 archived rust demo drill entries");
+    assert_eq!(
+        entries.len(),
+        27,
+        "expected all 27 archived rust demo drill entries"
+    );
 
     let mut view = View::new();
     let sources_dir = repo_root().join("rows/sources");
     for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms") {
-        view.apply(0, Stamp { wall_ns: 0, monotonic_ns: 0 }, &ev);
+        view.apply(
+            0,
+            Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            &ev,
+        );
     }
     let mut cut: u64 = 1;
     let mut apply = |v: &mut View, evs: Vec<Event>| {
@@ -518,6 +893,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
 
     // Replay all 5 verbatim tape acks (`bid` create+cancel, `ask` create+cancel, IOC fill):
     for (req_idx, ack_idx) in [(12usize, 22usize), (15usize, 24usize)] {
+        let previously_held = view.open_reserves().len();
         let cid = entries[req_idx]["request_body"]["client_order_id"]
             .as_str()
             .expect("cid")
@@ -552,8 +928,8 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
             )
             .expect("decode create ack"),
         );
-        assert_eq!(view.open_reserves().len(), 1);
-        // Zero-reserve cancel submission + Accepted + CancelOrderV2Response -> open_reserves == 0!
+        assert_eq!(view.open_reserves().len(), previously_held + 1);
+        // A zero-debit cancel command does not close the original order's posting obligations.
         let cxl_cid = format!("cxl-{cid}");
         apply(
             &mut view,
@@ -584,7 +960,13 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
             )
             .expect("decode cancel ack"),
         );
-        assert_eq!(view.open_reserves().len(), 0);
+        assert_eq!(view.open_reserves().len(), previously_held + 1);
+        assert_recorded_cancellation_needs_closure(
+            &view,
+            account,
+            &cid,
+            &entries[ack_idx + 1]["response_body"],
+        );
         assert!(view.has_client_order_id("kalshi", account, &cid));
         assert!(view.has_client_order_id("kalshi", account, &cxl_cid));
     }
@@ -622,8 +1004,16 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
             .expect("fee_cost"),
     );
     assert!(fees[0] == posted_fee && posted_fee == parse_q("0.003400"));
-    let bal_before = parse_q(entries[1]["response_body"]["balance_dollars"].as_str().expect("b1"));
-    let bal_after = parse_q(entries[20]["response_body"]["balance_dollars"].as_str().expect("b2"));
+    let bal_before = parse_q(
+        entries[1]["response_body"]["balance_dollars"]
+            .as_str()
+            .expect("b1"),
+    );
+    let bal_after = parse_q(
+        entries[20]["response_body"]["balance_dollars"]
+            .as_str()
+            .expect("b2"),
+    );
     assert!(bal_before.sub(&parse_q("0.0500").add(&posted_fee)) == bal_after);
 }
 
@@ -685,9 +1075,14 @@ fn demo_request_json(
         .sign_request(method, host, target)
         .expect("sign request");
     let t0 = Instant::now();
-    let mut conn =
-        HttpConnection::connect(host, 443, trust, Duration::from_secs(10), Some(Duration::from_secs(15)))
-            .expect("TLS connect demo");
+    let mut conn = HttpConnection::connect(
+        host,
+        443,
+        trust,
+        Duration::from_secs(10),
+        Some(Duration::from_secs(15)),
+    )
+    .expect("TLS connect demo");
     let stop_flag = AtomicBool::new(false);
     let resp = conn
         .request(method, target, &headers, None, &stop_flag)
@@ -710,7 +1105,11 @@ fn demo_request_json(
             }
         }
     }
-    let summary_body = if redacted.get("markets").and_then(Value::as_array).is_some_and(|a| a.len() > 2) {
+    let summary_body = if redacted
+        .get("markets")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.len() > 2)
+    {
         json!({ "markets_count": redacted["markets"].as_array().expect("arr").len() })
     } else {
         redacted
@@ -869,8 +1268,13 @@ fn live_kalshi_demo_order_drill() {
     }
 
     // 1. Live demo pre-seed: balance + shard breakdown + open shard-0 market + series + event + shard-2 market!
-    let (st_b1, bal_before_val, bal_before_raw) =
-        demo_get_json(host, "/trade-api/v2/portfolio/balance", &creds, &trust, &mut transcript);
+    let (st_b1, bal_before_val, bal_before_raw) = demo_get_json(
+        host,
+        "/trade-api/v2/portfolio/balance",
+        &creds,
+        &trust,
+        &mut transcript,
+    );
     assert_eq!(st_b1, 200, "demo balance GET must return 200");
     let bal_before = parse_q(
         bal_before_val["balance_dollars"]
@@ -895,10 +1299,7 @@ fn live_kalshi_demo_order_drill() {
         let Some(inst) = parse_rfc3339("kalshi-demo", ct) else {
             return false;
         };
-        !matches!(
-            inst.ticks_ns().compare(min_close_utc.ticks_ns()),
-            Cmp::Less
-        )
+        !matches!(inst.ticks_ns().compare(min_close_utc.ticks_ns()), Cmp::Less)
     };
 
     let mut resting_mkt: Option<Value> = None;
@@ -957,7 +1358,8 @@ fn live_kalshi_demo_order_drill() {
                     .and_then(|s| read_decimal(s.as_bytes(), Exponents::None));
                 let has_cheap_ask = ya.is_some_and(|ask| {
                     ask.is_positive() && !matches!(ask.compare(&parse_q("0.25")), Cmp::Greater)
-                }) && ya_sz.is_some_and(|sz| sz.compare(&Q::one()) != Cmp::Less);
+                }) && ya_sz
+                    .is_some_and(|sz| sz.compare(&Q::one()) != Cmp::Less);
                 if has_cheap_ask {
                     checked_books += 1;
                     let ob_target = format!("/trade-api/v2/markets/{t}/orderbook");
@@ -1253,16 +1655,18 @@ fn live_kalshi_demo_order_drill() {
     // Confirm on live demo via GET `/trade-api/v2/portfolio/orders/{order_id}` (polling async read replica)!
     let (st_g, get_ord, tries_g, lag_g_ms) =
         demo_get_order_eventually(host, &rest_oid, &creds, &trust, &mut transcript);
-    assert_eq!(st_g, 200, "GET order {rest_oid} failed after {tries_g} tries: {get_ord}");
+    assert_eq!(
+        st_g, 200,
+        "GET order {rest_oid} failed after {tries_g} tries: {get_ord}"
+    );
     assert_eq!(get_ord["order"]["status"], "resting");
     println!(
         "LIVE ORDER 1 READ-BACK: status=resting tries={tries_g} replication_lag_ms={lag_g_ms}"
     );
 
     // Cancel through OUR OWN custodian (`DELETE /trade-api/v2/portfolio/events/orders/{id}?market_ticker={ticker}`)!
-    let cancel_target = format!(
-        "/trade-api/v2/portfolio/events/orders/{rest_oid}?market_ticker={resting_ticker}"
-    );
+    let cancel_target =
+        format!("/trade-api/v2/portfolio/events/orders/{rest_oid}?market_ticker={resting_ticker}");
     let ack_cancel = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -1289,10 +1693,14 @@ fn live_kalshi_demo_order_drill() {
     assert_eq!(errs2, 0, "zero decode errors after V2 cancel ack");
     assert_eq!(
         after_cxl_fold.view().open_reserves().len(),
-        0,
-        "zero-fill V2 cancel must release open buying-power reserve cleanly"
+        1,
+        "cancel transport succeeded; causal posting closure remains required"
     );
-    println!("LIVE ORDER 1 CANCELED: order_id={rest_oid} reply={ack_cancel} open_reserves=0");
+    assert!(after_cxl_fold
+        .view()
+        .order_cancellation_obligations("kalshi", &account, &usd(), &rest_oid)
+        .contains(&view::state::OrderCancellationObligation::CompletePostingClosure));
+    println!("LIVE ORDER 1 CANCELED: order_id={rest_oid} reply={ack_cancel}; reservation held pending causal closure");
 
     // 5b. LIVE V2 ORDER #2: Post-only resting ASK (`side: "ask"`, 1.00 @ $0.9900 YES = $0.0100 outlay)
     //     + live GET check (`action: "sell"`, `book_side: "ask"`) + live V2 DELETE cancel!
@@ -1350,18 +1758,20 @@ fn live_kalshi_demo_order_drill() {
         .view()
         .exchange_order_id_for("kalshi", &account, &cid_ask)
         .expect("View must have bound exchange order_id for ask!");
-    assert_eq!(after_ask_fold.view().open_reserves().len(), 1);
+    assert_eq!(after_ask_fold.view().open_reserves().len(), 2);
     let (st_ga, get_ask, tries_ga, lag_ga_ms) =
         demo_get_order_eventually(host, &ask_oid, &creds, &trust, &mut transcript);
-    assert_eq!(st_ga, 200, "GET ask order {ask_oid} failed after {tries_ga} tries: {get_ask}");
+    assert_eq!(
+        st_ga, 200,
+        "GET ask order {ask_oid} failed after {tries_ga} tries: {get_ask}"
+    );
     assert_eq!(get_ask["order"]["status"], "resting");
     assert_eq!(get_ask["order"]["book_side"], "ask");
     assert_eq!(get_ask["order"]["action"], "sell");
     println!("LIVE ORDER 2 (ASK) ACCEPTED: ticker={resting_ticker} order_id={ask_oid} bound=${bound_ask_str} reply={ack_ask} readback_tries={tries_ga} lag_ms={lag_ga_ms}");
 
-    let cancel_ask_target = format!(
-        "/trade-api/v2/portfolio/events/orders/{ask_oid}?market_ticker={resting_ticker}"
-    );
+    let cancel_ask_target =
+        format!("/trade-api/v2/portfolio/events/orders/{ask_oid}?market_ticker={resting_ticker}");
     let ack_cancel_ask = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -1388,14 +1798,22 @@ fn live_kalshi_demo_order_drill() {
     assert_eq!(errs_ask2, 0, "zero decode errors after V2 ask cancel ack");
     assert_eq!(
         after_cxl_fold.view().open_reserves().len(),
-        0,
-        "zero-fill V2 ask cancel must release open buying-power reserve cleanly"
+        2,
+        "both canceled orders retain unresolved posting reservations"
     );
-    println!("LIVE ORDER 2 (ASK) CANCELED: order_id={ask_oid} reply={ack_cancel_ask} open_reserves=0");
+    assert!(after_cxl_fold
+        .view()
+        .order_cancellation_obligations("kalshi", &account, &usd(), &ask_oid)
+        .contains(&view::state::OrderCancellationObligation::CompletePostingClosure));
+    println!("LIVE ORDER 2 (ASK) CANCELED: order_id={ask_oid} reply={ack_cancel_ask}; reservation held pending causal closure");
 
     // 6. LIVE V2 ORDER #3: IOC bid through OUR OWN custodian (filled if cheap ask exists on shard 0!)
     let (ioc_ticker, ioc_px_str, expect_fill) = match ioc_mkt {
-        Some((ref m, ref px)) => (m["ticker"].as_str().expect("t").to_owned(), px.clone(), true),
+        Some((ref m, ref px)) => (
+            m["ticker"].as_str().expect("t").to_owned(),
+            px.clone(),
+            true,
+        ),
         None => (resting_ticker.clone(), "0.0100".to_owned(), false),
     };
     let cid_ioc = format!("sa-ioc-{run_id}");
@@ -1465,9 +1883,7 @@ fn live_kalshi_demo_order_drill() {
         let mut r = TapeReader::open(&dir).expect("open tape for ioc ack");
         while let Some(env) = r.read_next().expect("read_next") {
             if let Record::Frame {
-                channel,
-                payload,
-                ..
+                channel, payload, ..
             } = env.record
             {
                 if channel == "rest/order" {
@@ -1501,8 +1917,13 @@ fn live_kalshi_demo_order_drill() {
         );
         assert_eq!(st_f, 200);
         fills_val = fv;
-        let (st_b2, bv, _) =
-            demo_get_json(host, "/trade-api/v2/portfolio/balance", &creds, &trust, &mut transcript);
+        let (st_b2, bv, _) = demo_get_json(
+            host,
+            "/trade-api/v2/portfolio/balance",
+            &creds,
+            &trust,
+            &mut transcript,
+        );
         assert_eq!(st_b2, 200);
         bal_after_val = bv;
         let (st_ro, rv, _) = demo_get_json(
@@ -1515,9 +1936,10 @@ fn live_kalshi_demo_order_drill() {
         assert_eq!(st_ro, 200);
         resting_after = rv;
 
-        let has_fill = fills_val["fills"]
-            .as_array()
-            .is_some_and(|fs| fs.iter().any(|f| f["order_id"].as_str() == Some(ioc_oid.as_str())));
+        let has_fill = fills_val["fills"].as_array().is_some_and(|fs| {
+            fs.iter()
+                .any(|f| f["order_id"].as_str() == Some(ioc_oid.as_str()))
+        });
         let resting_zero = resting_after["orders"]
             .as_array()
             .is_some_and(|os| os.is_empty());

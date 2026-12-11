@@ -700,10 +700,10 @@ mod tests {
             .count()
     }
 
-    /// From two rows on, a row's bits do not depend on the rows beside it; a row alone takes
-    /// another path and gives other bits. So a lone record is stepped beside a padding row.
+    /// Padded rows agree with batched rows bit for bit. Some devices choose a different
+    /// matrix kernel for one row, but a numerical difference is not required by that choice.
     #[test]
-    fn a_row_alone_takes_another_path_and_rows_beside_it_change_nothing() {
+    fn padding_and_neighboring_rows_preserve_the_subject_and_its_own_input_matters() {
         let device = Device::flex();
         let weights = Weights::of(&HostWeights::seeded(1), &device);
         let x = inputs(2, 3 * X);
@@ -715,15 +715,33 @@ mod tests {
             ))
             .expect("read back")
         };
-        let alone = step(1);
         let two = step(2);
         let three = step(3);
         assert_eq!(differing(&two[..D], &three[..D]), 0);
         assert_eq!(differing(&two[D..2 * D], &three[D..2 * D]), 0);
+
+        let mut padded_x = x[..2 * X].to_vec();
+        let mut padded_h = h[..2 * D].to_vec();
+        padded_x[X..].fill(0.0);
+        padded_h[D..].fill(0.0);
+        let padded = read_back(weights.cell(
+            first_rows(&padded_h, 2, D, &device),
+            first_rows(&padded_x, 2, X, &device),
+        ))
+        .expect("read padded row");
+        assert_eq!(differing(&padded[..D], &two[..D]), 0);
+
+        padded_x[0] += 1.0;
+        let changed = read_back(weights.cell(
+            first_rows(&padded_h, 2, D, &device),
+            first_rows(&padded_x, 2, X, &device),
+        ))
+        .expect("read changed subject");
         assert!(
-            differing(&alone[..D], &two[..D]) > 0,
-            "a row alone gave the bits it gives beside another"
+            differing(&padded[..D], &changed[..D]) > 0,
+            "the subject's own changed input must affect its state"
         );
+        assert_eq!(differing(&padded[D..], &changed[D..]), 0);
     }
 
     /// The cell's gradient, by Burn's autodiff, against a central difference of its value.

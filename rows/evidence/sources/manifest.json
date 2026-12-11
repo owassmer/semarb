@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 373,
-  "total_bytes": 19128271,
+  "document_count": 374,
+  "total_bytes": 19138228,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -7222,6 +7222,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/yaml",
       "bytes": 408110
+    },
+    {
+      "doc_key": "pmus_portfolio_overview",
+      "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+      "file": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+      "url": "https://docs.polymarket.us/api-reference/portfolio/overview.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US",
+      "fetched_utc": "2026-12-11T04:10:54.960623+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 9957
     }
   ]
 }

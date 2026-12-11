@@ -7,6 +7,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
 exact = { path = "../exact" }
 serde_json = { version = "1", features = ["arbitrary_precision"] }

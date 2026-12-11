@@ -88,6 +88,58 @@ impl GoverningQueue {
         true
     }
 
+    /// Enqueue every `https://` governing source URL declared in canonical decoded [`view::Event`]s
+    /// (`Event::ListingDeclared` / `Event::AgreementTerms` `ParamValue::Source` with registry
+    /// `b"url"`). Guaranteeing 100% bijection with `View`'s `GoverningSourceUnfetched` obligations
+    /// across every venue, REST endpoint, and WebSocket listing announcement.
+    pub fn enqueue_from_events(&self, events: &[view::Event]) -> usize {
+        let mut added = 0usize;
+        for ev in events {
+            let params = match ev {
+                view::Event::ListingDeclared { params, .. }
+                | view::Event::AgreementTerms { params, .. } => params.as_slice(),
+                view::Event::VenueTermDeclared(_)
+                | view::Event::BookSnapshot { .. }
+                | view::Event::BookUpdates { .. }
+                | view::Event::TradePrint { .. }
+                | view::Event::RfqSignal { .. }
+                | view::Event::Determination { .. }
+                | view::Event::SettlementFinalized { .. }
+                | view::Event::StreamTick { .. }
+                | view::Event::OfficialRelease { .. }
+                | view::Event::LifecycleSignal { .. }
+                | view::Event::ClockReading { .. }
+                | view::Event::BalanceAttested { .. }
+                | view::Event::PositionAttested { .. }
+                | view::Event::CashPosting { .. }
+                | view::Event::HistoryWindow { .. }
+                | view::Event::OrderState { .. }
+                | view::Event::Fill { .. }
+                | view::Event::SourceServed { .. }
+                | view::Event::SourceUnavailable { .. }
+                | view::Event::Maintenance { .. }
+                | view::Event::WordStated { .. }
+                | view::Event::OrderSubmitted { .. }
+                | view::Event::OrderDispatched { .. }
+                | view::Event::ForecastIssued { .. }
+                | view::Event::AccountEvidence { .. }
+                | view::Event::PositionEvidence { .. } => continue,
+            };
+            for p in params {
+                if let exact::schema::ParamValue::Source { source } = &p.value {
+                    if source.id().registry() == b"url" {
+                        if let Ok(url) = std::str::from_utf8(source.id().code()) {
+                            if self.enqueue_url(url) {
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        added
+    }
+
     /// Walk any venue JSON payload (events, markets, series, listings) and immediately enqueue
     /// every declared governing URL field.
     pub fn extract_and_enqueue_from_json(&self, val: &Value) -> usize {
@@ -121,8 +173,13 @@ fn collect_governing_urls(val: &Value, out: &mut Vec<String>) {
                 if matches!(
                     k.as_str(),
                     "contract_terms_url"
+                        | "contractTermsUrl"
+                        | "contract_url"
+                        | "contractUrl"
                         | "rules_url"
+                        | "rulesUrl"
                         | "rulebook_url"
+                        | "rulebookUrl"
                         | "settlement_source_url"
                         | "methodology_url"
                         | "terms_url"
@@ -210,9 +267,13 @@ fn encode_base64(input: &[u8]) -> String {
         let b1 = if has1 { input[i + 1] } else { 0 };
         let b2 = if has2 { input[i + 2] } else { 0 };
         out.push(char::from(TABLE[usize::from(b0 >> 2)]));
-        out.push(char::from(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))]));
+        out.push(char::from(
+            TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
         if has1 {
-            out.push(char::from(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))]));
+            out.push(char::from(
+                TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
+            ));
         } else {
             out.push('=');
         }
@@ -496,8 +557,8 @@ mod tests {
     }
 
     #[test]
-    fn governing_worker_fetches_verifies_sha256_closes_obligation_and_handles_ordered_amendment_and_404()
-    {
+    fn governing_worker_fetches_verifies_sha256_closes_obligation_and_handles_ordered_amendment_and_404(
+    ) {
         let cert = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
         let cert_der = cert.cert.der().to_vec();
         let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
@@ -660,12 +721,20 @@ mod tests {
         ));
         let lineage = fold.view().source_lineage(&src_ok).expect("lineage");
         assert_eq!(
-            lineage.active().expect("active").body.as_ref().map(view::RetainedSourceDocument::bytes),
+            lineage
+                .active()
+                .expect("active")
+                .body
+                .as_ref()
+                .map(view::RetainedSourceDocument::bytes),
             Some(b"Kalshi CPI Official Rulebook v2 Amended".as_slice())
         );
         assert!(matches!(
             fold.view().source_resolution(&src_404),
-            SourceResolution::Unavailable { status_code: 404, .. }
+            SourceResolution::Unavailable {
+                status_code: 404,
+                ..
+            }
         ));
 
         let _ = std::fs::remove_dir_all(&dir);

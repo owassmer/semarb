@@ -385,6 +385,23 @@ fn reference_order(left: &Reference, right: &Reference) -> Ordering {
 }
 
 impl Corpus {
+    /// Build a [`Corpus`] populated with every fetched governing artifact body currently active in
+    /// `view.source_lineages()` (eliminating empty `Corpus::default()` reads).
+    pub fn from_view(view: &View) -> Self {
+        let mut corpus = Self::default();
+        for lineage in view.source_lineages().values() {
+            if let Some(active) = lineage.revisions.get(lineage.active_index) {
+                if let Some(ref bytes) = active.body {
+                    if let Ok(doc) = Document::of(active.version.clone(), Arc::from(bytes.bytes()))
+                    {
+                        let _ = corpus.receive(doc);
+                    }
+                }
+            }
+        }
+        corpus
+    }
+
     /// A body arrived. An existing reading of the same bytes remains valid.
     pub fn receive(&mut self, document: Document) -> Vec<Source> {
         let name = Name(document.version.source.clone());

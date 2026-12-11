@@ -347,6 +347,27 @@
           "file": "sources/0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad.md",
           "from": "orderbook_delta",
           "through": "market_lifecycle_v2"
+        },
+        {
+          "doc_key": "kalshi_rate_limits",
+          "sha256": "89d3ebd2c87974bb5baa0a7f82aeb59e66315b44ae3914f3a27d1c1bee99c98d",
+          "file": "sources/89d3ebd2c87974bb5baa0a7f82aeb59e66315b44ae3914f3a27d1c1bee99c98d.md",
+          "from": "GET /portfolio/balance",
+          "through": "rather than polling balance."
+        },
+        {
+          "doc_key": "kalshi_predictions_sbe_v1",
+          "sha256": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
+          "file": "sources/1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040.md",
+          "from": "Offer `kalshi.predictions.sbe.v1`",
+          "through": "Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1"
+        },
+        {
+          "doc_key": "kalshi_predictions_sbe_xml",
+          "sha256": "bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16",
+          "file": "sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml",
+          "from": "package=\"kalshi.predictions.sbe\"",
+          "through": "Predictions WebSocket output for kalshi.predictions.sbe.v1."
         }
       ],
       "why": "Complete declarative Kalshi REST pagination (open/closed/settled/multivariate events, series, incentives, RFQs, limits, balances, positions, orders, order groups, subaccounts, historical cutoffs/fills/orders/positions, cash streams) and dual-host diff-chunked WebSocket v2 feeds.",
@@ -370,20 +391,8 @@
             "pagination": { "kind": "single" },
             "every_n_cycles": 10,
             "phase_offset": 0,
-            "live_rate_limit_field": "read_limit"
-          },
-          {
-            "channel": "rest/events",
-            "path": "/trade-api/v2/events?status=open&with_nested_markets=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
-            "every_n_cycles": 1,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
+            "live_rate_limit_path": ["read", "refill_rate"],
+            "live_rate_limit_divisor": 10
           },
           {
             "channel": "rest/balance",
@@ -393,8 +402,13 @@
             "auth_only": true,
             "priority": "live_discovery",
             "pagination": { "kind": "single" },
-            "every_n_cycles": 1,
-            "phase_offset": 0
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedicated_quota": {
+              "permits_per_sec": 1,
+              "burst": 1,
+              "cancel_reserve": 0
+            }
           },
           {
             "channel": "rest/positions",
@@ -438,6 +452,68 @@
             "priority": "live_discovery",
             "pagination": { "kind": "single" },
             "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/events",
+            "path": "/trade-api/v2/events?status=open&with_nested_markets=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
+          },
+          {
+            "channel": "rest/series",
+            "path": "/trade-api/v2/series?include_product_metadata=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/events",
+            "path": "/trade-api/v2/events?status=unopened&with_nested_markets=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/rfqs",
+            "path": "/trade-api/v2/communications/rfqs?status=open",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/positions",
+            "path": "/trade-api/v2/portfolio/positions?settlement_status=settled",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "every_n_cycles": 10,
             "phase_offset": 0
           },
           {
@@ -551,18 +627,6 @@
             "phase_offset": 0
           },
           {
-            "channel": "rest/series",
-            "path": "/trade-api/v2/series?include_product_metadata=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 10,
-            "phase_offset": 0,
-            "extract_governing_urls": true
-          },
-          {
             "channel": "rest/incentives",
             "path": "/trade-api/v2/incentive_programs?status=active",
             "host_kind": "primary",
@@ -571,7 +635,8 @@
             "priority": "history_backfill",
             "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "next_cursor", "limit": 1000, "full_walk_once": false, "stamp_genesis": false },
             "every_n_cycles": 10,
-            "phase_offset": 0
+            "phase_offset": 0,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/multivariate_events",
@@ -580,21 +645,11 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
             "every_n_cycles": 10,
             "phase_offset": 0,
-            "extract_governing_urls": true
-          },
-          {
-            "channel": "rest/rfqs",
-            "path": "/trade-api/v2/communications/rfqs?status=open&limit=100",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 1,
-            "phase_offset": 0
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/events",
@@ -603,10 +658,11 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
             "every_n_cycles": 20,
             "phase_offset": 1,
-            "extract_governing_urls": true
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/events",
@@ -615,21 +671,178 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
             "every_n_cycles": 20,
             "phase_offset": 1,
-            "extract_governing_urls": true
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
           }
         ],
         "ws_streams": [
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com", "api.elections.kalshi.com"],
+            "default_hosts": ["external-api-ws.kalshi.com"],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "optional_header",
             "shards": 1,
             "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null
+            },
+            "global_channels": [
+              "ticker",
+              "trade"
+            ],
+            "authed_channels": [],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "fill",
+              "market_positions",
+              "user_orders",
+              "order_group_updates"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null,
+              "extra_params": {
+                "underlying_tickers": ["all"]
+              }
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "pyth_value"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": null,
+            "auth_mode": "optional_header",
+            "shards": 1,
+            "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null
+            },
+            "global_channels": [
+              "market_lifecycle_v2",
+              "multivariate_market_lifecycle",
+              "cover_market_lifecycle"
+            ],
+            "authed_channels": [
+              "ebattle_scores"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null,
+              "extra_params": {
+                "index_ids": ["all"]
+              }
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "cfbenchmarks_value",
+              "cfbenchmarks_value_5hz"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 4,
+            "chunk_size": 250,
+            "grammar": {
+              "kind": "json_cmd_params",
+              "symbol_field": "market_tickers",
+              "symbol_channels": [],
+              "symbol_requires_auth": true,
+              "delete_action": null,
+              "server_shard": true
+            },
+            "global_channels": [],
+            "authed_channels": [
+              "communications"
+            ],
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/v2",
+            "default_hosts": ["external-api-ws.kalshi.com"],
+            "server_override_key": "kalshi/trade-api/ws/v2",
+            "path": "/trade-api/ws/v2",
+            "subprotocol": "kalshi.predictions.sbe.v1",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 250,
+            "max_symbols_per_connection": 5000,
             "grammar": {
               "kind": "json_cmd_params",
               "symbol_field": "market_tickers",
@@ -637,26 +850,50 @@
               "symbol_requires_auth": true,
               "delete_action": "delete_markets"
             },
-            "global_channels": [
-              "ticker",
-              "trade",
-              "market_lifecycle_v2",
-              "multivariate_market_lifecycle",
-              "cover_market_lifecycle"
-            ],
-            "authed_channels": [
-              "cfbenchmarks_value",
-              "communications",
-              "fill",
-              "market_positions",
-              "user_orders",
-              "order_group_updates"
-            ],
+            "global_channels": [],
+            "authed_channels": [],
             "uses_discovered_symbols": true,
-            "wait_for_symbols": false
+            "wait_for_symbols": true
           }
         ],
         "brokerage_session": null
+      }
+    },
+    {
+      "id": "kalshi.execution_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome side this fill positioned the user for. buy-yes and sell-no produce 'yes'; buy-no and sell-yes produce 'no'.",
+          "through": "String representation of the number of contracts bought or sold in this fill"
+        }
+      ],
+      "why": "The published canonical outcome_side is directional YES exposure. A fill changes native YES quantity by count_fp in that direction, independently of any cash posting or fee.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_position",
+        "inputs": [
+          "quantity",
+          "position_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "position_direction"
+            }
+          ]
+        }
       }
     }
   ]

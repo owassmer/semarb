@@ -121,3 +121,67 @@ fn governing_fetch_and_raw_source_frames_share_one_verified_revision() {
     )
     .is_err());
 }
+
+#[test]
+fn posting_law_requires_its_named_document_and_can_retain_a_historical_revision() {
+    use exact::name::{Scoped, Source};
+    use view::RetainedSourceDocument;
+
+    let terms = codec::terms::decode_venue_terms(include_bytes!(
+        "../../../rows/sources/polymarket-us.json"
+    ))
+    .expect("actual posting declarations");
+    let mut declaration = terms
+        .into_iter()
+        .find_map(|event| {
+            if let Event::VenueTermDeclared(term) = event {
+                if term.id == "pmus.execution_principal" {
+                    return Some(term);
+                }
+            }
+            None
+        })
+        .expect("native principal law");
+    let bytes = include_bytes!("../../../rows/evidence/sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md");
+    let stamp = Stamp {
+        wall_ns: 1,
+        monotonic_ns: 1,
+    };
+    let mut view = View::new();
+    view.apply(
+        1,
+        stamp,
+        &RetainedSourceDocument::from_bytes(
+            Source::of(Scoped::of(b"governing-document", b"unrelated-source")),
+            bytes.to_vec(),
+        )
+        .into_event(),
+    );
+    assert!(view.retained_governing_source(&declaration).is_none());
+    let source = Source::of(Scoped::of(
+        b"governing-document",
+        declaration.provenance[0].doc_key.as_bytes(),
+    ));
+    let original = RetainedSourceDocument::from_bytes(source.clone(), bytes.to_vec());
+    let version = original.version().clone();
+    view.apply(2, stamp, &original.into_event());
+    assert!(view
+        .retained_governing_source(&declaration)
+        .is_some_and(|found| found == version));
+
+    let mut amendment =
+        RetainedSourceDocument::from_bytes(source, b"constructed later issuer amendment".to_vec())
+            .into_event();
+    let Event::SourceServed { supersedes, .. } = &mut amendment else {
+        panic!("source event");
+    };
+    *supersedes = Some(version.digest.clone());
+    view.apply(3, stamp, &amendment);
+    assert!(
+        view.retained_governing_source(&declaration)
+            .is_some_and(|found| found == version),
+        "an explicitly cited historical rule remains available for historical postings"
+    );
+    declaration.provenance[0].from = "passage absent from the actual source".to_owned();
+    assert!(view.retained_governing_source(&declaration).is_none());
+}

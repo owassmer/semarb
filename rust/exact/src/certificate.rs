@@ -73,6 +73,8 @@ pub enum WitnessKind {
     PolicyBellmanUpper,
     PolicyGrowthGap,
     PolicySuccessorAllocation,
+    LiquidityRouteCapacity,
+    LiquidityResourceCapacity,
 }
 
 /// Positive MECE reason a certificate submission was structurally rejected.
@@ -137,6 +139,13 @@ pub enum RejectReason {
     PolicyScalingUnestablished,
     PolicyTermConflict,
     PolicyOccurrenceConflict,
+    LiquidityIdentityMissing,
+    LiquidityIdentityConflict,
+    LiquidityObservationMismatch,
+    LiquidityUnitNonPositive,
+    LiquidityCapacityNegative,
+    LiquidityUseUnresolved,
+    SparseCoordinateOrder,
 }
 
 /// Exact kernel verdict for any submitted economic claim.
@@ -3660,7 +3669,7 @@ fn col_dot_dual(a: &[Vec<Q>], col: usize, y: &[Q]) -> Q {
     acc
 }
 
-fn check_lp_primal_nonneg(primal: &[Q]) -> Verdict<bool> {
+pub(crate) fn check_lp_primal_nonneg(primal: &[Q]) -> Verdict<bool> {
     let mut j: usize = 0;
     while j < primal.len() {
         if primal[j].is_negative() {
