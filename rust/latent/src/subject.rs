@@ -50,11 +50,9 @@ impl Subject {
                 vec![Subject::Agreement(listing.clone())]
             }
             Event::AgreementTerms { agreement, .. } => vec![Subject::Agreement(agreement.clone())],
-            Event::VenueTermDeclared(_) => Vec::new(),
-            Event::StreamTick {
-                party, quantity, ..
-            }
-            | Event::OfficialRelease {
+            Event::VenueTermDeclared(_) | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. } | Event::PositionAttested { .. } => Vec::new(),
+            Event::StreamTick { party, quantity, .. } | Event::OfficialRelease {
                 party, quantity, ..
             } => vec![Subject::Reported {
                 party: party.clone(),
@@ -63,12 +61,6 @@ impl Subject {
             Event::LifecycleSignal { target, .. } => vec![Subject::Agreement(target.clone())],
             Event::ClockReading { .. } => vec![Subject::Desk],
             Event::BalanceAttested {
-                origin,
-                account,
-                asset,
-                ..
-            }
-            | Event::PositionAttested {
                 origin,
                 account,
                 asset,
@@ -192,4 +184,29 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 pub(crate) fn put_scoped(out: &mut Vec<u8>, scoped: &Scoped) {
     put_bytes(out, scoped.registry());
     put_bytes(out, scoped.code());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::num::Q;
+
+    #[test]
+    fn private_position_snapshots_have_no_predictive_subject() {
+        let listing = Agreement::of(Scoped::of(b"control", b"position"));
+        for asset in [None, Some(Asset::of(Scoped::of(b"asset", b"USD")))] {
+            let event = Event::PositionAttested {
+                origin: "control".to_owned(), account: "account".to_owned(), asset,
+                listing: listing.clone(), qty: Q::from_u64(5), cost_basis: Some(Q::one()),
+                realized_pnl: Some(Q::one()), unrealized_pnl: Some(Q::one().neg()),
+            };
+            assert!(Subject::of_event(&event).is_empty());
+            assert!(event.is_permanent());
+        }
+        let public = Event::TradePrint {
+            origin: "control".to_owned(), listing, side: None,
+            price: Q::one(), qty: Q::one(), trade_id: "trade".to_owned(),
+        };
+        assert!(matches!(Subject::of_event(&public).as_slice(), [Subject::Agreement(_)]));
+    }
 }

@@ -6,6 +6,48 @@ This document holds the full intended mechanism of SemArb and both sides of wher
 
 ---
 
+## Economic certificate contribution `a351726`, integrated with `d334821` — 10 December 2026
+
+The contribution branch connects three executable admission paths to the actual Aeneas
+extraction: causal posting and account conservation with continuation reserves; exact
+nonlinear portfolio growth over projected real credal laws; and cash-derived policy growth
+per expected elapsed time under persistent whole laws. The policy result retains finite-horizon
+bias terms and checks one information-consistent policy, every structural funding prefix,
+and consistent occurrence and term identities. [Interfaces and proof scope](ECONOMIC_CERTIFICATES.md)
+
+The retained PMUS activities independently reconstruct $155.4499 from 2,676 postings; 1,258
+execution principals agree with signed native quantity and price, and fills plus 154
+resolutions leave the 228 observed position coordinates at zero. These are retained-data
+identities. The production collector still does not produce all facts required for the new
+source-supported inception admission, and neither new growth certificate yet determines the
+desk's production decision path. [Independent review](../reports/economic_certificate_review.md)
+
+The static precision control returns a gap below `3e-12`. Across 1,000 release checks, wall
+time was 1.724 ms median / 5.195 ms observed p99.9. A retained PMUS book with all 14 offers
+was 18.275 ms / 43.659 ms; that problem uses a declared benchmark fee of $0.0001 per contract
+and returns a candidate gap of about 0.02042. The microsecond requirement remains open.
+[Verification receipt](../reports/economic_certificate_verification.json)
+
+The existing Lean world vocabulary already covers venue-neutral protocols, coverage and
+clearing declarations. `DeskFold` specifies concrete faithfulness obligations; it is not a
+proved instance for the current Rust fold. The added
+[LiquidityRepresentation](../lean/SemArb/World/LiquidityRepresentation.lean) proves how
+source-identified shared capacity, complete cash vectors, funding prefixes and executable
+quantity restrictions must be preserved before quote representations can be removed.
+Complementary payoffs alone do not identify shared orders. No acceptance outcome is marked
+complete by these component results.
+
+The branch integrates `d334821`'s generic session and acquisition changes with one native
+position ledger, optional valuation currency, separate realized/unrealized PnL and private
+position isolation. The extracted kernel and Lean sources remain identical to `a351726`.
+The independent review identified three open defects in the upstream `SharedBookMirror`:
+loss of an allowed BUY NO route under buy-only terms, stale raw liquidity after late mirror
+licensing, and failure to retire a projected book on a source-listing halt. That behavior
+is preserved in this integration and remains a B1/C1/F1 blocker. The review records the
+exact event traces and the native-route/shared-capacity distinction required for repair.
+
+---
+
 ## 1. The stack
 
 One canonical mathematical stack runs from the unrestricted observable global world and governing primary sources to funded execution, across every legally executable market and asset class.

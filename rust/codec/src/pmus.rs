@@ -16,7 +16,7 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{Event, LifecycleKind, RfqAction};
+use view::{Event, LifecycleKind, PositionFact, RfqAction};
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 use crate::DecodeError;
@@ -224,8 +224,15 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     trade_id: ex_id.to_owned(),
                     side,
                     price,
-                    qty,
+                    qty: qty.clone(),
                     fee,
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(), account: account.to_owned(),
+                    fact: PositionFact::Posting {
+                        listing: listing(slug), posting_id: format!("position:{ex_id}"),
+                        quantity: match side { Side::Buy => qty, Side::Sell => qty.neg() },
+                    },
                 });
             }
             "ACTIVITY_TYPE_POSITION_RESOLUTION" => {
@@ -281,6 +288,13 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     basis: None,
                     label: "resolved".to_owned(),
                     preliminary: false,
+                });
+                events.push(Event::PositionEvidence {
+                    origin: ORIGIN.to_owned(), account: account.to_owned(),
+                    fact: PositionFact::Posting {
+                        listing: listing(slug), posting_id: format!("resolution:{slug}"),
+                        quantity: net.neg(),
+                    },
                 });
             }
             "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
@@ -621,6 +635,8 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
     Ok(events)
 }
 
+/// Per-position attestations are facts of each page. A terminal page alone is deliberately not
+/// promoted to a complete inventory: acquisition must establish the entire pagination scope.
 fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     if let Some(pos_map) = val.get("positions").and_then(Value::as_object) {
@@ -651,11 +667,12 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(slug),
                 qty,
                 cost_basis,
                 realized_pnl,
+                unrealized_pnl: None,
             });
         }
         return Ok(events);
@@ -684,11 +701,12 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(slug),
                 qty,
                 cost_basis,
                 realized_pnl: None,
+                unrealized_pnl: None,
             });
         }
         return Ok(events);
@@ -997,11 +1015,12 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
             return Ok(vec![Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(slug),
                 qty,
                 cost_basis,
                 realized_pnl: None,
+                unrealized_pnl: None,
             }]);
         }
         return Ok(Vec::new());

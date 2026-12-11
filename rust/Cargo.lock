@@ -2835,7 +2835,9 @@ dependencies = [
 name = "exact"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "rustix 1.1.6",
+ "serde_json",
 ]
 
 [[package]]
@@ -7074,6 +7076,7 @@ name = "view"
 version = "0.0.0"
 dependencies = [
  "exact",
+ "sha2 0.10.9",
 ]
 
 [[package]]

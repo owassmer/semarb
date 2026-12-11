@@ -997,6 +997,16 @@ fn handle_order(
             return;
         }
     } else {
+        if !matches!(
+            fold.view().check_account_conservation(origin, account),
+            Verdict::Established { .. }
+        ) {
+            refuse_pre_send(
+                pending, writer, stop, client_order_id, origin, account,
+                "account_conservation_refused",
+            );
+            return;
+        }
         match fold.view().check_loss_room(origin, &asset, &effective_loss) {
             Some(LossRoom::Within { .. }) => {}
             Some(LossRoom::Exceeded { .. }) => {

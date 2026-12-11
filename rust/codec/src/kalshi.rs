@@ -1088,11 +1088,12 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(ticker),
                 qty,
                 cost_basis,
                 realized_pnl,
+                unrealized_pnl: None,
             });
         }
     }
@@ -2238,11 +2239,12 @@ fn decode_ws(
             Ok(vec![Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: sub_acct,
-                asset: usd_asset(),
+                asset: Some(usd_asset()),
                 listing: listing(ticker),
                 qty,
                 cost_basis,
                 realized_pnl,
+                unrealized_pnl: None,
             }])
         }
         "user_order" => {

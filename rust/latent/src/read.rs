@@ -381,6 +381,7 @@ fn moved_report(
         | Event::BalanceAttested { .. }
         | Event::PositionAttested { .. }
         | Event::CashPosting { .. }
+        | Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
         | Event::HistoryWindow { .. }
         | Event::Fill { .. }
         | Event::OrderState { .. }

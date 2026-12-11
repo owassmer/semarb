@@ -655,12 +655,7 @@ pub fn reconcile_cash(opening: &Opt<Q>, postings: &[Q], attested: &Opt<Q>) -> Ca
                 postings: postings.len(),
             },
             Opt::Some { value: att } => {
-                let mut computed = open.clone();
-                let mut i: usize = 0;
-                while i < postings.len() {
-                    computed = computed.add(&postings[i]);
-                    i += 1;
-                }
+                let computed = open.add(&crate::conservation::sum_postings(postings));
                 let residual = computed.sub(att);
                 if residual.is_zero() {
                     CashCheck::Reconciled {

@@ -11,6 +11,8 @@ publish.workspace = true
 # clock, so its verdict is what the check costs and not how long the host left it waiting.
 [dev-dependencies]
 rustix = { version = "1", features = ["time"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+flate2 = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

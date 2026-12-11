@@ -70,7 +70,7 @@ pub fn decode_frame(
         "polymarket-us" => pmus::decode(channel, account, stream_id, payload),
         "coinbase" => coinbase::decode(channel, account, stream_id, payload),
         "ibkr" => ibkr::decode(channel, account, payload),
-        "cloudflare_ntp" | "nws" | "bls" | "sec_edgar" | "issuer" => {
+        "cloudflare_ntp" | "nws" | "bls" | "sec_edgar" | "issuer" | "issuer_document" => {
             sources::decode(origin, channel, payload)
         }
         other => Err(DecodeError::new(
@@ -458,7 +458,9 @@ mod tests {
         let evs = decode_frame("coinbase", "rest/cfm_positions", "cb", 0, cb_pos).expect("cb pos");
         assert!(matches!(
             evs.as_slice(),
-            [Event::PositionAttested { account, qty, .. }] if account == "cb:fcm" && *qty == q("-2")
+            [Event::PositionAttested { account, qty, realized_pnl: None,
+                unrealized_pnl: Some(pnl), .. }]
+                if account == "cb:fcm" && *qty == q("-2") && *pnl == q("-12.50")
         ));
         let cb_403 = br#"{"error":"PERMISSION_DENIED","code":7,"message":"unspecified margin profile"}"#;
         assert_eq!(

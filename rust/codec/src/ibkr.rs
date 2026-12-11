@@ -2964,8 +2964,8 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     _ => None,
                 };
                 let ccy = match contract.currency.as_deref() {
-                    Some(c) if !c.is_empty() => asset(c),
-                    _ => usd_asset(),
+                    Some(c) if !c.is_empty() => Some(asset(c)),
+                    _ => None,
                 };
                 evs.push(Event::PositionAttested {
                     origin: ORIGIN.to_owned(),
@@ -2975,6 +2975,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     qty,
                     cost_basis,
                     realized_pnl: None,
+                    unrealized_pnl: None,
                 });
             }
             Ok(evs)
@@ -3823,6 +3824,20 @@ mod tests {
                 }
                 "account/tws_v228_execution_details.json" => {
                     assert_eq!(evs.len(), 2, "ExecutionDetails emits ListingDeclared + Fill");
+                }
+                "account/tws_v228_position.json" => {
+                    let TwsMessage::Position { contract, position, .. } = msg else {
+                        panic!("expected Position");
+                    };
+                    assert!(contract.currency.is_none(), "retained native position has no quote currency");
+                    assert_eq!(position.as_deref(), Some("5"), "retained native quantity");
+                    let expected = parse_q_str(ORIGIN, "ibkr/tws-api", "Position.position",
+                        position.as_deref().expect("native position quantity")).expect("exact native quantity");
+                    assert!(evs.iter().any(|event| matches!(event, Event::PositionAttested {
+                        asset: None, qty, ..
+                    } if qty == &expected)));
+                    assert!(!evs.iter().any(|event| matches!(event, Event::StreamTick { .. } | Event::OfficialRelease { .. })),
+                        "private native holdings never become predictive reports");
                 }
                 _ => {}
             }

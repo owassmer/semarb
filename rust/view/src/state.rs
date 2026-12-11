@@ -6,11 +6,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use exact::certificate::{check_cancel_relief, Verdict};
+use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
+use exact::conservation::{
+    check_attestation_binding, check_conservation, check_inception_coverage, check_posting_term,
+    check_posting_uniqueness, PostingKey,
+    conservation_admits, releasable_after_reconciliation,
+    sum_postings, Coordinate, CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm,
+    TermPosting,
+};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::fees::{reconcile_cash, CashCheck};
 use exact::funding::{
-    check_cumulative_loss_admission, funded, tighten_loss_bound, Funded, LossRoom,
+    check_cumulative_loss_admission, funded, tighten_loss_bound, Funded, FundingInvalid, LossRoom,
 };
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
@@ -22,8 +29,8 @@ use exact::schema::{
 use exact::unit::UnitSpec;
 
 use crate::event::{
-    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind, ReconciliationWindow,
-    RfqAction, Stamp,
+    scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
+    PositionFact, ReconciliationWindow, RfqAction, Stamp,
 };
 use crate::terms::{
     build_term_context, endpoint_rule_matches, instantiate_fee_schedule, is_term_active_at,
@@ -63,11 +70,12 @@ pub type PositionKey = (String, String, Key);
 pub struct PositionRecord {
     pub origin: String,
     pub account: String,
-    pub asset: Asset,
+    pub asset: Option<Asset>,
     pub listing: Agreement,
     pub qty: Q,
     pub cost_basis: Option<Q>,
     pub realized_pnl: Option<Q>,
+    pub unrealized_pnl: Option<Q>,
     pub cut: u64,
     pub stamp: Stamp,
 }
@@ -468,6 +476,58 @@ pub struct OrderRecord {
     pub cut: u64,
 }
 
+/// The recorded signed changes and keeper attestation for one instrument position.
+#[derive(Clone)]
+pub struct PositionLedger {
+    pub listing: Agreement,
+    pub postings: BTreeMap<String, Q>,
+    pub attestation: Option<PositionRecord>,
+}
+
+/// Native positions have one account-wide inventory, even when cash spans several currencies.
+#[derive(Clone, Default)]
+pub struct AccountPositions {
+    pub positions: BTreeMap<Key, PositionLedger>,
+    pub inventory: Option<BTreeMap<Key, u64>>,
+    pub inventory_cut: Option<u64>,
+    pub covered_inventory_cut: Option<u64>,
+    pub latest_posting_cut: Option<u64>,
+    pub required: Vec<CoverageRequirement>,
+    pub coverage: Vec<HistoryCoverage>,
+    pub conflicts: Vec<String>,
+    pub posting_terms: BTreeMap<(Key, String), PostingEvidence>,
+    pub occurrences: BTreeMap<u64, Occurrence>,
+    pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
+}
+
+impl AccountPositions {
+    fn attest(&mut self, record: PositionRecord) {
+        let position = self.positions.entry(scoped_key(record.listing.id())).or_insert_with(|| {
+            PositionLedger {
+                listing: record.listing.clone(), postings: BTreeMap::new(), attestation: None,
+            }
+        });
+        position.attestation = Some(record);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PostingEvidence {
+    pub occurrence_id: u64,
+    pub term_id: u64,
+    pub order_id: Option<String>,
+}
+
+/// Immutable completed-acquisition evidence for one account and asset. Its map key is the
+/// acquisition's stable completion identity; the receipt cut is never refreshed by redelivery.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InceptionCompletion {
+    pub required: Vec<CoverageRequirement>,
+    pub observed: Vec<HistoryCoverage>,
+    pub attestation_cut: u64,
+    pub first_received_cut: u64,
+}
+
 /// Complete windowed ledger for one `(origin, account, asset)`.
 #[derive(Clone)]
 pub struct AccountLedger {
@@ -487,6 +547,13 @@ pub struct AccountLedger {
     pub attested_cut: Option<u64>,
     pub attested_stamp: Option<Stamp>,
     pub conflicts: Vec<String>,
+    pub inception_completions: BTreeMap<u64, InceptionCompletion>,
+    /// Most recently received distinct completion. Replaying any retained identity leaves this
+    /// reference unchanged, including when a newer completion has already superseded it.
+    pub active_inception_completion: Option<u64>,
+    pub posting_terms: BTreeMap<String, PostingEvidence>,
+    pub occurrences: BTreeMap<u64, Occurrence>,
+    pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
 }
 
 impl AccountLedger {
@@ -508,6 +575,11 @@ impl AccountLedger {
             attested_cut: None,
             attested_stamp: None,
             conflicts: Vec::new(),
+            inception_completions: BTreeMap::new(),
+            active_inception_completion: None,
+            posting_terms: BTreeMap::new(),
+            occurrences: BTreeMap::new(),
+            published_posting_terms: BTreeMap::new(),
         }
     }
 
@@ -574,6 +646,48 @@ impl AccountLedger {
         };
         Some(cumulative(&stated_filled, order.terminal, &fill_qtys))
     }
+
+    /// Admission requires explicit source-supported inception coverage. A recent-history
+    /// endpoint's EOF or a legacy witnessed opening cannot silently establish this.
+    pub fn check_inception_cash(&self) -> Verdict<Q> {
+        if !self.conflicts.is_empty() {
+            return Verdict::Rejected { reason: RejectReason::AccountConflict };
+        }
+        let Some(completion) = self.active_inception_completion
+            .and_then(|id| self.inception_completions.get(&id)) else {
+            return Verdict::Rejected { reason: RejectReason::IncompleteHistory };
+        };
+        let covered_cut = Opt::Some { value: completion.attestation_cut };
+        let attested_cut = match self.attested_cut {
+            Some(value) => Opt::Some { value }, None => Opt::None,
+        };
+        match check_attestation_binding(&covered_cut, &attested_cut) {
+            Verdict::Established { .. } => {}
+            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+            Verdict::Refuted { kind, loc, violation } => return Verdict::Refuted { kind, loc, violation },
+        }
+        // Historical backfill may arrive after the keeper balance. It must arrive before this
+        // coverage assertion completes; an offsetting pair after completion is still new history.
+        // PostingRecord.cut is the first receipt, so identical re-delivery remains idempotent.
+        if self.postings.values().any(|posting| posting.cut > completion.first_received_cut) {
+            return Verdict::Rejected { reason: RejectReason::IncompleteHistory };
+        }
+        let amounts: Vec<Q> = self.postings.values().map(|p| p.amount.clone()).collect();
+        let attested = match &self.attested_total_cash {
+            Some(value) => Opt::Some { value: value.clone() },
+            None => Opt::None,
+        };
+        check_conservation(
+            Coordinate::Cash,
+            &completion.required,
+            &completion.observed,
+            &amounts,
+            &attested,
+            !self.conflicts.is_empty(),
+        )
+    }
+
+
 }
 
 /// One immutable revision of an issuer governing source document.
@@ -588,7 +702,7 @@ pub struct SourceRevision {
     pub record: Mag,
     pub supersedes: Option<Digest>,
     pub content_type: Option<String>,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<crate::source::RetainedSourceDocument>,
 }
 
 /// Genuine normative conflict where two or more distinct digests compete for the same source
@@ -807,6 +921,7 @@ pub struct Reserve {
     pub account: String,
     pub asset: Asset,
     pub worst_debit: Q,
+    pub original_debit: Q,
     pub worst_loss: Q,
     /// Last confirmed dispatch outcome (`Accepted` / `WireUncertain`). Prevents duplicate or stale
     /// `PreSendRefused` / `VenueRejected` records from ever wiping an active/in-flight reserve.
@@ -814,6 +929,13 @@ pub struct Reserve {
     /// Set once a terminal fill arrives; buying-power reserve stays held until a newer
     /// `BalanceAttested` (`cut > terminal_cut`) confirms the balance reflects the fill debit.
     pub terminal_filled_cut: Option<u64>,
+}
+
+#[derive(Clone)]
+struct OrderPostingClosure {
+    asset: Asset,
+    posting_ids: Vec<String>,
+    remaining_debit: Q,
 }
 
 /// Durable prospective forecast recorded strictly before settlement.
@@ -851,11 +973,12 @@ pub struct View {
     lifecycle_signals: BTreeMap<Key, Vec<LifecycleRecord>>,
     clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
-    positions: BTreeMap<PositionKey, PositionRecord>,
+    account_positions: BTreeMap<(String, String), AccountPositions>,
     open_rfqs: BTreeMap<(String, String), RfqRecord>,
     source_lineages: BTreeMap<Key, SourceLineage>,
     word: Option<WordState>,
     open_reserves: BTreeMap<ReserveKey, Reserve>,
+    order_posting_closures: BTreeMap<ReserveKey, OrderPostingClosure>,
     /// Map `(origin, account, exchange_order_id) -> client_order_id` populated from order statuses
     /// so late exchange fills and cancel-relief checks resolve their custody reserve deterministically.
     order_id_to_client: BTreeMap<(String, String, String), String>,
@@ -934,6 +1057,19 @@ impl View {
 
     pub fn trade_print_count(&self) -> u64 {
         self.trade_prints
+    }
+
+    /// Exact governing version retained on this replay, including superseded versions needed
+    /// to evaluate historical postings. A digest-only `SourceServed` event cannot establish it.
+    pub fn retained_source(&self, version: &SourceVersion) -> Option<&crate::source::RetainedSourceDocument> {
+        self.source_lineages.get(&scoped_key(version.source.id()))?
+            .revisions.iter()
+            .find(|revision| revision.version == *version)?
+            .body.as_ref()
+    }
+
+    pub fn has_retained_source(&self, version: &SourceVersion) -> bool {
+        self.retained_source(version).is_some()
     }
 
     pub fn is_in_maintenance(&self, origin: &str) -> bool {
@@ -1509,30 +1645,8 @@ impl View {
                 ledger.attested_cut = Some(cut);
                 ledger.attested_stamp = Some(stamp);
 
-                // A fresh balance attestation strictly after a terminal fill allows releasing the
-                // buying-power reserve while retaining its worst_loss in `committed_filled_loss`.
-                if available.is_some() {
-                    let mut settled_keys = Vec::new();
-                    for (rkey, res) in &self.open_reserves {
-                        if res.origin == *origin
-                            && res.account == *account
-                            && scoped_key(res.asset.id()) == asset_key
-                        {
-                            if let Some(term_cut) = res.terminal_filled_cut {
-                                if cut > term_cut {
-                                    settled_keys.push(rkey.clone());
-                                }
-                            }
-                        }
-                    }
-                    for rkey in settled_keys {
-                        if let Some(res) = self.open_reserves.remove(&rkey) {
-                            self.committed_filled_loss
-                                .entry(rkey)
-                                .or_insert((res.asset, res.worst_loss));
-                        }
-                    }
-                }
+                // A later balance receipt does not prove that the order's fills, fees, and
+                // adjustments are complete. Only OrderPostingClosure can release its reserve.
             }
             Event::PositionAttested {
                 origin,
@@ -1542,11 +1656,10 @@ impl View {
                 qty,
                 cost_basis,
                 realized_pnl,
+                unrealized_pnl,
             } => {
-                let lkey = scoped_key(listing.id());
-                self.positions.insert(
-                    (origin.clone(), account.clone(), lkey),
-                    PositionRecord {
+                self.account_positions.entry((origin.clone(), account.clone())).or_default()
+                    .attest(PositionRecord {
                         origin: origin.clone(),
                         account: account.clone(),
                         asset: asset.clone(),
@@ -1554,10 +1667,10 @@ impl View {
                         qty: qty.clone(),
                         cost_basis: cost_basis.clone(),
                         realized_pnl: realized_pnl.clone(),
+                        unrealized_pnl: unrealized_pnl.clone(),
                         cut,
                         stamp,
-                    },
-                );
+                    });
             }
             Event::CashPosting {
                 origin,
@@ -1636,6 +1749,12 @@ impl View {
                         }
                     }
                 }
+            }
+            Event::AccountEvidence { origin, account, asset, fact } => {
+                self.apply_account_fact(origin, account, asset, fact, cut);
+            }
+            Event::PositionEvidence { origin, account, fact } => {
+                self.apply_position_fact(origin, account, fact, cut, stamp);
             }
             Event::HistoryWindow {
                 origin,
@@ -1883,25 +2002,10 @@ impl View {
                     }
                     if *terminal && !resolved_cid.is_empty() {
                         let rkey = (origin.clone(), account.clone(), resolved_cid);
-                        let has_exchange_fill = ledger.fills.values().any(|f| {
-                            f.order_id == *order_id && f.qty.is_positive()
-                        });
-                        let confirmed_zero_fill =
-                            !has_exchange_fill && matches!(effective_filled, Some(q) if q.is_zero());
-                        if confirmed_zero_fill {
-                            // Move to `released_zero_fill_reserves` sentinel instead of discarding
-                            // permanently: frees buying-power reserve now, while guaranteeing any
-                            // late out-of-order `Event::Fill` immediately restores `worst_loss`.
-                            if let Some(res) = self.open_reserves.remove(&rkey) {
-                                if !self.committed_filled_loss.contains_key(&rkey) {
-                                    self.released_zero_fill_reserves
-                                        .insert(rkey, (res.asset, res.worst_loss));
-                                }
-                            }
-                        } else if let Some(res) = self.open_reserves.get_mut(&rkey) {
-                            // Filled (or fill unknown): keep buying-power reserve until a fresher
-                            // BalanceAttested reflects the fill debit, and NEVER erase worst_loss
-                            // from the cumulative `--word` budget.
+                        if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                            // Terminal order state closes executable quantity, not necessarily
+                            // posting obligations. Even a zero-fill status can precede a late
+                            // execution report; keep capacity until affirmative posting closure.
                             if res.terminal_filled_cut.is_none() {
                                 res.terminal_filled_cut = Some(cut);
                             }
@@ -1933,7 +2037,12 @@ impl View {
                     record: rec_mag,
                     supersedes: supersedes.clone(),
                     content_type: content_type.clone(),
-                    body: body.clone(),
+                    body: body.as_ref().and_then(|bytes| {
+                        let document = crate::source::RetainedSourceDocument::from_bytes(
+                            source.clone(), bytes.clone(),
+                        );
+                        (document.version().digest == *digest).then_some(document)
+                    }),
                 };
                 match self.source_lineages.get_mut(&key) {
                     Some(lineage) => lineage.record_revision(rev),
@@ -2052,6 +2161,7 @@ impl View {
                             account: account.clone(),
                             asset: asset.clone(),
                             worst_debit: worst_debit.clone(),
+                            original_debit: worst_debit.clone(),
                             worst_loss: worst_loss.clone(),
                             dispatch_status: None,
                             terminal_filled_cut: None,
@@ -2138,6 +2248,21 @@ impl View {
                     probabilities: probabilities.clone(),
                     stamp,
                 });
+            }
+        }
+        if let Event::BalanceAttested { origin, account, .. }
+        | Event::PositionAttested { origin, account, .. }
+        | Event::CashPosting { origin, account, .. }
+        | Event::AccountEvidence { origin, account, .. }
+        | Event::PositionEvidence { origin, account, .. }
+        | Event::OrderSubmitted { origin, account, .. } = event {
+            self.refresh_account_reserves(origin, account);
+        }
+        if let Event::SourceServed { .. } = event {
+            let accounts: BTreeSet<_> = self.order_posting_closures.keys()
+                .map(|(origin, account, _)| (origin.clone(), account.clone())).collect();
+            for (origin, account) in accounts {
+                self.refresh_account_reserves(&origin, &account);
             }
         }
     }
@@ -2449,6 +2574,310 @@ impl View {
         &self.accounts
     }
 
+    fn apply_account_fact(&mut self, origin: &str, account: &str, asset: &Asset, fact: &AccountFact, cut: u64) {
+        let key = (origin.to_owned(), account.to_owned(), scoped_key(asset.id()));
+        let ledger = self.accounts.entry(key).or_insert_with(|| {
+            AccountLedger::new(origin.to_owned(), account.to_owned(), asset.clone())
+        });
+        match fact {
+            AccountFact::InceptionCoverage { completion_id, required, observed, attestation_cut } => {
+                match ledger.inception_completions.get(completion_id) {
+                    Some(existing) if existing.required != *required
+                        || existing.observed != *observed
+                        || existing.attestation_cut != *attestation_cut => {
+                        ledger.conflicts.push(format!("conflicting inception completion {completion_id}"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        ledger.inception_completions.insert(*completion_id, InceptionCompletion {
+                            required: required.clone(), observed: observed.clone(),
+                            attestation_cut: *attestation_cut, first_received_cut: cut,
+                        });
+                        ledger.active_inception_completion = Some(*completion_id);
+                    }
+                }
+            }
+            AccountFact::Occurrence { occurrence } => {
+                match ledger.occurrences.get(&occurrence.id) {
+                    Some(existing) if existing != occurrence => {
+                        ledger.conflicts.push(format!("conflicting occurrence {}", occurrence.id));
+                    }
+                    Some(_) => {}
+                    None => { ledger.occurrences.insert(occurrence.id, occurrence.clone()); }
+                }
+            }
+            AccountFact::PostingTerm { term, source } => {
+                let published = (term.clone(), source.clone());
+                match ledger.published_posting_terms.get(&term.id) {
+                    Some(existing) if existing != &published => {
+                        ledger.conflicts.push(format!("conflicting published term {}", term.id));
+                    }
+                    Some(_) => {}
+                    None => { ledger.published_posting_terms.insert(term.id, published); }
+                }
+            }
+            AccountFact::PostingCause { posting_id, occurrence_id, term_id, order_id } => {
+                let key = posting_id.clone();
+                let evidence = PostingEvidence {
+                    occurrence_id: *occurrence_id, term_id: *term_id, order_id: order_id.clone(),
+                };
+                match ledger.posting_terms.get(&key) {
+                    Some(existing) if existing != &evidence => {
+                        ledger.conflicts.push(format!("conflicting posting term {posting_id}"));
+                    }
+                    Some(_) => {}
+                    None => { ledger.posting_terms.insert(key, evidence); }
+                }
+            }
+            AccountFact::OrderPostingClosure { client_order_id, posting_ids, remaining_debit } => {
+                let rkey = (origin.to_owned(), account.to_owned(), client_order_id.clone());
+                self.order_posting_closures.insert(rkey, OrderPostingClosure {
+                    asset: asset.clone(), posting_ids: posting_ids.clone(),
+                    remaining_debit: remaining_debit.clone(),
+                });
+            }
+        }
+    }
+
+    fn apply_position_fact(&mut self, origin: &str, account: &str, fact: &PositionFact, cut: u64, stamp: Stamp) {
+        let ledger = self.account_positions.entry((origin.to_owned(), account.to_owned())).or_default();
+        match fact {
+            PositionFact::Posting { listing, posting_id, quantity } => {
+                let position = ledger.positions.entry(scoped_key(listing.id())).or_insert_with(|| {
+                    PositionLedger { listing: listing.clone(), postings: BTreeMap::new(), attestation: None }
+                });
+                match position.postings.get(posting_id) {
+                    Some(existing) if existing != quantity => ledger.conflicts.push(format!("conflicting position posting {posting_id}")),
+                    Some(_) => {}
+                    None => {
+                        position.postings.insert(posting_id.clone(), quantity.clone());
+                        ledger.latest_posting_cut = Some(cut);
+                    }
+                }
+            }
+            PositionFact::Attestation { listing, quantity } => {
+                ledger.attest(PositionRecord {
+                    origin: origin.to_owned(), account: account.to_owned(), asset: None,
+                    listing: listing.clone(), qty: quantity.clone(), cost_basis: None,
+                    realized_pnl: None, unrealized_pnl: None, cut, stamp,
+                });
+            }
+            PositionFact::Inventory { attestations } => {
+                let inventory: BTreeMap<_, _> = attestations.iter()
+                    .map(|(listing, at)| (scoped_key(listing.id()), *at)).collect();
+                if inventory.len() != attestations.len() {
+                    ledger.conflicts.push("duplicate instrument in position inventory".to_owned());
+                }
+                ledger.inventory = Some(inventory);
+                ledger.inventory_cut = Some(cut);
+            }
+            PositionFact::InceptionCoverage { required, observed, inventory_cut } => {
+                ledger.required = required.clone();
+                ledger.coverage = observed.clone();
+                ledger.covered_inventory_cut = Some(*inventory_cut);
+            }
+            PositionFact::Occurrence { occurrence } => {
+                match ledger.occurrences.get(&occurrence.id) {
+                    Some(existing) if existing != occurrence => ledger.conflicts.push(format!("conflicting position occurrence {}", occurrence.id)),
+                    Some(_) => {}
+                    None => { ledger.occurrences.insert(occurrence.id, occurrence.clone()); }
+                }
+            }
+            PositionFact::PostingTerm { term, source } => {
+                let published = (term.clone(), source.clone());
+                match ledger.published_posting_terms.get(&term.id) {
+                    Some(existing) if existing != &published => ledger.conflicts.push(format!("conflicting position term {}", term.id)),
+                    Some(_) => {}
+                    None => { ledger.published_posting_terms.insert(term.id, published); }
+                }
+            }
+            PositionFact::PostingCause { listing, posting_id, occurrence_id, term_id } => {
+                let key = (scoped_key(listing.id()), posting_id.clone());
+                let evidence = PostingEvidence { occurrence_id: *occurrence_id, term_id: *term_id, order_id: None };
+                match ledger.posting_terms.get(&key) {
+                    Some(existing) if existing != &evidence => ledger.conflicts.push(format!("conflicting position cause {posting_id}")),
+                    Some(_) => {}
+                    None => { ledger.posting_terms.insert(key, evidence); }
+                }
+            }
+        }
+    }
+
+    /// Native positions are checked once per account, independently of cash currency.
+    pub fn account_positions(&self, origin: &str, account: &str) -> Option<&AccountPositions> {
+        self.account_positions.get(&(origin.to_owned(), account.to_owned()))
+    }
+
+    pub fn check_account_positions(&self, origin: &str, account: &str) -> Verdict<Q> {
+        let Some(ledger) = self.account_positions(origin, account) else {
+            return Verdict::Rejected { reason: RejectReason::AttestationMissing };
+        };
+        if !ledger.conflicts.is_empty() {
+            return Verdict::Rejected { reason: RejectReason::AccountConflict };
+        }
+        let covered = match ledger.covered_inventory_cut { Some(value) => Opt::Some { value }, None => Opt::None };
+        let inventory_cut = match ledger.inventory_cut { Some(value) => Opt::Some { value }, None => Opt::None };
+        match check_attestation_binding(&covered, &inventory_cut) {
+            Verdict::Established { .. } => {}
+            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+            Verdict::Refuted { kind, loc, violation } => return Verdict::Refuted { kind, loc, violation },
+        }
+        match check_inception_coverage(&ledger.required, &ledger.coverage) {
+            Verdict::Established { .. } => {}
+            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+            Verdict::Refuted { kind, loc, violation } => return Verdict::Refuted { kind, loc, violation },
+        }
+        let (Some(inventory), Some(inventory_at)) = (&ledger.inventory, ledger.inventory_cut) else {
+            return Verdict::Rejected { reason: RejectReason::AttestationMissing };
+        };
+        if ledger.latest_posting_cut.is_some_and(|cut| cut > inventory_at) {
+            return Verdict::Rejected { reason: RejectReason::IncompleteHistory };
+        }
+        for (key, pinned) in inventory {
+            let Some(position) = ledger.positions.get(key) else {
+                return Verdict::Rejected { reason: RejectReason::AttestationMissing };
+            };
+            if *pinned > inventory_at || position.attestation.as_ref().is_none_or(|record| record.cut != *pinned) {
+                return Verdict::Rejected { reason: RejectReason::IncompleteHistory };
+            }
+        }
+        for (key, position) in &ledger.positions {
+            if position.attestation.as_ref().is_some_and(|record| record.cut > inventory_at) {
+                return Verdict::Rejected { reason: RejectReason::IncompleteHistory };
+            }
+            let amounts: Vec<_> = position.postings.values().cloned().collect();
+            let attested = if inventory.contains_key(key) {
+                match &position.attestation { Some(record) => Opt::Some { value: record.qty.clone() }, None => Opt::None }
+            } else { Opt::Some { value: Q::zero() } };
+            let conservation = check_conservation(Coordinate::Position, &ledger.required, &ledger.coverage,
+                &amounts, &attested, false);
+            if !conservation_admits(&conservation) { return conservation; }
+            let mut applications = Vec::new();
+            for (id, quantity) in &position.postings {
+                let Some(evidence) = ledger.posting_terms.get(&(key.clone(), id.clone())) else {
+                    return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+                };
+                applications.push(PostingKey { occurrence_id: evidence.occurrence_id, term_id: evidence.term_id });
+                let Some(occurrence) = ledger.occurrences.get(&evidence.occurrence_id) else {
+                    return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+                };
+                let Some((term, source)) = ledger.published_posting_terms.get(&evidence.term_id) else {
+                    return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+                };
+                if !self.has_retained_source(source) {
+                    return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+                }
+                let check = check_posting_term(&TermPosting { occurrence_id: evidence.occurrence_id,
+                    term_id: evidence.term_id, amount: quantity.clone() }, occurrence, term);
+                if !conservation_admits(&check) { return check; }
+            }
+            match check_posting_uniqueness(&applications) {
+                Verdict::Established { .. } => {}
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted { kind, loc, violation } => return Verdict::Refuted { kind, loc, violation },
+            }
+        }
+        Verdict::Established { checked: Q::zero() }
+    }
+
+    fn refresh_account_reserves(&mut self, origin: &str, account: &str) {
+        let closures: Vec<_> = self.order_posting_closures.iter()
+            .filter(|((o, a, _), _)| o == origin && a == account)
+            .map(|(key, value)| (key.clone(), value.clone())).collect();
+        if closures.is_empty() || !conservation_admits(&self.check_account_conservation(origin, account)) {
+            return;
+        }
+        for (rkey, closure) in closures {
+            let Some(reserve) = self.open_reserves.get(&rkey).cloned() else { continue; };
+            if scoped_key(reserve.asset.id()) != scoped_key(closure.asset.id()) { continue; }
+            let Some(ledger) = self.account(origin, account, &closure.asset) else { continue; };
+            let declared: BTreeSet<_> = closure.posting_ids.iter().cloned().collect();
+            if declared.len() != closure.posting_ids.len() { continue; }
+            let linked: BTreeSet<_> = ledger.posting_terms.iter().filter_map(|(id, evidence)| {
+                if evidence.order_id.as_ref() == Some(&rkey.2) { Some(id.clone()) }
+                else { None }
+            }).collect();
+            if declared != linked { continue; }
+            let amounts: Option<Vec<_>> = closure.posting_ids.iter()
+                .map(|id| ledger.postings.get(id).map(|p| p.amount.clone())).collect();
+            let Some(amounts) = amounts else { continue; };
+            let debit = sum_postings(&amounts).neg();
+            let release = releasable_after_reconciliation(
+                &reserve.original_debit, &debit, &closure.remaining_debit, true, true,
+            );
+            if !conservation_admits(&release) {
+                let key = (origin.to_owned(), account.to_owned(), scoped_key(closure.asset.id()));
+                if let Some(ledger) = self.accounts.get_mut(&key) {
+                    ledger.conflicts.push(format!("invalid continuation reserve for {}", rkey.2));
+                }
+                continue;
+            }
+            if closure.remaining_debit.is_zero() {
+                if let Some(reserve) = self.open_reserves.remove(&rkey) {
+                    self.committed_filled_loss.entry(rkey).or_insert((reserve.asset, reserve.worst_loss));
+                }
+            } else if let Some(reserve) = self.open_reserves.get_mut(&rkey) {
+                reserve.worst_debit = closure.remaining_debit.clone();
+            }
+        }
+    }
+
+    /// Every account coordinate and every posted entry must have positive conservation evidence.
+    /// A different currency in the same keeper account cannot be ignored because today's order
+    /// is denominated in USD. Independent accounts remain independently admissible.
+    pub fn check_account_conservation(&self, origin: &str, account: &str) -> Verdict<Q> {
+        let mut found = false;
+        for ledger in self.accounts.values().filter(|l| l.origin == origin && l.account == account) {
+            found = true;
+            let cash = ledger.check_inception_cash();
+            if !conservation_admits(&cash) { return cash; }
+            let applications: Vec<_> = ledger.posting_terms.values().map(|evidence| PostingKey {
+                occurrence_id: evidence.occurrence_id, term_id: evidence.term_id,
+            }).collect();
+            match check_posting_uniqueness(&applications) {
+                Verdict::Established { .. } => {}
+                Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+                Verdict::Refuted { kind, loc, violation } => return Verdict::Refuted { kind, loc, violation },
+            }
+            for (id, posting) in &ledger.postings {
+                let check = self.check_recorded_posting(ledger, id, &posting.amount);
+                if !conservation_admits(&check) { return check; }
+            }
+
+        }
+        if found {
+            self.check_account_positions(origin, account)
+        } else {
+            Verdict::Rejected { reason: RejectReason::AttestationMissing }
+        }
+    }
+
+    fn check_recorded_posting(
+        &self, ledger: &AccountLedger, id: &str, amount: &Q,
+    ) -> Verdict<Q> {
+        let Some(evidence) = ledger.posting_terms.get(id) else {
+            return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+        };
+        let Some(occurrence) = ledger.occurrences.get(&evidence.occurrence_id) else {
+            return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+        };
+        let Some((term, source)) = ledger.published_posting_terms.get(&evidence.term_id) else {
+            return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+        };
+        if !self.has_retained_source(source) {
+            return Verdict::Rejected { reason: RejectReason::PostingTermMissing };
+        }
+        check_posting_term(
+            &TermPosting {
+                occurrence_id: evidence.occurrence_id,
+                term_id: evidence.term_id,
+                amount: amount.clone(),
+            },
+            occurrence,
+            term,
+        )
+    }
+
     pub fn account(&self, origin: &str, account: &str, asset: &Asset) -> Option<&AccountLedger> {
         self.accounts
             .get(&(origin.to_owned(), account.to_owned(), scoped_key(asset.id())))
@@ -2547,6 +2976,9 @@ impl View {
         asset: &Asset,
         candidate_debit: &Q,
     ) -> Funded {
+        if !conservation_admits(&self.check_account_conservation(origin, account)) {
+            return Funded::Invalid { reason: FundingInvalid::ConservationRefused };
+        }
         let attested = match self.account(origin, account, asset) {
             Some(ledger) => match &ledger.attested_available {
                 Some(avail) => Opt::Some {
@@ -2809,9 +3241,15 @@ impl View {
         ))
     }
 
-    /// Keeper-attested positions keyed by `(origin, account, listing_key)`.
-    pub fn positions(&self) -> &BTreeMap<PositionKey, PositionRecord> {
-        &self.positions
+    /// Derived index of the same keeper attestations used by native-position conservation.
+    pub fn positions(&self) -> BTreeMap<PositionKey, &PositionRecord> {
+        self.account_positions.iter().flat_map(|((origin, account), ledger)| {
+            ledger.positions.iter().filter_map(move |(listing, position)| {
+                position.attestation.as_ref().map(|record| {
+                    ((origin.clone(), account.clone(), listing.clone()), record)
+                })
+            })
+        }).collect()
     }
 
     /// Active open RFQs keyed by `(origin, rfq_id)`.
@@ -3428,6 +3866,19 @@ mod tests {
         Asset::of(Scoped::of(b"asset", b"USD"))
     }
 
+    // These existing reserve controls do not supply inception/term evidence. Keep their exact
+    // buying-power arithmetic assertion while also verifying they cannot enter live admission.
+    fn funding_capacity(view: &View, origin: &str, account: &str, asset: &Asset, debit: &Q) -> Funded {
+        assert!(matches!(view.check_funded(origin, account, asset, debit),
+            Funded::Invalid { reason: FundingInvalid::ConservationRefused }));
+        let available = view.account(origin, account, asset).and_then(|l| l.attested_available.clone());
+        let attested = match available { Some(value) => Opt::Some { value }, None => Opt::None };
+        let reserves: Vec<_> = view.open_reserves().values()
+            .filter(|r| r.origin == origin && r.account == account && r.asset == *asset)
+            .map(|r| Opt::Some { value: r.worst_debit.clone() }).collect();
+        funded(&attested, &reserves, &Opt::Some { value: debit.clone() })
+    }
+
     fn btc() -> Asset {
         Asset::of(Scoped::of(b"asset", b"BTC"))
     }
@@ -3794,7 +4245,7 @@ mod tests {
             },
         );
         assert!(
-            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(25))
+            funding_capacity(&view, "kalshi", "a", &usd(), &Q::from_u64(25))
                 == Funded::Short { by: Q::from_u64(5) }
         );
         // Terminal filled order preserves BOTH buying-power reserve (until fresh balance) AND
@@ -3819,10 +4270,10 @@ mod tests {
         );
         // Still cannot double-spend before fresh balance
         assert!(
-            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(25))
+            funding_capacity(&view, "kalshi", "a", &usd(), &Q::from_u64(25))
                 == Funded::Short { by: Q::from_u64(5) }
         );
-        // Fresh balance releases buying-power reserve, but `--word` loss stays committed (40 of 50)
+        // A fresh balance alone does not close posting obligations or release the 40 reserve.
         view.apply(
             6,
             stamp(7),
@@ -3837,8 +4288,8 @@ mod tests {
             },
         );
         assert!(
-            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(20))
-                == Funded::Admits { left: Q::zero() }
+            funding_capacity(&view, "kalshi", "a", &usd(), &Q::from_u64(20))
+                == Funded::Short { by: Q::from_u64(40) }
         );
         assert!(
             view.check_loss_room("kalshi", &usd(), &Q::from_u64(11))
@@ -3933,8 +4384,8 @@ mod tests {
         // Ordered issuer amendment advances the active head (even when an older revision arrives
         // out of order later!), whereas un-ordered competing digests surface a NormativeConflict!
         let d1 = Digest::from_bytes(&[1u8; 32]).expect("d1");
-        let d2 = Digest::from_bytes(&[2u8; 32]).expect("d2");
-        let d3 = Digest::from_bytes(&[3u8; 32]).expect("d3");
+        let d2 = crate::source::sha256_digest(b"amended rulebook v2");
+        let d3 = crate::source::sha256_digest(b"historic v0");
         let t1 = utc_from_wall_ns(1_700_000_000_000_000_000);
         let t2 = utc_from_wall_ns(1_700_000_100_000_000_000);
         let t0 = utc_from_wall_ns(1_699_999_900_000_000_000);
@@ -4004,7 +4455,7 @@ mod tests {
         ));
 
         // Conflicting distinct digest at the SAME published_at with no supersedes -> NormativeConflict!
-        let d_conflict = Digest::from_bytes(&[4u8; 32]).expect("d_conflict");
+        let d_conflict = crate::source::sha256_digest(b"conflicting v2");
         view.apply(
             6,
             stamp(7),
@@ -4218,7 +4669,7 @@ mod tests {
                 status: "executed".to_owned(),
             },
         );
-        // Fresh balance attest of $15 (exact match for remaining open reserves $8 + $7 = $15 -> $0 headroom!)
+        // $15 attested cash still covers only part of the $8 + $7 + $6 continuation reserves.
         view.apply(
             11,
             stamp(12),
@@ -4260,18 +4711,18 @@ mod tests {
                 == Some(LossRoom::Exceeded { over: Q::one() })
         );
 
-        // Risk-reducing cancel admitted even at $0 free headroom ($15 cash, $15 encumbered -> $7 post-cancel)!
+        // Risk-reducing cancel remains available despite the conservation halt and cash shortfall.
         assert!(
-            view.check_funded("kalshi", "a", &usd(), &Q::one())
-                == Funded::Short { by: Q::one() }
+            funding_capacity(&view, "kalshi", "a", &usd(), &Q::one())
+                == Funded::Short { by: Q::from_u64(7) }
         );
         assert!(matches!(
-            view.check_cancel_relief("kalshi", "a", &usd(), &Q::from_u64(7)),
-            exact::certificate::Verdict::Established { checked } if checked == Q::from_u64(8)
+            view.check_cancel_relief("kalshi", "a", &usd(), &Q::from_u64(13)),
+            exact::certificate::Verdict::Established { checked } if checked == Q::from_u64(2)
         ));
         // Exposure-increasing cancel rejected!
         assert!(matches!(
-            view.check_cancel_relief("kalshi", "a", &usd(), &Q::from_u64(20)),
+            view.check_cancel_relief("kalshi", "a", &usd(), &Q::from_u64(22)),
             exact::certificate::Verdict::Rejected {
                 reason: exact::certificate::RejectReason::CancelIncreasesExposure
             }
@@ -4537,11 +4988,11 @@ mod tests {
             "partial fill + balance read must NOT drop reserve while order is non-terminal"
         );
         assert!(
-            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(50))
+            funding_capacity(&view, "kalshi", "a", &usd(), &Q::from_u64(50))
                 == Funded::Short { by: Q::one() }
         );
-        // Once the order reaches terminal=true AND a fresher BalanceAttested follows, the buying-
-        // power reserve exits `open_reserves` while worst_loss stays in `committed_filled_loss`.
+        // Terminal status plus a fresher balance still leaves the cash obligation unresolved.
+        // Posting closure is an independent fact, so this reserve must remain held.
         view.apply(
             6,
             st(6),
@@ -4574,7 +5025,7 @@ mod tests {
                 net_liquidation: None,
             },
         );
-        assert_eq!(view.open_reserves().len(), 0);
+        assert_eq!(view.open_reserves().len(), 1);
     }
 
     #[test]

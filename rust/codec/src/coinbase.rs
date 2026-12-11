@@ -514,7 +514,7 @@ fn decode_cfm_positions(
             Some(v) => Some(parse_q_value(ORIGIN, channel, "avg_entry_price", v)?),
             None => None,
         };
-        let realized_pnl = match pos
+        let unrealized_pnl = match pos
             .get("unrealized_pnl")
             .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
         {
@@ -524,11 +524,12 @@ fn decode_cfm_positions(
         events.push(Event::PositionAttested {
             origin: ORIGIN.to_owned(),
             account: format!("{account}:fcm"),
-            asset: usd_asset(),
+            asset: Some(usd_asset()),
             listing: listing(pid),
             qty,
             cost_basis,
-            realized_pnl,
+            realized_pnl: None,
+            unrealized_pnl,
         });
     }
     Ok(events)
@@ -1028,7 +1029,7 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                                 Some(v) => Some(parse_q_value(ORIGIN, channel, "entry_vwap", v)?),
                                 None => None,
                             };
-                            let realized_pnl = match p
+                            let unrealized_pnl = match p
                                 .get("unrealized_pnl")
                                 .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
                             {
@@ -1038,11 +1039,12 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                             events.push(Event::PositionAttested {
                                 origin: ORIGIN.to_owned(),
                                 account: format!("{account}:fcm"),
-                                asset: usd_asset(),
+                                asset: Some(usd_asset()),
                                 listing: listing(pid),
                                 qty,
                                 cost_basis,
-                                realized_pnl,
+                                realized_pnl: None,
+                                unrealized_pnl,
                             });
                         }
                     }
