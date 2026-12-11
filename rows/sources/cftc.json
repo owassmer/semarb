@@ -15,17 +15,17 @@
           "through": "Commission Orders and Other Actions"
         }
       ],
-      "why": "Polite host-wide request budget (4 req/s, burst 8, 5 s backoff) shared across all five CFTC Industry Filings indexes on www.cftc.gov.",
+      "why": "Polite host-wide request budget (1 req/s, burst 2, 15 s backoff) shared across all five CFTC Industry Filings indexes and attachment downloads on www.cftc.gov (measured live limit ~100 req/min).",
       "scope": {
         "role": null,
         "when": []
       },
       "rule": {
         "kind": "rate_quota",
-        "permits_per_sec": 4,
-        "burst": 8,
+        "permits_per_sec": 1,
+        "burst": 2,
         "cancel_reserve": 0,
-        "default_backoff_ms": 5000
+        "default_backoff_ms": 15000
       }
     },
     {
@@ -73,7 +73,7 @@
             ],
             "max_depth": 1,
             "every_n_cycles": 360,
-            "min_interval_ms": 250
+            "min_interval_ms": 1000
           },
           {
             "name": "dco_products",
@@ -93,7 +93,7 @@
             ],
             "max_depth": 1,
             "every_n_cycles": 360,
-            "min_interval_ms": 250
+            "min_interval_ms": 1000
           },
           {
             "name": "dco_rules",
@@ -113,7 +113,7 @@
             ],
             "max_depth": 1,
             "every_n_cycles": 360,
-            "min_interval_ms": 250
+            "min_interval_ms": 1000
           },
           {
             "name": "dcm_rules",
@@ -133,7 +133,7 @@
             ],
             "max_depth": 1,
             "every_n_cycles": 360,
-            "min_interval_ms": 250
+            "min_interval_ms": 1000
           },
           {
             "name": "dcm_products",
@@ -153,7 +153,7 @@
             ],
             "max_depth": 1,
             "every_n_cycles": 360,
-            "min_interval_ms": 250
+            "min_interval_ms": 1000
           }
         ]
       }

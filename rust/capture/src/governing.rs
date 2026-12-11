@@ -34,15 +34,18 @@ use crate::StopSignal;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REDIRECTS: usize = 5;
+const MAX_RATE_LIMIT_RETRIES: usize = 6;
 const DETAIL_REFRESH_NS: u64 = 6 * 3_600 * 1_000_000_000;
 const URL_CACHE_FILENAME: &str = "governing_url_cache.jsonl";
 
-/// One queued governing-artifact fetch job carrying optional referring-page provenance (`D1`).
+/// One queued governing-artifact fetch job carrying optional referring-page provenance (`D1`) and
+/// shared host-wide rate-governor origin (`B3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoverningFetchJob {
     pub url: String,
     pub referred_by_url: Option<String>,
     pub referred_by_sha256_hex: Option<String>,
+    pub governor_origin: Option<String>,
     pub force_recheck: bool,
 }
 
@@ -217,7 +220,6 @@ impl GoverningUrlCache {
                 referrers,
             },
         );
-        drop(guard);
 
         let mut obj = serde_json::Map::new();
         obj.insert("url".to_owned(), json!(url));
@@ -241,9 +243,14 @@ impl GoverningUrlCache {
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        // Hold the mutex across a single atomic `write_all` buffer so concurrent governing root
+        // threads and `governing-fetcher` NEVER interleave JSON lines on disk.
+        let mut line = Value::Object(obj).to_string();
+        line.push('\n');
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            let _ = writeln!(f, "{}", Value::Object(obj));
+            let _ = f.write_all(line.as_bytes());
         }
+        drop(guard);
     }
 
     /// Update only `last_checked_unix_ns` in memory after a `304 Not Modified` validation.
@@ -290,6 +297,18 @@ impl GoverningQueue {
         referred_by_url: Option<&str>,
         referred_by_sha256_hex: Option<&str>,
     ) -> bool {
+        self.enqueue_url_with_provenance(url, referred_by_url, referred_by_sha256_hex, None)
+    }
+
+    /// Enqueue `url` with referring-page provenance (`D1`) and explicit shared rate-governor
+    /// origin (`B3`) so root crawlers and attachment downloads share one host-wide quota budget.
+    pub fn enqueue_url_with_provenance(
+        &self,
+        url: &str,
+        referred_by_url: Option<&str>,
+        referred_by_sha256_hex: Option<&str>,
+        governor_origin: Option<&str>,
+    ) -> bool {
         let trimmed = url.trim();
         if parse_https_url(trimmed).is_none() {
             return false;
@@ -302,6 +321,7 @@ impl GoverningQueue {
                     url: trimmed.to_owned(),
                     referred_by_url: ref_key,
                     referred_by_sha256_hex: referred_by_sha256_hex.map(str::to_owned),
+                    governor_origin: governor_origin.map(str::to_owned),
                     force_recheck: false,
                 });
                 true
@@ -328,6 +348,7 @@ impl GoverningQueue {
                 url: trimmed.to_owned(),
                 referred_by_url: None,
                 referred_by_sha256_hex: None,
+                governor_origin: None,
                 force_recheck: true,
             });
         }
@@ -678,7 +699,9 @@ fn fetch_https_pooled(
     hdrs.push(Header::plain("User-Agent", "SemArb/1.0"));
     hdrs.push(Header::plain("Accept-Encoding", "gzip"));
     hdrs.extend(extra_headers.iter().cloned());
-    for _hop in 0..=MAX_REDIRECTS {
+    let mut rate_limit_retries = 0usize;
+    let mut redirects = 0usize;
+    loop {
         if stop.is_stopped() {
             return Err("stopped".to_owned());
         }
@@ -748,7 +771,18 @@ fn fetch_https_pooled(
         };
         governor.observe_response(governor_origin, &resp);
 
+        if resp.status == 429 && rate_limit_retries < MAX_RATE_LIMIT_RETRIES {
+            // Respectful rate-limit backoff: `observe_response` already applied Retry-After or
+            // origin `default_backoff_ms` to `governor`, so the next `acquire` waits politely.
+            rate_limit_retries += 1;
+            continue;
+        }
+
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if redirects >= MAX_REDIRECTS {
+                return Err(format!("too many redirects fetching {initial_url}"));
+            }
+            redirects += 1;
             if let Some(loc) = resp.header("Location") {
                 if parse_https_url(loc).is_some() {
                     current_url = loc.to_owned();
@@ -764,7 +798,6 @@ fn fetch_https_pooled(
         }
         return Ok((current_url, resp));
     }
-    Err(format!("too many redirects fetching {initial_url}"))
 }
 
 fn conditional_headers_from_cache(cached: Option<&CachedUrlEntry>) -> Vec<Header> {
@@ -948,9 +981,13 @@ fn fetch_and_record_governing_job_pooled(
     } else {
         conditional_headers_from_cache(cached.as_ref())
     };
+    let gov_origin = match job.governor_origin.as_deref() {
+        Some(o) if !o.is_empty() => o,
+        _ => "issuer",
+    };
     let (current_url, resp) = fetch_https_pooled(
         &job.url,
-        "issuer",
+        gov_origin,
         governor,
         trust,
         pool,
@@ -1055,6 +1092,7 @@ fn fetch_and_record_governing_url_pooled(
         url: source_url.to_owned(),
         referred_by_url: None,
         referred_by_sha256_hex: None,
+        governor_origin: None,
         force_recheck: true,
     };
     fetch_and_record_governing_job_pooled(stream_id, &job, writer, governor, trust, pool, None, stop)
@@ -1151,10 +1189,9 @@ fn run_governing_root_cycle(
                 let (final_url, resp) =
                     fetch_https_pooled(&url, origin, governor, trust, pool, None, &[], stop)?;
                 pages += 1;
-                if resp.status == 403 || resp.status == 429 {
+                if resp.status == 403 {
                     let detail = format!(
-                        "HTTP {} on {final_url} (access denied / rate gate)",
-                        resp.status
+                        "HTTP 403 on {final_url} (access denied / anti-bot gate)"
                     );
                     eprintln!(
                         "capture: governing root {origin}/{} blocked: {detail}",
@@ -1209,7 +1246,7 @@ fn run_governing_root_cycle(
                     let encoded = codec::sources::percent_encode_uri_path(key);
                     let doc_url = format!("https://{bucket_host}/{encoded}");
                     discovered += 1;
-                    if queue.enqueue_url(&doc_url) {
+                    if queue.enqueue_url_with_provenance(&doc_url, None, None, Some(origin)) {
                         enqueued += 1;
                     }
                 }
@@ -1305,10 +1342,9 @@ fn run_governing_root_cycle(
                 )?;
                 pages += 1;
                 last_status = resp.status;
-                if resp.status == 403 || resp.status == 429 {
+                if resp.status == 403 {
                     let detail = format!(
-                        "HTTP {} on {final_url} (access denied / anti-bot or rate gate)",
-                        resp.status
+                        "HTTP 403 on {final_url} (access denied / anti-bot gate)"
                     );
                     eprintln!(
                         "capture: governing root {origin}/{} blocked: {detail}",
@@ -1449,12 +1485,14 @@ fn run_governing_root_cycle(
                         && path_allowed(&parsed.target, attachment_path_prefixes);
                     if is_attachment || depth >= *max_depth {
                         // Enqueue every attachment regardless of file extension or media type,
-                        // preserving the exact referring page URL and verified SHA-256 digest.
+                        // preserving the exact referring page URL, verified SHA-256 digest, and
+                        // shared host-wide rate-governor origin.
                         discovered += 1;
-                        if queue.enqueue_url_with_referrer(
+                        if queue.enqueue_url_with_provenance(
                             &link,
                             Some(&final_url),
                             Some(&page_sha_hex),
+                            Some(origin),
                         ) {
                             enqueued += 1;
                         }
@@ -2769,5 +2807,107 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn governing_url_cache_concurrent_writes_stay_atomic_and_http_429_backs_off_cleanly() {
+        // 1. Concurrency control: 8 threads x 25 records -> 200 valid non-interleaved JSON lines.
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-cache-atomic-test-{}-{}",
+            std::process::id(),
+            clock::now().monotonic_ns
+        ));
+        let blobs = BlobStore::new(dir.join("blobs"));
+        let sha = blobs.put(b"atomic test blob").expect("put");
+        let cache = Arc::new(GoverningUrlCache::load(&blobs));
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let c = Arc::clone(&cache);
+            threads.push(thread::spawn(move || {
+                for j in 0..25usize {
+                    let url = format!("https://example.test/doc/{t}/{j}.pdf");
+                    c.record(
+                        &url,
+                        sha,
+                        16,
+                        digest_hex(&sha),
+                        None,
+                        None,
+                        Some("application/pdf".to_owned()),
+                        1000,
+                        Some(("https://example.test/idx", &digest_hex(&sha))),
+                    );
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("join");
+        }
+        let raw = fs::read_to_string(blobs.root().join(URL_CACHE_FILENAME)).expect("read cache");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let v: Value = serde_json::from_str(line).expect("zero interleaved JSON lines");
+            assert!(v.get("url").and_then(Value::as_str).is_some());
+        }
+
+        // 2. HTTP 429 control: Retry-After backs off politely and succeeds on retry (unlike 403).
+        let cert = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key_der)
+                .expect("server tls"),
+        );
+        let trust = Arc::new(TrustStore::from_der_roots(&[cert_der]).expect("trust"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().expect("accept");
+                let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 9\r\nConnection: close\r\n\r\nslow down".to_owned()
+                } else {
+                    let body = "%PDF-1.4 recovered after polite 429 backoff";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                tls.write_all(resp.as_bytes()).expect("write");
+                tls.flush().expect("flush");
+            }
+        });
+        let writer = TapeWriter::open(&dir.join("tape"), TapeConfig::unbounded()).expect("open");
+        let gov = RateGovernor::new();
+        let stop = StopSignal::new();
+        let mut pool = BTreeMap::new();
+        let job = GoverningFetchJob {
+            url: format!("https://localhost:{port}/filings/ptc/retry.pdf"),
+            referred_by_url: None,
+            referred_by_sha256_hex: None,
+            governor_origin: Some("cftc".to_owned()),
+            force_recheck: false,
+        };
+        fetch_and_record_governing_job_pooled(
+            77, &job, &writer, &gov, &trust, &mut pool, Some(&cache), &stop,
+        )
+        .expect("429 should back off and succeed on retry");
+        srv.join().expect("join srv");
+        writer.close("done").expect("close");
+        let entry = cache
+            .get_verified(&job.url, &writer.blob_store())
+            .expect("cached after 429 retry");
+        assert_eq!(
+            writer.blob_store().get_verified(&entry.sha256).expect("blob"),
+            b"%PDF-1.4 recovered after polite 429 backoff"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
