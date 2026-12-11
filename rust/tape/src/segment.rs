@@ -14,7 +14,7 @@ use crate::columnar::{
 };
 use crate::record::{decode_body, encode_envelope, Envelope, MAX_ENVELOPE_BYTES};
 use crate::retention::{SeqRun, SeqRuns};
-use crate::sha256::{hash_file, Sha256};
+use crate::sha256::hash_file;
 
 /// Zstd compression level 1 for permanent ledger segments (`xxHash64` checksummed, lossless).
 pub const ZSTD_LEVEL: i32 = 1;
@@ -679,13 +679,9 @@ pub fn compact_segment_to_tmp(
 
     let envs = verify_closed_envelopes(path)?;
     let mut runs = SeqRuns::new();
-    let mut orig_hasher = Sha256::new();
     for env in &envs {
         runs.insert_seq(env.seq);
-        let raw_framed = encode_envelope(env)?;
-        orig_hasher.update(&raw_framed);
     }
-    let orig_digest = orig_hasher.finalize();
 
     let tmp_path = path.with_extension("zst.compact.tmp");
     if tmp_path.exists() {
@@ -724,7 +720,7 @@ pub fn compact_segment_to_tmp(
         st
     };
 
-    // Mandatory 100% bit-exact round-trip SHA-256 verification before replacing the source segment.
+    // Mandatory 100% exact field-and-byte round-trip equality check before replacing source.
     let decoded = match verify_closed_envelopes(&tmp_path) {
         Ok(d) => d,
         Err(err) => {
@@ -732,18 +728,12 @@ pub fn compact_segment_to_tmp(
             return Err(err);
         }
     };
-    let mut verify_hasher = Sha256::new();
-    for env in &decoded {
-        let raw_framed = encode_envelope(env)?;
-        verify_hasher.update(&raw_framed);
-    }
-    let verify_digest = verify_hasher.finalize();
-    if decoded.len() != envs.len() || verify_digest != orig_digest {
+    if decoded != envs {
         let _ = fs::remove_file(&tmp_path);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "columnar round-trip SHA-256 mismatch on {}: orig_count={} decoded_count={}",
+                "columnar round-trip equality mismatch on {}: orig_count={} decoded_count={}",
                 path.display(),
                 envs.len(),
                 decoded.len()
@@ -803,24 +793,20 @@ pub fn benchmark_columnar_segments(
     let mut envs: Vec<Envelope> = Vec::new();
     let mut current_disk_bytes: u64 = 0;
     let mut raw_envelope_bytes: u64 = 0;
-    let mut orig_hasher = Sha256::new();
     for p in paths {
         current_disk_bytes = current_disk_bytes
             .checked_add(fs::metadata(p)?.len())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "disk bytes overflow"))?;
         let seg_envs = verify_closed_envelopes(p)?;
         for env in seg_envs {
-            let framed = encode_envelope(&env)?;
-            let flen = u64::try_from(framed.len())
+            let flen = u64::try_from(encode_envelope(&env)?.len())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame len overflow"))?;
             raw_envelope_bytes = raw_envelope_bytes
                 .checked_add(flen)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "raw bytes overflow"))?;
-            orig_hasher.update(&framed);
             envs.push(env);
         }
     }
-    let orig_digest = orig_hasher.finalize();
     let load_ms = u64::try_from(t_load.elapsed().as_millis()).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "elapsed ms overflow")
     })?;
@@ -866,15 +852,10 @@ pub fn benchmark_columnar_segments(
             "benchmark output has trailing bytes",
         ));
     }
-    let mut verify_hasher = Sha256::new();
-    for env in &decoded {
-        let framed = encode_envelope(env)?;
-        verify_hasher.update(&framed);
-    }
-    if decoded.len() != envs.len() || verify_hasher.finalize() != orig_digest {
+    if decoded != envs {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "benchmark columnar round-trip SHA-256 verification failed",
+            "benchmark columnar round-trip equality verification failed",
         ));
     }
     let decode_verify_ms = u64::try_from(t_dec.elapsed().as_millis()).map_err(|_| {

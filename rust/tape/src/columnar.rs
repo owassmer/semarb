@@ -467,6 +467,14 @@ struct T5BucketRow {
     apx: u16,
 }
 
+struct T16LegRow<'a> {
+    side: u8,
+    ysv_p: u8,
+    ysv_v: i64,
+    ev: &'a [u8],
+    mk: &'a [u8],
+}
+
 struct T16LookupEntry {
     t16_idx: usize,
     creator_id: u32,
@@ -588,6 +596,9 @@ pub fn encode_columnar_block<W: Write>(
     let mut t16_pv: Vec<u8> = Vec::new();
     let mut t16_alm: Vec<u8> = Vec::new();
     let mut t16_leg_counts: Vec<u8> = Vec::new();
+    let mut t16_leg_sides: Vec<u8> = Vec::new();
+    let mut t16_leg_ysv_p: Vec<u8> = Vec::new();
+    let mut t16_leg_ysv_v: Vec<u8> = Vec::new();
     let mut t16_leg_ev_ids: Vec<u8> = Vec::new();
     let mut t16_leg_mk_ids: Vec<u8> = Vec::new();
     let mut t16_uuids: Vec<u8> = Vec::new();
@@ -879,16 +890,35 @@ pub fn encode_columnar_block<W: Write>(
                             let leg_n = usize::try_from(le_u32(payload, 105)).map_err(|_| {
                                 io::Error::new(io::ErrorKind::InvalidData, "leg_n overflow")
                             })?;
-                            if leg_bl == 0 {
+                            if leg_bl == 10 {
                                 let mut pos = 109usize;
                                 let mut legs_ok = true;
-                                let mut leg_pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(leg_n);
+                                let mut leg_rows: Vec<T16LegRow<'_>> = Vec::with_capacity(leg_n);
                                 for _ in 0..leg_n {
+                                    let fixed_end = match pos.checked_add(10) {
+                                        Some(e) if e <= payload.len() => e,
+                                        Some(_) | None => {
+                                            legs_ok = false;
+                                            break;
+                                        }
+                                    };
+                                    let l_side = payload[pos];
+                                    let l_ysv_p = payload[pos + 1];
+                                    let l_ysv_v = le_i64(payload, pos + 2);
+                                    pos = fixed_end;
                                     match (
                                         read_sbe_utf8(payload, &mut pos),
                                         read_sbe_utf8(payload, &mut pos),
                                     ) {
-                                        (Some(ev), Some(mk)) => leg_pairs.push((ev, mk)),
+                                        (Some(ev), Some(mk)) => {
+                                            leg_rows.push(T16LegRow {
+                                                side: l_side,
+                                                ysv_p: l_ysv_p,
+                                                ysv_v: l_ysv_v,
+                                                ev,
+                                                mk,
+                                            });
+                                        }
                                         (Some(_), None) | (None, Some(_)) | (None, None) => {
                                             legs_ok = false;
                                             break;
@@ -968,7 +998,7 @@ pub fn encode_columnar_block<W: Write>(
                                                 t16_pp.push(p_p);
                                                 write_svarint(&mut t16_pv, p_v);
                                                 t16_alm.push(alm);
-                                                let ln_u64 = u64::try_from(leg_pairs.len())
+                                                let ln_u64 = u64::try_from(leg_rows.len())
                                                     .map_err(|_| {
                                                         io::Error::new(
                                                             io::ErrorKind::InvalidInput,
@@ -976,14 +1006,17 @@ pub fn encode_columnar_block<W: Write>(
                                                         )
                                                     })?;
                                                 write_uvarint(&mut t16_leg_counts, ln_u64);
-                                                for (ev, mk) in leg_pairs {
+                                                for leg in leg_rows {
+                                                    t16_leg_sides.push(leg.side);
+                                                    t16_leg_ysv_p.push(leg.ysv_p);
+                                                    write_svarint(&mut t16_leg_ysv_v, leg.ysv_v);
                                                     let ev_id = intern_str(
-                                                        ev,
+                                                        leg.ev,
                                                         &mut str_map,
                                                         &mut str_list,
                                                     )?;
                                                     let mk_id = intern_str(
-                                                        mk,
+                                                        leg.mk,
                                                         &mut str_map,
                                                         &mut str_list,
                                                     )?;
@@ -1417,6 +1450,9 @@ pub fn encode_columnar_block<W: Write>(
     write_section(writer, &t16_pv)?;
     write_section(writer, &t16_alm)?;
     write_section(writer, &t16_leg_counts)?;
+    write_section(writer, &t16_leg_sides)?;
+    write_section(writer, &t16_leg_ysv_p)?;
+    write_section(writer, &t16_leg_ysv_v)?;
     write_section(writer, &t16_leg_ev_ids)?;
     write_section(writer, &t16_leg_mk_ids)?;
     write_section(writer, &t16_uuids)?;
@@ -1866,6 +1902,9 @@ pub fn decode_columnar_block<R: Read>(reader: &mut R) -> io::Result<Vec<Envelope
     let t16_pv_sec = read_section(reader)?;
     let t16_alm_sec = read_section(reader)?;
     let t16_lc_sec = read_section(reader)?;
+    let t16_lside_sec = read_section(reader)?;
+    let t16_lyp_sec = read_section(reader)?;
+    let t16_lyv_sec = read_section(reader)?;
     let t16_lev_sec = read_section(reader)?;
     let t16_lmk_sec = read_section(reader)?;
     let t16_uuid_sec = read_section(reader)?;
@@ -1889,6 +1928,9 @@ pub fn decode_columnar_block<R: Read>(reader: &mut R) -> io::Result<Vec<Envelope
     let mut t16_pv_c = BufCur::new(&t16_pv_sec);
     let mut t16_alm_c = BufCur::new(&t16_alm_sec);
     let mut t16_lc_c = BufCur::new(&t16_lc_sec);
+    let mut t16_lside_c = BufCur::new(&t16_lside_sec);
+    let mut t16_lyp_c = BufCur::new(&t16_lyp_sec);
+    let mut t16_lyv_c = BufCur::new(&t16_lyv_sec);
     let mut t16_lev_c = BufCur::new(&t16_lev_sec);
     let mut t16_lmk_c = BufCur::new(&t16_lmk_sec);
     let mut t16_uuid_c = BufCur::new(&t16_uuid_sec);
@@ -2197,9 +2239,15 @@ pub fn decode_columnar_block<R: Read>(reader: &mut R) -> io::Result<Vec<Envelope
                 pay.push(p_p);
                 pay.extend_from_slice(&p_v.to_le_bytes());
                 pay.push(alm);
-                pay.extend_from_slice(&0u16.to_le_bytes());
+                pay.extend_from_slice(&10u16.to_le_bytes());
                 pay.extend_from_slice(&leg_n_u32.to_le_bytes());
                 for _ in 0..leg_n {
+                    let l_side = t16_lside_c.u8()?;
+                    let l_ysv_p = t16_lyp_c.u8()?;
+                    let l_ysv_v = read_svarint(&mut t16_lyv_c)?;
+                    pay.push(l_side);
+                    pay.push(l_ysv_p);
+                    pay.extend_from_slice(&l_ysv_v.to_le_bytes());
                     let ev = get_str(read_uvarint(&mut t16_lev_c)?)?;
                     let mk = get_str(read_uvarint(&mut t16_lmk_c)?)?;
                     push_sbe_utf8(&mut pay, ev)?;
@@ -2372,6 +2420,9 @@ pub fn decode_columnar_block<R: Read>(reader: &mut R) -> io::Result<Vec<Envelope
     t16_pv_c.expect_eof()?;
     t16_alm_c.expect_eof()?;
     t16_lc_c.expect_eof()?;
+    t16_lside_c.expect_eof()?;
+    t16_lyp_c.expect_eof()?;
+    t16_lyv_c.expect_eof()?;
     t16_lev_c.expect_eof()?;
     t16_lmk_c.expect_eof()?;
     t16_uuid_c.expect_eof()?;

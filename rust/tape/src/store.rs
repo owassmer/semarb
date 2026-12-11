@@ -2655,10 +2655,18 @@ mod tests {
         p.push(1);
         p.extend_from_slice(&4500i64.to_le_bytes());
         p.push(0);
-        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&10u16.to_le_bytes());
         p.extend_from_slice(&2u32.to_le_bytes());
+        // Leg 1: side=1 (YES), yesSettlementValueDollars absent (0, 0)
+        p.push(1);
+        p.push(0);
+        p.extend_from_slice(&0i64.to_le_bytes());
         push_sbe_str_test(&mut p, b"EV-LEG1");
         push_sbe_str_test(&mut p, b"MK-LEG1");
+        // Leg 2: side=2 (NO), yesSettlementValueDollars present (1, 10_000)
+        p.push(2);
+        p.push(1);
+        p.extend_from_slice(&10_000i64.to_le_bytes());
         push_sbe_str_test(&mut p, b"EV-LEG2");
         push_sbe_str_test(&mut p, b"MK-LEG2");
         push_sbe_str_test(&mut p, rfq_id);
@@ -2935,6 +2943,22 @@ mod tests {
         );
         let stop_seq = writer.close("columnar-done").expect("close");
         assert_eq!(stop_seq.0, u64::try_from(expected.len()).expect("len"));
+
+        // Verify all structured SBE templates (T=2, T=5, T=4, T=16 leg_bl=10, matched T=17, full T=17)
+        // actually hit their dedicated columnar paths rather than silently falling back to raw_grouped!
+        let all_seg_paths: Vec<PathBuf> = list_segments(&dir)
+            .expect("list segs")
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        let bench = crate::segment::benchmark_columnar_segments(&all_seg_paths, ZSTD_LEVEL_COMPACT)
+            .expect("bench-compact");
+        assert_eq!(bench.stats.kalshi_t2_frames, 80);
+        assert_eq!(bench.stats.kalshi_t5_frames, 16);
+        assert_eq!(bench.stats.kalshi_t4_frames, 1);
+        assert_eq!(bench.stats.kalshi_t16_frames, 1);
+        assert_eq!(bench.stats.kalshi_t17_matched_frames, 1);
+        assert_eq!(bench.stats.kalshi_t17_full_frames, 1);
 
         // Offline compact_tape_dir compacts any remaining final uncompacted rolling segment too.
         let sum = compact_tape_dir(&dir, ZSTD_LEVEL_COMPACT).expect("compact_tape_dir");
