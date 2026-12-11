@@ -77,11 +77,16 @@
           "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
         }
       ],
-      "why": "Series with fee_type == quadratic charge $0 maker fee (verified across all 88 recorded maker fills in 20261205T0700Z).",
+      "why": "The native series fee_type quadratic denotes the General Trading Fees Table without the Maker Fees section. The published maker multiplier defaults to zero unless another applicable source declares maker fees.",
       "scope": {
         "role": "maker",
         "when": [
-          { "term": "fee_type", "in": ["quadratic"] }
+          {
+            "term": "fee_type",
+            "in": [
+              "quadratic"
+            ]
+          }
         ]
       },
       "rule": {
@@ -114,7 +119,7 @@
     },
     {
       "id": "kalshi.balance_precision_direct",
-      "effective_from": null,
+      "effective_from": "2026-05-28T00:00:00Z",
       "effective_until": null,
       "provenance": [
         {
@@ -123,12 +128,33 @@
           "file": "sources/de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce.md",
           "from": "User balances have a target precision before and after every fill:",
           "through": "the key is tied to your direct membership."
+        },
+        {
+          "doc_key": "kalshi_changelog_20261211",
+          "sha256": "31f552f2e8cd7a9c2caa61710e1b516c4c9d4a3efd54e6b0de8645933bd5dfdc",
+          "file": "sources/31f552f2e8cd7a9c2caa61710e1b516c4c9d4a3efd54e6b0de8645933bd5dfdc.md",
+          "from": "Starting Thursday, May 28, 2026,",
+          "through": "for balance alignment and rounding mechanics."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Subaccount number (0 for primary, 1-63 for subaccounts). Present for direct users.",
+          "through": "Subaccount number (0 for primary, 1-63 for subaccounts). Present for direct users."
         }
       ],
-      "why": "Direct Kalshi member balances (including API keys created under direct membership) align to $0.0001 (0.01c) before and after every fill (verified on 208/208 fills in 20261205T0700Z; only 67/208 match $0.01 FCM precision).",
+      "why": "The dated issuer changelog introduces direct-member centicent balances on May 28, 2026. Membership is supplied by native source facts, including the Fill schema\u2019s subaccount_number field documented as present for direct users; it is never inferred from a charged fee or cash amount.",
       "scope": {
         "role": null,
-        "when": []
+        "when": [
+          {
+            "term": "membership",
+            "in": [
+              "direct"
+            ]
+          }
+        ]
       },
       "rule": {
         "kind": "balance_precision",
@@ -209,7 +235,10 @@
         "transport": "http1_tls",
         "default_host": "external-api.kalshi.com",
         "ack_channel": "rest/order",
-        "idempotency_body_keys": ["client_order_id", "updated_client_order_id"],
+        "idempotency_body_keys": [
+          "client_order_id",
+          "updated_client_order_id"
+        ],
         "endpoints": [
           {
             "method": "POST",
@@ -221,19 +250,31 @@
             "method": "POST",
             "path": "/trade-api/v2/portfolio/events/orders/{id}/amend",
             "is_cancel": false,
-            "allowed_query_keys": ["market_ticker", "exchange_index", "subaccount"]
+            "allowed_query_keys": [
+              "market_ticker",
+              "exchange_index",
+              "subaccount"
+            ]
           },
           {
             "method": "POST",
             "path": "/trade-api/v2/portfolio/events/orders/{id}/decrease",
             "is_cancel": true,
-            "allowed_query_keys": ["market_ticker", "exchange_index", "subaccount"]
+            "allowed_query_keys": [
+              "market_ticker",
+              "exchange_index",
+              "subaccount"
+            ]
           },
           {
             "method": "DELETE",
             "path": "/trade-api/v2/portfolio/events/orders/{id}",
             "is_cancel": true,
-            "allowed_query_keys": ["market_ticker", "exchange_index", "subaccount"]
+            "allowed_query_keys": [
+              "market_ticker",
+              "exchange_index",
+              "subaccount"
+            ]
           },
           {
             "method": "DELETE",
@@ -310,23 +351,102 @@
           "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
           "from": "/historical/cutoff:",
           "through": "/historical/fills:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "/historical/positions:",
+          "through": "/historical/trades:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "/portfolio/settlements:",
+          "through": "/portfolio/withdrawals:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "/portfolio/withdrawals:",
+          "through": "/portfolio/summary/total_resting_order_value:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "/portfolio/subaccounts/transfers:",
+          "through": "/portfolio/subaccounts/netting:"
+        },
+        {
+          "doc_key": "semarb_capture_feeds_779d81d",
+          "sha256": "7a35d89925db4ec5609f83022dda8ec946a6ab6bc005d468c56d1bfa5447ef8e",
+          "file": "sources/7a35d89925db4ec5609f83022dda8ec946a6ab6bc005d468c56d1bfa5447ef8e.rs",
+          "from": "let full_walk = !*full_walk_once || !genesis_done[ep_idx];",
+          "through": "if ep.extract_symbols.is_some() && !walk_completed_cleanly {"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "  /portfolio/orders:",
+          "through": "  /portfolio/orders/{order_id}:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    SubaccountQuery:",
+          "through": "    OrderIdPath:"
         }
       ],
-      "why": "Kalshi /portfolio/fills and /portfolio/settlements omit archived pre-cutoff records (with /historical/fills separate and no /historical/settlements endpoint yet), so live REST pagination alone does not establish CompleteFromGenesis until full historical settlement archives close B2.",
+      "why": "The authenticated direct-member account history is the union of all native live and historical fills, live settlements, live settled positions awaiting their whole-event archive handoff, historical settled positions, deposits, withdrawals, issuer credits and subaccount transfers. The publisher copies fills before removing their live copies, and keeps each settled position in one of the live or historical position partitions. Native IDs remove overlap. Each original request scope and complete cursor traversal is retained separately; no one partition proves inception. Current unfiltered positions provide the independent inventory. The union is bound to the actual observed balance and inventory cuts, with source occurrence times checked against those states. Later evidence acquisition does not move an observation forward. An earlier settled-position observation can support the observed cut only when the complete later execution universe and independent native settlement records corroborate every original closed row at its original effective time, with no intervening execution or contradictory amendment. Non-position cash partitions retain their own complete source-cut requirements. The separately completed unfiltered order endpoint always includes resting orders, while only canceled or fully executed rows move to historical storage. Omitted subaccount and exchange filters retain the issuer-defined credential scope and all exchange shards; each native row keeps its own subaccount coordinate. The complete traversal retains all original member IDs and page observation cuts. A single native page gives a point inventory; a multipage traversal is not asserted to be an atomic snapshot.",
       "scope": {
         "role": null,
         "when": []
       },
       "rule": {
         "kind": "cash_history_streams",
-        "supports_genesis_from_api": false,
+        "supports_genesis_from_api": true,
         "required_streams": [
           "rest/fills",
+          "rest/historical_fills",
           "rest/settlements",
+          "rest/positions",
+          "rest/historical_positions",
           "rest/deposits",
           "rest/withdrawals",
-          "rest/credit_history"
-        ]
+          "rest/credit_history",
+          "rest/subaccount_transfers"
+        ],
+        "unfiltered_paths": {
+          "rest/fills": "/trade-api/v2/portfolio/fills",
+          "rest/historical_fills": "/trade-api/v2/historical/fills",
+          "rest/settlements": "/trade-api/v2/portfolio/settlements",
+          "rest/positions": "/trade-api/v2/portfolio/positions?settlement_status=settled",
+          "rest/historical_positions": "/trade-api/v2/historical/positions",
+          "rest/deposits": "/trade-api/v2/portfolio/deposits",
+          "rest/withdrawals": "/trade-api/v2/portfolio/withdrawals",
+          "rest/credit_history": "/trade-api/v2/portfolio/credit_history",
+          "rest/subaccount_transfers": "/trade-api/v2/portfolio/subaccounts/transfers"
+        },
+        "position_inventory_stream": "rest/positions",
+        "position_inventory_path": "/trade-api/v2/portfolio/positions",
+        "settled_position_streams": [
+          "rest/positions",
+          "rest/historical_positions"
+        ],
+        "execution_history_streams": [
+          "rest/fills",
+          "rest/historical_fills"
+        ],
+        "settlement_history_streams": [
+          "rest/settlements"
+        ],
+        "order_inventory_stream": "rest/orders",
+        "order_inventory_path": "/trade-api/v2/portfolio/orders"
       }
     },
     {
@@ -368,6 +488,41 @@
           "file": "sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml",
           "from": "package=\"kalshi.predictions.sbe\"",
           "through": "Predictions WebSocket output for kalshi.predictions.sbe.v1."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "  /historical/markets:",
+          "through": "  /historical/markets/{ticker}:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "  /series/fee_changes:",
+          "through": "  /exchange/schedule:"
+        },
+        {
+          "doc_key": "kalshi_changelog_20261211",
+          "sha256": "31f552f2e8cd7a9c2caa61710e1b516c4c9d4a3efd54e6b0de8645933bd5dfdc",
+          "file": "sources/31f552f2e8cd7a9c2caa61710e1b516c4c9d4a3efd54e6b0de8645933bd5dfdc.md",
+          "from": "* `GET /series/fee_changes` - Get a series' fee changes.",
+          "through": "If set to false, only upcoming fee changes will be shown"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "  /markets:",
+          "through": "  /markets/{ticker}:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    SeriesTickerQuery:",
+          "through": "    MinCreatedTsQuery:"
         }
       ],
       "why": "Complete declarative Kalshi REST pagination (open/closed/settled/multivariate events, series, incentives, RFQs, limits, balances, positions, orders, order groups, subaccounts, historical cutoffs/fills/orders/positions, cash streams) and dual-host diff-chunked WebSocket v2 feeds.",
@@ -388,10 +543,15 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
-            "live_rate_limit_path": ["read", "refill_rate"],
+            "live_rate_limit_path": [
+              "read",
+              "refill_rate"
+            ],
             "live_rate_limit_divisor": 10
           },
           {
@@ -401,7 +561,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 20,
             "phase_offset": 0,
             "dedicated_quota": {
@@ -417,7 +579,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -428,7 +597,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -439,7 +615,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -450,7 +628,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -461,12 +641,24 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
+            "extract_symbols": {
+              "kind": "nested_event_markets",
+              "events_field": "events",
+              "markets_field": "markets",
+              "symbol_field": "ticker"
+            }
           },
           {
             "channel": "rest/series",
@@ -475,7 +667,9 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -488,7 +682,14 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -501,7 +702,14 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -512,7 +720,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 10,
             "phase_offset": 0
           },
@@ -523,7 +738,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -534,7 +756,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -545,7 +774,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -556,7 +792,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -567,7 +810,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -578,7 +828,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -589,7 +846,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -600,7 +859,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -611,7 +877,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -622,7 +895,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 20,
             "phase_offset": 0
           },
@@ -633,7 +913,14 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "next_cursor", "limit": 1000, "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "next_cursor",
+              "limit": 1000,
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "dedup_unchanged": true
@@ -645,7 +932,14 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -658,7 +952,14 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 20,
             "phase_offset": 1,
             "extract_governing_urls": true,
@@ -671,17 +972,115 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 200,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 20,
             "phase_offset": 1,
             "extract_governing_urls": true,
             "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/markets",
+            "path": "/trade-api/v2/markets",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "acquisition": "reference",
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 1000,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "request_parent": {
+              "parameter": "series_ticker",
+              "items_path": [
+                "markets"
+              ],
+              "child_field": "event_ticker",
+              "child_registry": "kalshi event",
+              "parent_registry": "kalshi series",
+              "parent_parameter": "series"
+            }
+          },
+          {
+            "channel": "rest/historical_markets",
+            "path": "/trade-api/v2/historical/markets",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "acquisition": "reference",
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 1000,
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true,
+            "request_parent": {
+              "parameter": "series_ticker",
+              "items_path": [
+                "markets"
+              ],
+              "child_field": "event_ticker",
+              "child_registry": "kalshi event",
+              "parent_registry": "kalshi series",
+              "parent_parameter": "series"
+            }
+          },
+          {
+            "channel": "rest/series_fee_changes",
+            "path": "/trade-api/v2/series/fee_changes",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "history_backfill",
+            "acquisition": "reference",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": false,
+            "dedup_unchanged": true,
+            "term_revision_history": {
+              "agreement_registry": "kalshi series",
+              "parameters": [
+                "fee_type",
+                "fee_multiplier"
+              ],
+              "required_query": {
+                "show_historical": "true"
+              },
+              "parameter_registry": "term"
+            }
           }
         ],
         "ws_streams": [
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
@@ -705,7 +1104,9 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
@@ -731,7 +1132,9 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
@@ -745,7 +1148,9 @@
               "symbol_requires_auth": true,
               "delete_action": null,
               "extra_params": {
-                "underlying_tickers": ["all"]
+                "underlying_tickers": [
+                  "all"
+                ]
               }
             },
             "global_channels": [],
@@ -757,7 +1162,9 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": null,
@@ -784,7 +1191,9 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
@@ -798,7 +1207,9 @@
               "symbol_requires_auth": true,
               "delete_action": null,
               "extra_params": {
-                "index_ids": ["all"]
+                "index_ids": [
+                  "all"
+                ]
               }
             },
             "global_channels": [],
@@ -811,7 +1222,9 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
@@ -835,7 +1248,9 @@
           },
           {
             "channel": "ws/v2",
-            "default_hosts": ["external-api-ws.kalshi.com"],
+            "default_hosts": [
+              "external-api-ws.kalshi.com"
+            ],
             "server_override_key": "kalshi/trade-api/ws/v2",
             "path": "/trade-api/ws/v2",
             "subprotocol": "kalshi.predictions.sbe.v1",
@@ -846,7 +1261,9 @@
             "grammar": {
               "kind": "json_cmd_params",
               "symbol_field": "market_tickers",
-              "symbol_channels": ["orderbook_delta"],
+              "symbol_channels": [
+                "orderbook_delta"
+              ],
               "symbol_requires_auth": true,
               "delete_action": "delete_markets"
             },
@@ -891,6 +1308,1031 @@
             },
             {
               "input": "position_direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.execution_principal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Fill:",
+          "through": "Unix timestamp when this fill was executed (legacy field name)"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native outcome-side quantity and corresponding YES or NO price determine collateral outlay independently of fee_cost. Offsetting collateral returns and settlement payouts have separate causes.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_principal",
+        "inputs": [
+          "quantity",
+          "outlay_price"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "quantity"
+              },
+              {
+                "input": "outlay_price"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "kalshi.cash_transfer",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Deposit:",
+          "through": "    # FCM schemas"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    CreditHistory:",
+          "through": "    GetSettlementsResponse:"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "An applied native deposit, withdrawal, or issuer credit is the causing movement of currency. Its signed principal is checked against the independent keeper balance; a fee receipt does not establish its own fee law.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "cash_transfer",
+        "inputs": [
+          "transaction_amount",
+          "cash_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "transaction_amount"
+            },
+            {
+              "input": "cash_direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.settlement_cash",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Settlement:",
+          "through": "    GetDepositsResponse:"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The settlement's final per-YES payout is applied to the unmatched YES or NO quantity. The separately reported revenue_dollars is the comparison amount, never an input to this payment law.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_cash",
+        "inputs": [
+          "yes_count",
+          "no_count",
+          "settlement_price"
+        ],
+        "expression": {
+          "add": [
+            {
+              "mul": [
+                {
+                  "if_le": [
+                    {
+                      "input": "no_count"
+                    },
+                    {
+                      "input": "yes_count"
+                    },
+                    {
+                      "add": [
+                        {
+                          "input": "yes_count"
+                        },
+                        {
+                          "neg": {
+                            "input": "no_count"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "const": "0"
+                    }
+                  ]
+                },
+                {
+                  "input": "settlement_price"
+                }
+              ]
+            },
+            {
+              "mul": [
+                {
+                  "if_le": [
+                    {
+                      "input": "yes_count"
+                    },
+                    {
+                      "input": "no_count"
+                    },
+                    {
+                      "add": [
+                        {
+                          "input": "no_count"
+                        },
+                        {
+                          "neg": {
+                            "input": "yes_count"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "const": "0"
+                    }
+                  ]
+                },
+                {
+                  "add": [
+                    {
+                      "const": "1"
+                    },
+                    {
+                      "neg": {
+                        "input": "settlement_price"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.paired_collateral",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Settlement:",
+          "through": "    GetDepositsResponse:"
+        },
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "A matched YES/NO pair extinguishes one dollar of opposite collateral. The settled statement reports both gross contract counts; their minimum identifies the paired amount separately from terminal revenue. This amount identity does not make settlement finalization the earlier collateral-release clock.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "paired_collateral",
+        "inputs": [
+          "yes_count",
+          "no_count"
+        ],
+        "expression": {
+          "if_le": [
+            {
+              "input": "yes_count"
+            },
+            {
+              "input": "no_count"
+            },
+            {
+              "input": "yes_count"
+            },
+            {
+              "input": "no_count"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.settlement_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Settlement:",
+          "through": "    GetDepositsResponse:"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The settled statement closes its signed YES exposure. Gross NO quantity minus gross YES quantity is the instrument posting, independently of the native cash revenue.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_position",
+        "inputs": [
+          "yes_count",
+          "no_count"
+        ],
+        "expression": {
+          "add": [
+            {
+              "input": "no_count"
+            },
+            {
+              "neg": {
+                "input": "yes_count"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.position_value",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Settlement:",
+          "through": "    GetDepositsResponse:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    MarketPosition:",
+          "through": "    EventPosition:"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native position_fp schema states positive YES, negative NO and zero for no remaining exposure. Apply the final YES payout to positive remaining contracts and its full-payout complement to negative remaining contracts. This values the remaining position only; previously netted YES/NO pairs and collateral release are separate occurrences, and finalization alone does not state payment time.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "position_value",
+        "inputs": [
+          "position_quantity",
+          "settlement_price",
+          "full_payout"
+        ],
+        "expression": {
+          "add": [
+            {
+              "mul": [
+                {
+                  "if_le": [
+                    {
+                      "const": "0"
+                    },
+                    {
+                      "input": "position_quantity"
+                    },
+                    {
+                      "input": "position_quantity"
+                    },
+                    {
+                      "const": "0"
+                    }
+                  ]
+                },
+                {
+                  "input": "settlement_price"
+                }
+              ]
+            },
+            {
+              "mul": [
+                {
+                  "if_le": [
+                    {
+                      "const": "0"
+                    },
+                    {
+                      "neg": {
+                        "input": "position_quantity"
+                      }
+                    },
+                    {
+                      "neg": {
+                        "input": "position_quantity"
+                      }
+                    },
+                    {
+                      "const": "0"
+                    }
+                  ]
+                },
+                {
+                  "add": [
+                    {
+                      "input": "full_payout"
+                    },
+                    {
+                      "neg": {
+                        "input": "settlement_price"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.paired_collateral_step",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The issuer automatically exchanges each opposite YES/NO pair for one dollar of available cash. The increment in paired contracts across an execution is released at that execution, independently of the later remaining-position settlement. Equal-clock executions form one source-clock group; no intragroup order is invented.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "paired_collateral_step",
+        "inputs": [
+          "before_yes",
+          "before_no",
+          "after_yes",
+          "after_no"
+        ],
+        "expression": {
+          "add": [
+            {
+              "if_le": [
+                {
+                  "input": "after_yes"
+                },
+                {
+                  "input": "after_no"
+                },
+                {
+                  "input": "after_yes"
+                },
+                {
+                  "input": "after_no"
+                }
+              ]
+            },
+            {
+              "neg": {
+                "if_le": [
+                  {
+                    "input": "before_yes"
+                  },
+                  {
+                    "input": "before_no"
+                  },
+                  {
+                    "input": "before_yes"
+                  },
+                  {
+                    "input": "before_no"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.closed_position_cash_report",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    MarketPosition:",
+          "through": "    EventPosition:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "  /historical/positions:",
+          "through": "  /historical/trades:"
+        },
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "A native historical position is explicitly settled, has zero remaining exposure and cost, and reports total trading spend plus realized P&L before separately reported fees. Their sum reports all cash returned; subtract earlier pair exchanges to identify final settlement cash. The independent settlement law uses native execution quantities and the published final payout. A zero-valued closed claim has no cash release; its native update and public publication clocks remain separate. A nonzero payment requires separately bound payment occurrence evidence.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "closed_position_cash_report",
+        "inputs": [
+          "total_traded",
+          "realized_pnl",
+          "paired_collateral"
+        ],
+        "expression": {
+          "add": [
+            {
+              "add": [
+                {
+                  "input": "total_traded"
+                },
+                {
+                  "input": "realized_pnl"
+                }
+              ]
+            },
+            {
+              "neg": {
+                "input": "paired_collateral"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.order_principal.bid",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Fill:",
+          "through": "Unix timestamp when this fill was executed (legacy field name)"
+        },
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_side",
+            "in": [
+              "bid"
+            ]
+          }
+        ]
+      },
+      "why": "The native YES bid acquires YES exposure and the native YES ask acquires complementary NO exposure. Principal is the source execution outlay at the shared fill quantity; offsetting-pair collateral is a separate source posting, never folded into a guessed sell credit.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_principal",
+        "inputs": [
+          "quantity",
+          "yes_price"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "quantity"
+              },
+              {
+                "input": "yes_price"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "kalshi.order_position.bid",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome side this fill positioned the user for. buy-yes and sell-no produce 'yes'; buy-no and sell-yes produce 'no'.",
+          "through": "String representation of the number of contracts bought or sold in this fill"
+        },
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "why": "The native bid/ask changes the signed YES position in the source outcome direction at the same continuously valued execution quantity used by principal.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_side",
+            "in": [
+              "bid"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "input": "quantity"
+        }
+      }
+    },
+    {
+      "id": "kalshi.order_principal.ask",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Fill:",
+          "through": "Unix timestamp when this fill was executed (legacy field name)"
+        },
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_side",
+            "in": [
+              "ask"
+            ]
+          }
+        ]
+      },
+      "why": "The native YES bid acquires YES exposure and the native YES ask acquires complementary NO exposure. Principal is the source execution outlay at the shared fill quantity; offsetting-pair collateral is a separate source posting, never folded into a guessed sell credit.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_principal",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "full_payout"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "quantity"
+              },
+              {
+                "add": [
+                  {
+                    "input": "full_payout"
+                  },
+                  {
+                    "neg": {
+                      "input": "yes_price"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "kalshi.order_position.ask",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome side this fill positioned the user for. buy-yes and sell-no produce 'yes'; buy-no and sell-yes produce 'no'.",
+          "through": "String representation of the number of contracts bought or sold in this fill"
+        },
+        {
+          "doc_key": "kalshi_order_types",
+          "sha256": "96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56",
+          "file": "sources/96f5d7b88cf4fd43d3d19bdb0cbb46a73125e672604d67013abf7e151a1cec56.html",
+          "from": "Under the hood, a sell order",
+          "through": "credits $1 to your available funds."
+        }
+      ],
+      "why": "The native bid/ask changes the signed YES position in the source outcome direction at the same continuously valued execution quantity used by principal.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_side",
+            "in": [
+              "ask"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "neg": {
+            "input": "quantity"
+          }
+        }
+      }
+    },
+    {
+      "effective_from": "2026-03-10T03:40:01Z",
+      "effective_until": "2026-05-28T00:00:00Z",
+      "scope": {
+        "role": "taker",
+        "when": [
+          {
+            "term": "fee_type",
+            "in": [
+              "quadratic",
+              "quadratic_with_maker_fees",
+              "quadratic_with_combo_maker_fees"
+            ]
+          }
+        ]
+      },
+      "id": "kalshi.taker_fee_quadratic_20260310",
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_schedule_20260205",
+          "sha256": "b1a37aa734771f42929ccd9ba90ab845e07303f03f549f1c2f493c08b13d2fc9",
+          "file": "sources/b1a37aa734771f42929ccd9ba90ab845e07303f03f549f1c2f493c08b13d2fc9.pdf",
+          "from": "fees = round up(0.07 x C x P x (1-P))",
+          "through": "round up = rounds to the next cent"
+        },
+        {
+          "doc_key": "kalshi_fee_rounding_20260310",
+          "sha256": "fa2c0fa87be06a1a12819bb2577f1bcf461a01636e1501513c42a87b860402df",
+          "file": "sources/fa2c0fa87be06a1a12819bb2577f1bcf461a01636e1501513c42a87b860402df.html",
+          "from": "User balances must be exact multiples of",
+          "through": "The fee accumulator is maintained per order across all fills regardless of whether the fills are taker or maker."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ],
+      "why": "The archived March 10 issuer rounding specification uses a $0.0001 trade-fee quantum and whole-cent balance alignment, under the separately retained February 5 fee schedule. Native effective-dated series parameters bind fee_type and multiplier; current snapshots do not establish earlier fee context.",
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "quadratic",
+        "rate": {
+          "source": "listing_param_scaled",
+          "param": "fee_multiplier",
+          "factor": "0.07"
+        },
+        "trade_rounding": {
+          "mode": "up",
+          "quantum": "0.0001"
+        }
+      }
+    },
+    {
+      "effective_from": "2026-03-10T03:40:01Z",
+      "effective_until": "2026-05-28T00:00:00Z",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "id": "kalshi.order_fee_fold_20260310",
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_rounding_20260310",
+          "sha256": "fa2c0fa87be06a1a12819bb2577f1bcf461a01636e1501513c42a87b860402df",
+          "file": "sources/fa2c0fa87be06a1a12819bb2577f1bcf461a01636e1501513c42a87b860402df.html",
+          "from": "User balances must be exact multiples of",
+          "through": "The fee accumulator is maintained per order across all fills regardless of whether the fills are taker or maker."
+        }
+      ],
+      "why": "The retained historical issuer specification requires one order accumulator across every execution and liquidity role, with the separately declared cent precision.",
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "fee_accumulator"
+      }
+    },
+    {
+      "effective_from": "2026-02-05T00:00:00Z",
+      "effective_until": "2026-05-28T00:00:00Z",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "id": "kalshi.balance_precision_20260205",
+      "provenance": [
+        {
+          "doc_key": "kalshi_fee_schedule_20260205",
+          "sha256": "b1a37aa734771f42929ccd9ba90ab845e07303f03f549f1c2f493c08b13d2fc9",
+          "file": "sources/b1a37aa734771f42929ccd9ba90ab845e07303f03f549f1c2f493c08b13d2fc9.pdf",
+          "from": "fees = round up(0.07 x C x P x (1-P))",
+          "through": "round up = rounds to the next cent"
+        },
+        {
+          "doc_key": "kalshi_fee_rounding_20260310",
+          "sha256": "fa2c0fa87be06a1a12819bb2577f1bcf461a01636e1501513c42a87b860402df",
+          "file": "sources/fa2c0fa87be06a1a12819bb2577f1bcf461a01636e1501513c42a87b860402df.html",
+          "from": "User balances must be exact multiples of",
+          "through": "The fee accumulator is maintained per order across all fills regardless of whether the fills are taker or maker."
+        },
+        {
+          "doc_key": "kalshi_changelog_20261211",
+          "sha256": "31f552f2e8cd7a9c2caa61710e1b516c4c9d4a3efd54e6b0de8645933bd5dfdc",
+          "file": "sources/31f552f2e8cd7a9c2caa61710e1b516c4c9d4a3efd54e6b0de8645933bd5dfdc.md",
+          "from": "Starting Thursday, May 28, 2026,",
+          "through": "for balance alignment and rounding mechanics."
+        }
+      ],
+      "why": "The February schedule rounds to cents; the archived pre-migration rounding specification requires cent-aligned balances. The dated May 28 change ends this universal cent interval.",
+      "rule": {
+        "kind": "balance_precision",
+        "asset": "USD",
+        "quantum": "0.01"
+      }
+    },
+    {
+      "id": "kalshi.order_fee_assessment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "        taker_fees_dollars:",
+          "through": "        expiration_time:"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf",
+          "sha256": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "file": "sources/707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259.pdf",
+          "from": "All communications between Kalshi and its Members, including confirmation of all Transactions executed on a Member Account,",
+          "through": "via the Kalshi API."
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf",
+          "sha256": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "file": "sources/707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259.pdf",
+          "from": "Kalshi may cause and/or instruct Clearing House to deduct from the Member Account fees or expenses",
+          "through": "from the relevant FCM Customer Account."
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf",
+          "sha256": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "file": "sources/707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259.pdf",
+          "from": "For Self-Clearing Members, a written record of all of the terms of each Trade entered into on Kalshi",
+          "through": "Such record shall legally supersede any previous agreement"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf",
+          "sha256": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "file": "sources/707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259.pdf",
+          "from": "Kalshi will maintain, on its system, a record of Member balances and Contracts.",
+          "through": "all fees debited from Member Accounts due to trades and Settlements."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "A completed native order reports separately assessed maker and taker fees paid. Original issuer order terms and the independent execution fee postings establish historical role-group cash only when native final executed quantity proves complete membership. The issuer statement does not prescribe a prospective fee formula or identify an allocation among tied executions.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_fee_assessment",
+        "inputs": [
+          "assessed_fee"
+        ],
+        "expression": {
+          "neg": {
+            "input": "assessed_fee"
+          }
+        }
+      }
+    },
+    {
+      "id": "kalshi.transfer_fee_assessment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Deposit:",
+          "through": "    # FCM schemas"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf",
+          "sha256": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "file": "sources/707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259.pdf",
+          "from": "All communications between Kalshi and its Members, including confirmation of all Transactions executed on a Member Account,",
+          "through": "via the Kalshi API."
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf",
+          "sha256": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "file": "sources/707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259.pdf",
+          "from": "Kalshi may cause and/or instruct Clearing House to deduct from the Member Account fees or expenses",
+          "through": "from the relevant FCM Customer Account."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The finalized applied deposit or withdrawal record identifies the native operation and separately states the fee charged in cents. Under the issuer account-record and fee-debit authority, this is the historical assessment for that operation. Its signed cash debit is checked against the independent account balance; it is not a prospective price schedule or an inferred gross-minus-net difference. Pending, failed and returned operations do not establish an applied fee.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "transfer_fee_assessment",
+        "inputs": [
+          "assessed_fee"
+        ],
+        "expression": {
+          "neg": {
+            "input": "assessed_fee"
+          }
+        }
+      }
+    },
+    {
+      "id": "kalshi.position_market_value",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    Settlement:",
+          "through": "    GetDepositsResponse:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    MarketPosition:",
+          "through": "    EventPosition:"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The source-native signed position identifies prepaid YES or NO claims. Conditional on the current marked YES price, the positive YES quantity is valued at that price and the negative native quantity identifies prepaid NO valued at full payout less that price. The mark is an independent source/world coordinate, not an inferred cash payment or the portfolio_value field. No mark is substituted when unobserved; settlement and collateral application clocks remain separate.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "position_market_value",
+        "inputs": [
+          "position_quantity",
+          "mark_price",
+          "full_payout"
+        ],
+        "expression": {
+          "add": [
+            {
+              "mul": [
+                {
+                  "if_le": [
+                    {
+                      "const": "0"
+                    },
+                    {
+                      "input": "position_quantity"
+                    },
+                    {
+                      "input": "position_quantity"
+                    },
+                    {
+                      "const": "0"
+                    }
+                  ]
+                },
+                {
+                  "input": "mark_price"
+                }
+              ]
+            },
+            {
+              "mul": [
+                {
+                  "if_le": [
+                    {
+                      "const": "0"
+                    },
+                    {
+                      "neg": {
+                        "input": "position_quantity"
+                      }
+                    },
+                    {
+                      "neg": {
+                        "input": "position_quantity"
+                      }
+                    },
+                    {
+                      "const": "0"
+                    }
+                  ]
+                },
+                {
+                  "add": [
+                    {
+                      "input": "full_payout"
+                    },
+                    {
+                      "neg": {
+                        "input": "mark_price"
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           ]
         }

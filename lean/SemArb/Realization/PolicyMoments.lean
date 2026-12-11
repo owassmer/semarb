@@ -13,19 +13,19 @@ open SemArb.Realization.Numbers SemArb.Realization.LinearKernel
 open SemArb.Realization.GrowthLinear SemArb.Realization.Logarithm
 
 def momentOutcome (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome) (i : Nat) :=
-  outcomes.val.getD i { next_state := 0#usize, elapsed := .Zero, pool_paths := alloc.vec.Vec.new _ }
+  outcomes.val.getD i { next_state := 0#usize, clock := { earliest := .Zero, latest := .None }, pool_paths := alloc.vec.Vec.new _ }
 
 def momentGainRow (gains : Slice (alloc.vec.Vec logarithm.LogInterval)) (action : Nat) :=
   gains.val.getD action (alloc.vec.Vec.new logarithm.LogInterval)
 
-def probabilityAt (probabilities : alloc.vec.Vec num.Q) (i : Nat) : ℚ :=
+def probabilityAt (probabilities : Slice num.Q) (i : Nat) : ℚ :=
   absQ (probabilities.val.getD i .Zero)
 
-def weightedPrefix (probabilities : alloc.vec.Vec num.Q) (value : Nat → ℚ) (count : Nat) : ℚ :=
+def weightedPrefix (probabilities : Slice num.Q) (value : Nat → ℚ) (count : Nat) : ℚ :=
   ∑ i ∈ Finset.range count, probabilityAt probabilities i * value i
 
 def transitionPrefix (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome)
-    (probabilities : alloc.vec.Vec num.Q) (count state : Nat) : ℚ :=
+    (probabilities : Slice num.Q) (count state : Nat) : ℚ :=
   ∑ i ∈ Finset.range count,
     if (momentOutcome outcomes i).next_state.val = state then probabilityAt probabilities i else 0
 
@@ -38,25 +38,26 @@ theorem momentStorage_succ (count B : Nat) :
 
 structure MomentRowDomain (gains : Slice (alloc.vec.Vec logarithm.LogInterval))
     (action : Std.Usize) (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome)
-    (probabilities : alloc.vec.Vec num.Q) (states B : Nat) : Prop where
+    (probabilities occupation : Slice num.Q) (states B : Nat) : Prop where
   gain_index : action.val < gains.val.length
   gain_length : (momentGainRow gains action.val).val.length = outcomes.val.length
   probability_length : probabilities.val.length = outcomes.val.length
-  probability_wf : SliceWF (alloc.vec.Vec.deref probabilities) B
+  probability_wf : SliceWF probabilities B
   gain_wf : ∀ i, i < outcomes.val.length → IntervalWF (intervalAt (momentGainRow gains action.val) i)
   lower_size : ∀ i, i < outcomes.val.length →
     qLimbs (intervalAt (momentGainRow gains action.val) i).lower ≤ B
   upper_size : ∀ i, i < outcomes.val.length →
     qLimbs (intervalAt (momentGainRow gains action.val) i).upper ≤ B
-  elapsed_wf : ∀ i, i < outcomes.val.length → QWF (momentOutcome outcomes i).elapsed
-  elapsed_size : ∀ i, i < outcomes.val.length → qLimbs (momentOutcome outcomes i).elapsed ≤ B
+  occupation_length : occupation.val.length = outcomes.val.length
+  occupation_wf : SliceWF occupation B
+  clock_fits : ∀ i, i < outcomes.val.length → ClockFits (momentOutcome outcomes i).clock B
   next_index : ∀ i, i < outcomes.val.length → (momentOutcome outcomes i).next_state.val < states
   outcome_index : outcomes.val.length < Usize.max
   state_index : states < Usize.max
 
 structure MomentLoopFacts (gains : Slice (alloc.vec.Vec logarithm.LogInterval))
     (action : Std.Usize) (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome)
-    (probabilities : alloc.vec.Vec num.Q) (states B count : Nat)
+    (probabilities occupation : Slice num.Q) (states B count : Nat)
     (next : alloc.vec.Vec num.Q) (mass lower upper duration : num.Q) : Prop where
   transitions : VectorResult next states (transitionPrefix outcomes probabilities count)
     (momentStorage count B)
@@ -73,8 +74,7 @@ structure MomentLoopFacts (gains : Slice (alloc.vec.Vec logarithm.LogInterval))
     (fun i => absQ (intervalAt (momentGainRow gains action.val) i).lower) count
   upper_value : absQ upper = weightedPrefix probabilities
     (fun i => absQ (intervalAt (momentGainRow gains action.val) i).upper) count
-  duration_value : absQ duration = weightedPrefix probabilities
-    (fun i => absQ (momentOutcome outcomes i).elapsed) count
+  duration_value : absQ duration = sumPrefix occupation count
 
 private theorem vectorResult_set (out : alloc.vec.Vec num.Q) (index : Std.Usize)
     (value : num.Q) (n B C : Nat) (f : Nat → ℚ)
@@ -112,21 +112,21 @@ private theorem vector_index_mut (values : alloc.vec.Vec num.Q) (index : Std.Usi
 
 theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.LogInterval))
     (action : Std.Usize) (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome)
-    (probabilities : alloc.vec.Vec num.Q) (states B : Nat)
-    (domain : MomentRowDomain gains action outcomes probabilities states B)
+    (probabilities occupation : Slice num.Q) (states B : Nat)
+    (domain : MomentRowDomain gains action outcomes probabilities occupation states B)
     (next : alloc.vec.Vec num.Q)
     (hnext : VectorResult next states (fun _ => 0) 0)
     (hcap : 8 * (momentStorage outcomes.val.length B + 2 * B + 3) + 16 < Usize.max) :
-    policy_certificate.law_action_moments_loop gains action outcomes probabilities next
+    policy_certificate.law_action_moments_loop gains action probabilities occupation outcomes next
       .Zero .Zero .Zero .Zero 0#usize ⦃ result =>
-        MomentLoopFacts gains action outcomes probabilities states B outcomes.val.length
+        MomentLoopFacts gains action outcomes probabilities occupation states B outcomes.val.length
           result.1 result.2.1 result.2.2.1 result.2.2.2.1 result.2.2.2.2 ⦄ := by
   unfold policy_certificate.law_action_moments_loop
   apply loop.spec_decr_nat
     (measure := fun (st : alloc.vec.Vec num.Q × num.Q × num.Q × num.Q × num.Q × Std.Usize) =>
       outcomes.val.length - st.2.2.2.2.2.val)
     (inv := fun st => st.2.2.2.2.2.val ≤ outcomes.val.length ∧
-      MomentLoopFacts gains action outcomes probabilities states B st.2.2.2.2.2.val
+      MomentLoopFacts gains action outcomes probabilities occupation states B st.2.2.2.2.2.val
         st.1 st.2.1 st.2.2.1 st.2.2.2.1 st.2.2.2.2.1)
   · rintro ⟨transition, mass, lower, upper, duration, i⟩ ⟨hile, h⟩
     dsimp only at *
@@ -137,13 +137,13 @@ theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.Log
       have hip : i.val < probabilities.val.length := by rw [domain.probability_length]; exact hi
       have hig : i.val < (momentGainRow gains action.val).val.length := by rw [domain.gain_length]; exact hi
       have hp := domain.probability_wf (probabilities.val[i.val]'hip)
-        (by simp [alloc.vec.Vec.deref])
+        (List.getElem_mem hip)
       have hlwf := (domain.gain_wf i.val hi).1
       have huwf := (domain.gain_wf i.val hi).2
       have hls := domain.lower_size i.val hi
       have hus := domain.upper_size i.val hi
-      have htwf := domain.elapsed_wf i.val hi
-      have hts := domain.elapsed_size i.val hi
+      have him : i.val < occupation.val.length := by rw [domain.occupation_length]; exact hi
+      have htime := domain.occupation_wf (occupation.val[i.val]'him) (List.getElem_mem him)
       have hn := domain.next_index i.val hi
       have hbound : momentStorage i.val B ≤ momentStorage outcomes.val.length B := by
         unfold momentStorage
@@ -153,7 +153,7 @@ theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.Log
       have hups := h.upper_size
       have hdus := h.duration_size
       simp only [alloc.vec.Vec.index_slice_index]
-      rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec probabilities i hip)]
+      rw [eq_ok_of_spec_eq (Slice.index_usize_spec probabilities i hip)]
       simp only [ok_bind]
       apply WP.spec_bind (q_add_spec mass _ h.mass_wf hp.1 (by omega))
       intro mass1 ⟨hmass, hmasswf, hmasssize⟩
@@ -175,14 +175,14 @@ theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.Log
       intro upperPart ⟨hupperPart, hupperPartWF, hupperPartSize⟩
       apply WP.spec_bind (q_add_spec upper upperPart h.upper_wf hupperPartWF (by omega))
       intro upper1 ⟨hupper, hupperWF, hupperSize⟩
+      rw [eq_ok_of_spec_eq (Slice.index_usize_spec occupation i him)]
+      simp only [ok_bind]
+      apply WP.spec_bind (q_add_spec duration _ h.duration_wf htime.1 (by have := htime.2; omega))
+      intro duration1 ⟨hduration, hdurationWF, hdurationSize⟩
       rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec outcomes i hi)]
       simp only [ok_bind]
       have houtcome : outcomes.val[i.val]'hi = momentOutcome outcomes i.val := by simp [momentOutcome, hi]
       rw [houtcome]
-      apply WP.spec_bind (q_mul_spec _ _ hp.1 htwf (by omega))
-      intro timePart ⟨htimePart, htimePartWF, htimePartSize⟩
-      apply WP.spec_bind (q_add_spec duration timePart h.duration_wf htimePartWF (by omega))
-      intro duration1 ⟨hduration, hdurationWF, hdurationSize⟩
       have hntr : (momentOutcome outcomes i.val).next_state.val < transition.val.length := by
         rw [h.transitions.1]; exact hn
       have htr := h.transitions.2.1 (transition.val[(momentOutcome outcomes i.val).next_state.val]'hntr)
@@ -199,7 +199,7 @@ theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.Log
       intro i1 hi1
       have hi1v : i1.val = i.val + 1 := by simpa using hi1
       rw [spec_ok]
-      change (i1.val ≤ outcomes.val.length ∧ MomentLoopFacts gains action outcomes probabilities states B
+      change (i1.val ≤ outcomes.val.length ∧ MomentLoopFacts gains action outcomes probabilities occupation states B
         i1.val (transition.set (momentOutcome outcomes i.val).next_state nextValue)
         mass1 lower1 upper1 duration1) ∧
         outcomes.val.length - i1.val < outcomes.val.length - i.val
@@ -239,14 +239,14 @@ theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.Log
         simp [weightedPrefix, Finset.sum_range_succ, probabilityAt, hip]
       · rw [hupper, hupperPart, h.upper_value]
         simp [weightedPrefix, Finset.sum_range_succ, probabilityAt, hip]
-      · rw [hduration, htimePart, h.duration_value]
-        simp [weightedPrefix, Finset.sum_range_succ, probabilityAt, hip]
+      · rw [hduration, h.duration_value]
+        simp [sumPrefix, Finset.sum_range_succ, him]
     · rw [ite_eq_right hlt, spec_ok]
       have hieq : i.val = outcomes.val.length := by
         have : ¬ i.val < outcomes.val.length := by simpa [alloc.vec.Vec.len] using hlt
         omega
       simpa [hieq] using h
-  · change 0 ≤ outcomes.val.length ∧ MomentLoopFacts gains action outcomes probabilities states B 0
+  · change 0 ≤ outcomes.val.length ∧ MomentLoopFacts gains action outcomes probabilities occupation states B 0
       next .Zero .Zero .Zero .Zero
     refine ⟨by simp, ?_⟩
     refine ⟨?_, trivial, trivial, trivial, trivial, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -255,50 +255,47 @@ theorem law_action_moments_loop_spec (gains : Slice (alloc.vec.Vec logarithm.Log
         simp [transitionPrefix]
       rw [hzero]
       simpa [momentStorage] using hnext
-    all_goals simp [momentStorage, qLimbs, absQ, weightedPrefix]
-
-def actionProbabilities (model : policy_certificate.PolicyModel) (law action : Nat) : alloc.vec.Vec num.Q :=
-  (lawAt model law).probabilities.val.getD action (alloc.vec.Vec.new num.Q)
+    all_goals simp [momentStorage, qLimbs, absQ, weightedPrefix, sumPrefix]
 
 structure MomentDomain (model : policy_certificate.PolicyModel)
     (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
-    (law action : Std.Usize) (B : Nat) : Prop where
-  law_index : law.val < model.laws.val.length
+    (action : Std.Usize) (probabilities occupation : Slice num.Q) (B : Nat) : Prop where
   action_index : action.val < model.actions.val.length
-  probability_index : action.val < (lawAt model law.val).probabilities.val.length
   row : MomentRowDomain (alloc.vec.Vec.deref gains) action (actionAt model action.val).outcomes
-    (actionProbabilities model law.val action.val) model.states.val.length B
+    probabilities occupation model.states.val.length B
 
 noncomputable def expectedEconomicGain (model : policy_certificate.PolicyModel)
-    (law action : Nat) : ℝ :=
+    (action : Nat) (probabilities : Slice num.Q) : ℝ :=
   ∑ i ∈ Finset.range (actionAt model action).outcomes.val.length,
-    (probabilityAt (actionProbabilities model law action) i : ℝ) * economicLogGain model action i
+    (probabilityAt probabilities i : ℝ) * economicLogGain model action i
 
-def expectedDuration (model : policy_certificate.PolicyModel) (law action : Nat) : ℚ :=
-  weightedPrefix (actionProbabilities model law action)
-    (fun i => absQ (outcomeAt (actionAt model action) i).elapsed)
-    (actionAt model action).outcomes.val.length
+def expectedDuration (occupation : Slice num.Q) : ℚ :=
+  sumPrefix occupation occupation.val.length
 
-structure ActionMomentFacts (model : policy_certificate.PolicyModel) (law action : Nat)
+structure ActionMomentFacts (model : policy_certificate.PolicyModel) (action : Nat)
+    (probabilities occupation : Slice num.Q)
     (moment : policy_certificate.PolicyActionMoments) (R : Nat) : Prop where
   wf : MomentWF moment model.states.val.length R
-  probability : Probability (alloc.vec.Vec.deref (actionProbabilities model law action))
-  duration_eq : absQ moment.duration = expectedDuration model law action
+  probability : Probability probabilities
+  occupation_support : ActionOccupation (alloc.vec.Vec.deref (actionAt model action).outcomes) probabilities occupation
+  duration_eq : absQ moment.duration = expectedDuration occupation
   duration_positive : 0 < absQ moment.duration
   transitions : ∀ state, state < model.states.val.length →
     absQ (moment.next_state_probability.val.getD state .Zero) =
-      transitionPrefix (actionAt model action).outcomes (actionProbabilities model law action)
+      transitionPrefix (actionAt model action).outcomes probabilities
         (actionAt model action).outcomes.val.length state
   transition_nonnegative : Nonnegative (alloc.vec.Vec.deref moment.next_state_probability)
   transition_mass : sumPrefix (alloc.vec.Vec.deref moment.next_state_probability)
     moment.next_state_probability.val.length = 1
-  gain_lower : (absQ moment.gain_lower : ℝ) ≤ expectedEconomicGain model law action
-  gain_upper : expectedEconomicGain model law action ≤ (absQ moment.gain_upper : ℝ)
+  gain_lower : (absQ moment.gain_lower : ℝ) ≤ expectedEconomicGain model action probabilities
+  gain_upper : expectedEconomicGain model action probabilities ≤ (absQ moment.gain_upper : ℝ)
 
-theorem ActionMomentFacts.enlarge {model : policy_certificate.PolicyModel} {law action R S : Nat}
-    {moment : policy_certificate.PolicyActionMoments} (h : ActionMomentFacts model law action moment R)
-    (hRS : R ≤ S) : ActionMomentFacts model law action moment S := by
-  refine ⟨?_, h.probability, h.duration_eq, h.duration_positive, h.transitions,
+theorem ActionMomentFacts.enlarge {model : policy_certificate.PolicyModel} {action R S : Nat}
+    {probabilities occupation : Slice num.Q}
+    {moment : policy_certificate.PolicyActionMoments}
+    (h : ActionMomentFacts model action probabilities occupation moment R)
+    (hRS : R ≤ S) : ActionMomentFacts model action probabilities occupation moment S := by
+  refine ⟨?_, h.probability, h.occupation_support, h.duration_eq, h.duration_positive, h.transitions,
     h.transition_nonnegative, h.transition_mass, h.gain_lower, h.gain_upper⟩
   refine ⟨h.wf.lower_wf, h.wf.upper_wf, h.wf.duration_wf,
     le_trans h.wf.lower_size hRS, le_trans h.wf.upper_size hRS,
@@ -307,18 +304,21 @@ theorem ActionMomentFacts.enlarge {model : policy_certificate.PolicyModel} {law 
   have hf := h.wf.transition_wf value hv
   exact ⟨hf.1, le_trans hf.2 hRS⟩
 
-def MomentAdmissible (model : policy_certificate.PolicyModel) (law action : Nat) : Prop :=
-  Probability (alloc.vec.Vec.deref (actionProbabilities model law action)) ∧
-    0 < expectedDuration model law action
+def MomentAdmissible (model : policy_certificate.PolicyModel) (action : Nat)
+    (probabilities occupation : Slice num.Q) : Prop :=
+  Probability probabilities ∧
+    ActionOccupation (alloc.vec.Vec.deref (actionAt model action).outcomes) probabilities occupation ∧
+    0 < expectedDuration occupation
 
-def ActionMomentVerdict (model : policy_certificate.PolicyModel) (law action R : Nat)
+def ActionMomentVerdict (model : policy_certificate.PolicyModel) (action : Nat)
+    (probabilities occupation : Slice num.Q) (R : Nat)
     (verdict : certificate.Verdict policy_certificate.PolicyActionMoments) : Prop :=
   match verdict with
-  | .Established moment => ActionMomentFacts model law action moment R
-  | .Refuted _ _ _ | .Rejected _ => ¬ MomentAdmissible model law action
+  | .Established moment => ActionMomentFacts model action probabilities occupation moment R
+  | .Refuted _ _ _ | .Rejected _ => ¬ MomentAdmissible model action probabilities occupation
 
 theorem transition_sum (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome)
-    (probabilities : alloc.vec.Vec num.Q) (states : Nat)
+    (probabilities : Slice num.Q) (states : Nat)
     (hnext : ∀ i, i < outcomes.val.length → (momentOutcome outcomes i).next_state.val < states) :
     (∑ state ∈ Finset.range states, transitionPrefix outcomes probabilities outcomes.val.length state) =
       ∑ i ∈ Finset.range outcomes.val.length, probabilityAt probabilities i := by
@@ -335,34 +335,36 @@ theorem transition_sum (outcomes : alloc.vec.Vec policy_certificate.PolicyOutcom
 
 theorem moment_facts_of_loop (model : policy_certificate.PolicyModel)
     (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
-    (law action : Std.Usize) (B L : Nat) (domain : MomentDomain model gains law action B)
+    (action : Std.Usize) (probabilities occupation : Slice num.Q)
+    (B L : Nat) (domain : MomentDomain model gains action probabilities occupation B)
     (allGains : AllGains model gains L)
     (next : alloc.vec.Vec num.Q) (mass lower upper duration : num.Q)
     (h : MomentLoopFacts (alloc.vec.Vec.deref gains) action (actionAt model action.val).outcomes
-      (actionProbabilities model law.val action.val) model.states.val.length B
+      probabilities occupation model.states.val.length B
       (actionAt model action.val).outcomes.val.length next mass lower upper duration)
-    (hp : Nonnegative (alloc.vec.Vec.deref (actionProbabilities model law.val action.val)))
+    (hp : Nonnegative probabilities)
+    (hsupport : ActionOccupation (alloc.vec.Vec.deref (actionAt model action.val).outcomes) probabilities occupation)
     (hm : absQ mass = 1) (hd : 0 < absQ duration) :
-    ActionMomentFacts model law.val action.val
+    ActionMomentFacts model action.val probabilities occupation
       { gain_lower := lower, gain_upper := upper, duration, next_state_probability := next }
       (momentStorage (actionAt model action.val).outcomes.val.length B) := by
   have hprobLength := domain.row.probability_length
   have hmass : (∑ i ∈ Finset.range (actionAt model action.val).outcomes.val.length,
-      probabilityAt (actionProbabilities model law.val action.val) i) = 1 := by
+      probabilityAt probabilities i) = 1 := by
     rw [← h.mass_value, hm]
-  have hprob : Probability (alloc.vec.Vec.deref (actionProbabilities model law.val action.val)) := by
+  have hprob : Probability probabilities := by
     refine ⟨hp, ?_⟩
     simpa [sumPrefix, probabilityAt, alloc.vec.Vec.deref, hprobLength] using hmass
   have hpvalue : ∀ i, i < (actionAt model action.val).outcomes.val.length →
-      0 ≤ probabilityAt (actionProbabilities model law.val action.val) i := by
+      0 ≤ probabilityAt probabilities i := by
     intro i hi
-    have hip : i < (alloc.vec.Vec.deref (actionProbabilities model law.val action.val)).val.length := by
+    have hip : i < probabilities.val.length := by
       simpa [alloc.vec.Vec.deref, hprobLength] using hi
     simpa [probabilityAt, alloc.vec.Vec.deref] using hp i hip
   have hrow := (allGains.2 action.val domain.action_index).1
   refine ⟨⟨h.lower_wf, h.upper_wf, h.duration_wf, h.lower_size, h.upper_size, h.duration_size,
-    h.transitions.2.1, h.transitions.1⟩, hprob, ?_, hd, h.transitions.2.2, ?_, ?_, ?_, ?_⟩
-  · simpa [expectedDuration, momentOutcome, outcomeAt] using h.duration_value
+    h.transitions.2.1, h.transitions.1⟩, hprob, hsupport, ?_, hd, h.transitions.2.2, ?_, ?_, ?_, ?_⟩
+  · simpa [expectedDuration, domain.row.occupation_length] using h.duration_value
   · intro state hstate
     have hs : state < model.states.val.length := by
       simpa [alloc.vec.Vec.deref, h.transitions.1] using hstate
@@ -380,13 +382,13 @@ theorem moment_facts_of_loop (model : policy_certificate.PolicyModel)
     rw [sumPrefix, h.transitions.1]
     calc
       _ = ∑ state ∈ Finset.range model.states.val.length,
-          transitionPrefix (actionAt model action.val).outcomes (actionProbabilities model law.val action.val)
+          transitionPrefix (actionAt model action.val).outcomes probabilities
             (actionAt model action.val).outcomes.val.length state := by
         apply Finset.sum_congr rfl
         intro state hstate
         simpa [alloc.vec.Vec.deref] using h.transitions.2.2 state (Finset.mem_range.mp hstate)
       _ = 1 := (transition_sum _ _ _ domain.row.next_index).trans hmass
-  · change (absQ lower : ℝ) ≤ expectedEconomicGain model law.val action.val
+  · change (absQ lower : ℝ) ≤ expectedEconomicGain model action.val probabilities
     rw [h.lower_value]
     unfold weightedPrefix expectedEconomicGain
     push_cast
@@ -395,7 +397,7 @@ theorem moment_facts_of_loop (model : policy_certificate.PolicyModel)
     apply mul_le_mul_of_nonneg_left _ (by exact_mod_cast hpvalue i (Finset.mem_range.mp hi))
     have hgain := (hrow.2 i (Finset.mem_range.mp hi)).lower_bound
     simpa [momentGainRow, gainRowAt, alloc.vec.Vec.deref] using hgain
-  · change expectedEconomicGain model law.val action.val ≤ (absQ upper : ℝ)
+  · change expectedEconomicGain model action.val probabilities ≤ (absQ upper : ℝ)
     rw [h.upper_value]
     unfold weightedPrefix expectedEconomicGain
     push_cast
@@ -405,51 +407,44 @@ theorem moment_facts_of_loop (model : policy_certificate.PolicyModel)
     have hgain := (hrow.2 i (Finset.mem_range.mp hi)).upper_bound
     simpa [momentGainRow, gainRowAt, alloc.vec.Vec.deref] using hgain
 
+/-- Actual probability and occupation rows are checked together; elapsed time is the sum of
+joint occupation moments and is never reconstructed from independent marginal forecasts. -/
 theorem law_action_moments_spec (model : policy_certificate.PolicyModel)
     (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
-    (law action : Std.Usize) (B L : Nat) (domain : MomentDomain model gains law action B)
+    (law action : Std.Usize) (probabilities occupation : Slice num.Q)
+    (B L : Nat) (domain : MomentDomain model gains action probabilities occupation B)
     (allGains : AllGains model gains L)
     (hcap : 8 * (momentStorage (actionAt model action.val).outcomes.val.length B + 2 * B + 3) + 16 < Usize.max) :
-    policy_certificate.law_action_moments model (alloc.vec.Vec.deref gains) law action ⦃ result =>
-      ActionMomentVerdict model law.val action.val
+    policy_certificate.law_action_moments model (alloc.vec.Vec.deref gains) law action
+      probabilities occupation ⦃ result =>
+      ActionMomentVerdict model action.val probabilities occupation
         (momentStorage (actionAt model action.val).outcomes.val.length B) result ⦄ := by
   unfold policy_certificate.law_action_moments
   simp only [alloc.vec.Vec.index_slice_index]
   rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec model.actions action domain.action_index)]
-  rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec model.laws law domain.law_index)]
   simp only [ok_bind]
   have hact : model.actions.val[action.val]'domain.action_index = actionAt model action.val := by
     simp [actionAt, domain.action_index]
-  have hlaw : model.laws.val[law.val]'domain.law_index = lawAt model law.val := by
-    simp [lawAt, domain.law_index]
-  rw [hact, hlaw]
-  rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec (lawAt model law.val).probabilities
-    action domain.probability_index)]
-  simp only [ok_bind]
-  have hprob : (lawAt model law.val).probabilities.val[action.val]'domain.probability_index =
-      actionProbabilities model law.val action.val := by
-    simp [actionProbabilities, domain.probability_index]
-  rw [hprob]
-  have hlen : alloc.vec.Vec.len (actionProbabilities model law.val action.val) =
-      alloc.vec.Vec.len (actionAt model action.val).outcomes := by
+  rw [hact]
+  have hplen : Slice.len probabilities = alloc.vec.Vec.len (actionAt model action.val).outcomes := by
     apply UScalar.eq_of_val_eq
-    simpa [alloc.vec.Vec.len] using domain.row.probability_length
-  simp only [hlen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    simpa [Slice.len, alloc.vec.Vec.len] using domain.row.probability_length
+  have hmlen : Slice.len occupation = alloc.vec.Vec.len (actionAt model action.val).outcomes := by
+    apply UScalar.eq_of_val_eq
+    simpa [Slice.len, alloc.vec.Vec.len] using domain.row.occupation_length
+  simp only [hplen, hmlen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
   have hpwf := domain.row.probability_wf
-  apply WP.spec_bind (first_negative_spec
-    (alloc.vec.Vec.deref (actionProbabilities model law.val action.val))
+  apply WP.spec_bind (first_negative_spec probabilities
     (fun q hq => (hpwf q hq).1)
-    (by simpa [alloc.vec.Vec.deref, domain.row.probability_length] using domain.row.outcome_index))
+    (by simpa [domain.row.probability_length] using domain.row.outcome_index))
   intro negative hnegative
   cases negative with
   | Some index =>
     dsimp only
-    have hi : index.val < (actionProbabilities model law.val action.val).val.length := by
-      simpa [alloc.vec.Vec.deref] using hnegative.2.1
-    rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec
-      (actionProbabilities model law.val action.val) index hi)]
+    have hi : index.val < probabilities.val.length := hnegative.2.1
+    rw [eq_ok_of_spec_eq (Slice.index_usize_spec probabilities index hi)]
     simp only [ok_bind]
-    apply WP.spec_bind (q_neg_spec _ (hpwf _ (by simp [alloc.vec.Vec.deref])).1)
+    apply WP.spec_bind (q_neg_spec _ (hpwf _ (List.getElem_mem hi)).1)
     intro violation _
     simp only [policy_certificate.refuted, spec_ok, ActionMomentVerdict]
     intro hadmissible
@@ -457,53 +452,77 @@ theorem law_action_moments_spec (model : policy_certificate.PolicyModel)
     exact not_lt_of_ge hpos hnegative.2.2
   | None =>
     have hnonnegative := hnegative.1.mp rfl
-    apply WP.spec_bind (policy_zeros_spec (alloc.vec.Vec.len model.states)
-      (by simpa [alloc.vec.Vec.len] using domain.row.state_index))
-    intro initial hinitial
-    simp only [num.Q.zero, ok_bind]
-    apply WP.spec_bind (law_action_moments_loop_spec (alloc.vec.Vec.deref gains) action
-      (actionAt model action.val).outcomes (actionProbabilities model law.val action.val)
-      model.states.val.length B domain.row initial
-      (by simpa [alloc.vec.Vec.len] using hinitial) hcap)
-    rintro ⟨next, mass, lower, upper, duration⟩ hloop
-    dsimp only at hloop
-    apply WP.spec_bind q_one_spec
-    intro one ⟨hone, honewf, honesize⟩
-    have hms := hloop.mass_size
-    apply WP.spec_bind (q_sub_spec mass one hloop.mass_wf honewf (by omega))
-    intro discrepancy ⟨hdiscrepancy, hdiscrepancyWF, _⟩
-    apply WP.spec_bind (q_is_zero_spec discrepancy hdiscrepancyWF)
-    intro normalized hnormalized
-    by_cases hnorm : normalized = true
-    · rw [ite_eq_left hnorm]
-      have hmass : absQ mass = 1 := by
-        have hz := hnormalized.mp hnorm
-        rw [hdiscrepancy, hone] at hz
-        exact sub_eq_zero.mp hz
-      apply WP.spec_bind (q_is_positive_spec duration hloop.duration_wf)
-      intro positive hpositive
-      by_cases hpos : positive = true
-      · rw [ite_eq_left hpos, spec_ok]
-        exact moment_facts_of_loop model gains law action B L domain allGains
-          next mass lower upper duration hloop hnonnegative hmass (hpositive.mp hpos)
-      · rw [ite_eq_right hpos]
-        simp only [policy_certificate.rejected, spec_ok, ActionMomentVerdict]
-        intro hadmissible
-        apply hpos
-        apply hpositive.mpr
-        have htime : absQ duration = expectedDuration model law.val action.val := by
-          simpa [expectedDuration, momentOutcome, outcomeAt] using hloop.duration_value
-        rw [htime]
-        exact hadmissible.2
-    · rw [ite_eq_right hnorm]
-      apply WP.spec_bind (q_abs_spec discrepancy hdiscrepancyWF)
-      intro violation _
+    have hclock : ∀ out ∈ (alloc.vec.Vec.deref (actionAt model action.val).outcomes).val,
+        ClockFits out.clock B := by
+      intro out hout
+      obtain ⟨i, hi, heq⟩ := List.mem_iff_getElem.mp hout
+      subst out
+      have hi' : i < (actionAt model action.val).outcomes.val.length := by
+        simpa [alloc.vec.Vec.deref] using hi
+      have hc := domain.row.clock_fits i hi'
+      simpa [momentOutcome, hi', alloc.vec.Vec.deref] using hc
+    apply WP.spec_bind (check_action_occupation_spec
+      (alloc.vec.Vec.deref (actionAt model action.val).outcomes) probabilities occupation B
+      (by simpa [alloc.vec.Vec.deref] using domain.row.probability_length)
+      (by simpa [alloc.vec.Vec.deref] using domain.row.occupation_length) hclock
+      domain.row.probability_wf domain.row.occupation_wf
+      (by simpa [alloc.vec.Vec.deref] using domain.row.outcome_index) (by omega))
+    intro support hsupport
+    cases support with
+    | Rejected reason =>
+      simp only [policy_certificate.rejected, spec_ok, ActionMomentVerdict]
+      exact fun admissible => hsupport admissible.2.1
+    | Refuted kind loc violation =>
       simp only [policy_certificate.refuted, spec_ok, ActionMomentVerdict]
-      intro hadmissible
-      have hmass : absQ mass = 1 := by
-        rw [hloop.mass_value]
-        simpa [sumPrefix, probabilityAt, alloc.vec.Vec.deref, domain.row.probability_length]
-          using hadmissible.1.2
-      exact hnorm (hnormalized.mpr (by rw [hdiscrepancy, hmass, hone]; ring))
+      exact fun admissible => hsupport admissible.2.1
+    | Established checked =>
+      apply WP.spec_bind (policy_zeros_spec (alloc.vec.Vec.len model.states)
+        (by simpa [alloc.vec.Vec.len] using domain.row.state_index))
+      intro initial hinitial
+      simp only [num.Q.zero, ok_bind]
+      apply WP.spec_bind (law_action_moments_loop_spec (alloc.vec.Vec.deref gains) action
+        (actionAt model action.val).outcomes probabilities occupation
+        model.states.val.length B domain.row initial
+        (by simpa [alloc.vec.Vec.len] using hinitial) hcap)
+      rintro ⟨next, mass, lower, upper, duration⟩ hloop
+      dsimp only at hloop
+      apply WP.spec_bind q_one_spec
+      intro one ⟨hone, honewf, honesize⟩
+      have hms := hloop.mass_size
+      apply WP.spec_bind (q_sub_spec mass one hloop.mass_wf honewf (by omega))
+      intro discrepancy ⟨hdiscrepancy, hdiscrepancyWF, _⟩
+      apply WP.spec_bind (q_is_zero_spec discrepancy hdiscrepancyWF)
+      intro normalized hnormalized
+      by_cases hnorm : normalized = true
+      · rw [ite_eq_left hnorm]
+        have hmass : absQ mass = 1 := by
+          have hz := hnormalized.mp hnorm
+          rw [hdiscrepancy, hone] at hz
+          exact sub_eq_zero.mp hz
+        apply WP.spec_bind (q_is_positive_spec duration hloop.duration_wf)
+        intro positive hpositive
+        by_cases hpos : positive = true
+        · rw [ite_eq_left hpos, spec_ok]
+          exact moment_facts_of_loop model gains action probabilities occupation B L domain allGains
+            next mass lower upper duration hloop hnonnegative hsupport hmass (hpositive.mp hpos)
+        · rw [ite_eq_right hpos]
+          simp only [policy_certificate.rejected, spec_ok, ActionMomentVerdict]
+          intro hadmissible
+          apply hpos
+          apply hpositive.mpr
+          have htime : absQ duration = expectedDuration occupation := by
+            simpa [expectedDuration, domain.row.occupation_length] using hloop.duration_value
+          rw [htime]
+          exact hadmissible.2.2
+      · rw [ite_eq_right hnorm]
+        apply WP.spec_bind (q_abs_spec discrepancy hdiscrepancyWF)
+        intro violation _
+        simp only [policy_certificate.refuted, spec_ok, ActionMomentVerdict]
+        intro hadmissible
+        have hmass : absQ mass = 1 := by
+          rw [hloop.mass_value]
+          simpa [sumPrefix, probabilityAt, domain.row.probability_length]
+            using hadmissible.1.2
+        exact hnorm (hnormalized.mpr (by rw [hdiscrepancy, hmass, hone]; ring))
 
 end SemArb.Realization.PolicyCertificate

@@ -13,6 +13,7 @@
 
 pub mod blob;
 pub mod clock;
+pub mod decision_custody;
 pub mod record;
 pub mod retention;
 pub mod segment;

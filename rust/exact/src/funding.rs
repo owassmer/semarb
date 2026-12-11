@@ -185,13 +185,7 @@ fn on_fee_grid(limit: &Q, least_fill: &PosQ, price_tick: &PosQ, fee_quantum: &Po
 /// uses exact `Rounding::Up` ONLY when `order.limit` is on `price_tick` AND `least_fill *
 /// price_tick` divides `quantum` (`hgrid` in Lean), and the proved grid-free Lipschitz bound
 /// `raw + quantum` otherwise (never under-reserving off-tick orders under price improvement).
-fn lipschitz_charge(
-    limit: &Q,
-    raw: &Q,
-    least_fill: &PosQ,
-    price_tick: &PosQ,
-    quantum: &PosQ,
-) -> Q {
+fn lipschitz_charge(limit: &Q, raw: &Q, least_fill: &PosQ, price_tick: &PosQ, quantum: &PosQ) -> Q {
     if on_fee_grid(limit, least_fill, price_tick, quantum) {
         Rounding::Up.apply(quantum, raw)
     } else {
@@ -313,7 +307,9 @@ fn schedule_atomic_debit(
             if rate.is_negative() || min_fee.is_negative() || !is_round_up(*rounding) {
                 return Opt::None;
             }
-            let charge = Rounding::Up.apply(quantum, &rate.mul(&least_q)).max(min_fee);
+            let charge = Rounding::Up
+                .apply(quantum, &rate.mul(&least_q))
+                .max(min_fee);
             Opt::Some {
                 value: least_fill_debit(&drawn, &charge, grid),
             }
@@ -796,12 +792,13 @@ fn schedule_order_debit(
             Opt::Some { value: raw } => {
                 let principal = order.quantity.mul(unit_outlay);
                 let step = order.least_fill.to_q().mul(&order.price_tick.to_q());
-                let step_on_prec = on_whole(
-                    step.over(Sign::Pos, balance_precision).floored().part,
-                );
+                let step_on_prec = on_whole(step.over(Sign::Pos, balance_precision).floored().part);
                 let payout_step = order.least_fill.to_q().mul(full_payout);
                 let payout_on_prec = on_whole(
-                    payout_step.over(Sign::Pos, balance_precision).floored().part,
+                    payout_step
+                        .over(Sign::Pos, balance_precision)
+                        .floored()
+                        .part,
                 );
                 let slack = accumulator_slack(
                     both(step_on_prec, payout_on_prec),
@@ -1388,12 +1385,8 @@ mod tests {
     fn cumulative_loss_admission_and_monotone_bound_tightening() {
         use super::{check_cumulative_loss_admission, tighten_loss_bound};
 
-        assert!(
-            tighten_loss_bound(&Q::from_u64(100), &Q::from_u64(40)) == some(Q::from_u64(40))
-        );
-        assert!(
-            tighten_loss_bound(&Q::from_u64(40), &Q::from_u64(100)) == some(Q::from_u64(40))
-        );
+        assert!(tighten_loss_bound(&Q::from_u64(100), &Q::from_u64(40)) == some(Q::from_u64(40)));
+        assert!(tighten_loss_bound(&Q::from_u64(40), &Q::from_u64(100)) == some(Q::from_u64(40)));
         assert!(tighten_loss_bound(&Q::zero(), &Q::from_u64(10)) == Opt::None);
 
         assert!(

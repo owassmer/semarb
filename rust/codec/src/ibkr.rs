@@ -2677,6 +2677,7 @@ fn decode_balance_tag(
 
 /// Decode one IBKR TWS v228 protobuf frame into canonical [`view::Event`]s.
 pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+    if channel == crate::ibkr_flex::CHANNEL { return crate::ibkr_flex::decode(account, payload); }
     match decode_v228(payload)? {
         TwsMessage::AccountSummary {
             account: msg_acct,
@@ -2846,9 +2847,10 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 order_id: oid,
                 client_order_id,
                 side,
+                context: Vec::new(),
                 limit,
-                qty,
-                filled: initial_filled,
+                size: view::OrderSize::for_listing(qty, &(listing_agreement(&code))),
+                filled: (initial_filled).map(|amount| view::OrderSize::for_listing(amount, &(listing_agreement(&code)))),
                 terminal,
                 status,
             });
@@ -2903,9 +2905,10 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 order_id: oid,
                 client_order_id: String::new(),
                 side: Side::Buy,
+                context: Vec::new(),
                 limit,
-                qty,
-                filled: filled_q,
+                size: view::OrderSize::for_listing(qty, &(listing_agreement(""))),
+                filled: (filled_q).map(|amount| view::OrderSize::for_listing(amount, &(listing_agreement("")))),
                 terminal,
                 status: status_s,
             }])

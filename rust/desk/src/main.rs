@@ -179,8 +179,8 @@ fn run() -> Result<(), String> {
     } else {
         Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?
     };
-    if let Some(dir) = blob_dir {
-        desk.set_blob_dir(dir);
+    if let Some(dir) = &blob_dir {
+        desk.set_blob_dir(dir.clone());
     }
 
     match cmd.as_str() {
@@ -273,6 +273,9 @@ fn run() -> Result<(), String> {
         }
         "reconcile" => {
             desk.catch_up().map_err(|err| err.to_string())?;
+            desk.fold_mut()
+                .prepare_source_texts()
+                .map_err(|err| err.to_string())?;
             for ledger in desk.view().accounts().values() {
                 let asset = String::from_utf8_lossy(ledger.asset.id().code());
                 let status = match ledger.reconcile() {
@@ -320,6 +323,9 @@ fn run() -> Result<(), String> {
         }
         "rulebooks" => {
             desk.catch_up().map_err(|err| err.to_string())?;
+            desk.fold_mut()
+                .prepare_source_texts()
+                .map_err(|err| err.to_string())?;
             let corpus = Corpus::from_view(desk.view());
             let compiled = Compiled::at(desk.view(), &corpus);
             println!(
@@ -330,7 +336,14 @@ fn run() -> Result<(), String> {
             );
         }
         "decide" => {
-            desk.catch_up().map_err(|err| err.to_string())?;
+            while desk
+                .step_one_contiguous()
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {}
+            desk.fold_mut()
+                .prepare_source_texts()
+                .map_err(|err| err.to_string())?;
             if desk.counts().decode_errors != 0 {
                 return Err(format!(
                     "decision evidence contains {} decode errors",
@@ -408,39 +421,66 @@ fn run() -> Result<(), String> {
             }
         }
         "shadow" => {
-            let mut last_source_records = None;
+            let source = desk::shadow::ShadowSource {
+                tape_dir: tape_dir.to_path_buf(),
+                archive_dir: archive.as_deref().map(PathBuf::from),
+                blob_dir,
+            };
+            let output_tape = source.tape_dir.clone();
+            let mut worker = desk::shadow::ShadowWorker::spawn(source, move |frozen, progress| {
+                let decision = desk::persistence::recompute(frozen.view())?;
+                if let Some(path) = &economic_output {
+                    let file = std::fs::File::create(path)
+                        .map_err(|e| format!("create economic decision: {e}"))?;
+                    let mut writer = std::io::BufWriter::new(file);
+                    decision.write_json(&mut writer)?;
+                    std::io::Write::flush(&mut writer)
+                        .map_err(|e| format!("write economic decision: {e}"))?;
+                }
+                print_economic(&decision)?;
+                let recorded_sequence = if persist_economic {
+                    Some(
+                        desk::persistence::persist_live_with_blob_store(
+                            &output_tape,
+                            &frozen.blob_store(),
+                            frozen.view(),
+                            &decision,
+                        )?
+                        .0,
+                    )
+                } else {
+                    None
+                };
+                println!(
+                    "shadow_evidence_cut={} later_observed_records={} economic_record_seq={}",
+                    decision.cut,
+                    progress.lag_after(decision.cut)?,
+                    match recorded_sequence {
+                        Some(sequence) => sequence.to_string(),
+                        None => "unpersisted".to_owned(),
+                    }
+                );
+                Ok(())
+            })?;
+            let mut source_records = 0;
             loop {
-                desk.catch_up().map_err(|e| e.to_string())?;
+                worker.check()?;
+                let read = desk.step_one_contiguous().map_err(|e| e.to_string())?;
+                worker.observe(desk.view().cut_u64());
                 if desk.counts().decode_errors != 0 {
                     return Err(format!(
                         "shadow evidence contains {} decode errors",
                         desk.counts().decode_errors
                     ));
                 }
-                let source_records = desk.counts().records - desk.counts().economic_decisions;
-                if source_records > 0 && last_source_records != Some(source_records) {
-                    let decision = desk::persistence::recompute(desk.view())?;
-                    if let Some(path) = &economic_output {
-                        let file = std::fs::File::create(path)
-                            .map_err(|e| format!("create economic decision: {e}"))?;
-                        let mut writer = std::io::BufWriter::new(file);
-                        decision.write_json(&mut writer)?;
-                        std::io::Write::flush(&mut writer)
-                            .map_err(|e| format!("write economic decision: {e}"))?;
-                    }
-                    print_economic(&decision)?;
-                    if persist_economic {
-                        let seq = desk::persistence::persist_live_with_blob_store(
-                            tape_dir,
-                            &desk.blob_store(),
-                            desk.view(),
-                            &decision,
-                        )?;
-                        println!("economic_record_seq={}", seq.0);
-                    }
-                    last_source_records = Some(source_records);
+                let observed = desk.counts().records - desk.counts().economic_decisions;
+                if observed != source_records {
+                    worker.request(desk.view().cut_u64())?;
+                    source_records = observed;
                 }
-                thread::sleep(Duration::from_millis(10));
+                if read.is_none() {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
         "follow" => loop {

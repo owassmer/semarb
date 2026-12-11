@@ -21,13 +21,13 @@ use proposer::{
     propose_treasury_transfer, q_from_i64, q_from_u64, q_ratio_u64, shrunk_lr_evalue,
     solve_tier1_bracket, solve_topk_cvar_subbasket, stated_worlds, verify_clearing_margin,
     verify_fills_fee_schedules, verify_lp_solution, verify_partial_fill_exposure,
-    verify_tier1_bracket, AffinePiece,
-    BookLevel, Budget, CandidateMove, CanonicalLegFill, CommonShockSpec, ConstraintAuthority,
-    CredalTransportRequest, DeskWorkVoiRequest, DiscreteLaw, EscrowStatus, FactorClique,
-    FactorGraph, FundedTicketLedger, FundingSpec, FundingWitness, InstrumentBook, LpSolution,
-    PiecewiseAffinePayoff, PoolBalance, PoolKey, ProposalTier, ProposerError, PutStripQuote,
-    RenewalOpportunity, SemanticClause, SemanticConstraint, SequentialLegSpec, StandardFormLp,
-    Stated, ThreeWayReading, TreasuryState, TreasuryTransferRequest,
+    verify_tier1_bracket, AffinePiece, BookLevel, Budget, CandidateMove, CanonicalLegFill,
+    CommonShockSpec, ConstraintAuthority, CredalTransportRequest, DeskWorkVoiRequest, DiscreteLaw,
+    EscrowStatus, FactorClique, FactorGraph, FundedTicketLedger, FundingSpec, FundingWitness,
+    InstrumentBook, LpSolution, PiecewiseAffinePayoff, PoolBalance, PoolKey, ProposalTier,
+    ProposerError, PutStripQuote, RenewalOpportunity, SemanticClause, SemanticConstraint,
+    SequentialLegSpec, StandardFormLp, Stated, ThreeWayReading, TreasuryState,
+    TreasuryTransferRequest,
 };
 
 fn qu(numer: u64, denom: u64) -> Q {
@@ -66,7 +66,9 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
     //   bid margin = 0.60 - 0.50 - 1*(1 - 0.60) = -0.30 (0)
     // At p=0.90, lambda=1, cap=1:
     //   ask margin = 0.90 - 0.40 - 0.40 = 0.10 -> 10*0.10 = 1.00; (1+1)*2 = 4 -> max(0, 1 - 4) = 0!
-    assert!(bk.conjugate_at(&qu(90, 100), &Q::one(), &Q::one()).is_zero());
+    assert!(bk
+        .conjugate_at(&qu(90, 100), &Q::one(), &Q::one())
+        .is_zero());
     // At p=1.50, lambda=1, cap=1: ask margin = 1.50 - 0.80 = 0.70 -> 7.00 - (1+1)*2 = 3.00!
     assert!(bk.conjugate_at(&qu(15, 10), &Q::one(), &Q::one()) == q_from_u64(3));
     let bud = Budget::new(q_from_u64(10), vec![Q::one()]);
@@ -139,7 +141,10 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
     let (ord, expected_cost) = optimal_fragility_order(&cycle_legs).expect("transitive sort");
     assert_eq!(ord[0], 3, "p=0 leg must go first");
     assert_eq!(ord[3], 0, "p=1, u>0 leg must go strictly last");
-    assert!(expected_cost.is_zero(), "putting p=0 first gives 0 expected unwind cost");
+    assert!(
+        expected_cost.is_zero(),
+        "putting p=0 first gives 0 expected unwind cost"
+    );
 
     // 4. `TreasuryState` crash-safe tombstones + encumbrance guard + unknown destination rejection:
     let pa = PoolKey::of(b"venue", b"a");
@@ -166,21 +171,47 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
     tr.credit_verified_migration(pa.clone(), p_missing.clone(), &pos_q(10, 1))
         .expect("mig");
     assert!(matches!(
-        tr.initiate_transfer("tx-miss".to_owned(), &pa, &p_missing, &pos_q(10, 1), &Q::zero(), &Q::zero()),
+        tr.initiate_transfer(
+            "tx-miss".to_owned(),
+            &pa,
+            &p_missing,
+            &pos_q(10, 1),
+            &Q::zero(),
+            &Q::zero()
+        ),
         Err(ProposerError::Rejected(RejectReason::PoolMissing))
     ));
     // Valid $10 transfer -> settle -> tombstone blocks re-initiation AND double-settlement!
     assert!(tr
-        .initiate_transfer("tx-ok".to_owned(), &pa, &pb, &pos_q(10, 1), &Q::zero(), &Q::zero())
+        .initiate_transfer(
+            "tx-ok".to_owned(),
+            &pa,
+            &pb,
+            &pos_q(10, 1),
+            &Q::zero(),
+            &Q::zero()
+        )
         .expect("init"));
     tr.settle_transfer("tx-ok").expect("settle");
     assert_eq!(tr.escrow["tx-ok"].status, EscrowStatus::Settled);
+    assert!(!tr
+        .initiate_transfer(
+            "tx-ok".to_owned(),
+            &pa,
+            &pb,
+            &pos_q(10, 1),
+            &Q::zero(),
+            &Q::zero()
+        )
+        .expect("settled key replay must be idempotent no-op"));
     assert!(
-        !tr.initiate_transfer("tx-ok".to_owned(), &pa, &pb, &pos_q(10, 1), &Q::zero(), &Q::zero())
-            .expect("settled key replay must be idempotent no-op")
+        tr.settle_transfer("tx-ok").is_err(),
+        "double-settle must fail"
     );
-    assert!(tr.settle_transfer("tx-ok").is_err(), "double-settle must fail");
-    assert!(tr.refund_transfer("tx-ok").is_err(), "refund after settle must fail");
+    assert!(
+        tr.refund_transfer("tx-ok").is_err(),
+        "refund after settle must fail"
+    );
 
     // 5. Risk-reducing cancel at $0 free headroom admitted via `build_and_verify_funding_witness`:
     let zero_headroom = vec![PoolBalance {
@@ -205,7 +236,9 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
                 post_cancel_encumbrance: q_from_u64(110),
             },
         ),
-        Err(ProposerError::Rejected(RejectReason::CancelIncreasesExposure))
+        Err(ProposerError::Rejected(
+            RejectReason::CancelIncreasesExposure
+        ))
     ));
 
     // 6. `propose_treasury_transfer` enforces `amount <= verified_equity_migration` & unencumbered cash:
@@ -364,7 +397,9 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
                 determination_cut: Opt::None,
             },
         ),
-        Err(ProposerError::Rejected(RejectReason::ConditioningCausalLeak))
+        Err(ProposerError::Rejected(
+            RejectReason::ConditioningCausalLeak
+        ))
     ));
 
     // 10. `solve_topk_cvar_subbasket` accounts for `flat_ticket_fee` AND ragged clique guard works:
@@ -472,11 +507,13 @@ fn c1_proposer_delegates_all_checks_with_zero_shadowed_verifiers() {
     );
     let p_null = DiscreteLaw::of(vec![qu(1, 2), qu(1, 2)]).expect("null");
     let p_alt = DiscreteLaw::of(vec![qu(3, 4), qu(1, 4)]).expect("alt");
-    let (e_vals, _) = grow_floored_step(&p_null, &p_alt, &PosMag::from_u64(100).expect("nz"))
-        .expect("grow");
+    let (e_vals, _) =
+        grow_floored_step(&p_null, &p_alt, &PosMag::from_u64(100).expect("nz")).expect("grow");
     let (_lr_vals, _) = shrunk_lr_evalue(&p_null, &p_alt, &qu(1, 2)).expect("lr");
     let mut ticket_ledger = FundedTicketLedger::new(q_from_u64(10)).expect("tl");
-    ticket_ledger.open_ticket(1, q_from_u64(4), Q::zero()).expect("open");
+    ticket_ledger
+        .open_ticket(1, q_from_u64(4), Q::zero())
+        .expect("open");
     let credited = ticket_ledger
         .settle_ticket_verified(1, &[p_null], &e_vals, &Q::zero(), 0)
         .expect("settle verified");
@@ -571,7 +608,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
+        {
             self.pos += 1;
         }
     }
@@ -778,7 +817,10 @@ fn c1_real_recorded_148_kalshi_baskets_certify_dead_under_at_most_one_governing_
             row.event
         );
     }
-    assert_eq!(total_legs, 986, "must verify all 986 real listings across all 148 baskets");
+    assert_eq!(
+        total_legs, 986,
+        "must verify all 986 real listings across all 148 baskets"
+    );
 }
 
 #[test]

@@ -555,6 +555,7 @@ fn weights_serialization_roundtrips_and_rejects_corruption_and_step_is_atomic_on
     let ev = Event::ForecastIssued {
         cut: 0,
         model_training_cut: 0,
+        weights_sha256: [0; 32],
         listing: l,
         probabilities: vec![q(1, 10); 10],
     };

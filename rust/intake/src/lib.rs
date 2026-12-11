@@ -4,6 +4,7 @@
 //! equivalence across every record.
 
 pub mod fold;
+pub mod archive;
 mod history;
 
 pub use codec::order_wire;

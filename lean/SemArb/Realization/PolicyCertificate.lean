@@ -16,13 +16,15 @@ namespace SemArb.Realization.PolicyCertificate
 open scoped BigOperators
 open Aeneas Aeneas.Std Aeneas.Std.WP Result exact
 open SemArb.Realization.Numbers SemArb.Realization.LinearKernel
+open SemArb.Realization.PolicyDomain SemArb.Realization.GrowthCertificate
 
 /-- The numerical domain follows from actual computed moment representations together with
 canonical witness arrays. None of its fields assumes an economic inequality. -/
 theorem family_domain_of_moments (model : policy_certificate.PolicyModel)
     (witness : policy_certificate.PolicyWitness)
+    (lifts : Slice (alloc.vec.Vec num.Q))
     (rows : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments)) (R : Nat)
-    (hmoments : AllMoments model rows R) (hw : WitnessRepresentation model witness R)
+    (hmoments : AllMoments model lifts rows R) (hw : WitnessRepresentation model witness R)
     (hfrom : ∀ action ∈ model.actions.val, action.from_state.val < model.states.val.length) :
     FamilyDomain model witness (alloc.vec.Vec.deref rows) R := by
   refine ⟨by simpa [alloc.vec.Vec.deref] using hmoments.length, hw.laws_index, ?_⟩
@@ -42,7 +44,7 @@ theorem family_domain_of_moments (model : policy_certificate.PolicyModel)
       simpa [alloc.vec.Vec.deref] using hmember
     obtain ⟨i, hi, heq⟩ := List.mem_iff_getElem.mp hmember'
     subst moment
-    have hf := (hrow.actions i (by rw [← hrow.length]; exact hi)).wf
+    have hf := hrow.action_wf i (by rw [← hrow.length]; exact hi)
     simpa only [momentAt, List.getD_eq_getElem _ _ hi] using hf
   simpa only [momentRowAt, alloc.vec.Vec.deref, Slice.from_val,
     List.getD_eq_getElem _ _ him] using hdomain
@@ -52,61 +54,87 @@ economic outcomes and persistent law rows used by the executable checker. -/
 def EconomicPolicyCertificate (model : policy_certificate.PolicyModel)
     (witness : policy_certificate.PolicyWitness) (R : Nat)
     (checked : policy_certificate.CheckedPolicy) : Prop :=
-  ∃ rows, DerivedPolicyFacts model rows R ∧
+  ∃ (L : Nat) (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
+    (rows : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments)),
+    DerivedGainsFacts model gains L ∧
+    DerivedPolicyFacts model (alloc.vec.Vec.deref witness.law_lifts) rows R ∧
+    AllLowerBounds model (alloc.vec.Vec.deref gains) witness ∧
     ∃ h : FamilyDomain model witness (alloc.vec.Vec.deref rows) R, CheckedPolicyFacts h checked
 
 /-- Refinement of the public Rust admission function. No moment, reward, funding or
 Bellman-correctness premise is supplied: all are composed from actual extracted checks. -/
 theorem check_policy_certificate_spec (model : policy_certificate.PolicyModel)
     (witness : policy_certificate.PolicyWitness) (terms : Std.U64)
-    (B C T N P L M R : Nat)
-    (domain : PolicyDerivationDomain model terms B C T N P L M R)
+    (B C T N P L M R D E : Nat)
+    (domain : PolicyDerivationDomain model (alloc.vec.Vec.deref witness.law_lifts) terms B C T N P L M R)
     (hw : WitnessRepresentation model witness R)
+    (regions : ∀ gains, AllGains model gains L → LowerResources model (alloc.vec.Vec.deref gains) witness D E)
     (hcap : 2 * (model.actions.val.length * (actionLimbCap model.states.val.length R + 1) +
       actionLimbCap model.states.val.length R + 4) + 4 < Usize.max) :
     policy_certificate.check_policy_certificate model witness terms ⦃ result =>
       match result with
       | .Established checked => EconomicPolicyCertificate model witness R checked
       | .Refuted _ _ _ | .Rejected _ => True ⦄ := by
-  obtain ⟨derived, hevaluated, hderived⟩ := spec_value _ _
-    (derive_policy_moments_spec model terms B C T N P L M R domain)
+  obtain ⟨derived, hgainEval, hgainFacts⟩ := spec_value _ _
+    (derive_policy_gains_spec model (alloc.vec.Vec.deref witness.law_lifts) terms B C T N P L M R domain)
   cases derived with
   | Refuted kind loc violation =>
     unfold policy_certificate.check_policy_certificate
-    rw [hevaluated]
+    rw [hgainEval]
     simp [policy_certificate.refuted]
   | Rejected reason =>
     unfold policy_certificate.check_policy_certificate
-    rw [hevaluated]
+    rw [hgainEval]
     simp [policy_certificate.rejected]
-  | Established rows =>
-    have hfrom : ∀ action ∈ model.actions.val, action.from_state.val < model.states.val.length := by
-      intro action hmember
-      obtain ⟨i, hi, heq⟩ := List.mem_iff_getElem.mp hmember
-      subst action
-      have hf := (domain.actions i hi).from_index
-      simpa only [actionAt, List.getD_eq_getElem _ _ hi] using hf
-    have hfamily := family_domain_of_moments model witness rows R hderived.moments hw hfrom
-    refine spec_mono (check_policy_certificate_after_moments model witness terms rows R hfamily
-      hw.toWitnessDomain hevaluated hcap) ?_
-    intro result hresult
-    cases result with
-    | Established checked => exact ⟨rows, hderived, hfamily, hresult⟩
-    | Refuted kind loc violation => trivial
-    | Rejected reason => trivial
+  | Established gains =>
+    obtain ⟨moments, hmomentEval, hmomentFacts⟩ := spec_value _ _
+      (all_law_moments_spec model gains (alloc.vec.Vec.deref witness.law_lifts) B C T N L M R
+        domain.moments domain.actions hgainFacts.gains domain.gain_bound)
+    cases moments with
+    | Refuted kind loc violation =>
+      unfold policy_certificate.check_policy_certificate
+      rw [hgainEval]
+      simp only [ok_bind]
+      rw [hmomentEval]
+      simp [policy_certificate.refuted]
+    | Rejected reason =>
+      unfold policy_certificate.check_policy_certificate
+      rw [hgainEval]
+      simp only [ok_bind]
+      rw [hmomentEval]
+      simp [policy_certificate.rejected]
+    | Established rows =>
+      have hderived : DerivedPolicyFacts model (alloc.vec.Vec.deref witness.law_lifts) rows R :=
+        ⟨hmomentFacts, hgainFacts.states, hgainFacts.identities, hgainFacts.action_distinct, hgainFacts.outcomes⟩
+      have hfrom : ∀ action ∈ model.actions.val, action.from_state.val < model.states.val.length := by
+        intro action hmember
+        obtain ⟨i, hi, heq⟩ := List.mem_iff_getElem.mp hmember
+        subst action
+        have hf := (domain.actions i hi).from_index
+        simpa only [actionAt, List.getD_eq_getElem _ _ hi] using hf
+      have hfamily := family_domain_of_moments model witness (alloc.vec.Vec.deref witness.law_lifts)
+        rows R hderived.moments hw hfrom
+      refine spec_mono (check_policy_certificate_after_moments model witness terms gains rows R D E hfamily
+        hw.toWitnessDomain hgainEval hmomentEval (regions gains hgainFacts.gains) hcap) ?_
+      intro result hresult
+      cases result with
+      | Established checked => exact ⟨L, gains, rows, hgainFacts, hderived, hresult.2, hfamily, hresult.1⟩
+      | Refuted kind loc violation => trivial
+      | Rejected reason => trivial
 
 /-- Acceptance of the actual entry point yields the complete economic certificate. -/
 theorem check_policy_certificate_sound (model : policy_certificate.PolicyModel)
     (witness : policy_certificate.PolicyWitness) (terms : Std.U64)
-    (B C T N P L M R : Nat)
-    (domain : PolicyDerivationDomain model terms B C T N P L M R)
+    (B C T N P L M R D E : Nat)
+    (domain : PolicyDerivationDomain model (alloc.vec.Vec.deref witness.law_lifts) terms B C T N P L M R)
     (hw : WitnessRepresentation model witness R)
+    (regions : ∀ gains, AllGains model gains L → LowerResources model (alloc.vec.Vec.deref gains) witness D E)
     (hcap : 2 * (model.actions.val.length * (actionLimbCap model.states.val.length R + 1) +
       actionLimbCap model.states.val.length R + 4) + 4 < Usize.max)
     (checked : policy_certificate.CheckedPolicy)
     (haccepted : policy_certificate.check_policy_certificate model witness terms = ok (.Established checked)) :
     EconomicPolicyCertificate model witness R checked := by
-  have hs := check_policy_certificate_spec model witness terms B C T N P L M R domain hw hcap
+  have hs := check_policy_certificate_spec model witness terms B C T N P L M R D E domain hw regions hcap
   rw [haccepted, spec_ok] at hs
   exact hs
 
@@ -153,10 +181,12 @@ def CompetitorRateBound {S A : Type*} [Fintype S] [Fintype A] [DecidableEq S]
 private theorem action_facts_of_derived (model : policy_certificate.PolicyModel)
     (witness : policy_certificate.PolicyWitness)
     (rows : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments)) (R : Nat)
-    (hderived : DerivedPolicyFacts model rows R)
+    (hderived : DerivedPolicyFacts model (alloc.vec.Vec.deref witness.law_lifts) rows R)
     (hfamily : FamilyDomain model witness (alloc.vec.Vec.deref rows) R)
     (law : Std.Usize) (hlaw : law.val < model.laws.val.length) :
-    ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val
+    ∀ a : Fin model.actions.val.length, ActionMomentFacts model a.val
+      ((hderived.moments.laws law.val hlaw).probabilityRow a)
+      ((hderived.moments.laws law.val hlaw).occupationRow a)
       (PolicySemantics.momentFor (hfamily.per_law law hlaw) a) R := by
   intro a
   have hrow := hderived.moments.laws law.val hlaw
@@ -166,7 +196,7 @@ private theorem action_facts_of_derived (model : policy_certificate.PolicyModel)
       simpa only [momentRowAt, List.getD_eq_getElem _ _ him] using hrow.length
     rw [hlength]
     exact a.isLt
-  have hf := hrow.actions a.val a.isLt
+  have hf := hrow.native_action_facts a
   simpa only [PolicySemantics.momentFor, momentAt, momentRowAt,
     alloc.vec.Vec.deref, Slice.from_val, List.getD_eq_getElem _ _ him,
     List.getD_eq_getElem _ _ harow] using hf
@@ -181,29 +211,39 @@ elapsed time. Governing-source/model correspondence is a separate compilation ob
 an asymptotic rate statement additionally requires its bias correction to vanish. -/
 theorem check_policy_certificate_growth_sound (model : policy_certificate.PolicyModel)
     (witness : policy_certificate.PolicyWitness) (terms : Std.U64)
-    (B C T N P L M R : Nat)
-    (domain : PolicyDerivationDomain model terms B C T N P L M R)
+    (B C T N P L M R D E : Nat)
+    (domain : PolicyDerivationDomain model (alloc.vec.Vec.deref witness.law_lifts) terms B C T N P L M R)
     (hw : WitnessRepresentation model witness R)
+    (regions : ∀ gains, AllGains model gains L → LowerResources model (alloc.vec.Vec.deref gains) witness D E)
     (hcap : 2 * (model.actions.val.length * (actionLimbCap model.states.val.length R + 1) +
       actionLimbCap model.states.val.length R + 4) + 4 < Usize.max)
     (checked : policy_certificate.CheckedPolicy)
     (haccepted : policy_certificate.check_policy_certificate model witness terms = ok (.Established checked)) :
-    ∃ (rows : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments))
+    ∃ (L' : Nat) (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
+      (rows : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments))
+      (hderived : DerivedPolicyFacts model (alloc.vec.Vec.deref witness.law_lifts) rows R)
       (hfamily : FamilyDomain model witness (alloc.vec.Vec.deref rows) R),
-      DerivedPolicyFacts model rows R ∧ CheckedPolicyFacts hfamily checked ∧
+      DerivedGainsFacts model gains L' ∧ AllLowerBounds model (alloc.vec.Vec.deref gains) witness ∧
+      CheckedPolicyFacts hfamily checked ∧
       (∀ (law : Std.Usize) (hlaw : law.val < model.laws.val.length),
-        CandidateRateBound (PolicySemantics.finiteControl (hfamily.per_law law hlaw))
+        CandidateRateBound (PolicySemantics.finiteControl (hfamily.per_law law hlaw)
+          (hderived.moments.laws law.val hlaw).probabilityRow
+          (hderived.moments.laws law.val hlaw).occupationRow)
           (PolicySemantics.policyReal model witness)
           (PolicySemantics.lowerBias (hfamily.per_law law hlaw)) (absQ checked.lower_rate : ℝ)) ∧
       CompetitorRateBound
-        (PolicySemantics.finiteControl (hfamily.per_law witness.upper_law hw.upper_law_index))
+        (PolicySemantics.finiteControl (hfamily.per_law witness.upper_law hw.upper_law_index)
+          (hderived.moments.laws witness.upper_law.val hw.upper_law_index).probabilityRow
+          (hderived.moments.laws witness.upper_law.val hw.upper_law_index).occupationRow)
         (PolicySemantics.upperBias model witness) (absQ checked.upper_rate : ℝ) := by
-  obtain ⟨rows, hderived, hfamily, hchecked⟩ :=
-    check_policy_certificate_sound model witness terms B C T N P L M R domain hw hcap checked haccepted
-  refine ⟨rows, hfamily, hderived, hchecked, ?_, ?_⟩
+  obtain ⟨L', gains, rows, hgainFacts, hderived, hregions, hfamily, hchecked⟩ :=
+    check_policy_certificate_sound model witness terms B C T N P L M R D E domain hw regions hcap checked haccepted
+  refine ⟨L', gains, rows, hderived, hfamily, hgainFacts, hregions, hchecked, ?_, ?_⟩
   · intro law hlaw mass n hinitial hflow htime
     rw [hchecked.2.1]
     exact PolicySemantics.finite_horizon_rate_lower (hfamily.per_law law hlaw)
+      (hderived.moments.laws law.val hlaw).probabilityRow
+      (hderived.moments.laws law.val hlaw).occupationRow
       (hchecked.1.2.1 law hlaw) hchecked.1.1
       (action_facts_of_derived model witness rows R hderived hfamily law hlaw)
       mass n hinitial hflow htime
@@ -218,7 +258,9 @@ theorem check_policy_certificate_growth_sound (model : policy_certificate.Policy
         List.getD_eq_getElem _ _ him] using hchecked.1.2.2.1
     rw [hchecked.2.2.1]
     exact PolicySemantics.finite_horizon_rate_upper
-      (hfamily.per_law witness.upper_law hw.upper_law_index) hupper
+      (hfamily.per_law witness.upper_law hw.upper_law_index)
+      (hderived.moments.laws witness.upper_law.val hw.upper_law_index).probabilityRow
+      (hderived.moments.laws witness.upper_law.val hw.upper_law_index).occupationRow hupper
       (action_facts_of_derived model witness rows R hderived hfamily witness.upper_law hw.upper_law_index)
       policy mass n hpolicy hinitial hflow htime
 

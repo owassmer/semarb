@@ -1,0 +1,18 @@
+{
+  "url": "https://api.github.com/repos/portfolio-performance/portfolio/issues/4831",
+  "final_url": "https://api.github.com/repos/portfolio-performance/portfolio/issues/4831",
+  "http_status": 200,
+  "sha256": "5f58f6cc65252f45adb534bb12e10203b46b5cafd065598d0efe1eb2c85cf6ed",
+  "bytes": 49292,
+  "fetched_utc": "2026-12-11T14:54:28.499385+00:00",
+  "published_utc": "2025-07-05T11:35:36Z",
+  "updated_utc": "2026-11-27T19:29:13Z",
+  "file": "public_mixed_currency.xml",
+  "extraction": "The complete FlexQueryResponse element pasted verbatim in the original issue body, from its opening tag through its closing tag. No account report was constructed from individual rows.",
+  "native_issuer": "Interactive Brokers",
+  "publisher": "The account holder, in portfolio-performance issue 4831",
+  "native_scope": "Original redacted customer report used only for XML field, unit, span and replay controls; it is not this workspace user's account evidence. Redacted account identifier remains REDACTED.",
+  "xml_bytes": 38553,
+  "xml_sha256": "7055cdc8a4ad6866ced25e0035d3a19c0ddc54c2741d12754c7431677fefb196",
+  "issue_url": "https://github.com/portfolio-performance/portfolio/issues/4831"
+}

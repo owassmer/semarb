@@ -10,12 +10,27 @@ use exact::name::{Scoped, Source};
 use exact::schema::SourceVersion;
 use view::{
     AccountFact, Event, PositionFact, PostingInputs, RetainedSourceDocument, VenueTermRecord,
-    VenueTermRule, View,
+    View,
 };
+
+mod retail;
+mod settlement;
 
 /// Domain-separated deterministic identities survive pagination, restart and repeated delivery.
 /// The view also checks the full native identity and rejects conflicting integer identities.
 pub use view::source::evidence_identity as identity;
+
+/// One identity construction for an original native frame, shared by occurrence and dated
+/// agreement-parameter decoders.
+pub fn native_document(origin: &str, channel: &str, account: &str, payload: &[u8])
+    -> RetainedSourceDocument
+{
+    let digest = view::source::sha256_digest(payload);
+    let hex = String::from_utf8(digest.lower_hex()).expect("hex is UTF-8");
+    let code = format!("{origin}/{account}/{channel}/{hex}");
+    RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(b"venue-frame", code.as_bytes())), payload.to_vec())
+}
 
 /// Retain the exact raw frame once and bind every decoded posting occurrence to it. A frame's
 /// content identity is part of its source name, so successive account pages are observations,
@@ -27,17 +42,94 @@ pub fn retain_native_sources(
     payload: &[u8],
     events: &mut Vec<Event>,
 ) {
-    let digest = view::source::sha256_digest(payload);
-    let hex = String::from_utf8(digest.lower_hex()).expect("hex is UTF-8");
-    let code = format!("{origin}/{account}/{channel}/{hex}");
-    let document = RetainedSourceDocument::from_bytes(
-        Source::of(Scoped::of(b"venue-frame", code.as_bytes())),
-        payload.to_vec(),
-    );
+    let document = native_document(origin, channel, account, payload);
     let source = document.version().clone();
     let mut evidence = Vec::new();
+    let mut retain_determination = false;
     for event in events.iter() {
         match event {
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::ExecutionFeeAssessment { assessment } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: assessment.occurrence_id,
+                        record_id: assessment.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::CustodyMovement { movement } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: movement.occurrence_id,
+                        record_id: movement.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::BalanceComponentInventory { inventory } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: inventory.occurrence_id,
+                        record_id: inventory.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::NativeAccountScope { scope } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: scope.occurrence_id,
+                        record_id: scope.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::ValueAttestation { value } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: value.occurrence_id,
+                        record_id: value.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::BalanceComponent { component } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: component.occurrence_id,
+                        record_id: component.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::OrderFeeStatement { statement } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: statement.occurrence_id,
+                        record_id: statement.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::QuoteOrderCommitment { commitment } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: commitment.occurrence_id,
+                        record_id: commitment.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::QuoteExecution { execution } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: execution.occurrence_id,
+                        record_id: execution.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence { origin, account, asset, fact: AccountFact::OrderCashLeg { leg } } => {
+                evidence.push(Event::AccountEvidence { origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource { occurrence_id: leg.occurrence_id,
+                        record_id: leg.record_id.clone(), source: source.clone() } });
+            }
+            Event::AccountEvidence {
+                origin, account, asset, fact: AccountFact::MarketPositionStatement { statement },
+            } => evidence.push(Event::AccountEvidence {
+                origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                fact: AccountFact::OccurrenceSource { occurrence_id: statement.occurrence_id,
+                    record_id: statement.record_id.clone(), source: source.clone() },
+            }),
+            Event::AccountEvidence {
+                origin, account, asset, fact: AccountFact::IssuerTradeQuote { quote },
+            } => evidence.push(Event::AccountEvidence {
+                origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                fact: AccountFact::OccurrenceSource { occurrence_id: quote.occurrence_id,
+                    record_id: quote.record_id.clone(), source: source.clone() },
+            }),
+            Event::AccountEvidence {
+                origin, account, asset, fact: AccountFact::QuotedTrade { trade },
+            } => evidence.push(Event::AccountEvidence {
+                origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                fact: AccountFact::OccurrenceSource {
+                    occurrence_id: trade.occurrence_id, source: source.clone(),
+                    record_id: trade.record_id.clone(),
+                },
+            }),
+            Event::AccountEvidence {
+                origin, account, asset, fact: AccountFact::WalletTradePosting { posting },
+            } => evidence.push(Event::AccountEvidence {
+                origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                fact: AccountFact::OccurrenceSource {
+                    occurrence_id: posting.occurrence_id, source: source.clone(),
+                    record_id: posting.record_id.clone(),
+                },
+            }),
             Event::BalanceAttested {
                 origin,
                 account,
@@ -70,6 +162,15 @@ pub fn retain_native_sources(
                     },
                 });
             }
+            Event::AccountEvidence {
+                origin, account, asset, fact: AccountFact::FeePostingInputs { posting },
+            } => evidence.push(Event::AccountEvidence {
+                origin: origin.clone(), account: account.clone(), asset: asset.clone(),
+                fact: AccountFact::OccurrenceSource {
+                    occurrence_id: posting.occurrence_id,
+                    source: source.clone(), record_id: posting.record_id.clone(),
+                },
+            }),
             Event::PositionEvidence {
                 origin,
                 account,
@@ -85,14 +186,38 @@ pub fn retain_native_sources(
                     },
                 });
             }
+            Event::OrderState {
+                origin,
+                account,
+                asset,
+                order_id,
+                client_order_id,
+                terminal,
+                filled,
+                ..
+            } => evidence.push(Event::AccountEvidence {
+                origin: origin.clone(),
+                account: account.clone(),
+                asset: asset.clone(),
+                fact: AccountFact::OrderStatement {
+                    order_id: order_id.clone(),
+                    client_order_id: client_order_id.clone(),
+                    terminal: *terminal,
+                    executed_quantity: filled.as_ref().map(|quantity| quantity.amount.clone()),
+                    source: source.clone(),
+                },
+            }),
+            Event::Determination { .. } => retain_determination = true,
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
+            | Event::AgreementTermsRevision { .. }
+                | Event::AgreementTermsObservation { .. }
+                | Event::AgreementTermsHistory(_)
             | Event::VenueTermDeclared(_)
             | Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. }
             | Event::RfqSignal { .. }
-            | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
             | Event::StreamTick { .. }
             | Event::OfficialRelease { .. }
@@ -101,10 +226,11 @@ pub fn retain_native_sources(
             | Event::PositionAttested { .. }
             | Event::CashPosting { .. }
             | Event::AccountEvidence { .. }
+            | Event::AccountStatement { .. }
+            | Event::OrderInventory { .. }
             | Event::PositionEvidence { .. }
             | Event::HistoryWindow { .. }
             | Event::Fill { .. }
-            | Event::OrderState { .. }
             | Event::SourceServed { .. }
             | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
@@ -114,7 +240,7 @@ pub fn retain_native_sources(
             | Event::ForecastIssued { .. } => {}
         }
     }
-    if !evidence.is_empty() {
+    if !evidence.is_empty() || retain_determination {
         events.push(document.into_event());
         events.append(&mut evidence);
     }
@@ -132,45 +258,15 @@ fn compile_one(
     origin: &str,
     posting: &PostingInputs,
 ) -> Option<(Occurrence, PostingTerm, SourceVersion)> {
-    let declaration = view.posting_formula(origin, posting)?;
-    let VenueTermRule::PostingFormula(formula) = &declaration.rule else {
-        return None;
-    };
-    let source = retained_governing_source(view, declaration)?;
-    let mut inputs = Vec::new();
-    for name in &formula.inputs {
-        let mut matching = posting.inputs.iter().filter(|(field, _)| field == name);
-        inputs.push(matching.next()?.1.clone());
-        if matching.next().is_some() {
-            return None;
-        }
-    }
-    // Reject unused raw values too: changes to the decoder's semantic input contract must be
-    // reviewed alongside the declaration, rather than silently altering its interpretation.
-    if inputs.len() != posting.inputs.len() {
-        return None;
-    }
-    let digest = String::from_utf8(source.digest.lower_hex()).expect("hex is UTF-8");
-    let term_id = identity(&["posting-term", origin, &declaration.id, &digest]);
-    Some((
-        Occurrence {
-            id: posting.occurrence_id,
-            inputs,
-        },
-        PostingTerm {
-            id: term_id,
-            input_count: formula.inputs.len(),
-            expression: formula.expression.clone(),
-        },
-        source,
-    ))
+    view.bind_posting_inputs(origin, posting)
 }
 
 /// Revisit pending inputs when account records or governing sources arrive. Missing time,
 /// provenance, applicability or inputs leave a precise unbound posting; they never acquire a
 /// fallback formula or an expected amount copied from the keeper.
 pub fn compile_pending(view: &View) -> Vec<Event> {
-    let mut events = Vec::new();
+    let mut events = retail::compile(view);
+    events.extend(settlement::compile(view));
     for ledger in view.accounts().values() {
         for posting in ledger.posting_inputs.values() {
             if ledger.posting_terms.contains_key(&posting.posting_id) {
@@ -231,6 +327,24 @@ pub fn compile_pending(view: &View) -> Vec<Event> {
         }
     }
     events
+}
+
+/// Emit the same affirmative closure used by reserve refresh. A terminal status without its
+/// retained cumulative execution record, complete fills, and reconciled history emits nothing.
+pub fn compile_order_closures(view: &View) -> Vec<Event> {
+    view.open_reserves().iter().filter_map(|((origin, account, client), reserve)| {
+        let posting_ids = view.reconciled_order_postings(origin, account, &reserve.asset, client)?;
+        Some(Event::AccountEvidence {
+            origin: origin.clone(),
+            account: account.clone(),
+            asset: reserve.asset.clone(),
+            fact: AccountFact::OrderPostingClosure {
+                client_order_id: client.clone(),
+                posting_ids,
+                remaining_debit: exact::num::Q::zero(),
+            },
+        })
+    }).collect()
 }
 
 /// Retain locally archived governing documents while loading their declarations. Missing files

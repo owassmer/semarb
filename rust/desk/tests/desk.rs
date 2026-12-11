@@ -149,7 +149,10 @@ fn desk_replays_kalshi_rulebook_and_runs_prospective_settlement_fit() {
     view_only.catch_up().expect("catch up view-only");
     assert_eq!(view_only.counts().stepped, 0);
     assert_eq!(view_only.stopped_reason(), Some("done"));
-    assert!(view_only.view().payout_fix(&Agreement::of(Scoped::of(b"kalshi market", b"KXTEST-100"))).is_some());
+    assert!(view_only
+        .view()
+        .payout_fix(&Agreement::of(Scoped::of(b"kalshi market", b"KXTEST-100")))
+        .is_some());
 
     let _ = fs::remove_dir_all(&dir);
 }

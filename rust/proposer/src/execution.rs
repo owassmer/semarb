@@ -678,7 +678,8 @@ pub fn build_and_verify_funding_witness(
                 }
             } else {
                 // Compute exact cash-secured outlay inside `#![no_std]` `exact::funding::linear_order_bounds`!
-                let fine_grid = PosQ::unit_fraction(PosMag::from_u64(1_000_000_000_000).expect("nz"));
+                let fine_grid =
+                    PosQ::unit_fraction(PosMag::from_u64(1_000_000_000_000).expect("nz"));
                 let var_sched = FeeSchedule::PerContract {
                     rate: max_fee_per_ct.clone(),
                     rounding: Rounding::Up,
@@ -689,7 +690,10 @@ pub fn build_and_verify_funding_witness(
                         sign: Sign::Pos,
                         size,
                     } => size.clone(),
-                    Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                    Q::Zero
+                    | Q::Of {
+                        sign: Sign::Neg, ..
+                    } => {
                         return Err(ProposerError::Rejected(
                             exact::certificate::RejectReason::NegativeQuantity,
                         ));
@@ -740,14 +744,16 @@ pub fn build_and_verify_funding_witness(
             }
             // Route atomic BAG vertical margin directly through `#![no_std]` `exact::certificate::check_clearing_margin`!
             let debit_total = qty.mul(&max_debit.add(max_fee_per_ct)).add(max_flat_fee);
-            let req = verdict_to_result(check_clearing_margin(&CertClearingRule::AtomicBagVertical {
-                is_debit: true,
-                long_strike: multiplier.mul(k_lo),
-                short_strike: multiplier.mul(k_hi),
-                qty: qty.clone(),
-                debit_cost_or_credit_proceeds: debit_total,
-                credit_offsets_margin: false,
-            }))?;
+            let req = verdict_to_result(check_clearing_margin(
+                &CertClearingRule::AtomicBagVertical {
+                    is_debit: true,
+                    long_strike: multiplier.mul(k_lo),
+                    short_strike: multiplier.mul(k_hi),
+                    qty: qty.clone(),
+                    debit_cost_or_credit_proceeds: debit_total,
+                    credit_offsets_margin: false,
+                },
+            ))?;
             reserves.insert(pool.clone(), req);
         }
         FundingSpec::AtomicCreditVertical {
@@ -773,7 +779,10 @@ pub fn build_and_verify_funding_witness(
             }
             // Route atomic BAG credit-vertical margin directly through `#![no_std]`
             // `exact::certificate::check_clearing_margin` (spread width computed inside `exact`!)!
-            let net_credit = qty.mul(min_credit).sub(&qty.mul(max_fee_per_ct)).sub(max_flat_fee);
+            let net_credit = qty
+                .mul(min_credit)
+                .sub(&qty.mul(max_fee_per_ct))
+                .sub(max_flat_fee);
             let (credit_proceeds, fee_add) = if net_credit.is_negative() {
                 (Q::zero(), net_credit.neg())
             } else {
@@ -1100,7 +1109,8 @@ impl TreasuryState {
         fee: &Q,
         equity_floor: &Q,
     ) -> Result<bool, ProposerError> {
-        let current_status = escrow_status_to_cert(self.escrow.get(&transfer_key).map(|e| e.status));
+        let current_status =
+            escrow_status_to_cert(self.escrow.get(&transfer_key).map(|e| e.status));
         let amt_q = amount.to_q();
         let mig_key = (from.clone(), to.clone());
         let avail_mig = match self.mig_avail.get(&mig_key) {
@@ -1198,7 +1208,11 @@ impl TreasuryState {
             CertTreasuryOp::Settle,
             escrow_status_to_cert(Some(tr.status)),
             1u64,
-            if tr.from_pool == tr.to_pool { 1u64 } else { 2u64 },
+            if tr.from_pool == tr.to_pool {
+                1u64
+            } else {
+                2u64
+            },
             &src_cash,
             &src_enc,
             &dst_cash,
@@ -1251,7 +1265,11 @@ impl TreasuryState {
             CertTreasuryOp::Refund,
             escrow_status_to_cert(Some(tr.status)),
             1u64,
-            if tr.from_pool == tr.to_pool { 1u64 } else { 2u64 },
+            if tr.from_pool == tr.to_pool {
+                1u64
+            } else {
+                2u64
+            },
             &src_cash,
             &src_enc,
             &dst_cash,

@@ -16,6 +16,27 @@ pub struct Stamp {
     pub monotonic_ns: u64,
 }
 
+/// A native order amount in its stated dimension. A quote budget and an executed base
+/// quantity may belong to one order without being the same quantity or unit.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrderSize {
+    pub amount: Q,
+    pub unit: UnitSpec,
+}
+
+impl OrderSize {
+    pub fn in_asset(amount: Q, asset: Asset) -> Self {
+        Self { amount, unit: UnitSpec::of(exact::unit::Dimension::Asset { asset },
+            exact::unit::Denominator::One, exact::num::PosQ::one()) }
+    }
+
+    /// Native contract quantity names its instrument through the listing. A partial order
+    /// message may omit the listing; the fold binds that field from the same native order.
+    pub fn for_listing(amount: Q, listing: &Agreement) -> Self {
+        Self::in_asset(amount, Asset::of(listing.id().clone()))
+    }
+}
+
 /// Positive MECE level mutation semantics for an order-book update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelOp {
@@ -91,6 +112,33 @@ pub enum ReconciliationWindow {
 /// not a world fact: only the completed, source-supported coverage assertion enters here.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AccountFact {
+    StatementCashTransaction { transaction: Box<crate::statement::StatementCashTransaction> },
+    NativeAccountScope { scope: Box<crate::source::NativeAccountScope> },
+    IssuerTransferReceipt { receipt: Box<crate::source::IssuerTransferReceipt> },
+    CustodyMovement { movement: Box<crate::source::CustodyMovement> },
+    IssuerCustodyConversion { receipt: Box<crate::source::IssuerCustodyConversion> },
+    ValueAttestation { value: Box<crate::source::AccountValue> },
+    BalanceComponent { component: Box<crate::source::BalanceComponent> },
+    BalanceComponentInventory { inventory: Box<crate::source::BalanceComponentInventory> },
+    OrderFeeStatement { statement: Box<crate::source::OrderFeeStatement> },
+    ExecutionFeeAssessment { assessment: Box<crate::source::ExecutionFeeAssessment> },
+    CustodyAccount { identity: Box<crate::source::CustodyAccount> },
+    QuoteOrderCommitment { commitment: Box<crate::source::QuoteOrderCommitment> },
+    QuoteExecution { execution: Box<crate::source::QuoteExecution> },
+    OrderCashLeg { leg: Box<crate::source::OrderCashLeg> },
+    MarketPositionStatement {
+        statement: Box<crate::source::MarketPositionStatement>,
+    },
+    IssuerTradeQuote { quote: Box<crate::source::IssuerTradeQuote> },
+    QuotedTrade {
+        trade: Box<crate::source::QuotedTrade>,
+    },
+    WalletTradePosting {
+        posting: Box<crate::source::WalletTradePosting>,
+    },
+    FeePostingInputs {
+        posting: Box<crate::source::FeePostingInputs>,
+    },
     AttestationSource {
         source: SourceVersion,
     },
@@ -131,6 +179,15 @@ pub enum AccountFact {
         occurrence_id: u64,
         term_id: u64,
         order_id: Option<String>,
+    },
+    /// Native cumulative execution statement retained independently of its interpretation.
+    /// A canceled remainder is never a cumulative executed quantity.
+    OrderStatement {
+        order_id: String,
+        client_order_id: String,
+        terminal: bool,
+        executed_quantity: Option<Q>,
+        source: SourceVersion,
     },
     /// The matching engine canceled this remaining quantity. This closes future executable
     /// quantity only; it supplies neither lifetime executions nor complete cash postings.
@@ -183,6 +240,14 @@ pub enum PositionFact {
     Inventory {
         attestations: Vec<(Agreement, u64)>,
     },
+    /// A historical issuer inventory interpreted when its governing scope becomes available.
+    /// Original observation coordinates remain distinct from this evidence's later receipt.
+    InventoryObserved {
+        attestations: Vec<(Agreement, u64)>,
+        inventory_source: SourceVersion,
+        source_cut: u64,
+        source_stamp: Stamp,
+    },
     InceptionCoverage {
         required: Vec<CoverageRequirement>,
         observed: Vec<HistoryCoverage>,
@@ -231,6 +296,16 @@ pub enum Event {
         agreement: Agreement,
         params: Vec<Param>,
     },
+    AgreementTermsRevision {
+        agreement: Agreement,
+        revision: Box<crate::source::AgreementTermsRevision>,
+    },
+    /// Source-observed current parameters. This does not state an effective-date interval.
+    AgreementTermsObservation {
+        agreement: Agreement,
+        observation: Box<crate::AgreementTermsObservation>,
+    },
+    AgreementTermsHistory(Box<crate::AgreementTermsHistory>),
     /// Document-stated venue term record (fee formula, order fold, rebate, balance precision,
     /// least fill, contract spec, or order endpoints) carrying archived document SHA-256,
     /// verbatim passage, and effective dates.
@@ -373,6 +448,20 @@ pub enum Event {
         asset: Asset,
         fact: AccountFact,
     },
+    /// A keeper's original report, with its own account, report scope, and native clocks.
+    /// Historical statement values never become current balances merely upon receipt.
+    AccountStatement {
+        origin: String,
+        account: String,
+        statement: Box<crate::KeeperStatement>,
+    },
+    /// A completed native current-order traversal, retaining its original observation
+    /// interval and exact account members. Local pending submissions remain separate.
+    OrderInventory {
+        origin: String,
+        account: String,
+        inventory: Box<crate::NativeOrderInventory>,
+    },
     /// Private native position evidence. No cash quote currency is inferred or required.
     PositionEvidence {
         origin: String,
@@ -414,9 +503,12 @@ pub enum Event {
         order_id: String,
         client_order_id: String,
         side: Side,
+        /// Explicit native intent/price-field coordinates. A partial status may omit them;
+        /// directional side alone does not supply a missing native intent.
+        context: Vec<(String, String)>,
         limit: Q,
-        qty: Q,
-        filled: Option<Q>,
+        size: OrderSize,
+        filled: Option<OrderSize>,
         terminal: bool,
         status: String,
     },
@@ -476,6 +568,7 @@ pub enum Event {
     ForecastIssued {
         cut: u64,
         model_training_cut: u64,
+        weights_sha256: [u8; 32],
         listing: Agreement,
         probabilities: Vec<Q>,
     },
@@ -504,6 +597,9 @@ impl Event {
             }
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
+            | Event::AgreementTermsRevision { .. }
+            | Event::AgreementTermsObservation { .. }
+            | Event::AgreementTermsHistory(_)
             | Event::VenueTermDeclared(_)
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
@@ -515,6 +611,8 @@ impl Event {
             | Event::PositionAttested { .. }
             | Event::CashPosting { .. }
             | Event::AccountEvidence { .. }
+            | Event::AccountStatement { .. }
+            | Event::OrderInventory { .. }
             | Event::PositionEvidence { .. }
             | Event::HistoryWindow { .. }
             | Event::Fill { .. }

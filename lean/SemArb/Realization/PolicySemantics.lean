@@ -5,10 +5,11 @@ import SemArb.World.PolicyFinite
 
 /-! Finite-horizon consequences of the actual policy certificate.
 
-The reward is the expected real logarithm of term-derived after-cost wealth, under one fixed
-joint law. The source state, successor probabilities and elapsed time come from the same
-declared model and its checked moment rows. The candidate uses one shared information policy;
-the upper bound allows time-varying competing policies under the selected persistent law.
+The reward is the expected real logarithm of term-derived after-cost wealth. Probability
+and occupation rows are explicit inputs; the caller binds them to one retained point in
+the joint law. Successor probabilities and elapsed time agree with the checked moment rows.
+The candidate uses one shared information policy; the upper bound allows time-varying
+competing policies under the selected persistent law.
 Finite-horizon rate bounds retain their initial/final bias correction.
 -/
 
@@ -33,12 +34,13 @@ def sourceOf (h : LawDomain model witness moments law B) (a : Fin model.actions.
     Fin model.states.val.length :=
   ⟨(model.actions.val[a.val]'a.isLt).from_state.val, h.action_states _ (List.getElem_mem a.isLt)⟩
 
-noncomputable def finiteControl (h : LawDomain model witness moments law B) :
+noncomputable def finiteControl (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q) :
     World.PolicyCertificate.FiniteControl (Fin model.states.val.length) (Fin model.actions.val.length) where
   source := sourceOf h
   transition := fun a s => (absQ ((momentFor h a).next_state_probability.val.getD s.val .Zero) : ℝ)
-  reward := fun a => expectedEconomicGain model law.val a.val
-  duration := fun a => (absQ (momentFor h a).duration : ℝ)
+  reward := fun a => expectedEconomicGain model a.val (probabilities a)
+  duration := fun a => (expectedDuration (occupation a) : ℝ)
 
 noncomputable def policyReal (model : policy_certificate.PolicyModel) (witness : policy_certificate.PolicyWitness)
     (a : Fin model.actions.val.length) : ℝ :=
@@ -102,8 +104,9 @@ theorem state_weight_real (h : LawDomain model witness moments law B)
     simp [hfrom, hs]
 
 theorem policy_probability (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (information : InformationPolicy model (alloc.vec.Vec.deref witness.action_probability)) :
-    World.PolicyCertificate.PolicyProbability (finiteControl h).source (policyReal model witness) := by
+    World.PolicyCertificate.PolicyProbability (finiteControl h probabilities occupation).source (policyReal model witness) := by
   refine ⟨?_, ?_⟩
   · intro a
     have hnonnegative := information.1 a.val
@@ -134,8 +137,10 @@ theorem policy_probability (h : LawDomain model witness moments law B)
       _ = 1 := hreal
 
 theorem transition_nonnegative (h : LawDomain model witness moments law B)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R) :
-    ∀ a state, 0 ≤ (finiteControl h).transition a state := by
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R) :
+    ∀ a state, 0 ≤ (finiteControl h probabilities occupation).transition a state := by
   intro a state
   have hnonnegative := (facts a).transition_nonnegative state.val
     (by simp [alloc.vec.Vec.deref, (facts a).wf.transition_length])
@@ -145,11 +150,13 @@ theorem transition_nonnegative (h : LawDomain model witness moments law B)
   exact_mod_cast hq
 
 theorem transition_probability (h : LawDomain model witness moments law B)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (a : Fin model.actions.val.length) :
-    (∀ state, 0 ≤ (finiteControl h).transition a state) ∧
-      (∑ state : Fin model.states.val.length, (finiteControl h).transition a state) = 1 := by
-  refine ⟨transition_nonnegative h facts a, ?_⟩
+    (∀ state, 0 ≤ (finiteControl h probabilities occupation).transition a state) ∧
+      (∑ state : Fin model.states.val.length, (finiteControl h probabilities occupation).transition a state) = 1 := by
+  refine ⟨transition_nonnegative h probabilities occupation facts a, ?_⟩
   have hsum : (∑ state : Fin model.states.val.length,
       absQ ((momentFor h a).next_state_probability.val.getD state.val .Zero)) = 1 := by
     calc
@@ -165,46 +172,56 @@ theorem transition_probability (h : LawDomain model witness moments law B)
   exact_mod_cast hsum
 
 theorem transition_from_outcomes (h : LawDomain model witness moments law B)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (a : Fin model.actions.val.length) (state : Fin model.states.val.length) :
-    (finiteControl h).transition a state =
-      (transitionPrefix (actionAt model a.val).outcomes (actionProbabilities model law.val a.val)
+    (finiteControl h probabilities occupation).transition a state =
+      (transitionPrefix (actionAt model a.val).outcomes (probabilities a)
         (actionAt model a.val).outcomes.val.length state.val : ℝ) := by
   change (absQ ((momentFor h a).next_state_probability.val.getD state.val .Zero) : ℝ) = _
   exact_mod_cast (facts a).transitions state.val state.isLt
 
 theorem duration_from_outcomes (h : LawDomain model witness moments law B)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (a : Fin model.actions.val.length) :
-    (finiteControl h).duration a = (expectedDuration model law.val a.val : ℝ) ∧
-      0 < (finiteControl h).duration a := by
+    (finiteControl h probabilities occupation).duration a = (expectedDuration (occupation a) : ℝ) ∧
+      0 < (finiteControl h probabilities occupation).duration a := by
   constructor
-  · change (absQ (momentFor h a).duration : ℝ) = _
-    exact_mod_cast (facts a).duration_eq
-  · change (0 : ℝ) < (absQ (momentFor h a).duration : ℝ)
+  · rfl
+  · change (0 : ℝ) < (expectedDuration (occupation a) : ℝ)
+    rw [← (facts a).duration_eq]
     exact_mod_cast (facts a).duration_positive
 
 theorem lower_action_bound (h : LawDomain model witness moments law B)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (a : Fin model.actions.val.length) :
     (lowerActionExcess h a : ℝ) ≤
-      World.PolicyCertificate.actionExcess (finiteControl h) (lowerBias h) (absQ witness.lower_rate : ℝ) a := by
+      World.PolicyCertificate.actionExcess (finiteControl h probabilities occupation) (lowerBias h) (absQ witness.lower_rate : ℝ) a := by
   unfold lowerActionExcess World.PolicyCertificate.bellmanExcess
   push_cast
   rw [real_dot _ _ _ (facts a).wf.transition_length]
   simp only [World.PolicyCertificate.actionExcess, finiteControl, lowerBias]
+  rw [← (facts a).duration_eq]
   linarith [(facts a).gain_lower]
 
 theorem upper_action_bound (h : LawDomain model witness moments law B)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (a : Fin model.actions.val.length) :
-    World.PolicyCertificate.actionExcess (finiteControl h) (upperBias model witness) (absQ witness.upper_rate : ℝ) a ≤
+    World.PolicyCertificate.actionExcess (finiteControl h probabilities occupation) (upperBias model witness) (absQ witness.upper_rate : ℝ) a ≤
       (actionUpperExcess (model.actions.val[a.val]'a.isLt) (momentFor h a)
         witness.upper_bias witness.upper_rate : ℝ) := by
   unfold actionUpperExcess World.PolicyCertificate.bellmanExcess
   push_cast
   rw [real_dot _ _ _ (facts a).wf.transition_length]
   simp only [World.PolicyCertificate.actionExcess, finiteControl, upperBias, sourceOf]
+  rw [← (facts a).duration_eq]
   linarith [(facts a).gain_upper]
 
 theorem lower_term_real (h : LawDomain model witness moments law B)
@@ -223,11 +240,13 @@ theorem lower_term_real (h : LawDomain model witness moments law B)
 
 /-- The candidate lower certificate holds in every state, including unvisited classes. -/
 theorem candidate_bellman_lower (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (certificate : LawCertificate h)
     (information : InformationPolicy model (alloc.vec.Vec.deref witness.action_probability))
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R) :
-    ∀ state, 0 ≤ World.PolicyCertificate.stateActionSum (finiteControl h).source (policyReal model witness)
-      (World.PolicyCertificate.actionExcess (finiteControl h) (lowerBias h) (absQ witness.lower_rate : ℝ)) state := by
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R) :
+    ∀ state, 0 ≤ World.PolicyCertificate.stateActionSum (finiteControl h probabilities occupation).source (policyReal model witness)
+      (World.PolicyCertificate.actionExcess (finiteControl h probabilities occupation) (lowerBias h) (absQ witness.lower_rate : ℝ)) state := by
   intro state
   have hchecked := (certificate.2 (indexOfFin h.states_index state) (by simp)).2.1
   rw [sumPrefix_all] at hchecked
@@ -240,103 +259,116 @@ theorem candidate_bellman_lower (h : LawDomain model witness moments law B)
   rw [lower_term_real h state a]
   by_cases hs : sourceOf h a = state
   · simp only [finiteControl, hs, ↓reduceIte]
-    exact mul_le_mul_of_nonneg_left (lower_action_bound h facts a) ((policy_probability h information).1 a)
+    exact mul_le_mul_of_nonneg_left (lower_action_bound h probabilities occupation facts a)
+      ((policy_probability h probabilities occupation information).1 a)
   · simp [finiteControl, hs]
 
 theorem competitor_bellman_upper (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (upper : UpperInequalities model witness moments)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R) :
-    ∀ a, World.PolicyCertificate.actionExcess (finiteControl h) (upperBias model witness) (absQ witness.upper_rate : ℝ) a ≤ 0 := by
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R) :
+    ∀ a, World.PolicyCertificate.actionExcess (finiteControl h probabilities occupation) (upperBias model witness) (absQ witness.upper_rate : ℝ) a ≤ 0 := by
   intro a
   have hup := upper a.val a.isLt (by rw [h.moments_length]; exact a.isLt)
   have hupReal : (actionUpperExcess (model.actions.val[a.val]'a.isLt) (momentFor h a)
       witness.upper_bias witness.upper_rate : ℝ) ≤ 0 := by exact_mod_cast hup
-  exact le_trans (upper_action_bound h facts a) hupReal
+  exact le_trans (upper_action_bound h probabilities occupation facts a) hupReal
 
 theorem finite_horizon_lower (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (certificate : LawCertificate h)
     (information : InformationPolicy model (alloc.vec.Vec.deref witness.action_probability))
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (mass : Nat → Fin model.states.val.length → ℝ) (n : Nat)
     (hinitial : ∀ s, 0 ≤ mass 0 s)
     (hflow : ∀ k, mass (k + 1) = World.PolicyCertificate.nextDistribution
-      (finiteControl h) (mass k) (policyReal model witness)) :
+      (finiteControl h probabilities occupation) (mass k) (policyReal model witness)) :
     (absQ witness.lower_rate : ℝ) *
         (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-          (finiteControl h) (mass k) (policyReal model witness) (finiteControl h).duration) +
+          (finiteControl h probabilities occupation) (mass k) (policyReal model witness) (finiteControl h probabilities occupation).duration) +
       World.PolicyCertificate.expectedBias (mass 0) (lowerBias h) -
       World.PolicyCertificate.expectedBias (mass n) (lowerBias h) ≤
       ∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-        (finiteControl h) (mass k) (policyReal model witness) (finiteControl h).reward := by
-  exact World.PolicyCertificate.finite_control_lower (finiteControl h) (policyReal model witness)
-    (lowerBias h) (absQ witness.lower_rate : ℝ) mass n (transition_nonnegative h facts)
-    (policy_probability h information) hinitial hflow (candidate_bellman_lower h certificate information facts)
+        (finiteControl h probabilities occupation) (mass k) (policyReal model witness) (finiteControl h probabilities occupation).reward := by
+  exact World.PolicyCertificate.finite_control_lower (finiteControl h probabilities occupation) (policyReal model witness)
+    (lowerBias h) (absQ witness.lower_rate : ℝ) mass n (transition_nonnegative h probabilities occupation facts)
+    (policy_probability h probabilities occupation information) hinitial hflow
+    (candidate_bellman_lower h probabilities occupation certificate information facts)
 
 theorem finite_horizon_upper (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (upper : UpperInequalities model witness moments)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (policy : Nat → Fin model.actions.val.length → ℝ)
     (mass : Nat → Fin model.states.val.length → ℝ) (n : Nat)
-    (hpolicy : ∀ k, World.PolicyCertificate.PolicyProbability (finiteControl h).source (policy k))
+    (hpolicy : ∀ k, World.PolicyCertificate.PolicyProbability (finiteControl h probabilities occupation).source (policy k))
     (hinitial : ∀ s, 0 ≤ mass 0 s)
     (hflow : ∀ k, mass (k + 1) = World.PolicyCertificate.nextDistribution
-      (finiteControl h) (mass k) (policy k)) :
+      (finiteControl h probabilities occupation) (mass k) (policy k)) :
     (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-      (finiteControl h) (mass k) (policy k) (finiteControl h).reward) ≤
+      (finiteControl h probabilities occupation) (mass k) (policy k) (finiteControl h probabilities occupation).reward) ≤
       (absQ witness.upper_rate : ℝ) *
         (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-          (finiteControl h) (mass k) (policy k) (finiteControl h).duration) +
+          (finiteControl h probabilities occupation) (mass k) (policy k) (finiteControl h probabilities occupation).duration) +
       World.PolicyCertificate.expectedBias (mass 0) (upperBias model witness) -
       World.PolicyCertificate.expectedBias (mass n) (upperBias model witness) := by
-  exact World.PolicyCertificate.finite_control_upper (finiteControl h) policy
+  exact World.PolicyCertificate.finite_control_upper (finiteControl h probabilities occupation) policy
     (upperBias model witness) (absQ witness.upper_rate : ℝ) mass n
-    (transition_nonnegative h facts) hpolicy hinitial hflow (competitor_bellman_upper h upper facts)
+    (transition_nonnegative h probabilities occupation facts) hpolicy hinitial hflow
+    (competitor_bellman_upper h probabilities occupation upper facts)
 
 /-- The finite-horizon gain/time lower bound includes its bias correction. -/
 theorem finite_horizon_rate_lower (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (certificate : LawCertificate h)
     (information : InformationPolicy model (alloc.vec.Vec.deref witness.action_probability))
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (mass : Nat → Fin model.states.val.length → ℝ) (n : Nat)
     (hinitial : ∀ s, 0 ≤ mass 0 s)
     (hflow : ∀ k, mass (k + 1) = World.PolicyCertificate.nextDistribution
-      (finiteControl h) (mass k) (policyReal model witness))
+      (finiteControl h probabilities occupation) (mass k) (policyReal model witness))
     (htime : 0 < ∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-      (finiteControl h) (mass k) (policyReal model witness) (finiteControl h).duration) :
+      (finiteControl h probabilities occupation) (mass k) (policyReal model witness) (finiteControl h probabilities occupation).duration) :
     (absQ witness.lower_rate : ℝ) +
       (World.PolicyCertificate.expectedBias (mass 0) (lowerBias h) -
         World.PolicyCertificate.expectedBias (mass n) (lowerBias h)) /
       (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-        (finiteControl h) (mass k) (policyReal model witness) (finiteControl h).duration) ≤
+        (finiteControl h probabilities occupation) (mass k) (policyReal model witness) (finiteControl h probabilities occupation).duration) ≤
       (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-        (finiteControl h) (mass k) (policyReal model witness) (finiteControl h).reward) /
+        (finiteControl h probabilities occupation) (mass k) (policyReal model witness) (finiteControl h probabilities occupation).reward) /
       (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-        (finiteControl h) (mass k) (policyReal model witness) (finiteControl h).duration) := by
+        (finiteControl h probabilities occupation) (mass k) (policyReal model witness) (finiteControl h probabilities occupation).duration) := by
   exact World.PolicyCertificate.time_normalized_lower _ _ _ _ _ htime
-    (finite_horizon_lower h certificate information facts mass n hinitial hflow)
+    (finite_horizon_lower h probabilities occupation certificate information facts mass n hinitial hflow)
 
 /-- A competing time-varying policy is bounded under the same persistent law, with its bias correction. -/
 theorem finite_horizon_rate_upper (h : LawDomain model witness moments law B)
+    (probabilities occupation : Fin model.actions.val.length → Slice num.Q)
     (upper : UpperInequalities model witness moments)
-    (facts : ∀ a : Fin model.actions.val.length, ActionMomentFacts model law.val a.val (momentFor h a) R)
+    (facts : ∀ a : Fin model.actions.val.length,
+      ActionMomentFacts model a.val (probabilities a) (occupation a) (momentFor h a) R)
     (policy : Nat → Fin model.actions.val.length → ℝ)
     (mass : Nat → Fin model.states.val.length → ℝ) (n : Nat)
-    (hpolicy : ∀ k, World.PolicyCertificate.PolicyProbability (finiteControl h).source (policy k))
+    (hpolicy : ∀ k, World.PolicyCertificate.PolicyProbability (finiteControl h probabilities occupation).source (policy k))
     (hinitial : ∀ s, 0 ≤ mass 0 s)
     (hflow : ∀ k, mass (k + 1) = World.PolicyCertificate.nextDistribution
-      (finiteControl h) (mass k) (policy k))
+      (finiteControl h probabilities occupation) (mass k) (policy k))
     (htime : 0 < ∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-      (finiteControl h) (mass k) (policy k) (finiteControl h).duration) :
+      (finiteControl h probabilities occupation) (mass k) (policy k) (finiteControl h probabilities occupation).duration) :
     (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-      (finiteControl h) (mass k) (policy k) (finiteControl h).reward) /
+      (finiteControl h probabilities occupation) (mass k) (policy k) (finiteControl h probabilities occupation).reward) /
       (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-        (finiteControl h) (mass k) (policy k) (finiteControl h).duration) ≤
+        (finiteControl h probabilities occupation) (mass k) (policy k) (finiteControl h probabilities occupation).duration) ≤
       (absQ witness.upper_rate : ℝ) +
       (World.PolicyCertificate.expectedBias (mass 0) (upperBias model witness) -
         World.PolicyCertificate.expectedBias (mass n) (upperBias model witness)) /
       (∑ k ∈ Finset.range n, World.PolicyCertificate.expectedAction
-        (finiteControl h) (mass k) (policy k) (finiteControl h).duration) := by
+        (finiteControl h probabilities occupation) (mass k) (policy k) (finiteControl h probabilities occupation).duration) := by
   exact World.PolicyCertificate.time_normalized_upper _ _ _ _ _ htime
-    (finite_horizon_upper h upper facts policy mass n hpolicy hinitial hflow)
+    (finite_horizon_upper h probabilities occupation upper facts policy mass n hpolicy hinitial hflow)
 
 end SemArb.Realization.PolicySemantics

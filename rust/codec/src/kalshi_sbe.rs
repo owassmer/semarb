@@ -693,9 +693,11 @@ pub fn decode_sbe(
                 order_id: format_uuid(&order_uuid),
                 client_order_id: client_order_id.to_owned(),
                 side,
+                context: vec![("native_side".to_owned(), match side { Side::Buy => "bid", Side::Sell => "ask" }.to_owned()),
+                    ("native_price_field".to_owned(), match outcome_side { 1 => "yes_price_dollars", 2 => "no_price_dollars", _ => unreachable!("validated outcome side") }.to_owned())],
                 limit,
-                qty: init_cnt,
-                filled: Some(fill_cnt),
+                size: view::OrderSize::for_listing(init_cnt, &(listing(ticker))),
+                filled: (Some(fill_cnt)).map(|amount| view::OrderSize::for_listing(amount, &(listing(ticker)))),
                 terminal,
                 status: status.to_owned(),
             }])

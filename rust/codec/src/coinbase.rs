@@ -3,16 +3,17 @@
 //! Exact tie-out realized from `rows/evidence/fixtures/coinbase/account/usd_order_settlement.json`:
 //! - USD v2 account transactions (`status == "completed"`) post `amount.amount`.
 //! - Advanced Trade `fills` with `size_in_quote == true` post `-commission` once per fill in the
-//!   product's quote asset (`keeperQuoteFeeOnce`) and convert quote `size` to base `size / price`.
+//!   product's quote asset (`keeperQuoteFeeOnce`). Their native quote denomination survives;
+//!   a rounded reported price is not used to invent a base quantity.
 //! - `accounts` attest `total_cash = available + hold`, `available`, and `hold` across all assets.
 //! - `ws/advanced` `l2_data` emits atomic `Event::BookUpdates` batches with `LevelOp::SetLevel`
 //!   (`0` removes level); `ticker` updates orthogonal `BookExtent::Top` quotes without touching L2.
 
 use exact::name::{Agreement, Quantity, Scoped, Source};
-use exact::num::{Sign, Q};
+use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind};
+use view::{AccountFact, Event, LevelOp, LevelUpdate, LifecycleKind, PostingInputs, QuotedCashTerms, QuotedTrade, WalletTradePosting};
 
 use crate::num::{asset, parse_q_value, parse_rfc3339, usd_asset};
 use crate::DecodeError;
@@ -58,12 +59,13 @@ pub fn decode(
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match channel {
+        "issuer/gmail" => crate::issuer::coinbase_receipt(account, &val, payload),
         "rest/accounts" => decode_accounts(channel, account, &val),
         "rest/products" | "rest/product" => decode_products(channel, &val),
         "rest/fills" => decode_fills(channel, account, &val),
         "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
         "rest/transactions" => decode_transactions(channel, account, &val),
-        "rest/transaction_summary" => decode_transaction_summary(channel, account, &val),
+        "rest/transaction_summary" => decode_transaction_summary(channel, account, &val, payload),
         "rest/fcm_balance" | "rest/balance_summary" => decode_fcm_balance(channel, account, &val),
         "rest/cfm_positions" => decode_cfm_positions(channel, account, &val),
         "rest/cfm_margin_window" => decode_cfm_margin_window(channel, account, &val),
@@ -291,26 +293,6 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             .get("size_in_quote")
             .and_then(Value::as_bool)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing size_in_quote"))?;
-        let base_qty = if size_in_quote {
-            match &price {
-                Q::Of {
-                    sign: Sign::Pos,
-                    size: px_pos,
-                } => raw_size.over(Sign::Pos, px_pos),
-                Q::Zero
-                | Q::Of {
-                    sign: Sign::Neg, ..
-                } => {
-                    return Err(DecodeError::new(
-                        ORIGIN,
-                        channel,
-                        "size_in_quote fill requires positive price",
-                    ))
-                }
-            }
-        } else {
-            raw_size
-        };
         let fee = match f.get("commission") {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "commission", v)?,
             _ => return Err(DecodeError::new(ORIGIN, channel, "fill missing commission")),
@@ -322,16 +304,37 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
 
         // `keeperQuoteFeeOnce`: Coinbase v2 transactions omit quote-sized fill commissions, so
         // post `-commission` strictly when `size_in_quote == true` in the product's quote asset.
-        if size_in_quote && !fee.is_zero() {
+        if size_in_quote {
+            let at = effective_at.clone().ok_or_else(||
+                DecodeError::new(ORIGIN, channel, "quote execution missing trade_time"))?;
+            let occurrence_id = crate::accounting::identity(&["quote-execution", ORIGIN, account, trade_id]);
+            let posting_id = format!("cb_fee:{trade_id}");
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(), account: account.to_owned(), asset: quote_asset.clone(),
+                fact: AccountFact::QuoteExecution { execution: Box::new(view::QuoteExecution {
+                    occurrence_id, record_id: trade_id.to_owned(), order_id: order_id.to_owned(),
+                    listing: listing(product_id), side, price: price.clone(), quote_size: raw_size.clone(),
+                    effective_at: at,
+                }) },
+            });
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(), account: account.to_owned(), asset: quote_asset.clone(),
+                fact: AccountFact::OrderCashLeg { leg: Box::new(view::OrderCashLeg {
+                    occurrence_id, record_id: trade_id.to_owned(), posting_id: posting_id.clone(),
+                    order_id: order_id.to_owned(), listing: listing(product_id),
+                    kind: view::OrderCashLegKind::Commission,
+                }) },
+            });
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
                 asset: quote_asset.clone(),
-                posting_id: format!("cb_fee:{trade_id}"),
+                posting_id,
                 amount: fee.neg(),
                 kind: "commission".to_owned(),
                 effective_at,
             });
+            continue;
         }
         events.push(Event::Fill {
             origin: ORIGIN.to_owned(),
@@ -342,7 +345,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             trade_id: trade_id.to_owned(),
             side,
             price,
-            qty: base_qty,
+            qty: raw_size,
             fee,
         });
     }
@@ -365,8 +368,57 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
         if let Some(ev) = parse_order_object(channel, account, o)? {
             events.push(ev);
         }
+        retain_quote_order(channel, account, o, &mut events)?;
     }
     Ok(events)
+}
+
+fn retain_quote_order(channel: &str, account: &str, order: &Value, events: &mut Vec<Event>)
+    -> Result<(), DecodeError>
+{
+    if order.get("side").and_then(Value::as_str) != Some("BUY")
+        || order.get("product_type").and_then(Value::as_str) != Some("SPOT")
+        || order.get("status").and_then(Value::as_str) != Some("FILLED")
+        || order.get("settled").and_then(Value::as_bool) != Some(true)
+        || order.get("size_in_quote").and_then(Value::as_bool) != Some(true)
+        || order.get("size_inclusive_of_fees").and_then(Value::as_bool) != Some(true)
+        || order.get("pending_cancel").and_then(Value::as_bool) != Some(false)
+        || order.get("current_pending_replace").is_some_and(|value| !value.is_null()) {
+        return Ok(());
+    }
+    let Some(configuration) = order.get("order_configuration").and_then(Value::as_object)
+        .filter(|configuration| configuration.len() == 1)
+        .and_then(|configuration| configuration.get("market_market_ioc")) else { return Ok(()); };
+    let Some(quote_size) = configuration.get("quote_size") else { return Ok(()); };
+    let text = |name: &str| -> Result<&str, DecodeError> {
+        order.get(name).and_then(Value::as_str).filter(|text| !text.is_empty())
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("completed quote order missing {name}")))
+    };
+    let number = |name: &str| -> Result<Q, DecodeError> {
+        parse_q_value(ORIGIN, channel, name, order.get(name).ok_or_else(||
+            DecodeError::new(ORIGIN, channel, format!("completed quote order missing {name}")))?)
+    };
+    let order_id = text("order_id")?;
+    let product_id = text("product_id")?;
+    let Some((base, quote)) = product_id.rsplit_once('-').filter(|(base, quote)| !base.is_empty() && !quote.is_empty())
+        else { return Err(DecodeError::new(ORIGIN, channel, "spot order lacks native asset pair")); };
+    let effective_at = parse_rfc3339(ORIGIN, text("last_fill_time")?)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "completed quote order invalid last_fill_time"))?;
+    let fill_count = text("number_of_fills")?.parse::<usize>().map_err(|error|
+        DecodeError::new(ORIGIN, channel, format!("completed quote order fill count: {error}")))?;
+    events.push(Event::AccountEvidence {
+        origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(quote),
+        fact: AccountFact::QuoteOrderCommitment { commitment: Box::new(view::QuoteOrderCommitment {
+            occurrence_id: crate::accounting::identity(&["quote-order", ORIGIN, account, order_id]),
+            record_id: order_id.to_owned(), order_id: order_id.to_owned(), listing: listing(product_id),
+            base_asset: asset(base), quote_asset: asset(quote),
+            quote_size: parse_q_value(ORIGIN, channel, "quote_size", quote_size)?,
+            filled_base: number("filled_size")?, filled_quote: number("filled_value")?,
+            total_fees: number("total_fees")?, total_after_fees: number("total_value_after_fees")?,
+            fill_count, completed: true, effective_at,
+        }) },
+    });
+    Ok(())
 }
 
 fn parse_order_object(
@@ -404,7 +456,7 @@ fn parse_order_object(
     };
     let terminal = matches!(
         status.as_str(),
-        "FILLED" | "CANCELLED" | "EXPIRED" | "FAILED" | "CANCEL_QUEUED"
+        "FILLED" | "CANCELLED" | "EXPIRED" | "FAILED"
     );
     let client_order_id = match o.get("client_order_id").and_then(Value::as_str) {
         Some(s) => s.to_owned(),
@@ -420,6 +472,7 @@ fn parse_order_object(
     };
     let mut limit = Q::zero();
     let mut qty = Q::zero();
+    let mut quote_sized = false;
     if let Some(lp) = o
         .get("limit_price")
         .or_else(|| o.get("avg_price"))
@@ -429,6 +482,9 @@ fn parse_order_object(
         limit = parse_q_value(ORIGIN, channel, "limit_price", lp)?;
     }
     if let Some(cfg) = o.get("order_configuration").and_then(Value::as_object) {
+        if cfg.len() != 1 {
+            return Err(DecodeError::new(ORIGIN, channel, "order has ambiguous native configuration"));
+        }
         for inner in cfg.values() {
             if let Some(v) = inner
                 .get("limit_price")
@@ -436,11 +492,20 @@ fn parse_order_object(
             {
                 limit = parse_q_value(ORIGIN, channel, "order_configuration.limit_price", v)?;
             }
-            if let Some(v) = inner
-                .get("base_size")
-                .or_else(|| inner.get("quote_size"))
-                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
-            {
+            let present = |value: &&Value| !value.is_null() && !matches!(value, Value::String(s) if s.is_empty());
+            let base = inner.get("base_size").filter(present);
+            let quote = inner.get("quote_size").filter(present);
+            let native_size = match (base, quote, o.get("size_in_quote").and_then(Value::as_bool)) {
+                (Some(base), _, Some(false)) | (Some(base), None, None) => Some(base),
+                (_, Some(quote), Some(true)) | (None, Some(quote), None) => {
+                    quote_sized = true;
+                    Some(quote)
+                }
+                (None, None, _) => None,
+                (Some(_), Some(_), None) | (None, Some(_), Some(false)) | (Some(_), None, Some(true)) =>
+                    return Err(DecodeError::new(ORIGIN, channel, "order size fields disagree with their native denomination")),
+            };
+            if let Some(v) = native_size {
                 qty = parse_q_value(ORIGIN, channel, "order_configuration.size", v)?;
             }
         }
@@ -459,6 +524,16 @@ fn parse_order_object(
             qty = f.clone();
         }
     }
+    let base_size = |amount| {
+        if o.get("product_type").and_then(Value::as_str) == Some("SPOT") {
+            let (base, _) = product_id.rsplit_once('-').expect("native product quote currency checked");
+            view::OrderSize::in_asset(amount, asset(base))
+        } else {
+            view::OrderSize::for_listing(amount, &listing(product_id))
+        }
+    };
+    let size = if quote_sized { view::OrderSize::in_asset(qty, asset(&quote_code)) }
+        else { base_size(qty) };
     Ok(Some(Event::OrderState {
         origin: ORIGIN.to_owned(),
         account: account.to_owned(),
@@ -467,9 +542,10 @@ fn parse_order_object(
         order_id: order_id.to_owned(),
         client_order_id,
         side,
+        context: Vec::new(),
         limit,
-        qty,
-        filled,
+        size,
+        filled: filled.map(base_size),
         terminal,
         status,
     }))
@@ -594,6 +670,7 @@ fn decode_transaction_summary(
     channel: &str,
     account: &str,
     val: &Value,
+    payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
     let Some(tier) = val.get("fee_tier") else {
         return Err(DecodeError::new(
@@ -615,10 +692,25 @@ fn decode_transaction_summary(
             });
         }
     }
-    Ok(vec![Event::AgreementTerms {
+    if params.is_empty() {
+        return Err(DecodeError::new(ORIGIN, channel, "fee tier contains no native rates"));
+    }
+    let document = crate::accounting::native_document(ORIGIN, channel, account, payload);
+    let observation = view::AgreementTermsObservation { params, source: document.version().clone() };
+    Ok(vec![document.into_event(), Event::AgreementTermsObservation {
         agreement: Agreement::of(Scoped::of(b"coinbase account", account.as_bytes())),
-        params,
+        observation: Box::new(observation),
     }])
+}
+
+fn transaction_wallet(channel: &str, tx: &Value, id: &str) -> Result<Option<Agreement>, DecodeError> {
+    let Some(path) = tx.get("resource_path").and_then(Value::as_str) else { return Ok(None); };
+    let fields: Vec<_> = path.split('/').collect();
+    if fields.len() != 6 || !fields[0].is_empty() || fields[1] != "v2" || fields[2] != "accounts"
+        || fields[3].is_empty() || fields[4] != "transactions" || fields[5] != id {
+        return Err(DecodeError::new(ORIGIN, channel, "native transaction resource path disagrees with its identity"));
+    }
+    Ok(Some(Agreement::of(Scoped::of(b"coinbase wallet", fields[3].as_bytes()))))
 }
 
 fn decode_transactions(
@@ -661,17 +753,143 @@ fn decode_transactions(
             .get("created_at")
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("coinbase", t));
+        let posting_id = format!("cb_tx:{id}");
+        if matches!(kind.as_str(), "staking_transfer" | "unstaking_transfer" | "wrap_asset" | "unwrap_asset") {
+            let wallet = transaction_wallet(channel, tx, id)?.ok_or_else(||
+                DecodeError::new(ORIGIN, channel, "native custody movement lacks its wallet identity"))?;
+            let effective = effective_at.clone().ok_or_else(||
+                DecodeError::new(ORIGIN, channel, "native custody movement lacks its effective time"))?;
+            let (relation, from, to) = match kind.as_str() {
+                "staking_transfer" => (view::CustodyMovementKind::Transfer, "primary account", "staked account"),
+                "unstaking_transfer" => (view::CustodyMovementKind::Transfer, "staked account", "primary account"),
+                "wrap_asset" => (view::CustodyMovementKind::Conversion, "staked asset", "wrapped asset"),
+                "unwrap_asset" => (view::CustodyMovementKind::Conversion, "wrapped asset", "staked asset"),
+                _ => unreachable!("explicit custody transaction grammar"),
+            };
+            events.push(Event::AccountEvidence { origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(cur),
+                fact: AccountFact::CustodyMovement { movement: Box::new(view::CustodyMovement {
+                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "custody", id]),
+                    record_id: id.to_owned(), posting_id: posting_id.clone(), wallet, kind: relation, native_type: kind.clone(),
+                    from: Agreement::of(Scoped::of(b"coinbase custody arrangement", from.as_bytes())),
+                    to: Agreement::of(Scoped::of(b"coinbase custody arrangement", to.as_bytes())),
+                    assessed_quantity: amt.clone(), effective_at: effective,
+                }) },
+            });
+        }
+        if kind == "advanced_trade_fill" {
+            if let Some(fill) = tx.get("advanced_trade_fill").filter(|fill|
+                fill.get("order_side").and_then(Value::as_str) == Some("buy")) {
+                let order_id = fill.get("order_id").and_then(Value::as_str).filter(|id| !id.is_empty());
+                let product = fill.get("product_id").and_then(Value::as_str);
+                if let (Some(order_id), Some(product)) = (order_id, product) {
+                    let pair = product.rsplit_once('-');
+                    let leg = match pair {
+                        Some((_, quote)) if cur == quote => Some(view::OrderCashLegKind::Principal),
+                        Some((base, _)) if cur == base => Some(view::OrderCashLegKind::AcquiredAsset),
+                        Some(_) | None => None,
+                    };
+                    if let Some(kind) = leg {
+                        events.push(Event::AccountEvidence {
+                            origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(cur),
+                            fact: AccountFact::OrderCashLeg { leg: Box::new(view::OrderCashLeg {
+                                occurrence_id: crate::accounting::identity(&["order-wallet", ORIGIN, account, id]),
+                                record_id: id.to_owned(), posting_id: posting_id.clone(),
+                                order_id: order_id.to_owned(), listing: listing(product), kind,
+                            }) },
+                        });
+                    }
+                }
+            }
+        }
+        if matches!(kind.as_str(), "buy" | "sell" | "trade") {
+            if let (Some(operation), Some(at)) = (tx.get(kind.as_str()).filter(|v| v.is_object()), effective_at.clone()) {
+                let wallet = transaction_wallet(channel, tx, id)?;
+                retain_retail_trade(channel, account, id, &posting_id, &kind, cur, &amt, at, wallet, operation, &mut events)?;
+            }
+        }
+        if matches!(kind.as_str(), "fiat_deposit" | "fiat_withdrawal" | "send" | "receive") {
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(cur),
+                fact: AccountFact::PostingInputs { posting: PostingInputs {
+                    occurrence_id: crate::accounting::identity(&["external-transfer", ORIGIN, account, id]),
+                    record_id: id.to_owned(), posting_id: posting_id.clone(), kind: "external_transfer".to_owned(),
+                    listing: Agreement::of(Scoped::of(b"coinbase transfer", id.as_bytes())),
+                    inputs: vec![("transferred_quantity".to_owned(), amt.clone())],
+                    effective_at: effective_at.clone(), order_id: None,
+                } },
+            });
+        }
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: asset(cur),
-            posting_id: format!("cb_tx:{id}"),
+            posting_id,
             amount: amt,
             kind,
             effective_at,
         });
     }
     Ok(events)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retain_retail_trade(channel: &str, account: &str, record_id: &str, posting_id: &str,
+    kind: &str, currency: &str, quantity: &Q, at: exact::instant::UtcInstant,
+    wallet: Option<Agreement>, operation: &Value, events: &mut Vec<Event>) -> Result<(), DecodeError>
+{
+    let Some(operation_id) = operation.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+        else { return Ok(()); };
+    if kind == "trade" {
+        let occurrence_id = crate::accounting::identity(&["retail-operation", ORIGIN, account, operation_id, record_id]);
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(currency),
+            fact: AccountFact::WalletTradePosting { posting: Box::new(WalletTradePosting {
+                operation_id: operation_id.to_owned(), wallet, occurrence_id, record_id: record_id.to_owned(),
+                posting_id: posting_id.to_owned(), side: None, cash: None,
+                assessed_quantity: Some(quantity.clone()), effective_at: at,
+            }) },
+        });
+        return Ok(());
+    }
+    let Some(quote) = operation.get("subtotal").and_then(|v| v.get("currency")).and_then(Value::as_str)
+        else { return Ok(()); };
+    let money = |name: &str| -> Result<Option<Q>, DecodeError> {
+        let Some(value) = operation.get(name).filter(|value| value.is_object()) else { return Ok(None); };
+        if value.get("currency").and_then(Value::as_str) != Some(quote) {
+            return Err(DecodeError::new(ORIGIN, channel, "retail operation has inconsistent quote currencies"));
+        }
+        value.get("amount").map(|value| parse_q_value(ORIGIN, channel, name, value)).transpose()
+    };
+    let Some(total) = money("total")? else { return Ok(()); };
+    let breakdown = match (money("subtotal")?, money("fee")?) {
+        (Some(subtotal), Some(fee)) => Some(view::QuotedCashBreakdown { subtotal, fee }),
+        // The original completed operation may disclose an inclusive total without a fee
+        // component. That total remains a contract; omission is not a stated zero fee.
+        (Some(_) | None, None) | (None, Some(_)) => None,
+    };
+    let side = if kind == "buy" { Side::Buy } else { Side::Sell };
+    let cash = QuotedCashTerms { asset: asset(quote), total, breakdown };
+    let occurrence_id = crate::accounting::identity(&["retail-operation", ORIGIN, account, operation_id, record_id]);
+    if currency != quote {
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(currency),
+            fact: AccountFact::QuotedTrade { trade: Box::new(QuotedTrade {
+                operation_id: operation_id.to_owned(), occurrence_id, record_id: record_id.to_owned(),
+                side, base_asset: asset(currency), quantity: match side {
+                    Side::Buy => quantity.clone(), Side::Sell => quantity.neg(),
+                }, cash: cash.clone(), effective_at: at.clone(),
+            }) },
+        });
+    }
+    events.push(Event::AccountEvidence {
+        origin: ORIGIN.to_owned(), account: account.to_owned(), asset: asset(currency),
+        fact: AccountFact::WalletTradePosting { posting: Box::new(WalletTradePosting {
+            operation_id: operation_id.to_owned(), wallet, occurrence_id, record_id: record_id.to_owned(),
+            posting_id: posting_id.to_owned(), side: Some(side), cash: Some(cash),
+            assessed_quantity: None, effective_at: at,
+        }) },
+    });
+    Ok(())
 }
 
 fn decode_ws_market(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Event>, DecodeError> {

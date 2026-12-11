@@ -115,7 +115,7 @@ theorem policy_zeros_spec (length : Std.Usize) (hindex : length.val < Usize.max)
   · exact ⟨by simp, vectorResult_empty _ _⟩
 
 def lawAt (model : policy_certificate.PolicyModel) (i : Nat) : policy_certificate.PolicyLaw :=
-  model.laws.val.getD i { law_id := 0#u64, probabilities := alloc.vec.Vec.new _ }
+  model.laws.val.getD i { law_id := 0#u64, domain := { constraints := { rows := 0#usize, columns := 0#usize, coefficients := alloc.vec.Vec.new _ }, rhs := alloc.vec.Vec.new _, probability := { rows := 0#usize, columns := 0#usize, coefficients := alloc.vec.Vec.new _ }, occupation := { rows := 0#usize, columns := 0#usize, coefficients := alloc.vec.Vec.new _ } } }
 
 /-- Law identity remains fixed across the whole action table; repeated IDs are detected exactly. -/
 theorem law_is_duplicate_spec (model : policy_certificate.PolicyModel) (law : Std.Usize)

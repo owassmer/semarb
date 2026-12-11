@@ -381,11 +381,7 @@ pub fn propose_credal_transport(
         transported_downside_ceil,
         conditioning: req.conditioning,
     };
-    cert.verify(
-        &req.min_expected,
-        &req.loss_budget,
-        &req.hard_solvency_cap,
-    )?;
+    cert.verify(&req.min_expected, &req.loss_budget, &req.hard_solvency_cap)?;
     Ok(cert)
 }
 
@@ -528,13 +524,9 @@ impl FundedTicketLedger {
         let anchors_raw: Vec<Vec<Q>> = null_anchors.iter().map(|a| a.probs().to_vec()).collect();
         let one_minus_a = Q::one().sub(floor_alpha);
         let floored_e = one_minus_a
-            .mul(
-                evalues
-                    .get(realized_world)
-                    .ok_or(ProposerError::Rejected(
-                        exact::certificate::RejectReason::InvalidIndex,
-                    ))?,
-            )
+            .mul(evalues.get(realized_world).ok_or(ProposerError::Rejected(
+                exact::certificate::RejectReason::InvalidIndex,
+            ))?)
             .add(floor_alpha);
         let next_w = if committed.is_positive() {
             let claimed = committed.mul(&floored_e);

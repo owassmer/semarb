@@ -16,9 +16,10 @@ use view::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, Event,
     FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind, GoverningRootSpec,
     OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec,
-    PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming, RestEndpointSpec,
-    RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole,
-    TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming, RequestParentSpec,
+    RestAcquisition, RestEndpointSpec, RestHostKind, TermRevisionHistorySpec, SharedBookMirrorRule, SymbolExtractSpec,
+    TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode,
+    WsStreamSpec, WsSubscribeGrammar,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339};
@@ -192,16 +193,15 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     )
                 })?;
             let inputs = parse_str_array(origin, "inputs", obj.get("inputs"))?;
-            if inputs.is_empty()
-                || inputs
-                    .iter()
-                    .enumerate()
-                    .any(|(i, name)| name.is_empty() || inputs[..i].contains(name))
+            if inputs
+                .iter()
+                .enumerate()
+                .any(|(i, name)| name.is_empty() || inputs[..i].contains(name))
             {
                 return Err(DecodeError::new(
                     origin,
                     "venue/terms",
-                    "posting formula inputs must be nonempty and unique",
+                    "posting formula input names must be nonempty and unique",
                 ));
             }
             let expression = parse_posting_expression(
@@ -753,20 +753,56 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 })?;
                 required_streams.push(s.to_owned());
             }
+            let partitions = |name: &str| -> Result<Vec<String>, DecodeError> {
+                let Some(value) = obj.get(name) else { return Ok(Vec::new()); };
+                let entries = value.as_array().ok_or_else(|| DecodeError::new(origin, "venue/terms", "history partition roles must be arrays"))?;
+                let mut names = Vec::new();
+                for entry in entries {
+                    let name = entry.as_str().filter(|name| !name.is_empty())
+                        .ok_or_else(|| DecodeError::new(origin, "venue/terms", "history partition role must name a stream"))?;
+                    if !required_streams.iter().any(|required| required == name)
+                        || names.iter().any(|known| known == name) {
+                        return Err(DecodeError::new(origin, "venue/terms", "history partition role is duplicate or outside the complete union"));
+                    }
+                    names.push(name.to_owned());
+                }
+                Ok(names)
+            };
+            let settled_position_streams = partitions("settled_position_streams")?;
+            let execution_history_streams = partitions("execution_history_streams")?;
+            let settlement_history_streams = partitions("settlement_history_streams")?;
+            let order_inventory = match (obj.get("order_inventory_stream"), obj.get("order_inventory_path")) {
+                (None | Some(Value::Null), None | Some(Value::Null)) => None,
+                (Some(Value::String(channel)), Some(Value::String(path)))
+                    if !channel.is_empty() && path.as_bytes().first() == Some(&b'/')
+                        && !path.as_bytes().contains(&b'#') => Some((channel.clone(), path.clone())),
+                _ => return Err(DecodeError::new(origin, "venue/terms",
+                    "order inventory requires its named stream and exact absolute endpoint scope")),
+            };
             Ok(VenueTermRule::CashHistoryStreams(CashHistorySpec {
                 supports_genesis_from_api,
                 required_streams,
+                settled_position_streams,
+                execution_history_streams,
+                settlement_history_streams,
+                order_inventory_stream: order_inventory.as_ref().map(|(channel, _)| channel.clone()),
+                order_inventory_path: order_inventory.map(|(_, path)| path),
                 unfiltered_paths: match obj.get("unfiltered_paths") {
                     None => std::collections::BTreeMap::new(),
                     Some(value) => value.as_object().ok_or_else(|| DecodeError::new(origin, "venue/terms", "unfiltered_paths must be an object"))?
-                        .iter().map(|(channel, path)| path.as_str().filter(|path| path.as_bytes().first() == Some(&b'/') && path.split_once('?').is_none())
+                        .iter().map(|(channel, path)| path.as_str().filter(|path| path.as_bytes().first() == Some(&b'/') && !path.as_bytes().contains(&b'#'))
                             .map(|path| (channel.clone(), path.to_owned()))
-                            .ok_or_else(|| DecodeError::new(origin, "venue/terms", "unfiltered history path must be an absolute path without query filters")))
+                            .ok_or_else(|| DecodeError::new(origin, "venue/terms", "history scope must be an absolute endpoint path without a fragment")))
                         .collect::<Result<_, _>>()?,
                 },
                 position_inventory_stream: match obj.get("position_inventory_stream") {
                     None | Some(Value::Null) => None,
                     Some(value) => Some(value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| DecodeError::new(origin, "venue/terms", "position inventory stream must be named"))?.to_owned()),
+                },
+                position_inventory_path: match obj.get("position_inventory_path") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_str().filter(|path| path.as_bytes().first() == Some(&b'/') && !path.as_bytes().contains(&b'#'))
+                        .ok_or_else(|| DecodeError::new(origin, "venue/terms", "position inventory path must be an absolute endpoint path"))?.to_owned()),
                 },
             }))
         }
@@ -1118,6 +1154,77 @@ fn parse_feed_manifest(
                     ))
                 }
             };
+            let acquisition = match ep.get("acquisition").and_then(Value::as_str) {
+                None | Some("automatic") => RestAcquisition::Automatic,
+                Some("reference") => RestAcquisition::Reference,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "unsupported REST acquisition trigger",
+                    ))
+                }
+            };
+            let request_parent = match ep.get("request_parent") {
+                None | Some(Value::Null) => None,
+                Some(spec) => {
+                    let field = |name| {
+                        spec.get(name)
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                DecodeError::new(
+                                    origin,
+                                    "venue/terms",
+                                    "request parent missing named field",
+                                )
+                            })
+                    };
+                    let items_path = parse_str_array(origin, "items_path", spec.get("items_path"))?;
+                    if items_path.is_empty() {
+                        return Err(DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "request parent missing response array path",
+                        ));
+                    }
+                    Some(RequestParentSpec {
+                        parameter: field("parameter")?,
+                        items_path,
+                        child_field: field("child_field")?,
+                        child_registry: field("child_registry")?,
+                        parent_registry: field("parent_registry")?,
+                        parent_parameter: field("parent_parameter")?,
+                    })
+                }
+            };
+            let term_revision_history = match ep.get("term_revision_history") {
+                None | Some(Value::Null) => None,
+                Some(spec) => {
+                    let registry = spec.get("agreement_registry").and_then(Value::as_str)
+                        .filter(|value| !value.is_empty()).ok_or_else(|| DecodeError::new(
+                            origin, "venue/terms", "revision history missing agreement registry"))?;
+                    let parameter_registry = spec.get("parameter_registry").and_then(Value::as_str)
+                        .filter(|value| !value.is_empty()).ok_or_else(|| DecodeError::new(
+                            origin, "venue/terms", "revision history missing parameter registry"))?;
+                    let parameters = parse_str_array(origin, "parameters", spec.get("parameters"))?;
+                    let query = spec.get("required_query").and_then(Value::as_object)
+                        .ok_or_else(|| DecodeError::new(origin, "venue/terms", "revision history missing exact query"))?;
+                    let required_query = query.iter().map(|(name, value)| {
+                        let value = value.as_str().filter(|value| !value.is_empty()).ok_or_else(||
+                            DecodeError::new(origin, "venue/terms", "revision history query value must be text"))?;
+                        if name.is_empty() { return Err(DecodeError::new(origin, "venue/terms", "empty query name")); }
+                        Ok((name.clone(), value.to_owned()))
+                    }).collect::<Result<Vec<_>, DecodeError>>()?;
+                    let unique: std::collections::BTreeSet<_> = parameters.iter().collect();
+                    if parameters.is_empty() || unique.len() != parameters.len()
+                        || !matches!(pagination, PaginationSpec::Single) {
+                        return Err(DecodeError::new(origin, "venue/terms", "invalid complete revision inventory grammar"));
+                    }
+                    Some(TermRevisionHistorySpec { agreement_registry: registry.to_owned(), parameter_registry: parameter_registry.to_owned(), parameters, required_query })
+                }
+            };
             let every_n_cycles = match ep.get("every_n_cycles").and_then(Value::as_u64) {
                 Some(n) if n > 0 => u32::try_from(n).map_err(|_| {
                     DecodeError::new(origin, "venue/terms", "every_n_cycles overflow")
@@ -1346,6 +1453,9 @@ fn parse_feed_manifest(
                 auth_only,
                 priority,
                 pagination,
+                acquisition,
+                request_parent,
+                term_revision_history,
                 every_n_cycles,
                 phase_offset,
                 accept_statuses,

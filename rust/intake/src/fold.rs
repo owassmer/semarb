@@ -188,7 +188,26 @@ impl Fold {
         for ev in &evs {
             self.view.apply(0, zero_stamp, ev);
         }
+        self.prepare_source_texts()?;
         Ok(n)
+    }
+
+    /// Cold source preparation for startup, archival reconstruction, or a source-acquisition
+    /// worker. Ordinary record ingestion and financial admission never parse PDF documents.
+    pub fn prepare_source_texts(&mut self) -> Result<usize, DecodeError> {
+        let prepared = self.view.prepare_source_texts().map_err(|error|
+            DecodeError::new("source-text", "prepare", error.to_string()))?;
+        if prepared == 0 { return Ok(0); }
+        let Some(cut) = self.view.cut_u64().checked_sub(1) else { return Ok(prepared); };
+        let Some(stamp) = self.view.last_stamp() else { return Ok(prepared); };
+        for event in codec::accounting::compile_pending(&self.view) { self.view.apply(cut, stamp, &event); }
+        // Source preparation can establish a previously unread governing cash law. Revisit
+        // its native coverage dependencies at the original observation cuts, then bind any
+        // completed operation whose membership requires that coverage.
+        for event in self.history.retained_inventories(&self.view) { self.view.apply(cut, stamp, &event); }
+        for event in self.history.coverage(&self.view) { self.view.apply(cut, stamp, &event); }
+        for event in codec::accounting::compile_pending(&self.view) { self.view.apply(cut, stamp, &event); }
+        Ok(prepared)
     }
 
     /// Load every `*.json` venue term file in `dir` directly into `self.view`.
@@ -204,6 +223,7 @@ impl Fold {
         for ev in &evs {
             self.view.apply(0, zero_stamp, ev);
         }
+        self.prepare_source_texts()?;
         Ok(n)
     }
 
@@ -217,6 +237,48 @@ impl Fold {
 
     /// Fold one tape envelope into `self.view` and `self.count`, returning all emitted events.
     pub fn take(&mut self, env: &Envelope) -> FoldOutcome {
+        let stamp = Stamp { wall_ns: env.stamp.wall_ns, monotonic_ns: env.stamp.monotonic_ns };
+        match crate::archive::decode(env, &self.view) {
+            Ok(None) => self.take_native(env),
+            Ok(Some(imported)) => {
+                self.view.advance(env.seq.0, stamp);
+                let manifest_source = imported.manifest.version().clone();
+                let mut events = vec![imported.manifest.into_event()];
+                self.view.apply(env.seq.0, stamp, &events[0]);
+                for event in imported.context {
+                    self.view.apply(env.seq.0, stamp, &event);
+                    events.push(event);
+                }
+                let request_error = match imported.request.as_ref() {
+                    Some(request) => match self.history.request(request, &self.view, Some(&manifest_source)) {
+                        Ok(recorded) => {
+                            for event in recorded {
+                                self.view.apply(env.seq.0, stamp, &event);
+                                events.push(event);
+                            }
+                            None
+                        }
+                        Err(error) => Some(error),
+                    },
+                    None => None,
+                };
+                let mut outcome = self.take_native(&imported.native);
+                events.append(&mut outcome.events);
+                outcome.events = events;
+                outcome.stamp = stamp;
+                if request_error.is_some() { outcome.decode_error = request_error; }
+                outcome
+            }
+            Err(error) => {
+                self.count.records += 1;
+                self.count.channels.entry(("capture".to_owned(), "archive/entry".to_owned())).or_default().errors += 1;
+                self.view.advance(env.seq.0, stamp);
+                FoldOutcome { cut: env.seq.0, stamp, events: Vec::new(), decode_error: Some(error) }
+            }
+        }
+    }
+
+    fn take_native(&mut self, env: &Envelope) -> FoldOutcome {
         let cut = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
@@ -225,7 +287,7 @@ impl Fold {
         self.count.records += 1;
         let mut events = Vec::new();
         let mut decode_error = None;
-        match self.history.request(env, &self.view) {
+        match self.history.request(env, &self.view, None) {
             Ok(recorded) => {
                 for event in recorded {
                     self.view.apply(cut, stamp, &event);
@@ -296,6 +358,9 @@ impl Fold {
                                                     }
                                                     Event::ListingDeclared { .. }
                                                     | Event::AgreementTerms { .. }
+                                                    | Event::AgreementTermsRevision { .. }
+                | Event::AgreementTermsObservation { .. }
+                | Event::AgreementTermsHistory(_)
                                                     | Event::VenueTermDeclared(_)
                                                     | Event::BookSnapshot { .. }
                                                     | Event::BookUpdates { .. }
@@ -313,6 +378,8 @@ impl Fold {
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }
                                                     | Event::PositionEvidence { .. }
+                                                    | Event::AccountStatement { .. }
+                                                    | Event::OrderInventory { .. }
                                                     | Event::SourceUnavailable { .. }
                                                     | Event::Maintenance { .. }
                                                     | Event::WordStated { .. }
@@ -402,6 +469,9 @@ impl Fold {
             }
             Record::EconomicDecision { .. } => {
                 self.count.economic_decisions += 1;
+                self.view.advance(cut, stamp);
+            }
+            Record::DecisionEntropy { .. } | Record::PolicyCommitment { .. } => {
                 self.view.advance(cut, stamp);
             }
             Record::Word {
@@ -507,6 +577,7 @@ impl Fold {
                 listing_registry,
                 listing_code,
                 probabilities,
+                weights_sha256,
                 ..
             } => {
                 self.count.forecasts += 1;
@@ -530,6 +601,7 @@ impl Fold {
                         let ev = Event::ForecastIssued {
                             cut: issued_cut.0,
                             model_training_cut: model_training_cut.0,
+                            weights_sha256: *weights_sha256,
                             listing: Agreement::of(Scoped::of(
                                 listing_registry.as_bytes(),
                                 listing_code.as_bytes(),
@@ -549,7 +621,18 @@ impl Fold {
 
         let mut coverage_changed = events
             .iter()
-            .any(|event| matches!(event, Event::BalanceAttested { .. }));
+            .any(|event| matches!(event, Event::BalanceAttested { .. }
+                | Event::VenueTermDeclared(_) | Event::SourceServed { .. }));
+        match self.history.native_receipt(env, &self.view, decode_error.is_none()) {
+            Ok(recorded) => {
+                coverage_changed |= !recorded.is_empty();
+                for event in recorded {
+                    self.view.apply(cut, stamp, &event);
+                    events.push(event);
+                }
+            }
+            Err(error) => decode_error = Some(error),
+        }
         match self.history.response(env, decode_error.is_none(), &events) {
             Ok(recorded) => {
                 coverage_changed |= !recorded.is_empty();
@@ -561,7 +644,28 @@ impl Fold {
             Err(error) => decode_error = Some(error),
         }
         if coverage_changed {
-            for event in self.history.coverage(&self.view, cut) {
+            let mut completed = false;
+            for event in self.history.retained_inventories(&self.view) {
+                self.view.apply(cut, stamp, &event);
+                events.push(event);
+                completed = true;
+            }
+            for event in self.history.coverage(&self.view) {
+                self.view.apply(cut, stamp, &event);
+                events.push(event);
+                completed = true;
+            }
+            if completed {
+                for event in codec::accounting::compile_pending(&self.view) {
+                    self.view.apply(cut, stamp, &event);
+                    events.push(event);
+                }
+            }
+        }
+        if decode_error.is_none() && events.iter().any(|event| {
+            matches!(event, Event::AccountEvidence { .. } | Event::PositionEvidence { .. })
+        }) {
+            for event in codec::accounting::compile_order_closures(&self.view) {
                 self.view.apply(cut, stamp, &event);
                 events.push(event);
             }

@@ -10,7 +10,9 @@ package «semarb»
 require mathlib from git
   "https://github.com/leanprover-community/mathlib4.git" @ "v4.36.0"
 
-require aeneas from "/Users/owenwassmer/.local/share/aeneas/nightly-2026.12.06-7d2dc39/backends/lean"
+require aeneas from git
+  "https://github.com/AeneasVerif/aeneas.git" @
+  "7d2dc3990a5947c7769da8ef5e16c028fc49b592" / "backends/lean"
 
 @[default_target]
 lean_lib «Exact» where

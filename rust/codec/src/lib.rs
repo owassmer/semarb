@@ -7,6 +7,8 @@ pub mod accounting;
 pub mod coinbase;
 pub mod gzip;
 pub mod ibkr;
+pub mod ibkr_flex;
+mod issuer;
 pub mod kalshi;
 pub mod kalshi_sbe;
 pub mod liquidity;
@@ -118,8 +120,23 @@ pub fn decode_frame(
         matches!(
             event,
             Event::BalanceAttested { .. }
+                | Event::OrderState { .. }
+                | Event::Determination { .. }
                 | Event::AccountEvidence {
-                    fact: view::AccountFact::PostingInputs { .. },
+                    fact: view::AccountFact::PostingInputs { .. }
+                        | view::AccountFact::BalanceComponent { .. }
+                        | view::AccountFact::BalanceComponentInventory { .. }
+                        | view::AccountFact::ValueAttestation { .. }
+                        | view::AccountFact::NativeAccountScope { .. }
+                        | view::AccountFact::CustodyMovement { .. }
+                        | view::AccountFact::ExecutionFeeAssessment { .. }
+                        | view::AccountFact::FeePostingInputs { .. }
+                        | view::AccountFact::QuotedTrade { .. }
+                        | view::AccountFact::MarketPositionStatement { .. }
+                        | view::AccountFact::QuoteOrderCommitment { .. }
+                        | view::AccountFact::QuoteExecution { .. }
+                        | view::AccountFact::OrderCashLeg { .. }
+                        | view::AccountFact::WalletTradePosting { .. },
                     ..
                 }
                 | Event::PositionEvidence {
@@ -173,9 +190,11 @@ impl SessionDecoder {
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
         if channel == "tws/v228" {
-            return self
+            let mut events = self
                 .tws_v228
-                .decode_inbound(channel, account, stream_id, payload);
+                .decode_inbound(channel, account, stream_id, payload)?;
+            accounting::retain_native_sources(origin, channel, account, payload, &mut events);
+            return Ok(events);
         }
         decode_frame(origin, channel, account, stream_id, payload)
     }
@@ -498,12 +517,12 @@ mod tests {
         assert!(matches!(
             &evs[0],
             Event::OrderState { side: Side::Sell, limit, filled: Some(f), terminal: false, .. }
-            if *limit == q("0.40") && *f == Q::zero()
+            if *limit == q("0.40") && f.amount == Q::zero()
         ));
         assert!(matches!(
             &evs[1],
             Event::OrderState { side: Side::Buy, limit, filled: Some(f), terminal: true, .. }
-            if *limit == q("0.60") && *f == q("2")
+            if *limit == q("0.60") && f.amount == q("2")
         ));
 
         // PMUS BUY_SHORT == Side::Sell, SELL_SHORT == Side::Buy, and WS error fails loudly
@@ -526,7 +545,7 @@ mod tests {
         assert!(matches!(
             &pevs[1],
             Event::OrderState { side: Side::Buy, filled: Some(f), terminal: true, .. }
-            if *f == q("10")
+            if f.amount == q("10")
         ));
 
         let pmus_trade = br#"{"trade":{"marketSlug":"slug-1","price":{"value":"0.52"},"quantity":"4","tradeId":"t1","side":"ORDER_SIDE_BUY"}}"#;

@@ -619,6 +619,8 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
             | Record::Stopped { .. }
+            | Record::DecisionEntropy { .. }
+            | Record::PolicyCommitment { .. }
             | Record::EconomicDecision { .. } => {}
         }
     }

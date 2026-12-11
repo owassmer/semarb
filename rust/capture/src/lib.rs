@@ -778,6 +778,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let mut live_eps = Vec::new();
         let mut backfill_eps = Vec::new();
         for ep in &manifest.rest_endpoints {
+            if ep.acquisition == view::RestAcquisition::Reference { continue; }
             if ep.auth_only && !has_creds {
                 continue;
             }

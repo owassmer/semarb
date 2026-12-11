@@ -11,8 +11,8 @@ use exact::certificate::{
     check_multi_basis_payoff_infimum, check_multi_underlying_additive_infimum,
     check_partial_fill_exposure, check_phase2_prefix_release, check_piecewise_infimum,
     check_piecewise_infimum_on_domain, check_pool_funding, check_sequential_prefix_exposure,
-    check_tier1_bracket, check_tier2_credal, check_tier2_credal_on_worlds,
-    check_treasury_transfer, check_treasury_transition, check_voi_claim, directional_ladder_margin,
+    check_tier1_bracket, check_tier2_credal, check_tier2_credal_on_worlds, check_treasury_transfer,
+    check_treasury_transition, check_voi_claim, directional_ladder_margin,
     mutually_exclusive_margin, CertAffinePiece, CertBookLevel, CertBudget, CertClearingRule,
     CertConditioningWitness, CertDual, CertDualEntry, CertEscrowStatus, CertFill,
     CertInstrumentBook, CertLpWitness, CertPayoffBasis, CertPoolBalance, CertPoolEntry, CertPrimal,
@@ -310,7 +310,13 @@ fn c1_tier1_bracket_positive_and_adversarial_controls() {
         },
     };
     assert!(matches!(
-        check_tier1_bracket(&crossed_with_ticket, &[vec![Q::zero()]], &[], &Opt::None, &evaded),
+        check_tier1_bracket(
+            &crossed_with_ticket,
+            &[vec![Q::zero()]],
+            &[],
+            &Opt::None,
+            &evaded
+        ),
         Verdict::Rejected {
             reason: RejectReason::CostMismatch
         }
@@ -330,7 +336,12 @@ fn c1_tier1_bracket_positive_and_adversarial_controls() {
         qty: q_pos(1, 3),
     }];
     assert!(matches!(
-        check_executable_grid(&books, &off_grid_fill, &[PosQ::one(), PosQ::one()], &[unit_q(100), unit_q(100)]),
+        check_executable_grid(
+            &books,
+            &off_grid_fill,
+            &[PosQ::one(), PosQ::one()],
+            &[unit_q(100), unit_q(100)]
+        ),
         Verdict::Refuted {
             kind: WitnessKind::GridQty,
             loc: WitnessLoc::Index { index: 0 },
@@ -792,7 +803,9 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
                 checked: Q::from_u64(9)
             }
     );
-    assert!(directional_ladder_margin(&[q_neg(4, 1), Q::from_u64(2), q_neg(5, 1)]) == Q::from_u64(7));
+    assert!(
+        directional_ladder_margin(&[q_neg(4, 1), Q::from_u64(2), q_neg(5, 1)]) == Q::from_u64(7)
+    );
 
     // 3. Verifier Counterexample #4: Exact O(|Gamma|*M) fractional partial-fill exposure over
     //    `theta in [0, 1]^M x Gamma`:
@@ -1136,7 +1149,10 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
         panic!("expected fill fee");
     };
     let actual_debit = fill_debit(&Q::one(), &q_pos(80, 100), &imp_fee, &grid);
-    assert!(matches!(bound.compare(&actual_debit), Cmp::Greater | Cmp::Equal));
+    assert!(matches!(
+        bound.compare(&actual_debit),
+        Cmp::Greater | Cmp::Equal
+    ));
 
     // Declarative FeeSchedule variants:
     let opra = FeeSchedule::MinTicketPerContract {
@@ -1145,11 +1161,16 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
         rounding: Rounding::Up,
         quantum: unit_q(100),
     };
-    assert!(fill_fee(&opra, &Q::one(), &Q::from_u64(2), &Q::from_u64(100)) == Opt::Some { value: Q::one() });
+    assert!(
+        fill_fee(&opra, &Q::one(), &Q::from_u64(2), &Q::from_u64(100))
+            == Opt::Some { value: Q::one() }
+    );
     let tiered = FeeSchedule::TieredNotional {
         tiers: vec![
             FeeTier {
-                upper_notional: Opt::Some { value: Q::from_u64(10_000) },
+                upper_notional: Opt::Some {
+                    value: Q::from_u64(10_000),
+                },
                 rate: q_pos(12, 1_000),
             },
             FeeTier {
@@ -1162,7 +1183,9 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
     };
     assert!(
         fill_fee(&tiered, &Q::from_u64(1), &Q::from_u64(1_000), &Q::one())
-            == Opt::Some { value: Q::from_u64(12) }
+            == Opt::Some {
+                value: Q::from_u64(12)
+            }
     );
     let carry = FeeSchedule::CarryFinancing {
         rate_per_period: q_pos(1, 10_000),
@@ -1172,7 +1195,9 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
     };
     assert!(
         fill_fee(&carry, &Q::from_u64(1), &Q::from_u64(10_000), &Q::one())
-            == Opt::Some { value: Q::from_u64(3) }
+            == Opt::Some {
+                value: Q::from_u64(3)
+            }
     );
     // Short derivative without `declared_hard_loss_cap` refused inside `exact::funding::linear_order_bounds`!
     assert!(
@@ -1181,7 +1206,9 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
             &Q::one(),
             &PosQ::one(),
             &Q::from_u64(50_000),
-            &Opt::Some { value: Q::from_u64(60_000) },
+            &Opt::Some {
+                value: Q::from_u64(60_000)
+            },
             true,
             &Opt::None,
             std::slice::from_ref(&tiered),
@@ -1285,8 +1312,18 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
         }
     );
 
-    assert!(tighten_loss_bound(&Q::from_u64(50), &Q::from_u64(20)) == Opt::Some { value: Q::from_u64(20) });
-    assert!(tighten_loss_bound(&Q::from_u64(20), &Q::from_u64(50)) == Opt::Some { value: Q::from_u64(20) });
+    assert!(
+        tighten_loss_bound(&Q::from_u64(50), &Q::from_u64(20))
+            == Opt::Some {
+                value: Q::from_u64(20)
+            }
+    );
+    assert!(
+        tighten_loss_bound(&Q::from_u64(20), &Q::from_u64(50))
+            == Opt::Some {
+                value: Q::from_u64(20)
+            }
+    );
     assert!(
         check_cumulative_loss_admission(
             &Q::from_u64(100),

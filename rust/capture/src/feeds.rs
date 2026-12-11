@@ -31,7 +31,7 @@ use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use view::{
     BrokerageSessionSpec, ContractDiscoveryQuery, FeedManifestSpec, FeedPriority, PaginationSpec,
-    RestHostKind, SymbolExtractSpec, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    RestAcquisition, RestHostKind, SymbolExtractSpec, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
 };
 use wire::credentials::Credentials;
 use wire::http1::{HttpConnection, Response};
@@ -487,6 +487,8 @@ fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bo
         | Record::OrderOutcome { .. }
         | Record::Forecast { .. }
         | Record::EconomicDecision { .. }
+        | Record::DecisionEntropy { .. }
+        | Record::PolicyCommitment { .. }
         | Record::Frame { .. } => StorageClass::Permanent,
     };
     append_with_known_class(sink, stop, stamp, record, class)
@@ -721,6 +723,7 @@ pub fn run_rest_manifest_poller(
             if stop.is_stopped() {
                 return;
             }
+            if ep.acquisition == RestAcquisition::Reference { continue; }
             if ep.auth_only && !authed {
                 continue;
             }

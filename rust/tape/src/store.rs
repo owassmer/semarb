@@ -589,6 +589,11 @@ impl TapeWriter {
         }
     }
 
+    /// The original permanent tape, for cold reconstruction of durable custody indexes.
+    pub fn directory(&self) -> PathBuf {
+        self.inner.lock().expect("tape mutex poisoned").dir.clone()
+    }
+
     /// Explicitly recover after an uncertain write/flush/sync error by closing damaged handles,
     /// atomically repairing any torn tail on disk, and rotating to clean fresh segments so a
     /// sequence number can never be duplicated on disk.

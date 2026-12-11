@@ -59,10 +59,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::amount::{Inputs, ScalarExpr};
-use crate::schema::{Citation, Code, FixBasis};
 use crate::instant::UtcInstant;
 use crate::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
 use crate::opt::Opt;
+use crate::schema::{Citation, Code, FixBasis};
 use crate::text::{same_bytes, Text};
 
 /// What a side's amount reads.

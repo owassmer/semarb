@@ -32,7 +32,8 @@ use crate::execution::{
     PoolBalance, PoolKey,
 };
 use crate::qmath::{
-    q_cmp, q_div, q_gt, q_is_nonneg, q_ln_bracket, q_lt, q_pos_from_q, ProposerError,
+    q_cmp, q_div, q_gt, q_is_nonneg, q_ln_bracket, q_lt, q_pos_from_q, verdict_to_result,
+    ProposerError,
 };
 use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 
@@ -349,8 +350,17 @@ fn policy_lp_optimum(lp: &StandardFormLp) -> Result<Vec<Q>, ProposerError> {
     let solution = solve_standard_form(lp)?;
     verify_lp_solution(lp, &solution)?;
     match solution {
-        LpSolution::Optimal { primal, dual: _, objective: _, basis: _, pivots: _ } => Ok(primal),
-        LpSolution::Infeasible { farkas_ray: _, from_structural_reduction: _ }
+        LpSolution::Optimal {
+            primal,
+            dual: _,
+            objective: _,
+            basis: _,
+            pivots: _,
+        } => Ok(primal),
+        LpSolution::Infeasible {
+            farkas_ray: _,
+            from_structural_reduction: _,
+        }
         | LpSolution::Unbounded { point: _, ray: _ } => Err(ProposerError::VerificationFailed(
             "fixed-policy flow or Bellman problem has no bounded feasible witness".to_owned(),
         )),
@@ -382,7 +392,11 @@ fn fixed_policy_witness(
     for target in 0..states {
         let mut row = Vec::new();
         for (source, transitions) in transition.iter().enumerate() {
-            let outgoing = if source == target { Q::one() } else { Q::zero() };
+            let outgoing = if source == target {
+                Q::one()
+            } else {
+                Q::zero()
+            };
             row.push(outgoing.sub(&transitions[target]));
         }
         flow_matrix.push(row);
@@ -391,9 +405,14 @@ fn fixed_policy_witness(
     flow_matrix.push(duration.clone());
     flow_rhs.push(Q::one());
     let state_occupancy = policy_lp_optimum(&StandardFormLp::build(
-        flow_matrix, flow_rhs, vec![Q::zero(); states],
+        flow_matrix,
+        flow_rhs,
+        vec![Q::zero(); states],
     )?)?;
-    let occupancy = model.actions.iter().enumerate()
+    let occupancy = model
+        .actions
+        .iter()
+        .enumerate()
         .map(|(a, action)| state_occupancy[action.from_state].mul(&policy[a]))
         .collect();
 
@@ -419,7 +438,9 @@ fn fixed_policy_witness(
     objective[1] = Q::one();
     let primal = policy_lp_optimum(&StandardFormLp::build(matrix, gain, objective)?)?;
     let rate = primal[0].sub(&primal[1]);
-    let bias = (0..states).map(|s| primal[2 + s].sub(&primal[2 + states + s])).collect();
+    let bias = (0..states)
+        .map(|s| primal[2 + s].sub(&primal[2 + states + s]))
+        .collect();
     Ok((occupancy, rate, bias))
 }
 
@@ -428,20 +449,389 @@ fn moments_as_actions(
     moments: &[exact::policy_certificate::PolicyActionMoments],
     upper: bool,
 ) -> Result<Vec<SemiMarkovAction>, ProposerError> {
-    model.actions.iter().enumerate().map(|(a, action)| {
-        Ok(SemiMarkovAction {
-            name: action.decision_id.to_string(),
-            from_state: action.from_state,
-            expected_log_gain: if upper { moments[a].gain_upper.clone() } else { moments[a].gain_lower.clone() },
-            duration_tau: q_pos_from_q(&moments[a].duration)?,
-            next_state_law: DiscreteLaw::of(moments[a].next_state_probability.clone())?,
+    model
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(a, action)| {
+            Ok(SemiMarkovAction {
+                name: action.decision_id.to_string(),
+                from_state: action.from_state,
+                expected_log_gain: if upper {
+                    moments[a].gain_upper.clone()
+                } else {
+                    moments[a].gain_lower.clone()
+                },
+                duration_tau: q_pos_from_q(&moments[a].duration)?,
+                next_state_law: DiscreteLaw::of(moments[a].next_state_probability.clone())?,
+            })
         })
-    }).collect()
+        .collect()
+}
+
+fn common_policy_from_occupancy(
+    model: &exact::policy_certificate::PolicyModel,
+    occupancy: &[Q],
+) -> Result<Vec<Q>, ProposerError> {
+    let mut policy = vec![Q::zero(); model.actions.len()];
+    for (state, _) in model.states.iter().enumerate() {
+        let representative = model
+            .states
+            .iter()
+            .position(|s| s.information_class == model.states[state].information_class)
+            .ok_or_else(|| {
+                ProposerError::InvalidInput("information class has no state".to_owned())
+            })?;
+        let mut mass = Q::zero();
+        let mut first = None;
+        for (a, action) in model.actions.iter().enumerate() {
+            if action.from_state == representative {
+                mass = mass.add(&occupancy[a]);
+                if first.is_none() {
+                    first = Some(action.decision_id);
+                }
+            }
+        }
+        let first = first.ok_or_else(|| {
+            ProposerError::InvalidInput("state has no available action".to_owned())
+        })?;
+        for (a, action) in model.actions.iter().enumerate() {
+            if action.from_state == state {
+                let reference = model
+                    .actions
+                    .iter()
+                    .position(|candidate| {
+                        candidate.from_state == representative
+                            && candidate.decision_id == action.decision_id
+                    })
+                    .ok_or(ProposerError::Rejected(
+                        exact::certificate::RejectReason::PolicyInformationMismatch,
+                    ))?;
+                policy[a] = if mass.is_zero() {
+                    if action.decision_id == first {
+                        Q::one()
+                    } else {
+                        Q::zero()
+                    }
+                } else {
+                    q_div(&occupancy[reference], &mass)?
+                };
+            }
+        }
+    }
+    Ok(policy)
+}
+
+/// When complete laws have identical state-transition and duration moments, they share the
+/// stationary occupation measure of any one policy. The worst complete-law gain is then an
+/// exact LP over that common measure. This check is an equality on the actual law moments,
+/// never a replacement of coupled laws by independently selected action-row adversaries.
+fn common_occupancy_candidate(
+    model: &exact::policy_certificate::PolicyModel,
+    moments: &[Vec<exact::policy_certificate::PolicyActionMoments>],
+) -> Result<Option<Vec<Q>>, ProposerError> {
+    let reference = moments.first().ok_or(ProposerError::EmptyWorldSet)?;
+    if moments.iter().any(|law| {
+        law.iter().zip(reference).any(|(left, right)| {
+            left.duration != right.duration
+                || left.next_state_probability != right.next_state_probability
+        })
+    }) {
+        return Ok(None);
+    }
+    let actions = model.actions.len();
+    let laws = moments.len();
+    let width = actions + 2 + laws;
+    let mut matrix = Vec::new();
+    let mut rhs = Vec::new();
+    for (state, _) in model.states.iter().enumerate() {
+        let mut row = vec![Q::zero(); width];
+        for (index, action) in model.actions.iter().enumerate() {
+            let outgoing = if action.from_state == state {
+                Q::one()
+            } else {
+                Q::zero()
+            };
+            row[index] = outgoing.sub(&reference[index].next_state_probability[state]);
+        }
+        matrix.push(row);
+        rhs.push(Q::zero());
+    }
+    let mut duration = vec![Q::zero(); width];
+    for (index, action) in reference.iter().enumerate() {
+        duration[index] = action.duration.clone();
+    }
+    matrix.push(duration);
+    rhs.push(Q::one());
+    for (law_index, law) in moments.iter().enumerate() {
+        let mut row = vec![Q::zero(); width];
+        for (index, action) in law.iter().enumerate() {
+            row[index] = action.gain_lower.neg();
+        }
+        row[actions] = Q::one();
+        row[actions + 1] = Q::one().neg();
+        row[actions + 2 + law_index] = Q::one();
+        matrix.push(row);
+        rhs.push(Q::zero());
+    }
+    let mut objective = vec![Q::zero(); width];
+    objective[actions] = Q::one().neg();
+    objective[actions + 1] = Q::one();
+    let occupancy = policy_lp_optimum(&StandardFormLp::build(matrix, rhs, objective)?)?;
+    common_policy_from_occupancy(model, &occupancy[..actions]).map(Some)
+}
+
+struct CommonPolicyEvaluation {
+    policy: Vec<Q>,
+    occupancy: Vec<Vec<Q>>,
+    lower_bias: Vec<Vec<Q>>,
+    lower_domain_duals: Vec<Vec<Vec<Q>>>,
+    lower_rate: Q,
+}
+
+fn dense_policy_matrix(matrix: &exact::sparse::SparseMatrix) -> Result<Vec<Vec<Q>>, ProposerError> {
+    verdict_to_result(exact::sparse::check_sparse_structure(matrix))?;
+    let mut rows = vec![vec![Q::zero(); matrix.columns]; matrix.rows];
+    for entry in &matrix.coefficients {
+        rows[entry.row][entry.column] = entry.value.clone();
+    }
+    Ok(rows)
+}
+
+/// Find a member with positive action holding times. The auxiliary cap is only the scale of
+/// a strict-feasibility witness; it is not inserted into K or asserted as a source clock law.
+struct UpperRegion<'a> {
+    gains: &'a [Vec<exact::logarithm::LogInterval>],
+    bias: &'a [Q],
+    rate: &'a Q,
+}
+
+fn region_member(
+    model: &exact::policy_certificate::PolicyModel,
+    domain: &exact::policy_domain::PolicyMomentDomain,
+    upper: Option<UpperRegion<'_>>,
+) -> Result<Vec<Q>, ProposerError> {
+    let columns = domain.constraints.columns;
+    let extra_rows = if upper.is_some() {
+        model.actions.len()
+    } else {
+        0
+    };
+    let cap_slack = columns + 1 + model.actions.len();
+    let width = cap_slack + 1 + extra_rows;
+    let mut matrix = dense_policy_matrix(&domain.constraints)?;
+    for row in &mut matrix {
+        row.resize(width, Q::zero());
+    }
+    let mut rhs = domain.rhs.clone();
+    let occupation = dense_policy_matrix(&domain.occupation)?;
+    let mut offset = 0;
+    for (action, act) in model.actions.iter().enumerate() {
+        let mut row = vec![Q::zero(); width];
+        for outcome in 0..act.outcomes.len() {
+            let coefficients = occupation.get(offset + outcome).ok_or_else(|| {
+                ProposerError::InvalidInput("occupation projection omits an outcome".to_owned())
+            })?;
+            for (column, value) in coefficients.iter().enumerate() {
+                row[column] = row[column].add(value);
+            }
+        }
+        offset += act.outcomes.len();
+        row[columns] = Q::one().neg();
+        row[columns + 1 + action] = Q::one().neg();
+        matrix.push(row);
+        rhs.push(Q::zero());
+    }
+    if offset != occupation.len() {
+        return Err(ProposerError::InvalidInput(
+            "occupation projection has extra outcomes".to_owned(),
+        ));
+    }
+    let mut cap = vec![Q::zero(); width];
+    cap[columns] = Q::one();
+    cap[cap_slack] = Q::one();
+    matrix.push(cap);
+    rhs.push(Q::one());
+    if let Some(upper) = upper {
+        let probability = dense_policy_matrix(&domain.probability)?;
+        let mut offset = 0;
+        for (action, act) in model.actions.iter().enumerate() {
+            let mut row = vec![Q::zero(); width];
+            for (outcome, path) in act.outcomes.iter().enumerate() {
+                let value = upper.gains[action][outcome]
+                    .upper
+                    .add(&upper.bias[path.next_state])
+                    .sub(&upper.bias[act.from_state]);
+                for (column, p) in probability[offset + outcome].iter().enumerate() {
+                    row[column] = row[column]
+                        .add(&p.mul(&value))
+                        .sub(&occupation[offset + outcome][column].mul(upper.rate));
+                }
+            }
+            offset += act.outcomes.len();
+            row[cap_slack + 1 + action] = Q::one();
+            matrix.push(row);
+            rhs.push(Q::zero());
+        }
+    }
+    let mut objective = vec![Q::zero(); width];
+    objective[columns] = Q::one().neg();
+    let point = policy_lp_optimum(&StandardFormLp::build(matrix, rhs, objective)?)?;
+    if !point[columns].is_positive() {
+        return Err(ProposerError::Rejected(
+            exact::certificate::RejectReason::PolicyDurationNonPositive,
+        ));
+    }
+    let lift = point[..columns].to_vec();
+    verdict_to_result(exact::policy_domain::check_region_member(domain, &lift))?;
+    Ok(lift)
+}
+
+struct RegionBellmanWitness {
+    rate: Q,
+    bias: Vec<Vec<Q>>,
+    duals: Vec<Vec<Vec<Q>>>,
+}
+
+/// A fixed common policy has linear Bellman inequalities in its rate, region-indexed biases,
+/// and joint-domain duals. This solves those inequalities as one LP. A uniform bias inside a
+/// region can leave a genuine gap; the final exact bracket retains that gap.
+fn region_bellman_witness(
+    model: &exact::policy_certificate::PolicyModel,
+    gains: &[Vec<exact::logarithm::LogInterval>],
+    policy: &[Q],
+) -> Result<RegionBellmanWitness, ProposerError> {
+    let states = model.states.len();
+    let laws = model.laws.len();
+    let mut scalar_count = 1 + states * laws;
+    let mut dual_offsets = Vec::new();
+    for law in &model.laws {
+        dual_offsets.push(scalar_count);
+        scalar_count += states * law.domain.constraints.rows;
+    }
+    let inequalities: usize = model
+        .laws
+        .iter()
+        .map(|law| states * (law.domain.constraints.columns + 1))
+        .sum();
+    let width = 2 * scalar_count + inequalities;
+    let mut matrix = Vec::new();
+    let mut rhs = Vec::new();
+    let mut slack = 2 * scalar_count;
+    for (law_index, law) in model.laws.iter().enumerate() {
+        let constraints = dense_policy_matrix(&law.domain.constraints)?;
+        let probabilities = dense_policy_matrix(&law.domain.probability)?;
+        let occupations = dense_policy_matrix(&law.domain.occupation)?;
+        if probabilities.len() != occupations.len() {
+            return Err(ProposerError::InvalidInput(
+                "joint moment projections disagree".to_owned(),
+            ));
+        }
+        for state in 0..states {
+            let mut constants = vec![Q::zero(); law.domain.constraints.columns];
+            let mut coefficients =
+                vec![vec![Q::zero(); 1 + states]; law.domain.constraints.columns];
+            let mut offset = 0;
+            for (action, act) in model.actions.iter().enumerate() {
+                for (outcome, path) in act.outcomes.iter().enumerate() {
+                    let probability = probabilities.get(offset + outcome).ok_or_else(|| {
+                        ProposerError::InvalidInput(
+                            "probability projection omits an outcome".to_owned(),
+                        )
+                    })?;
+                    if act.from_state == state {
+                        for column in 0..law.domain.constraints.columns {
+                            let weight = policy[action].mul(&probability[column]);
+                            constants[column] =
+                                constants[column].add(&weight.mul(&gains[action][outcome].lower));
+                            coefficients[column][1 + path.next_state] =
+                                coefficients[column][1 + path.next_state].add(&weight);
+                            coefficients[column][1 + state] =
+                                coefficients[column][1 + state].sub(&weight);
+                            coefficients[column][0] = coefficients[column][0]
+                                .sub(&policy[action].mul(&occupations[offset + outcome][column]));
+                        }
+                    }
+                }
+                offset += act.outcomes.len();
+            }
+            if offset != probabilities.len() {
+                return Err(ProposerError::InvalidInput(
+                    "probability projection has extra outcomes".to_owned(),
+                ));
+            }
+            for column in 0..law.domain.constraints.columns {
+                let mut row = vec![Q::zero(); width];
+                for (coordinate, coefficient) in coefficients[column].iter().enumerate() {
+                    let scalar = if coordinate == 0 {
+                        0
+                    } else {
+                        1 + law_index * states + coordinate - 1
+                    };
+                    row[scalar] = coefficient.neg();
+                    row[scalar_count + scalar] = coefficient.clone();
+                }
+                for (constraint, source_row) in constraints.iter().enumerate() {
+                    let scalar = dual_offsets[law_index] + state * constraints.len() + constraint;
+                    row[scalar] = source_row[column].clone();
+                    row[scalar_count + scalar] = source_row[column].neg();
+                }
+                row[slack] = Q::one();
+                slack += 1;
+                matrix.push(row);
+                rhs.push(constants[column].clone());
+            }
+            let mut row = vec![Q::zero(); width];
+            for (constraint, value) in law.domain.rhs.iter().enumerate() {
+                let scalar = dual_offsets[law_index] + state * constraints.len() + constraint;
+                row[scalar] = value.clone();
+                row[scalar_count + scalar] = value.neg();
+            }
+            row[slack] = Q::one().neg();
+            slack += 1;
+            matrix.push(row);
+            rhs.push(Q::zero());
+        }
+    }
+    let mut objective = vec![Q::zero(); width];
+    objective[0] = Q::one().neg();
+    objective[scalar_count] = Q::one();
+    let point = policy_lp_optimum(&StandardFormLp::build(matrix, rhs, objective)?)?;
+    let value = |index: usize| point[index].sub(&point[scalar_count + index]);
+    let bias = (0..laws)
+        .map(|law| {
+            (0..states)
+                .map(|state| value(1 + law * states + state))
+                .collect()
+        })
+        .collect();
+    let duals = model
+        .laws
+        .iter()
+        .enumerate()
+        .map(|(law, region)| {
+            (0..states)
+                .map(|state| {
+                    (0..region.domain.constraints.rows)
+                        .map(|row| {
+                            value(dual_offsets[law] + state * region.domain.constraints.rows + row)
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    Ok(RegionBellmanWitness {
+        rate: value(0),
+        bias,
+        duals,
+    })
 }
 
 /// Produce an executable exact policy certificate from occurrence-bound economic outcomes.
-/// Candidate search uses the existing semi-Markov LP, then a shared policy is evaluated under
-/// every whole law. A favorable recurrent class never stands in for the initial-state guarantee.
+/// Candidate search considers every complete-law optimum and the common-occupancy robust LP
+/// when its transition/time equalities hold, then evaluates each common policy under every
+/// whole law. A favorable recurrent class never stands in for the initial-state guarantee.
 /// An all-action upper witness comes from one actual member of the family. Failure to close the
 /// requested gap is returned as the exact kernel counterexample, not an optimizer success flag.
 pub fn solve_certified_policy(
@@ -449,61 +839,138 @@ pub fn solve_certified_policy(
     log_terms: u64,
     maximum_gap: &Q,
 ) -> Result<CertifiedPolicySolution, ProposerError> {
-    use exact::policy_certificate::{check_policy_certificate, derive_policy_moments, PolicyWitness};
     use crate::qmath::verdict_to_result;
+    use exact::policy_certificate::{
+        check_policy_certificate, derive_policy_gains, derive_policy_moments, PolicyWitness,
+    };
 
-    let moments = verdict_to_result(derive_policy_moments(model, log_terms))?;
-    let proposal = solve_semi_markov_log_growth(model.states.len(), &moments_as_actions(model, &moments[0], false)?)?;
-    let mut policy = vec![Q::zero(); model.actions.len()];
-    for state in 0..model.states.len() {
-        let representative = model.states.iter().position(|s| s.information_class == model.states[state].information_class)
-            .ok_or_else(|| ProposerError::InvalidInput("information class has no state".to_owned()))?;
-        let mut mass = Q::zero();
-        let mut first = None;
-        for (a, action) in model.actions.iter().enumerate() {
-            if action.from_state == representative {
-                mass = mass.add(&proposal.occupancy_mu[a]);
-                if first.is_none() { first = Some(action.decision_id); }
-            }
-        }
-        let first = first.ok_or_else(|| ProposerError::InvalidInput("state has no available action".to_owned()))?;
-        for (a, action) in model.actions.iter().enumerate() {
-            if action.from_state == state {
-                let reference = model.actions.iter().position(|candidate|
-                    candidate.from_state == representative && candidate.decision_id == action.decision_id)
-                    .ok_or(ProposerError::Rejected(exact::certificate::RejectReason::PolicyInformationMismatch))?;
-                policy[a] = if mass.is_zero() {
-                    if action.decision_id == first { Q::one() } else { Q::zero() }
-                } else {
-                    q_div(&proposal.occupancy_mu[reference], &mass)?
-                };
-            }
+    let law_lifts = model
+        .laws
+        .iter()
+        .map(|law| region_member(model, &law.domain, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    let gains = verdict_to_result(derive_policy_gains(model, log_terms))?;
+    let mut law_lifts = law_lifts;
+    let mut moments = verdict_to_result(derive_policy_moments(model, &law_lifts, log_terms))?;
+    let mut candidates = Vec::new();
+    for law in &moments {
+        let proposal = solve_semi_markov_log_growth(
+            model.states.len(),
+            &moments_as_actions(model, law, false)?,
+        )?;
+        let candidate = common_policy_from_occupancy(model, &proposal.occupancy_mu)?;
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
-    let mut occupancy = Vec::new();
-    let mut lower_bias = Vec::new();
-    let mut lower_rate: Option<Q> = None;
+    if let Some(candidate) = common_occupancy_candidate(model, &moments)? {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    let mut best: Option<CommonPolicyEvaluation> = None;
+    for candidate in candidates {
+        let mut occupancy = Vec::new();
+        for law in &moments {
+            let (mu, _, _) = fixed_policy_witness(model, law, &candidate)?;
+            occupancy.push(mu);
+        }
+        let robust = region_bellman_witness(model, &gains, &candidate)?;
+        let lower_rate = robust.rate;
+        if best
+            .as_ref()
+            .is_none_or(|current| q_lt(&current.lower_rate, &lower_rate))
+        {
+            best = Some(CommonPolicyEvaluation {
+                policy: candidate,
+                occupancy,
+                lower_bias: robust.bias,
+                lower_domain_duals: robust.duals,
+                lower_rate,
+            });
+        }
+    }
+    let CommonPolicyEvaluation {
+        policy,
+        mut occupancy,
+        lower_bias,
+        lower_domain_duals,
+        lower_rate,
+    } = best.ok_or(ProposerError::EmptyWorldSet)?;
     let mut upper_rate: Option<Q> = None;
     let mut upper_bias = Vec::new();
     let mut upper_law = 0;
     for (law, law_moments) in moments.iter().enumerate() {
-        let (mu, rate, bias) = fixed_policy_witness(model, law_moments, &policy)?;
-        if lower_rate.as_ref().is_none_or(|current| q_lt(&rate, current)) {
-            lower_rate = Some(rate);
-        }
-        occupancy.push(mu);
-        lower_bias.push(bias);
-        let upper = solve_semi_markov_log_growth(model.states.len(), &moments_as_actions(model, law_moments, true)?)?;
-        if upper_rate.as_ref().is_none_or(|current| q_lt(&upper.optimal_growth_rho, current)) {
+        let upper = solve_semi_markov_log_growth(
+            model.states.len(),
+            &moments_as_actions(model, law_moments, true)?,
+        )?;
+        if upper_rate
+            .as_ref()
+            .is_none_or(|current| q_lt(&upper.optimal_growth_rho, current))
+        {
             upper_rate = Some(upper.optimal_growth_rho);
             upper_bias = upper.bias_potential_h;
             upper_law = law;
         }
     }
+    let target = lower_rate.add(maximum_gap);
+    if upper_rate.as_ref().is_some_and(|rate| q_lt(&target, rate)) {
+        // Search for an actual adverse whole-law member at the requested upper bound.
+        // An unbounded occupation domain can approach a zero robust rate through finite
+        // members; selecting one as a witness never caps or otherwise shrinks that domain.
+        for law in 0..model.laws.len() {
+            let reference = solve_semi_markov_log_growth(
+                model.states.len(),
+                &moments_as_actions(model, &moments[law], true)?,
+            )?;
+            let lift = match region_member(
+                model,
+                &model.laws[law].domain,
+                Some(UpperRegion {
+                    gains: &gains,
+                    bias: &reference.bias_potential_h,
+                    rate: &target,
+                }),
+            ) {
+                Ok(lift) => lift,
+                Err(ProposerError::VerificationFailed(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let mut trial = law_lifts.clone();
+            trial[law] = lift;
+            let trial_moments = verdict_to_result(derive_policy_moments(model, &trial, log_terms))?;
+            let upper = solve_semi_markov_log_growth(
+                model.states.len(),
+                &moments_as_actions(model, &trial_moments[law], true)?,
+            )?;
+            if upper_rate
+                .as_ref()
+                .is_none_or(|current| q_lt(&upper.optimal_growth_rho, current))
+            {
+                upper_rate = Some(upper.optimal_growth_rho);
+                upper_bias = upper.bias_potential_h;
+                upper_law = law;
+                law_lifts = trial;
+                moments = trial_moments;
+            }
+        }
+        occupancy = moments
+            .iter()
+            .map(|law| fixed_policy_witness(model, law, &policy).map(|w| w.0))
+            .collect::<Result<Vec<_>, _>>()?;
+    }
     let witness = PolicyWitness {
-        action_probability: policy, occupancy, lower_bias, upper_law, upper_bias,
-        lower_rate: lower_rate.ok_or(ProposerError::EmptyWorldSet)?,
-        upper_rate: upper_rate.ok_or(ProposerError::EmptyWorldSet)?, maximum_gap: maximum_gap.clone(),
+        action_probability: policy,
+        law_lifts,
+        lower_domain_duals,
+        occupancy,
+        lower_bias,
+        upper_law,
+        upper_bias,
+        lower_rate,
+        upper_rate: upper_rate.ok_or(ProposerError::EmptyWorldSet)?,
+        maximum_gap: maximum_gap.clone(),
     };
     let checked = verdict_to_result(check_policy_certificate(model, &witness, log_terms))?;
     Ok(CertifiedPolicySolution { witness, checked })
@@ -993,13 +1460,12 @@ pub fn solve_credal_kelly_log_growth_lp(
 
     // Independently certify strictly positive terminal wealth across EVERY state inside
     // `#![no_std]` `exact::certificate::check_multi_basis_payoff_infimum` (ruin impossible!).
-    let worst_wealth = crate::qmath::verdict_to_result(
-        exact::certificate::check_multi_basis_payoff_infimum(&[
+    let worst_wealth =
+        crate::qmath::verdict_to_result(exact::certificate::check_multi_basis_payoff_infimum(&[
             exact::certificate::CertPayoffBasis::DiscreteWorlds {
                 payoffs: terminal_wealth_by_state.clone(),
             },
-        ]),
-    )?;
+        ]))?;
     if q_lt(&worst_wealth, &wealth_knots[0].to_q()) {
         return Err(ProposerError::VerificationFailed(
             "Credal Kelly terminal wealth violated positive solvency knot floor".to_owned(),
@@ -1007,8 +1473,12 @@ pub fn solve_credal_kelly_log_growth_lp(
     }
 
     let checked = certify_credal_kelly_candidate(
-        anchors, strategy_returns, max_fractions, &fractions,
-        &terminal_wealth_by_state, ln_series_terms,
+        anchors,
+        strategy_returns,
+        max_fractions,
+        &fractions,
+        &terminal_wealth_by_state,
+        ln_series_terms,
     )?;
     Ok(CredalKellyAllocation {
         fractions,
@@ -1030,7 +1500,9 @@ fn certify_credal_kelly_candidate(
     wealth: &[Q],
     terms: u64,
 ) -> Result<exact::growth_certificate::CheckedGrowth, ProposerError> {
-    use exact::growth_certificate::{check_growth, GrowthCertificate, GrowthProblem, ProjectedCredalDomain};
+    use exact::growth_certificate::{
+        check_growth, GrowthCertificate, GrowthProblem, ProjectedCredalDomain,
+    };
     let n = wealth.len();
     let strategies = fractions.len();
     let columns = 2 * strategies;
@@ -1040,9 +1512,11 @@ fn certify_credal_kelly_candidate(
         // Witnesses must use exactly the series order carried by this certificate.
         let interval = match exact::logarithm::log_interval(value, terms) {
             exact::opt::Opt::Some { value } => value,
-            exact::opt::Opt::None => return Err(ProposerError::InvalidInput(
-                "Credal Kelly candidate wealth must be positive".to_owned(),
-            )),
+            exact::opt::Opt::None => {
+                return Err(ProposerError::InvalidInput(
+                    "Credal Kelly candidate wealth must be positive".to_owned(),
+                ));
+            }
         };
         lower_values.push(interval.lower);
         upper_values.push(interval.upper);
@@ -1054,22 +1528,33 @@ fn certify_credal_kelly_candidate(
         for (p, log_lower) in anchor.probs().iter().zip(&lower_values) {
             value = value.add(&p.mul(log_lower));
         }
-        if index == 0 || q_lt(&value, &lower) { lower = value; adverse = index; }
+        if index == 0 || q_lt(&value, &lower) {
+            lower = value;
+            adverse = index;
+        }
     }
     let law = anchors[adverse].probs();
     let mut projection = Vec::with_capacity(n);
     let mut cash_flow = Vec::with_capacity(n);
     for (w, _) in wealth.iter().enumerate() {
-        projection.push(anchors.iter().map(|anchor| anchor.probs()[w].clone()).collect());
+        projection.push(
+            anchors
+                .iter()
+                .map(|anchor| anchor.probs()[w].clone())
+                .collect(),
+        );
         let mut row = vec![Q::zero(); columns];
-        for j in 0..strategies { row[j] = returns[j][w].clone(); }
+        for j in 0..strategies {
+            row[j] = returns[j][w].clone();
+        }
         cash_flow.push(row);
     }
     let mut portfolio_a = Vec::with_capacity(strategies);
     let mut candidate = fractions.to_vec();
     for j in 0..strategies {
         let mut row = vec![Q::zero(); columns];
-        row[j] = Q::one(); row[strategies + j] = Q::one();
+        row[j] = Q::one();
+        row[strategies + j] = Q::one();
         portfolio_a.push(row);
         candidate.push(caps[j].sub(&fractions[j]));
     }
@@ -1092,17 +1577,29 @@ fn certify_credal_kelly_candidate(
     let mut adverse_lift = vec![Q::zero(); anchors.len()];
     adverse_lift[adverse] = Q::one();
     let problem = GrowthProblem {
-        portfolio_a, portfolio_b: caps.to_vec(),
+        portfolio_a,
+        portfolio_b: caps.to_vec(),
         credal: ProjectedCredalDomain {
-            a: vec![vec![Q::one(); anchors.len()]], b: vec![Q::one()], projection,
+            a: vec![vec![Q::one(); anchors.len()]],
+            b: vec![Q::one()],
+            projection,
         },
-        bankroll: PosQ::one(), base_cash: vec![Q::one(); n], fixed_cost: vec![Q::zero(); n],
-        cash_flow, unit_cost: vec![vec![Q::zero(); columns]; n], continuation: vec![Q::zero(); n],
+        bankroll: PosQ::one(),
+        base_cash: vec![Q::one(); n],
+        fixed_cost: vec![Q::zero(); n],
+        cash_flow,
+        unit_cost: vec![vec![Q::zero(); columns]; n],
+        continuation: vec![Q::zero(); n],
     };
     let certificate = GrowthCertificate {
-        candidate, reference: wealth.to_vec(), probability_dual: vec![lower.clone()],
-        adverse_lifts: vec![adverse_lift], mixture: vec![Q::one()], portfolio_dual,
-        log_terms: terms, maximum_gap: upper.sub(&lower),
+        candidate,
+        reference: wealth.to_vec(),
+        probability_dual: vec![lower.clone()],
+        adverse_lifts: vec![adverse_lift],
+        mixture: vec![Q::one()],
+        portfolio_dual,
+        log_terms: terms,
+        maximum_gap: upper.sub(&lower),
     };
     crate::qmath::verdict_to_result(check_growth(&problem, &certificate))
 }

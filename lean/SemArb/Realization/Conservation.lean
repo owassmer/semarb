@@ -1,5 +1,4 @@
 import SemArb.Realization.Numbers
-import SemArb.World.Conservation
 
 /-!
 # Extracted conservation and continuation refinement
@@ -256,6 +255,196 @@ theorem sum_postings_spec (postings : Slice num.Q) (B : Nat)
         omega
       exact ⟨htwf, by simpa [hieq] using ht, by simpa [hieq] using htl⟩
   · exact ⟨by simp, hzwf, by simp [hz], by simp [hzlimbs]⟩
+
+/-- The extracted inventory scan accepts exactly the nonnegative native execution quantities. -/
+theorem execution_quantities_nonnegative_spec (quantities : Slice num.Q)
+    (hwf : ∀ q ∈ quantities.val, QWF q)
+    (hlen : quantities.val.length < Usize.max) :
+    conservation.execution_quantities_nonnegative quantities ⦃ accepted =>
+      accepted = true ↔ ∀ q ∈ quantities.val, 0 ≤ absQ q ⦄ := by
+  unfold conservation.execution_quantities_nonnegative
+    conservation.execution_quantities_nonnegative_loop
+  apply loop.spec_decr_nat
+    (measure := fun i : Std.Usize => quantities.val.length - i.val)
+    (inv := fun i : Std.Usize => i.val ≤ quantities.val.length ∧
+      ∀ q ∈ quantities.val.take i.val, 0 ≤ absQ q)
+  · intro i ⟨hile, hprior⟩
+    unfold conservation.execution_quantities_nonnegative_loop.body
+    by_cases hi : i < Slice.len quantities
+    · rw [ite_eq_left hi]
+      have hit : i.val < quantities.val.length := by simpa [Slice.len] using hi
+      rw [eq_ok_of_spec_eq
+        (Slice.index_usize_spec quantities i (by simpa [Slice.length] using hit))]
+      simp only [ok_bind]
+      apply WP.spec_bind (q_is_negative_spec (quantities.val[i.val]'hit)
+        (hwf _ (List.getElem_mem hit)))
+      intro negative hnegative
+      by_cases hn : negative = true
+      · rw [ite_eq_left hn, spec_ok]
+        simp only [Bool.false_eq_true, false_iff]
+        intro hall
+        exact (not_lt_of_ge (hall _ (List.getElem_mem hit))) (hnegative.mp hn)
+      · rw [ite_eq_right hn]
+        have hnonnegative : 0 ≤ absQ (quantities.val[i.val]'hit) :=
+          le_of_not_gt (fun h => hn (hnegative.mpr h))
+        apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
+        intro next hnext
+        have hnextv : next.val = i.val + 1 := by simpa using hnext
+        rw [spec_ok]
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        rw [hnextv, List.take_succ_eq_append_getElem hit]
+        intro q hq
+        rcases List.mem_append.mp hq with hprev | hlast
+        · exact hprior q hprev
+        · have heq : q = quantities.val[i.val]'hit := List.mem_singleton.mp hlast
+          simpa [heq] using hnonnegative
+    · rw [ite_eq_right hi, spec_ok]
+      have hieq : i.val = quantities.val.length := by
+        have : ¬ i.val < quantities.val.length := by simpa [Slice.len] using hi
+        omega
+      exact ⟨fun _ => by simpa [hieq] using hprior, fun _ => rfl⟩
+  · simp
+
+/-- Keeper cumulative execution and the complete active fill inventory have three distinct
+outcomes: equal nonnegative quantities, a positive exact residual, or a negative quantity. -/
+def ExecutionQuantitySpec (final_executed : ℚ) (quantities : List num.Q) :
+    certificate.Verdict num.Q → Prop
+  | .Established checked => 0 ≤ final_executed ∧
+      (∀ q ∈ quantities, 0 ≤ absQ q) ∧ QWF checked ∧
+      absQ checked = (quantities.map absQ).sum ∧
+      (quantities.map absQ).sum = final_executed
+  | .Refuted kind _ violation => 0 ≤ final_executed ∧
+      (∀ q ∈ quantities, 0 ≤ absQ q) ∧ kind = .PositionResidual ∧ QWF violation ∧
+      absQ violation = |(quantities.map absQ).sum - final_executed| ∧
+      0 < absQ violation
+  | .Rejected reason => reason = .NegativeQuantity ∧
+      ¬ (0 ≤ final_executed ∧ ∀ q ∈ quantities, 0 ≤ absQ q)
+
+/-- The actual extracted checker first rejects negative quantities, then compares the exact
+zero-opening sum with the keeper's final cumulative quantity. Only representation validity and
+machine capacity are premises; agreement and nonnegativity are computed conclusions. -/
+theorem check_execution_quantity_spec (final_executed : num.Q) (quantities : Slice num.Q)
+    (B : Nat) (hfinal : QWF final_executed) (hwf : ∀ q ∈ quantities.val, QWF q)
+    (hresources : SumResources quantities B)
+    (hcap : 2 * (quantities.val.length * (B + 1) + qLimbs final_executed) + 4 < Usize.max) :
+    conservation.check_execution_quantity final_executed quantities ⦃ result =>
+      ExecutionQuantitySpec (absQ final_executed) quantities.val result ⦄ := by
+  unfold conservation.check_execution_quantity
+  apply WP.spec_bind (q_is_negative_spec final_executed hfinal)
+  intro negative hnegative
+  by_cases hn : negative = true
+  · rw [ite_eq_left hn, spec_ok]
+    exact ⟨rfl, fun h => (not_lt_of_ge h.1) (hnegative.mp hn)⟩
+  · rw [ite_eq_right hn]
+    have hfinalnonnegative : 0 ≤ absQ final_executed :=
+      le_of_not_gt (fun h => hn (hnegative.mpr h))
+    apply WP.spec_bind
+      (execution_quantities_nonnegative_spec quantities hwf hresources.1)
+    intro accepted haccepted
+    by_cases ha : accepted = true
+    · rw [ite_eq_left ha]
+      have hquantities := haccepted.mp ha
+      apply WP.spec_bind (sum_postings_spec quantities B hwf hresources)
+      intro total ⟨htwf, ht, htl⟩
+      refine spec_mono
+        (compare_amounts_spec .Position total final_executed htwf hfinal (by omega)) ?_
+      intro result hresult
+      cases result with
+      | Established checked =>
+        obtain ⟨hcwf, hc, heq⟩ := hresult
+        exact ⟨hfinalnonnegative, hquantities, hcwf, hc.trans ht, by simpa [ht] using heq⟩
+      | Refuted kind loc violation =>
+        obtain ⟨hkind, hvwf, hv, hpos⟩ := hresult
+        exact ⟨hfinalnonnegative, hquantities, hkind, hvwf, by simpa [ht] using hv, hpos⟩
+      | Rejected reason => exact False.elim hresult
+    · rw [ite_eq_right ha, spec_ok]
+      exact ⟨rfl, fun h => ha (haccepted.mpr h.2)⟩
+
+/-- Admission is equivalent to nonnegative native quantities and exact cumulative execution,
+including an empty inventory whose final cumulative quantity is zero. -/
+theorem check_execution_quantity_iff (final_executed : num.Q) (quantities : Slice num.Q)
+    (B : Nat) (hfinal : QWF final_executed) (hwf : ∀ q ∈ quantities.val, QWF q)
+    (hresources : SumResources quantities B)
+    (hcap : 2 * (quantities.val.length * (B + 1) + qLimbs final_executed) + 4 < Usize.max) :
+    (∃ checked, conservation.check_execution_quantity final_executed quantities =
+      ok (.Established checked)) ↔
+      0 ≤ absQ final_executed ∧ (∀ q ∈ quantities.val, 0 ≤ absQ q) ∧
+        (quantities.val.map absQ).sum = absQ final_executed := by
+  obtain ⟨result, hresult, hspec⟩ := exists_ok_of_spec
+    (check_execution_quantity_spec final_executed quantities B hfinal hwf hresources hcap)
+  constructor
+  · rintro ⟨checked, hchecked⟩
+    have heq : result = .Established checked := by simpa using hresult.symm.trans hchecked
+    subst result
+    exact ⟨hspec.1, hspec.2.1, hspec.2.2.2.2⟩
+  · rintro ⟨hfinalnonnegative, hquantities, heq⟩
+    cases result with
+    | Established checked => exact ⟨checked, hresult⟩
+    | Refuted kind loc violation =>
+      obtain ⟨_, _, _, _, hv, hpos⟩ := hspec
+      have hzero : absQ violation = 0 := by simpa [heq] using hv
+      exact False.elim (by linarith)
+    | Rejected reason => exact False.elim (hspec.2 ⟨hfinalnonnegative, hquantities⟩)
+
+/-- Correct recorded final execution is positively admitted, with its checked quantity retained. -/
+theorem check_execution_quantity_positive (final_executed : num.Q) (quantities : Slice num.Q)
+    (B : Nat) (hfinal : QWF final_executed) (hwf : ∀ q ∈ quantities.val, QWF q)
+    (hresources : SumResources quantities B)
+    (hcap : 2 * (quantities.val.length * (B + 1) + qLimbs final_executed) + 4 < Usize.max)
+    (hfinalnonnegative : 0 ≤ absQ final_executed)
+    (hquantities : ∀ q ∈ quantities.val, 0 ≤ absQ q)
+    (heq : (quantities.val.map absQ).sum = absQ final_executed) :
+    ∃ checked, conservation.check_execution_quantity final_executed quantities =
+      ok (.Established checked) ∧ QWF checked ∧ absQ checked = absQ final_executed := by
+  obtain ⟨checked, hchecked⟩ :=
+    (check_execution_quantity_iff final_executed quantities B hfinal hwf hresources hcap).mpr
+      ⟨hfinalnonnegative, hquantities, heq⟩
+  obtain ⟨result, hresult, hspec⟩ := exists_ok_of_spec
+    (check_execution_quantity_spec final_executed quantities B hfinal hwf hresources hcap)
+  have hkind : result = .Established checked := by simpa using hresult.symm.trans hchecked
+  subst result
+  exact ⟨checked, hchecked, hspec.2.2.1, hspec.2.2.2.1.trans heq⟩
+
+/-- A nonnegative inventory with either sign of cumulative mismatch is refuted with its exact
+positive absolute residual, so canceled remainder cannot stand in for final executed quantity. -/
+theorem check_execution_quantity_refuted (final_executed : num.Q) (quantities : Slice num.Q)
+    (B : Nat) (hfinal : QWF final_executed) (hwf : ∀ q ∈ quantities.val, QWF q)
+    (hresources : SumResources quantities B)
+    (hcap : 2 * (quantities.val.length * (B + 1) + qLimbs final_executed) + 4 < Usize.max)
+    (hfinalnonnegative : 0 ≤ absQ final_executed)
+    (hquantities : ∀ q ∈ quantities.val, 0 ≤ absQ q)
+    (hne : (quantities.val.map absQ).sum ≠ absQ final_executed) :
+    ∃ loc violation, conservation.check_execution_quantity final_executed quantities =
+      ok (.Refuted .PositionResidual loc violation) ∧ QWF violation ∧
+        absQ violation = |(quantities.val.map absQ).sum - absQ final_executed| ∧
+        0 < absQ violation := by
+  obtain ⟨result, hresult, hspec⟩ := exists_ok_of_spec
+    (check_execution_quantity_spec final_executed quantities B hfinal hwf hresources hcap)
+  cases result with
+  | Established checked => exact False.elim (hne hspec.2.2.2.2)
+  | Refuted kind loc violation =>
+    obtain ⟨_, _, hkind, hvwf, hv, hpos⟩ := hspec
+    subst kind
+    exact ⟨loc, violation, hresult, hvwf, hv, hpos⟩
+  | Rejected reason => exact False.elim (hspec.2 ⟨hfinalnonnegative, hquantities⟩)
+
+/-- Negative keeper or fill quantities are structural rejection, never a compensating sum. -/
+theorem check_execution_quantity_rejected (final_executed : num.Q) (quantities : Slice num.Q)
+    (B : Nat) (hfinal : QWF final_executed) (hwf : ∀ q ∈ quantities.val, QWF q)
+    (hresources : SumResources quantities B)
+    (hcap : 2 * (quantities.val.length * (B + 1) + qLimbs final_executed) + 4 < Usize.max)
+    (hnegative : ¬ (0 ≤ absQ final_executed ∧ ∀ q ∈ quantities.val, 0 ≤ absQ q)) :
+    conservation.check_execution_quantity final_executed quantities =
+      ok (.Rejected .NegativeQuantity) := by
+  obtain ⟨result, hresult, hspec⟩ := exists_ok_of_spec
+    (check_execution_quantity_spec final_executed quantities B hfinal hwf hresources hcap)
+  cases result with
+  | Established checked => exact False.elim (hnegative ⟨hspec.1, hspec.2.1⟩)
+  | Refuted kind loc violation => exact False.elim (hnegative ⟨hspec.1, hspec.2.1⟩)
+  | Rejected reason =>
+    have hreason : reason = .NegativeQuantity := hspec.1
+    subst reason
+    exact hresult
 
 def ContinuationSpec (before debit after : ℚ) : certificate.Verdict num.Q → Prop
   | .Established slack => QWF slack ∧ 0 ≤ before ∧ 0 ≤ after ∧

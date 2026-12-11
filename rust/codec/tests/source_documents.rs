@@ -2,6 +2,63 @@ use exact::schema::SourceVersion;
 use view::{Event, Stamp, View};
 
 #[test]
+fn binary_fee_schedule_citations_bind_the_original_pdf_and_prepared_text() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let bundle = codec::provenance::load_source_bundle(&dir).expect("retained source bundle");
+    let declaration = bundle.declarations.iter().find_map(|event| {
+        if let Event::VenueTermDeclared(term) = event {
+            (term.id == "kalshi.taker_fee_quadratic").then(|| term.clone())
+        } else { None }
+    }).expect("actual published fee declaration");
+    let mut view = View::new();
+    for event in codec::accounting::archived_documents(&dir, &bundle.declarations) {
+        view.apply(1, Stamp { wall_ns: 1, monotonic_ns: 1 }, &event);
+    }
+    assert!(view.retained_governing_source(&declaration).is_none(), "binary PDF bytes are not UTF-8 citation text");
+    assert!(view.prepare_source_texts().expect("original PDF extraction") > 0);
+    let version = view.retained_governing_source(&declaration).expect("published PDF and exact extracted citation");
+    let prepared = view.source_text(&version).expect("bound PDF text");
+    assert!(prepared.original() == &version);
+    assert_eq!(prepared.extractor(), "pdf-extract/0.12.1");
+    assert!(!prepared.pages().is_empty());
+    assert_eq!(view.prepare_source_texts().expect("cached source preparation"), 0);
+    let mut changed = declaration;
+    changed.provenance[0].from = "constructed fee formula absent from the issuer PDF".to_owned();
+    assert!(view.retained_governing_source(&changed).is_none());
+}
+
+#[test]
+fn native_fractional_settlement_retains_the_authoritative_response() {
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../rows/evidence/fixtures/polymarket-us/rest_settlement_fractional.json"
+    )).expect("retained native response fixture");
+    let bytes = serde_json::to_vec(&fixture["payload"]).expect("native JSON");
+    let events = codec::decode_frame("polymarket-us", "rest/settlement", "", 0, &bytes)
+        .expect("authoritative settlement response");
+    let fixes: Vec<_> = events.iter().filter_map(|event| {
+        if let Event::Determination { value, preliminary, .. } = event {
+            Some((value, preliminary))
+        } else {
+            None
+        }
+    }).collect();
+    assert_eq!(fixes.len(), 1);
+    assert!(fixes[0].0 == &codec::num::parse_q_str("control", "settlement", "value", "0.57").expect("decimal"));
+    assert!(!fixes[0].1);
+    assert!(events.iter().any(|event| matches!(event,
+        Event::SourceServed { body: Some(body), .. } if body == &bytes)));
+
+    let mut malformed = fixture["payload"].clone();
+    malformed.as_object_mut().unwrap().remove("slug");
+    assert!(codec::decode_frame("polymarket-us", "rest/settlement", "", 0,
+        &serde_json::to_vec(&malformed).unwrap()).is_err());
+    malformed = fixture["payload"].clone();
+    malformed["settlement"] = serde_json::Value::Null;
+    assert!(codec::decode_frame("polymarket-us", "rest/settlement", "", 0,
+        &serde_json::to_vec(&malformed).unwrap()).is_err());
+}
+
+#[test]
 fn raw_document_frames_restore_exact_governing_bytes() {
     let url = "https://example.test/terms.pdf";
     let bytes = b"%PDF-1.7\n\x00governing source bytes\xff";

@@ -18,11 +18,27 @@ use crate::opt::Opt;
 /// Non-colliding structured counterexample location (eliminates flattened 1D index collisions).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WitnessLoc {
-    Index { index: usize },
-    Pair { primary: usize, secondary: usize },
-    Triple { primary: usize, secondary: usize, tertiary: usize },
-    PolicyPath { action: usize, outcome: usize, pool: usize, prefix: usize },
-    Pool { pool_id: u64 },
+    Index {
+        index: usize,
+    },
+    Pair {
+        primary: usize,
+        secondary: usize,
+    },
+    Triple {
+        primary: usize,
+        secondary: usize,
+        tertiary: usize,
+    },
+    PolicyPath {
+        action: usize,
+        outcome: usize,
+        pool: usize,
+        prefix: usize,
+    },
+    Pool {
+        pool_id: u64,
+    },
 }
 
 /// Positive MECE non-colliding classification of an admissible counterexample witness.
@@ -639,7 +655,11 @@ pub fn budget_risk_of_bounds(
         risk = risk.add(&f.qty.mul(&per));
         i += 1;
     }
-    risk.add(&sum_order_side_ticket_fees(books, &touched_buy, &touched_sell))
+    risk.add(&sum_order_side_ticket_fees(
+        books,
+        &touched_buy,
+        &touched_sell,
+    ))
 }
 
 /// Convenience budget risk when `payout_floors == [0, ..., 0]`.
@@ -886,12 +906,8 @@ fn check_tail_rays_against_budget(
 ) -> Verdict<bool> {
     let mut ri: usize = 0;
     while ri < tail_slope_constraints.len() {
-        let v = check_tail_ray_budget_row(
-            ri,
-            &tail_slope_constraints[ri],
-            touched_buy,
-            touched_sell,
-        );
+        let v =
+            check_tail_ray_budget_row(ri, &tail_slope_constraints[ri], touched_buy, touched_sell);
         match v {
             Verdict::Established { .. } => {
                 ri += 1;
@@ -1057,8 +1073,7 @@ pub fn check_tier1_bracket(
             reason: RejectReason::WeightMismatch,
         };
     }
-    let ticket_fees =
-        sum_order_side_ticket_fees(books, &totals.touched_buy, &totals.touched_sell);
+    let ticket_fees = sum_order_side_ticket_fees(books, &totals.touched_buy, &totals.touched_sell);
     let total_cost = totals.cost_before_tickets.add(&ticket_fees);
     if !eq_q(&total_cost, &bracket.primal.execution_cost) {
         return Verdict::Rejected {
@@ -1926,7 +1941,12 @@ fn min_over_knots(pieces: &[CertAffinePiece]) -> Q {
 
 /// Verify piece ordering and compute the exact global infimum over ALL `S in Q_{>= 0}`.
 pub fn check_piecewise_infimum(pieces: &[CertAffinePiece]) -> Verdict<Q> {
-    check_piecewise_infimum_on_domain(UnderlyingDomain::NonNegative, &Opt::None, &Opt::None, pieces)
+    check_piecewise_infimum_on_domain(
+        UnderlyingDomain::NonNegative,
+        &Opt::None,
+        &Opt::None,
+        pieces,
+    )
 }
 
 /// Verify piece ordering and compute the exact global infimum over the contract's full admissible
@@ -2216,7 +2236,10 @@ fn validate_conditioning_event_indices(indices: &[usize], num_worlds: usize) -> 
     Check::Ok { value: true }
 }
 
-fn check_conditioning_witness_static(w: &CertConditioningWitness, num_worlds: usize) -> Check<bool> {
+fn check_conditioning_witness_static(
+    w: &CertConditioningWitness,
+    num_worlds: usize,
+) -> Check<bool> {
     if !w.conditioning_mass_floor.is_positive() {
         return Check::Err {
             reason: RejectReason::ConditioningUncovered,
@@ -2307,8 +2330,10 @@ fn check_credal_anchors(cert: &CertTier2Credal) -> Verdict<bool> {
                 reason: RejectReason::InvalidProbabilityLaw,
             };
         }
-        let cond_mass =
-            anchor_conditioning_mass(&cert.anchors[ai], &cert.conditioning.conditioning_event_worlds);
+        let cond_mass = anchor_conditioning_mass(
+            &cert.anchors[ai],
+            &cert.conditioning.conditioning_event_worlds,
+        );
         if lt_q(&cond_mass, &cert.conditioning.conditioning_mass_floor) {
             return Verdict::Refuted {
                 kind: WitnessKind::ConditioningSupport,
@@ -3289,11 +3314,7 @@ fn max_post_cancel_by_pool(
     Check::Ok { value: floors }
 }
 
-fn check_coupled_pool_headroom(
-    pools: &[CertPoolBalance],
-    added: &[Q],
-    floors: &[Q],
-) -> Verdict<Q> {
+fn check_coupled_pool_headroom(pools: &[CertPoolBalance], added: &[Q], floors: &[Q]) -> Verdict<Q> {
     let mut total_headroom = Q::zero();
     let mut pi: usize = 0;
     while pi < pools.len() {
@@ -3733,7 +3754,15 @@ pub fn check_lp_primal(a: &[Vec<Q>], b: &[Q], primal: &[Q]) -> Verdict<bool> {
     }
     match check_lp_primal_nonneg(primal) {
         Verdict::Established { .. } => check_lp_primal_eq(a, b, primal),
-        Verdict::Refuted { kind, loc, violation } => Verdict::Refuted { kind, loc, violation },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        },
         Verdict::Rejected { reason } => Verdict::Rejected { reason },
     }
 }
@@ -4098,7 +4127,13 @@ mod tests {
             },
         };
         assert!(matches!(
-            check_tier1_bracket(&books, &[vec![Q::zero()]], &[], &Opt::None, &forged_single_ticket),
+            check_tier1_bracket(
+                &books,
+                &[vec![Q::zero()]],
+                &[],
+                &Opt::None,
+                &forged_single_ticket
+            ),
             Verdict::Rejected {
                 reason: RejectReason::CostMismatch
             }

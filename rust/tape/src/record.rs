@@ -139,6 +139,22 @@ pub enum Record {
         schema: u16,
         payload: Vec<u8>,
     },
+    /// Independent randomness durably appended before it is exposed to a policy chooser.
+    /// Blocks extend one immutable byte stream for the exact source/distribution context.
+    DecisionEntropy {
+        cut: Seq,
+        context_sha256: [u8; 32],
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    /// The complete selected native wire plan, committed before any order submission.
+    /// Neither this custody record nor its referenced economic record grants authorization.
+    PolicyCommitment {
+        cut: Seq,
+        decision_seq: Seq,
+        decision_sha256: [u8; 32],
+        native_bodies_sha256: [u8; 32],
+    },
     /// Operator authorization word binding the worst-case loss cap for a live run.
     Word {
         said: String,
@@ -168,6 +184,8 @@ const TAG_FORECAST: u8 = 5;
 const TAG_WORD: u8 = 6;
 const TAG_STOPPED: u8 = 7;
 const TAG_ECONOMIC_DECISION: u8 = 8;
+const TAG_DECISION_ENTROPY: u8 = 9;
+const TAG_POLICY_COMMITMENT: u8 = 10;
 
 fn put_u16(out: &mut Vec<u8>, val: u16) {
     out.extend_from_slice(&val.to_le_bytes());
@@ -435,6 +453,28 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             put_u16(&mut body, *schema);
             put_bytes(&mut body, payload)?;
         }
+        Record::DecisionEntropy { cut, context_sha256, offset, bytes } => {
+            if cut.0 > env.seq.0 || bytes.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    "decision entropy requires a recorded source cut and nonempty block"));
+            }
+            body.push(TAG_DECISION_ENTROPY);
+            put_u64(&mut body, cut.0);
+            body.extend_from_slice(context_sha256);
+            put_u64(&mut body, *offset);
+            put_bytes(&mut body, bytes)?;
+        }
+        Record::PolicyCommitment { cut, decision_seq, decision_sha256, native_bodies_sha256 } => {
+            if cut.0 > decision_seq.0 || decision_seq.0 >= env.seq.0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    "policy commitment requires its prior economic decision and evidence cut"));
+            }
+            body.push(TAG_POLICY_COMMITMENT);
+            put_u64(&mut body, cut.0);
+            put_u64(&mut body, decision_seq.0);
+            body.extend_from_slice(decision_sha256);
+            body.extend_from_slice(native_bodies_sha256);
+        }
     }
     if body.len() > MAX_ENVELOPE_BYTES {
         return Err(io::Error::new(
@@ -593,6 +633,31 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
                 schema,
                 payload,
             }
+        }
+        TAG_DECISION_ENTROPY => {
+            let cut = Seq(cur.u64()?);
+            let mut context_sha256 = [0u8; 32];
+            context_sha256.copy_from_slice(cur.take(32)?);
+            let offset = cur.u64()?;
+            let bytes = cur.bytes()?;
+            if cut.0 > seq.0 || bytes.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    "decision entropy requires a recorded source cut and nonempty block"));
+            }
+            Record::DecisionEntropy { cut, context_sha256, offset, bytes }
+        }
+        TAG_POLICY_COMMITMENT => {
+            let cut = Seq(cur.u64()?);
+            let decision_seq = Seq(cur.u64()?);
+            let mut decision_sha256 = [0u8; 32];
+            let mut native_bodies_sha256 = [0u8; 32];
+            decision_sha256.copy_from_slice(cur.take(32)?);
+            native_bodies_sha256.copy_from_slice(cur.take(32)?);
+            if cut.0 > decision_seq.0 || decision_seq.0 >= seq.0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    "policy commitment requires its prior economic decision and evidence cut"));
+            }
+            Record::PolicyCommitment { cut, decision_seq, decision_sha256, native_bodies_sha256 }
         }
         other => {
             return Err(io::Error::new(

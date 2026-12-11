@@ -1164,6 +1164,194 @@
   "20261210-kalshi-demo-rust-drill/exchanges.jsonl": {
    "bytes": 19330,
    "sha256": "82ba431bb7a1f7e49bb33417be314025d8d929f2be6ee11eee419c79ca818ac9"
+  },
+  "native-account-sources/envelopes.bin": {
+   "bytes": 500768,
+   "sha256": "8fe12b0ef8595c0efbb9f6e3e3b89ee16eb611c615cd2b00c2cc9e8240328af6"
+  },
+  "native-account-sources/issuer_receipt_0.json": {
+   "bytes": 41312,
+   "sha256": "1c731c265c0747c5265db543294d3ed1e0e1bfc4b91b066214d3136dd980e43b"
+  },
+  "native-account-sources/issuer_receipt_1.json": {
+   "bytes": 43136,
+   "sha256": "50d034a4cabfcdefc65062d7879c20d9816567d09ace5589d777a7c34d568972"
+  },
+  "native-account-sources/issuer_receipt_2.json": {
+   "bytes": 42233,
+   "sha256": "6b82e15075d8e60de1ec7b519b4b8868be9f776402065ba34fdb47a05f25a5b5"
+  },
+  "native-account-sources/issuer_receipt_3.json": {
+   "bytes": 29767,
+   "sha256": "ad3dcf09b0df157eda4bc9fb20b9343b45ef6281fdc1d54adb152eacc83ec896"
+  },
+  "native-account-sources/issuer_selection.json": {
+   "bytes": 742,
+   "sha256": "6e54c48fed6fd95c5d0379414bede86598735a98f0c703aaa6441eb69c4fd287"
+  },
+  "native-account-sources/public_selection.json": {
+   "bytes": 1299,
+   "sha256": "71610c95d3174f7c66558b7c5746f1275a7363e2a8082baec70abd68aef38d57"
+  },
+  "native-account-sources/receipt.json": {
+   "bytes": 1832,
+   "sha256": "778c7a6e924b9d144b78dd23e63955a97e9989785befa5e8fe35942a82dd797f"
+  },
+  "native-history-index/00005258.raw": {
+   "bytes": 134260,
+   "sha256": "5f4908c94034af57509683d60cb91f8f70d40a3871d791b84e8db0f05feadafb"
+  },
+  "native-history-index/index.json": {
+   "bytes": 9373,
+   "sha256": "57956f653eb5f1015accb8c1d9e2d41442a6ab93be03ac9f0e9b740aaa39a326"
+  },
+  "public-kalshi-current-events/manifest.json": {
+   "bytes": 423534,
+   "sha256": "b6a857c2ed13bfbd2bc49add02e5280a75a9694d2ab24a7fd9830ba5f577c277"
+  },
+  "public-kalshi-current-events/settled_page_00263.json.zst": {
+   "bytes": 141349,
+   "sha256": "3980ba8ce814120628f0e109daa9be44f04aeae7485ffa1181edc228aae7eda8"
+  },
+  "public-kalshi-current-events/settled_page_00264.json.zst": {
+   "bytes": 108770,
+   "sha256": "5140149e53ca6d3ec68935f783ea0e5a82fc2b089ecae5fc5eeb2e2fefb7a1b5"
+  },
+  "public-kalshi-current-events/settled_page_00265.json.zst": {
+   "bytes": 91021,
+   "sha256": "f26df60416726dc8e13114e180a9ac5bad08266ca1e5f49550e285bc19d1634a"
+  },
+  "public-kalshi-current-events/settled_page_00266.json.zst": {
+   "bytes": 135398,
+   "sha256": "b6555c086646cad80f19157940cd93d32f89604b81fc3fc2efad34d14511cacd"
+  },
+  "public-kalshi-current-events/settled_page_00273.json.zst": {
+   "bytes": 126233,
+   "sha256": "91d4d872656317db0edcd0a701f1f01328235a59512ca10b8a59800f50b07d31"
+  },
+  "public-kalshi-current-events/settled_page_00274.json.zst": {
+   "bytes": 118349,
+   "sha256": "a7ba56a619d1ba1280aecee19d148c8edc1cb24944b323db1556f9acadad0fb2"
+  },
+  "public-kalshi-current-events/settled_page_00275.json.zst": {
+   "bytes": 108263,
+   "sha256": "ce07de0811e52f3d0efce3ecac9434429d9c10016773c698c1ed44b13e0f4d5c"
+  },
+  "public-kalshi-custom-universe/manifest.json": {
+   "bytes": 2873559,
+   "sha256": "d72524095524950da0279b0a517d1fe5528592d7456dbc786304203ebd127a50"
+  },
+  "public-kalshi-custom-universe/series_0263_page_0001.json.zst": {
+   "bytes": 3928,
+   "sha256": "96081c9bd34dc6a7ffe2f3a1d48086240e3e1d97b751dd78036a25a3cca1efd1"
+  },
+  "public-kalshi-custom-universe/series_1238_page_0005.json.zst": {
+   "bytes": 54313,
+   "sha256": "bbcf2e679e832279426b8cd8a5abc6a6c7f6185fd130bcfb2372fa4df5777fdb"
+  },
+  "public-kalshi-custom-universe/series_1307_page_0001.json.zst": {
+   "bytes": 38875,
+   "sha256": "e7778a68ed975f73825fb85b84a4a81dcff19ba3b361e31da95e5dfb8f32902e"
+  },
+  "public-kalshi-fee-changes/c57db622a6662e1a8a2f393681e3dbedd4e847408bfa5de5bd305f29583a690e.json": {
+   "bytes": 17840,
+   "sha256": "c57db622a6662e1a8a2f393681e3dbedd4e847408bfa5de5bd305f29583a690e"
+  },
+  "public-kalshi-fee-changes/manifest.json": {
+   "bytes": 584,
+   "sha256": "c3224888891131aa1978793b35fe9ab0fcc4d8d69079cf5a7cf41806a07c1060"
+  },
+  "public-kalshi-game-score-universe/manifest.json": {
+   "bytes": 1108705,
+   "sha256": "68ca8f3cdfc50b40d1998263a4792e24cec1595c417f9ea12363328a8ec60469"
+  },
+  "public-kalshi-game-score-universe/series_0819_page_0001.json.zst": {
+   "bytes": 107726,
+   "sha256": "ed1a0aedd9e2e26e1d8fbbad8486d5d63b510793ecfeea9e44badf6d79581fdc"
+  },
+  "public-kalshi-game-score-universe/series_0819_page_0003.json.zst": {
+   "bytes": 92288,
+   "sha256": "43b32235cf1c94818bc5e1466c8ab35e8cd0189e5ff6bf3bb02ce07fc4012169"
+  },
+  "public-kalshi-game-score-universe/series_0890_page_0001.json.zst": {
+   "bytes": 64927,
+   "sha256": "53dbf8a79c1d133691409c42febbac9796f50fb9693615fb1a30cb50d3d2d242"
+  },
+  "public-kalshi-game-score-universe/series_0915_page_0001.json.zst": {
+   "bytes": 69085,
+   "sha256": "f187cdd9a701399d8a9628325b5b1adf121d1c25d1be594414cf7cad1514d6d0"
+  },
+  "public-kalshi-game-score-universe/series_0915_page_0002.json.zst": {
+   "bytes": 66687,
+   "sha256": "83587018e06c6412fd98a2dc0e938254b76a90b7c17e3756ec6278380ab5c8a0"
+  },
+  "public-kalshi-game-score-universe/series_0915_page_0022.json.zst": {
+   "bytes": 51785,
+   "sha256": "ff753e8c0a203225fd9af10b54249d27dbb3bf1b4ff141a50c9af6c42cd5f055"
+  },
+  "public-kalshi-game-score-universe/series_0974_page_0002.json.zst": {
+   "bytes": 56330,
+   "sha256": "964c3cf642516875eb8054c49ed385cf9ecb4882c9a6f17ef0068189c3e057c7"
+  },
+  "public-kalshi-long-horizon-universe/manifest.json": {
+   "bytes": 1831530,
+   "sha256": "ec014317f811f4e01d69ffda76c6c2bf9ff614c18305ec43d33a4a91f29933cf"
+  },
+  "public-kalshi-long-horizon-universe/series_1084_page_0001.json.zst": {
+   "bytes": 3332,
+   "sha256": "caa4dc5f0d6fb6c13ba51d3db6fa8165d7b4d1a209e019edadd570dd6824f8d7"
+  },
+  "public-kalshi-long-horizon-universe/series_2131_page_0001.json.zst": {
+   "bytes": 4371,
+   "sha256": "12c0cb042872e7385c7328490c96158af20f563a4a0bd8b9e063ecc5b10398a1"
+  },
+  "public-kalshi-series-universe/3811000648c712a6e9f241f9598deff6213f414591dea4e2f410c5d5c2990eb6.json": {
+   "bytes": 22953124,
+   "sha256": "3811000648c712a6e9f241f9598deff6213f414591dea4e2f410c5d5c2990eb6"
+  },
+  "public-kalshi-series-universe/manifest.json": {
+   "bytes": 406,
+   "sha256": "3ada8236f4b3f30be8f8d54645005fd9845c5b3039e7003a290eba61923a3af8"
+  },
+  "native-account-sources/original_tape/ledger_00000000.zst": {
+   "bytes": 3616912,
+   "sha256": "65500ae07a58f9282ebeb3f3174c228029d5d1e387ac9e2db3ba8211040616d1"
+  },
+  "native-account-sources/original_tape/ledger_00000001.zst": {
+   "bytes": 4733177,
+   "sha256": "f264f9f4c4ad0512c775a28a495a595caf6fb7d40c61e20720e296f87f19e67d"
+  },
+  "native-account-sources/original_tape/ledger_00000002.zst": {
+   "bytes": 5205111,
+   "sha256": "51fad462cc9e10f403bff92b06b1af02fe12a61b27c66427b3a7c05e8b579901"
+  },
+  "native-account-sources/original_tape/ledger_00000003.zst": {
+   "bytes": 2654435,
+   "sha256": "1ebc9917b84b12221683989de81b42d11e6cc6d2324b42f94d4cfeea7f7ab772"
+  },
+  "native-account-sources/original_tape/seg_00000000.zst": {
+   "bytes": 13466067,
+   "sha256": "c72042a8c9fbbc895f0c87cc6607e35568279fa95fb2bd323e5cdd76c3f388a7"
+  },
+  "native-account-sources/original_tape/seg_00000001.zst": {
+   "bytes": 12036249,
+   "sha256": "f8b67ba7d076d729e4f4b66ea86b13ead733be6d1addd00f726745af6467d5ef"
+  },
+  "native-account-sources/original_tape/seg_00000002.zst": {
+   "bytes": 13009197,
+   "sha256": "d0faa290b08ab85530fef0bcfd076aed1a730100f43e2670787da479bf1edf83"
+  },
+  "native-account-sources/original_tape/seg_00000003.zst": {
+   "bytes": 13218023,
+   "sha256": "b87a79871c829bf381cd00b85284cefa3ce21ac8b4b5d7e06dc941fe12d54d94"
+  },
+  "native-account-sources/original_tape/seg_00000004.zst": {
+   "bytes": 14291492,
+   "sha256": "673c02231edea0f58054dd925b07404eaf66f087a91162efd7630fed6dc32131"
+  },
+  "native-account-sources/original_tape/seg_00000005.zst": {
+   "bytes": 3750222,
+   "sha256": "2cb156eaddb5ff37c15a12da4205463050b421217773af07f80c556eb9a426bf"
   }
  }
 }

@@ -290,7 +290,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             .stated_filled_lower_bound
             .as_ref()
             .expect("count lower bound");
-        assert!(*lower == parse_q(prior_filled));
+        assert!(lower.amount == parse_q(prior_filled));
         assert_eq!(
             *at, lower_bound_cut,
             "cancellation must preserve the original observation cut"
@@ -404,8 +404,10 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             order_id: order_id.to_owned(),
             client_order_id: client.to_owned(),
             side: exact::schema::Side::Buy,
+            context: Vec::new(),
             limit: Q::zero(),
-            qty: parse_q("0.50"),
+            size: view::OrderSize::for_listing(parse_q("0.50"),
+                &exact::name::Agreement::of(Scoped::of(b"kalshi market", b""))),
             filled: None,
             terminal: true,
             status: "canceled".to_owned(),

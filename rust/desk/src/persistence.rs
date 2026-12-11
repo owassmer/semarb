@@ -10,7 +10,9 @@ use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 use exact::num::Mag;
+use exact::instant::UtcInstant;
 use reading::corpus::Corpus;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tape::blob::BlobStore;
 use tape::record::{EconomicBlobRef, Record, Seq, ECONOMIC_BLOB_SCHEMA, ECONOMIC_INLINE_SCHEMA};
@@ -19,10 +21,37 @@ use tape::store::TapeReader;
 use tape::submission::Submitter;
 use view::View;
 
-use crate::economic::{compile_view, decide_input_owned, EconomicDecision};
+use crate::economic::{
+    EconomicDecision, NativeTermQuery, compile_view_query, decide_input_owned, restore_policy_entropy,
+};
+use crate::policy_entropy::PolicyEntropyReceipt;
 use crate::Desk;
 
 pub const ECONOMIC_SCHEMA: u16 = ECONOMIC_INLINE_SCHEMA;
+
+/// Private capability minted only after original tape reconstruction, durable economic
+/// recording and a matching native-plan custody record. Public JSON cannot construct it.
+pub(crate) struct CommittedPolicyPlan {
+    cut: u64,
+    decision_sha256: [u8; 32],
+    native_bodies_sha256: [u8; 32],
+}
+
+fn native_bodies_digest(bodies: &[Vec<u8>]) -> Result<[u8; 32], String> {
+    let mut writer = InputDigest(Sha256::new());
+    serde_json::to_writer(&mut writer, bodies).map_err(|error| error.to_string())?;
+    Ok(writer.0.finalize())
+}
+
+impl CommittedPolicyPlan {
+    pub(crate) fn verify(&self, cut: u64, decision_digest: &[u8; 32], native_bodies: &[Vec<u8>]) -> Result<(), String> {
+        if self.cut != cut || &self.decision_sha256 != decision_digest ||
+            self.native_bodies_sha256 != native_bodies_digest(native_bodies)? {
+            return Err("the source decision or exact native wire bodies differ from their durable commitment".to_owned());
+        }
+        Ok(())
+    }
+}
 
 struct InputDigest(Sha256);
 
@@ -61,15 +90,36 @@ pub fn write_canonical_payload<W: Write>(
     decision.write_outcome_json_with_fields(writer, &fields)
 }
 
-/// Rebuild the native problem at the View's own recorded time, without a wall-clock override.
+/// Rebuild at the last original native observation point when present, otherwise at the
+/// recorded effective-time query. No current parameter snapshot is carried to a later cut.
 pub fn recompute(view: &View) -> Result<EconomicDecision, String> {
-    let at = view
-        .current_utc()
-        .ok_or("evidence cut has no recorded UTC time")?;
-    let input = {
-        let corpus = Corpus::from_view(view);
-        compile_view(view, &corpus, &at)
+    recompute_with_entropy(view, None)
+}
+
+fn recompute_with_entropy(
+    view: &View,
+    entropy: Option<PolicyEntropyReceipt>,
+) -> Result<EconomicDecision, String> {
+    let (query, query_reason) = match view.current_parameter_observation() {
+        Ok((cut, at)) => (NativeTermQuery::Observed { at, cut }, None),
+        Err(reason) => (
+            NativeTermQuery::Effective(
+                view.current_utc()
+                    .ok_or("evidence cut has no recorded UTC time")?,
+            ),
+            Some(reason),
+        ),
     };
+    let mut input = {
+        let corpus = Corpus::from_view(view);
+        compile_view_query(view, &corpus, query.query())
+    };
+    if let Some(reason) = query_reason {
+        input.record_parameter_query_reason(reason);
+    }
+    if let Some(receipt) = entropy {
+        restore_policy_entropy(&mut input, receipt)?;
+    }
     Ok(decide_input_owned(input))
 }
 
@@ -100,6 +150,11 @@ pub fn evidence_dependencies(view: &View) -> Result<Vec<Seq>, String> {
     }
     for book in view.books().values() {
         for record in &book.records {
+            include_record(&mut records, record, cut)?;
+        }
+    }
+    for fix in view.payout_fixes().values() {
+        for record in &fix.records {
             include_record(&mut records, record, cut)?;
         }
     }
@@ -249,6 +304,76 @@ pub fn persist_live_with_blob_store(
     Ok(Seq(seq))
 }
 
+fn recorded_at(tape_dir: &Path, sequence: Seq) -> Result<Record, String> {
+    let mut reader = TapeReader::open_with_rolling_limit(tape_dir, 0).map_err(|error| error.to_string())?;
+    while let Some(envelope) = reader.read_next().map_err(|error| error.to_string())? {
+        if envelope.seq == sequence {
+            return Ok(envelope.record);
+        }
+        if envelope.seq > sequence {
+            break;
+        }
+    }
+    Err(format!("durable custody receipt {} has no original permanent record", sequence.0))
+}
+
+/// Record the chosen plan before exposing any native submission. This is read-only custody:
+/// order dispatch and the operator's current authorization remain separate requirements.
+pub fn commit_policy_plan(
+    tape_dir: &Path,
+    store: &BlobStore,
+    view: &View,
+    decision: &mut EconomicDecision,
+    at: &UtcInstant,
+    deadline_monotonic_ns: u64,
+    id_prefix: &str,
+) -> Result<Seq, String> {
+    decision.check_production_admission()?;
+    decision.policy_entropy.as_ref()
+        .ok_or("the source policy has no complete selection receipt")?
+        .verify_journal(tape_dir)?;
+    let bodies = crate::decide::encode_economic_order_submissions(
+        decision, view, at, deadline_monotonic_ns, id_prefix)?;
+    let decision_sha256 = decision.decision_digest()?;
+    let native_bodies_sha256 = native_bodies_digest(&bodies)?;
+    let prepared = prepare(view, decision)?.archive_payload(store)?;
+    compare_record_with_blob_store(&prepared.record, view, store)?;
+    let decision_seq = persist_live_with_blob_store(tape_dir, store, view, decision)?;
+    if recorded_at(tape_dir, decision_seq)? != prepared.record {
+        return Err("economic custody receipt does not identify the original complete decision".to_owned());
+    }
+    let request = serde_json::to_vec(&json!({
+        "kind":"policy_commitment", "cut":decision.cut, "decision_seq":decision_seq.0,
+        "decision_sha256":decision_sha256, "native_bodies_sha256":native_bodies_sha256
+    })).map_err(|error| error.to_string())?;
+    let receipt = Submitter::decisions(tape_dir).send(&request)
+        .map_err(|error| format!("commit native policy plan: {error}"))?;
+    let mut fields = receipt.split(':');
+    let (Some("committed"), Some(sequence_field), None) =
+        (fields.next(), fields.next(), fields.next()) else {
+            return Err("invalid policy commitment receipt".to_owned());
+        };
+    let sequence = sequence_field.parse::<u64>().map_err(|error| error.to_string())?;
+    if sequence_field != sequence.to_string() {
+        return Err("noncanonical policy commitment sequence".to_owned());
+    }
+    let Record::PolicyCommitment { cut, decision_seq: original_seq,
+        decision_sha256: original_decision, native_bodies_sha256: original_bodies } =
+        recorded_at(tape_dir, Seq(sequence))? else {
+            return Err("native-plan receipt does not identify a policy commitment".to_owned());
+        };
+    if cut.0 != decision.cut || original_decision != decision_sha256 || original_bodies != native_bodies_sha256 {
+        return Err("native-plan custody receipt changed the source cut, complete decision or wire bodies".to_owned());
+    }
+    // An idempotent request may return the earlier identical commitment and decision record.
+    let original = recorded_at(tape_dir, original_seq)?;
+    compare_record_with_blob_store(&original, view, store)?;
+    decision.attach_commitment(CommittedPolicyPlan {
+        cut: decision.cut, decision_sha256, native_bodies_sha256,
+    });
+    Ok(Seq(sequence))
+}
+
 /// Compare generated canonical bytes with the retained payload using constant extra space.
 /// Equality also establishes valid canonical JSON: the expected bytes come from the serializer.
 struct PayloadComparison<R: Read> {
@@ -317,8 +442,25 @@ impl<R: Read> Write for PayloadComparison<R> {
     }
 }
 
-fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<R, String> {
-    let decision = recompute(view)?;
+#[derive(Deserialize)]
+struct RecordedEntropy {
+    policy_entropy: Option<PolicyEntropyReceipt>,
+}
+
+/// Read just the independent draw receipt; all other payload fields are skipped, not used as
+/// compiler inputs. The complete output is subsequently compared against fresh reconstruction.
+fn recorded_entropy<R: Read>(reader: R) -> Result<Option<PolicyEntropyReceipt>, String> {
+    let envelope: RecordedEntropy = serde_json::from_reader(reader)
+        .map_err(|error| format!("economic entropy receipt: {error}"))?;
+    Ok(envelope.policy_entropy)
+}
+
+fn compare_payload<R: Read>(
+    view: &View,
+    recorded: R,
+    entropy: Option<PolicyEntropyReceipt>,
+) -> Result<R, String> {
+    let decision = recompute_with_entropy(view, entropy)?;
     let mut comparison = PayloadComparison::new(recorded);
     write_canonical_payload(&decision, &mut comparison)?;
     comparison.finish()
@@ -359,7 +501,10 @@ fn compare_record_inner(
         ));
     }
     match *schema {
-        ECONOMIC_INLINE_SCHEMA => compare_payload(view, payload.as_slice()).map(|_| ()),
+        ECONOMIC_INLINE_SCHEMA => {
+            let entropy = recorded_entropy(payload.as_slice())?;
+            compare_payload(view, payload.as_slice(), entropy).map(|_| ())
+        }
         ECONOMIC_BLOB_SCHEMA => {
             let reference = EconomicBlobRef::decode(payload).map_err(|e| e.to_string())?;
             let store = store.ok_or("economic payload archive is not attached")?;
@@ -374,10 +519,17 @@ fn compare_record_inner(
             store
                 .verify_blob(&reference.sha256, Some(reference.bytes))
                 .map_err(unavailable)?;
+            let entropy_reader = store
+                .reader(reference.sha256, reference.bytes)
+                .map_err(unavailable)?;
+            let mut entropy_reader = BufReader::with_capacity(64 * 1024, entropy_reader);
+            let entropy = recorded_entropy(&mut entropy_reader)?;
+            entropy_reader.into_inner().finish().map_err(unavailable)?;
             let reader = store
                 .reader(reference.sha256, reference.bytes)
                 .map_err(unavailable)?;
-            let compared = compare_payload(view, BufReader::with_capacity(64 * 1024, reader))?;
+            let compared =
+                compare_payload(view, BufReader::with_capacity(64 * 1024, reader), entropy)?;
             compared.into_inner().finish().map_err(unavailable)
         }
         unknown => Err(format!("unsupported economic schema {unknown}")),
@@ -469,6 +621,9 @@ pub fn verify_tape_with_blob_dir(
                 desk.counts().decode_errors
             ));
         }
+        desk.fold_mut()
+            .prepare_source_texts()
+            .map_err(|error| format!("replay cut {} source text: {error}", cut.0))?;
         compare_record_with_blob_store(&envelope.record, desk.view(), &desk.blob_store())
             .map_err(|e| format!("decision {}: {e}", envelope.seq.0))?;
         report.matched += 1;

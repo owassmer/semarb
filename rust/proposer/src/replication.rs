@@ -618,9 +618,9 @@ pub fn evaluate_separator_lower_bound(
     }
     // Delegate exact additive clique lower-bound summation directly to `#![no_std]`
     // `exact::certificate::check_multi_underlying_additive_infimum`!
-    crate::qmath::verdict_to_result(
-        exact::certificate::check_multi_underlying_additive_infimum(&clique_bases),
-    )
+    crate::qmath::verdict_to_result(exact::certificate::check_multi_underlying_additive_infimum(
+        &clique_bases,
+    ))
 }
 
 /// **Monotone Coordinate-Ascent Separator-Message Optimizer (`docs/mathematics.md` line 221):**
@@ -1119,8 +1119,7 @@ impl PiecewiseAffinePayoff {
     /// Exact payoff at `(spot, side)` over the payoff's full domain (`Q_{>= 0}` or all of `Q`).
     pub fn eval_at(&self, spot: &Q, side: KnotSide) -> Q {
         if q_lt(spot, &self.pieces[0].start_knot) {
-            if let (Some(ls), Some(ll0)) = (&self.left_tail_slope, &self.left_limit_at_first_knot)
-            {
+            if let (Some(ls), Some(ll0)) = (&self.left_tail_slope, &self.left_limit_at_first_knot) {
                 return ll0.add(&ls.mul(&spot.sub(&self.pieces[0].start_knot)));
             }
         }
@@ -1217,7 +1216,11 @@ impl PiecewiseAffinePayoff {
                 Some(ll0),
             )
         } else {
-            (exact::certificate::UnderlyingDomain::NonNegative, None, None)
+            (
+                exact::certificate::UnderlyingDomain::NonNegative,
+                None,
+                None,
+            )
         };
 
         let mut out: Vec<AffinePiece> = Vec::with_capacity(knots.len());
@@ -2040,20 +2043,18 @@ pub fn evaluate_pbox_short_basket(
     ))?;
     // Certify unconditional structural floor over all focal elements directly through `#![no_std]`
     // `exact::certificate::check_multi_basis_payoff_infimum(DiscreteWorlds)`!
-    let unconditional_structural_floor = crate::qmath::verdict_to_result(
-        exact::certificate::check_multi_basis_payoff_infimum(&[
+    let unconditional_structural_floor =
+        crate::qmath::verdict_to_result(exact::certificate::check_multi_basis_payoff_infimum(&[
             exact::certificate::CertPayoffBasis::DiscreteWorlds {
                 payoffs: focal_floors,
             },
-        ]),
-    )?;
+        ]))?;
     let neg_caps: Vec<Q> = focal_elements.iter().map(|e| e.sup_cap.neg()).collect();
-    let global_sup = crate::qmath::verdict_to_result(
-        exact::certificate::check_multi_basis_payoff_infimum(&[
+    let global_sup =
+        crate::qmath::verdict_to_result(exact::certificate::check_multi_basis_payoff_infimum(&[
             exact::certificate::CertPayoffBasis::DiscreteWorlds { payoffs: neg_caps },
-        ]),
-    )?
-    .neg();
+        ]))?
+        .neg();
     let choquet_lower_expected_surplus = net_proceeds.sub(&choquet_cap.mul(max_leg_short_qty));
     Ok(PBoxShortBasketValuation {
         global_sup_cap: global_sup,

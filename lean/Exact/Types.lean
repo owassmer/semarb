@@ -305,7 +305,7 @@ inductive amount.Expr (I : Type _) (K : Type _) where
   amount.Expr I K
 
 /-- [exact::certificate::WitnessLoc]
-    Source: 'exact/src/certificate.rs', lines 20:0-26:1
+    Source: 'exact/src/certificate.rs', lines 20:0-42:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.WitnessLoc where
@@ -321,7 +321,7 @@ inductive certificate.WitnessLoc where
 | Pool : Std.U64 → certificate.WitnessLoc
 
 /-- [exact::certificate::WitnessKind]
-    Source: 'exact/src/certificate.rs', lines 30:0-78:1
+    Source: 'exact/src/certificate.rs', lines 46:0-94:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.WitnessKind where
@@ -374,7 +374,7 @@ inductive certificate.WitnessKind where
 | LiquidityResourceCapacity : certificate.WitnessKind
 
 /-- [exact::certificate::RejectReason]
-    Source: 'exact/src/certificate.rs', lines 82:0-149:1
+    Source: 'exact/src/certificate.rs', lines 98:0-165:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.RejectReason where
@@ -446,7 +446,7 @@ inductive certificate.RejectReason where
 | SparseCoordinateOrder : certificate.RejectReason
 
 /-- [exact::certificate::Verdict]
-    Source: 'exact/src/certificate.rs', lines 153:0-164:1
+    Source: 'exact/src/certificate.rs', lines 169:0-180:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.Verdict (T : Type _) where
@@ -459,7 +459,7 @@ inductive certificate.Verdict (T : Type _) where
 | Rejected : certificate.RejectReason → certificate.Verdict T
 
 /-- [exact::certificate::Check]
-    Source: 'exact/src/certificate.rs', lines 167:0-170:1 -/
+    Source: 'exact/src/certificate.rs', lines 183:0-186:1 -/
 @[discriminant isize]
 inductive certificate.Check (T : Type _) where
 | Ok : T → certificate.Check T
@@ -474,7 +474,7 @@ inductive opt.Opt (T : Type _) where
 | Some : T → opt.Opt T
 
 /-- [exact::certificate::CertBookLevel]
-    Source: 'exact/src/certificate.rs', lines 301:0-305:1
+    Source: 'exact/src/certificate.rs', lines 317:0-321:1
     Visibility: public -/
 structure certificate.CertBookLevel where
   price : num.Q
@@ -482,7 +482,7 @@ structure certificate.CertBookLevel where
   max_fee_per_ct : num.Q
 
 /-- [exact::certificate::CertInstrumentBook]
-    Source: 'exact/src/certificate.rs', lines 319:0-323:1
+    Source: 'exact/src/certificate.rs', lines 335:0-339:1
     Visibility: public -/
 structure certificate.CertInstrumentBook where
   asks : alloc.vec.Vec certificate.CertBookLevel
@@ -490,7 +490,7 @@ structure certificate.CertInstrumentBook where
   flat_ticket_fee : num.Q
 
 /-- [exact::certificate::CertFill]
-    Source: 'exact/src/certificate.rs', lines 387:0-392:1
+    Source: 'exact/src/certificate.rs', lines 403:0-408:1
     Visibility: public -/
 structure certificate.CertFill where
   instrument : Std.Usize
@@ -499,7 +499,7 @@ structure certificate.CertFill where
   qty : num.Q
 
 /-- [exact::certificate::CertBudget]
-    Source: 'exact/src/certificate.rs', lines 397:0-401:1
+    Source: 'exact/src/certificate.rs', lines 413:0-417:1
     Visibility: public -/
 structure certificate.CertBudget where
   loss : num.Q
@@ -507,7 +507,7 @@ structure certificate.CertBudget where
   payout_caps : alloc.vec.Vec num.Q
 
 /-- [exact::certificate::CertPrimal]
-    Source: 'exact/src/certificate.rs', lines 405:0-411:1
+    Source: 'exact/src/certificate.rs', lines 421:0-427:1
     Visibility: public -/
 structure certificate.CertPrimal where
   weights : alloc.vec.Vec num.Q
@@ -517,14 +517,14 @@ structure certificate.CertPrimal where
   lower_bound : num.Q
 
 /-- [exact::certificate::CertDualEntry]
-    Source: 'exact/src/certificate.rs', lines 415:0-418:1
+    Source: 'exact/src/certificate.rs', lines 431:0-434:1
     Visibility: public -/
 structure certificate.CertDualEntry where
   index : Std.Usize
   weight : num.Q
 
 /-- [exact::certificate::CertDual]
-    Source: 'exact/src/certificate.rs', lines 422:0-428:1
+    Source: 'exact/src/certificate.rs', lines 438:0-444:1
     Visibility: public -/
 structure certificate.CertDual where
   support : alloc.vec.Vec certificate.CertDualEntry
@@ -534,14 +534,14 @@ structure certificate.CertDual where
   upper_bound : num.Q
 
 /-- [exact::certificate::CertTier1Bracket]
-    Source: 'exact/src/certificate.rs', lines 432:0-435:1
+    Source: 'exact/src/certificate.rs', lines 448:0-451:1
     Visibility: public -/
 structure certificate.CertTier1Bracket where
   primal : certificate.CertPrimal
   dual : certificate.CertDual
 
 /-- [exact::certificate::CheckedBracket]
-    Source: 'exact/src/certificate.rs', lines 439:0-446:1
+    Source: 'exact/src/certificate.rs', lines 455:0-462:1
     Visibility: public -/
 structure certificate.CheckedBracket where
   lower_bound : num.Q
@@ -552,7 +552,7 @@ structure certificate.CheckedBracket where
   provably_dead : Bool
 
 /-- [exact::certificate::FillTotals]
-    Source: 'exact/src/certificate.rs', lines 503:0-508:1 -/
+    Source: 'exact/src/certificate.rs', lines 519:0-524:1 -/
 structure certificate.FillTotals where
   net_weights : alloc.vec.Vec num.Q
   touched_buy : alloc.vec.Vec Std.U8
@@ -560,14 +560,14 @@ structure certificate.FillTotals where
   cost_before_tickets : num.Q
 
 /-- [exact::fees::FeeTier]
-    Source: 'exact/src/fees.rs', lines 23:0-26:1
+    Source: 'exact/src/fees.rs', lines 33:0-36:1
     Visibility: public -/
 structure fees.FeeTier where
   upper_notional : opt.Opt num.Q
   rate : num.Q
 
 /-- [exact::fees::FeeSchedule]
-    Source: 'exact/src/fees.rs', lines 30:0-106:1
+    Source: 'exact/src/fees.rs', lines 40:0-118:1
     Visibility: public -/
 @[discriminant isize]
 inductive fees.FeeSchedule where
@@ -608,20 +608,20 @@ inductive fees.FeeSchedule where
   fees.FeeSchedule
 
 /-- [exact::certificate::QuadAcc]
-    Source: 'exact/src/certificate.rs', lines 1468:0-1471:1 -/
+    Source: 'exact/src/certificate.rs', lines 1483:0-1486:1 -/
 structure certificate.QuadAcc where
   raw_sum : opt.Opt num.Q
   count : Std.U64
 
 /-- [exact::certificate::BookedAcc]
-    Source: 'exact/src/certificate.rs', lines 1495:0-1499:1 -/
+    Source: 'exact/src/certificate.rs', lines 1510:0-1514:1 -/
 structure certificate.BookedAcc where
   has_fill : Bool
   first_fi : Std.Usize
   booked_var : opt.Opt num.Q
 
 /-- [exact::certificate::UnderlyingDomain]
-    Source: 'exact/src/certificate.rs', lines 1869:0-1874:1
+    Source: 'exact/src/certificate.rs', lines 1884:0-1889:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.UnderlyingDomain where
@@ -629,7 +629,7 @@ inductive certificate.UnderlyingDomain where
 | FullLine : certificate.UnderlyingDomain
 
 /-- [exact::certificate::CertAffinePiece]
-    Source: 'exact/src/certificate.rs', lines 1878:0-1883:1
+    Source: 'exact/src/certificate.rs', lines 1893:0-1898:1
     Visibility: public -/
 structure certificate.CertAffinePiece where
   start_knot : num.Q
@@ -638,7 +638,7 @@ structure certificate.CertAffinePiece where
   slope : num.Q
 
 /-- [exact::certificate::CertPayoffBasis]
-    Source: 'exact/src/certificate.rs', lines 1888:0-1900:1
+    Source: 'exact/src/certificate.rs', lines 1903:0-1915:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.CertPayoffBasis where
@@ -652,7 +652,7 @@ inductive certificate.CertPayoffBasis where
 | DiscreteWorlds : alloc.vec.Vec num.Q → certificate.CertPayoffBasis
 
 /-- [exact::certificate::CertConditioningWitness]
-    Source: 'exact/src/certificate.rs', lines 2126:0-2132:1
+    Source: 'exact/src/certificate.rs', lines 2146:0-2152:1
     Visibility: public -/
 structure certificate.CertConditioningWitness where
   conditioning_event_worlds : alloc.vec.Vec Std.Usize
@@ -662,7 +662,7 @@ structure certificate.CertConditioningWitness where
   determination_cut : opt.Opt Std.U64
 
 /-- [exact::certificate::CertTier2Credal]
-    Source: 'exact/src/certificate.rs', lines 2136:0-2151:1
+    Source: 'exact/src/certificate.rs', lines 2156:0-2171:1
     Visibility: public -/
 structure certificate.CertTier2Credal where
   anchors : alloc.vec.Vec (alloc.vec.Vec num.Q)
@@ -681,7 +681,7 @@ structure certificate.CertTier2Credal where
   conditioning : certificate.CertConditioningWitness
 
 /-- [exact::certificate::CheckedCredal]
-    Source: 'exact/src/certificate.rs', lines 2155:0-2159:1
+    Source: 'exact/src/certificate.rs', lines 2175:0-2179:1
     Visibility: public -/
 structure certificate.CheckedCredal where
   transported_pay_floor : num.Q
@@ -689,7 +689,7 @@ structure certificate.CheckedCredal where
   worst_world_downside : num.Q
 
 /-- [exact::certificate::CheckedGrowStep]
-    Source: 'exact/src/certificate.rs', lines 2163:0-2167:1
+    Source: 'exact/src/certificate.rs', lines 2183:0-2187:1
     Visibility: public -/
 structure certificate.CheckedGrowStep where
   realized_evalue : num.Q
@@ -697,7 +697,7 @@ structure certificate.CheckedGrowStep where
   max_null_expectation : num.Q
 
 /-- [exact::certificate::CertClearingRule]
-    Source: 'exact/src/certificate.rs', lines 2687:0-2718:1
+    Source: 'exact/src/certificate.rs', lines 2712:0-2743:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.CertClearingRule where
@@ -725,20 +725,20 @@ inductive certificate.CertClearingRule where
   certificate.CertClearingRule
 
 /-- [exact::certificate::WorstLeg]
-    Source: 'exact/src/certificate.rs', lines 2876:0-2879:1 -/
+    Source: 'exact/src/certificate.rs', lines 2901:0-2904:1 -/
 structure certificate.WorstLeg where
   pnl : num.Q
   leg : Std.Usize
 
 /-- [exact::certificate::WorstExposure]
-    Source: 'exact/src/certificate.rs', lines 2892:0-2896:1 -/
+    Source: 'exact/src/certificate.rs', lines 2917:0-2921:1 -/
 structure certificate.WorstExposure where
   pnl : num.Q
   world : Std.Usize
   leg : Std.Usize
 
 /-- [exact::certificate::CertPoolBalance]
-    Source: 'exact/src/certificate.rs', lines 3178:0-3182:1
+    Source: 'exact/src/certificate.rs', lines 3203:0-3207:1
     Visibility: public -/
 structure certificate.CertPoolBalance where
   pool_id : Std.U64
@@ -746,14 +746,14 @@ structure certificate.CertPoolBalance where
   existing_encumbrance : num.Q
 
 /-- [exact::certificate::CertPoolEntry]
-    Source: 'exact/src/certificate.rs', lines 3186:0-3189:1
+    Source: 'exact/src/certificate.rs', lines 3211:0-3214:1
     Visibility: public -/
 structure certificate.CertPoolEntry where
   pool_id : Std.U64
   amount : num.Q
 
 /-- [exact::certificate::CertEscrowStatus]
-    Source: 'exact/src/certificate.rs', lines 3381:0-3386:1
+    Source: 'exact/src/certificate.rs', lines 3402:0-3407:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.CertEscrowStatus where
@@ -763,7 +763,7 @@ inductive certificate.CertEscrowStatus where
 | Refunded : certificate.CertEscrowStatus
 
 /-- [exact::certificate::CertTreasuryOp]
-    Source: 'exact/src/certificate.rs', lines 3390:0-3394:1
+    Source: 'exact/src/certificate.rs', lines 3411:0-3415:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.CertTreasuryOp where
@@ -772,7 +772,7 @@ inductive certificate.CertTreasuryOp where
 | Refund : certificate.CertTreasuryOp
 
 /-- [exact::certificate::CheckedTreasuryTransition]
-    Source: 'exact/src/certificate.rs', lines 3398:0-3404:1
+    Source: 'exact/src/certificate.rs', lines 3419:0-3425:1
     Visibility: public -/
 structure certificate.CheckedTreasuryTransition where
   applied : Bool
@@ -782,7 +782,7 @@ structure certificate.CheckedTreasuryTransition where
   total_equity_after : num.Q
 
 /-- [exact::certificate::CertLpWitness]
-    Source: 'exact/src/certificate.rs', lines 3627:0-3640:1
+    Source: 'exact/src/certificate.rs', lines 3648:0-3661:1
     Visibility: public -/
 @[discriminant isize]
 inductive certificate.CertLpWitness where
@@ -901,6 +901,71 @@ structure decimal.Exponent where
   count : Std.Usize
   «end» : Std.Usize
 
+/-- [exact::fee_expression::FeeFillExpressions]
+    Source: 'exact/src/fee_expression.rs', lines 21:0-25:1
+    Visibility: public -/
+structure fee_expression.FeeFillExpressions where
+  quantity : amount.ScalarExpr Std.Usize
+  yes_price : amount.ScalarExpr Std.Usize
+  outlay_price : amount.ScalarExpr Std.Usize
+
+/-- [exact::fee_expression::CumulativeFeeStateExpressions]
+    Source: 'exact/src/fee_expression.rs', lines 28:0-33:1
+    Visibility: public -/
+structure fee_expression.CumulativeFeeStateExpressions where
+  raw : amount.ScalarExpr Std.Usize
+  collected : amount.ScalarExpr Std.Usize
+  price_raw : amount.ScalarExpr Std.Usize
+  price_rounded : amount.ScalarExpr Std.Usize
+
+/-- [exact::fee_expression::CumulativeFeeTotalsExpressions]
+    Source: 'exact/src/fee_expression.rs', lines 36:0-39:1
+    Visibility: public -/
+structure fee_expression.CumulativeFeeTotalsExpressions where
+  raw : amount.ScalarExpr Std.Usize
+  collected : amount.ScalarExpr Std.Usize
+
+/-- [exact::fee_expression::FeeExpression]
+    Source: 'exact/src/fee_expression.rs', lines 42:0-45:1
+    Visibility: public -/
+structure fee_expression.FeeExpression where
+  charge : amount.ScalarExpr Std.Usize
+  domain : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+
+/-- [exact::fee_expression::AccumulatorFeeExpression]
+    Source: 'exact/src/fee_expression.rs', lines 48:0-51:1
+    Visibility: public -/
+structure fee_expression.AccumulatorFeeExpression where
+  fee : fee_expression.FeeExpression
+  next_accumulated : amount.ScalarExpr Std.Usize
+
+/-- [exact::fee_expression::CumulativeFeeExpression]
+    Source: 'exact/src/fee_expression.rs', lines 54:0-60:1
+    Visibility: public -/
+structure fee_expression.CumulativeFeeExpression where
+  fee : fee_expression.FeeExpression
+  next_raw : amount.ScalarExpr Std.Usize
+  next_collected : amount.ScalarExpr Std.Usize
+  next_price_raw : amount.ScalarExpr Std.Usize
+  next_price_rounded : amount.ScalarExpr Std.Usize
+
+/-- [exact::fee_expression::CumulativeFeeCapExpression]
+    Source: 'exact/src/fee_expression.rs', lines 65:0-70:1
+    Visibility: public -/
+structure fee_expression.CumulativeFeeCapExpression where
+  fee : fee_expression.FeeExpression
+  next_raw : amount.ScalarExpr Std.Usize
+  next_collected : amount.ScalarExpr Std.Usize
+  rounded_cap : amount.ScalarExpr Std.Usize
+
+/-- [exact::fee_expression::TicketFeeExpression]
+    Source: 'exact/src/fee_expression.rs', lines 73:0-79:1
+    Visibility: public -/
+structure fee_expression.TicketFeeExpression where
+  fee : fee_expression.FeeExpression
+  next_paid : amount.ScalarExpr Std.Usize
+  remaining : amount.ScalarExpr Std.Usize
+
 /-- [exact::fees::FillTerm]
     Source: 'exact/src/fees.rs', lines 14:0-18:1
     Visibility: public -/
@@ -909,15 +974,25 @@ structure fees.FillTerm where
   yes_price : num.Q
   outlay_price : num.Q
 
+/-- [exact::fees::AccumulatorFillTerm]
+    Source: 'exact/src/fees.rs', lines 23:0-28:1
+    Visibility: public -/
+structure fees.AccumulatorFillTerm where
+  fill : fees.FillTerm
+  rate : num.Q
+  trade_rounding : amount.Rounding
+  trade_quantum : num.PosQ
+
 /-- [exact::fees::PriceLevelAccum]
-    Source: 'exact/src/fees.rs', lines 431:0-435:1 -/
+    Source: 'exact/src/fees.rs', lines 439:0-443:1
+    Visibility: public -/
 structure fees.PriceLevelAccum where
   price : num.Q
   cum_raw : num.Q
   prev_rounded : num.Q
 
 /-- [exact::fees::CashCheck]
-    Source: 'exact/src/fees.rs', lines 628:0-642:1
+    Source: 'exact/src/fees.rs', lines 690:0-704:1
     Visibility: public -/
 @[discriminant isize]
 inductive fees.CashCheck where
@@ -990,7 +1065,7 @@ inductive funding.LossRoom where
 | Invalid : funding.LossInvalid → funding.LossRoom
 
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 871:0-874:1 -/
+    Source: 'exact/src/funding.rs', lines 868:0-871:1 -/
 structure funding.Summed where
   total : num.Q
   invalid : opt.Opt funding.FundingInvalid
@@ -1673,8 +1748,228 @@ structure payout.Span where
   least : num.Q
   most : num.Q
 
+/-- [exact::policy_bellman::BellmanDirection]
+    Source: 'exact/src/policy_bellman.rs', lines 23:0-26:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_bellman.BellmanDirection where
+| Lower : policy_bellman.BellmanDirection
+| Upper : policy_bellman.BellmanDirection
+
+/-- [exact::policy_operator::SymbolicPosting]
+    Source: 'exact/src/policy_operator.rs', lines 177:0-184:1
+    Visibility: public -/
+structure policy_operator.SymbolicPosting where
+  occurrence_id : Std.U64
+  occurs : amount.ScalarExpr Std.Usize
+  term : conservation.PostingTerm
+  inputs : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+
+/-- [exact::policy_operator::SymbolicPath]
+    Source: 'exact/src/policy_operator.rs', lines 206:0-209:1
+    Visibility: public -/
+structure policy_operator.SymbolicPath where
+  opening : amount.ScalarExpr Std.Usize
+  postings : alloc.vec.Vec policy_operator.SymbolicPosting
+
+/-- [exact::policy_operator::SymbolicTransition]
+    Source: 'exact/src/policy_operator.rs', lines 318:0-322:1
+    Visibility: public -/
+structure policy_operator.SymbolicTransition where
+  constraints : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+  coordinates : alloc.vec.Vec policy_operator.SymbolicPath
+  elapsed : amount.ScalarExpr Std.Usize
+
+/-- [exact::policy_invariant::StateIncrement]
+    Source: 'exact/src/policy_invariant.rs', lines 576:0-579:1
+    Visibility: public -/
+structure policy_invariant.StateIncrement where
+  coordinate : Std.Usize
+  delta : amount.ScalarExpr Std.Usize
+
+/-- [exact::policy_invariant::EventUpdate]
+    Source: 'exact/src/policy_invariant.rs', lines 585:0-588:1
+    Visibility: public -/
+structure policy_invariant.EventUpdate where
+  substitution : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+  increments : alloc.vec.Vec policy_invariant.StateIncrement
+
+/-- [exact::policy_invariant::CashMaintenance]
+    Source: 'exact/src/policy_invariant.rs', lines 97:0-102:1
+    Visibility: public -/
+structure policy_invariant.CashMaintenance where
+  coordinate : Std.Usize
+  required : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+
+/-- [exact::policy_invariant::InvariantEvent]
+    Source: 'exact/src/policy_invariant.rs', lines 90:0-94:1
+    Visibility: public -/
+structure policy_invariant.InvariantEvent where
+  updated : alloc.vec.Vec Std.Usize
+  transition : policy_operator.SymbolicTransition
+  cash : alloc.vec.Vec policy_invariant.CashMaintenance
+
+/-- [exact::policy_invariant::StateConstraint]
+    Source: 'exact/src/policy_invariant.rs', lines 24:0-27:1
+    Visibility: public -/
+structure policy_invariant.StateConstraint where
+  coefficients : alloc.vec.Vec num.Q
+  remainder : amount.ScalarExpr Std.Usize
+
+/-- [exact::policy_interval::ScalarInterval]
+    Source: 'exact/src/policy_interval.rs', lines 12:0-15:1
+    Visibility: public -/
+structure policy_interval.ScalarInterval where
+  lower : num.Q
+  upper : num.Q
+
+/-- [exact::policy_invariant::InvariantProgram]
+    Source: 'exact/src/policy_invariant.rs', lines 105:0-116:1
+    Visibility: public -/
+structure policy_invariant.InvariantProgram where
+  dimension : Std.Usize
+  state : alloc.vec.Vec Std.Usize
+  initial : alloc.vec.Vec policy_invariant.StateConstraint
+  bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)
+  premises : alloc.vec.Vec policy_invariant.StateConstraint
+  events : alloc.vec.Vec policy_invariant.InvariantEvent
+  wealth : policy_invariant.StateConstraint
+
+/-- [exact::policy_residual::LogTerm]
+    Source: 'exact/src/policy_residual.rs', lines 18:0-21:1
+    Visibility: public -/
+structure policy_residual.LogTerm where
+  coefficient : num.Q
+  argument : amount.ScalarExpr Std.Usize
+
+/-- [exact::policy_residual::PolicyResidual]
+    Source: 'exact/src/policy_residual.rs', lines 24:0-27:1
+    Visibility: public -/
+structure policy_residual.PolicyResidual where
+  scalar : amount.ScalarExpr Std.Usize
+  logarithms : alloc.vec.Vec policy_residual.LogTerm
+
+/-- [exact::policy_binding::PolicyPostingRef]
+    Source: 'exact/src/policy_binding.rs', lines 21:0-25:1
+    Visibility: public -/
+structure policy_binding.PolicyPostingRef where
+  pool_id : Std.U64
+  occurrence_id : Std.U64
+  term_id : Std.U64
+
+/-- [exact::policy_binding::PolicyPlanLeg]
+    Source: 'exact/src/policy_binding.rs', lines 30:0-35:1
+    Visibility: public -/
+structure policy_binding.PolicyPlanLeg where
+  act_id : Std.U64
+  route_uses : alloc.vec.Vec liquidity.RouteUse
+  pool_debits : alloc.vec.Vec certificate.CertPoolEntry
+  outcome_postings : alloc.vec.Vec (alloc.vec.Vec
+    policy_binding.PolicyPostingRef)
+
+/-- [exact::policy_binding::PolicyPlanBinding]
+    Source: 'exact/src/policy_binding.rs', lines 38:0-41:1
+    Visibility: public -/
+structure policy_binding.PolicyPlanBinding where
+  action : Std.Usize
+  legs : alloc.vec.Vec policy_binding.PolicyPlanLeg
+
+/-- [exact::policy_binding::RecordedPolicyChoice]
+    Source: 'exact/src/policy_binding.rs', lines 47:0-50:1
+    Visibility: public -/
+structure policy_binding.RecordedPolicyChoice where
+  state : Std.Usize
+  draw : num.Q
+
+/-- [exact::policy_certificate::InputScaling]
+    Source: 'exact/src/policy_certificate.rs', lines 64:0-67:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_certificate.InputScaling where
+| Fixed : policy_certificate.InputScaling
+| Capital : policy_certificate.InputScaling
+
+/-- [exact::policy_certificate::PolicyPosting]
+    Source: 'exact/src/policy_certificate.rs', lines 52:0-61:1
+    Visibility: public -/
+structure policy_certificate.PolicyPosting where
+  occurrence : conservation.Occurrence
+  term : conservation.PostingTerm
+  posting : conservation.TermPosting
+  term_input_scaling : alloc.vec.Vec policy_certificate.InputScaling
+
+/-- [exact::sparse::SparseCoefficient]
+    Source: 'exact/src/sparse.rs', lines 22:0-26:1
+    Visibility: public -/
+structure sparse.SparseCoefficient where
+  row : Std.Usize
+  column : Std.Usize
+  value : num.Q
+
+/-- [exact::sparse::SparseMatrix]
+    Source: 'exact/src/sparse.rs', lines 29:0-33:1
+    Visibility: public -/
+structure sparse.SparseMatrix where
+  rows : Std.Usize
+  columns : Std.Usize
+  coefficients : alloc.vec.Vec sparse.SparseCoefficient
+
+/-- [exact::policy_domain::PolicyMomentDomain]
+    Source: 'exact/src/policy_domain.rs', lines 21:0-28:1
+    Visibility: public -/
+structure policy_domain.PolicyMomentDomain where
+  constraints : sparse.SparseMatrix
+  rhs : alloc.vec.Vec num.Q
+  probability : sparse.SparseMatrix
+  occupation : sparse.SparseMatrix
+
+/-- [exact::policy_certificate::PolicyLaw]
+    Source: 'exact/src/policy_certificate.rs', lines 121:0-124:1
+    Visibility: public -/
+structure policy_certificate.PolicyLaw where
+  law_id : Std.U64
+  domain : policy_domain.PolicyMomentDomain
+
+/-- [exact::policy_certificate::PolicyClock]
+    Source: 'exact/src/policy_certificate.rs', lines 94:0-99:1
+    Visibility: public -/
+structure policy_certificate.PolicyClock where
+  earliest : num.Q
+  latest : opt.Opt num.Q
+
+/-- [exact::policy_certificate::PolicyPoolPath]
+    Source: 'exact/src/policy_certificate.rs', lines 87:0-90:1
+    Visibility: public -/
+structure policy_certificate.PolicyPoolPath where
+  postings : alloc.vec.Vec policy_certificate.PolicyPosting
+  maintenance : alloc.vec.Vec num.Q
+
+/-- [exact::policy_certificate::PolicyOutcome]
+    Source: 'exact/src/policy_certificate.rs', lines 102:0-107:1
+    Visibility: public -/
+structure policy_certificate.PolicyOutcome where
+  next_state : Std.Usize
+  clock : policy_certificate.PolicyClock
+  pool_paths : alloc.vec.Vec policy_certificate.PolicyPoolPath
+
+/-- [exact::policy_certificate::PolicyAction]
+    Source: 'exact/src/policy_certificate.rs', lines 110:0-115:1
+    Visibility: public -/
+structure policy_certificate.PolicyAction where
+  from_state : Std.Usize
+  decision_id : Std.U64
+  outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome
+
+/-- [exact::policy_certificate::PolicyCoordinates]
+    Source: 'exact/src/policy_certificate.rs', lines 71:0-80:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_certificate.PolicyCoordinates where
+| CapitalNormalized : policy_certificate.PolicyCoordinates
+| NativeBalances : policy_certificate.PolicyCoordinates
+
 /-- [exact::policy_certificate::PolicyPool]
-    Source: 'exact/src/policy_certificate.rs', lines 34:0-39:1
+    Source: 'exact/src/policy_certificate.rs', lines 35:0-40:1
     Visibility: public -/
 structure policy_certificate.PolicyPool where
   pool_id : Std.U64
@@ -1683,69 +1978,14 @@ structure policy_certificate.PolicyPool where
   numeraire_rate : num.Q
 
 /-- [exact::policy_certificate::PolicyState]
-    Source: 'exact/src/policy_certificate.rs', lines 43:0-46:1
+    Source: 'exact/src/policy_certificate.rs', lines 44:0-47:1
     Visibility: public -/
 structure policy_certificate.PolicyState where
   information_class : Std.U64
   pools : alloc.vec.Vec policy_certificate.PolicyPool
 
-/-- [exact::policy_certificate::InputScaling]
-    Source: 'exact/src/policy_certificate.rs', lines 63:0-66:1
-    Visibility: public -/
-@[discriminant isize]
-inductive policy_certificate.InputScaling where
-| Fixed : policy_certificate.InputScaling
-| Capital : policy_certificate.InputScaling
-
-/-- [exact::policy_certificate::PolicyPosting]
-    Source: 'exact/src/policy_certificate.rs', lines 51:0-60:1
-    Visibility: public -/
-structure policy_certificate.PolicyPosting where
-  occurrence : conservation.Occurrence
-  term : conservation.PostingTerm
-  posting : conservation.TermPosting
-  term_input_scaling : alloc.vec.Vec policy_certificate.InputScaling
-
-/-- [exact::policy_certificate::PolicyCoordinates]
-    Source: 'exact/src/policy_certificate.rs', lines 70:0-79:1
-    Visibility: public -/
-@[discriminant isize]
-inductive policy_certificate.PolicyCoordinates where
-| CapitalNormalized : policy_certificate.PolicyCoordinates
-| NativeBalances : policy_certificate.PolicyCoordinates
-
-/-- [exact::policy_certificate::PolicyPoolPath]
-    Source: 'exact/src/policy_certificate.rs', lines 86:0-89:1
-    Visibility: public -/
-structure policy_certificate.PolicyPoolPath where
-  postings : alloc.vec.Vec policy_certificate.PolicyPosting
-  maintenance : alloc.vec.Vec num.Q
-
-/-- [exact::policy_certificate::PolicyOutcome]
-    Source: 'exact/src/policy_certificate.rs', lines 93:0-98:1
-    Visibility: public -/
-structure policy_certificate.PolicyOutcome where
-  next_state : Std.Usize
-  elapsed : num.Q
-  pool_paths : alloc.vec.Vec policy_certificate.PolicyPoolPath
-
-/-- [exact::policy_certificate::PolicyAction]
-    Source: 'exact/src/policy_certificate.rs', lines 101:0-106:1
-    Visibility: public -/
-structure policy_certificate.PolicyAction where
-  from_state : Std.Usize
-  decision_id : Std.U64
-  outcomes : alloc.vec.Vec policy_certificate.PolicyOutcome
-
-/-- [exact::policy_certificate::PolicyLaw]
-    Source: 'exact/src/policy_certificate.rs', lines 110:0-114:1
-    Visibility: public -/
-structure policy_certificate.PolicyLaw where
-  law_id : Std.U64
-  probabilities : alloc.vec.Vec (alloc.vec.Vec num.Q)
-
 /-- [exact::policy_certificate::PolicyModel]
-    Source: 'exact/src/policy_certificate.rs', lines 117:0-122:1
+    Source: 'exact/src/policy_certificate.rs', lines 127:0-132:1
     Visibility: public -/
 structure policy_certificate.PolicyModel where
   coordinates : policy_certificate.PolicyCoordinates
@@ -1753,8 +1993,15 @@ structure policy_certificate.PolicyModel where
   actions : alloc.vec.Vec policy_certificate.PolicyAction
   laws : alloc.vec.Vec policy_certificate.PolicyLaw
 
+/-- [exact::policy_binding::ChoiceDomain]
+    Source: 'exact/src/policy_binding.rs', lines 307:0-310:1
+    Visibility: public -/
+structure policy_binding.ChoiceDomain where
+  states : Std.Usize
+  actions : alloc.vec.Vec Std.Usize
+
 /-- [exact::policy_certificate::ExpressionScaling]
-    Source: 'exact/src/policy_certificate.rs', lines 127:0-131:1
+    Source: 'exact/src/policy_certificate.rs', lines 137:0-141:1
     Visibility: public -/
 @[discriminant isize]
 inductive policy_certificate.ExpressionScaling where
@@ -1763,7 +2010,7 @@ inductive policy_certificate.ExpressionScaling where
 | Capital : policy_certificate.ExpressionScaling
 
 /-- [exact::policy_certificate::PolicyActionMoments]
-    Source: 'exact/src/policy_certificate.rs', lines 301:0-306:1
+    Source: 'exact/src/policy_certificate.rs', lines 311:0-316:1
     Visibility: public -/
 structure policy_certificate.PolicyActionMoments where
   gain_lower : num.Q
@@ -1772,10 +2019,12 @@ structure policy_certificate.PolicyActionMoments where
   next_state_probability : alloc.vec.Vec num.Q
 
 /-- [exact::policy_certificate::PolicyWitness]
-    Source: 'exact/src/policy_certificate.rs', lines 309:0-323:1
+    Source: 'exact/src/policy_certificate.rs', lines 319:0-339:1
     Visibility: public -/
 structure policy_certificate.PolicyWitness where
   action_probability : alloc.vec.Vec num.Q
+  law_lifts : alloc.vec.Vec (alloc.vec.Vec num.Q)
+  lower_domain_duals : alloc.vec.Vec (alloc.vec.Vec (alloc.vec.Vec num.Q))
   occupancy : alloc.vec.Vec (alloc.vec.Vec num.Q)
   lower_bias : alloc.vec.Vec (alloc.vec.Vec num.Q)
   upper_law : Std.Usize
@@ -1785,7 +2034,7 @@ structure policy_certificate.PolicyWitness where
   maximum_gap : num.Q
 
 /-- [exact::policy_certificate::CheckedPolicy]
-    Source: 'exact/src/policy_certificate.rs', lines 328:0-334:1
+    Source: 'exact/src/policy_certificate.rs', lines 344:0-350:1
     Visibility: public -/
 structure policy_certificate.CheckedPolicy where
   lower_rate : num.Q
@@ -1795,29 +2044,295 @@ structure policy_certificate.CheckedPolicy where
   stationary_gain_upper : alloc.vec.Vec num.Q
 
 /-- [exact::policy_certificate::OutcomeCash]
-    Source: 'exact/src/policy_certificate.rs', lines 683:0-686:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 699:0-702:1 -/
 structure policy_certificate.OutcomeCash where
   final_cash : alloc.vec.Vec num.Q
   wealth : num.Q
 
+/-- [exact::policy_domain::PolicyLawPoint]
+    Source: 'exact/src/policy_domain.rs', lines 31:0-34:1
+    Visibility: public -/
+structure policy_domain.PolicyLawPoint where
+  probability : alloc.vec.Vec num.Q
+  occupation : alloc.vec.Vec num.Q
+
 /-- [exact::policy_certificate::PolicyLawGains]
-    Source: 'exact/src/policy_certificate.rs', lines 1214:0-1217:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1322:0-1325:1 -/
 structure policy_certificate.PolicyLawGains where
   lower : num.Q
   upper : num.Q
 
 /-- [exact::policy_certificate::PolicyStateTotals]
-    Source: 'exact/src/policy_certificate.rs', lines 1259:0-1263:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1367:0-1371:1 -/
 structure policy_certificate.PolicyStateTotals where
   flow : num.Q
   mass : num.Q
   lower_excess : num.Q
 
 /-- [exact::policy_certificate::PolicyStationaryGains]
-    Source: 'exact/src/policy_certificate.rs', lines 1432:0-1435:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1540:0-1543:1 -/
 structure policy_certificate.PolicyStationaryGains where
   lower : alloc.vec.Vec num.Q
   upper : alloc.vec.Vec num.Q
+
+/-- [exact::policy_entropy::DrawDomain]
+    Source: 'exact/src/policy_entropy.rs', lines 12:0-17:1
+    Visibility: public -/
+structure policy_entropy.DrawDomain where
+  modulus : num.PosMag
+  bytes_per_attempt : Std.Usize
+  byte_range : num.Mag
+  accepted_range : num.Mag
+
+/-- [exact::policy_entropy::EntropyChoice]
+    Source: 'exact/src/policy_entropy.rs', lines 20:0-26:1
+    Visibility: public -/
+structure policy_entropy.EntropyChoice where
+  choice : policy_binding.RecordedPolicyChoice
+  action : Std.Usize
+  consumed : Std.Usize
+  attempts : Std.Usize
+  modulus : num.PosMag
+
+/-- [exact::policy_entropy::DrawProgress]
+    Source: 'exact/src/policy_entropy.rs', lines 29:0-37:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_entropy.DrawProgress where
+| Complete : policy_entropy.EntropyChoice → policy_entropy.DrawProgress
+| More : Std.Usize → policy_entropy.DrawProgress
+
+/-- [exact::policy_growth::ConditionalMoments]
+    Source: 'exact/src/policy_growth.rs', lines 31:0-33:1
+    Visibility: public -/
+structure policy_growth.ConditionalMoments where
+  features : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+
+/-- [exact::policy_growth::BellmanParameters]
+    Source: 'exact/src/policy_growth.rs', lines 36:0-40:1
+    Visibility: public -/
+structure policy_growth.BellmanParameters where
+  rate : num.Q
+  bias : policy_residual.PolicyResidual
+  log_terms : Std.U64
+
+/-- [exact::policy_invariant::ImplicationProof]
+    Source: 'exact/src/policy_invariant.rs', lines 31:0-51:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_invariant.ImplicationProof where
+| Region : alloc.vec.Vec num.Q → policy_invariant.ImplicationProof
+| Split :
+  Std.Usize →
+  num.Q →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof
+| Bounds :
+  Std.Usize →
+  policy_interval.ScalarInterval →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof →
+  policy_invariant.ImplicationProof
+
+/-- [exact::policy_log_bound::LogComparisonWitness]
+    Source: 'exact/src/policy_log_bound.rs', lines 38:0-46:1
+    Visibility: public -/
+structure policy_log_bound.LogComparisonWitness where
+  numerator : Std.Usize
+  denominator : Std.Usize
+  coefficient : num.PosQ
+  ratio : num.PosQ
+  denominator_floor : num.Q
+  floor_proof : policy_invariant.ImplicationProof
+  comparison_proof : policy_invariant.ImplicationProof
+
+/-- [exact::policy_log_bound::LogBoundWitness]
+    Source: 'exact/src/policy_log_bound.rs', lines 23:0-32:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_log_bound.LogBoundWitness where
+| Monotone :
+  num.Q →
+  policy_invariant.ImplicationProof →
+  policy_log_bound.LogBoundWitness
+| Tangent :
+  num.Q →
+  policy_invariant.ImplicationProof →
+  num.PosQ →
+  policy_log_bound.LogBoundWitness
+
+/-- [exact::policy_log_bound::ResidualCertificate]
+    Source: 'exact/src/policy_log_bound.rs', lines 49:0-65:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_log_bound.ResidualCertificate where
+| Implication :
+  policy_invariant.ImplicationProof →
+  policy_log_bound.ResidualCertificate
+| LogBounds :
+  alloc.vec.Vec policy_log_bound.LogBoundWitness →
+  policy_invariant.ImplicationProof →
+  policy_log_bound.ResidualCertificate
+| LogComparisons :
+  alloc.vec.Vec policy_log_bound.LogComparisonWitness →
+  alloc.vec.Vec policy_log_bound.LogBoundWitness →
+  policy_invariant.ImplicationProof →
+  policy_log_bound.ResidualCertificate
+
+/-- [exact::policy_growth::BiasBoundsWitness]
+    Source: 'exact/src/policy_growth.rs', lines 43:0-48:1
+    Visibility: public -/
+structure policy_growth.BiasBoundsWitness where
+  initial_lower : num.Q
+  continuing_upper : num.Q
+  initial_lower_proof : policy_log_bound.ResidualCertificate
+  continuing_upper_proof : policy_log_bound.ResidualCertificate
+
+/-- [exact::policy_growth::EventBellmanWitness]
+    Source: 'exact/src/policy_growth.rs', lines 51:0-56:1
+    Visibility: public -/
+structure policy_growth.EventBellmanWitness where
+  moment_multipliers : alloc.vec.Vec num.Q
+  residual : policy_log_bound.ResidualCertificate
+  elapsed_nonnegative : policy_invariant.ImplicationProof
+
+/-- [exact::policy_growth::PolicyGrowthWitness]
+    Source: 'exact/src/policy_growth.rs', lines 59:0-63:1
+    Visibility: public -/
+structure policy_growth.PolicyGrowthWitness where
+  parameters : policy_growth.BellmanParameters
+  bias_bounds : policy_growth.BiasBoundsWitness
+  events : alloc.vec.Vec policy_growth.EventBellmanWitness
+
+/-- [exact::policy_invariant::InvariantWitness]
+    Source: 'exact/src/policy_invariant.rs', lines 119:0-124:1
+    Visibility: public -/
+structure policy_invariant.InvariantWitness where
+  invariants : alloc.vec.Vec policy_invariant.StateConstraint
+  positive_wealth_floor : num.Q
+  proofs : alloc.vec.Vec policy_invariant.ImplicationProof
+
+/-- [exact::policy_log_bound::LogReduction]
+    Source: 'exact/src/policy_log_bound.rs', lines 334:0-337:1 -/
+structure policy_log_bound.LogReduction where
+  scalar : amount.ScalarExpr Std.Usize
+  coefficients : alloc.vec.Vec num.Q
+
+/-- [exact::policy_invariant::InvariantClaimGroup]
+    Source: 'exact/src/policy_invariant.rs', lines 759:0-763:1
+    Visibility: public -/
+structure policy_invariant.InvariantClaimGroup where
+  targets : alloc.vec.Vec policy_invariant.StateConstraint
+  premises : alloc.vec.Vec policy_invariant.StateConstraint
+  bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)
+
+/-- [exact::policy_invariant::Implication]
+    Source: 'exact/src/policy_invariant.rs', lines 127:0-131:1
+    Visibility: public -/
+structure policy_invariant.Implication where
+  target : policy_invariant.StateConstraint
+  premises : alloc.vec.Vec policy_invariant.StateConstraint
+  bounds : alloc.vec.Vec (opt.Opt policy_interval.ScalarInterval)
+
+/-- [exact::policy_map::MapCell]
+    Source: 'exact/src/policy_map.rs', lines 26:0-31:1
+    Visibility: public -/
+structure policy_map.MapCell where
+  key : alloc.vec.Vec num.Q
+  values : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+
+/-- [exact::policy_map::MapSchema]
+    Source: 'exact/src/policy_map.rs', lines 36:0-41:1
+    Visibility: public -/
+structure policy_map.MapSchema where
+  key : alloc.vec.Vec Std.Usize
+  values : alloc.vec.Vec Std.Usize
+  initial : alloc.vec.Vec policy_map.MapCell
+  default_values : alloc.vec.Vec num.Q
+
+/-- [exact::policy_map::MapAccess]
+    Source: 'exact/src/policy_map.rs', lines 46:0-50:1
+    Visibility: public -/
+structure policy_map.MapAccess where
+  key : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+  values : alloc.vec.Vec Std.Usize
+  increments : alloc.vec.Vec (amount.ScalarExpr Std.Usize)
+
+/-- [exact::policy_map::MapAggregate]
+    Source: 'exact/src/policy_map.rs', lines 55:0-58:1
+    Visibility: public -/
+structure policy_map.MapAggregate where
+  coordinate : Std.Usize
+  contribution : amount.ScalarExpr Std.Usize
+
+/-- [exact::policy_map::MapClaimGroup]
+    Source: 'exact/src/policy_map.rs', lines 61:0-64:1
+    Visibility: public -/
+structure policy_map.MapClaimGroup where
+  state : alloc.vec.Vec Std.Usize
+  claims : policy_invariant.InvariantClaimGroup
+
+/-- [exact::policy_map_program::MapDeclaration]
+    Source: 'exact/src/policy_map_program.rs', lines 35:0-38:1
+    Visibility: public -/
+structure policy_map_program.MapDeclaration where
+  schema : policy_map.MapSchema
+  aggregates : alloc.vec.Vec policy_map.MapAggregate
+
+/-- [exact::policy_map_program::MapEvent]
+    Source: 'exact/src/policy_map_program.rs', lines 41:0-44:1
+    Visibility: public -/
+structure policy_map_program.MapEvent where
+  accesses : alloc.vec.Vec (alloc.vec.Vec policy_map.MapAccess)
+
+/-- [exact::policy_map_program::MapProgram]
+    Source: 'exact/src/policy_map_program.rs', lines 47:0-51:1
+    Visibility: public -/
+structure policy_map_program.MapProgram where
+  maps : alloc.vec.Vec policy_map_program.MapDeclaration
+  events : alloc.vec.Vec policy_map_program.MapEvent
+
+/-- [exact::policy_map_program::MapInvariantWitness]
+    Source: 'exact/src/policy_map_program.rs', lines 54:0-59:1
+    Visibility: public -/
+structure policy_map_program.MapInvariantWitness where
+  global : policy_invariant.InvariantWitness
+  predicates : alloc.vec.Vec (alloc.vec.Vec (amount.ScalarExpr Std.Usize))
+
+/-- [exact::policy_map_program::MapClaimCursor]
+    Source: 'exact/src/policy_map_program.rs', lines 64:0-90:1
+    Visibility: public -/
+@[discriminant isize]
+inductive policy_map_program.MapClaimCursor where
+| GlobalInitial : policy_map_program.MapClaimCursor
+| InitialCell : Std.Usize → Std.Usize → policy_map_program.MapClaimCursor
+| InitialAggregate :
+  Std.Usize →
+  Std.Usize →
+  Bool →
+  policy_map_program.MapClaimCursor
+| GlobalEvent : Std.Usize → policy_map_program.MapClaimCursor
+| EventCell :
+  Std.Usize →
+  Std.Usize →
+  Std.Usize →
+  policy_map_program.MapClaimCursor
+| EventAggregate :
+  Std.Usize →
+  Std.Usize →
+  Std.Usize →
+  Bool →
+  policy_map_program.MapClaimCursor
+| Complete : policy_map_program.MapClaimCursor
+
+/-- [exact::policy_map_program::MapClaimStep]
+    Source: 'exact/src/policy_map_program.rs', lines 92:0-95:1
+    Visibility: public -/
+structure policy_map_program.MapClaimStep where
+  next : policy_map_program.MapClaimCursor
+  group : opt.Opt policy_map.MapClaimGroup
 
 /-- [exact::schema::SourceVersion]
     Source: 'exact/src/schema.rs', lines 130:0-133:1
@@ -1946,22 +2461,6 @@ structure schema.BookLevel where
 inductive schema.BookExtent where
 | Full : schema.BookExtent
 | Top : schema.BookExtent
-
-/-- [exact::sparse::SparseCoefficient]
-    Source: 'exact/src/sparse.rs', lines 22:0-26:1
-    Visibility: public -/
-structure sparse.SparseCoefficient where
-  row : Std.Usize
-  column : Std.Usize
-  value : num.Q
-
-/-- [exact::sparse::SparseMatrix]
-    Source: 'exact/src/sparse.rs', lines 29:0-33:1
-    Visibility: public -/
-structure sparse.SparseMatrix where
-  rows : Std.Usize
-  columns : Std.Usize
-  coefficients : alloc.vec.Vec sparse.SparseCoefficient
 
 /-- [exact::sparse::SparseGrowthProblem]
     Source: 'exact/src/sparse.rs', lines 37:0-47:1

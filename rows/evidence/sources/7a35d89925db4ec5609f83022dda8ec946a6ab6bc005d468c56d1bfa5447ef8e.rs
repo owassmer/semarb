@@ -1,0 +1,3165 @@
+//! Venue-agnostic protocol acquisition engines driven strictly by declarative [`FeedManifestSpec`]
+//! data loaded from `rows/sources/<origin>.json`.
+//!
+//! Three generic protocol engines cover every connected venue without venue- or symbol-hardcoded
+//! Rust loops:
+//! 1. [`run_rest_manifest_poller`]: generic REST pagination engine (`Single`, cycle-safe `Cursor`,
+//!    `Offset`, `PageToken`, and `PerAccountWallet`), dynamic symbol discovery waking WS workers
+//!    immediately, governing-URL enqueuing onto [`GoverningQueue`], live rate-limit override
+//!    adaptation on [`RateGovernor`], and unbroken genesis `FRAME_KIND_HISTORY_COMPLETE` stamping.
+//! 2. [`run_sharded_ws_worker`]: generic diff-only chunked sharded WebSocket engine with FNV-1a
+//!    deterministic symbol partitioning, [`WakeablePoll`] instant startup/rollover wakeup,
+//!    handshake or per-message JWT authentication, Ping liveness, and idle reconnect.
+//! 3. [`run_brokerage_session_worker`]: generic request-scoped brokerage session engine (TWS
+//!    protobuf) driven by declarative [`BrokerageSessionSpec`] discovery queries, full L2 depth +
+//!    L1 RTVolume subscriptions, read-only `whatIfOrder` funding/margin previews (single & atomic
+//!    multi-leg `BAG`), and permanent `Direction::Out` subscription recording for exact replay
+//!    equivalence.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use codec::FRAME_KIND_HISTORY_COMPLETE;
+use serde_json::{json, Value};
+use tape::clock;
+use tape::record::{Direction, Record};
+use tape::retention::StorageClass;
+use view::{
+    BrokerageSessionSpec, ContractDiscoveryQuery, FeedManifestSpec, FeedPriority, PaginationSpec,
+    RestHostKind, SymbolExtractSpec, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+};
+use wire::credentials::Credentials;
+use wire::http1::{HttpConnection, Response};
+use wire::ntp;
+use wire::poll::{WakeHandle, WakeablePoll};
+use wire::sign::{sha256, Header};
+use wire::tls::{ShutdownHandle, TrustStore};
+use wire::tws::TwsConnection;
+use wire::ws::{WsConnection, WsMessage};
+
+use crate::governing::GoverningQueue;
+use crate::governor::{Priority, RateGovernor};
+use crate::{AsyncTapeSink, HandleGuard, StopSignal, TwsConfig};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_POLL_SLICE: Duration = Duration::from_secs(5);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_IDLE_RECONNECT: Duration = Duration::from_secs(45);
+const HTTP_OK_FRAME_KIND: u16 = 200;
+
+fn map_priority(p: FeedPriority) -> Priority {
+    match p {
+        FeedPriority::LiveDiscovery => Priority::LiveDiscovery,
+        FeedPriority::HistoryBackfill => Priority::HistoryBackfill,
+    }
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn append_query_param(base: &str, key: &str, value: &str) -> String {
+    let sep = if base.bytes().any(|b| b == b'?') {
+        '&'
+    } else {
+        '?'
+    };
+    format!("{base}{sep}{key}={value}")
+}
+
+/// Deterministic FNV-1a 64-bit shard selector partitioning symbols cleanly across parallel WS
+/// connections with zero overlap.
+fn shard_of_symbol(symbol: &str, shard_count: usize) -> usize {
+    if shard_count <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in symbol.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let sc = u64::try_from(shard_count).expect("shard_count fits u64");
+    usize::try_from(hash % sc).expect("remainder fits usize")
+}
+
+fn ends_with_bytes(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && &h[h.len() - s.len()..] == s
+}
+
+fn next_backoff(cur: Duration) -> Duration {
+    match cur.checked_mul(2) {
+        Some(d) => d.min(Duration::from_secs(30)),
+        None => Duration::from_secs(30),
+    }
+}
+
+fn gunzip_strict(resp: Response) -> Result<(u16, Vec<u8>), String> {
+    let status = resp.status;
+    let is_gzip = resp
+        .header("content-encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+    if is_gzip {
+        let plain = codec::gzip::decode_gzip(&resp.body)
+            .map_err(|err| format!("corrupt gzip response body: {err}"))?;
+        Ok((status, plain))
+    } else {
+        Ok((status, resp.body))
+    }
+}
+
+/// Thread-safe, `O(1)` version-stamped symbol discovery bus connecting REST discovery to both
+/// fixed-shard and dynamically capacity-scaled WebSocket connection pools.
+///
+/// Hot WebSocket read loops check [`SymbolBus::version`] (one atomic load) instead of cloning
+/// tens of thousands of symbol strings on every incoming tick, eliminating hot-path CPU spikes
+/// and server-side subscription buffer overflows.
+pub struct SymbolBus {
+    symbols: RwLock<Vec<String>>,
+    index: RwLock<BTreeSet<String>>,
+    version: AtomicU64,
+    wakes: Mutex<Vec<WakeHandle>>,
+}
+
+impl Default for SymbolBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SymbolBus {
+    pub fn new() -> Self {
+        Self {
+            symbols: RwLock::new(Vec::new()),
+            index: RwLock::new(BTreeSet::new()),
+            version: AtomicU64::new(0),
+            wakes: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn len(&self) -> usize {
+        match self.symbols.read() {
+            Ok(g) => g.len(),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn register_wake(&self, wake: WakeHandle) {
+        if let Ok(mut w) = self.wakes.lock() {
+            w.push(wake);
+        }
+    }
+
+    fn wake_all(&self) {
+        if let Ok(w) = self.wakes.lock() {
+            for h in w.iter() {
+                let _ = h.wake();
+            }
+        }
+    }
+
+    /// Monotonically merge newly discovered symbols mid-walk without removing any live symbol
+    /// (preventing mid-pagination unsubscribe/resubscribe thrashing).
+    pub fn publish_merge(&self, partial: &[String]) {
+        if partial.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
+            for s in partial {
+                if !s.is_empty() && idx.insert(s.clone()) {
+                    syms.push(s.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.version.fetch_add(1, Ordering::Release);
+            self.wake_all();
+        }
+    }
+
+    /// Atomically reconcile the active symbol list after an unbroken full walk to EOF, preserving
+    /// stable slot indices for surviving symbols and pruning only genuinely delisted/closed ones.
+    pub fn publish_complete(&self, complete: &[String]) {
+        if complete.is_empty() {
+            return;
+        }
+        let complete_set: BTreeSet<&str> = complete.iter().map(String::as_str).collect();
+        let mut changed = false;
+        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
+            let old_len = syms.len();
+            syms.retain(|s| complete_set.contains(s.as_str()));
+            if syms.len() != old_len {
+                idx.clear();
+                for s in syms.iter() {
+                    idx.insert(s.clone());
+                }
+                changed = true;
+            }
+            for s in complete {
+                if !s.is_empty() && idx.insert(s.clone()) {
+                    syms.push(s.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.version.fetch_add(1, Ordering::Release);
+            self.wake_all();
+        }
+    }
+
+    /// Copy only the subset of symbols owned by `assignment` into a `BTreeSet`.
+    pub fn snapshot_for(&self, assignment: WsSlotAssignment) -> BTreeSet<String> {
+        let Ok(g) = self.symbols.read() else {
+            return BTreeSet::new();
+        };
+        match assignment {
+            WsSlotAssignment::HashShard {
+                shard_idx,
+                shard_count,
+            } => g
+                .iter()
+                .filter(|s| shard_of_symbol(s, shard_count) == shard_idx)
+                .cloned()
+                .collect(),
+            WsSlotAssignment::RangeSlot { slot_idx, capacity } => {
+                let Some(start) = slot_idx.checked_mul(capacity) else {
+                    return BTreeSet::new();
+                };
+                if start >= g.len() {
+                    return BTreeSet::new();
+                }
+                let end = match start.checked_add(capacity) {
+                    Some(e) => e.min(g.len()),
+                    None => g.len(),
+                };
+                g[start..end].iter().cloned().collect()
+            }
+        }
+    }
+
+    pub fn has_any_for(&self, assignment: WsSlotAssignment) -> bool {
+        let Ok(g) = self.symbols.read() else {
+            return false;
+        };
+        match assignment {
+            WsSlotAssignment::HashShard {
+                shard_idx,
+                shard_count,
+            } => g
+                .iter()
+                .any(|s| shard_of_symbol(s, shard_count) == shard_idx),
+            WsSlotAssignment::RangeSlot { slot_idx, capacity } => match slot_idx.checked_mul(capacity) {
+                Some(start) => start < g.len(),
+                None => false,
+            },
+        }
+    }
+}
+
+/// Shared wallet UUID bus connecting `LiveDiscovery` account listings (`rest/accounts`) to the
+/// isolated `HistoryBackfill` per-wallet transaction traversal (`PerAccountWallet`).
+pub struct WalletBus {
+    uuids: RwLock<Vec<String>>,
+    seen: RwLock<BTreeSet<String>>,
+}
+
+impl Default for WalletBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WalletBus {
+    pub fn new() -> Self {
+        Self {
+            uuids: RwLock::new(Vec::new()),
+            seen: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    pub fn add_uuid(&self, uuid: &str) {
+        if uuid.is_empty() {
+            return;
+        }
+        if let (Ok(mut list), Ok(mut seen)) = (self.uuids.write(), self.seen.write()) {
+            if seen.insert(uuid.to_owned()) {
+                list.push(uuid.to_owned());
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        match self.uuids.read() {
+            Ok(g) => g.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Deterministic symbol ownership assignment for a WebSocket worker connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsSlotAssignment {
+    HashShard { shard_idx: usize, shard_count: usize },
+    RangeSlot { slot_idx: usize, capacity: usize },
+}
+
+impl WsSlotAssignment {
+    fn label_index(self) -> usize {
+        match self {
+            WsSlotAssignment::HashShard { shard_idx, .. } => shard_idx,
+            WsSlotAssignment::RangeSlot { slot_idx, .. } => slot_idx,
+        }
+    }
+}
+
+/// Per-lane persistent HTTP/1.1 keep-alive connection pool eliminating repeated cold TCP+TLS
+/// handshakes across paginated REST walks (`B3`).
+struct KeepAlivePool {
+    conns: BTreeMap<String, (HttpConnection, crate::HandleGuard)>,
+}
+
+impl KeepAlivePool {
+    fn new() -> Self {
+        Self {
+            conns: BTreeMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &mut self,
+        origin: &str,
+        priority: Priority,
+        governor: &RateGovernor,
+        host: &str,
+        port: u16,
+        target: &str,
+        headers: &[Header],
+        trust: &TrustStore,
+        stop: &StopSignal,
+    ) -> io::Result<Response> {
+        if let Err(err) = governor.acquire(origin, priority, stop, None) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("rate governor aborted ({err:?})"),
+            ));
+        }
+        if let Some((mut conn, guard)) = self.conns.remove(host) {
+            if conn.check_idle_alive() {
+                match conn.request("GET", target, headers, None, stop.flag()) {
+                    Ok(resp) => {
+                        governor.observe_response(origin, &resp);
+                        if conn.is_reusable() {
+                            self.conns.insert(host.to_owned(), (conn, guard));
+                        }
+                        return Ok(resp);
+                    }
+                    Err(_) if !stop.is_stopped() => {
+                        drop(guard);
+                        // Peer closed keep-alive socket concurrently: reconnect once below.
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        let mut guard = None;
+        let mut conn = HttpConnection::connect_interruptible(
+            host,
+            port,
+            trust,
+            CONNECT_TIMEOUT,
+            Some(HTTP_READ_TIMEOUT),
+            stop.flag(),
+            |sock| {
+                guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                Ok(())
+            },
+        )?;
+        let resp = conn.request("GET", target, headers, None, stop.flag())?;
+        governor.observe_response(origin, &resp);
+        if conn.is_reusable() {
+            if let Some(g) = guard {
+                self.conns.insert(host.to_owned(), (conn, g));
+            }
+        }
+        Ok(resp)
+    }
+}
+
+fn extract_nested_u64(val: &Value, path: &[String]) -> Option<u64> {
+    let mut cur = val;
+    for key in path {
+        cur = cur.get(key.as_str())?;
+    }
+    cur.as_u64()
+}
+
+fn sign_headers(
+    creds: &Credentials,
+    origin: &str,
+    method: &str,
+    host: &str,
+    target: &str,
+    require_auth: bool,
+) -> Result<Vec<Header>, String> {
+    let path_only = match target.split_once('?') {
+        Some((p, _)) => p,
+        None => target,
+    };
+    match creds.get(origin) {
+        Some(signer) => signer
+            .sign_request(method, host, path_only)
+            .map_err(|err| format!("sign {origin} {method} {path_only}: {err}")),
+        None if require_auth => Err(format!("missing credentials for {origin}")),
+        None => Ok(vec![Header::plain("User-Agent", "SemArb/1.0")]),
+    }
+}
+
+fn append_with_known_class(
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    stamp: clock::Stamp,
+    record: Record,
+    class: StorageClass,
+) -> bool {
+    if sink.enqueue(stamp, record, class) {
+        true
+    } else {
+        stop.trigger("tape_write_error");
+        false
+    }
+}
+
+fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bool {
+    let stamp = clock::now();
+    let class = match &record {
+        Record::Frame {
+            origin,
+            channel,
+            account,
+            direction: Direction::In,
+            kind,
+            payload,
+            ..
+        } if codec::frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
+            StorageClass::Rolling
+        }
+        Record::Began { .. }
+        | Record::Stopped { .. }
+        | Record::Word { .. }
+        | Record::OrderIntent { .. }
+        | Record::OrderOutcome { .. }
+        | Record::Forecast { .. }
+        | Record::Frame { .. } => StorageClass::Permanent,
+    };
+    append_with_known_class(sink, stop, stamp, record, class)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_http_body(
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    stream_id: u64,
+    origin: &str,
+    channel: &str,
+    account: &str,
+    kind: u16,
+    payload: Vec<u8>,
+) -> bool {
+    append_or_stop(
+        sink,
+        stop,
+        Record::Frame {
+            stream_id,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: account.to_owned(),
+            direction: Direction::In,
+            kind,
+            payload,
+        },
+    )
+}
+
+fn extract_nested_str<'a>(val: &'a Value, path: &[String]) -> Option<&'a str> {
+    let mut cur = val;
+    for key in path {
+        cur = cur.get(key.as_str())?;
+    }
+    cur.as_str().filter(|s| !s.is_empty())
+}
+
+fn extract_symbols_from_page(
+    spec: &SymbolExtractSpec,
+    val: &Value,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    match spec {
+        SymbolExtractSpec::NestedEventMarkets {
+            events_field,
+            markets_field,
+            symbol_field,
+        } => {
+            if let Some(evs) = val.get(events_field.as_str()).and_then(Value::as_array) {
+                for ev in evs {
+                    if let Some(mkts) = ev.get(markets_field.as_str()).and_then(Value::as_array) {
+                        for m in mkts {
+                            if let Some(s) = m.get(symbol_field.as_str()).and_then(Value::as_str) {
+                                if !s.is_empty() && seen.insert(s.to_owned()) {
+                                    out.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SymbolExtractSpec::OnlineProducts {
+            array_field,
+            symbol_field,
+            status_field,
+            online_value,
+            disabled_field,
+            allowed_quotes,
+        } => {
+            if let Some(arr) = val.get(array_field.as_str()).and_then(Value::as_array) {
+                for p in arr {
+                    let is_online = p.get(status_field.as_str()).and_then(Value::as_str)
+                        == Some(online_value.as_str());
+                    let is_disabled = match disabled_field.as_deref() {
+                        Some(df) => p.get(df).and_then(Value::as_bool) == Some(true),
+                        None => false,
+                    };
+                    if !is_online || is_disabled {
+                        continue;
+                    }
+                    let quote_ok = if allowed_quotes.is_empty() {
+                        true
+                    } else {
+                        match p.get("quote_currency_id").and_then(Value::as_str) {
+                            Some(q) => allowed_quotes.iter().any(|aq| aq == q),
+                            None => false,
+                        }
+                    };
+                    if quote_ok {
+                        if let Some(s) = p.get(symbol_field.as_str()).and_then(Value::as_str) {
+                            if !s.is_empty() && seen.insert(s.to_owned()) {
+                                out.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn status_accepted(status: u16, extra: &[u16]) -> bool {
+    status == HTTP_OK_FRAME_KIND || extra.contains(&status)
+}
+
+fn substitute_uuid_template(template: &str, uuid: &str) -> String {
+    let mut out = String::with_capacity(template.len() + uuid.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("{uuid}") {
+        out.push_str(before);
+        out.push_str(uuid);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn log_http_status_once(
+    seen: &mut BTreeSet<(String, u16)>,
+    origin: &str,
+    channel: &str,
+    status: u16,
+    target: &str,
+) {
+    if seen.insert((channel.to_owned(), status)) {
+        eprintln!("capture: {origin} {channel} unexpected HTTP {status} on {target}");
+    }
+}
+
+fn should_record_page(
+    dedup_unchanged: bool,
+    page_hashes: &mut BTreeMap<String, [u8; 32]>,
+    page_key: String,
+    body: &[u8],
+) -> bool {
+    if !dedup_unchanged {
+        return true;
+    }
+    let h = sha256(body);
+    match page_hashes.get(&page_key) {
+        Some(prev) if prev == &h => false,
+        _ => {
+            page_hashes.insert(page_key, h);
+            true
+        }
+    }
+}
+
+fn enqueue_governing_from_frame(
+    governing: &GoverningQueue,
+    origin: &str,
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+    val: Option<&Value>,
+) {
+    if let Ok(events) = codec::decode_frame(origin, channel, account, stream_id, payload) {
+        let _ = governing.enqueue_from_events(&events);
+    }
+    if let Some(v) = val {
+        let _ = governing.extract_and_enqueue_from_json(v);
+    }
+}
+
+// ================================================================================================
+// Engine 1: Generic Declarative REST Manifest Poller (Persistent Keep-Alive, ZERO venue names!)
+// ================================================================================================
+
+/// Generic REST acquisition poller driven strictly by [`FeedManifestSpec`] data loaded from
+/// `rows/sources/<origin>.json`. Reuses persistent HTTP/1.1 keep-alive connections, runs in
+/// isolated `LiveDiscovery` vs `HistoryBackfill` lanes, walks cycle-safe cursor/offset/page-token
+/// and per-wallet endpoints to venue EOF, feeds canonical governing URLs from decoded events,
+/// deduplicates unchanged catalog pages, and publishes versioned symbol updates with zero thrash.
+#[allow(clippy::too_many_arguments)]
+pub fn run_rest_manifest_poller(
+    origin: String,
+    stream_id: u64,
+    manifest: FeedManifestSpec,
+    host_override: Option<String>,
+    writer: Arc<AsyncTapeSink>,
+    creds: Arc<Credentials>,
+    trust: Arc<TrustStore>,
+    symbol_bus: Arc<SymbolBus>,
+    wallet_bus: Arc<WalletBus>,
+    governor: Arc<RateGovernor>,
+    governing: Arc<GoverningQueue>,
+    stop: StopSignal,
+) {
+    let account = creds.account_id(&origin).to_owned();
+    let authed = creds.get(&origin).is_some();
+    let primary_host = match host_override {
+        Some(h) if !h.is_empty() => Some(h),
+        _ => manifest.rest_host.clone(),
+    };
+    let public_host = manifest
+        .public_rest_host
+        .clone()
+        .or_else(|| primary_host.clone());
+
+    let mut pool = KeepAlivePool::new();
+    for ep in &manifest.rest_endpoints {
+        if let Some(dq) = ep.dedicated_quota {
+            let bucket_key = format!("{origin}:ep:{}", ep.channel);
+            governor.configure_origin(
+                &bucket_key,
+                crate::governor::OriginQuota {
+                    permits_per_sec: dq.permits_per_sec,
+                    burst: dq.burst,
+                    cancel_reserve: dq.cancel_reserve,
+                },
+            );
+        }
+    }
+    let mut genesis_done: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
+    let mut wallet_genesis_done: BTreeSet<String> = BTreeSet::new();
+    let mut page_hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut cycle: u64 = 0;
+
+    while !stop.is_stopped() {
+        let mut cycle_symbols: Vec<String> = Vec::new();
+        let mut cycle_seen_symbols: BTreeSet<String> = BTreeSet::new();
+        let mut extracted_any_symbols = false;
+        let mut all_symbol_walks_complete = true;
+
+        for (ep_idx, ep) in manifest.rest_endpoints.iter().enumerate() {
+            if stop.is_stopped() {
+                return;
+            }
+            if ep.auth_only && !authed {
+                continue;
+            }
+            let n = u64::from(ep.every_n_cycles.max(1));
+            let phase = u64::from(ep.phase_offset);
+            let force_initial_symbols = ep.extract_symbols.is_some() && symbol_bus.is_empty();
+            if !force_initial_symbols && cycle % n != phase % n {
+                continue;
+            }
+
+            let Some(host) = (match ep.host_kind {
+                RestHostKind::Primary => primary_host.as_deref(),
+                RestHostKind::Public => public_host.as_deref(),
+            }) else {
+                continue;
+            };
+            let priority = map_priority(ep.priority);
+            let rate_key = if ep.dedicated_quota.is_some() {
+                format!("{origin}:ep:{}", ep.channel)
+            } else {
+                origin.clone()
+            };
+
+            if ep.extract_symbols.is_some() {
+                extracted_any_symbols = true;
+            }
+
+            let mut handle_page = |body: &[u8], val: &Value, page_num: usize| {
+                if ep.extract_governing_urls {
+                    enqueue_governing_from_frame(
+                        &governing,
+                        &origin,
+                        &ep.channel,
+                        &account,
+                        stream_id,
+                        body,
+                        Some(val),
+                    );
+                }
+                if let Some(ref sym_spec) = ep.extract_symbols {
+                    let prev_len = cycle_symbols.len();
+                    extract_symbols_from_page(
+                        sym_spec,
+                        val,
+                        &mut cycle_symbols,
+                        &mut cycle_seen_symbols,
+                    );
+                    if cycle_symbols.len() > prev_len
+                        && ((page_num == 1 && symbol_bus.is_empty()) || page_num % 10 == 0)
+                    {
+                        symbol_bus.publish_merge(&cycle_symbols);
+                    }
+                }
+                if ep.extract_wallet_uuids {
+                    if let Some(arr) = val.get("accounts").and_then(Value::as_array) {
+                        for acc in arr {
+                            if let Some(uuid) = acc.get("uuid").and_then(Value::as_str) {
+                                wallet_bus.add_uuid(uuid);
+                            }
+                        }
+                    }
+                }
+                if let Some(ref rl_path) = ep.live_rate_limit_path {
+                    if let Some(rl) = extract_nested_u64(val, rl_path) {
+                        let div = u64::from(ep.live_rate_limit_divisor.max(1));
+                        let scaled = rl / div;
+                        if let Ok(pps) = u32::try_from(scaled) {
+                            if pps > 0 {
+                                governor.update_live_permits_per_sec(&origin, pps);
+                            }
+                        }
+                    }
+                }
+            };
+
+            match &ep.pagination {
+                PaginationSpec::Single => {
+                    let Ok(hdrs) =
+                        sign_headers(&creds, &origin, "GET", host, &ep.path, ep.require_auth)
+                    else {
+                        if ep.extract_symbols.is_some() {
+                            all_symbol_walks_complete = false;
+                        }
+                        continue;
+                    };
+                    let Ok(resp) = pool.get(
+                        &rate_key, priority, &governor, host, 443, &ep.path, &hdrs, &trust, &stop,
+                    ) else {
+                        if ep.extract_symbols.is_some() {
+                            all_symbol_walks_complete = false;
+                        }
+                        continue;
+                    };
+                    let status = resp.status;
+                    if !status_accepted(status, &ep.accept_statuses) {
+                        log_http_status_once(
+                            &mut err_log_seen,
+                            &origin,
+                            &ep.channel,
+                            status,
+                            &ep.path,
+                        );
+                        if ep.extract_symbols.is_some() {
+                            all_symbol_walks_complete = false;
+                        }
+                        continue;
+                    }
+                    let Ok((_, body)) = gunzip_strict(resp) else {
+                        continue;
+                    };
+                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                        handle_page(&body, &val, 1);
+                    }
+                    let pk = format!("{ep_idx}:single");
+                    if should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body)
+                        && !record_http_body(
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        )
+                    {
+                        return;
+                    }
+                }
+                PaginationSpec::Cursor {
+                    cursor_param,
+                    cursor_field,
+                    limit,
+                    eof_field,
+                    has_next_field,
+                    full_walk_once,
+                    stamp_genesis,
+                } => {
+                    let full_walk = !*full_walk_once || !genesis_done[ep_idx];
+                    let mut cursor: Option<String> = None;
+                    let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+                    let mut page_num: usize = 0;
+                    let mut walk_completed_cleanly = false;
+                    loop {
+                        if stop.is_stopped() {
+                            return;
+                        }
+                        let with_limit =
+                            append_query_param(&ep.path, "limit", &limit.to_string());
+                        let target = match &cursor {
+                            Some(c) => append_query_param(
+                                &with_limit,
+                                cursor_param,
+                                &percent_encode_query(c),
+                            ),
+                            None => with_limit,
+                        };
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            break;
+                        };
+                        let Ok(resp) = pool.get(
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            break;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
+                            log_http_status_once(
+                                &mut err_log_seen,
+                                &origin,
+                                &ep.channel,
+                                status,
+                                &target,
+                            );
+                            break;
+                        }
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            break;
+                        };
+                        let val = match serde_json::from_slice::<Value>(&body) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        page_num += 1;
+                        handle_page(&body, &val, page_num);
+                        let eof_flag = match eof_field.as_deref() {
+                            Some(ef) => val.get(ef).and_then(Value::as_bool) == Some(true),
+                            None => false,
+                        };
+                        let has_next_ok = match has_next_field.as_deref() {
+                            Some(hf) => val.get(hf).and_then(Value::as_bool) == Some(true),
+                            None => true,
+                        };
+                        let next_cursor = if eof_flag || !has_next_ok {
+                            None
+                        } else {
+                            val.get(cursor_field.as_str())
+                                .or_else(|| val.get("cursor"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        let page_eof = eof_flag || next_cursor.is_none();
+                        let reached_genesis = *stamp_genesis && full_walk && page_eof;
+                        let kind = if reached_genesis {
+                            FRAME_KIND_HISTORY_COMPLETE
+                        } else {
+                            status
+                        };
+                        let pk = format!("{ep_idx}:p{page_num}");
+                        let must_record = reached_genesis
+                            || should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body);
+                        if must_record
+                            && !record_http_body(
+                                &writer,
+                                &stop,
+                                stream_id,
+                                &origin,
+                                &ep.channel,
+                                &account,
+                                kind,
+                                body,
+                            )
+                        {
+                            return;
+                        }
+                        if page_eof {
+                            walk_completed_cleanly = true;
+                            if full_walk {
+                                genesis_done[ep_idx] = true;
+                            }
+                            break;
+                        }
+                        if !full_walk {
+                            break;
+                        }
+                        match next_cursor {
+                            Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                            _ => break,
+                        }
+                    }
+                    if ep.extract_symbols.is_some() && !walk_completed_cleanly {
+                        all_symbol_walks_complete = false;
+                    }
+                }
+                PaginationSpec::Offset {
+                    limit,
+                    array_field,
+                    full_walk_once,
+                } => {
+                    let full_walk = !*full_walk_once || !genesis_done[ep_idx];
+                    let mut offset: usize = 0;
+                    let mut page_num: usize = 0;
+                    let mut walk_completed_cleanly = false;
+                    loop {
+                        if stop.is_stopped() {
+                            return;
+                        }
+                        let with_limit =
+                            append_query_param(&ep.path, "limit", &limit.to_string());
+                        let target =
+                            append_query_param(&with_limit, "offset", &offset.to_string());
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            break;
+                        };
+                        let Ok(resp) = pool.get(
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            break;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
+                            log_http_status_once(
+                                &mut err_log_seen,
+                                &origin,
+                                &ep.channel,
+                                status,
+                                &target,
+                            );
+                            break;
+                        }
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            break;
+                        };
+                        let mut page_len: usize = 0;
+                        if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                            if let Some(arr) =
+                                val.get(array_field.as_str()).and_then(Value::as_array)
+                            {
+                                page_len = arr.len();
+                            }
+                            page_num += 1;
+                            handle_page(&body, &val, page_num);
+                        }
+                        let pk = format!("{ep_idx}:off{offset}");
+                        if should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body)
+                            && !record_http_body(
+                                &writer,
+                                &stop,
+                                stream_id,
+                                &origin,
+                                &ep.channel,
+                                &account,
+                                status,
+                                body,
+                            )
+                        {
+                            return;
+                        }
+                        if page_len < *limit {
+                            walk_completed_cleanly = true;
+                            if full_walk {
+                                genesis_done[ep_idx] = true;
+                            }
+                            break;
+                        }
+                        if !full_walk {
+                            break;
+                        }
+                        let Some(next_off) = offset.checked_add(page_len) else {
+                            break;
+                        };
+                        offset = next_off;
+                    }
+                    if ep.extract_symbols.is_some() && !walk_completed_cleanly {
+                        all_symbol_walks_complete = false;
+                    }
+                }
+                PaginationSpec::PageToken {
+                    token_param,
+                    token_field,
+                } => {
+                    let mut token: Option<String> = None;
+                    let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+                    let mut page_num: usize = 0;
+                    loop {
+                        if stop.is_stopped() {
+                            return;
+                        }
+                        let target = match &token {
+                            Some(tok) => append_query_param(
+                                &ep.path,
+                                token_param,
+                                &percent_encode_query(tok),
+                            ),
+                            None => ep.path.clone(),
+                        };
+                        let Ok(hdrs) =
+                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                        else {
+                            break;
+                        };
+                        let Ok(resp) = pool.get(
+                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust, &stop,
+                        ) else {
+                            break;
+                        };
+                        let status = resp.status;
+                        if !status_accepted(status, &ep.accept_statuses) {
+                            log_http_status_once(
+                                &mut err_log_seen,
+                                &origin,
+                                &ep.channel,
+                                status,
+                                &target,
+                            );
+                            break;
+                        }
+                        let Ok((_, body)) = gunzip_strict(resp) else {
+                            break;
+                        };
+                        let next_tok = match serde_json::from_slice::<Value>(&body) {
+                            Ok(val) => {
+                                page_num += 1;
+                                handle_page(&body, &val, page_num);
+                                val.get(token_field.as_str())
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            }
+                            Err(_) => None,
+                        };
+                        let pk = format!("{ep_idx}:tok{page_num}");
+                        if should_record_page(ep.dedup_unchanged, &mut page_hashes, pk, &body)
+                            && !record_http_body(
+                                &writer,
+                                &stop,
+                                stream_id,
+                                &origin,
+                                &ep.channel,
+                                &account,
+                                status,
+                                body,
+                            )
+                        {
+                            return;
+                        }
+                        match next_tok {
+                            Some(tok) if seen_tokens.insert(tok.clone()) => token = Some(tok),
+                            _ => break,
+                        }
+                    }
+                }
+                PaginationSpec::PerAccountWallet {
+                    path_template,
+                    cursor_param,
+                    cursor_path,
+                    limit,
+                    stamp_genesis,
+                } => {
+                    // Wait briefly on cycle 0 for `LiveDiscovery` lane's `rest/accounts` to publish
+                    // wallet UUIDs rather than sleeping a full poll interval.
+                    let mut wallets = wallet_bus.snapshot();
+                    if wallets.is_empty() && cycle == 0 {
+                        for _ in 0..20 {
+                            if stop.is_stopped() {
+                                return;
+                            }
+                            stop.sleep_interruptible(Duration::from_millis(250));
+                            wallets = wallet_bus.snapshot();
+                            if !wallets.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    if wallets.is_empty() {
+                        continue;
+                    }
+                    let any_needs_genesis = wallets
+                        .iter()
+                        .any(|u| !wallet_genesis_done.contains(u));
+                    let mut all_wallets_eof = true;
+                    for (w_idx, uuid) in wallets.iter().enumerate() {
+                        let is_last_wallet = w_idx + 1 == wallets.len();
+                        let full_walk = !wallet_genesis_done.contains(uuid);
+                        let base_path = substitute_uuid_template(path_template, uuid);
+                        let mut cursor: Option<String> = None;
+                        let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+                        let mut wallet_eof = false;
+                        loop {
+                            if stop.is_stopped() {
+                                return;
+                            }
+                            let with_limit =
+                                append_query_param(&base_path, "limit", &limit.to_string());
+                            let target = match &cursor {
+                                Some(c) => append_query_param(
+                                    &with_limit,
+                                    cursor_param,
+                                    &percent_encode_query(c),
+                                ),
+                                None => with_limit,
+                            };
+                            let Ok(hdrs) = sign_headers(
+                                &creds,
+                                &origin,
+                                "GET",
+                                host,
+                                &target,
+                                ep.require_auth,
+                            ) else {
+                                break;
+                            };
+                            let Ok(resp) = pool.get(
+                                &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
+                                &stop,
+                            ) else {
+                                break;
+                            };
+                            let status = resp.status;
+                            if !status_accepted(status, &ep.accept_statuses) {
+                                log_http_status_once(
+                                    &mut err_log_seen,
+                                    &origin,
+                                    &ep.channel,
+                                    status,
+                                    &target,
+                                );
+                                break;
+                            }
+                            let Ok((_, body)) = gunzip_strict(resp) else {
+                                break;
+                            };
+                            let val = match serde_json::from_slice::<Value>(&body) {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            };
+                            let next_cursor =
+                                extract_nested_str(&val, cursor_path).map(str::to_owned);
+                            let page_eof = next_cursor.is_none();
+                            // Stamp `FRAME_KIND_HISTORY_COMPLETE` strictly once ALL wallets in this
+                            // pass reach EOF cleanly (fail-closed if any wallet failed mid-walk!).
+                            let stamp_complete = *stamp_genesis
+                                && any_needs_genesis
+                                && is_last_wallet
+                                && page_eof
+                                && all_wallets_eof;
+                            let kind = if stamp_complete {
+                                FRAME_KIND_HISTORY_COMPLETE
+                            } else {
+                                status
+                            };
+                            if !record_http_body(
+                                &writer,
+                                &stop,
+                                stream_id,
+                                &origin,
+                                &ep.channel,
+                                &account,
+                                kind,
+                                body,
+                            ) {
+                                return;
+                            }
+                            if page_eof {
+                                wallet_eof = true;
+                                if full_walk {
+                                    wallet_genesis_done.insert(uuid.clone());
+                                }
+                                break;
+                            }
+                            if !full_walk {
+                                break;
+                            }
+                            match next_cursor {
+                                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                                _ => break,
+                            }
+                        }
+                        if !wallet_eof {
+                            all_wallets_eof = false;
+                        }
+                    }
+                    if any_needs_genesis && all_wallets_eof {
+                        genesis_done[ep_idx] = true;
+                    }
+                }
+            }
+        }
+
+        if extracted_any_symbols && !cycle_symbols.is_empty() {
+            if all_symbol_walks_complete {
+                symbol_bus.publish_complete(&cycle_symbols);
+            } else {
+                symbol_bus.publish_merge(&cycle_symbols);
+            }
+        }
+
+        if let Some(n) = cycle.checked_add(1) {
+            cycle = n;
+        } else {
+            cycle = 1;
+        }
+        stop.sleep_interruptible(Duration::from_secs(manifest.poll_interval_secs.max(1)));
+    }
+}
+
+// ================================================================================================
+// Engine 2: Generic Diff-Chunked Sharded WebSocket Worker (ZERO venue names!)
+// ================================================================================================
+
+fn sign_ws_jwt(creds: &Credentials, origin: &str) -> Result<Option<String>, String> {
+    match creds.get(origin) {
+        Some(signer) => signer
+            .sign_coinbase_ws_jwt()
+            .map_err(|err| format!("jwt sign error: {err}")),
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_ws_out(
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    stream_id: u64,
+    origin: &str,
+    channel: &str,
+    account: &str,
+    payload: Vec<u8>,
+) {
+    let _ = append_with_known_class(
+        sink,
+        stop,
+        clock::now(),
+        Record::Frame {
+            stream_id,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: account.to_owned(),
+            direction: Direction::Out,
+            kind: 1,
+            payload,
+        },
+        StorageClass::Permanent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_ws_init(
+    ws: &mut WsConnection,
+    spec: &WsStreamSpec,
+    origin: &str,
+    account: &str,
+    stream_id: u64,
+    shard_info: Option<(usize, usize)>,
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    creds: &Credentials,
+    authed: bool,
+    cmd_id: &mut u64,
+) -> Result<(), String> {
+    let mut channels: Vec<&str> = spec.global_channels.iter().map(String::as_str).collect();
+    if authed {
+        for ch in &spec.authed_channels {
+            channels.push(ch.as_str());
+        }
+    }
+    if channels.is_empty() {
+        return Ok(());
+    }
+    match &spec.grammar {
+        WsSubscribeGrammar::JsonCmdParams {
+            extra_params,
+            server_shard,
+            ..
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("channels".to_owned(), json!(channels));
+            for (k, v) in extra_params {
+                params.insert(k.clone(), json!(v));
+            }
+            if *server_shard {
+                if let Some((shard_idx, shard_count)) = shard_info {
+                    if shard_count > 1 {
+                        params.insert("shard_factor".to_owned(), json!(shard_count));
+                        params.insert("shard_key".to_owned(), json!(shard_idx));
+                    }
+                }
+            }
+            let msg = json!({
+                "id": *cmd_id,
+                "cmd": "subscribe",
+                "params": Value::Object(params)
+            });
+            *cmd_id += 1;
+            let text = msg.to_string();
+            ws.send_text_nonblocking_safe(&text)
+                .map_err(|e| format!("ws send init: {e}"))?;
+            record_ws_out(
+                sink,
+                stop,
+                stream_id,
+                origin,
+                &spec.channel,
+                account,
+                text.into_bytes(),
+            );
+            Ok(())
+        }
+        WsSubscribeGrammar::NestedSubscribeObject {
+            type_field,
+            symbol_field,
+            empty_symbol_channels,
+            ..
+        } => {
+            for ch in channels {
+                let mut inner = serde_json::Map::new();
+                inner.insert("requestId".to_owned(), json!(format!("init-{}", *cmd_id)));
+                inner.insert(type_field.clone(), json!(ch));
+                if empty_symbol_channels.iter().any(|c| c == ch) {
+                    inner.insert(symbol_field.clone(), json!([]));
+                }
+                let sub = json!({ "subscribe": Value::Object(inner) });
+                *cmd_id += 1;
+                let text = sub.to_string();
+                ws.send_text_nonblocking_safe(&text)
+                    .map_err(|e| format!("ws send init: {e}"))?;
+                record_ws_out(
+                    sink,
+                    stop,
+                    stream_id,
+                    origin,
+                    &spec.channel,
+                    account,
+                    text.into_bytes(),
+                );
+            }
+            Ok(())
+        }
+        WsSubscribeGrammar::TypedChannelEnvelope { .. } => {
+            let need_jwt = matches!(
+                spec.auth_mode,
+                WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
+            );
+            for ch in channels {
+                let redacted = json!({ "type": "subscribe", "channel": ch });
+                let mut sub = redacted.clone();
+                if need_jwt {
+                    if let Some(tok) = sign_ws_jwt(creds, origin)? {
+                        sub["jwt"] = json!(tok);
+                    }
+                }
+                ws.send_text_nonblocking_safe(&sub.to_string())
+                    .map_err(|e| format!("ws send init: {e}"))?;
+                record_ws_out(
+                    sink,
+                    stop,
+                    stream_id,
+                    origin,
+                    &spec.channel,
+                    account,
+                    redacted.to_string().into_bytes(),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_ws_symbol_diff(
+    ws: &mut WsConnection,
+    spec: &WsStreamSpec,
+    origin: &str,
+    account: &str,
+    stream_id: u64,
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    creds: &Credentials,
+    authed: bool,
+    shard_idx: usize,
+    live_set: &BTreeSet<String>,
+    subscribed: &mut BTreeSet<String>,
+    ob_sid: Option<u64>,
+    cmd_id: &mut u64,
+    subs_sent: &mut usize,
+) -> Result<(), String> {
+    if !spec.uses_discovered_symbols || live_set.is_empty() {
+        return Ok(());
+    }
+    let to_add: Vec<String> = live_set.difference(subscribed).cloned().collect();
+    let chunk_size = spec.chunk_size.max(1);
+    if !to_add.is_empty() {
+        let channels_per_chunk = match &spec.grammar {
+            WsSubscribeGrammar::JsonCmdParams { .. } => 1usize,
+            WsSubscribeGrammar::NestedSubscribeObject { symbol_channels, .. }
+            | WsSubscribeGrammar::TypedChannelEnvelope { symbol_channels, .. } => {
+                symbol_channels.len()
+            }
+        };
+        let msgs_needed = to_add.len().div_ceil(chunk_size) * channels_per_chunk;
+        if let Some(max_subs) = spec.max_subs_per_connection {
+            if *subs_sent + msgs_needed > max_subs {
+                return Err("ws subscription budget requires consolidated reconnect".to_owned());
+            }
+        }
+    }
+
+    match &spec.grammar {
+        WsSubscribeGrammar::JsonCmdParams {
+            symbol_field,
+            symbol_channels,
+            symbol_requires_auth,
+            delete_action,
+            ..
+        } => {
+            if (*symbol_requires_auth && !authed) || symbol_channels.is_empty() {
+                return Ok(());
+            }
+            for chunk in to_add.chunks(chunk_size) {
+                let mut params = serde_json::Map::new();
+                params.insert("channels".to_owned(), json!(symbol_channels));
+                params.insert(symbol_field.clone(), json!(chunk));
+                let msg = json!({
+                    "id": *cmd_id,
+                    "cmd": "subscribe",
+                    "params": Value::Object(params)
+                });
+                *cmd_id += 1;
+                *subs_sent += 1;
+                let text = msg.to_string();
+                ws.send_text_nonblocking_safe(&text)
+                    .map_err(|e| format!("ws send add: {e}"))?;
+                record_ws_out(
+                    sink,
+                    stop,
+                    stream_id,
+                    origin,
+                    &spec.channel,
+                    account,
+                    text.into_bytes(),
+                );
+                for s in chunk {
+                    subscribed.insert(s.clone());
+                }
+            }
+            if let (Some(sid), Some(del_act)) = (ob_sid, delete_action.as_deref()) {
+                let to_remove: Vec<String> = subscribed.difference(live_set).cloned().collect();
+                for chunk in to_remove.chunks(chunk_size) {
+                    let mut params = serde_json::Map::new();
+                    params.insert("sid".to_owned(), json!(sid));
+                    params.insert("action".to_owned(), json!(del_act));
+                    params.insert(symbol_field.clone(), json!(chunk));
+                    let msg = json!({
+                        "id": *cmd_id,
+                        "cmd": "update_subscription",
+                        "params": Value::Object(params)
+                    });
+                    *cmd_id += 1;
+                    let text = msg.to_string();
+                    ws.send_text_nonblocking_safe(&text)
+                        .map_err(|e| format!("ws send del: {e}"))?;
+                    record_ws_out(
+                        sink,
+                        stop,
+                        stream_id,
+                        origin,
+                        &spec.channel,
+                        account,
+                        text.into_bytes(),
+                    );
+                    for s in chunk {
+                        subscribed.remove(s);
+                    }
+                }
+            }
+            Ok(())
+        }
+        WsSubscribeGrammar::NestedSubscribeObject {
+            type_field,
+            symbol_field,
+            symbol_channels,
+            ..
+        } => {
+            if symbol_channels.is_empty() {
+                return Ok(());
+            }
+            for chunk in to_add.chunks(chunk_size) {
+                for ch in symbol_channels {
+                    let mut inner = serde_json::Map::new();
+                    inner.insert(
+                        "requestId".to_owned(),
+                        json!(format!("s{shard_idx}-{}", *cmd_id)),
+                    );
+                    inner.insert(type_field.clone(), json!(ch));
+                    inner.insert(symbol_field.clone(), json!(chunk));
+                    let msg = json!({ "subscribe": Value::Object(inner) });
+                    *cmd_id += 1;
+                    *subs_sent += 1;
+                    let text = msg.to_string();
+                    ws.send_text_nonblocking_safe(&text)
+                        .map_err(|e| format!("ws send add: {e}"))?;
+                    record_ws_out(
+                        sink,
+                        stop,
+                        stream_id,
+                        origin,
+                        &spec.channel,
+                        account,
+                        text.into_bytes(),
+                    );
+                }
+                for s in chunk {
+                    subscribed.insert(s.clone());
+                }
+            }
+            Ok(())
+        }
+        WsSubscribeGrammar::TypedChannelEnvelope {
+            symbol_field,
+            symbol_channels,
+        } => {
+            if symbol_channels.is_empty() {
+                return Ok(());
+            }
+            let need_jwt = matches!(
+                spec.auth_mode,
+                WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt
+            );
+            for chunk in to_add.chunks(chunk_size) {
+                for ch in symbol_channels {
+                    let mut redacted = serde_json::Map::new();
+                    redacted.insert("type".to_owned(), json!("subscribe"));
+                    redacted.insert(symbol_field.clone(), json!(chunk));
+                    redacted.insert("channel".to_owned(), json!(ch));
+                    let mut sub = redacted.clone();
+                    if need_jwt {
+                        if let Some(tok) = sign_ws_jwt(creds, origin)? {
+                            sub.insert("jwt".to_owned(), json!(tok));
+                        }
+                    }
+                    *subs_sent += 1;
+                    ws.send_text_nonblocking_safe(&Value::Object(sub).to_string())
+                        .map_err(|e| format!("ws send add: {e}"))?;
+                    record_ws_out(
+                        sink,
+                        stop,
+                        stream_id,
+                        origin,
+                        &spec.channel,
+                        account,
+                        Value::Object(redacted).to_string().into_bytes(),
+                    );
+                }
+                for s in chunk {
+                    subscribed.insert(s.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+struct LiveWsConn {
+    ws: WsConnection,
+    _guard: Option<HandleGuard>,
+    stream_id: u64,
+    subscribed: BTreeSet<String>,
+    last_synced_version: u64,
+    subs_sent: usize,
+    cmd_id: u64,
+    ob_sid: Option<u64>,
+    seen_first_in: bool,
+    last_activity: Instant,
+    last_ping: Instant,
+}
+
+struct ReactorSlot {
+    slot_idx: usize,
+    conn: Option<LiveWsConn>,
+    next_dial_at: Instant,
+    backoff: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dial_nonblocking_ws(
+    origin: &str,
+    account: &str,
+    spec: &WsStreamSpec,
+    host: &str,
+    shard_info: Option<(usize, usize)>,
+    creds: &Credentials,
+    trust: &TrustStore,
+    authed: bool,
+    primary_stream_id: &mut Option<u64>,
+    stream_alloc: &AtomicU64,
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+) -> Result<LiveWsConn, String> {
+    let mut hdrs = match spec.auth_mode {
+        WsAuthMode::RequiredHeader => sign_headers(creds, origin, "GET", host, &spec.path, true)?,
+        WsAuthMode::OptionalHeader => sign_headers(creds, origin, "GET", host, &spec.path, false)?,
+        WsAuthMode::None | WsAuthMode::PerMessageJwt | WsAuthMode::RequiredPerMessageJwt => {
+            Vec::new()
+        }
+    };
+    if let Some(ref proto) = spec.subprotocol {
+        hdrs.push(Header::plain("Sec-WebSocket-Protocol", proto));
+    }
+    let mut handle_guard = None;
+    let mut ws = WsConnection::connect_interruptible(
+        host,
+        443,
+        &spec.path,
+        &hdrs,
+        trust,
+        CONNECT_TIMEOUT,
+        Some(WS_POLL_SLICE),
+        stop.flag(),
+        |sock| {
+            handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+            Ok(())
+        },
+    )
+    .map_err(|err| format!("connect {host}: {err}"))?;
+    ws.set_nonblocking(true)
+        .map_err(|err| format!("set_nonblocking: {err}"))?;
+    let stream_id = match primary_stream_id.take() {
+        Some(id) => id,
+        None => stream_alloc.fetch_add(1, Ordering::Relaxed),
+    };
+    let mut cmd_id: u64 = 1;
+    send_ws_init(
+        &mut ws,
+        spec,
+        origin,
+        account,
+        stream_id,
+        shard_info,
+        sink,
+        stop,
+        creds,
+        authed,
+        &mut cmd_id,
+    )?;
+    let now = Instant::now();
+    Ok(LiveWsConn {
+        ws,
+        _guard: handle_guard,
+        stream_id,
+        subscribed: BTreeSet::new(),
+        last_synced_version: u64::MAX,
+        subs_sent: 0,
+        cmd_id,
+        ob_sid: None,
+        seen_first_in: false,
+        last_activity: now,
+        last_ping: now,
+    })
+}
+
+enum WsFrameAction {
+    Continue,
+    Reconnect,
+    Stop,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_ws_payload(
+    origin: &str,
+    spec: &WsStreamSpec,
+    account: &str,
+    stream_id: u64,
+    frame_kind: u16,
+    ob_sid: &mut Option<u64>,
+    seen_first_in: &mut bool,
+    sink: &AsyncTapeSink,
+    governing: &GoverningQueue,
+    stop: &StopSignal,
+    payload: Vec<u8>,
+) -> WsFrameAction {
+    let stamp = clock::now();
+    let mut should_reconnect = false;
+    if frame_kind == 1 {
+        if ob_sid.is_none() {
+            if let WsSubscribeGrammar::JsonCmdParams {
+                symbol_channels, ..
+            } = &spec.grammar
+            {
+                if !symbol_channels.is_empty() {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                        if v.get("type").and_then(Value::as_str) == Some("subscribed") {
+                            if let Some(m) = v.get("msg") {
+                                if let Some(ch) = m.get("channel").and_then(Value::as_str) {
+                                    if symbol_channels.iter().any(|sc| sc == ch) {
+                                        *ob_sid = m.get("sid").and_then(Value::as_u64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Server-initiated unsubscribe (e.g., terminal subscription overflow or reset): record the
+        // frame verbatim first, then signal a clean reconnect so the stream never sits zombied.
+        if payload.windows(14).any(|w| w == b"\"unsubscribed\"") {
+            should_reconnect = true;
+        }
+    }
+    let first_frame = !*seen_first_in;
+    *seen_first_in = true;
+    let is_rolling = !first_frame
+        && codec::frame_is_rolling_market_data(origin, &spec.channel, account, frame_kind, &payload);
+    if !is_rolling && frame_kind == 1 && payload.windows(4).any(|w| w == b"http") {
+        enqueue_governing_from_frame(
+            governing,
+            origin,
+            &spec.channel,
+            account,
+            stream_id,
+            &payload,
+            None,
+        );
+    }
+    let storage_class = if is_rolling {
+        StorageClass::Rolling
+    } else {
+        StorageClass::Permanent
+    };
+    if !append_with_known_class(
+        sink,
+        stop,
+        stamp,
+        Record::Frame {
+            stream_id,
+            origin: origin.to_owned(),
+            channel: spec.channel.clone(),
+            account: account.to_owned(),
+            direction: Direction::In,
+            kind: frame_kind,
+            payload,
+        },
+        storage_class,
+    ) {
+        return WsFrameAction::Stop;
+    }
+    if should_reconnect {
+        WsFrameAction::Reconnect
+    } else {
+        WsFrameAction::Continue
+    }
+}
+
+/// True `poll(2)`-multiplexed, single-thread, non-blocking WebSocket connection pool reactor.
+///
+/// Manages an unbounded dynamically scaled pool of `N` non-blocking WebSocket connections on
+/// **ONE OS thread** with **ONE shared `WakeablePoll` pipe (2 pipe FDs total)** instead of `N`
+/// threads and `2N` pipe FDs, using stable contiguous [`WsSlotAssignment::RangeSlot`] ownership,
+/// `O(1)` atomic `SymbolBus` version checks, burst `drain_available`, and zero-stall
+/// [`AsyncTapeSink`] enqueueing.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dynamic_ws_pool(
+    origin: String,
+    spec: WsStreamSpec,
+    host: String,
+    mut primary_stream_id: Option<u64>,
+    stream_alloc: Arc<AtomicU64>,
+    sink: Arc<AsyncTapeSink>,
+    creds: Arc<Credentials>,
+    trust: Arc<TrustStore>,
+    symbol_bus: Arc<SymbolBus>,
+    governing: Arc<GoverningQueue>,
+    poll: WakeablePoll,
+    wake: WakeHandle,
+    stop: StopSignal,
+) {
+    let _wake_guard = stop.register_wake(wake);
+    let account = creds.account_id(&origin).to_owned();
+    let authed = creds.get(&origin).is_some();
+    let cap = match spec.max_symbols_per_connection {
+        Some(c) if c > 0 => c,
+        _ => 100,
+    };
+    let min_slots = spec.shards.max(1);
+    let mut slots: Vec<ReactorSlot> = Vec::new();
+    let mut last_pool_ver = u64::MAX;
+    let mut msg_buf: Vec<WsMessage> = Vec::with_capacity(256);
+    let mut dial_err_logged = false;
+
+    while !stop.is_stopped() {
+        // 1. Scale slot count monotonically as REST discovers more symbols.
+        let cur_ver = symbol_bus.version();
+        if cur_ver != last_pool_ver || slots.is_empty() {
+            last_pool_ver = cur_ver;
+            let total = symbol_bus.len();
+            let needed = if total == 0 {
+                if spec.wait_for_symbols {
+                    0
+                } else {
+                    min_slots
+                }
+            } else {
+                total.div_ceil(cap).max(min_slots)
+            };
+            while slots.len() < needed {
+                let idx = slots.len();
+                slots.push(ReactorSlot {
+                    slot_idx: idx,
+                    conn: None,
+                    next_dial_at: Instant::now(),
+                    backoff: Duration::from_secs(2),
+                });
+            }
+        }
+
+        // 2. Dial up to 2 disconnected slots per tick so active sockets keep draining with zero stall.
+        let now = Instant::now();
+        let mut dials_this_tick: usize = 0;
+        let mut any_pending_dial = false;
+        for slot in &mut slots {
+            if stop.is_stopped() {
+                return;
+            }
+            if slot.conn.is_some() {
+                continue;
+            }
+            let assignment = WsSlotAssignment::RangeSlot {
+                slot_idx: slot.slot_idx,
+                capacity: cap,
+            };
+            if spec.wait_for_symbols && !symbol_bus.has_any_for(assignment) {
+                continue;
+            }
+            if now < slot.next_dial_at {
+                any_pending_dial = true;
+                continue;
+            }
+            if dials_this_tick >= 2 {
+                any_pending_dial = true;
+                break;
+            }
+            dials_this_tick += 1;
+            let mut slot_primary = if slot.slot_idx == 0 {
+                primary_stream_id.take()
+            } else {
+                None
+            };
+            match dial_nonblocking_ws(
+                &origin,
+                &account,
+                &spec,
+                &host,
+                None,
+                &creds,
+                &trust,
+                authed,
+                &mut slot_primary,
+                &stream_alloc,
+                &sink,
+                &stop,
+            ) {
+                Ok(conn) => {
+                    slot.conn = Some(conn);
+                    slot.backoff = Duration::from_secs(2);
+                }
+                Err(err) => {
+                    if !dial_err_logged && !stop.is_stopped() {
+                        dial_err_logged = true;
+                        eprintln!("capture: {origin} {} ws pool dial {host}: {err}", spec.channel);
+                    }
+                    if slot.slot_idx == 0 && primary_stream_id.is_none() {
+                        primary_stream_id = slot_primary;
+                    }
+                    slot.next_dial_at = Instant::now() + slot.backoff;
+                    slot.backoff = next_backoff(slot.backoff);
+                }
+            }
+        }
+
+        // 3. Sync symbol diffs in O(1) for every connected slot whose version lags `symbol_bus`.
+        let sync_ver = symbol_bus.version();
+        for slot in &mut slots {
+            let assignment = WsSlotAssignment::RangeSlot {
+                slot_idx: slot.slot_idx,
+                capacity: cap,
+            };
+            let mut drop_conn = false;
+            if let Some(ref mut c) = slot.conn {
+                if c.last_synced_version != sync_ver {
+                    let live_set = symbol_bus.snapshot_for(assignment);
+                    if sync_ws_symbol_diff(
+                        &mut c.ws,
+                        &spec,
+                        &origin,
+                        &account,
+                        c.stream_id,
+                        &sink,
+                        &stop,
+                        &creds,
+                        authed,
+                        slot.slot_idx,
+                        &live_set,
+                        &mut c.subscribed,
+                        c.ob_sid,
+                        &mut c.cmd_id,
+                        &mut c.subs_sent,
+                    )
+                    .is_err()
+                    {
+                        drop_conn = true;
+                    } else {
+                        c.last_synced_version = sync_ver;
+                    }
+                }
+            }
+            if drop_conn {
+                slot.conn = None;
+                slot.next_dial_at = Instant::now() + Duration::from_millis(250);
+            }
+        }
+
+        // 4. Single multiplexed `poll(2)` across ALL connected slots + the shared wake pipe.
+        let ready_slots: Vec<usize> = {
+            let mut active_indices: Vec<usize> = Vec::with_capacity(slots.len());
+            let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(slots.len());
+            for (i, slot) in slots.iter().enumerate() {
+                if let Some(ref c) = slot.conn {
+                    active_indices.push(i);
+                    fds.push(c.ws.socket_fd());
+                }
+            }
+            if fds.is_empty() {
+                let wait_dur = if any_pending_dial {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let _ = poll.wait_wake_only(wait_dur);
+                continue;
+            }
+            let wait_dur = if any_pending_dial {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(500)
+            };
+            match poll.wait_many(&fds, wait_dur) {
+                Ok((ready_pos, _)) => ready_pos.into_iter().map(|p| active_indices[p]).collect(),
+                Err(_) => continue,
+            }
+        };
+
+        // 5. Burst-drain every ready socket via `drain_available` straight into `AsyncTapeSink`.
+        for idx in ready_slots {
+            msg_buf.clear();
+            let mut drop_conn = false;
+            if let Some(ref mut c) = slots[idx].conn {
+                match c.ws.drain_available(&mut msg_buf) {
+                    Ok(()) => {
+                        if !msg_buf.is_empty() {
+                            c.last_activity = Instant::now();
+                        }
+                        for msg in msg_buf.drain(..) {
+                            match msg {
+                                WsMessage::Text(payload) => match process_ws_payload(
+                                    &origin,
+                                    &spec,
+                                    &account,
+                                    c.stream_id,
+                                    1,
+                                    &mut c.ob_sid,
+                                    &mut c.seen_first_in,
+                                    &sink,
+                                    &governing,
+                                    &stop,
+                                    payload,
+                                ) {
+                                    WsFrameAction::Continue => {}
+                                    WsFrameAction::Reconnect => {
+                                        drop_conn = true;
+                                        break;
+                                    }
+                                    WsFrameAction::Stop => return,
+                                },
+                                WsMessage::Binary(payload) => match process_ws_payload(
+                                    &origin,
+                                    &spec,
+                                    &account,
+                                    c.stream_id,
+                                    2,
+                                    &mut c.ob_sid,
+                                    &mut c.seen_first_in,
+                                    &sink,
+                                    &governing,
+                                    &stop,
+                                    payload,
+                                ) {
+                                    WsFrameAction::Continue => {}
+                                    WsFrameAction::Reconnect => {
+                                        drop_conn = true;
+                                        break;
+                                    }
+                                    WsFrameAction::Stop => return,
+                                },
+                                WsMessage::Close(_) => {
+                                    drop_conn = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        drop_conn = true;
+                    }
+                }
+            }
+            if drop_conn {
+                slots[idx].conn = None;
+                slots[idx].next_dial_at = Instant::now() + slots[idx].backoff;
+                slots[idx].backoff = next_backoff(slots[idx].backoff);
+            }
+        }
+
+        // 6. Keepalive pings & idle reconnect checks across all connected slots.
+        let now_liveness = Instant::now();
+        for slot in &mut slots {
+            let mut drop_conn = false;
+            if let Some(ref mut c) = slot.conn {
+                if now_liveness.duration_since(c.last_activity) >= WS_IDLE_RECONNECT {
+                    drop_conn = true;
+                } else if now_liveness.duration_since(c.last_ping) >= WS_PING_INTERVAL {
+                    if c.ws.send_ping_nonblocking_safe(&[]).is_err() {
+                        drop_conn = true;
+                    } else {
+                        c.last_ping = now_liveness;
+                    }
+                }
+            }
+            if drop_conn {
+                slot.conn = None;
+                slot.next_dial_at = Instant::now() + slot.backoff;
+                slot.backoff = next_backoff(slot.backoff);
+            }
+        }
+    }
+}
+
+/// Generic diff-only, burst-draining WebSocket worker serving any fixed-shard or global
+/// [`WsStreamSpec`] declared in `rows/sources/<origin>.json`, draining every buffered frame per
+/// wakeup straight into [`AsyncTapeSink`] so high-rate streams never trigger server-side buffer
+/// overflows.
+#[allow(clippy::too_many_arguments)]
+pub fn run_sharded_ws_worker(
+    origin: String,
+    spec: WsStreamSpec,
+    host: String,
+    assignment: WsSlotAssignment,
+    mut primary_stream_id: Option<u64>,
+    stream_alloc: Arc<AtomicU64>,
+    sink: Arc<AsyncTapeSink>,
+    creds: Arc<Credentials>,
+    trust: Arc<TrustStore>,
+    symbol_bus: Arc<SymbolBus>,
+    governing: Arc<GoverningQueue>,
+    poll: WakeablePoll,
+    wake: WakeHandle,
+    stop: StopSignal,
+) {
+    let _wake_guard = stop.register_wake(wake);
+    let account = creds.account_id(&origin).to_owned();
+    let authed = creds.get(&origin).is_some();
+    let slot_label = assignment.label_index();
+    let shard_info = match assignment {
+        WsSlotAssignment::HashShard {
+            shard_idx,
+            shard_count,
+        } => Some((shard_idx, shard_count)),
+        WsSlotAssignment::RangeSlot { .. } => None,
+    };
+    let mut backoff = Duration::from_secs(2);
+    let mut msg_buf: Vec<WsMessage> = Vec::with_capacity(256);
+    let mut dial_err_logged = false;
+
+    while !stop.is_stopped() {
+        if spec.wait_for_symbols && !symbol_bus.has_any_for(assignment) {
+            let _ = poll.wait_wake_only(Duration::from_secs(2));
+            if stop.is_stopped() || !symbol_bus.has_any_for(assignment) {
+                continue;
+            }
+        }
+
+        let mut conn = match dial_nonblocking_ws(
+            &origin,
+            &account,
+            &spec,
+            &host,
+            shard_info,
+            &creds,
+            &trust,
+            authed,
+            &mut primary_stream_id,
+            &stream_alloc,
+            &sink,
+            &stop,
+        ) {
+            Ok(c) => {
+                backoff = Duration::from_secs(2);
+                c
+            }
+            Err(err) => {
+                if !dial_err_logged && !stop.is_stopped() {
+                    dial_err_logged = true;
+                    eprintln!("capture: {origin} {} ws dial {host}: {err}", spec.channel);
+                }
+                stop.sleep_interruptible(backoff);
+                backoff = next_backoff(backoff);
+                continue;
+            }
+        };
+
+        while !stop.is_stopped() {
+            if spec.uses_discovered_symbols {
+                let cur_ver = symbol_bus.version();
+                if cur_ver != conn.last_synced_version {
+                    let live_set = symbol_bus.snapshot_for(assignment);
+                    if sync_ws_symbol_diff(
+                        &mut conn.ws,
+                        &spec,
+                        &origin,
+                        &account,
+                        conn.stream_id,
+                        &sink,
+                        &stop,
+                        &creds,
+                        authed,
+                        slot_label,
+                        &live_set,
+                        &mut conn.subscribed,
+                        conn.ob_sid,
+                        &mut conn.cmd_id,
+                        &mut conn.subs_sent,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    conn.last_synced_version = cur_ver;
+                }
+            }
+
+            let fd = conn.ws.socket_fd();
+            let ready = match poll.wait_many(&[fd], Duration::from_secs(1)) {
+                Ok((r, _)) => r,
+                Err(_) => break,
+            };
+            if !ready.is_empty() {
+                msg_buf.clear();
+                match conn.ws.drain_available(&mut msg_buf) {
+                    Ok(()) => {
+                        if !msg_buf.is_empty() {
+                            conn.last_activity = Instant::now();
+                        }
+                        let mut closed = false;
+                        for msg in msg_buf.drain(..) {
+                            match msg {
+                                WsMessage::Text(payload) => match process_ws_payload(
+                                    &origin,
+                                    &spec,
+                                    &account,
+                                    conn.stream_id,
+                                    1,
+                                    &mut conn.ob_sid,
+                                    &mut conn.seen_first_in,
+                                    &sink,
+                                    &governing,
+                                    &stop,
+                                    payload,
+                                ) {
+                                    WsFrameAction::Continue => {}
+                                    WsFrameAction::Reconnect => {
+                                        closed = true;
+                                        break;
+                                    }
+                                    WsFrameAction::Stop => return,
+                                },
+                                WsMessage::Binary(payload) => match process_ws_payload(
+                                    &origin,
+                                    &spec,
+                                    &account,
+                                    conn.stream_id,
+                                    2,
+                                    &mut conn.ob_sid,
+                                    &mut conn.seen_first_in,
+                                    &sink,
+                                    &governing,
+                                    &stop,
+                                    payload,
+                                ) {
+                                    WsFrameAction::Continue => {}
+                                    WsFrameAction::Reconnect => {
+                                        closed = true;
+                                        break;
+                                    }
+                                    WsFrameAction::Stop => return,
+                                },
+                                WsMessage::Close(_) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            } else {
+                if conn.last_activity.elapsed() >= WS_IDLE_RECONNECT {
+                    break;
+                }
+                if conn.last_ping.elapsed() >= WS_PING_INTERVAL {
+                    if conn.ws.send_ping_nonblocking_safe(&[]).is_err() {
+                        break;
+                    }
+                    conn.last_ping = Instant::now();
+                }
+            }
+        }
+        drop(conn);
+        if !stop.is_stopped() {
+            stop.sleep_interruptible(backoff);
+            backoff = next_backoff(backoff);
+        }
+    }
+}
+
+// ================================================================================================
+// Engine 3: Generic Declarative Request-Scoped Brokerage Session Worker (ZERO symbol hardcoding!)
+// ================================================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn brokerage_send_recorded(
+    tws: &mut TwsConnection,
+    writer: &AsyncTapeSink,
+    governor: &RateGovernor,
+    stop: &StopSignal,
+    origin: &str,
+    channel: &str,
+    stream_id: u64,
+    priority: Priority,
+    req: &codec::ibkr::Request,
+) -> bool {
+    if governor.acquire(origin, priority, stop, None).is_err() {
+        return false;
+    }
+    let Ok(payload) = req.to_v228_payload() else {
+        return false;
+    };
+    if !append_or_stop(
+        writer,
+        stop,
+        Record::Frame {
+            stream_id,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: String::new(),
+            direction: Direction::Out,
+            kind: 228,
+            payload: payload.clone(),
+        },
+    ) {
+        return false;
+    }
+    tws.send_frame(&payload).is_ok()
+}
+
+/// Generic request-scoped brokerage session worker (TWS v228 protobuf) driven strictly by
+/// [`BrokerageSessionSpec`] data loaded from `rows/sources/<origin>.json`.
+///
+/// Zero exchange names or ticker symbols are hardcoded in Rust: every discovery query, option-chain
+/// expansion, L2 depth / L1 RTVolume subscription policy, and read-only `whatIfOrder` preview
+/// (including atomic multi-leg `BAG` verticals) enters declaratively from `spec.discovery_queries`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_brokerage_session_worker(
+    origin: String,
+    spec: BrokerageSessionSpec,
+    mut primary_stream_id: Option<u64>,
+    stream_alloc: Arc<AtomicU64>,
+    cfg: TwsConfig,
+    writer: Arc<AsyncTapeSink>,
+    governor: Arc<RateGovernor>,
+    stop: StopSignal,
+) {
+    let mut backoff = Duration::from_secs(3);
+    let mdt = match codec::ibkr::MarketDataType::from_i32(i32::from(spec.market_data_type)) {
+        Ok(m) => m,
+        Err(_) => codec::ibkr::MarketDataType::Delayed,
+    };
+    let refresh_every = Duration::from_secs(spec.refresh_interval_secs.max(10));
+
+    while !stop.is_stopped() {
+        let mut handle_guard = None;
+        let Ok(mut tws) = TwsConnection::connect_interruptible(
+            &cfg.addr,
+            &cfg.versions,
+            cfg.minimum,
+            cfg.client_id,
+            CONNECT_TIMEOUT,
+            Some(HTTP_READ_TIMEOUT),
+            stop.flag(),
+            |sock| {
+                handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                Ok(())
+            },
+        ) else {
+            stop.sleep_interruptible(backoff);
+            backoff = next_backoff(backoff);
+            continue;
+        };
+        backoff = Duration::from_secs(3);
+        let stream_id = match primary_stream_id.take() {
+            Some(id) => id,
+            None => stream_alloc.fetch_add(1, Ordering::Relaxed),
+        };
+        let mut ready = false;
+        let mut summary_req_id: i32 = 1;
+        let mut next_req_id: i32 = 100;
+        let mut next_whatif_oid: i32 = 1;
+        let mut last_poll = Instant::now();
+        let mut depth_subs_active: usize = 0;
+        let mut top_subs_active: usize = 0;
+        let mut depth_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut subscribed_con_ids: BTreeSet<i32> = BTreeSet::new();
+        let mut whatif_done_groups: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut expanded_underlyings: BTreeSet<i32> = BTreeSet::new();
+        let mut req_to_query: BTreeMap<i32, ContractDiscoveryQuery> = BTreeMap::new();
+        let mut opt_param_reqs: BTreeMap<i32, (String, ContractDiscoveryQuery)> = BTreeMap::new();
+        let mut expanded_expiries: BTreeSet<String> = BTreeSet::new();
+        let mut bag_candidates: BTreeMap<String, Vec<codec::ibkr::ContractSpec>> = BTreeMap::new();
+        let mut bag_sent: BTreeSet<String> = BTreeSet::new();
+
+        while !stop.is_stopped() {
+            if ready && last_poll.elapsed() >= refresh_every {
+                let cancel_req = codec::ibkr::Request::CancelAccountSummary {
+                    req_id: summary_req_id,
+                };
+                if !brokerage_send_recorded(
+                    &mut tws,
+                    &writer,
+                    &governor,
+                    &stop,
+                    &origin,
+                    &spec.channel,
+                    stream_id,
+                    Priority::LiveDiscovery,
+                    &cancel_req,
+                ) {
+                    break;
+                }
+                let Some(next_sum) = summary_req_id.checked_add(1) else {
+                    break;
+                };
+                summary_req_id = next_sum;
+                let exec_rid = next_req_id;
+                next_req_id = match next_req_id.checked_add(1) {
+                    Some(n) => n,
+                    None => break,
+                };
+                let refresh_reqs = [
+                    (
+                        Priority::LiveDiscovery,
+                        codec::ibkr::Request::ReqAccountSummary {
+                            req_id: summary_req_id,
+                            group: "All".to_owned(),
+                            tags: spec.account_summary_tags.clone(),
+                        },
+                    ),
+                    (Priority::LiveDiscovery, codec::ibkr::Request::ReqPositions),
+                    (
+                        Priority::LiveDiscovery,
+                        codec::ibkr::Request::ReqCurrentTimeInMillis,
+                    ),
+                    (
+                        Priority::HistoryBackfill,
+                        codec::ibkr::Request::ReqExecutions {
+                            req_id: exec_rid,
+                            acct_code: None,
+                            symbol: None,
+                            sec_type: None,
+                            exchange: None,
+                            last_n_days: Some(spec.execution_lookback_days),
+                        },
+                    ),
+                ];
+                let mut ok = true;
+                for (prio, r) in &refresh_reqs {
+                    if !brokerage_send_recorded(
+                        &mut tws,
+                        &writer,
+                        &governor,
+                        &stop,
+                        &origin,
+                        &spec.channel,
+                        stream_id,
+                        *prio,
+                        r,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                last_poll = Instant::now();
+            }
+
+            match tws.read_frame(stop.flag()) {
+                Ok(frame) => {
+                    if !append_or_stop(
+                        &writer,
+                        &stop,
+                        Record::Frame {
+                            stream_id,
+                            origin: origin.clone(),
+                            channel: spec.channel.clone(),
+                            account: String::new(),
+                            direction: Direction::In,
+                            kind: 228,
+                            payload: frame.clone(),
+                        },
+                    ) {
+                        return;
+                    }
+                    if !ready {
+                        if let Ok(codec::ibkr::TwsControl::NextValidId(oid)) =
+                            codec::ibkr::inspect_control(&frame)
+                        {
+                            ready = true;
+                            if let Ok(i) = i32::try_from(oid) {
+                                next_whatif_oid = i.max(1);
+                            }
+                            let exec_id = next_req_id;
+                            next_req_id += 1;
+                            let init_reqs = [
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqMarketDataType {
+                                        market_data_type: mdt,
+                                    },
+                                ),
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqCurrentTimeInMillis,
+                                ),
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqAccountSummary {
+                                        req_id: summary_req_id,
+                                        group: "All".to_owned(),
+                                        tags: spec.account_summary_tags.clone(),
+                                    },
+                                ),
+                                (Priority::LiveDiscovery, codec::ibkr::Request::ReqPositions),
+                                (
+                                    Priority::LiveDiscovery,
+                                    codec::ibkr::Request::ReqAllOpenOrders,
+                                ),
+                                (
+                                    Priority::HistoryBackfill,
+                                    codec::ibkr::Request::ReqCompletedOrders { api_only: false },
+                                ),
+                                (
+                                    Priority::HistoryBackfill,
+                                    codec::ibkr::Request::ReqExecutions {
+                                        req_id: exec_id,
+                                        acct_code: None,
+                                        symbol: None,
+                                        sec_type: None,
+                                        exchange: None,
+                                        last_n_days: Some(spec.execution_lookback_days),
+                                    },
+                                ),
+                            ];
+                            let mut init_ok = true;
+                            for (prio, r) in &init_reqs {
+                                if !brokerage_send_recorded(
+                                    &mut tws,
+                                    &writer,
+                                    &governor,
+                                    &stop,
+                                    &origin,
+                                    &spec.channel,
+                                    stream_id,
+                                    *prio,
+                                    r,
+                                ) {
+                                    init_ok = false;
+                                    break;
+                                }
+                            }
+                            if !init_ok {
+                                break;
+                            }
+
+                            for q in &spec.discovery_queries {
+                                let rid = next_req_id;
+                                next_req_id += 1;
+                                req_to_query.insert(rid, q.clone());
+                                let c = codec::ibkr::ContractSpec {
+                                    symbol: Some(q.symbol.clone()),
+                                    sec_type: Some(q.sec_type.clone()),
+                                    exchange: Some(q.exchange.clone()),
+                                    currency: Some(q.currency.clone()),
+                                    right: q.right.clone(),
+                                    ..codec::ibkr::ContractSpec::default()
+                                };
+                                let _ = brokerage_send_recorded(
+                                    &mut tws,
+                                    &writer,
+                                    &governor,
+                                    &stop,
+                                    &origin,
+                                    &spec.channel,
+                                    stream_id,
+                                    Priority::LiveDiscovery,
+                                    &codec::ibkr::Request::ReqContractData {
+                                        req_id: rid,
+                                        contract: c,
+                                    },
+                                );
+                            }
+                            last_poll = Instant::now();
+                        }
+                        continue;
+                    }
+
+                    // React generically to discovered `ContractData` according to the triggering
+                    // declarative `ContractDiscoveryQuery`!
+                    if let Ok(codec::ibkr::TwsMessage::ContractData {
+                        req_id, contract, ..
+                    }) = codec::ibkr::decode_v228(&frame)
+                    {
+                        let Some(query) = req_to_query.get(&req_id).cloned() else {
+                            continue;
+                        };
+                        let Some(con_id) = contract.con_id else {
+                            continue;
+                        };
+                        let exch = match contract.exchange.as_deref() {
+                            Some(e) if !e.is_empty() => e.to_owned(),
+                            _ => query.exchange.clone(),
+                        };
+                        let sym = match contract.symbol.as_deref() {
+                            Some(s) if !s.is_empty() => s.to_owned(),
+                            _ => query.symbol.clone(),
+                        };
+                        let sec_type = match contract.sec_type.as_deref() {
+                            Some(st) if !st.is_empty() => st.to_owned(),
+                            _ => query.sec_type.clone(),
+                        };
+
+                        // Declarative option-chain expansion: request `SecDefOptParams` first so
+                        // we query the exact nearest active expiration rather than flooding the
+                        // security-definition farm with an unbounded all-expiries wildcard.
+                        if query.expand_options && expanded_underlyings.insert(con_id) {
+                            let param_rid = next_req_id;
+                            next_req_id += 1;
+                            opt_param_reqs.insert(param_rid, (sym.clone(), query.clone()));
+                            let _ = brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::LiveDiscovery,
+                                &codec::ibkr::Request::ReqSecDefOptParams {
+                                    req_id: param_rid,
+                                    underlying_symbol: sym,
+                                    fut_fop_exchange: String::new(),
+                                    underlying_sec_type: sec_type,
+                                    underlying_con_id: con_id,
+                                },
+                            );
+                            continue;
+                        }
+
+                        if !subscribed_con_ids.insert(con_id) {
+                            continue;
+                        }
+
+                        // Skip already-expired contracts when choosing live market-data / `whatIf`
+                        // subscriptions (the full `ContractData` frame was still recorded onto tape).
+                        if let Some(ref exp_raw) = contract.last_trade_date_or_contract_month {
+                            let exp_digits: String = exp_raw
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            let today = utc_yyyymmdd_now();
+                            let is_expired = if exp_digits.len() >= 8 {
+                                exp_digits.as_str()[..8] < today.as_str()[..8]
+                            } else if exp_digits.len() >= 6 {
+                                exp_digits.as_str()[..6] < today.as_str()[..6]
+                            } else {
+                                false
+                            };
+                            if is_expired {
+                                continue;
+                            }
+                        }
+
+                        let suffix_ok = match query.canonical_suffix_filter.as_deref() {
+                            Some(suf) => contract
+                                .local_symbol
+                                .as_deref()
+                                .is_some_and(|ls| ends_with_bytes(ls, suf)),
+                            None => true,
+                        };
+
+                        if query.subscribe_depth
+                            && suffix_ok
+                            && depth_subs_active < spec.max_depth_subs
+                            && depth_keys.insert((exch.clone(), sym.clone()))
+                        {
+                            let d_rid = next_req_id;
+                            next_req_id += 1;
+                            let depth_contract = codec::ibkr::ContractSpec {
+                                con_id: Some(con_id),
+                                exchange: Some(exch.clone()),
+                                local_symbol: contract.local_symbol.clone(),
+                                symbol: contract.symbol.clone(),
+                                sec_type: contract.sec_type.clone(),
+                                currency: contract.currency.clone(),
+                                ..codec::ibkr::ContractSpec::default()
+                            };
+                            if brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::LiveDiscovery,
+                                &codec::ibkr::Request::ReqMktDepth {
+                                    req_id: d_rid,
+                                    contract: depth_contract,
+                                    num_rows: 10,
+                                    is_smart_depth: false,
+                                },
+                            ) {
+                                depth_subs_active += 1;
+                            }
+                        }
+
+                        if query.subscribe_top && suffix_ok && top_subs_active < spec.max_top_subs {
+                            let m_rid = next_req_id;
+                            next_req_id += 1;
+                            let md_contract = codec::ibkr::ContractSpec {
+                                con_id: Some(con_id),
+                                exchange: Some(exch.clone()),
+                                local_symbol: contract.local_symbol.clone(),
+                                symbol: contract.symbol.clone(),
+                                sec_type: contract.sec_type.clone(),
+                                currency: contract.currency.clone(),
+                                ..codec::ibkr::ContractSpec::default()
+                            };
+                            if brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::LiveDiscovery,
+                                &codec::ibkr::Request::ReqMktData {
+                                    req_id: m_rid,
+                                    contract: md_contract,
+                                    generic_tick_list: "233".to_owned(),
+                                    snapshot: false,
+                                },
+                            ) {
+                                top_subs_active += 1;
+                            }
+                        }
+
+                        if query.whatif_preview
+                            && suffix_ok
+                            && whatif_done_groups.insert((exch.clone(), sec_type.clone()))
+                        {
+                            let oid = next_whatif_oid;
+                            next_whatif_oid += 1;
+                            let wi_contract = codec::ibkr::ContractSpec {
+                                con_id: Some(con_id),
+                                exchange: Some(exch.clone()),
+                                currency: Some(query.currency.clone()),
+                                ..codec::ibkr::ContractSpec::default()
+                            };
+                            let _ = brokerage_send_recorded(
+                                &mut tws,
+                                &writer,
+                                &governor,
+                                &stop,
+                                &origin,
+                                &spec.channel,
+                                stream_id,
+                                Priority::HistoryBackfill,
+                                &codec::ibkr::Request::PlaceOrder {
+                                    order_id: oid,
+                                    contract: wi_contract,
+                                    action: codec::ibkr::OrderAction::Buy,
+                                    order_type: "LMT".to_owned(),
+                                    total_quantity_decimal: "1".to_owned(),
+                                    limit_price_decimal: Some("0.50".to_owned()),
+                                    tif: "DAY".to_owned(),
+                                    account: None,
+                                    order_ref: Some(format!("whatif-{exch}-{con_id}")),
+                                    what_if: true,
+                                },
+                            );
+                        }
+
+                        if query.whatif_bag_spread && !bag_sent.contains(&sym) {
+                            let legs = bag_candidates.entry(sym.clone()).or_default();
+                            if legs.len() < 2 {
+                                let compatible = match legs.first() {
+                                    None => true,
+                                    Some(first) => {
+                                        first.last_trade_date_or_contract_month
+                                            == contract.last_trade_date_or_contract_month
+                                            && first.strike != contract.strike
+                                    }
+                                };
+                                if compatible {
+                                    legs.push(contract);
+                                }
+                            }
+                            if legs.len() == 2 {
+                                bag_sent.insert(sym.clone());
+                                if let (Some(c1), Some(c2)) = (legs[0].con_id, legs[1].con_id) {
+                                    let oid = next_whatif_oid;
+                                    next_whatif_oid += 1;
+                                    let bag = codec::ibkr::ContractSpec {
+                                        symbol: Some(sym.clone()),
+                                        sec_type: Some("BAG".to_owned()),
+                                        exchange: Some("SMART".to_owned()),
+                                        currency: Some(query.currency.clone()),
+                                        local_symbol: Some(format!("{sym}_BAG_{c1}_{c2}")),
+                                        combo_legs: vec![
+                                            codec::ibkr::ComboLegSpec {
+                                                con_id: c1,
+                                                ratio: 1,
+                                                action: "BUY".to_owned(),
+                                                exchange: "SMART".to_owned(),
+                                                open_close: 0,
+                                            },
+                                            codec::ibkr::ComboLegSpec {
+                                                con_id: c2,
+                                                ratio: 1,
+                                                action: "SELL".to_owned(),
+                                                exchange: "SMART".to_owned(),
+                                                open_close: 0,
+                                            },
+                                        ],
+                                        ..codec::ibkr::ContractSpec::default()
+                                    };
+                                    let _ = brokerage_send_recorded(
+                                        &mut tws,
+                                        &writer,
+                                        &governor,
+                                        &stop,
+                                        &origin,
+                                        &spec.channel,
+                                        stream_id,
+                                        Priority::HistoryBackfill,
+                                        &codec::ibkr::Request::PlaceOrder {
+                                            order_id: oid,
+                                            contract: bag,
+                                            action: codec::ibkr::OrderAction::Buy,
+                                            order_type: "LMT".to_owned(),
+                                            total_quantity_decimal: "1".to_owned(),
+                                            limit_price_decimal: Some("0.50".to_owned()),
+                                            tif: "DAY".to_owned(),
+                                            account: None,
+                                            order_ref: Some(format!("whatif-bag-{c1}-{c2}")),
+                                            what_if: true,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Ok(codec::ibkr::TwsMessage::SecDefOptParameter {
+                        req_id,
+                        expirations,
+                        ..
+                    }) = codec::ibkr::decode_v228(&frame)
+                    {
+                        if let Some((sym, query)) = opt_param_reqs.get(&req_id).cloned() {
+                            let today = utc_yyyymmdd_now();
+                            let nearest_exp = expirations
+                                .into_iter()
+                                .filter(|e| e.len() >= 8 && e.as_str()[..8] >= today.as_str()[..8])
+                                .min();
+                            if let Some(exp) = nearest_exp {
+                                if expanded_expiries.insert(format!("{sym}:{exp}")) {
+                                    let opt_rid = next_req_id;
+                                    next_req_id += 1;
+                                    let mut child_query = query.clone();
+                                    child_query.sec_type = "OPT".to_owned();
+                                    child_query.exchange = "SMART".to_owned();
+                                    child_query.expand_options = false;
+                                    req_to_query.insert(opt_rid, child_query);
+                                    let _ = brokerage_send_recorded(
+                                        &mut tws,
+                                        &writer,
+                                        &governor,
+                                        &stop,
+                                        &origin,
+                                        &spec.channel,
+                                        stream_id,
+                                        Priority::LiveDiscovery,
+                                        &codec::ibkr::Request::ReqContractData {
+                                            req_id: opt_rid,
+                                            contract: codec::ibkr::ContractSpec {
+                                                symbol: Some(sym),
+                                                sec_type: Some("OPT".to_owned()),
+                                                exchange: Some("SMART".to_owned()),
+                                                currency: Some(query.currency),
+                                                last_trade_date_or_contract_month: Some(exp),
+                                                right: query.right.or_else(|| Some("C".to_owned())),
+                                                ..codec::ibkr::ContractSpec::default()
+                                            },
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Ok(msg) = codec::ibkr::decode_v228(&frame) {
+                        // Auto-subscribe active contracts exposed via live `Position` or
+                        // `OpenOrder` messages (beyond static seed queries).
+                        let active_contract = match msg {
+                            codec::ibkr::TwsMessage::Position { contract, .. } => Some(contract),
+                            codec::ibkr::TwsMessage::OpenOrder(oo) if !oo.order.what_if => {
+                                Some(oo.contract)
+                            }
+                            codec::ibkr::TwsMessage::ManagedAccounts { .. }
+                            | codec::ibkr::TwsMessage::NextValidId { .. }
+                            | codec::ibkr::TwsMessage::ErrorMessage { .. }
+                            | codec::ibkr::TwsMessage::TickPrice { .. }
+                            | codec::ibkr::TwsMessage::TickSize { .. }
+                            | codec::ibkr::TwsMessage::TickString { .. }
+                            | codec::ibkr::TwsMessage::TickGeneric { .. }
+                            | codec::ibkr::TwsMessage::TickSnapshotEnd { .. }
+                            | codec::ibkr::TwsMessage::MarketDataType { .. }
+                            | codec::ibkr::TwsMessage::MarketDepth { .. }
+                            | codec::ibkr::TwsMessage::OrderStatus { .. }
+                            | codec::ibkr::TwsMessage::OpenOrder(_)
+                            | codec::ibkr::TwsMessage::AccountValue { .. }
+                            | codec::ibkr::TwsMessage::PortfolioValue { .. }
+                            | codec::ibkr::TwsMessage::AccountUpdateTime { .. }
+                            | codec::ibkr::TwsMessage::AccountDataEnd { .. }
+                            | codec::ibkr::TwsMessage::ContractData { .. }
+                            | codec::ibkr::TwsMessage::ContractDataEnd { .. }
+                            | codec::ibkr::TwsMessage::ExecutionDetails(_)
+                            | codec::ibkr::TwsMessage::ExecutionDetailsEnd { .. }
+                            | codec::ibkr::TwsMessage::CommissionReport { .. }
+                            | codec::ibkr::TwsMessage::PositionEnd
+                            | codec::ibkr::TwsMessage::OpenOrdersEnd
+                            | codec::ibkr::TwsMessage::CompletedOrdersEnd
+                            | codec::ibkr::TwsMessage::AccountSummary { .. }
+                            | codec::ibkr::TwsMessage::AccountSummaryEnd { .. }
+                            | codec::ibkr::TwsMessage::SecDefOptParameter { .. }
+                            | codec::ibkr::TwsMessage::SecDefOptParameterEnd { .. }
+                            | codec::ibkr::TwsMessage::CurrentTime { .. }
+                            | codec::ibkr::TwsMessage::CurrentTimeInMillis { .. }
+                            | codec::ibkr::TwsMessage::ConfigResponse { .. }
+                            | codec::ibkr::TwsMessage::OtherDocumented { .. } => None,
+                        };
+                        if let Some(c) = active_contract {
+                            if let Some(cid) = c.con_id {
+                                let not_expired = match c.last_trade_date_or_contract_month.as_deref()
+                                {
+                                    Some(exp_raw) => {
+                                        let exp_digits: String = exp_raw
+                                            .chars()
+                                            .take_while(|ch| ch.is_ascii_digit())
+                                            .collect();
+                                        let today = utc_yyyymmdd_now();
+                                        if exp_digits.len() >= 8 {
+                                            exp_digits.as_str()[..8] >= today.as_str()[..8]
+                                        } else if exp_digits.len() >= 6 {
+                                            exp_digits.as_str()[..6] >= today.as_str()[..6]
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    None => true,
+                                };
+                                if not_expired
+                                    && top_subs_active < spec.max_top_subs
+                                    && subscribed_con_ids.insert(cid)
+                                {
+                                    let m_rid = next_req_id;
+                                    next_req_id += 1;
+                                    let md_contract = codec::ibkr::ContractSpec {
+                                        con_id: Some(cid),
+                                        exchange: c
+                                            .exchange
+                                            .or_else(|| Some("SMART".to_owned())),
+                                        local_symbol: c.local_symbol,
+                                        symbol: c.symbol,
+                                        sec_type: c.sec_type,
+                                        currency: c.currency,
+                                        ..codec::ibkr::ContractSpec::default()
+                                    };
+                                    if brokerage_send_recorded(
+                                        &mut tws,
+                                        &writer,
+                                        &governor,
+                                        &stop,
+                                        &origin,
+                                        &spec.channel,
+                                        stream_id,
+                                        Priority::LiveDiscovery,
+                                        &codec::ibkr::Request::ReqMktData {
+                                            req_id: m_rid,
+                                            contract: md_contract,
+                                            generic_tick_list: "233".to_owned(),
+                                            snapshot: false,
+                                        },
+                                    ) {
+                                        top_subs_active += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        drop(handle_guard);
+        if !stop.is_stopped() {
+            stop.sleep_interruptible(backoff);
+            backoff = next_backoff(backoff);
+        }
+    }
+}
+
+/// Convert Unix UTC nanoseconds to `"YYYYMMDD"` using exact integer arithmetic (Howard Hinnant's
+/// proleptic Gregorian civil-date algorithm).
+fn utc_yyyymmdd_from_wall_ns(wall_ns: u64) -> String {
+    let mut days = 0i64;
+    if let Ok(d) = i64::try_from(wall_ns / 86_400_000_000_000) {
+        days = d;
+    }
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}")
+}
+
+fn utc_yyyymmdd_now() -> String {
+    utc_yyyymmdd_from_wall_ns(tape::clock::now().wall_ns)
+}
+
+/// Cloudflare NTPv4 UDP clock grounding worker.
+pub fn run_cloudflare_ntp(stream_id: u64, writer: Arc<AsyncTapeSink>, stop: StopSignal) {
+    while !stop.is_stopped() {
+        if let Ok(reading) = ntp::query("time.cloudflare.com:123", Duration::from_secs(3)) {
+            if !append_or_stop(
+                &writer,
+                &stop,
+                Record::Frame {
+                    stream_id,
+                    origin: "cloudflare_ntp".to_owned(),
+                    channel: "ntp/v4".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 4,
+                    payload: reading.to_wire_payload(),
+                },
+            ) {
+                return;
+            }
+        }
+        stop.sleep_interruptible(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_query_param, ends_with_bytes, shard_of_symbol, substitute_uuid_template};
+
+    #[test]
+    fn append_query_param_handles_bare_and_existing_query_paths() {
+        assert_eq!(
+            append_query_param("/trade-api/v2/portfolio/fills", "limit", "200"),
+            "/trade-api/v2/portfolio/fills?limit=200"
+        );
+        assert_eq!(
+            append_query_param("/trade-api/v2/events?status=open", "limit", "200"),
+            "/trade-api/v2/events?status=open&limit=200"
+        );
+    }
+
+    #[test]
+    fn shard_of_symbol_partitions_deterministically_without_overlap() {
+        let mut counts = [0usize; 4];
+        for i in 0..200 {
+            let sym = format!("market-slug-{i}");
+            let s1 = shard_of_symbol(&sym, 4);
+            let s2 = shard_of_symbol(&sym, 4);
+            assert_eq!(s1, s2);
+            assert!(s1 < 4);
+            counts[s1] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 20));
+        assert_eq!(shard_of_symbol("any-slug", 1), 0);
+    }
+
+    #[test]
+    fn template_and_suffix_helpers_are_exact() {
+        assert_eq!(
+            substitute_uuid_template("/v2/accounts/{uuid}/transactions", "abc-123"),
+            "/v2/accounts/abc-123/transactions"
+        );
+        assert!(ends_with_bytes("CFBTC_12102616_46000_YES", "_YES"));
+        assert!(!ends_with_bytes("CFBTC_12102616_46000_NO", "_YES"));
+        assert_eq!(
+            super::utc_yyyymmdd_from_wall_ns(1_796_947_200_000_000_000),
+            "20261211"
+        );
+    }
+
+    #[test]
+    fn symbol_bus_range_slots_stay_stable_and_version_monotonic() {
+        let bus = super::SymbolBus::new();
+        assert_eq!(bus.version(), 0);
+        bus.publish_merge(&["A".to_owned(), "B".to_owned(), "C".to_owned()]);
+        assert_eq!(bus.version(), 1);
+        let s0_before = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 2,
+        });
+        assert_eq!(s0_before.len(), 2);
+        assert!(s0_before.contains("A") && s0_before.contains("B"));
+
+        bus.publish_merge(&["D".to_owned(), "E".to_owned()]);
+        assert_eq!(bus.version(), 2);
+        let s0_after = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 2,
+        });
+        assert_eq!(s0_before, s0_after);
+        let s1 = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 1,
+            capacity: 2,
+        });
+        assert_eq!(s1.len(), 2);
+        assert!(s1.contains("C") && s1.contains("D"));
+        let s2 = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 2,
+            capacity: 2,
+        });
+        assert_eq!(s2.len(), 1);
+        assert!(s2.contains("E"));
+
+        bus.publish_complete(&[
+            "A".to_owned(),
+            "C".to_owned(),
+            "D".to_owned(),
+            "E".to_owned(),
+        ]);
+        assert_eq!(bus.version(), 3);
+        assert_eq!(bus.len(), 4);
+    }
+}

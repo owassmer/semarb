@@ -1,5 +1,7 @@
-//! A real retained PMUS book/catalog and pinned account capture through the durable decision
-//! record, a fresh production fold/compiler/checker, and deliberate exact-payload forgeries.
+//! A real retained PMUS book/catalog and account snapshot through the durable native outcome,
+//! fresh production reconstruction, and deliberate exact-payload forgeries. The fixture has
+//! no position inventory or inception history, so its specific native nonadmission must replay
+//! exactly; this is a persistence control, not a positive policy-feasibility certificate.
 //! A separate archived ForecastEx PDF control verifies compact headers and relocated blobs.
 
 use std::fs;
@@ -11,6 +13,8 @@ use desk::persistence::{
     verify_tape_with_blob_dir,
 };
 use desk::Desk;
+use desk::economic::EconomicDecision;
+use exact::certificate::{RejectReason, Verdict};
 use exact::name::{Scoped, Source};
 use exact::schema::{Digest, SourceVersion};
 use intake::Fold;
@@ -28,6 +32,109 @@ fn public_payload(path: &str) -> Vec<u8> {
     let document: Value =
         serde_json::from_slice(&fs::read(full).expect("retained fixture")).expect("json");
     serde_json::to_vec(&document["payload"]).expect("payload")
+}
+
+fn assert_original_snapshot_outcome(view: &view::View, decision: &EconomicDecision) {
+    let ledger = view
+        .accounts()
+        .values()
+        .find(|ledger| ledger.origin == "polymarket-us" && ledger.account == "recorded-account")
+        .expect("the fixture supplies its actual keeper balance snapshot");
+    assert!(ledger.attested_total_cash.is_some());
+    assert!(ledger.active_inception_completion.is_none());
+    assert!(view.account_positions("polymarket-us", "recorded-account").is_none());
+    assert!(matches!(
+        view.check_account_conservation("polymarket-us", "recorded-account"),
+        Verdict::Rejected { reason: RejectReason::IncompleteHistory }
+    ));
+
+    let book: Value = serde_json::from_slice(&public_payload(
+        "polymarket-us/catalog/rest_market_book.json",
+    ))
+    .expect("original native book");
+    let market = &book["marketData"];
+    let listing = json!({"registry":"polymarket-us market","code":market["marketSlug"]});
+    let expected_ids = [
+        ("buy", "ORDER_INTENT_BUY_LONG"),
+        ("buy", "ORDER_INTENT_SELL_SHORT"),
+        ("sell", "ORDER_INTENT_SELL_LONG"),
+        ("sell", "ORDER_INTENT_BUY_SHORT"),
+    ]
+    .map(|(side, intent)| {
+        json!(["polymarket-us","recorded-account",listing,side,
+            [["order_entry","api"],["native_intent",intent]]])
+        .to_string()
+    });
+    let expected_faults = expected_ids
+        .iter()
+        .map(|id| format!("{id}: native position and valuation program is absent"))
+        .collect::<Vec<_>>();
+    let expected_failure = expected_faults.join("; ");
+    assert_eq!(decision.failure.as_deref(), Some(expected_failure.as_str()));
+    assert_eq!(decision.input_identity["native_policy_construction"]["error"], expected_failure);
+    assert_eq!(decision.input_identity["native_domain"]["orders"], 4);
+    let actual_ids = decision.input_identity["books"]
+        .as_array()
+        .expect("all original native intent alternatives")
+        .iter()
+        .map(|book| book["id"].as_str().expect("native alternative identity"))
+        .collect::<Vec<_>>();
+    assert_eq!(actual_ids, expected_ids.iter().map(String::as_str).collect::<Vec<_>>());
+
+    let operator = &decision.input_identity["continuation"]["operator"];
+    assert_eq!(operator["source_faults"], json!(expected_faults));
+    assert_eq!(operator["native_control_routes"], 0);
+    assert_eq!(operator["retained_book_routes"], decision.input_identity["routes"]["length"]);
+    let maps = operator["source_program"]["maps"]
+        .as_array()
+        .expect("retained native source maps");
+    let (resource_index, resource) = maps
+        .iter()
+        .enumerate()
+        .find(|(_, map)| map["meaning"]["kind"] == "shared_native_liquidity")
+        .expect("the original depth remains in the native operator");
+    assert_eq!(resource["source_identities"], decision.input_identity["resources"]);
+    let mut expected_capacity = market["bids"]
+        .as_array()
+        .expect("original native bids")
+        .iter()
+        .chain(market["offers"].as_array().expect("original native offers"))
+        .map(|level| {
+            let quantity = exact::decimal::read(
+                level["qty"].as_str().expect("original depth quantity").as_bytes(),
+                exact::decimal::Exponents::None,
+            )
+            .expect("exact native quantity");
+            proposer::qmath::q_to_ratio_string(&quantity)
+        })
+        .collect::<Vec<_>>();
+    let mut retained_capacity = resource["initial"]
+        .as_array()
+        .expect("original source depth cells")
+        .iter()
+        .map(|cell| cell["values"][0]["constant"].as_str().expect("original depth").to_owned())
+        .collect::<Vec<_>>();
+    expected_capacity.sort();
+    retained_capacity.sort();
+    assert_eq!(retained_capacity, expected_capacity);
+    let book_event = operator["source_program"]["events"]
+        .as_array()
+        .expect("native event templates")
+        .iter()
+        .find(|event| event["meaning"]["kind"] == "native_book_quantity")
+        .expect("the source book update remains executable in the original map relation");
+    assert_eq!(book_event["maps"][resource_index].as_array().expect("native resource access").len(), 1);
+
+    assert!(!decision.admitted);
+    assert!(decision.selected.is_empty());
+    assert!(decision.selected_declarations.is_empty());
+    assert!(decision.policy_selection.is_none());
+    assert!(decision.policy_entropy.is_none());
+    assert!(decision.portfolio.is_none());
+    assert!(decision.policy.is_none());
+    let outcome = decision.outcome_json();
+    assert!(outcome["source_policy"].is_null());
+    assert!(outcome["growth"].is_null());
 }
 
 #[test]
@@ -110,6 +217,9 @@ fn recorded_native_decision_replays_exactly_and_rejects_changed_sources_and_clai
         !live.view().accounts().is_empty(),
         "the real native cash must reach View"
     );
+    live.fold_mut()
+        .prepare_source_texts()
+        .expect("prepare original governing sources");
     let decision = recompute(live.view()).expect("compile and independently check");
     assert!(
         decision.input_identity["native_domain"]["orders"]
@@ -117,11 +227,7 @@ fn recorded_native_decision_replays_exactly_and_rejects_changed_sources_and_clai
             .is_some_and(|count| count > 0),
         "the recorded book and contract must compile to native order alternatives"
     );
-    assert!(
-        decision.portfolio.is_some(),
-        "the replay control must exercise an actual checked portfolio: {:?}",
-        decision.failure
-    );
+    assert_original_snapshot_outcome(live.view(), &decision);
     let prepared = prepare(live.view(), &decision).expect("prepare exact-cut record");
     compare_record(&prepared.record, live.view()).expect("same source and claim");
     let receipt = writer
@@ -279,11 +385,11 @@ fn complete_native_outcome_blob_replays_after_relocation_and_rejects_independent
     let mut live = Desk::open_view_only(&directory).expect("production desk");
     live.catch_up().expect("actual native evidence fold");
     assert_eq!(live.counts().decode_errors, 0);
+    live.fold_mut()
+        .prepare_source_texts()
+        .expect("prepare original governing sources");
     let decision = recompute(live.view()).expect("actual native compiler and exact checker");
-    assert!(
-        decision.portfolio.is_some(),
-        "must exercise a verified portfolio"
-    );
+    assert_original_snapshot_outcome(live.view(), &decision);
     assert!(decision.input_identity["native_domain"]["orders"]
         .as_u64()
         .is_some_and(|count| count > 0));
@@ -380,13 +486,13 @@ fn complete_native_outcome_blob_replays_after_relocation_and_rejects_independent
         reference.sha256
     );
 
-    // This body is valid JSON, stored under its own correct SHA-256 and exact length. Only the
-    // independent numerical recomputation can distinguish it from the actual native outcome.
+    // This body is valid JSON, stored under its own correct SHA-256 and exact length. The
+    // original fixture earned no growth certificate; adding one must fail reconstruction
+    // even though the replacement blob's storage metadata is correct.
     let mut claimed: Value =
         serde_json::from_slice(&original_payload).expect("complete output JSON");
-    assert!(claimed["growth"]["lower"].is_string());
-    assert_ne!(claimed["growth"]["lower"], json!("123456789/17"));
-    claimed["growth"]["lower"] = json!("123456789/17");
+    assert!(claimed["growth"].is_null());
+    claimed["growth"] = json!({"lower":"123456789/17"});
     let changed = serde_json::to_vec(&claimed).expect("numerical claim with canonical JSON");
     let changed_sha = restored
         .put(&changed)
@@ -549,15 +655,14 @@ fn archived_forecastex_pdf_replays_from_relocated_blobs_and_rejects_missing_or_c
     assert_eq!(revision.observed_cut, header_cut);
     assert!(revision.published_at.is_none());
     assert!(revision.effective_at.is_none());
+    live.fold_mut()
+        .prepare_source_texts()
+        .expect("prepare original governing sources");
     let decision = recompute(live.view()).expect("compile and check the real native problem");
     assert!(decision.input_identity["native_domain"]["orders"]
         .as_u64()
         .is_some_and(|count| count > 0));
-    assert!(
-        decision.portfolio.is_some(),
-        "must record a checked native portfolio: {:?}",
-        decision.failure
-    );
+    assert_original_snapshot_outcome(live.view(), &decision);
     let prepared = prepare(live.view(), &decision).expect("exact economic record");
     assert!(prepared.dependencies.iter().any(|seq| seq.0 == header_cut));
     let receipt = writer
@@ -574,7 +679,7 @@ fn archived_forecastex_pdf_replays_from_relocated_blobs_and_rejects_missing_or_c
     let restored = verify_tape_with_blob_dir(&directory, None, Some(&relocated))
         .expect("cold replay from explicitly restored archive");
     assert_eq!(restored.to_json(), initial.to_json());
-    let (replayed, errors) = replay_evidence_prefix(&directory, Some(&relocated), decision.cut);
+    let (mut replayed, errors) = replay_evidence_prefix(&directory, Some(&relocated), decision.cut);
     assert!(errors.is_empty(), "healthy replay: {errors:?}");
     assert_eq!(
         replayed
@@ -584,6 +689,9 @@ fn archived_forecastex_pdf_replays_from_relocated_blobs_and_rejects_missing_or_c
             .bytes(),
         pdf
     );
+    replayed
+        .prepare_source_texts()
+        .expect("prepare original governing sources from the cold prefix");
     let cold_decision = recompute(replayed.view()).expect("cold native decision");
     let cold_prepared = prepare(replayed.view(), &cold_decision).expect("cold exact record");
     assert_eq!(cold_prepared.record, prepared.record);

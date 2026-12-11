@@ -8,11 +8,11 @@
       "effective_until": "2025-05-01T00:00:00Z",
       "provenance": [
         {
-          "doc_key": "coinbase_usd_order_settlement",
-          "sha256": "9245f9e8e27870a21d169d8b65b9cdef0aad7cf822a5942cc5ff84b770302511",
-          "file": "fixtures/coinbase/account/usd_order_settlement.json",
-          "from": "\"commission\": \"0.000000100129119\"",
-          "through": "\"commission\": \"0.000900187968\""
+          "doc_key": "coinbase_stablepair_fee_2022",
+          "sha256": "e8f4e7c34d8ec9091396a2b66db37580a2f936a53e23ce8683ff0477de747b21",
+          "file": "sources/e8f4e7c34d8ec9091396a2b66db37580a2f936a53e23ce8683ff0477de747b21.html",
+          "from": "UPDATED: Effective July 28, 2022",
+          "through": "0.1 bps for taker volumes for all volume tiers."
         },
         {
           "doc_key": "coinbase_rest_list_fills",
@@ -22,17 +22,25 @@
           "through": "Fee amount for fill."
         }
       ],
-      "why": "Prior to Coinbase's May 1, 2025 stablepair policy removal (2025-05-01T00:00:00Z), USDT-USD taker fills paid 0.001% (0.00001, 0.1 bps) rounded half-to-even at 15 decimal places (1e-15). Note: coinbase.com/advanced-fees is Cloudflare-challenged, so historical provenance cites the recorded Dec 3, 2024 Coinbase settlement fixture directly; on or after 2025-05-01T00:00:00Z this term expires and USDT-USD falls through to coinbase.taker_fee_account_tier.",
+      "why": "Coinbase's own pricing publication states a 0.1 basis point stablepair taker rate for all tiers effective July 28, 2022. USDT-USD ceased stablepair pricing on May 1, 2025. The independently retained December 2024 native fills are controls of this source rate, not the source of the rate.",
       "scope": {
         "role": "taker",
         "when": [
-          { "term": "listing_code", "in": ["USDT-USD"] }
+          {
+            "term": "listing_code",
+            "in": [
+              "USDT-USD"
+            ]
+          }
         ]
       },
       "rule": {
         "kind": "fee_formula",
         "formula": "notional",
-        "rate": { "source": "const", "value": "0.00001" },
+        "rate": {
+          "source": "const",
+          "value": "0.00001"
+        },
         "rounding": "half_even",
         "quantum": "0.000000000000001"
       }
@@ -65,7 +73,10 @@
       "rule": {
         "kind": "fee_formula",
         "formula": "notional",
-        "rate": { "source": "account_param", "param": "taker_fee_rate" },
+        "rate": {
+          "source": "account_param",
+          "param": "taker_fee_rate"
+        },
         "rounding": "half_even",
         "quantum": "0.000000000000001"
       }
@@ -91,7 +102,10 @@
       "rule": {
         "kind": "fee_formula",
         "formula": "notional",
-        "rate": { "source": "account_param", "param": "maker_fee_rate" },
+        "rate": {
+          "source": "account_param",
+          "param": "maker_fee_rate"
+        },
         "rounding": "half_even",
         "quantum": "0.000000000000001"
       }
@@ -160,7 +174,12 @@
       "scope": {
         "role": null,
         "when": [
-          { "term": "product_type", "in": ["SPOT"] }
+          {
+            "term": "product_type",
+            "in": [
+              "SPOT"
+            ]
+          }
         ]
       },
       "rule": {
@@ -189,7 +208,12 @@
       "scope": {
         "role": null,
         "when": [
-          { "term": "product_type", "in": ["FUTURE"] }
+          {
+            "term": "product_type",
+            "in": [
+              "FUTURE"
+            ]
+          }
         ]
       },
       "rule": {
@@ -224,10 +248,20 @@
         "transport": "http1_tls",
         "default_host": "api.coinbase.com",
         "ack_channel": null,
-        "idempotency_body_keys": ["client_order_id"],
+        "idempotency_body_keys": [
+          "client_order_id"
+        ],
         "endpoints": [
-          { "method": "POST", "path": "/api/v3/brokerage/orders", "is_cancel": false },
-          { "method": "POST", "path": "/api/v3/brokerage/orders/batch_cancel", "is_cancel": true }
+          {
+            "method": "POST",
+            "path": "/api/v3/brokerage/orders",
+            "is_cancel": false
+          },
+          {
+            "method": "POST",
+            "path": "/api/v3/brokerage/orders/batch_cancel",
+            "is_cancel": true
+          }
         ]
       }
     },
@@ -267,9 +301,37 @@
           "file": "sources/b201f4c66a86b4760d900cb72c03bbe9ff4a047719214d13f5425f661e249539.md",
           "from": "The number of accounts to display per page.",
           "through": "Use the `cursor` parameter"
+        },
+        {
+          "doc_key": "coinbase_app_pagination",
+          "sha256": "775d32d435fc8aa4168f38f132b48498ee2e2890e604833bac5547da6ff12ee6",
+          "file": "sources/775d32d435fc8aa4168f38f132b48498ee2e2890e604833bac5547da6ff12ee6.md",
+          "from": "`GET` endpoints that return an object list support cursor based pagination",
+          "through": "the response's `next_uri` is empty."
+        },
+        {
+          "doc_key": "coinbase_2024_transactions",
+          "sha256": "c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a",
+          "file": "sources/c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a.html",
+          "from": "List Transactions",
+          "through": "Only provided if transaction type is a trade"
+        },
+        {
+          "doc_key": "semarb_capture_feeds_779d81d",
+          "sha256": "7a35d89925db4ec5609f83022dda8ec946a6ab6bc005d468c56d1bfa5447ef8e",
+          "file": "sources/7a35d89925db4ec5609f83022dda8ec946a6ab6bc005d468c56d1bfa5447ef8e.rs",
+          "from": "pub struct WalletBus {",
+          "through": "if any_needs_genesis && all_wallets_eof {"
+        },
+        {
+          "doc_key": "semarb_capture_protocol_779d81d",
+          "sha256": "4b893b683fc93cb2d8552da5036db38520c0449f8573165b4f1c148f44ef569f",
+          "file": "sources/4b893b683fc93cb2d8552da5036db38520c0449f8573165b4f1c148f44ef569f.rs",
+          "from": "pub const FRAME_KIND_HISTORY_COMPLETE: u16 = 0x8001;",
+          "through": "pub const FRAME_KIND_HISTORY_COMPLETE: u16 = 0x8001;"
         }
       ],
-      "why": "Coinbase genesis cash conservation requires both /v2/accounts/{uuid}/transactions (`rest/transactions`) across all wallets and /api/v3/brokerage/orders/historical/fills (`rest/fills`, carrying quote-sized commissions) to reach EOF.",
+      "why": "The complete authenticated spot-wallet inventory and each wallet's unfiltered transaction history, together with the Advanced Trade fill history, cover the spot account. Currency and crypto wallet holdings are cash-asset coordinates; the separately scoped CFM account has its own instrument positions. Native custodian receipts retain the actual producer record, runtime stream map, endpoint grammar, inventory order, native cursor lineage and final all-wallet assertion. Empty pages are assigned only by that recorded insertion-order protocol, with every nonempty resource_path checked against its authenticated wallet UUID. A producer EOF flag by itself is insufficient.",
       "scope": {
         "role": null,
         "when": []
@@ -277,7 +339,17 @@
       "rule": {
         "kind": "cash_history_streams",
         "supports_genesis_from_api": true,
-        "required_streams": ["rest/transactions", "rest/fills"]
+        "required_streams": [
+          "rest/transactions",
+          "rest/fills"
+        ],
+        "unfiltered_paths": {
+          "rest/accounts": "/api/v3/brokerage/accounts",
+          "rest/transactions": "/v2/accounts/{uuid}/transactions",
+          "rest/fills": "/api/v3/brokerage/orders/historical/fills"
+        },
+        "position_inventory_stream": "rest/accounts",
+        "position_inventory_path": "/api/v3/brokerage/accounts"
       }
     },
     {
@@ -311,7 +383,15 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 250, "has_next_field": "has_next", "full_walk_once": false, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 250,
+              "has_next_field": "has_next",
+              "full_walk_once": false,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_wallet_uuids": true
@@ -323,7 +403,15 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "has_next_field": "has_next", "full_walk_once": true, "stamp_genesis": false },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "has_next_field": "has_next",
+              "full_walk_once": true,
+              "stamp_genesis": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -334,7 +422,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -345,7 +435,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -356,10 +448,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 5,
             "phase_offset": 0,
-            "accept_statuses": [403]
+            "accept_statuses": [
+              403
+            ]
           },
           {
             "channel": "rest/transaction_summary",
@@ -368,7 +464,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 10,
             "phase_offset": 0
           },
@@ -379,7 +477,12 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 250, "array_field": "products", "full_walk_once": false },
+            "pagination": {
+              "kind": "offset",
+              "limit": 250,
+              "array_field": "products",
+              "full_walk_once": false
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -401,7 +504,12 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 250, "array_field": "products", "full_walk_once": false },
+            "pagination": {
+              "kind": "offset",
+              "limit": 250,
+              "array_field": "products",
+              "full_walk_once": false
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "extract_governing_urls": true,
@@ -423,7 +531,17 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "per_account_wallet", "path_template": "/v2/accounts/{uuid}/transactions", "cursor_param": "starting_after", "cursor_path": ["pagination", "next_starting_after"], "limit": 100, "stamp_genesis": true },
+            "pagination": {
+              "kind": "per_account_wallet",
+              "path_template": "/v2/accounts/{uuid}/transactions",
+              "cursor_param": "starting_after",
+              "cursor_path": [
+                "pagination",
+                "next_starting_after"
+              ],
+              "limit": 100,
+              "stamp_genesis": true
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -434,7 +552,14 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": true, "stamp_genesis": true },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "cursor",
+              "limit": 100,
+              "full_walk_once": true,
+              "stamp_genesis": true
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           }
@@ -442,7 +567,9 @@
         "ws_streams": [
           {
             "channel": "ws/advanced",
-            "default_hosts": ["advanced-trade-ws.coinbase.com"],
+            "default_hosts": [
+              "advanced-trade-ws.coinbase.com"
+            ],
             "server_override_key": null,
             "path": "/",
             "auth_mode": "per_message_jwt",
@@ -452,16 +579,22 @@
             "grammar": {
               "kind": "typed_channel_envelope",
               "symbol_field": "product_ids",
-              "symbol_channels": ["level2"]
+              "symbol_channels": [
+                "level2"
+              ]
             },
-            "global_channels": ["heartbeats"],
+            "global_channels": [
+              "heartbeats"
+            ],
             "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           },
           {
             "channel": "ws/advanced",
-            "default_hosts": ["advanced-trade-ws.coinbase.com"],
+            "default_hosts": [
+              "advanced-trade-ws.coinbase.com"
+            ],
             "server_override_key": null,
             "path": "/",
             "auth_mode": "per_message_jwt",
@@ -471,16 +604,24 @@
             "grammar": {
               "kind": "typed_channel_envelope",
               "symbol_field": "product_ids",
-              "symbol_channels": ["ticker", "market_trades", "status"]
+              "symbol_channels": [
+                "ticker",
+                "market_trades",
+                "status"
+              ]
             },
-            "global_channels": ["heartbeats"],
+            "global_channels": [
+              "heartbeats"
+            ],
             "authed_channels": [],
             "uses_discovered_symbols": true,
             "wait_for_symbols": true
           },
           {
             "channel": "ws/user",
-            "default_hosts": ["advanced-trade-ws-user.coinbase.com"],
+            "default_hosts": [
+              "advanced-trade-ws-user.coinbase.com"
+            ],
             "server_override_key": null,
             "path": "/",
             "auth_mode": "required_per_message_jwt",
@@ -491,13 +632,412 @@
               "symbol_field": "product_ids",
               "symbol_channels": []
             },
-            "global_channels": ["heartbeats"],
-            "authed_channels": ["user", "futures_balance_summary"],
+            "global_channels": [
+              "heartbeats"
+            ],
+            "authed_channels": [
+              "user",
+              "futures_balance_summary"
+            ],
             "uses_discovered_symbols": false,
             "wait_for_symbols": false
           }
         ],
         "brokerage_session": null
+      }
+    },
+    {
+      "id": "coinbase.retail_quote",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_2024_buys",
+          "sha256": "f9db71067490a9cb87dda7cb04b15a66f4aa6d559cc5f9bc9918a9abf6443b2c",
+          "file": "sources/f9db71067490a9cb87dda7cb04b15a66f4aa6d559cc5f9bc9918a9abf6443b2c.html",
+          "from": "Each committed buy also has an associated transaction.",
+          "through": "Fee associated to this buy"
+        },
+        {
+          "doc_key": "coinbase_2024_sells",
+          "sha256": "f75005fe0bf7ad8e3894ed3251fa1a6d0081878c60c9ba06aeb298e55ed94abb",
+          "file": "sources/f75005fe0bf7ad8e3894ed3251fa1a6d0081878c60c9ba06aeb298e55ed94abb.html",
+          "from": "Each committed sell also has an associated transaction.",
+          "through": "Fees associated to this sell"
+        },
+        {
+          "doc_key": "coinbase_2024_retailfees",
+          "sha256": "3021e82f1a352ba68eed45a7138b19c0b42ffc30363ee053b51bf428da7892cb",
+          "file": "sources/3021e82f1a352ba68eed45a7138b19c0b42ffc30363ee053b51bf428da7892cb.html",
+          "from": "By completing an order, you agree to pay the applicable Coinbase fees for that transaction.",
+          "through": "Coinbase shows you the total amount, inclusive of spread and fees, each time you preview a trade and afterwards in your transaction history."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "A committed retail buy or sell has an individually agreed quote. The native operation ID joins its acquired/disposed asset transaction to the separate quote wallet movement. The quote is independently checked as subtotal plus the disclosed operation fee for a buy, and subtotal less that fee for a sell. This is not a general retail fee schedule.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "retail_quote",
+        "inputs": [
+          "subtotal",
+          "operation_fee",
+          "trade_direction"
+        ],
+        "expression": {
+          "add": [
+            {
+              "neg": {
+                "mul": [
+                  {
+                    "input": "subtotal"
+                  },
+                  {
+                    "input": "trade_direction"
+                  }
+                ]
+              }
+            },
+            {
+              "neg": {
+                "input": "operation_fee"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coinbase.retail_quantity",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_2024_buys",
+          "sha256": "f9db71067490a9cb87dda7cb04b15a66f4aa6d559cc5f9bc9918a9abf6443b2c",
+          "file": "sources/f9db71067490a9cb87dda7cb04b15a66f4aa6d559cc5f9bc9918a9abf6443b2c.html",
+          "from": "Each committed buy also has an associated transaction.",
+          "through": "Fee associated to this buy"
+        },
+        {
+          "doc_key": "coinbase_2024_sells",
+          "sha256": "f75005fe0bf7ad8e3894ed3251fa1a6d0081878c60c9ba06aeb298e55ed94abb",
+          "file": "sources/f75005fe0bf7ad8e3894ed3251fa1a6d0081878c60c9ba06aeb298e55ed94abb.html",
+          "from": "Each committed sell also has an associated transaction.",
+          "through": "Fees associated to this sell"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The completed, committed retail operation specifies the acquired or disposed digital-asset quantity. Its authentic operation ID and corresponding asset transaction bind the quantity; wallet balances independently attest the resulting holdings.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "retail_quantity",
+        "inputs": [
+          "quantity",
+          "trade_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "trade_direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coinbase.external_transfer",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_2024_transactions",
+          "sha256": "c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a",
+          "file": "sources/c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a.html",
+          "from": "represents an event on the account.",
+          "through": "Withdraw funds from a fiat account"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "A completed native deposit, withdrawal, send or receive records the causing transfer of the named currency or digital asset. The authenticated transaction identity and signed transferred quantity are factual inputs; the separate wallet balance is the keeper assertion checked by conservation. Display-only native_amount conversions are not used.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "external_transfer",
+        "inputs": [
+          "transferred_quantity"
+        ],
+        "expression": {
+          "input": "transferred_quantity"
+        }
+      }
+    },
+    {
+      "id": "coinbase.completed_quote_order_cash",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_advanced_get_order",
+          "sha256": "1da50fe6695c21f0d4b6076f47a643243b4ff87486f059821a80ab54a396e7e5",
+          "file": "sources/1da50fe6695c21f0d4b6076f47a643243b4ff87486f059821a80ab54a396e7e5.md",
+          "from": "        completion_percentage:",
+          "through": "True if the order is fully filled, false otherwise."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The configured quote size of a fully filled fee-inclusive BUY is the complete order debit. The native order supplies the budget independently of its wallet and commission members. The complete member count, order identity and nonnegative debit directions are checked separately; this law makes no allocation of that debit among individual commissions.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "completed_quote_order_cash",
+        "inputs": [
+          "quote_size"
+        ],
+        "expression": {
+          "neg": {
+            "input": "quote_size"
+          }
+        }
+      }
+    },
+    {
+      "id": "coinbase.completed_quote_order_components",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_advanced_get_order",
+          "sha256": "1da50fe6695c21f0d4b6076f47a643243b4ff87486f059821a80ab54a396e7e5",
+          "file": "sources/1da50fe6695c21f0d4b6076f47a643243b4ff87486f059821a80ab54a396e7e5.md",
+          "from": "        completion_percentage:",
+          "through": "True if the order is fully filled, false otherwise."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native completed order separately reports filled quote value and aggregate fees. Its documented total_value_after_fees is their sum for a BUY. This is a statement consistency relation, not an independently priced fee schedule.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "completed_quote_order_components",
+        "inputs": [
+          "filled_quote",
+          "total_fees"
+        ],
+        "expression": {
+          "add": [
+            {
+              "input": "filled_quote"
+            },
+            {
+              "input": "total_fees"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coinbase.completed_order_asset",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_advanced_get_order",
+          "sha256": "1da50fe6695c21f0d4b6076f47a643243b4ff87486f059821a80ab54a396e7e5",
+          "file": "sources/1da50fe6695c21f0d4b6076f47a643243b4ff87486f059821a80ab54a396e7e5.md",
+          "from": "        completion_percentage:",
+          "through": "True if the order is fully filled, false otherwise."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native completed order specifies the aggregate executed base currency quantity. Its separately retained base wallet members must have the same order identity and complete native fill count. A quote-sized fill is never divided by a rounded display price to invent a base quantity.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "completed_order_asset",
+        "inputs": [
+          "filled_base"
+        ],
+        "expression": {
+          "input": "filled_base"
+        }
+      }
+    },
+    {
+      "id": "coinbase.retail_quote_inclusive",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_2024_buys",
+          "sha256": "f9db71067490a9cb87dda7cb04b15a66f4aa6d559cc5f9bc9918a9abf6443b2c",
+          "file": "sources/f9db71067490a9cb87dda7cb04b15a66f4aa6d559cc5f9bc9918a9abf6443b2c.html",
+          "from": "Each committed buy also has an associated transaction.",
+          "through": "Fee associated to this buy"
+        },
+        {
+          "doc_key": "coinbase_2024_sells",
+          "sha256": "f75005fe0bf7ad8e3894ed3251fa1a6d0081878c60c9ba06aeb298e55ed94abb",
+          "file": "sources/f75005fe0bf7ad8e3894ed3251fa1a6d0081878c60c9ba06aeb298e55ed94abb.html",
+          "from": "Each committed sell also has an associated transaction.",
+          "through": "Fees associated to this sell"
+        },
+        {
+          "doc_key": "coinbase_2024_retailfees",
+          "sha256": "3021e82f1a352ba68eed45a7138b19c0b42ffc30363ee053b51bf428da7892cb",
+          "file": "sources/3021e82f1a352ba68eed45a7138b19c0b42ffc30363ee053b51bf428da7892cb.html",
+          "from": "By completing an order, you agree to pay the applicable Coinbase fees for that transaction.",
+          "through": "Coinbase shows you the total amount, inclusive of spread and fees, each time you preview a trade and afterwards in your transaction history."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The issuer's completed individually agreed trade receipt states its inclusive total and native asset transaction identity. The native operation relation connects that transaction to a separate quote-wallet posting. An inclusive quote supplies this aggregate only; it does not allocate an unstated fee or equate differently denominated fee displays.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "retail_quote_inclusive",
+        "inputs": [
+          "total",
+          "trade_direction"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "total"
+              },
+              {
+                "input": "trade_direction"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "coinbase.completed_exchange_assessment",
+      "effective_from": "2024-11-29T10:27:07Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_us_user_agreement_20241125",
+          "sha256": "7030c138bf35198997b9c1fd5b8bd5d1dcdd1ef1154099b878f42c8b0368214b",
+          "file": "sources/7030c138bf35198997b9c1fd5b8bd5d1dcdd1ef1154099b878f42c8b0368214b.html",
+          "from": "3.8. Account Information.",
+          "through": "the date of each Digital Asset Transaction."
+        },
+        {
+          "doc_key": "coinbase_2024_transactions",
+          "sha256": "c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a",
+          "file": "sources/c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a.html",
+          "from": "represents an event on the account.",
+          "through": "Only provided if transaction type is a trade"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The original individual User Agreement defines transaction history as the issuer statement of each completed Digital Asset Transaction, including its original amount, currency, exchanged quantities and counterpart reference. The authenticated complete native wallet history must contain the two distinct asset legs of this exact completed exchange operation. Each original assessed quantity remains in its own asset unit. This establishes historical completed exchange cash only; it neither supplies a prospective price or fee formula nor overrides an independently retained quote or receipt. The lower date is the original archival observation of the already-effective agreement, not a reconstructed transaction date.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "completed_exchange_assessment",
+        "inputs": [
+          "assessed_quantity"
+        ],
+        "expression": {
+          "input": "assessed_quantity"
+        }
+      }
+    },
+    {
+      "id": "coinbase.custody_transfer_assessment",
+      "effective_from": "2024-11-29T10:27:07Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_us_user_agreement_20241125",
+          "sha256": "7030c138bf35198997b9c1fd5b8bd5d1dcdd1ef1154099b878f42c8b0368214b",
+          "file": "sources/7030c138bf35198997b9c1fd5b8bd5d1dcdd1ef1154099b878f42c8b0368214b.html",
+          "from": "3.8. Account Information.",
+          "through": "the date of each Digital Asset Transaction."
+        },
+        {
+          "doc_key": "coinbase_2024_transactions",
+          "sha256": "c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a",
+          "file": "sources/c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a.html",
+          "from": "staking_transfer",
+          "through": "Wrap wrappable assets, e.g. staked ETH, to wrapped assets, e.g. cbETH"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The original transaction API defines staking_transfer and unstaking_transfer as custody moves between primary and staked accounts. The completed native transaction identifies the wallet, asset quantity and direction under the individual agreement. Its independently reconstructed complete wallet history checks the wallet assessment. The same asset entitlement continues in the destination custody arrangement; this is not a withdrawal, realized loss, exchange rate or spendable staked balance.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "custody_transfer_assessment",
+        "inputs": [
+          "assessed_quantity"
+        ],
+        "expression": {
+          "input": "assessed_quantity"
+        }
+      }
+    },
+    {
+      "id": "coinbase.custody_conversion_assessment",
+      "effective_from": "2024-11-29T10:27:07Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_us_user_agreement_20241125",
+          "sha256": "7030c138bf35198997b9c1fd5b8bd5d1dcdd1ef1154099b878f42c8b0368214b",
+          "file": "sources/7030c138bf35198997b9c1fd5b8bd5d1dcdd1ef1154099b878f42c8b0368214b.html",
+          "from": "3.8. Account Information.",
+          "through": "the date of each Digital Asset Transaction."
+        },
+        {
+          "doc_key": "coinbase_2024_transactions",
+          "sha256": "c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a",
+          "file": "sources/c9dd5976c9dcdfda10d987260ff94cc2b1d4a9bc61a438714661ac91b9391b2a.html",
+          "from": "staking_transfer",
+          "through": "Wrap wrappable assets, e.g. staked ETH, to wrapped assets, e.g. cbETH"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The original transaction API defines wrap_asset and unwrap_asset as custody conversions. A separately authenticated issuer confirmation identifies the native wallet and a unique completed conversion in that wallet's complete operation history. The native assessed output remains exact in its own asset unit. Displayed receipt input/output precision and a rounded display rate never substitute for an unstated exact counterpart, and the continuing wrapped/staked ownership claim is retained separately.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "custody_conversion_assessment",
+        "inputs": [
+          "assessed_quantity"
+        ],
+        "expression": {
+          "input": "assessed_quantity"
+        }
       }
     }
   ]

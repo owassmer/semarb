@@ -849,6 +849,8 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
             | Record::EconomicDecision { .. }
+            | Record::DecisionEntropy { .. }
+            | Record::PolicyCommitment { .. }
             | Record::Frame { .. } => StorageClass::Permanent,
         };
         let env = writer.append_with_class(rec, class).expect("append");

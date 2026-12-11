@@ -171,10 +171,7 @@ fn check_resource_inventory(resources: &[ResourceCapacity]) -> Verdict<()> {
     Verdict::Established { checked: () }
 }
 
-fn check_route_inventory(
-    resources: &[ResourceCapacity],
-    routes: &[RouteCapacity],
-) -> Verdict<()> {
+fn check_route_inventory(resources: &[ResourceCapacity], routes: &[RouteCapacity]) -> Verdict<()> {
     let mut j = 0;
     while j < routes.len() {
         let route = &routes[j];
@@ -229,7 +226,9 @@ fn check_route_capacities(
         route_used.push(used);
         k += 1;
     }
-    Verdict::Established { checked: route_used }
+    Verdict::Established {
+        checked: route_used,
+    }
 }
 
 fn check_resource_capacities(
@@ -252,7 +251,9 @@ fn check_resource_capacities(
         resource_used.push(used);
         r += 1;
     }
-    Verdict::Established { checked: resource_used }
+    Verdict::Established {
+        checked: resource_used,
+    }
 }
 
 /// Admit the complete proposed joint use against the authoritative inventory and outstanding
@@ -267,15 +268,31 @@ pub fn check_shared_liquidity(
     match check_resource_inventory(resources) {
         Verdict::Established { .. } => (),
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-        Verdict::Refuted { kind, loc, violation } => {
-            return Verdict::Refuted { kind, loc, violation };
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
         }
     }
     match check_route_inventory(resources, routes) {
         Verdict::Established { .. } => (),
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-        Verdict::Refuted { kind, loc, violation } => {
-            return Verdict::Refuted { kind, loc, violation };
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
         }
     }
     if !uses_resolve(routes, reserved) || !uses_resolve(routes, proposed) {
@@ -286,15 +303,31 @@ pub fn check_shared_liquidity(
     let route_used = match check_route_capacities(routes, reserved, proposed) {
         Verdict::Established { checked } => checked,
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-        Verdict::Refuted { kind, loc, violation } => {
-            return Verdict::Refuted { kind, loc, violation };
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
         }
     };
     let resource_used = match check_resource_capacities(resources, routes, reserved, proposed) {
         Verdict::Established { checked } => checked,
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-        Verdict::Refuted { kind, loc, violation } => {
-            return Verdict::Refuted { kind, loc, violation };
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
         }
     };
     Verdict::Established {
@@ -340,7 +373,9 @@ mod tests {
     fn established(verdict: Verdict<LiquidityAdmission>) -> LiquidityAdmission {
         match verdict {
             Verdict::Established { checked } => checked,
-            Verdict::Refuted { .. } | Verdict::Rejected { .. } => panic!("expected shared capacity admission"),
+            Verdict::Refuted { .. } | Verdict::Rejected { .. } => {
+                panic!("expected shared capacity admission")
+            }
         }
     }
 
@@ -351,7 +386,10 @@ mod tests {
         let reserved = [use_route(11, 2)];
         let selected = [use_route(11, 3), use_route(12, 5)];
         let checked = established(check_shared_liquidity(
-            core::slice::from_ref(&resource), &routes, &reserved, &selected,
+            core::slice::from_ref(&resource),
+            &routes,
+            &reserved,
+            &selected,
         ));
         assert!(checked.resource_used == vec![Q::from_u64(10)]);
         assert!(checked.route_used == vec![Q::from_u64(5), Q::from_u64(5)]);
@@ -372,13 +410,20 @@ mod tests {
         let native = route(11, &resource, 10);
         assert!(matches!(
             check_shared_liquidity(
-                &[resource.clone(), resource.clone()], core::slice::from_ref(&native), &[], &[use_route(11, 11)]
+                &[resource.clone(), resource.clone()],
+                core::slice::from_ref(&native),
+                &[],
+                &[use_route(11, 11)]
             ),
-            Verdict::Rejected { reason: RejectReason::LiquidityIdentityConflict }
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityIdentityConflict
+            }
         ));
         assert!(matches!(
             check_shared_liquidity(&[resource], &[native.clone(), native], &[], &[]),
-            Verdict::Rejected { reason: RejectReason::LiquidityIdentityConflict }
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityIdentityConflict
+            }
         ));
     }
 
@@ -388,7 +433,10 @@ mod tests {
         let second = resource(2, 7);
         let routes = [route(11, &first, 10), route(12, &second, 7)];
         let checked = established(check_shared_liquidity(
-            &[first, second], &routes, &[], &[use_route(11, 10), use_route(12, 7)],
+            &[first, second],
+            &routes,
+            &[],
+            &[use_route(11, 10), use_route(12, 7)],
         ));
         assert!(checked.resource_used == vec![Q::from_u64(10), Q::from_u64(7)]);
     }
@@ -401,16 +449,30 @@ mod tests {
         let small = route(12, &resource, 2);
         let routes = [doubled, small];
         let checked = established(check_shared_liquidity(
-            core::slice::from_ref(&resource), &routes, &[], &[use_route(11, 4), use_route(12, 2)],
+            core::slice::from_ref(&resource),
+            &routes,
+            &[],
+            &[use_route(11, 4), use_route(12, 2)],
         ));
         assert!(checked.resource_used == vec![Q::from_u64(10)]);
         assert!(matches!(
-            check_shared_liquidity(core::slice::from_ref(&resource), &routes, &[], &[use_route(11, 6)]),
-            Verdict::Refuted { kind: WitnessKind::LiquidityResourceCapacity, .. }
+            check_shared_liquidity(
+                core::slice::from_ref(&resource),
+                &routes,
+                &[],
+                &[use_route(11, 6)]
+            ),
+            Verdict::Refuted {
+                kind: WitnessKind::LiquidityResourceCapacity,
+                ..
+            }
         ));
         assert!(matches!(
             check_shared_liquidity(&[resource], &routes, &[], &[use_route(12, 3)]),
-            Verdict::Refuted { kind: WitnessKind::LiquidityRouteCapacity, .. }
+            Verdict::Refuted {
+                kind: WitnessKind::LiquidityRouteCapacity,
+                ..
+            }
         ));
     }
 
@@ -420,14 +482,23 @@ mod tests {
         let mut native = route(11, &resource, 10);
         native.observation += 1;
         assert!(matches!(
-            check_shared_liquidity(core::slice::from_ref(&resource), core::slice::from_ref(&native), &[], &[]),
-            Verdict::Rejected { reason: RejectReason::LiquidityObservationMismatch }
+            check_shared_liquidity(
+                core::slice::from_ref(&resource),
+                core::slice::from_ref(&native),
+                &[],
+                &[]
+            ),
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityObservationMismatch
+            }
         ));
         native.observation = resource.observation;
         native.source = 0;
         assert!(matches!(
             check_shared_liquidity(&[resource], &[native], &[], &[]),
-            Verdict::Rejected { reason: RejectReason::LiquidityIdentityMissing }
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityIdentityMissing
+            }
         ));
     }
 
@@ -436,13 +507,22 @@ mod tests {
         let resource = resource(1, 10);
         let mut native = route(11, &resource, 10);
         assert!(matches!(
-            check_shared_liquidity(core::slice::from_ref(&resource), core::slice::from_ref(&native), &[], &[use_route(12, 1)]),
-            Verdict::Rejected { reason: RejectReason::LiquidityUseUnresolved }
+            check_shared_liquidity(
+                core::slice::from_ref(&resource),
+                core::slice::from_ref(&native),
+                &[],
+                &[use_route(12, 1)]
+            ),
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityUseUnresolved
+            }
         ));
         native.units = Q::zero();
         assert!(matches!(
             check_shared_liquidity(&[resource], &[native], &[], &[]),
-            Verdict::Rejected { reason: RejectReason::LiquidityUnitNonPositive }
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityUnitNonPositive
+            }
         ));
     }
 
@@ -452,14 +532,25 @@ mod tests {
         let native = route(11, &resource, 10);
         assert!(matches!(
             check_shared_liquidity(
-                core::slice::from_ref(&resource), core::slice::from_ref(&native), &[], &[use_route(11, 6), use_route(11, 5)],
+                core::slice::from_ref(&resource),
+                core::slice::from_ref(&native),
+                &[],
+                &[use_route(11, 6), use_route(11, 5)],
             ),
-            Verdict::Refuted { kind: WitnessKind::LiquidityRouteCapacity, .. }
+            Verdict::Refuted {
+                kind: WitnessKind::LiquidityRouteCapacity,
+                ..
+            }
         ));
-        let negative = RouteUse { route_id: 11, quantity: Q::one().neg() };
+        let negative = RouteUse {
+            route_id: 11,
+            quantity: Q::one().neg(),
+        };
         assert!(matches!(
             check_shared_liquidity(&[resource], &[native], &[negative], &[use_route(11, 11)]),
-            Verdict::Rejected { reason: RejectReason::LiquidityUseUnresolved }
+            Verdict::Rejected {
+                reason: RejectReason::LiquidityUseUnresolved
+            }
         ));
     }
 }

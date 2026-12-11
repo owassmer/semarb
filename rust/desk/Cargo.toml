@@ -9,11 +9,12 @@ publish.workspace = true
 
 [dependencies]
 exact = { path = "../exact" }
+getrandom = "0.4"
 intake = { path = "../intake" }
 latent = { path = "../latent" }
 proposer = { path = "../proposer" }
 reading = { path = "../reading", default-features = false }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tape = { path = "../tape" }
 view = { path = "../view" }

@@ -1,0 +1,13 @@
+{
+  "source": "Public series selected independently as the first alphabetically sorted series with multiple rows in the complete public fee-change inventory",
+  "host": "api.elections.kalshi.com",
+  "file": "rest_series_multiple_fee_changes.raw.json",
+  "method": "GET",
+  "path": "/trade-api/v2/series/KXMLBGAME",
+  "params": {},
+  "http_status": 200,
+  "content_type": "application/json",
+  "fetched_at_utc": "2026-12-11T11:55:08.654949+00:00",
+  "bytes": 1657,
+  "sha256": "c6ce1606afb5ec08aedc1d815fa7d3136cf3d23558a62c92e62ac32d4e9f24d0"
+}

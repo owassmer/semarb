@@ -8,14 +8,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use exact::liquidity::{ResourceCapacity, RouteCapacity};
-use exact::name::Agreement;
+use exact::name::{Agreement, Source};
 use exact::num::{Mag, Q};
+use exact::schema::Digest;
 use exact::sparse::SparseMatrix;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use view::liquidity::{BookObservation, LiquidityInventory, SharedBookMirrorBinding};
-use view::{scoped_key, VenueTermRule};
+use view::{VenueTermRule, scoped_key};
 
-use super::{integer, mag_string, name, qs, side_string, NameKey, NativeLevel};
+use super::{NameKey, NativeLevel, integer, mag_string, name, qs, side_string};
 
 fn table(encoding: &str, fields: &[&str], length: usize, entries: String) -> Value {
     let mut output = serde_json::Map::new();
@@ -24,6 +25,90 @@ fn table(encoding: &str, fields: &[&str], length: usize, entries: String) -> Val
     output.insert("length".to_owned(), json!(length));
     output.insert("entries".to_owned(), Value::String(entries));
     Value::Object(output)
+}
+
+type SourceIdentity = (NameKey, Option<Vec<u8>>);
+
+fn source_index(
+    source: &Source,
+    digest: Option<&Digest>,
+    indices: &mut BTreeMap<SourceIdentity, usize>,
+    entries: &mut Vec<u8>,
+) -> usize {
+    let key = (
+        scoped_key(source.id()),
+        digest.map(|digest| digest.bytes().to_vec()),
+    );
+    if let Some(index) = indices.get(&key) {
+        return *index;
+    }
+    let index = indices.len();
+    serde_json::to_writer(
+        &mut *entries,
+        &json!([name(source.id()), digest.map(|digest| digest.bytes())]),
+    )
+    .expect("source identity consists of JSON values");
+    entries.push(b'\n');
+    indices.insert(key, index);
+    index
+}
+
+/// Keep each source/version once and retain every listing's complete unresolved closure as
+/// references to that table. JSON lines store the same exact values without allocating one
+/// in-memory JSON tree for every repeated source in the full listing universe.
+pub(super) fn governing_obligations(
+    view: &view::View,
+    corpus: &reading::corpus::Corpus,
+) -> Option<Value> {
+    let mut sources = BTreeMap::new();
+    let mut source_entries = Vec::new();
+    let mut closure_entries = Vec::new();
+    let mut length = 0;
+    for book in reading::corpus::Rulebook::listings(view) {
+        let closure = book.close(corpus);
+        if closure.owed.is_empty() && closure.disputed.is_empty() && closure.unread.is_empty() {
+            continue;
+        }
+        let owed = closure
+            .owed
+            .iter()
+            .map(|source| source_index(source, None, &mut sources, &mut source_entries))
+            .collect::<Vec<_>>();
+        let disputed = closure
+            .disputed
+            .iter()
+            .map(|source| source_index(source, None, &mut sources, &mut source_entries))
+            .collect::<Vec<_>>();
+        let unread = closure
+            .unread
+            .iter()
+            .map(|document| {
+                let version = document.version();
+                source_index(
+                    &version.source,
+                    Some(&version.digest),
+                    &mut sources,
+                    &mut source_entries,
+                )
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_writer(
+            &mut closure_entries,
+            &json!([name(book.listing.agreement.id()), owed, disputed, unread]),
+        )
+        .expect("source closure consists of JSON values");
+        closure_entries.push(b'\n');
+        length += 1;
+    }
+    if length == 0 {
+        return None;
+    }
+    Some(json!({
+        "sources":table("source_identity_json_lines_v1", &["source","digest"], sources.len(),
+            String::from_utf8(source_entries).expect("JSON serialization emits UTF-8")),
+        "closures":table("governing_closure_json_lines_v1", &["listing","owed","disputed","unread"], length,
+            String::from_utf8(closure_entries).expect("JSON serialization emits UTF-8"))
+    }))
 }
 
 pub(super) fn resource_capacities(resources: &[ResourceCapacity]) -> Value {
@@ -272,7 +357,7 @@ pub(super) fn liquidity(inventory: &LiquidityInventory) -> Value {
         .expect("writing to a string cannot fail");
     }
     let mut routes = String::new();
-    for binding in &inventory.route_bindings {
+    for binding in inventory.route_bindings.iter() {
         let contract = tables.contract(&binding.key.origin, &binding.key.listing);
         let canonical = tables.contract(
             &binding.resource_key.origin,
@@ -367,7 +452,7 @@ mod tests {
     use super::*;
     use exact::certificate::Verdict;
     use exact::decimal::{self, Exponents};
-    use exact::sparse::{check_sparse_structure, SparseCoefficient};
+    use exact::sparse::{SparseCoefficient, check_sparse_structure};
 
     fn decoded_table<'a>(
         value: &'a Value,
@@ -891,7 +976,7 @@ mod tests {
             observation: observation.clone(),
             records: Arc::clone(&records),
         });
-        inventory.route_bindings.push(RouteBinding {
+        inventory.route_bindings = vec![RouteBinding {
             id: 1,
             key: native.clone(),
             resource_key: key,
@@ -899,7 +984,8 @@ mod tests {
             native_observation: Some(observation.clone()),
             mirror: None,
             records,
-        });
+        }]
+        .into();
         let encoded = liquidity(&inventory);
         let route = decoded_table(
             &encoded["route_bindings"],
@@ -931,13 +1017,15 @@ mod tests {
         assert_eq!(route[0][4], resource[0][0]);
         let contract =
             &encoded["contracts"][usize::try_from(positive_id(route[0][1]).unwrap() - 1).unwrap()];
-        let bytes = |value: &Value| {
-            value
-                .as_array()
-                .unwrap()
+        let bytes = |value: &Value| match value {
+            Value::String(text) => text.as_bytes().to_vec(),
+            Value::Array(bytes) => bytes
                 .iter()
                 .map(|value| u8::try_from(value.as_u64().unwrap()).unwrap())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {
+                panic!("native name encoding")
+            }
         };
         let decoded_listing = Agreement::of(Scoped::of(
             &bytes(&contract["listing"]["registry"]),

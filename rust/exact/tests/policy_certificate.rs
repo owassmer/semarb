@@ -5,9 +5,9 @@ use exact::logarithm::{log_interval, LogInterval};
 use exact::num::{PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::policy_certificate::{
-    check_policy_certificate, derive_policy_moments, InputScaling, PolicyAction, PolicyCoordinates,
-    PolicyLaw, PolicyModel, PolicyOutcome, PolicyPool, PolicyPoolPath, PolicyPosting, PolicyState,
-    PolicyWitness,
+    check_policy_certificate, derive_policy_gains, derive_policy_moments, InputScaling,
+    PolicyAction, PolicyClock, PolicyCoordinates, PolicyLaw, PolicyModel, PolicyOutcome,
+    PolicyPool, PolicyPoolPath, PolicyPosting, PolicyState, PolicyWitness,
 };
 
 fn q(n: u64, d: u64) -> Q {
@@ -66,12 +66,64 @@ fn outcome(next_state: usize, duration: Q, amounts: Vec<Q>) -> PolicyOutcome {
     }
     PolicyOutcome {
         next_state,
-        elapsed: duration,
+        clock: PolicyClock {
+            earliest: duration.clone(),
+            latest: Opt::Some { value: duration },
+        },
         pool_paths: vec![PolicyPoolPath {
             postings,
             maintenance,
         }],
     }
+}
+
+fn point_law(law_id: u64, probability: Vec<Q>, occupation: Vec<Q>) -> PolicyLaw {
+    PolicyLaw {
+        law_id,
+        domain: match exact::policy_domain::point_domain(&probability, &occupation) {
+            Opt::Some { value } => value,
+            Opt::None => panic!("aligned control moments"),
+        },
+    }
+}
+
+fn region_witness(model: &PolicyModel, witness: &mut PolicyWitness) {
+    witness.law_lifts = model
+        .laws
+        .iter()
+        .map(|law| law.domain.rhs.clone())
+        .collect();
+    let gains = match derive_policy_gains(model, 12) {
+        Verdict::Established { checked } => checked,
+        Verdict::Refuted { .. } | Verdict::Rejected { .. } => {
+            panic!("valid economic paths before adversarial perturbation")
+        }
+    };
+    witness.lower_domain_duals = model
+        .laws
+        .iter()
+        .enumerate()
+        .map(|(law, _)| {
+            (0..model.states.len())
+                .map(|state| {
+                    match exact::policy_domain::lower_objective(
+                        model,
+                        &gains,
+                        &witness.action_probability,
+                        &witness.lower_bias[law],
+                        &witness.lower_rate,
+                        law,
+                        state,
+                    ) {
+                        Verdict::Established { checked } => checked,
+                        Verdict::Refuted { .. } | Verdict::Rejected { .. } => {
+                            panic!("point region objective")
+                        }
+                    }
+                })
+                .collect()
+        })
+        .collect();
 }
 
 fn one_state() -> (PolicyModel, PolicyWitness) {
@@ -84,16 +136,15 @@ fn one_state() -> (PolicyModel, PolicyWitness) {
             decision_id: 1,
             outcomes: vec![outcome(0, q(2, 1), vec![q(1, 1), q(1, 10).neg()])],
         }],
-        laws: vec![PolicyLaw {
-            law_id: 1,
-            probabilities: vec![vec![Q::one()]],
-        }],
+        laws: vec![point_law(1, vec![Q::one()], vec![q(2, 1)])],
     };
     let log = interval(&q(19, 10));
     let lower = log.lower.mul(&q(1, 2));
     let upper = log.upper.mul(&q(1, 2));
-    let witness = PolicyWitness {
+    let mut witness = PolicyWitness {
         action_probability: vec![Q::one()],
+        law_lifts: Vec::new(),
+        lower_domain_duals: Vec::new(),
         occupancy: vec![vec![q(1, 2)]],
         lower_bias: vec![vec![Q::zero()]],
         upper_law: 0,
@@ -102,6 +153,7 @@ fn one_state() -> (PolicyModel, PolicyWitness) {
         lower_rate: lower,
         upper_rate: upper,
     };
+    region_witness(&model, &mut witness);
     (model, witness)
 }
 
@@ -114,7 +166,7 @@ fn after_cost_gain_is_derived_and_time_normalized() {
     };
     assert!(checked.lower_rate == witness.lower_rate);
     assert!(checked.stationary_gain_lower == vec![witness.lower_rate]);
-    let moments = match derive_policy_moments(&model, 12) {
+    let moments = match derive_policy_moments(&model, &witness.law_lifts, 12) {
         Verdict::Established { checked } => checked,
         Verdict::Refuted { .. } | Verdict::Rejected { .. } => panic!("derived moments"),
     };
@@ -176,9 +228,9 @@ fn one_term_identifier_cannot_change_expression_between_alternative_outcomes() {
     };
     receipt.posting.amount = q(2, 1);
     model.actions[0].outcomes.push(alternative);
-    model.laws[0].probabilities[0].push(Q::zero());
+    model.laws[0] = point_law(1, vec![Q::one(), Q::zero()], vec![q(2, 1), Q::zero()]);
     assert!(matches!(
-        derive_policy_moments(&model, 12),
+        derive_policy_gains(&model, 12),
         Verdict::Rejected {
             reason: RejectReason::PolicyTermConflict
         }
@@ -206,7 +258,7 @@ fn one_occurrence_has_one_input_vector_across_its_joint_outcome_pools() {
     // Both pools finish at 1.9, so allocation and aggregate value are consistent.
     // Their embedded occurrences nevertheless give cause 0 two different inputs.
     assert!(matches!(
-        derive_policy_moments(&model, 12),
+        derive_policy_gains(&model, 12),
         Verdict::Rejected {
             reason: RejectReason::PolicyOccurrenceConflict
         }
@@ -221,12 +273,13 @@ fn mutually_exclusive_outcomes_may_instantiate_the_same_occurrence_differently()
     receipt.occurrence.inputs[0] = q(2, 1);
     receipt.posting.amount = q(2, 1);
     model.actions[0].outcomes.push(alternative);
-    model.laws[0].probabilities[0] = vec![q(1, 2), q(1, 2)];
+    model.laws[0] = point_law(1, vec![q(1, 2), q(1, 2)], vec![Q::one(), Q::one()]);
     let first = interval(&q(19, 10));
     let second = interval(&q(29, 10));
     witness.lower_rate = first.lower.add(&second.lower).mul(&q(1, 4));
     witness.upper_rate = first.upper.add(&second.upper).mul(&q(1, 4));
     witness.maximum_gap = witness.upper_rate.sub(&witness.lower_rate);
+    region_witness(&model, &mut witness);
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Established { .. }
@@ -288,7 +341,10 @@ fn native_balance_states_preserve_fixed_fees_without_inventing_repeated_growth()
                 decision_id: 1,
                 outcomes: vec![PolicyOutcome {
                     next_state: 1,
-                    elapsed: Q::one(),
+                    clock: PolicyClock {
+                        earliest: Q::one(),
+                        latest: Opt::Some { value: Q::one() },
+                    },
                     pool_paths: vec![PolicyPoolPath {
                         postings: vec![debit],
                         maintenance: vec![Q::zero(), Q::zero()],
@@ -301,14 +357,17 @@ fn native_balance_states_preserve_fixed_fees_without_inventing_repeated_growth()
                 outcomes: vec![outcome(1, Q::one(), vec![])],
             },
         ],
-        laws: vec![PolicyLaw {
-            law_id: 1,
-            probabilities: vec![vec![Q::one()], vec![Q::one()]],
-        }],
+        laws: vec![point_law(
+            1,
+            vec![Q::one(), Q::one()],
+            vec![Q::one(), Q::one()],
+        )],
     };
     let debit_log = interval(&q(9, 10));
-    let witness = PolicyWitness {
+    let mut witness = PolicyWitness {
         action_probability: vec![Q::one(), Q::one()],
+        law_lifts: Vec::new(),
+        lower_domain_duals: Vec::new(),
         occupancy: vec![vec![Q::zero(), Q::one()]],
         lower_bias: vec![vec![debit_log.lower, Q::zero()]],
         upper_law: 0,
@@ -317,6 +376,7 @@ fn native_balance_states_preserve_fixed_fees_without_inventing_repeated_growth()
         upper_rate: Q::zero(),
         maximum_gap: Q::zero(),
     };
+    region_witness(&model, &mut witness);
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Established { .. }
@@ -373,8 +433,9 @@ fn reported_cash_cannot_replace_published_term_evaluation() {
 
 #[test]
 fn probabilities_and_durations_are_checked_before_admission() {
-    let (mut model, witness) = one_state();
-    model.laws[0].probabilities[0][0] = q(2, 1);
+    let (mut model, mut witness) = one_state();
+    model.laws[0] = point_law(1, vec![q(2, 1)], vec![q(4, 1)]);
+    witness.law_lifts[0] = model.laws[0].domain.rhs.clone();
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Refuted {
@@ -382,7 +443,9 @@ fn probabilities_and_durations_are_checked_before_admission() {
             ..
         }
     ));
-    model.laws[0].probabilities[0][0] = q(1, 1).neg();
+    model.laws[0] = point_law(1, vec![Q::one()], vec![q(2, 1)]);
+    model.laws[0].domain.probability.coefficients[0].value = Q::one().neg();
+    witness.law_lifts[0] = model.laws[0].domain.rhs.clone();
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Refuted {
@@ -390,8 +453,12 @@ fn probabilities_and_durations_are_checked_before_admission() {
             ..
         }
     ));
-    model.laws[0].probabilities[0][0] = Q::one();
-    model.actions[0].outcomes[0].elapsed = Q::zero();
+    model.laws[0] = point_law(1, vec![Q::one()], vec![Q::zero()]);
+    witness.law_lifts[0] = model.laws[0].domain.rhs.clone();
+    model.actions[0].outcomes[0].clock = PolicyClock {
+        earliest: Q::zero(),
+        latest: Opt::Some { value: Q::zero() },
+    };
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Rejected {
@@ -406,7 +473,7 @@ fn zero_probability_does_not_remove_an_intermediate_margin_call() {
     model.actions[0]
         .outcomes
         .push(outcome(0, Q::one(), vec![q(2, 1).neg(), q(3, 1)]));
-    model.laws[0].probabilities[0].push(Q::zero());
+    model.laws[0] = point_law(1, vec![Q::one(), Q::zero()], vec![q(2, 1), Q::zero()]);
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Refuted {
@@ -471,13 +538,16 @@ fn two_state_flow_and_elapsed_time_give_a_policy_bracket() {
                 outcomes: vec![outcome(0, q(2, 1), vec![])],
             },
         ],
-        laws: vec![PolicyLaw {
-            law_id: 1,
-            probabilities: vec![vec![Q::one()], vec![Q::one()]],
-        }],
+        laws: vec![point_law(
+            1,
+            vec![Q::one(), Q::one()],
+            vec![Q::one(), q(2, 1)],
+        )],
     };
-    let witness = PolicyWitness {
+    let mut witness = PolicyWitness {
         action_probability: vec![Q::one(), Q::one()],
+        law_lifts: Vec::new(),
+        lower_domain_duals: Vec::new(),
         occupancy: vec![vec![q(1, 3), q(1, 3)]],
         lower_bias: vec![vec![Q::zero(), lower.mul(&q(2, 1)).neg()]],
         upper_law: 0,
@@ -486,6 +556,7 @@ fn two_state_flow_and_elapsed_time_give_a_policy_bracket() {
         lower_rate: lower,
         upper_rate: upper,
     };
+    region_witness(&model, &mut witness);
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Established { .. }
@@ -528,13 +599,16 @@ fn a_profitable_unreachable_recurrent_class_cannot_supply_the_lower_rate() {
                 outcomes: vec![outcome(1, Q::one(), vec![q(1, 2).neg()])],
             },
         ],
-        laws: vec![PolicyLaw {
-            law_id: 1,
-            probabilities: vec![vec![Q::one()], vec![Q::one()]],
-        }],
+        laws: vec![point_law(
+            1,
+            vec![Q::one(), Q::one()],
+            vec![Q::one(), Q::one()],
+        )],
     };
-    let witness = PolicyWitness {
+    let mut witness = PolicyWitness {
         action_probability: vec![Q::one(), Q::one()],
+        law_lifts: Vec::new(),
+        lower_domain_duals: Vec::new(),
         occupancy: vec![vec![Q::one(), Q::zero()]],
         lower_bias: vec![vec![Q::zero(), Q::zero()]],
         upper_law: 0,
@@ -543,6 +617,7 @@ fn a_profitable_unreachable_recurrent_class_cannot_supply_the_lower_rate() {
         lower_rate: good.lower,
         upper_rate: good.upper,
     };
+    region_witness(&model, &mut witness);
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Refuted {
@@ -573,18 +648,22 @@ fn a_single_policy_cannot_switch_to_the_best_act_in_each_hidden_law() {
         states: vec![state(1)],
         actions: vec![action(1), action(2)],
         laws: vec![
-            PolicyLaw {
-                law_id: 1,
-                probabilities: vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]],
-            },
-            PolicyLaw {
-                law_id: 2,
-                probabilities: vec![vec![Q::zero(), Q::one()], vec![Q::one(), Q::zero()]],
-            },
+            point_law(
+                1,
+                vec![Q::one(), Q::zero(), Q::zero(), Q::one()],
+                vec![Q::one(), Q::zero(), Q::zero(), Q::one()],
+            ),
+            point_law(
+                2,
+                vec![Q::zero(), Q::one(), Q::one(), Q::zero()],
+                vec![Q::zero(), Q::one(), Q::one(), Q::zero()],
+            ),
         ],
     };
     let mut witness = PolicyWitness {
         action_probability: vec![q(1, 2), q(1, 2)],
+        law_lifts: Vec::new(),
+        lower_domain_duals: Vec::new(),
         occupancy: vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]],
         lower_bias: vec![vec![Q::zero()], vec![Q::zero()]],
         upper_law: 0,
@@ -593,6 +672,7 @@ fn a_single_policy_cannot_switch_to_the_best_act_in_each_hidden_law() {
         lower_rate: log_bad.lower,
         upper_rate: log_good.upper,
     };
+    region_witness(&model, &mut witness);
     assert!(matches!(
         check_policy_certificate(&model, &witness, 12),
         Verdict::Refuted {
@@ -616,7 +696,8 @@ fn unobserved_state_information_cannot_change_decision_weights() {
         decision_id: 2,
         outcomes: vec![outcome(1, q(2, 1), vec![q(9, 10)])],
     });
-    model.laws[0].probabilities.push(vec![Q::one()]);
+    model.laws[0] = point_law(1, vec![Q::one(), Q::one()], vec![q(2, 1), q(2, 1)]);
+    witness.law_lifts[0] = model.laws[0].domain.rhs.clone();
     witness.action_probability.push(Q::one());
     witness.occupancy[0].push(Q::zero());
     witness.lower_bias[0].push(Q::zero());

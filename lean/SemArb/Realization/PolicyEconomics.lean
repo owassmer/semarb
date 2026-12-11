@@ -2,6 +2,7 @@ import SemArb.Realization.PolicyPrimitives
 import SemArb.Realization.ConservationAdmission
 import SemArb.Realization.GrowthLinear
 import SemArb.Realization.Logarithm
+import SemArb.Realization.PolicyClock
 
 /-!
 # Economic inputs of the extracted policy certificate
@@ -521,7 +522,7 @@ def actionAt (model : policy_certificate.PolicyModel) (i : Nat) : policy_certifi
   model.actions.val.getD i { from_state := 0#usize, decision_id := 0#u64, outcomes := alloc.vec.Vec.new _ }
 
 def outcomeAt (action : policy_certificate.PolicyAction) (i : Nat) : policy_certificate.PolicyOutcome :=
-  action.outcomes.val.getD i { next_state := 0#usize, elapsed := .Zero, pool_paths := alloc.vec.Vec.new _ }
+  action.outcomes.val.getD i { next_state := 0#usize, clock := { earliest := .Zero, latest := .None }, pool_paths := alloc.vec.Vec.new _ }
 
 def stateAt (model : policy_certificate.PolicyModel) (i : Nat) : policy_certificate.PolicyState :=
   model.states.val.getD i { information_class := 0#u64, pools := alloc.vec.Vec.new _ }
@@ -572,7 +573,7 @@ theorem outcome_cash_spec (model : policy_certificate.PolicyModel) (action outco
     policy_certificate.outcome_cash_loop model.coordinates action outcome out.pool_paths state next
       (alloc.vec.Vec.new _) wealth 0#usize) ⦃ _ ⦄
   rw [vec_index_at (actionAt model action.val).outcomes outcome
-    { next_state := 0#usize, elapsed := .Zero, pool_paths := alloc.vec.Vec.new _ } ho]; simp only [ok_bind]
+    { next_state := 0#usize, clock := { earliest := .Zero, latest := .None }, pool_paths := alloc.vec.Vec.new _ } ho]; simp only [ok_bind]
   rw [vec_index_at model.states (actionAt model action.val).from_state
     { information_class := 0#u64, pools := alloc.vec.Vec.new _ } hs]; simp only [ok_bind]
   change (do
@@ -727,7 +728,7 @@ def OutcomeAllocation (model : policy_certificate.PolicyModel) (action outcome :
       (stateValue (successorState model action outcome)) (closingWealth model action outcome) = 0
 
 structure OutcomeEconomics (model : policy_certificate.PolicyModel) (action outcome : Nat) : Prop where
-  elapsed_nonnegative : 0 ≤ absQ (outcomeAt (actionAt model action) outcome).elapsed
+  elapsed_nonnegative : 0 ≤ absQ (outcomeAt (actionAt model action) outcome).clock.earliest
   opening_positive : 0 < stateValue (sourceState model action)
   closing_positive : 0 < closingWealth model action outcome
   funded : ∀ i, i < (sourceState model action).pools.val.length →
@@ -754,7 +755,7 @@ theorem outcome_gain_spec (model : policy_certificate.PolicyModel) (values : Sli
     (hd : OutcomeDomain (sourceState model action.val) (successorState model action.val outcome.val)
       (outcomeAt (actionAt model action.val) outcome.val).pool_paths B C T N)
     (hvalues : StateValues model values V)
-    (helapsed : QWF (outcomeAt (actionAt model action.val) outcome.val).elapsed)
+    (helapsed : ClockFits (outcomeAt (actionAt model action.val) outcome.val).clock C)
     (hpindex : (sourceState model action.val).pools.val.length < Usize.max)
     (hnindex : N < Usize.max) (htermcap : 4 * T + 4 < Usize.max)
     (hcashcap : 2 * (C + (N + 1) * (max C T + 1)) + 4 < Usize.max)
@@ -810,83 +811,172 @@ theorem outcome_gain_spec (model : policy_certificate.PolicyModel) (values : Sli
   rw [houtread]; simp only [ok_bind]
   have hvalidNext : ¬ out.next_state >= alloc.vec.Vec.len model.states := by simpa [alloc.vec.Vec.len] using Nat.not_le_of_lt hn
   rw [ite_eq_right hvalidNext]
-  apply WP.spec_bind (q_is_negative_spec out.elapsed helapsed)
+  apply WP.spec_bind (q_is_negative_spec out.clock.earliest helapsed.earliest_wf)
   intro negative hnegative
   by_cases hneg : negative = true
   · rw [ite_eq_left hneg]; simp [policy_certificate.rejected]
   · rw [ite_eq_right hneg]
-    have htime : 0 ≤ absQ out.elapsed := le_of_not_gt (fun h => hneg (hnegative.mpr h))
-    rw [hstateread]; simp only [ok_bind]
-    have hshape : alloc.vec.Vec.len out.pool_paths = alloc.vec.Vec.len state.pools :=
-      UScalar.eq_of_val_eq (by simpa [alloc.vec.Vec.len] using hd.path_count)
-    simp only [hshape, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    apply WP.spec_bind (outcome_cash_spec model action outcome B C T N ha ho hs hn hd
-      hpindex hnindex htermcap hcashcap hwealthcap)
-    intro cash hcash
-    cases cash with
-    | Rejected reason => simp [policy_certificate.rejected]
-    | Refuted kind loc violation => simp [policy_certificate.refuted]
-    | Established cash =>
-      apply WP.spec_bind (q_is_positive_spec cash.wealth hcash.wealth_wf)
-      intro positive hpositive
-      by_cases hpos : positive = true
-      · rw [ite_eq_left hpos]
-        have hclosing : 0 < absQ cash.wealth := hpositive.mp hpos
-        rw [hnextread]; simp only [ok_bind]
-        rw [hnvalueread]; simp only [ok_bind]
-        have hcashshape : cash.final_cash.val.length = next.pools.val.length :=
-          hcash.native_cash.1.trans hd.next_count.symm
-        apply WP.spec_bind (check_successor_allocation_spec model.coordinates next nextValue cash action outcome
-          F C V W hcash.native_cash.2.1 hd.next_wf hnw.1 hnw.2 hcash.wealth_wf hcash.wealth_size
-          hcashshape (by rw [hcash.native_cash.1]; exact hpindex) hallocationcap)
-        intro allocation hallocation
-        cases allocation with
+    have htime : 0 ≤ absQ out.clock.earliest := le_of_not_gt (fun h => hneg (hnegative.mpr h))
+    cases hlatest : out.clock.latest with
+    | None =>
+      simp only []
+      rw [hstateread]; simp only [ok_bind]
+      have hshape : alloc.vec.Vec.len out.pool_paths = alloc.vec.Vec.len state.pools :=
+        UScalar.eq_of_val_eq (by simpa [alloc.vec.Vec.len] using hd.path_count)
+      simp only [hshape, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_bind (outcome_cash_spec model action outcome B C T N ha ho hs hn hd
+        hpindex hnindex htermcap hcashcap hwealthcap)
+      intro cash hcash
+      cases cash with
+      | Rejected reason => simp [policy_certificate.rejected]
+      | Refuted kind loc violation => simp [policy_certificate.refuted]
+      | Established cash =>
+        apply WP.spec_bind (q_is_positive_spec cash.wealth hcash.wealth_wf)
+        intro positive hpositive
+        by_cases hpos : positive = true
+        · rw [ite_eq_left hpos]
+          have hclosing : 0 < absQ cash.wealth := hpositive.mp hpos
+          rw [hnextread]; simp only [ok_bind]
+          rw [hnvalueread]; simp only [ok_bind]
+          have hcashshape : cash.final_cash.val.length = next.pools.val.length :=
+            hcash.native_cash.1.trans hd.next_count.symm
+          apply WP.spec_bind (check_successor_allocation_spec model.coordinates next nextValue cash action outcome
+            F C V W hcash.native_cash.2.1 hd.next_wf hnw.1 hnw.2 hcash.wealth_wf hcash.wealth_size
+            hcashshape (by rw [hcash.native_cash.1]; exact hpindex) hallocationcap)
+          intro allocation hallocation
+          cases allocation with
+          | Rejected reason => simp [policy_certificate.rejected]
+          | Refuted kind loc violation => simp [policy_certificate.refuted]
+          | Established checked =>
+            have hsuccessor : OutcomeAllocation model action.val outcome.val := by
+              intro i hi
+              have hic : i < cash.final_cash.val.length := by rw [hcash.native_cash.1]; exact hi
+              have hv := hcash.native_cash.2.2 i hi
+              rw [List.getD_eq_getElem _ _ hic] at hv
+              have h := hallocation i hic
+              dsimp only at hv
+              rw [hv, hnValue, hcash.wealth_value] at h
+              exact h
+            rw [hopenread]; simp only [ok_bind]
+            cases hopening : opening with
+            | Zero => simp [policy_certificate.rejected]
+            | Of sign size =>
+              cases sign with
+              | Neg => simp [policy_certificate.rejected]
+              | Pos =>
+                have hsize : PosQWF size := by simpa [hopening, QWF] using how.1
+                have hsl : posQLimbs size ≤ V := by simpa [hopening, qLimbs] using how.2
+                have hopenValue : absPosQ size = stateValue state := by
+                  simpa [hopening, absQ, absSignQ] using hoValue
+                have hopenPos : 0 < stateValue state := by rw [← hopenValue]; exact absPosQ_pos size hsize
+                apply WP.spec_bind (q_over_spec cash.wealth .Pos size hcash.wealth_wf hsize
+                  (by have := hcash.wealth_size; change qLimbs cash.wealth ≤ W at this; dsimp [W, F, state] at *; omega))
+                intro factor ⟨hf, hfw, hfl⟩
+                have hfl' : qLimbs factor ≤ W + V := by
+                  have hcwl : qLimbs cash.wealth ≤ W := hcash.wealth_size
+                  omega
+                apply WP.spec_bind (log_interval_spec factor terms (W + V) hfw hfl' hlogcap)
+                intro interval hinterval
+                cases interval with
+                | None => simp [policy_certificate.rejected]
+                | Some interval =>
+                  obtain ⟨_, hiw, hlog, hlow, hupp⟩ := hinterval
+                  rw [spec_ok]
+                  have hfactor : absQ factor = closingWealth model action.val outcome.val / stateValue state := by
+                    simpa [absSignQ, hopenValue, hcash.wealth_value, closingWealth] using hf
+                  have hbounds : (absQ interval.lower : ℝ) ≤ economicLogGain model action.val outcome.val ∧
+                      economicLogGain model action.val outcome.val ≤ (absQ interval.upper : ℝ) := by
+                    simpa [Encloses, economicLogGain, hfactor, state] using hlog
+                  exact ⟨hiw, hlow, hupp, hbounds.1, hbounds.2,
+                    htime, hopenPos, by simpa [hcash.wealth_value, closingWealth] using hclosing,
+                    hcash.funded, hsuccessor⟩
+        · rw [ite_eq_right hpos]; simp [policy_certificate.rejected]
+    | Some latest =>
+      simp only []
+      have hlatestwf := helapsed.latest latest hlatest
+      have he : qLimbs out.clock.earliest ≤ C := helapsed.earliest_size
+      have hsize : 2 * (qLimbs latest + qLimbs out.clock.earliest) + 4 < Usize.max := by
+        have hm : C ≤ max C T := le_max_left _ _
+        have hm' : max C T + 1 ≤ (N + 1) * (max C T + 1) := by nlinarith
+        omega
+      apply WP.spec_bind (q_sub_spec latest out.clock.earliest hlatestwf.1 helapsed.earliest_wf hsize)
+      intro difference ⟨_, hdwf, _⟩
+      apply WP.spec_bind (q_is_negative_spec difference hdwf)
+      intro unordered hunordered
+      by_cases hu : unordered = true
+      · rw [ite_eq_left hu]; simp [policy_certificate.rejected]
+      · rw [ite_eq_right hu]
+        rw [hstateread]; simp only [ok_bind]
+        have hshape : alloc.vec.Vec.len out.pool_paths = alloc.vec.Vec.len state.pools :=
+          UScalar.eq_of_val_eq (by simpa [alloc.vec.Vec.len] using hd.path_count)
+        simp only [hshape, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+        apply WP.spec_bind (outcome_cash_spec model action outcome B C T N ha ho hs hn hd
+          hpindex hnindex htermcap hcashcap hwealthcap)
+        intro cash hcash
+        cases cash with
         | Rejected reason => simp [policy_certificate.rejected]
         | Refuted kind loc violation => simp [policy_certificate.refuted]
-        | Established checked =>
-          have hsuccessor : OutcomeAllocation model action.val outcome.val := by
-            intro i hi
-            have hic : i < cash.final_cash.val.length := by rw [hcash.native_cash.1]; exact hi
-            have hv := hcash.native_cash.2.2 i hi
-            rw [List.getD_eq_getElem _ _ hic] at hv
-            have h := hallocation i hic
-            dsimp only at hv
-            rw [hv, hnValue, hcash.wealth_value] at h
-            exact h
-          rw [hopenread]; simp only [ok_bind]
-          cases hopening : opening with
-          | Zero => simp [policy_certificate.rejected]
-          | Of sign size =>
-            cases sign with
-            | Neg => simp [policy_certificate.rejected]
-            | Pos =>
-              have hsize : PosQWF size := by simpa [hopening, QWF] using how.1
-              have hsl : posQLimbs size ≤ V := by simpa [hopening, qLimbs] using how.2
-              have hopenValue : absPosQ size = stateValue state := by
-                simpa [hopening, absQ, absSignQ] using hoValue
-              have hopenPos : 0 < stateValue state := by rw [← hopenValue]; exact absPosQ_pos size hsize
-              apply WP.spec_bind (q_over_spec cash.wealth .Pos size hcash.wealth_wf hsize
-                (by have := hcash.wealth_size; change qLimbs cash.wealth ≤ W at this; dsimp [W, F, state] at *; omega))
-              intro factor ⟨hf, hfw, hfl⟩
-              have hfl' : qLimbs factor ≤ W + V := by
-                have hcwl : qLimbs cash.wealth ≤ W := hcash.wealth_size
-                omega
-              apply WP.spec_bind (log_interval_spec factor terms (W + V) hfw hfl' hlogcap)
-              intro interval hinterval
-              cases interval with
-              | None => simp [policy_certificate.rejected]
-              | Some interval =>
-                obtain ⟨_, hiw, hlog, hlow, hupp⟩ := hinterval
-                rw [spec_ok]
-                have hfactor : absQ factor = closingWealth model action.val outcome.val / stateValue state := by
-                  simpa [absSignQ, hopenValue, hcash.wealth_value, closingWealth] using hf
-                have hbounds : (absQ interval.lower : ℝ) ≤ economicLogGain model action.val outcome.val ∧
-                    economicLogGain model action.val outcome.val ≤ (absQ interval.upper : ℝ) := by
-                  simpa [Encloses, economicLogGain, hfactor, state] using hlog
-                exact ⟨hiw, hlow, hupp, hbounds.1, hbounds.2,
-                  htime, hopenPos, by simpa [hcash.wealth_value, closingWealth] using hclosing,
-                  hcash.funded, hsuccessor⟩
-      · rw [ite_eq_right hpos]; simp [policy_certificate.rejected]
+        | Established cash =>
+          apply WP.spec_bind (q_is_positive_spec cash.wealth hcash.wealth_wf)
+          intro positive hpositive
+          by_cases hpos : positive = true
+          · rw [ite_eq_left hpos]
+            have hclosing : 0 < absQ cash.wealth := hpositive.mp hpos
+            rw [hnextread]; simp only [ok_bind]
+            rw [hnvalueread]; simp only [ok_bind]
+            have hcashshape : cash.final_cash.val.length = next.pools.val.length :=
+              hcash.native_cash.1.trans hd.next_count.symm
+            apply WP.spec_bind (check_successor_allocation_spec model.coordinates next nextValue cash action outcome
+              F C V W hcash.native_cash.2.1 hd.next_wf hnw.1 hnw.2 hcash.wealth_wf hcash.wealth_size
+              hcashshape (by rw [hcash.native_cash.1]; exact hpindex) hallocationcap)
+            intro allocation hallocation
+            cases allocation with
+            | Rejected reason => simp [policy_certificate.rejected]
+            | Refuted kind loc violation => simp [policy_certificate.refuted]
+            | Established checked =>
+              have hsuccessor : OutcomeAllocation model action.val outcome.val := by
+                intro i hi
+                have hic : i < cash.final_cash.val.length := by rw [hcash.native_cash.1]; exact hi
+                have hv := hcash.native_cash.2.2 i hi
+                rw [List.getD_eq_getElem _ _ hic] at hv
+                have h := hallocation i hic
+                dsimp only at hv
+                rw [hv, hnValue, hcash.wealth_value] at h
+                exact h
+              rw [hopenread]; simp only [ok_bind]
+              cases hopening : opening with
+              | Zero => simp [policy_certificate.rejected]
+              | Of sign size =>
+                cases sign with
+                | Neg => simp [policy_certificate.rejected]
+                | Pos =>
+                  have hsize : PosQWF size := by simpa [hopening, QWF] using how.1
+                  have hsl : posQLimbs size ≤ V := by simpa [hopening, qLimbs] using how.2
+                  have hopenValue : absPosQ size = stateValue state := by
+                    simpa [hopening, absQ, absSignQ] using hoValue
+                  have hopenPos : 0 < stateValue state := by rw [← hopenValue]; exact absPosQ_pos size hsize
+                  apply WP.spec_bind (q_over_spec cash.wealth .Pos size hcash.wealth_wf hsize
+                    (by have := hcash.wealth_size; change qLimbs cash.wealth ≤ W at this; dsimp [W, F, state] at *; omega))
+                  intro factor ⟨hf, hfw, hfl⟩
+                  have hfl' : qLimbs factor ≤ W + V := by
+                    have hcwl : qLimbs cash.wealth ≤ W := hcash.wealth_size
+                    omega
+                  apply WP.spec_bind (log_interval_spec factor terms (W + V) hfw hfl' hlogcap)
+                  intro interval hinterval
+                  cases interval with
+                  | None => simp [policy_certificate.rejected]
+                  | Some interval =>
+                    obtain ⟨_, hiw, hlog, hlow, hupp⟩ := hinterval
+                    rw [spec_ok]
+                    have hfactor : absQ factor = closingWealth model action.val outcome.val / stateValue state := by
+                      simpa [absSignQ, hopenValue, hcash.wealth_value, closingWealth] using hf
+                    have hbounds : (absQ interval.lower : ℝ) ≤ economicLogGain model action.val outcome.val ∧
+                        economicLogGain model action.val outcome.val ≤ (absQ interval.upper : ℝ) := by
+                      simpa [Encloses, economicLogGain, hfactor, state] using hlog
+                    exact ⟨hiw, hlow, hupp, hbounds.1, hbounds.2,
+                      htime, hopenPos, by simpa [hcash.wealth_value, closingWealth] using hclosing,
+                      hcash.funded, hsuccessor⟩
+          · rw [ite_eq_right hpos]; simp [policy_certificate.rejected]
 
 
 private theorem pool_is_duplicate_spec (state : policy_certificate.PolicyState) (pool : Std.Usize)
@@ -1212,7 +1302,7 @@ structure ActionDomain (model : policy_certificate.PolicyModel) (action B C T N 
   outcome_index : (actionAt model action).outcomes.val.length < Usize.max
   next_index : ∀ o, o < (actionAt model action).outcomes.val.length →
     (outcomeAt (actionAt model action) o).next_state.val < model.states.val.length
-  elapsed_wf : ∀ o, o < (actionAt model action).outcomes.val.length → QWF (outcomeAt (actionAt model action) o).elapsed
+  clock_fits : ∀ o, o < (actionAt model action).outcomes.val.length → ClockFits (outcomeAt (actionAt model action) o).clock C
   outcome_domain : ∀ o, o < (actionAt model action).outcomes.val.length →
     OutcomeDomain (sourceState model action) (successorState model action o)
       (outcomeAt (actionAt model action) o).pool_paths B C T N
@@ -1309,7 +1399,7 @@ theorem action_gains_spec (model : policy_certificate.PolicyModel) (values : Sli
         have ho : outcome.val < act.outcomes.val.length := by simpa [alloc.vec.Vec.len] using hlt
         apply WP.spec_bind (outcome_gain_spec model values action outcome terms B C T N V
           ha ho hd.from_index (hd.next_index outcome.val ho) (hd.outcome_domain outcome.val ho)
-          hvalues (hd.elapsed_wf outcome.val ho) hr.pool_index hr.posting_index hr.term_cap hr.cash_cap
+          hvalues (hd.clock_fits outcome.val ho) hr.pool_index hr.posting_index hr.term_cap hr.cash_cap
           hr.wealth_cap hr.allocation_cap hr.log_cap)
         intro gain hgain
         cases gain with

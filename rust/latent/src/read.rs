@@ -369,6 +369,9 @@ fn moved_report(
         }
         Event::ListingDeclared { .. }
         | Event::AgreementTerms { .. }
+        | Event::AgreementTermsRevision { .. }
+                | Event::AgreementTermsObservation { .. }
+                | Event::AgreementTermsHistory(_)
         | Event::VenueTermDeclared(_)
         | Event::BookSnapshot { .. }
         | Event::BookUpdates { .. }
@@ -381,7 +384,7 @@ fn moved_report(
         | Event::BalanceAttested { .. }
         | Event::PositionAttested { .. }
         | Event::CashPosting { .. }
-        | Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
+        | Event::AccountEvidence { .. } | Event::AccountStatement { .. } | Event::OrderInventory { .. } | Event::PositionEvidence { .. }
         | Event::HistoryWindow { .. }
         | Event::Fill { .. }
         | Event::OrderState { .. }

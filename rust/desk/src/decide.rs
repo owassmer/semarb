@@ -19,38 +19,31 @@ use std::time::Instant;
 
 use exact::amount::Rounding;
 use exact::certificate::{
-    check_executable_grid, check_fills_against_fee_schedules, check_partial_fill_exposure,
-    check_pool_funding, CertConditioningWitness, CertFill, CertInstrumentBook, CertPoolBalance,
-    CertPoolEntry, RejectReason, Verdict, WitnessKind, WitnessLoc,
+    CertFill, CertInstrumentBook, CertPoolBalance, CertPoolEntry, RejectReason, Verdict,
+    WitnessKind, WitnessLoc, check_executable_grid, check_fills_against_fee_schedules,
+    check_partial_fill_exposure, check_pool_funding,
 };
-use exact::fees::{fill_fee, raw_quadratic_fee, FeeSchedule};
-use exact::funding::{binary_order_debit, linear_order_bounds, LossRoom, OrderSpec};
+use exact::fees::{FeeSchedule, fill_fee, raw_quadratic_fee};
+use exact::funding::{LossRoom, OrderSpec, binary_order_debit, linear_order_bounds};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Scoped};
-use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
+use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Q, Sign};
 use exact::opt::Opt;
 use exact::payout::Paid;
 use exact::schema::{ParamValue, Side};
-use intake::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInForce};
-use latent::{Latent, LatentState, Paid as LatentPaid, Payout};
+use intake::order_wire::{
+    OutboundOrderIntent, TimeInForce, encode_order_submission, encode_order_submission_query,
+};
+use latent::{Latent, LatentState};
 use proposer::qmath::{reject_reason_name, witness_kind_name, witness_loc_string};
 use proposer::{
-    check_tier1_bracket_verdict, compile_semantic_scope, propose_credal_transport,
-    q_to_ratio_string, solve_tier1_bracket, stated_worlds, BookLevel, Budget, CanonicalLegFill,
-    CredalTransportRequest, DiscreteLaw, InstrumentBook, PoolKey, PrimalFillPlan, ProposalTier,
-    SemanticClause, Stated, Tier1Bracket,
+    BookLevel, Budget, CanonicalLegFill, InstrumentBook, PoolKey, PrimalFillPlan, ProposalTier,
+    SemanticClause, Stated, Tier1Bracket, check_tier1_bracket_verdict, compile_semantic_scope,
+    q_to_ratio_string, solve_tier1_bracket, stated_worlds,
 };
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
-use view::{scoped_key, Book, Listing, ResolvedVenueTerms, View};
-
-fn q_ratio(numer: u64, denom: u64) -> Q {
-    Q::from_u64_ratio(
-        Sign::Pos,
-        numer,
-        PosMag::from_u64(denom).expect("non-zero denominator"),
-    )
-}
+use view::{Book, Listing, ResolvedVenueTerms, View, scoped_key};
 
 fn lt_q(a: &Q, b: &Q) -> bool {
     matches!(a.compare(b), Cmp::Less)
@@ -542,7 +535,6 @@ fn effective_loss_room(view: &View, pool_ctx: &PoolContext, config: &DecideConfi
 struct AssembledLeg {
     origin: String,
     listing_code: String,
-    listing_agreement: Agreement,
     terms: VenueTerms,
     inst_book: InstrumentBook,
 }
@@ -556,12 +548,11 @@ struct AssembledScope {
 
 /// Evaluate one assembled scope through `proposer::solve_tier1_bracket`, mandatory `#![no_std]`
 /// `exact::certificate::check_tier1_bracket`, grid rounding, partial-fill & fragility planning,
-/// multi-pool funding verification, optional funded VoI, and optional Tier-2 credal checking.
+/// and multi-pool funding verification. Predictive law certificates require their own source.
 fn evaluate_scope(
     scope: &AssembledScope,
     view: &View,
     pool_ctx: &PoolContext,
-    latent_ctx: Option<(&Latent, &LatentState)>,
     room: &Q,
     _config: &DecideConfig,
 ) -> ScopeDecision {
@@ -1013,73 +1004,11 @@ fn evaluate_scope(
         }
     }
 
-    // Open gap (`L <= 0 < U`): evaluate funded VoI when governing sources are owed/unread, and
-    // optional Tier-2 credal KR bounds when `latent` is active.
-    // The source gap is an acquisition obligation. Its value and duration require evidence.
+    // A predictive head is not a calibrated conditional law. Original prospective forecasts
+    // remain in the native continuation; this local completed-payoff inspection does not
+    // manufacture a divergence budget or conditioning support for them.
     let voi_net = None;
-
-    // Optional Tier-2 credal KR check via `latent::Latent::payout` on 1-leg binary scopes,
-    // preserving all three graded completion states (`Whole`, `Part`, `Nothing`) without binary
-    // collapse (`Part` receives conservative worst-case 0 payout on a long-YES claim).
-    let mut credal_floor = None;
-    if let Some((latent_model, latent_state)) = latent_ctx {
-        if n == 1 && scope.legs[0].terms.is_binary {
-            if let Q::Of {
-                sign: Sign::Pos,
-                size: whole_pos,
-            } = &scope.legs[0].terms.full_payout
-            {
-                let question = Payout {
-                    listing: scope.legs[0].listing_agreement.clone(),
-                    whole: whole_pos.clone(),
-                    branch: None,
-                };
-                if let Ok(reading) = latent_model.payout(latent_state, view, &question) {
-                    let probs = vec![
-                        reading.answer.paid(LatentPaid::Whole),
-                        reading.answer.paid(LatentPaid::Part),
-                        reading.answer.paid(LatentPaid::Nothing),
-                    ];
-                    if let (Ok(law), Some(best_ask)) =
-                        (DiscreteLaw::of(probs), scope.legs[0].inst_book.asks.first())
-                    {
-                        let cost = best_ask.effective_buy_cost();
-                        let pay_vec = vec![
-                            scope.legs[0].terms.full_payout.sub(&cost),
-                            cost.neg(),
-                            cost.neg(),
-                        ];
-                        let down_vec = vec![Q::zero(), cost.clone(), cost];
-                        // Never fabricate conditioning coverage before Track E prospective
-                        // calibration establishes it: empty `conditioning_event_worlds` and zero
-                        // `conditioning_mass_floor` fail closed inside `#![no_std]`
-                        // `exact::certificate::check_tier2_credal`.
-                        let cut = view.cut_u64();
-                        let req = CredalTransportRequest {
-                            anchors: vec![law],
-                            kl_budget_rho: q_ratio(1, 4),
-                            grid_scale: PosMag::from_u64(1_000).expect("nz"),
-                            payoff_vec: pay_vec,
-                            downside_vec: down_vec,
-                            min_expected: Q::zero(),
-                            loss_budget: room.clone(),
-                            hard_solvency_cap: room.clone(),
-                            conditioning: CertConditioningWitness {
-                                conditioning_event_worlds: Vec::new(),
-                                conditioning_mass_floor: Q::zero(),
-                                model_training_cut: cut,
-                                issued_cut: cut,
-                                determination_cut: Opt::None,
-                            },
-                        };
-                        if let Ok(cert) = propose_credal_transport(req) {
-                            credal_floor = Some(cert.transported_pay_floor);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let credal_floor = None;
 
     ScopeDecision {
         id: scope.id.clone(),
@@ -1134,7 +1063,6 @@ pub fn evaluate_semantic_clauses(
         assembled_legs.push(AssembledLeg {
             origin: origin.clone(),
             listing_code: String::from_utf8_lossy(agreement.id().code()).into_owned(),
-            listing_agreement: agreement.clone(),
             terms,
             inst_book,
         });
@@ -1162,7 +1090,7 @@ pub fn evaluate_semantic_clauses(
         legs: assembled_legs,
         world_payoffs: scaled_worlds,
     };
-    Ok(evaluate_scope(&scope, view, &pool_ctx, None, &room, config))
+    Ok(evaluate_scope(&scope, view, &pool_ctx, &room, config))
 }
 
 /// The production decision path: current native inventory, one joint sparse portfolio, and exact
@@ -1214,7 +1142,7 @@ pub fn decide_view(
 pub fn inspect_scopes(
     view: &View,
     corpus: &Corpus,
-    latent_ctx: Option<(&Latent, &LatentState)>,
+    _latent_ctx: Option<(&Latent, &LatentState)>,
     config: &DecideConfig,
 ) -> DecisionSummary {
     let t_start = Instant::now();
@@ -1294,14 +1222,12 @@ pub fn inspect_scopes(
                             AssembledLeg {
                                 origin: origin.clone(),
                                 listing_code: code.clone(),
-                                listing_agreement: book.listing.clone(),
                                 terms: terms.clone(),
                                 inst_book: ask_only,
                             },
                             AssembledLeg {
                                 origin: origin.clone(),
                                 listing_code: code,
-                                listing_agreement: book.listing.clone(),
                                 terms: terms.clone(),
                                 inst_book: bid_only,
                             },
@@ -1364,7 +1290,6 @@ pub fn inspect_scopes(
             legs.push(AssembledLeg {
                 origin: org,
                 listing_code: String::from_utf8_lossy(book.listing.id().code()).into_owned(),
-                listing_agreement: book.listing.clone(),
                 terms,
                 inst_book,
             });
@@ -1465,7 +1390,6 @@ pub fn inspect_scopes(
             .map(|(_, origin, book, terms, inst_book)| AssembledLeg {
                 origin,
                 listing_code: String::from_utf8_lossy(book.listing.id().code()).into_owned(),
-                listing_agreement: book.listing.clone(),
                 terms,
                 inst_book,
             })
@@ -1495,7 +1419,7 @@ pub fn inspect_scopes(
     let mut rejected = 0usize;
 
     for scope in &scopes {
-        let dec = evaluate_scope(scope, view, &pool_ctx, latent_ctx, &room, config);
+        let dec = evaluate_scope(scope, view, &pool_ctx, &room, config);
         match dec.status {
             ScopeStatus::CertifiedSurplus { .. } => certified_surplus += 1,
             ScopeStatus::ProvablyDead { .. } => provably_dead += 1,
@@ -1559,12 +1483,19 @@ pub fn build_order_submissions(
         let leg = legs
             .get(leg_idx)
             .ok_or_else(|| format!("fragility_order index {leg_idx} out of bounds"))?;
+        let contexts = intake::order_wire::outbound_order_contexts(&leg.origin, leg.side);
+        let [context] = contexts.as_slice() else {
+            return Err(
+                "direction-only study leg does not identify one native order control".to_owned(),
+            );
+        };
         let intent = OutboundOrderIntent {
             origin: leg.origin.clone(),
             account: leg.account.clone(),
             client_order_id: format!("{id_prefix}-{seq_idx}"),
             listing_code: leg.listing_code.clone(),
             side: leg.side,
+            context: context.clone(),
             qty: leg.qty.clone(),
             limit_price: leg.limit_price.clone(),
             worst_debit: leg.worst_debit.clone(),
@@ -1588,25 +1519,62 @@ pub fn build_economic_order_submissions(
     deadline_monotonic_ns: u64,
     id_prefix: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
+    let bodies =
+        encode_economic_order_submissions(decision, view, at, deadline_monotonic_ns, id_prefix)?;
+    decision.check_committed_plan(&bodies)?;
+    Ok(bodies)
+}
+
+/// Internal preparation for custody. Only the public builder can release these bodies to a
+/// caller, after checking the exact durable commitment against the original decision.
+pub(crate) fn encode_economic_order_submissions(
+    decision: &crate::economic::EconomicDecision,
+    view: &View,
+    at: &UtcInstant,
+    deadline_monotonic_ns: u64,
+    id_prefix: &str,
+) -> Result<Vec<Vec<u8>>, String> {
+    decision.check_production_admission()?;
     if decision.cut != view.cut_u64() {
         return Err(
             "economic decision requires recompilation at the current evidence cut".to_owned(),
         );
     }
-    if !decision.admitted || decision.portfolio.is_none() || decision.policy.is_none() {
+    if !decision.admitted
+        || decision.policy_entropy.is_none()
+        || decision.policy_selection.is_none()
+    {
         return Err("joint growth admission requires conserved cash, all-fill-path funding and a source-bound release/transition policy".to_owned());
     }
-    decision
+    let bodies = decision
         .selected
         .iter()
         .enumerate()
         .map(|(index, order)| {
+            if order.term_query.query().at().ticks_ns() != at.ticks_ns() {
+                return Err(
+                    "native order parameters are bound to a different original UTC point"
+                        .to_owned(),
+                );
+            }
+            if let crate::economic::NativeTermQuery::Observed { at, cut } = &order.term_query {
+                let (current_cut, current_at) = view
+                    .current_parameter_observation()
+                    .map_err(str::to_owned)?;
+                if *cut != current_cut || at.ticks_ns() != current_at.ticks_ns() {
+                    return Err(
+                        "native order parameters are not the current original observation"
+                            .to_owned(),
+                    );
+                }
+            }
             let intent = OutboundOrderIntent {
                 origin: order.origin.clone(),
                 account: order.account.clone(),
                 client_order_id: format!("{id_prefix}-{index}"),
                 listing_code: String::from_utf8_lossy(order.listing.id().code()).into_owned(),
                 side: order.side,
+                context: order.context.clone(),
                 qty: order.quantity.clone(),
                 limit_price: order.limit_price.clone(),
                 worst_debit: order.worst_debit.clone(),
@@ -1615,9 +1583,10 @@ pub fn build_economic_order_submissions(
                 post_only: false,
                 deadline_monotonic_ns,
             };
-            encode_order_submission(view, &intent, at)
+            encode_order_submission_query(view, &intent, order.term_query.query())
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(bodies)
 }
 
 /// Format a human-readable one-line summary for one `ScopeDecision`.

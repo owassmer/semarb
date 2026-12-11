@@ -14,6 +14,7 @@ use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tape::blob::{digest_hex, BlobStore};
+use tape::decision_custody::{DecisionCustody, ENTROPY_CHUNK_BYTES};
 use tape::record::{EconomicBlobRef, Record, Seq, ECONOMIC_BLOB_SCHEMA, ECONOMIC_INLINE_SCHEMA};
 use tape::store::TapeWriter;
 use tape::submission::{PendingSubmission, Submissions};
@@ -208,10 +209,96 @@ fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
         .map_err(|error| format!("decision_wal_failed:{:?}", error.kind()))
 }
 
-fn persist(pending: PendingSubmission, writer: &TapeWriter) {
-    match persist_request(&pending.payload, writer) {
-        Ok(seq) => {
-            let _ = pending.reply(true, &format!("recorded:{}", seq.0));
+#[derive(Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum CustodyRequest {
+    #[serde(rename = "decision_entropy")]
+    Entropy {
+        cut: u64,
+        context_sha256: [u8; 32],
+        offset: u64,
+        bytes: usize,
+    },
+    #[serde(rename = "policy_commitment")]
+    Commitment {
+        cut: u64,
+        decision_seq: u64,
+        decision_sha256: [u8; 32],
+        native_bodies_sha256: [u8; 32],
+    },
+}
+
+fn custody_request<F>(request: CustodyRequest, writer: &TapeWriter,
+    custody: &mut DecisionCustody, mut random: F) -> Result<String, String>
+where F: FnMut(&mut [u8]) -> Result<(), String> {
+    match request {
+        CustodyRequest::Entropy { cut, context_sha256, offset, bytes } => {
+            if cut > writer.next_seq().0 || bytes == 0 || bytes > ENTROPY_CHUNK_BYTES {
+                return Err("entropy request has a future cut or invalid transport chunk".to_owned());
+            }
+            let offset = usize::try_from(offset).map_err(|_| "entropy offset exceeds address space")?;
+            let end = offset.checked_add(bytes).ok_or("entropy range exceeds address space")?;
+            let retained = custody.entropy(Seq(cut), &context_sha256)?.len();
+            if offset > retained {
+                return Err("entropy request cannot skip the original byte stream".to_owned());
+            }
+            if end > retained {
+                let mut additional = vec![0u8; end - retained];
+                random(&mut additional)?;
+                let record = Record::DecisionEntropy {
+                    cut: Seq(cut), context_sha256,
+                    offset: u64::try_from(retained).map_err(|_| "entropy length exceeds u64")?,
+                    bytes: additional,
+                };
+                let envelope = writer.append_durable(record)
+                    .map_err(|error| format!("entropy custody write: {error}"))?;
+                custody.observe(envelope.seq, &envelope.record)?;
+            }
+            let retained = custody.entropy(Seq(cut), &context_sha256)?;
+            serde_json::to_string(&serde_json::json!({
+                "kind":"decision_entropy", "cut":cut, "context_sha256":context_sha256,
+                "offset":offset, "bytes":&retained[offset..end]
+            })).map_err(|error| error.to_string())
+        }
+        CustodyRequest::Commitment { cut, decision_seq, decision_sha256, native_bodies_sha256 } => {
+            if custody.economic_cut(Seq(decision_seq)) != Some(Seq(cut)) {
+                return Err("policy commitment requires its original recorded economic decision".to_owned());
+            }
+            if let Some(original) = custody.commitment(&decision_sha256) {
+                if original.cut != Seq(cut) || original.native_bodies_sha256 != native_bodies_sha256 {
+                    return Err("the economic decision already committed a different native plan".to_owned());
+                }
+                return Ok(format!("committed:{}", original.sequence.0));
+            }
+            let envelope = writer.append_durable(Record::PolicyCommitment {
+                cut: Seq(cut), decision_seq: Seq(decision_seq),
+                decision_sha256, native_bodies_sha256,
+            }).map_err(|error| format!("policy commitment write: {error}"))?;
+            custody.observe(envelope.seq, &envelope.record)?;
+            Ok(format!("committed:{}", envelope.seq.0))
+        }
+    }
+}
+
+fn process_request(bytes: &[u8], writer: &TapeWriter, custody: &mut DecisionCustody) -> Result<String, String> {
+    let request: Value = serde_json::from_slice(bytes).map_err(|error| format!("invalid custody request: {error}"))?;
+    if request.get("kind").and_then(Value::as_str) == Some("economic_decision") {
+        let (record, _) = decode_request(bytes, writer.next_seq())?;
+        let sequence = persist_request(bytes, writer)?;
+        custody.observe(sequence, &record)?;
+        Ok(format!("recorded:{}", sequence.0))
+    } else {
+        let request = serde_json::from_value(request).map_err(|error| format!("invalid custody request: {error}"))?;
+        custody_request(request, writer, custody, |output| {
+            getrandom::fill(output).map_err(|error| format!("operating-system entropy: {error}"))
+        })
+    }
+}
+
+fn persist(pending: PendingSubmission, writer: &TapeWriter, custody: &mut DecisionCustody) {
+    match process_request(&pending.payload, writer, custody) {
+        Ok(receipt) => {
+            let _ = pending.reply(true, &receipt);
         }
         Err(error) => {
             let _ = pending.reply(false, &error);
@@ -220,9 +307,17 @@ fn persist(pending: PendingSubmission, writer: &TapeWriter) {
 }
 
 pub fn serve(submissions: Submissions, writer: Arc<TapeWriter>, stop: StopSignal) {
+    let mut custody = match DecisionCustody::open(&writer.directory()) {
+        Ok(custody) => custody,
+        Err(error) => {
+            eprintln!("decision custody recovery failed: {error}");
+            stop.trigger("decision_custody_recovery_failed");
+            return;
+        }
+    };
     while !stop.is_stopped() {
         match submissions.try_accept() {
-            Ok(Some(pending)) => persist(pending, &writer),
+            Ok(Some(pending)) => persist(pending, &writer, &mut custody),
             Ok(None) => stop.sleep_interruptible(Duration::from_millis(5)),
             Err(_) => stop.sleep_interruptible(Duration::from_millis(10)),
         }
@@ -236,6 +331,75 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tape::store::{TapeConfig, TapeReader};
+
+    fn entropy_request(cut: u64, offset: u64, bytes: usize) -> CustodyRequest {
+        CustodyRequest::Entropy { cut, context_sha256: [71; 32], offset, bytes }
+    }
+
+    #[test]
+    fn durable_entropy_survives_a_lost_reply_and_cold_restart_without_a_new_draw() {
+        let (root, writer) = writer_with_prefix("entropy-restart");
+        let directory = root.join("tape");
+        let mut custody = DecisionCustody::open(&directory).expect("original permanent prefix");
+        // The first caller loses its reply after the exact bytes are already durable.
+        let _lost = custody_request(entropy_request(1, 0, 3), &writer, &mut custody, |bytes| {
+            bytes.copy_from_slice(&[255, 1, 37]); Ok(())
+        }).expect("append before returning bytes");
+        let after_draw = writer.next_seq();
+        let mut cold = DecisionCustody::open(&directory).expect("cold reconstruction");
+        let repeated = custody_request(entropy_request(1, 0, 2), &writer, &mut cold,
+            |_| panic!("reconstruction cannot reroll the retained prefix"))
+            .expect("original draw survives");
+        let repeated: Value = serde_json::from_str(&repeated).expect("receipt");
+        assert_eq!(repeated["bytes"], json!([255, 1]));
+        assert_eq!(writer.next_seq(), after_draw);
+        let extended = custody_request(entropy_request(1, 1, 4), &writer, &mut cold, |bytes| {
+            bytes.copy_from_slice(&[8, 9]); Ok(())
+        }).expect("extend only the unseen suffix");
+        let extended: Value = serde_json::from_str(&extended).expect("receipt");
+        assert_eq!(extended["bytes"], json!([1, 37, 8, 9]));
+        let before_refusal = writer.next_seq();
+        for request in [entropy_request(1, 6, 1), entropy_request(0, 0, 1)] {
+            assert!(custody_request(request, &writer, &mut cold,
+                |_| panic!("invalid context/range must not acquire randomness")).is_err());
+        }
+        assert_eq!(writer.next_seq(), before_refusal);
+        let original = DecisionCustody::open(&directory).expect("entire durable stream");
+        assert_eq!(original.entropy(Seq(1), &[71; 32]).unwrap(), &[255, 1, 37, 8, 9]);
+        drop(writer);
+        fs::remove_dir_all(root).expect("remove original control tape");
+    }
+
+    #[test]
+    fn native_plan_commitment_survives_restart_and_refuses_changed_wire_bodies() {
+        let (root, writer) = writer_with_prefix("commitment-restart");
+        let directory = root.join("tape");
+        let mut custody = DecisionCustody::open(&directory).unwrap();
+        let economic = json!({"kind":"economic_decision", "schema":1, "cut":1,
+            "evidence_seqs":[0], "decision":{"cut":1,"policy_entropy":{"bytes":[]}}});
+        let receipt = process_request(&serde_json::to_vec(&economic).unwrap(), &writer, &mut custody)
+            .expect("original economic record");
+        assert_eq!(receipt, "recorded:1");
+        let request = || CustodyRequest::Commitment { cut:1, decision_seq:1,
+            decision_sha256:[2;32], native_bodies_sha256:[3;32] };
+        let committed = custody_request(request(), &writer, &mut custody,
+            |_| panic!("committing a complete plan does not draw again"))
+            .expect("durable exact plan");
+        assert_eq!(committed,"committed:2");
+        let mut cold = DecisionCustody::open(&directory).unwrap();
+        assert_eq!(custody_request(request(), &writer, &mut cold,
+            |_| panic!("idempotent commitment draws nothing")).unwrap(), committed);
+        let before = writer.next_seq();
+        let changed = CustodyRequest::Commitment { cut:1, decision_seq:1,
+            decision_sha256:[2;32], native_bodies_sha256:[4;32] };
+        assert!(custody_request(changed, &writer, &mut cold, |_| unreachable!()).is_err());
+        let absent = CustodyRequest::Commitment { cut:1, decision_seq:0,
+            decision_sha256:[5;32], native_bodies_sha256:[3;32] };
+        assert!(custody_request(absent, &writer, &mut cold, |_| unreachable!()).is_err());
+        assert_eq!(writer.next_seq(), before);
+        drop(writer);
+        fs::remove_dir_all(root).expect("remove original control tape");
+    }
 
     fn blob_request(reference: EconomicBlobRef, cut: u64) -> Value {
         json!({

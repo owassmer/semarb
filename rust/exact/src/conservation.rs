@@ -226,6 +226,33 @@ pub fn sum_postings(postings: &[Q]) -> Q {
     total
 }
 
+fn execution_quantities_nonnegative(quantities: &[Q]) -> bool {
+    let mut i = 0;
+    while i < quantities.len() {
+        if quantities[i].is_negative() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Bind a keeper's final cumulative executed quantity to the complete active execution
+/// inventory. Native fill identities and source-supported corrections determine that inventory;
+/// canceled remaining quantity is not a substitute for the final cumulative quantity.
+pub fn check_execution_quantity(final_executed: &Q, quantities: &[Q]) -> Verdict<Q> {
+    if final_executed.is_negative() || !execution_quantities_nonnegative(quantities) {
+        return Verdict::Rejected {
+            reason: RejectReason::NegativeQuantity,
+        };
+    }
+    compare_amounts(
+        Coordinate::Position,
+        &sum_postings(quantities),
+        final_executed,
+    )
+}
+
 /// Reconstruct one coordinate from inception and compare it with its keeper attestation.
 /// Incomplete coverage, conflicts, and missing attestations are structural rejection, never an
 /// admitted zero opening or an equality obtained by omitting the missing coordinate.

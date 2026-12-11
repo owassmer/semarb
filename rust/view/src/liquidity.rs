@@ -247,7 +247,7 @@ pub struct LiquidityInventory {
     pub resources: Vec<ResourceCapacity>,
     pub routes: Vec<RouteCapacity>,
     pub resource_bindings: Vec<ResourceBinding>,
-    pub route_bindings: Vec<RouteBinding>,
+    pub route_bindings: Arc<Vec<RouteBinding>>,
     pub obligations: Vec<LiquidityObligation>,
     eligible_books: BTreeMap<(String, Key), Agreement>,
 }
@@ -327,11 +327,6 @@ fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> boo
 impl LiquidityInventory {
     pub fn at(view: &View, at: &UtcInstant) -> Self {
         let mut inventory = Self::default();
-        let listings: BTreeMap<Key, Listing> = view
-            .listings()
-            .into_iter()
-            .map(|listing| (scoped_key(listing.agreement.id()), listing))
-            .collect();
         let mut origins: BTreeSet<String> = view
             .books()
             .keys()
@@ -345,24 +340,22 @@ impl LiquidityInventory {
         let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
         let mut conflicting_resources = BTreeSet::new();
         let mut conflicting_routes = BTreeSet::new();
-        for (origin, listing_key) in view.books().keys() {
-            if !listings.contains_key(listing_key) {
-                if let Some(book) = view.books().get(&(origin.clone(), listing_key.clone())) {
+        for ((origin, _), book) in view.books() {
+            if view.listing(&book.listing).is_none() {
                     inventory.obligations.push(LiquidityObligation {
                         origin: origin.clone(),
                         listing: book.listing.clone(),
                         kind: LiquidityObligationKind::ListingMissing,
                         records: book.records.clone(),
                     });
-                }
             }
         }
         for origin in origins {
             if view.is_in_maintenance(&origin) {
                 continue;
             }
-            for listing in listings.values() {
-                if retired(view, &origin, listing, at) {
+            for listing in view.listings_iter() {
+                if retired(view, &origin, &listing, at) {
                     continue;
                 }
                 let mirror = match view.shared_book_mirror_binding(&origin, &listing.agreement, at)
@@ -396,7 +389,7 @@ impl LiquidityInventory {
                     }
                     continue;
                 };
-                let Some(canonical) = listings.get(&scoped_key(canonical_listing.id())) else {
+                let Some(canonical) = view.listing(canonical_listing) else {
                     inventory.obligations.push(LiquidityObligation {
                         origin: origin.clone(),
                         listing: canonical_listing.clone(),
@@ -405,7 +398,7 @@ impl LiquidityInventory {
                     });
                     continue;
                 };
-                if retired(view, &origin, canonical, at) {
+                if retired(view, &origin, &canonical, at) {
                     continue;
                 }
                 inventory.eligible_books.insert(
@@ -415,7 +408,7 @@ impl LiquidityInventory {
                 let observation = BookObservation::of(authority);
                 let authority_records = canonical_records
                     .entry(observation.clone())
-                    .or_insert_with(|| Arc::from(listing_records(canonical, authority)))
+                    .or_insert_with(|| Arc::from(listing_records(&canonical, authority)))
                     .clone();
                 let records: Arc<[Mag]> = if mirror.is_none() {
                     authority_records.clone()
@@ -552,6 +545,7 @@ impl LiquidityInventory {
             });
             ids.insert(key, id);
         }
+        let mut route_bindings = Vec::with_capacity(routes.len());
         for (key, pending) in routes {
             let id = u64::try_from(inventory.routes.len()).expect("route inventory fits u64") + 1;
             let resource_id = ids[&pending.resource];
@@ -565,7 +559,7 @@ impl LiquidityInventory {
                 units: Q::one(),
                 capacity: pending.capacity,
             });
-            inventory.route_bindings.push(RouteBinding {
+            route_bindings.push(RouteBinding {
                 id,
                 key,
                 resource_key: resource_key(&pending.resource),
@@ -575,6 +569,7 @@ impl LiquidityInventory {
                 records: pending.records,
             });
         }
+        inventory.route_bindings = route_bindings.into();
         inventory
     }
 

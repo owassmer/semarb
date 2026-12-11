@@ -28,6 +28,7 @@ use crate::conservation::{
 use crate::logarithm::{log_interval, LogInterval};
 use crate::num::{Sign, Q};
 use crate::opt::Opt;
+use crate::policy_domain::{PolicyLawPoint, PolicyMomentDomain};
 
 /// One segregated pool, valued in a common declared numeraire. Pool IDs cannot be duplicated.
 #[derive(Clone, PartialEq, Eq)]
@@ -90,9 +91,17 @@ pub struct PolicyPoolPath {
 
 /// A structural outcome. All outcomes are funded and valued, including probability-zero ones.
 #[derive(Clone, PartialEq, Eq)]
+pub struct PolicyClock {
+    /// A constitutive lower bound in the model's one native clock unit.
+    pub earliest: Q,
+    /// No upper bound leaves delayed release in Gamma. It is not a timing forecast.
+    pub latest: Opt<Q>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PolicyOutcome {
     pub next_state: usize,
-    pub elapsed: Q,
+    pub clock: PolicyClock,
     /// Same pool order as every state in the model.
     pub pool_paths: Vec<PolicyPoolPath>,
 }
@@ -105,12 +114,13 @@ pub struct PolicyAction {
     pub outcomes: Vec<PolicyOutcome>,
 }
 
-/// One whole joint transition law; rows are conditional on the declared state and action.
+/// One region of persistent joint laws. Its coordinates cover every action and outcome
+/// together; a shared lift retains cross-action and cross-state restrictions. The union of
+/// these regions is K, independently of the structural cash paths and clocks in Gamma.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PolicyLaw {
     pub law_id: u64,
-    /// action -> structural outcome -> probability; each action row sums exactly to one.
-    pub probabilities: Vec<Vec<Q>>,
+    pub domain: PolicyMomentDomain,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -309,6 +319,12 @@ pub struct PolicyActionMoments {
 pub struct PolicyWitness {
     /// One common policy across all joint laws, indexed by action.
     pub action_probability: Vec<Q>,
+    /// One feasible member of each region. These are optimizer witnesses, never a replacement
+    /// of the full region by sampled laws.
+    pub law_lifts: Vec<Vec<Q>>,
+    /// region -> state -> equality-row multiplier. The resulting lower Bellman bound holds
+    /// throughout that whole joint region, not only at `law_lifts`.
+    pub lower_domain_duals: Vec<Vec<Vec<Q>>>,
     /// law -> action. These nonnegative occupancies must be stationary, unit-time normalized,
     /// and proportional to the same candidate policy in every state.
     pub occupancy: Vec<Vec<Q>>,
@@ -801,8 +817,13 @@ fn outcome_gain(
     if out.next_state >= model.states.len() {
         return rejected(RejectReason::InvalidIndex);
     }
-    if out.elapsed.is_negative() {
+    if out.clock.earliest.is_negative() {
         return rejected(RejectReason::PolicyDurationNonPositive);
+    }
+    if let Opt::Some { value } = &out.clock.latest {
+        if value.sub(&out.clock.earliest).is_negative() {
+            return rejected(RejectReason::PolicyDurationNonPositive);
+        }
     }
     if out.pool_paths.len() != model.states[act.from_state].pools.len() {
         return rejected(RejectReason::DimensionMismatch);
@@ -934,10 +955,11 @@ fn law_action_moments(
     gains: &[Vec<LogInterval>],
     law: usize,
     action: usize,
+    probabilities: &[Q],
+    occupation: &[Q],
 ) -> Verdict<PolicyActionMoments> {
     let act = &model.actions[action];
-    let probabilities = &model.laws[law].probabilities[action];
-    if probabilities.len() != act.outcomes.len() {
+    if probabilities.len() != act.outcomes.len() || occupation.len() != act.outcomes.len() {
         return rejected(RejectReason::DimensionMismatch);
     }
     match first_negative(probabilities) {
@@ -954,6 +976,15 @@ fn law_action_moments(
             )
         }
     }
+    match crate::policy_domain::check_action_occupation(&act.outcomes, probabilities, occupation) {
+        Verdict::Established { checked: () } => {}
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => return refuted(kind, loc, violation),
+        Verdict::Rejected { reason } => return rejected(reason),
+    }
     let mut next_state_probability = policy_zeros(model.states.len());
     let mut mass = Q::zero();
     let mut gain_lower = Q::zero();
@@ -965,7 +996,7 @@ fn law_action_moments(
         mass = mass.add(probability);
         gain_lower = gain_lower.add(&probability.mul(&gains[action][outcome].lower));
         gain_upper = gain_upper.add(&probability.mul(&gains[action][outcome].upper));
-        duration = duration.add(&probability.mul(&act.outcomes[outcome].elapsed));
+        duration = duration.add(&occupation[outcome]);
         let next = act.outcomes[outcome].next_state;
         next_state_probability[next] = next_state_probability[next].add(probability);
         outcome += 1;
@@ -998,28 +1029,94 @@ fn law_moments(
     model: &PolicyModel,
     gains: &[Vec<LogInterval>],
     law: usize,
+    lift: &[Q],
 ) -> Verdict<Vec<PolicyActionMoments>> {
-    if model.laws[law].probabilities.len() != model.actions.len() {
-        return rejected(RejectReason::DimensionMismatch);
-    }
     if law_is_duplicate(model, law) {
         return rejected(RejectReason::PolicyModelMismatch);
     }
+    let point = match crate::policy_domain::check_region_member(&model.laws[law].domain, lift) {
+        Verdict::Established { checked } => checked,
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => return refuted(kind, loc, violation),
+        Verdict::Rejected { reason } => return rejected(reason),
+    };
     let mut row = Vec::new();
+    let mut offset = 0;
     let mut action = 0;
-    while action < model.actions.len() {
-        match law_action_moments(model, gains, law, action) {
+    let mut stopped = false;
+    let mut failure = Opt::None;
+    while action < model.actions.len() && !stopped {
+        match point_action_moments(model, gains, law, action, &point, offset) {
             Verdict::Established { checked } => row.push(checked),
             Verdict::Refuted {
                 kind,
                 loc,
                 violation,
-            } => return refuted(kind, loc, violation),
-            Verdict::Rejected { reason } => return rejected(reason),
+            } => {
+                failure = Opt::Some {
+                    value: refuted(kind, loc, violation),
+                };
+                stopped = true;
+            }
+            Verdict::Rejected { reason } => {
+                failure = Opt::Some {
+                    value: rejected(reason),
+                };
+                stopped = true;
+            }
         }
+        offset += model.actions[action].outcomes.len();
         action += 1;
     }
-    Verdict::Established { checked: row }
+    match failure {
+        Opt::Some { value } => value,
+        Opt::None => {
+            if offset != point.probability.len() || offset != point.occupation.len() {
+                rejected(RejectReason::DimensionMismatch)
+            } else {
+                Verdict::Established { checked: row }
+            }
+        }
+    }
+}
+
+fn point_action_moments(
+    model: &PolicyModel,
+    gains: &[Vec<LogInterval>],
+    law: usize,
+    action: usize,
+    point: &PolicyLawPoint,
+    offset: usize,
+) -> Verdict<PolicyActionMoments> {
+    match point_action(point, offset, model.actions[action].outcomes.len()) {
+        Opt::Some {
+            value: (probability, occupation),
+        } => law_action_moments(model, gains, law, action, &probability, &occupation),
+        Opt::None => rejected(RejectReason::DimensionMismatch),
+    }
+}
+
+fn point_action(point: &PolicyLawPoint, offset: usize, length: usize) -> Opt<(Vec<Q>, Vec<Q>)> {
+    if offset > point.probability.len()
+        || length > point.probability.len() - offset
+        || point.probability.len() != point.occupation.len()
+    {
+        return Opt::None;
+    }
+    let mut probability = Vec::new();
+    let mut occupation = Vec::new();
+    let mut index = 0;
+    while index < length {
+        probability.push(point.probability[offset + index].clone());
+        occupation.push(point.occupation[offset + index].clone());
+        index += 1;
+    }
+    Opt::Some {
+        value: (probability, occupation),
+    }
 }
 
 fn all_action_gains(
@@ -1047,11 +1144,15 @@ fn all_action_gains(
 fn all_law_moments(
     model: &PolicyModel,
     gains: &[Vec<LogInterval>],
+    lifts: &[Vec<Q>],
 ) -> Verdict<Vec<Vec<PolicyActionMoments>>> {
+    if lifts.len() != model.laws.len() {
+        return rejected(RejectReason::DimensionMismatch);
+    }
     let mut moments = Vec::new();
     let mut law = 0;
     while law < model.laws.len() {
-        match law_moments(model, gains, law) {
+        match law_moments(model, gains, law, &lifts[law]) {
             Verdict::Established { checked } => moments.push(checked),
             Verdict::Refuted {
                 kind,
@@ -1068,10 +1169,7 @@ fn all_law_moments(
 /// Derive every law's gains, holding times and transition probabilities from one economic model.
 /// Funding is evaluated before probabilities, so assigning a losing path probability zero cannot
 /// remove it from structural solvency checks.
-pub fn derive_policy_moments(
-    model: &PolicyModel,
-    terms: u64,
-) -> Verdict<Vec<Vec<PolicyActionMoments>>> {
+pub fn derive_policy_gains(model: &PolicyModel, terms: u64) -> Verdict<Vec<Vec<LogInterval>>> {
     let state_values = match check_state_domains(model) {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
@@ -1090,7 +1188,17 @@ pub fn derive_policy_moments(
             violation,
         } => return refuted(kind, loc, violation),
     }
-    let gains = match all_action_gains(model, &state_values, terms) {
+    all_action_gains(model, &state_values, terms)
+}
+
+/// Evaluate source-checked economic paths at supplied whole-region members. These moments
+/// generate proposals; region-wide Bellman duals remain mandatory for policy admission.
+pub fn derive_policy_moments(
+    model: &PolicyModel,
+    lifts: &[Vec<Q>],
+    terms: u64,
+) -> Verdict<Vec<Vec<PolicyActionMoments>>> {
+    let gains = match derive_policy_gains(model, terms) {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
             kind,
@@ -1099,7 +1207,7 @@ pub fn derive_policy_moments(
         } => return refuted(kind, loc, violation),
         Verdict::Rejected { reason } => return rejected(reason),
     };
-    all_law_moments(model, &gains)
+    all_law_moments(model, &gains, lifts)
 }
 
 fn expected_bias(probabilities: &[Q], bias: &[Q]) -> Q {
@@ -1515,7 +1623,16 @@ pub fn check_policy_certificate(
     witness: &PolicyWitness,
     terms: u64,
 ) -> Verdict<CheckedPolicy> {
-    let moments = match derive_policy_moments(model, terms) {
+    let path_gains = match derive_policy_gains(model, terms) {
+        Verdict::Established { checked } => checked,
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => return refuted(kind, loc, violation),
+        Verdict::Rejected { reason } => return rejected(reason),
+    };
+    let moments = match all_law_moments(model, &path_gains, &witness.law_lifts) {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
             kind,
@@ -1537,6 +1654,15 @@ pub fn check_policy_certificate(
         return rejected(RejectReason::NegativeQuantity);
     }
     match check_information_policy(model, &witness.action_probability) {
+        Verdict::Established { checked: () } => {}
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => return refuted(kind, loc, violation),
+        Verdict::Rejected { reason } => return rejected(reason),
+    }
+    match crate::policy_domain::check_lower_regions(model, &path_gains, witness) {
         Verdict::Established { checked: () } => {}
         Verdict::Refuted {
             kind,

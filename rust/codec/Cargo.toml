@@ -11,9 +11,12 @@ publish.workspace = true
 test-fixtures = []
 
 [dependencies]
+data-encoding = "=2.11.1"
 exact = { path = "../exact" }
+mailparse = "=0.19.0"
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 view = { path = "../view" }
+xml-rs = "=0.8.29"
 
 [lints]
 workspace = true

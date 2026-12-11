@@ -3,7 +3,7 @@
 //! Exact clearing rules realized directly from Kalshi's OpenAPI/AsyncAPI specs and rulebook:
 //! - Every fill on `outcome_side == "yes"` debits `-(count * yes_price)` and on `"no"` debits
 //!   `-(count * no_price)`, plus `-fee_cost`.
-//! - Every settlement posts `revenue_dollars` PLUS pair redemption `min(yes_count_fp, no_count_fp)`
+//! - Settlements post their reported revenue; collateral offsets bind to the original fills.
 //!   ($1 per matched YES+NO pair), plus constitutive `Event::Determination` when `value_dollars` is
 //!   stated.
 //! - Applied deposits post `amount_cents / 100`.
@@ -36,6 +36,67 @@ fn source(code: &str) -> Source {
     Source::of(Scoped::of(b"kalshi source", code.as_bytes()))
 }
 
+fn transfer_inputs(account:&str, record_id:&str, posting_id:String, amount:Q,
+    direction:Q, effective_at:Option<exact::instant::UtcInstant>) -> Event {
+    Event::AccountEvidence {
+        origin:ORIGIN.to_owned(),account:account.to_owned(),asset:usd_asset(),
+        fact:view::AccountFact::PostingInputs { posting:view::PostingInputs {
+            occurrence_id:crate::accounting::identity(&[ORIGIN,account,"cash-transfer",record_id,&posting_id]),
+            record_id:record_id.to_owned(),posting_id,kind:"cash_transfer".to_owned(),
+            listing:Agreement::of(Scoped::of(b"kalshi account",account.as_bytes())),
+            inputs:vec![("transaction_amount".to_owned(),amount),("cash_direction".to_owned(),direction)],
+            effective_at,order_id:None,
+        } },
+    }
+}
+
+fn transfer_fee_inputs(account: &str, record_id: &str, posting_id: String, assessed_fee: Q,
+    effective_at: Option<exact::instant::UtcInstant>) -> Event {
+    Event::AccountEvidence {
+        origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+        fact: view::AccountFact::PostingInputs { posting: view::PostingInputs {
+            occurrence_id: crate::accounting::identity(&[ORIGIN, account, "transfer-fee-assessment", record_id, &posting_id]),
+            record_id: record_id.to_owned(), posting_id, kind: "transfer_fee_assessment".to_owned(),
+            listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
+            inputs: vec![("assessed_fee".to_owned(), assessed_fee)], effective_at, order_id: None,
+        } },
+    }
+}
+
+fn balance_component(channel: &str, account: &str, subaccount: Option<u64>, exchange_index: u64,
+    amount: Q, entry: &Value) -> Result<Event, DecodeError> {
+    let scope = match subaccount {
+        Some(number) => format!("{account}/subaccount/{number}/exchange/{exchange_index}"),
+        None => format!("{account}/exchange/{exchange_index}"),
+    };
+    let native = serde_json::to_string(entry).map_err(|_| DecodeError::new(ORIGIN, channel, "cannot retain native balance component"))?;
+    let mut context = vec![term_param(b"exchange_index", ParamValue::Scalar { value: Q::from_u64(exchange_index) })];
+    if let Some(number) = subaccount { context.push(term_param(b"subaccount_number", ParamValue::Scalar { value: Q::from_u64(number) })); }
+    Ok(Event::AccountEvidence { origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+        fact: view::AccountFact::BalanceComponent { component: Box::new(view::BalanceComponent {
+            occurrence_id: crate::accounting::identity(&[ORIGIN, account, channel, &scope, &native]),
+            record_id: scope.clone(), component: Agreement::of(Scoped::of(b"kalshi balance component", scope.as_bytes())),
+            subaccount: subaccount.map(|number| Agreement::of(Scoped::of(b"kalshi subaccount", format!("{account}/{number}").as_bytes()))),
+            exchange: Agreement::of(Scoped::of(b"kalshi exchange", exchange_index.to_string().as_bytes())),
+            amount, updated_at: entry.get("updated_ts").and_then(Value::as_i64).map(|at| unix_secs_instant(ORIGIN, at)), context,
+        }) },
+    })
+}
+
+fn account_value(channel: &str, account: &str, subject: Agreement, measure: &str, value: Q,
+    updated_at: Option<exact::instant::UtcInstant>, native: &Value) -> Result<Event, DecodeError> {
+    let raw = serde_json::to_vec(native).map_err(|_| DecodeError::new(ORIGIN, channel, "cannot retain native account value"))?;
+    let digest = String::from_utf8(view::source::sha256_digest(&raw).lower_hex()).expect("hex is UTF-8");
+    let record_id = format!("{channel}/{measure}/{digest}");
+    Ok(Event::AccountEvidence { origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+        fact: view::AccountFact::ValueAttestation { value: Box::new(view::AccountValue {
+            occurrence_id: crate::accounting::identity(&[ORIGIN, account, "account-value", &record_id]),
+            record_id, subject, measure: Quantity::of(Scoped::of(b"kalshi field", measure.as_bytes())),
+            value, unit: usd_unit(), updated_at,
+        }) },
+    })
+}
+
 /// Decode one Kalshi REST or WebSocket (JSON or Predictions SBE v1 binary) payload by exact
 /// channel name.
 pub fn decode(
@@ -49,9 +110,10 @@ pub fn decode(
     }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
-    match channel {
+    let mut events = match channel {
+        "issuer/gmail" => crate::issuer::kalshi_receipt(account, &val, payload),
         "rest/balance" => decode_balance(channel, account, &val),
-        "rest/fills" | "rest/historical_fills" => decode_fills(channel, account, &val),
+        "rest/fills" | "rest/historical_fills" => decode_fills(channel, account, &val, payload),
         "rest/settlements" => decode_settlements(channel, account, &val),
         "rest/deposits" => decode_deposits(channel, account, &val),
         "rest/withdrawals" => decode_withdrawals(channel, account, &val),
@@ -72,7 +134,8 @@ pub fn decode(
         | "rest/events"
         | "rest/event"
         | "rest/multivariate_events" => decode_markets_or_events(channel, &val),
-        "rest/series" => decode_series(channel, &val),
+        "rest/series" => decode_series(channel, account, &val, payload),
+        "rest/series_fee_changes" => decode_series_fee_changes(channel, account, &val, payload),
         "ws/v2" => decode_ws(channel, account, stream_id, &val),
         other => match other.split_once(':') {
             Some(("rest/orderbook", ticker)) if !ticker.is_empty() => {
@@ -84,7 +147,29 @@ pub fn decode(
                 format!("unsupported Kalshi channel {other:?}"),
             )),
         },
+    }?;
+    // Event/market overrides are current native observations. Neither their response time
+    // nor an unrelated metadata update is an issuer fee-effective timestamp.
+    let observed: Vec<_> = events.iter().filter_map(|event| {
+        let native = if let Event::AgreementTerms { agreement, params } = event {
+            (agreement.id().registry() == b"kalshi event").then_some((agreement, params))
+        } else if let Event::ListingDeclared { listing, params, .. } = event {
+            (listing.id().registry() == b"kalshi market").then_some((listing, params))
+        } else { None };
+        let (agreement, params) = native?;
+        let params: Vec<_> = params.iter().filter(|parameter|
+            matches!(parameter.quantity.id().code(), b"fee_type" | b"fee_multiplier")).cloned().collect();
+        if params.is_empty() { None } else { Some((agreement.clone(), params)) }
+    }).collect();
+    if !observed.is_empty() {
+        let document = crate::accounting::native_document(ORIGIN, channel, account, payload);
+        for (agreement, params) in observed {
+            events.push(Event::AgreementTermsObservation { agreement,
+                observation: Box::new(view::AgreementTermsObservation { params, source: document.version().clone() }) });
+        }
+        events.push(document.into_event());
     }
+    Ok(events)
 }
 
 fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
@@ -104,6 +189,15 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
         hold: Some(Q::zero()),
         net_liquidation: None,
     }];
+    let portfolio = match val.get("portfolio_value_dollars").filter(|value| !value.is_null()) {
+        Some(value) => Some(parse_q_value(ORIGIN, channel, "portfolio_value_dollars", value)?),
+        None => val.get("portfolio_value").and_then(Value::as_i64).map(cents_to_q),
+    };
+    if let Some(value) = portfolio {
+        events.push(account_value(channel, account,
+            Agreement::of(Scoped::of(b"kalshi balance response", account.as_bytes())), "portfolio_value", value,
+            val.get("updated_ts").and_then(Value::as_i64).map(|at| unix_secs_instant(ORIGIN, at)), val)?);
+    }
     if let Some(breakdown) = val.get("balance_breakdown").and_then(Value::as_array) {
         for entry in breakdown {
             if let (Some(idx), Some(b_val)) = (
@@ -111,14 +205,7 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                 entry.get("balance").filter(|v| !v.is_null()),
             ) {
                 let shard_bal = parse_q_value(ORIGIN, channel, "balance_breakdown.balance", b_val)?;
-                let code = format!("{account}:{idx}");
-                events.push(Event::AgreementTerms {
-                    agreement: Agreement::of(Scoped::of(b"kalshi shard", code.as_bytes())),
-                    params: vec![term_param(
-                        b"shard_balance",
-                        ParamValue::Scalar { value: shard_bal },
-                    )],
-                });
+                events.push(balance_component(channel, account, None, idx, shard_bal, entry)?);
             }
         }
     }
@@ -146,10 +233,13 @@ fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             .get("fee_cents")
             .and_then(Value::as_i64)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "deposit missing fee_cents"))?;
+        if fee_cents < 0 { return Err(DecodeError::new(ORIGIN, channel, "deposit fee assessment is negative")); }
         let effective_at = dep
             .get("finalized_ts")
             .and_then(Value::as_i64)
             .map(|ts| unix_secs_instant("kalshi", ts));
+        events.push(transfer_inputs(account,id,format!("dep:{id}"),cents_to_q(cents),
+            Q::one(),effective_at.clone()));
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -160,6 +250,7 @@ fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             effective_at: effective_at.clone(),
         });
         if fee_cents != 0 {
+            events.push(transfer_fee_inputs(account, id, format!("dep_fee:{id}"), cents_to_q(fee_cents), effective_at.clone()));
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
@@ -203,23 +294,32 @@ fn decode_withdrawals(
             .get("fee_cents")
             .and_then(Value::as_i64)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "withdrawal missing fee_cents"))?;
-        let total_cents = amount_cents
-            .checked_add(fee_cents)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "withdrawal cents overflow"))?;
+        if fee_cents < 0 { return Err(DecodeError::new(ORIGIN, channel, "withdrawal fee assessment is negative")); }
         let effective_at = wd
             .get("finalized_ts")
             .and_then(Value::as_i64)
             .or_else(|| wd.get("created_ts").and_then(Value::as_i64))
             .map(|ts| unix_secs_instant("kalshi", ts));
+        events.push(transfer_inputs(account,id,format!("wd:{id}"),cents_to_q(amount_cents),
+            Q::one().neg(),effective_at.clone()));
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: usd_asset(),
             posting_id: format!("wd:{id}"),
-            amount: cents_to_q(total_cents).neg(),
+            amount: cents_to_q(amount_cents).neg(),
             kind: "withdrawal".to_owned(),
-            effective_at,
+            effective_at:effective_at.clone(),
         });
+        if fee_cents != 0 {
+            events.push(transfer_fee_inputs(account, id, format!("wd_fee:{id}"), cents_to_q(fee_cents),
+                wd.get("finalized_ts").and_then(Value::as_i64).map(|ts| unix_secs_instant(ORIGIN, ts))));
+            events.push(Event::CashPosting {
+                origin:ORIGIN.to_owned(),account:account.to_owned(),asset:usd_asset(),
+                posting_id:format!("wd_fee:{id}"),amount:cents_to_q(fee_cents).neg(),
+                kind:"withdrawal_fee".to_owned(),effective_at,
+            });
+        }
     }
     Ok(events)
 }
@@ -249,6 +349,8 @@ fn decode_credit_history(
             .get("created_time")
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("kalshi", t));
+        events.push(transfer_inputs(account,id,format!("credit:{id}"),amount.clone(),
+            Q::one(),effective_at.clone()));
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -393,8 +495,9 @@ fn resolve_kalshi_side(channel: &str, obj: &Value) -> Result<(Side, &'static str
     }
 }
 
-fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_fills(channel: &str, account: &str, val: &Value, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
+    let document = crate::accounting::native_document(ORIGIN, channel, account, payload);
     let Some(fills) = val.get("fills").and_then(Value::as_array) else {
         return Err(DecodeError::new(ORIGIN, channel, "missing fills array"));
     };
@@ -405,6 +508,9 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             .and_then(Value::as_str)
             .or_else(|| f.get("trade_id").and_then(Value::as_str))
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing fill_id"))?;
+        if f.get("trade_id").and_then(Value::as_str).is_some_and(|legacy| legacy != fill_id) {
+            return Err(DecodeError::new(ORIGIN,channel,"native fill_id disagrees with its legacy trade_id"));
+        }
         let order_id = f
             .get("order_id")
             .and_then(Value::as_str)
@@ -450,6 +556,49 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             kind: "fill_principal".to_owned(),
             effective_at: effective_at.clone(),
         });
+        events.push(Event::AccountEvidence {
+            origin:ORIGIN.to_owned(), account:account.to_owned(), asset:usd_asset(),
+            fact:view::AccountFact::PostingInputs { posting:view::PostingInputs {
+                occurrence_id:crate::accounting::identity(&[ORIGIN,&account,"execution-principal",fill_id]),
+                record_id:fill_id.to_owned(), posting_id:format!("fill_p:{fill_id}"),
+                kind:"execution_principal".to_owned(), listing:listing(ticker),
+                inputs:vec![("quantity".to_owned(),qty.clone()),("outlay_price".to_owned(),price.clone())],
+                effective_at:effective_at.clone(),order_id:Some(order_id.to_owned()),
+            } },
+        });
+        if let (Some(executed_at),Some(is_taker),Some(yes)) = (
+            effective_at.as_ref(),f.get("is_taker").and_then(Value::as_bool),f.get("yes_price_dollars"),
+        ) {
+            let yes_price = parse_q_value(ORIGIN,channel,"yes_price_dollars",yes)?;
+            let mut context = Vec::new();
+            // The native schema expressly reserves this field for direct users. Membership
+            // is bound to this actual fill, not inferred from its fee or its balance amount.
+            if f.get("subaccount_number").and_then(Value::as_u64).is_some() {
+                context.push(("membership".to_owned(), "direct".to_owned()));
+                let agreement = Agreement::of(Scoped::of(b"kalshi account", account.as_bytes()));
+                let params = vec![term_param(b"membership", ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"account membership", b"direct")),
+                })];
+                events.push(Event::AgreementTerms { agreement: agreement.clone(), params: params.clone() });
+                events.push(Event::AgreementTermsRevision { agreement,
+                    revision: Box::new(view::AgreementTermsRevision {
+                        record_id: format!("membership:{fill_id}"), effective_at: executed_at.clone(),
+                        params, source: document.version().clone(),
+                    }) });
+            }
+            events.push(Event::AccountEvidence {
+                origin:ORIGIN.to_owned(),account:account.to_owned(),asset:usd_asset(),
+                fact:view::AccountFact::FeePostingInputs { posting:Box::new(view::FeePostingInputs {
+                    occurrence_id:crate::accounting::identity(&[ORIGIN,&account,"execution-fee",fill_id]),
+                    record_id:fill_id.to_owned(),posting_id:format!("fill_f:{fill_id}"),
+                    order_id:order_id.to_owned(),listing:listing(ticker),
+                    role:if is_taker { view::TermRole::Taker } else { view::TermRole::Maker },
+                    terms_at:executed_at.clone(),executed_at:executed_at.clone(),cumulative_quantity:None,
+                    quantity:qty.clone(),native_price:price.clone(),yes_price,outlay_price:price.clone(),
+                    is_buy:true,context,
+                }) },
+            });
+        }
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -530,6 +679,45 @@ fn decode_settlements(
             .get("settled_time")
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("kalshi", t));
+        let payout = match s.get("value_dollars").filter(|value| !value.is_null()) {
+            Some(value) => Some(parse_q_value(ORIGIN,channel,"value_dollars",value)?),
+            None => match s.get("value").filter(|value| !value.is_null()) {
+                Some(value) => Some(cents_to_q(value.as_i64()
+                    .ok_or_else(|| DecodeError::new(ORIGIN,channel,"legacy settlement value is not integer cents"))?)),
+                None => None,
+            },
+        };
+        let settlement_record = format!("settlement:{ticker}:{}",s.get("settled_time")
+            .and_then(Value::as_str).ok_or_else(|| DecodeError::new(ORIGIN,channel,"settlement missing settled_time"))?);
+        if let Some(payout) = &payout {
+            events.push(Event::AccountEvidence {
+                origin:ORIGIN.to_owned(),account:account.to_owned(),asset:usd_asset(),
+                fact:view::AccountFact::PostingInputs { posting:view::PostingInputs {
+                    occurrence_id:crate::accounting::identity(&[ORIGIN,account,"settlement-cash",&settlement_record]),
+                    record_id:settlement_record.clone(),posting_id:format!("settle:{ticker}"),
+                    kind:"settlement_cash".to_owned(),listing:listing(ticker),
+                    inputs:vec![("yes_count".to_owned(),yes_cnt.clone()),("no_count".to_owned(),no_cnt.clone()),
+                        ("settlement_price".to_owned(),payout.clone())],
+                    effective_at:effective_at.clone(),order_id:None,
+                } },
+            });
+        }
+        let position_posting = format!("position_settle:{ticker}");
+        events.push(Event::PositionEvidence {
+            origin:ORIGIN.to_owned(),account:account.to_owned(),
+            fact:view::PositionFact::Posting { listing:listing(ticker),posting_id:position_posting.clone(),
+                quantity:no_cnt.sub(&yes_cnt) },
+        });
+        events.push(Event::PositionEvidence {
+            origin:ORIGIN.to_owned(),account:account.to_owned(),
+            fact:view::PositionFact::PostingInputs { posting:view::PostingInputs {
+                occurrence_id:crate::accounting::identity(&[ORIGIN,account,"settlement-position",&settlement_record]),
+                record_id:settlement_record,posting_id:position_posting,kind:"settlement_position".to_owned(),
+                listing:listing(ticker),
+                inputs:vec![("yes_count".to_owned(),yes_cnt.clone()),("no_count".to_owned(),no_cnt.clone())],
+                effective_at:effective_at.clone(),order_id:None,
+            } },
+        });
 
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
@@ -540,19 +728,8 @@ fn decode_settlements(
             kind: "settlement_revenue".to_owned(),
             effective_at: effective_at.clone(),
         });
-        events.push(Event::CashPosting {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            posting_id: format!("pair:{ticker}"),
-            amount: yes_cnt.min(&no_cnt),
-            kind: "pair_redemption".to_owned(),
-            effective_at,
-        });
 
-        if let Some(val_dollars) = s.get("value_dollars").or_else(|| s.get("value")) {
-            if !val_dollars.is_null() {
-                let payout = parse_q_value(ORIGIN, channel, "value_dollars", val_dollars)?;
+        if let Some(payout) = payout {
                 let label = match s.get("market_result").and_then(Value::as_str) {
                     Some(r) => r.to_owned(),
                     None => String::new(),
@@ -566,7 +743,6 @@ fn decode_settlements(
                     preliminary: false,
                     stated_underlying: None,
                 });
-            }
         }
     }
     Ok(events)
@@ -630,9 +806,10 @@ fn decode_orders(
             order_id: order_id.to_owned(),
             client_order_id,
             side: Side::Buy,
+            context: Vec::new(),
             limit,
-            qty,
-            filled: Some(fill_count),
+            size: view::OrderSize::for_listing(qty, &(listing(ticker))),
+            filled: (Some(fill_count)).map(|amount| view::OrderSize::for_listing(amount, &(listing(ticker)))),
             terminal,
             status,
         }]);
@@ -724,6 +901,8 @@ fn decode_orders(
     }
     let mut events = Vec::new();
     for o in list {
+        let native_account = json_subaccount(channel, account, o)?;
+        let account = native_account.as_str();
         let order_id = o
             .get("order_id")
             .and_then(Value::as_str)
@@ -767,6 +946,42 @@ fn decode_orders(
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing status"))?
             .to_owned();
         let terminal = matches!(status.as_str(), "canceled" | "executed");
+        if let (Some(user), Some(subaccount), Some(exchange)) = (
+            o.get("user_id").and_then(Value::as_str).filter(|user| !user.is_empty()),
+            o.get("subaccount_number").and_then(Value::as_u64), o.get("exchange_index").and_then(Value::as_u64)) {
+            let scope = serde_json::to_string(&(user, subaccount))
+                .map_err(|_| DecodeError::new(ORIGIN, channel, "cannot retain native account coordinates"))?;
+            events.push(Event::AccountEvidence { origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+                fact: view::AccountFact::NativeAccountScope { scope: Box::new(view::NativeAccountScope {
+                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "native-account", order_id, &scope, &exchange.to_string()]),
+                    record_id: order_id.to_owned(), owner: Agreement::of(Scoped::of(b"kalshi member", user.as_bytes())),
+                    account: Agreement::of(Scoped::of(b"kalshi member subaccount", scope.as_bytes())),
+                    subaccount: Some(Agreement::of(Scoped::of(b"kalshi subaccount", format!("{account}/{subaccount}").as_bytes()))),
+                    clearing: Agreement::of(Scoped::of(b"kalshi exchange", exchange.to_string().as_bytes())),
+                    context: vec![term_param(b"subaccount_number", ParamValue::Scalar { value: Q::from_u64(subaccount) }),
+                        term_param(b"exchange_index", ParamValue::Scalar { value: Q::from_u64(exchange) })],
+                }) },
+            });
+        }
+        if let (Some(executed), Some(maker), Some(taker), Some(updated)) = (filled.as_ref(),
+            o.get("maker_fees_dollars").filter(|value| !value.is_null()),
+            o.get("taker_fees_dollars").filter(|value| !value.is_null()),
+            o.get("last_update_time").and_then(Value::as_str)) {
+            let updated_at = parse_rfc3339(ORIGIN, updated).ok_or_else(||
+                DecodeError::new(ORIGIN, channel, "invalid native order last_update_time"))?;
+            let row = serde_json::to_string(o).map_err(|_| DecodeError::new(ORIGIN, channel, "cannot retain native order fee observation"))?;
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+                fact: view::AccountFact::OrderFeeStatement { statement: Box::new(view::OrderFeeStatement {
+                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "order-fee-statement", order_id, &row]),
+                    record_id: order_id.to_owned(), order_id: order_id.to_owned(), terminal,
+                    executed_quantity: executed.clone(), updated_at, fees: vec![
+                        (view::TermRole::Maker, parse_q_value(ORIGIN, channel, "maker_fees_dollars", maker)?),
+                        (view::TermRole::Taker, parse_q_value(ORIGIN, channel, "taker_fees_dollars", taker)?),
+                    ],
+                }) },
+            });
+        }
         events.push(Event::OrderState {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -775,9 +990,11 @@ fn decode_orders(
             order_id: order_id.to_owned(),
             client_order_id,
             side,
+            context: vec![("native_side".to_owned(), match side { Side::Buy => "bid", Side::Sell => "ask" }.to_owned()),
+                ("native_price_field".to_owned(), limit_field.to_owned())],
             limit,
-            qty,
-            filled,
+            size: view::OrderSize::for_listing(qty, &(listing(ticker))),
+            filled: (filled).map(|amount| view::OrderSize::for_listing(amount, &(listing(ticker)))),
             terminal,
             status,
         });
@@ -1015,6 +1232,16 @@ fn push_market(
             },
         ));
     }
+    if let Some(kind) = m.get("fee_type_override").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        params.push(term_param(b"fee_type", ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"kalshi fee_type", kind.as_bytes())),
+        }));
+    }
+    if let Some(value) = m.get("fee_multiplier_override").filter(|value| !value.is_null()) {
+        params.push(term_param(b"fee_multiplier", ParamValue::Scalar {
+            value: parse_q_value(ORIGIN, channel, "fee_multiplier_override", value)?,
+        }));
+    }
     if let Some(me) = mutually_exclusive {
         params.push(term_param(
             b"mutually_exclusive",
@@ -1184,6 +1411,7 @@ fn push_market(
     push_instant_param(&mut params, m, "close_time", b"close time");
     push_instant_param(&mut params, m, "created_time", b"created_time");
     push_instant_param(&mut params, m, "open_time", b"open_time");
+    push_instant_param(&mut params, m, "settlement_ts", b"settlement_time");
     push_instant_param(&mut params, m, "expiration_time", b"expiration_time");
     push_instant_param(
         &mut params,
@@ -1474,7 +1702,8 @@ fn decode_markets_or_events(channel: &str, val: &Value) -> Result<Vec<Event>, De
     Ok(events)
 }
 
-fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), DecodeError> {
+fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value, source: &exact::schema::SourceVersion)
+    -> Result<(), DecodeError> {
     let ticker = s
         .get("ticker")
         .and_then(Value::as_str)
@@ -1517,24 +1746,38 @@ fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), 
             ParamValue::Scalar { value: q },
         ));
     }
-    events.push(Event::AgreementTerms {
-        agreement: Agreement::of(Scoped::of(b"kalshi series", ticker.as_bytes())),
-        params,
-    });
+    let agreement = Agreement::of(Scoped::of(b"kalshi series", ticker.as_bytes()));
+    if let Some(updated) = s.get("last_updated_ts").and_then(Value::as_str) {
+        let effective_at = parse_rfc3339(ORIGIN, updated)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid series last_updated_ts"))?;
+        events.push(Event::AgreementTermsRevision {
+            agreement: agreement.clone(),
+            revision: Box::new(view::AgreementTermsRevision {
+                record_id: format!("{ticker}:{updated}"), effective_at,
+                params: params.iter().filter(|parameter|
+                    matches!(parameter.quantity.id().code(), b"fee_type" | b"fee_multiplier")).cloned().collect(),
+                source: source.clone(),
+            }),
+        });
+    }
+    events.push(Event::AgreementTerms { agreement, params });
     Ok(())
 }
 
-fn decode_series(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_series(channel: &str, account: &str, val: &Value, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
+    let document = crate::accounting::native_document(ORIGIN, channel, account, payload);
     match val.get("series") {
         Some(Value::Array(list)) => {
             for s in list {
-                push_series(channel, &mut events, s)?;
+                push_series(channel, &mut events, s, document.version())?;
             }
+            events.push(document.into_event());
             Ok(events)
         }
         Some(single @ Value::Object(_)) => {
-            push_series(channel, &mut events, single)?;
+            push_series(channel, &mut events, single, document.version())?;
+            events.push(document.into_event());
             Ok(events)
         }
         _ => Err(DecodeError::new(
@@ -1543,6 +1786,38 @@ fn decode_series(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> 
             "missing series array or object",
         )),
     }
+}
+
+fn decode_series_fee_changes(channel: &str, account: &str, val: &Value, payload: &[u8])
+    -> Result<Vec<Event>, DecodeError>
+{
+    let rows = val.get("series_fee_change_arr").and_then(Value::as_array)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing series fee change array"))?;
+    let document = crate::accounting::native_document(ORIGIN, channel, account, payload);
+    let mut events = Vec::new();
+    for row in rows {
+        let text = |name: &str| row.get(name).and_then(Value::as_str).filter(|value| !value.is_empty())
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("series fee change missing {name}")));
+        let id = text("id")?;
+        let series = text("series_ticker")?;
+        let fee_type = text("fee_type")?;
+        let effective_at = parse_rfc3339(ORIGIN, text("scheduled_ts")?)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid scheduled fee time"))?;
+        let multiplier = parse_q_value(ORIGIN, channel, "fee_multiplier", row.get("fee_multiplier")
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "series fee change missing multiplier"))?)?;
+        events.push(Event::AgreementTermsRevision {
+            agreement: Agreement::of(Scoped::of(b"kalshi series", series.as_bytes())),
+            revision: Box::new(view::AgreementTermsRevision {
+                record_id: id.to_owned(), effective_at,
+                params: vec![term_param(b"fee_type", ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi fee_type", fee_type.as_bytes())) }),
+                    term_param(b"fee_multiplier", ParamValue::Scalar { value: multiplier })],
+                source: document.version().clone(),
+            }),
+        });
+    }
+    events.push(document.into_event());
+    Ok(events)
 }
 
 fn decode_rest_orderbook(
@@ -1636,6 +1911,26 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?),
                 None => None,
             };
+            if channel == "rest/historical_positions" {
+                let time = p.get("last_updated_ts").and_then(Value::as_str)
+                    .ok_or_else(|| DecodeError::new(ORIGIN,channel,"settled position omitted its update time"))?;
+                let updated_at = parse_rfc3339(ORIGIN,time)
+                    .ok_or_else(|| DecodeError::new(ORIGIN,channel,"settled position has an invalid update time"))?;
+                let field = |name: &str| p.get(name).filter(|value| !value.is_null())
+                    .ok_or_else(|| DecodeError::new(ORIGIN,channel,format!("settled position omitted {name}")))
+                    .and_then(|value| parse_q_value(ORIGIN,channel,name,value));
+                let record_id = serde_json::to_string(&(ticker,time))
+                    .map_err(|_| DecodeError::new(ORIGIN,channel,"cannot retain settled-position identity"))?;
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+                    fact: view::AccountFact::MarketPositionStatement { statement: Box::new(view::MarketPositionStatement {
+                        occurrence_id: crate::accounting::identity(&[ORIGIN,account,"settled-position",&record_id]),
+                        record_id, listing: listing(ticker), remaining_quantity: qty.clone(),
+                        remaining_cost: field("market_exposure_dollars")?, total_traded: field("total_traded_dollars")?,
+                        realized_pnl: field("realized_pnl_dollars")?, fees_paid: field("fees_paid_dollars")?, updated_at,
+                    }) },
+                });
+            }
             events.push(Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
@@ -1654,26 +1949,12 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
             let Some(ev_ticker) = ep.get("event_ticker").and_then(Value::as_str) else {
                 continue;
             };
-            let mut params = Vec::new();
-            if let Some(v) = ep.get("event_exposure_dollars").filter(|v| !v.is_null()) {
-                let q = parse_q_value(ORIGIN, channel, "event_exposure_dollars", v)?;
-                params.push(term_param(
-                    b"event_exposure",
-                    ParamValue::Scalar { value: q },
-                ));
-            }
-            if let Some(v) = ep.get("realized_pnl_dollars").filter(|v| !v.is_null()) {
-                let q = parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?;
-                params.push(term_param(
-                    b"event_realized_pnl",
-                    ParamValue::Scalar { value: q },
-                ));
-            }
-            if !params.is_empty() {
-                events.push(Event::AgreementTerms {
-                    agreement: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
-                    params,
-                });
+            for field in ["event_exposure_dollars", "realized_pnl_dollars"] {
+                if let Some(value) = ep.get(field).filter(|value| !value.is_null()) {
+                    events.push(account_value(channel, account,
+                        Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())), field,
+                        parse_q_value(ORIGIN, channel, field, value)?, None, ep)?);
+                }
             }
         }
     }
@@ -1693,6 +1974,7 @@ fn decode_historical_cutoff(channel: &str, val: &Value) -> Result<Vec<Event>, De
         ("market_settled_ts", b"market_settled_cutoff".as_slice()),
         ("trades_created_ts", b"trades_created_cutoff".as_slice()),
         ("orders_updated_ts", b"orders_updated_cutoff".as_slice()),
+        ("market_positions_last_updated_ts", b"market_positions_last_updated_cutoff".as_slice()),
     ] {
         if let Some(s) = val.get(field).and_then(Value::as_str) {
             if let Some(inst) = parse_rfc3339("kalshi", s) {
@@ -1876,23 +2158,22 @@ fn decode_subaccount_balances(
                 "subaccount balance missing balance",
             ));
         };
-        // Subaccount 0 is the primary account (already attested via rest/balance); non-zero
-        // subaccounts occupy orthogonal `{account}:sub:{n}` coordinates.
-        let sub_acct = if sub_num == 0 {
-            account.to_owned()
-        } else {
-            format!("{account}:sub:{sub_num}")
-        };
-        events.push(Event::BalanceAttested {
-            origin: ORIGIN.to_owned(),
-            account: sub_acct,
-            asset: usd_asset(),
-            total_cash: Some(bal.clone()),
-            available: Some(bal),
-            hold: None,
-            net_liquidation: None,
-        });
+        let exchange = entry.get("exchange_index").and_then(Value::as_u64)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "subaccount balance missing exchange index"))?;
+        events.push(balance_component(channel, account, Some(sub_num), exchange, bal, entry)?);
     }
+    let members = events.iter().filter_map(|event| {
+        if let Event::AccountEvidence { fact: view::AccountFact::BalanceComponent { component }, .. } = event {
+            Some(component.occurrence_id)
+        } else { None }
+    }).collect();
+    let original = serde_json::to_string(val).map_err(|_| DecodeError::new(ORIGIN, channel, "cannot retain native component inventory"))?;
+    let occurrence_id = crate::accounting::identity(&[ORIGIN, account, channel, "component-inventory", &original]);
+    events.push(Event::AccountEvidence { origin: ORIGIN.to_owned(), account: account.to_owned(), asset: usd_asset(),
+        fact: view::AccountFact::BalanceComponentInventory { inventory: Box::new(view::BalanceComponentInventory {
+            occurrence_id, record_id: format!("component-inventory:{occurrence_id}"), members,
+        }) },
+    });
     Ok(events)
 }
 
@@ -2494,7 +2775,7 @@ fn decode_ws(
             let mut params = Vec::new();
             if let Some(ft) = m.get("fee_type_override").and_then(Value::as_str) {
                 params.push(term_param(
-                    b"fee type override",
+                    b"fee_type",
                     ParamValue::Quantity {
                         quantity: Quantity::of(Scoped::of(b"kalshi fee_type", ft.as_bytes())),
                     },
@@ -2504,7 +2785,7 @@ fn decode_ws(
                 if !fm.is_null() {
                     let q = parse_q_value(ORIGIN, channel, "fee_multiplier_override", fm)?;
                     params.push(term_param(
-                        b"fee multiplier override",
+                        b"fee_multiplier",
                         ParamValue::Scalar { value: q },
                     ));
                 }
@@ -2964,9 +3245,11 @@ fn decode_ws(
                 order_id: order_id.to_owned(),
                 client_order_id,
                 side,
+                context: vec![("native_side".to_owned(), match side { Side::Buy => "bid", Side::Sell => "ask" }.to_owned()),
+                    ("native_price_field".to_owned(), px_field.to_owned())],
                 limit,
-                qty,
-                filled: fill_cnt,
+                size: view::OrderSize::for_listing(qty, &(listing(ticker))),
+                filled: (fill_cnt).map(|amount| view::OrderSize::for_listing(amount, &(listing(ticker)))),
                 terminal,
                 status,
             }])

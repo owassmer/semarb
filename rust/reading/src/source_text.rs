@@ -6,14 +6,14 @@ use std::fmt;
 use std::ops::Range;
 
 use exact::schema::{Digest, Passage};
-use sha2::{Digest as _, Sha256};
+use view::source_text::TextPage as Page;
 
 use crate::corpus::{Document, DocumentError};
 
 #[derive(Debug)]
 pub enum Fault {
     Text(std::str::Utf8Error),
-    Pdf(pdf_extract::OutputError),
+    Pdf(view::source_text::PdfError),
     Span(DocumentError),
 }
 
@@ -62,11 +62,6 @@ enum Layers<'a> {
     Pdf(Vec<Page>),
 }
 
-struct Page {
-    text: String,
-    digest: Digest,
-}
-
 pub struct SourceText<'a> {
     original: &'a Document,
     layers: Layers<'a>,
@@ -92,14 +87,10 @@ impl<'a> SourceText<'a> {
         let bytes = original.bytes();
         let layers = match bytes.get(..5) {
             Some(b"%PDF-") => Layers::Pdf(
-                pdf_extract::extract_text_from_mem_by_pages(bytes)
-                    .map_err(Fault::Pdf)?
-                    .into_iter()
-                    .map(|text| Page {
-                        digest: text_digest(&text),
-                        text,
-                    })
-                    .collect(),
+                match original.source_text() {
+                    Some(prepared) => prepared.pages().to_vec(),
+                    None => view::source_text::pdf_pages(bytes).map_err(Fault::Pdf)?,
+                },
             ),
             Some(_) | None => Layers::Verbatim(std::str::from_utf8(bytes).map_err(Fault::Text)?),
         };
@@ -124,7 +115,7 @@ impl<'a> SourceText<'a> {
             Layers::Verbatim(_) => None,
             Layers::Pdf(pages) => pages
                 .get(number.checked_sub(1)?)
-                .map(|page| page.text.as_str()),
+                .map(Page::text),
         }
     }
 
@@ -136,7 +127,7 @@ impl<'a> SourceText<'a> {
             Layers::Pdf(pages) => Ok(PassageText::Pdf {
                 original: self.original.passage(0..self.original.bytes().len())?,
                 page,
-                layer: pages[page - 1].digest.clone(),
+                layer: pages[page - 1].digest().clone(),
                 bytes,
             }),
         }
@@ -165,11 +156,11 @@ impl<'a> SourceText<'a> {
                     .checked_sub(1)
                     .and_then(|index| pages.get(index))
                     .ok_or(Fault::Span(DocumentError::Span))?;
-                if original != &whole || layer_at.digest != *layer {
+                if original != &whole || layer_at.digest() != layer {
                     return Err(Fault::Span(DocumentError::Version));
                 }
                 layer_at
-                    .text
+                    .text()
                     .get(bytes.clone())
                     .ok_or(Fault::Span(DocumentError::Span))
             }
@@ -298,8 +289,4 @@ fn clauses(body: &str) -> Vec<(Range<usize>, Range<usize>)> {
         }
     }
     out
-}
-
-fn text_digest(text: &str) -> Digest {
-    Digest::from_bytes(&Sha256::digest(text.as_bytes())).expect("SHA-256 gives 32 bytes")
 }

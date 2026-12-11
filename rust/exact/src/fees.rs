@@ -17,6 +17,16 @@ pub struct FillTerm {
     pub outlay_price: Q,
 }
 
+/// One execution's source-declared trade fee, sharing its order's balance-precision accumulator.
+/// A maker execution uses its own declared rate, including zero when the source grants zero fees.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccumulatorFillTerm {
+    pub fill: FillTerm,
+    pub rate: Q,
+    pub trade_rounding: Rounding,
+    pub trade_quantum: PosQ,
+}
+
 /// One progressive notional volume tier in [`FeeSchedule::TieredNotional`].
 /// `upper_notional = Opt::None` denotes the open-ended top tier.
 #[derive(Clone, PartialEq, Eq)]
@@ -73,15 +83,17 @@ pub enum FeeSchedule {
     },
     /// Fixed non-convex per-order ticket, gas, or settlement-rail fee (charged whenever `qty > 0`).
     FlatTicket { fee: Q },
-    /// Per-contract fee with an order/fill minimum ticket floor: `max(min_fee, round(rate * qty))`
-    /// (e.g. brokerage options commissions such as IBKR OPRA `$0.65/ct`, min `$1.00`).
+    /// Per-contract fee with an explicitly per-execution minimum:
+    /// `max(min_fee, round(rate * qty))`. An order- or trading-day minimum requires its native
+    /// assessment group and must not be represented as a minimum charged on every execution.
     MinTicketPerContract {
         rate: Q,
         min_fee: Q,
         rounding: Rounding,
         quantum: PosQ,
     },
-    /// Notional fee with an order/fill minimum ticket floor: `max(min_fee, round(rate * qty * price))`.
+    /// Notional fee with an explicitly per-execution minimum:
+    /// `max(min_fee, round(rate * qty * price))`.
     MinTicketNotional {
         rate: Q,
         min_fee: Q,
@@ -414,12 +426,7 @@ pub fn net_fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q)
 
 /// Exact arrears rebate posting: `rounding(quantum, gross_fees * rebate_rate)` (e.g. Polymarket US
 /// 70% daily API taker rebate, rounded `HalfEven` to `$0.01`).
-pub fn eval_rebate(
-    gross_fees: &Q,
-    rebate_rate: &Q,
-    rounding: Rounding,
-    quantum: &PosQ,
-) -> Opt<Q> {
+pub fn eval_rebate(gross_fees: &Q, rebate_rate: &Q, rounding: Rounding, quantum: &PosQ) -> Opt<Q> {
     if gross_fees.is_negative() || rebate_rate.is_negative() || !le_q(rebate_rate, &Q::one()) {
         return Opt::None;
     }
@@ -428,13 +435,14 @@ pub fn eval_rebate(
     }
 }
 
-struct PriceLevelAccum {
-    price: Q,
-    cum_raw: Q,
-    prev_rounded: Q,
+#[derive(Clone, PartialEq, Eq)]
+pub struct PriceLevelAccum {
+    pub price: Q,
+    pub cum_raw: Q,
+    pub prev_rounded: Q,
 }
 
-fn find_price_accum(levels: &[PriceLevelAccum], price: &Q) -> Opt<usize> {
+pub fn find_price_accum(levels: &[PriceLevelAccum], price: &Q) -> Opt<usize> {
     let mut i: usize = 0;
     while i < levels.len() {
         if levels[i].price.sub(price).is_zero() {
@@ -445,7 +453,7 @@ fn find_price_accum(levels: &[PriceLevelAccum], price: &Q) -> Opt<usize> {
     Opt::None
 }
 
-fn step_price_accum(
+pub fn step_price_accum(
     levels: &mut Vec<PriceLevelAccum>,
     price: &Q,
     raw: Q,
@@ -561,15 +569,83 @@ pub fn eval_cumulative_cap_order_fees(
     }
 }
 
-/// Exact per-fill quadratic fee evaluation under an order-level balance-precision fee accumulator
-/// parameterized strictly by venue-declared data (`rate`, `trade_rounding`, `trade_quantum`,
-/// `balance_precision`):
+/// Source-derived trade and balance-alignment components before any order carry or rebate:
 /// 1. `trade_fee = trade_rounding(trade_quantum, raw)`,
 /// 2. `aligned_outlay = ceil(balance_precision, qty * outlay_price + trade_fee)`,
-/// 3. `rounding_fee = aligned_outlay - (qty * outlay_price + trade_fee)`,
-/// 4. `accum += rounding_fee`,
-/// 5. `rebate = min(floor_precision(accum), floor_precision(trade_fee + rounding_fee))`,
-///    `accum -= rebate`, `net_fee = trade_fee + rounding_fee - rebate`.
+/// 3. `rounding_fee = aligned_outlay - (qty * outlay_price + trade_fee)`.
+///
+/// The order step and order-invariant aggregate certificate both consume these same values.
+pub fn accumulator_fill_components(
+    term: &AccumulatorFillTerm,
+    balance_precision: &PosQ,
+    full_payout: &Q,
+) -> Opt<(Q, Q)> {
+    let fill = &term.fill;
+    if fill.outlay_price.is_negative() {
+        return Opt::None;
+    }
+    let raw = match raw_quadratic_fee(&term.rate, &fill.qty, &fill.yes_price, full_payout) {
+        Opt::None => return Opt::None,
+        Opt::Some { value } => value,
+    };
+    let trade_fee = term.trade_rounding.apply(&term.trade_quantum, &raw);
+    let gross_outlay = fill.qty.mul(&fill.outlay_price).add(&trade_fee);
+    let aligned_outlay = Rounding::Up.apply(balance_precision, &gross_outlay);
+    let rounding_fee = aligned_outlay.sub(&gross_outlay);
+    Opt::Some {
+        value: (trade_fee, rounding_fee),
+    }
+}
+
+/// Apply the source-derived fee components to the order's existing carry.
+pub fn accumulator_fill_step(
+    term: &AccumulatorFillTerm,
+    balance_precision: &PosQ,
+    full_payout: &Q,
+    accumulated: &Q,
+) -> Opt<(Q, Q)> {
+    let (trade_fee, rounding_fee) =
+        match accumulator_fill_components(term, balance_precision, full_payout) {
+            Opt::None => return Opt::None,
+            Opt::Some { value } => value,
+        };
+    let next_accumulated = accumulated.add(&rounding_fee);
+    let gross_fee = trade_fee.add(&rounding_fee);
+    let available_rebate = Rounding::Down.apply(balance_precision, &next_accumulated);
+    let maximum_rebate = Rounding::Down.apply(balance_precision, &gross_fee);
+    let rebate = available_rebate.min(&maximum_rebate);
+    Opt::Some {
+        value: (next_accumulated.sub(&rebate), gross_fee.sub(&rebate)),
+    }
+}
+
+/// Evaluate native executions in order through one shared cash-rounding accumulator. Changing
+/// trade terms or liquidity role never restarts the order's accumulated rounding balance.
+pub fn eval_accumulator_fill_fees(
+    fills: &[AccumulatorFillTerm],
+    balance_precision: &PosQ,
+    full_payout: &Q,
+) -> Opt<Vec<Q>> {
+    if !full_payout.is_positive() {
+        return Opt::None;
+    }
+    let mut out: Vec<Q> = Vec::new();
+    let mut accumulated = Q::zero();
+    let mut i: usize = 0;
+    while i < fills.len() {
+        let (next_accumulated, charge) =
+            match accumulator_fill_step(&fills[i], balance_precision, full_payout, &accumulated) {
+                Opt::None => return Opt::None,
+                Opt::Some { value } => value,
+            };
+        accumulated = next_accumulated;
+        out.push(charge);
+        i += 1;
+    }
+    Opt::Some { value: out }
+}
+
+/// Uniform source terms use the same per-execution recurrence as mixed-role orders.
 pub fn eval_accumulator_order_fees(
     rate: &Q,
     trade_rounding: Rounding,
@@ -581,32 +657,18 @@ pub fn eval_accumulator_order_fees(
     if rate.is_negative() || !le_q(rate, &Q::one()) || !full_payout.is_positive() {
         return Opt::None;
     }
-    let mut out: Vec<Q> = Vec::new();
-    let mut accum = Q::zero();
+    let mut terms = Vec::new();
     let mut i: usize = 0;
     while i < fills.len() {
-        let f = &fills[i];
-        if f.outlay_price.is_negative() {
-            return Opt::None;
-        }
-        let raw = match raw_quadratic_fee(rate, &f.qty, &f.yes_price, full_payout) {
-            Opt::None => return Opt::None,
-            Opt::Some { value } => value,
-        };
-        let trade_fee = trade_rounding.apply(trade_quantum, &raw);
-        let gross_outlay = f.qty.mul(&f.outlay_price).add(&trade_fee);
-        let aligned_outlay = Rounding::Up.apply(balance_precision, &gross_outlay);
-        let rounding_fee = aligned_outlay.sub(&gross_outlay);
-        let next_accum = accum.add(&rounding_fee);
-        let gross_fee = trade_fee.add(&rounding_fee);
-        let avail_rebate = Rounding::Down.apply(balance_precision, &next_accum);
-        let max_rebate = Rounding::Down.apply(balance_precision, &gross_fee);
-        let rebate = avail_rebate.min(&max_rebate);
-        accum = next_accum.sub(&rebate);
-        out.push(gross_fee.sub(&rebate));
+        terms.push(AccumulatorFillTerm {
+            fill: fills[i].clone(),
+            rate: rate.clone(),
+            trade_rounding,
+            trade_quantum: trade_quantum.clone(),
+        });
         i += 1;
     }
-    Opt::Some { value: out }
+    eval_accumulator_fill_fees(&terms, balance_precision, full_payout)
 }
 
 /// Exact charge for a sequence of fills under an order-level cumulative accumulator:
@@ -696,12 +758,7 @@ fn merge_worst(acc: Opt<Q>, next: Opt<Q>, first: bool) -> Opt<Q> {
 /// Worst-case fill fee across a non-empty slice of admissible liquidity-role schedules (e.g. maker
 /// and taker). Returns `Opt::None` when `schedules` is empty ("unsaid is not zero") or when any
 /// schedule violates its domain preconditions.
-pub fn worst_fill_fee(
-    schedules: &[FeeSchedule],
-    qty: &Q,
-    price: &Q,
-    full_payout: &Q,
-) -> Opt<Q> {
+pub fn worst_fill_fee(schedules: &[FeeSchedule], qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q> {
     if schedules.is_empty() {
         return Opt::None;
     }

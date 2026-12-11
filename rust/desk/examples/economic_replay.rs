@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use desk::persistence::{prepare, recompute, verify_tape};
 use desk::Desk;
+use desk::persistence::{prepare, recompute, verify_tape};
 use tape::record::{Direction, Record};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeWriter};
@@ -62,14 +62,111 @@ fn copy_archive(original: &Path, copy: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn append_original_acquisitions(
+    writer: &TapeWriter,
+    public_selection: Option<&str>,
+    issuer_selection: Option<&str>,
+) -> Result<usize, String> {
+    let mut count = 0;
+    if let Some(path) = public_selection {
+        let selections: serde_json::Value = serde_json::from_slice(
+            &fs::read(path).map_err(|error| format!("read original public selection: {error}"))?,
+        )
+        .map_err(|error| format!("parse original public selection: {error}"))?;
+        let selections = selections
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .ok_or("original public selection must be a nonempty array")?;
+        for selection in selections {
+            let field = |name| {
+                selection
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("original public selection lacks a named field")
+            };
+            let indices = selection
+                .get("indices")
+                .and_then(serde_json::Value::as_array)
+                .filter(|indices| !indices.is_empty())
+                .ok_or("original public selection lacks native entry indices")?
+                .iter()
+                .map(|value| {
+                    usize::try_from(value.as_u64().ok_or("invalid native entry index")?)
+                        .map_err(|_| "native entry index exceeds address space")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let records = intake::archive::load_capture_entries(
+                Path::new(field("manifest")?),
+                field("origin")?,
+                "",
+                &[(field("path")?.to_owned(), field("channel")?.to_owned())],
+                Some(&indices),
+            )
+            .map_err(|error| format!("load original public acquisition: {error}"))?;
+            if records.len() != indices.len() {
+                return Err(
+                    "original acquisition identities do not match selected native entries"
+                        .to_owned(),
+                );
+            }
+            for record in records {
+                writer
+                    .append_with_class(record, StorageClass::Permanent)
+                    .map_err(|error| format!("record original public acquisition: {error}"))?;
+                count += 1;
+            }
+        }
+    }
+    if let Some(path) = issuer_selection {
+        let selections: serde_json::Value = serde_json::from_slice(
+            &fs::read(path).map_err(|error| format!("read original issuer selection: {error}"))?,
+        )
+        .map_err(|error| format!("parse original issuer selection: {error}"))?;
+        for selection in selections
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .ok_or("original issuer selection must be a nonempty array")?
+        {
+            let field = |name| {
+                selection
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("original issuer selection lacks a named field")
+            };
+            let payload = fs::read(field("path")?)
+                .map_err(|error| format!("read original issuer receipt: {error}"))?;
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 0,
+                        origin: field("origin")?.to_owned(),
+                        channel: "issuer/gmail".to_owned(),
+                        account: field("account")?.to_owned(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .map_err(|error| format!("record original issuer receipt: {error}"))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn run() -> Result<(), String> {
     let profile_started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (original, copy, sources, external_blobs) = match args.as_slice() {
-        [original, copy, sources] => (original, copy, sources, None),
-        [original, copy, sources, blobs] => (original, copy, sources, Some(blobs)),
+    let (original, copy, sources, external_blobs, public_selection, issuer_selection) = match args.as_slice() {
+        [original, copy, sources] => (original, copy, sources, None, None, None),
+        [original, copy, sources, blobs] => (original, copy, sources, Some(blobs), None, None),
+        [original, copy, sources, public, issuer] => (original, copy, sources, None, Some(public), Some(issuer)),
+        [original, copy, sources, blobs, public, issuer] => (original, copy, sources, Some(blobs), Some(public), Some(issuer)),
         _ => return Err(
-            "usage: economic_replay SEALED_TAPE NEW_COPY_DIRECTORY SOURCES_DIRECTORY [BLOB_DIRECTORY]".to_owned(),
+            "usage: economic_replay SEALED_TAPE NEW_COPY_DIRECTORY SOURCES_DIRECTORY [BLOB_DIRECTORY] [PUBLIC_CAPTURE_SELECTION_JSON ISSUER_RECEIPTS_JSON]".to_owned(),
         ),
     };
     let original = Path::new(original);
@@ -113,12 +210,20 @@ fn run() -> Result<(), String> {
             )
             .map_err(|e| format!("record new source: {e}"))?;
     }
+    let original_acquisitions = append_original_acquisitions(
+        &writer,
+        public_selection.map(String::as_str),
+        issuer_selection.map(String::as_str),
+    )?;
     writer.flush().map_err(|e| e.to_string())?;
     profile_stage("source_bundle_recorded", &profile_started);
 
     let fold_started = Instant::now();
     let mut live = Desk::open_view_only(copy).map_err(|e| e.to_string())?;
     live.catch_up().map_err(|e| e.to_string())?;
+    live.fold_mut()
+        .prepare_source_texts()
+        .map_err(|e| e.to_string())?;
     if live.counts().decode_errors != 0 {
         return Err(format!(
             "source prefix has {} decode errors",
@@ -127,8 +232,12 @@ fn run() -> Result<(), String> {
     }
     let fold_ms = fold_started.elapsed().as_millis();
     let records = live.counts().records;
-    let listings = live.view().listings().len();
+    let listings = live.view().listings_iter().count();
     let books = live.view().books().len();
+    if std::env::var_os("SEMARB_ECONOMIC_PROFILE").is_some() {
+        eprintln!("{}", serde_json::json!({"listings":listings,"books":books,
+            "native_accounts":live.view().accounts().len()}));
+    }
     profile_stage("source_prefix_folded", &profile_started);
     let compile_started = Instant::now();
     let decision = recompute(live.view())?;
@@ -166,6 +275,7 @@ fn run() -> Result<(), String> {
         serde_json::json!({
             "original_cut": original_cut,
             "new_source_records": bundle_records,
+            "original_acquisitions": original_acquisitions,
             "records_at_decision": records,
             "listings": listings,
             "books": books,

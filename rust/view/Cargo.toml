@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 exact = { path = "../exact" }
 sha2 = "0.10"
+pdf-extract = "=0.12.1"
 
 [lints]
 workspace = true

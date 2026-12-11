@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html xmlns:MadCap="http://www.madcapsoftware.com/Schemas/MadCap.xsd" lang="en-us" xml:lang="en-us" class="topic _Skins_HTML5___Side_Navigation_Skin" data-mc-search-type="Stem" data-mc-help-system-file-name="Default.xml" data-mc-path-to-help-system="../" data-mc-output-analytics-server="https://interactivebrokers.api.madcapcentral.com/" data-mc-output-analytics-topic-id="1xBCeJNnhjAS5RxjcOtJjP4PYjOoz5LbnWAliOyixlX4SJsQw/TcKVDNYh+y5UQ8d+8AuttnejFvE0XtFZ9hq6/RdWR3FFQEooGwagu4aV0FtPvE1xP3i0l9iVaMmaJoAKIcr65teZ1yJdlvRM5WHCBr6ZQnr7in7FibzisvfIFuoXOJR45DBi+YDA9uqiq6" data-mc-has-content-body="True" data-mc-toc-path="Report Reference|Activity Flex Query Reference" data-mc-target-type="WebHelp2" data-mc-runtime-file-type="Topic;Default" data-mc-preload-images="false" data-mc-in-preview-mode="false" data-mc-conditions="ConditionalText.ReportingGuide">
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta name="robots" content="index, follow" />
+        <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+        <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+        <meta name="msapplication-config" content="../Skins/Favicons/browserconfig.xml" />
+        <meta name="date" content="metadate_published Wednesday, October 28, 2026" />
+        <link rel="apple-touch-icon" sizes="180x180" href="../Skins/Favicons/apple-touch-icon.png" />
+        <link rel="shortcut icon" href="../Skins/Favicons/favicon-32x32.png" />
+        <link rel="icon" sizes="96x96" href="../Skins/Favicons/favicon-96x96.png" />
+        <link rel="icon" sizes="32x32" href="../Skins/Favicons/favicon-32x32.png" />
+        <link rel="icon" sizes="16x16" href="../Skins/Favicons/favicon-16x16.png" />
+        <meta charset="utf-8" /><title>Statement of Funds - Flex Statement</title>
+        <link href="../Skins/Default/Stylesheets/Slideshow.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Default/Stylesheets/TextEffects.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Default/Stylesheets/Topic.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Default/Stylesheets/Components/Styles.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Default/Stylesheets/Components/Tablet.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Default/Stylesheets/Components/Mobile.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Default/Stylesheets/Components/Print.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Fluid/stylesheets/foundation.6.2.3.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Fluid/stylesheets/styles.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Fluid/stylesheets/tablet.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Fluid/stylesheets/mobile.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <link href="../Skins/Fluid/stylesheets/print.css" rel="stylesheet" type="text/css" data-mc-generated="True" />
+        <style>/*&lt;meta /&gt;*/
+
+.button.select-language-button
+{
+	-pie-background: linear-gradient(transparent, transparent);
+}
+
+.button.separator-button
+{
+	-pie-background: linear-gradient(transparent, transparent);
+}
+
+.button.print-button
+{
+	-pie-background: linear-gradient(transparent, transparent);
+}
+
+.button.remove-highlight-button
+{
+	-pie-background: linear-gradient(transparent, transparent);
+}
+
+.button.expand-all-button
+{
+	-pie-background: linear-gradient(transparent, transparent);
+}
+
+.button.collapse-all-button
+{
+	-pie-background: linear-gradient(transparent, transparent);
+}
+
+.needs-pie
+{
+	behavior: url('../resources/Scripts/PIE-no-motw.htc');
+}
+
+</style>
+        <link href="../resources/css/user-guides/website-10.css" rel="stylesheet" type="text/css" />
+        <link rel="apple-touch-icon" sizes="180x180" href="../Skins/Favicons/apple-touch-icon.png" />
+        <link rel="shortcut icon" href="../Skins/Favicons/favicon-32x32.png" />
+        <link rel="icon" sizes="96x96" href="../Skins/Favicons/favicon-96x96.png" />
+        <link rel="icon" sizes="32x32" href="../Skins/Favicons/favicon-32x32.png" />
+        <link rel="icon" sizes="16x16" href="../Skins/Favicons/favicon-16x16.png" />
+        <script src="../resources/Scripts/jquery.min.js" type="text/javascript">
+        </script>
+        <script src="../resources/Scripts/purify.min.js" type="text/javascript" defer="defer">
+        </script>
+        <script src="../resources/Scripts/require.min.js" type="text/javascript" defer="defer">
+        </script>
+        <script src="../resources/Scripts/require.config.js" type="text/javascript" defer="defer">
+        </script>
+        <script src="../resources/Scripts/foundation.6.2.3_custom.js" type="text/javascript" defer="defer">
+        </script>
+        <script src="../resources/Scripts/plugins.min.js" type="text/javascript" defer="defer">
+        </script>
+        <script src="../resources/Scripts/MadCapAll.js" type="text/javascript" defer="defer">
+        </script>
+        <script src="https://cdn.jsdelivr.net/gh/silktide/consent-manager@v2.0.1/silktide-consent-manager.js" integrity="sha384-5Pt34uiIbCsvfiiZXoLi4HRf/YBXjr9c8e+gYeVo9smUaInNHYVtc8NZ8wUnXJIq" crossorigin="anonymous">
+        </script>
+        <script src="../resources/scripts/consent-init.js">
+        </script>
+        <script type="text/javascript" defer="defer" src="../resources/scripts/scroll-button.js">
+        </script>
+    </head>
+    <body>
+        <div class="foundation-wrap off-canvas-wrapper">
+            <div class="off-canvas-wrapper-inner" data-off-canvas-wrapper="">
+                <aside class="off-canvas position-right" role="complementary" id="offCanvas" data-off-canvas="" data-position="right" data-mc-ignore="true">
+                    <ul class="off-canvas-drilldown vertical menu off-canvas-list" data-drilldown="" data-mc-back-link="Back" data-mc-css-tree-node-expanded="is-drilldown-submenu-parent" data-mc-css-tree-node-collapsed="is-drilldown-submenu-parent" data-mc-css-sub-menu="vertical menu slide-in-right is-drilldown-submenu" data-mc-include-indicator="False" data-mc-include-icon="False" data-mc-include-parent-link="True" data-mc-include-back="True" data-mc-defer-expand-event="True" data-mc-expanded-event="open.zf.drilldown closed.zf.drilldown" data-mc-expand-event="click.zf.drilldown" data-mc-toc="True">
+                    </ul>
+                </aside>
+                <div class="off-canvas-content inner-wrap" data-off-canvas-content="">
+                    <div data-sticky-container="" class="title-bar-container">
+                        <nav class="title-bar tab-bar sticky" aria-label="Main navigation and search" data-sticky="" data-options="marginTop:0" style="width:100%" data-sticky-on="only screen and (max-width: 1279px)" data-mc-ignore="true"><a class="skip-to-content fluid-skip showOnFocus" href="#">Skip To Main Content</a>
+                            <div class="middle title-bar-section outer-row clearfix">
+                                <div class="menu-icon-container relative clearfix">
+                                    <div class="central-account-wrapper">
+                                        <div class="central-dropdown"><a class="central-account-drop"><span class="central-account-image"></span><span class="central-account-text">Account</span></a>
+                                            <div class="central-dropdown-content"><a class="MCCentralLink central-dropdown-content-settings">Settings</a>
+                                                <hr class="central-separator" /><a class="MCCentralLink central-dropdown-content-logout">Logout</a>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <button class="menu-icon" aria-label="Show Navigation Panel" data-toggle="offCanvas"><span></span>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="title-bar-layout outer-row">
+                                <div class="logo-wrapper"><a class="logo" href="../home.htm" alt="Logo"></a>
+                                </div>
+                                <div class="navigation-wrapper nocontent">
+                                    <ul class="navigation clearfix" data-mc-css-tree-node-has-children="has-children" data-mc-css-sub-menu="sub-menu" data-mc-expand-event="mouseenter" data-mc-top-nav-menu="True" data-mc-max-depth="3" data-mc-include-icon="False" data-mc-include-indicator="False" data-mc-include-children="True" data-mc-include-siblings="True" data-mc-include-parent="True" data-mc-toc="True">
+                                        <li class="placeholder" style="visibility:hidden"><a>placeholder</a>
+                                        </li>
+                                    </ul>
+                                </div>
+                                <div class="central-account-wrapper">
+                                    <div class="central-dropdown"><a class="central-account-drop"><span class="central-account-image"></span><span class="central-account-text">Account</span></a>
+                                        <div class="central-dropdown-content"><a class="MCCentralLink central-dropdown-content-settings">Settings</a>
+                                            <hr class="central-separator" /><a class="MCCentralLink central-dropdown-content-logout">Logout</a>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="nav-search-wrapper">
+                                    <div class="nav-search row">
+                                        <form class="search" action="#">
+                                            <div class="search-bar search-bar-container needs-pie">
+                                                <input class="search-field needs-pie" type="search" aria-label="Search Field" placeholder="Search" />
+                                                <div class="search-filter-wrapper"><span class="invisible-label" id="search-filters-label">Filter: </span>
+                                                    <div class="search-filter" aria-haspopup="true" aria-controls="sf-content" aria-expanded="false" aria-label="Search Filter" title="All Files" role="button" tabindex="0">
+                                                    </div>
+                                                    <div class="search-filter-content" id="sf-content">
+                                                        <ul>
+                                                            <li>
+                                                                <button class="mc-dropdown-item" aria-labelledby="search-filters-label filterSelectorLabel-00001"><span id="filterSelectorLabel-00001">All Files</span>
+                                                                </button>
+                                                            </li>
+                                                        </ul>
+                                                    </div>
+                                                </div>
+                                                <div class="search-submit-wrapper" dir="ltr">
+                                                    <div class="search-submit" title="Search" role="button" tabindex="0"><span class="invisible-label">Submit Search</span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </form>
+                                    </div>
+                                </div>
+                            </div>
+                        </nav>
+                    </div>
+                    <div class="main-section">
+                        <div class="row outer-row sidenav-layout">
+                            <nav class="sidenav-wrapper">
+                                <div class="sidenav-container">
+                                    <ul class="off-canvas-accordion vertical menu sidenav" data-accordion-menu="" data-mc-css-tree-node-expanded="is-accordion-submenu-parent" data-mc-css-tree-node-collapsed="is-accordion-submenu-parent" data-mc-css-sub-menu="vertical menu accordion-menu is-accordion-submenu nested" data-mc-include-indicator="False" data-mc-include-icon="False" data-mc-include-parent-link="False" data-mc-include-back="False" data-mc-defer-expand-event="True" data-mc-expanded-event="down.zf.accordionMenu up.zf.accordionMenu" data-mc-expand-event="click.zf.accordionMenu" data-mc-toc="True" data-mc-side-nav-menu="True">
+                                    </ul>
+                                </div>
+                            </nav>
+                            <div class="body-container">
+                                <div data-mc-content-body="True">
+                                    <div class="buttons popup-container clearfix topicToolbarProxy _Skins_Toolbar mc-component nocontent" style="mc-topic-toolbar-items: ;">
+                                        <div class="button-group-container-left">
+                                            <button class="button needs-pie select-language-button" title="Change language">
+                                                <div>
+                                                    <div role="img" class="button-icon-wrapper" aria-label="Change language">
+                                                        <div class="button-icon"> </div>
+                                                    </div>
+                                                </div>
+                                            </button>
+                                            <div class="button-separator">
+                                            </div>
+                                            <button class="button needs-pie print-button" title="Print">
+                                                <div>
+                                                    <div role="img" class="button-icon-wrapper" aria-label="Print">
+                                                        <div class="button-icon"> </div>
+                                                    </div>
+                                                </div>
+                                            </button>
+                                            <button class="button needs-pie remove-highlight-button" title="Remove Highlights">
+                                                <div>
+                                                    <div role="img" class="button-icon-wrapper" aria-label="Remove Highlights">
+                                                        <div class="button-icon"> </div>
+                                                    </div>
+                                                </div>
+                                            </button>
+                                            <button class="button needs-pie expand-all-button" data-state1-class="expand-all-button" data-state2-class="collapse-all-button" data-state2-title="Collapse all" title="Expand all" data-state1-title="Expand all">
+                                                <div>
+                                                    <div role="img" class="button-icon-wrapper" aria-label="Expand all">
+                                                        <div class="button-icon"> </div>
+                                                    </div>
+                                                </div>
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div class="nocontent">
+                                        <div class="MCBreadcrumbsBox_0 breadcrumbs" role="navigation" aria-label="Breadcrumbs" data-mc-breadcrumbs-divider=" &gt; " data-mc-breadcrumbs-count="3" data-mc-toc="True"><span class="MCBreadcrumbsPrefix">You are here: </span>
+                                        </div>
+                                    </div>
+                                    <div role="main" id="mc-main-content">
+                                        <h1 class="print">&#160;</h1>
+                                        <h1 class="print">Statement of Funds<a name="kanchor301"></a></h1>
+                                        <p>This section is a ledger that displays all cash-related transactions for the statement time period. It displays the open and closing cash balances and all cash activity (credits and debits) that occurred as single line items. This is an optional section. Statements are listed by each individual currency in the account.</p>
+                                        <table>
+                                            <col />
+                                            <col />
+                                            <thead>
+                                                <tr>
+                                                    <th>Field</th>
+                                                    <th>Description</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <tr>
+                                                    <td>Account ID</td>
+                                                    <td>The account number.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Account Alias</td>
+                                                    <td>Account alias, if there is one.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Model</td>
+                                                    <td>Model, if applicable.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Report Date</td>
+                                                    <td>The date of the statement.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Date</td>
+                                                    <td>The date on which the transaction occurred.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Settle Date</td>
+                                                    <td>The settle date of execution.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Activity Code</td>
+                                                    <td>The activity code abbreviation.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Activity Description</td>
+                                                    <td>The description of transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Debit</td>
+                                                    <td>The amount debited from your account.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Credit</td>
+                                                    <td>The amount credited to your account.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Balance</td>
+                                                    <td>The account balance after the related transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Level of Detail</td>
+                                                    <td>Executions, orders or closed lots.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Currency</td>
+                                                    <td>Base currency for the transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Amount</td>
+                                                    <td>Amount of the transaction (Credit + Debit).</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Trade Code</td>
+                                                    <td>The trade code abbreviation.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Trade ID</td>
+                                                    <td>The ID of the trade.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Trade Quantity</td>
+                                                    <td>The number of units for the transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Trade Gross</td>
+                                                    <td>The gross total of the trade transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Trade Commission</td>
+                                                    <td>The commission for the transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Trade Tax</td>
+                                                    <td>The total amount of tax for the transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Asset Class</td>
+                                                    <td>The name of the asset class in which you had transactions.
+
+  </td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Symbol</td>
+                                                    <td>The symbol of the instrument you traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Description</td>
+                                                    <td>The description of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Conid</td>
+                                                    <td>The contract ID of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Security ID</td>
+                                                    <td>The security ID of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Security ID&#160;Type</td>
+                                                    <td>The security ID type of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>CUSIP</td>
+                                                    <td>The CUSIP of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>ISIN</td>
+                                                    <td>The ISIN of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>FIGI</td>
+                                                    <td>The FIGI of the instrument traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Underlying Conid</td>
+                                                    <td>The underlying contract ID of the contract traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Underlying Symbol</td>
+                                                    <td>The underlying symbol of the contract traded.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Issuer</td>
+                                                    <td>The company that issued the contract. For structured products only.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Transaction ID</td>
+                                                    <td>Unique ID for this transaction.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Commodity</td>
+                                                    <td>Commodity type.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Delivery</td>
+                                                    <td>Physical delivery type.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Weight</td>
+                                                    <td>Weight of delivery.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Fineness</td>
+                                                    <td>Fineness of commodity.</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>Serial Number</td>
+                                                    <td>Serial number of commodity.</td>
+                                                </tr>
+                                            </tbody>
+                                        </table>
+                                        <p>&#160;</p>
+                                        <table>
+                                            <col />
+                                            <col />
+                                            <thead>
+                                                <tr>
+                                                    <th>Activity Code</th>
+                                                    <th>Code Description</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <tr>
+                                                    <td>ADJ</td>
+                                                    <td>
+                                                        <p>Adjustments, including:
+</p>
+                                                        <ul>
+                                                            <li>
+                                                                <p>Client Fees
+Commission Adjustments
+<br /></p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Option Cash Settlements
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Position MTM (Futures, CFDs)
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Price Adjustments</p>
+                                                            </li>
+                                                        </ul>
+                                                    </td>
+                                                </tr>
+                                                <tr>
+                                                    <td>ASSIGN</td>
+                                                    <td>Assignment</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>BUY</td>
+                                                    <td>Buy</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>CA</td>
+                                                    <td>Cancel</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>CINT</td>
+                                                    <td>Credit interest on cash balances</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>CO</td>
+                                                    <td>Correction</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>CORP</td>
+                                                    <td>Corporate actions including mergers, acquisitions, distributions
+<br />Summary of the corporate action will be included in the Activity Description field</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>DEL</td>
+                                                    <td>Outgoing Security Transfer</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>DEP</td>
+                                                    <td>Deposit of Funds (Including cash transferred in)</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>DINT</td>
+                                                    <td>Debit interest</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>DIV</td>
+                                                    <td>Dividend</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>DIVR</td>
+                                                    <td>Dividend Reinvestment</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>EXE</td>
+                                                    <td>Exercise</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>EXP</td>
+                                                    <td>Expiration</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>FOREX</td>
+                                                    <td>Forex trade</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>FRTAX</td>
+                                                    <td>Foreign tax withholding</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>GEA</td>
+                                                    <td>Expiration or Assignment resulting from offsetting positions</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>INTP</td>
+                                                    <td>Investment interest paid (From Bonds, Notes)</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>INTR</td>
+                                                    <td>Investment interest received (From Bonds, Notes)</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>MFEE</td>
+                                                    <td>Management fee</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>OFEE</td>
+                                                    <td>
+                                                        <p>Other Fees including but not limited to:</p>
+                                                        <ul>
+                                                            <li>
+                                                                <p>Market data fee
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Order cancellation fee
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>ADR fee
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Withdrawal fee
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Corporate action election fee</p>
+                                                            </li>
+                                                        </ul>
+                                                    </td>
+                                                </tr>
+                                                <tr>
+                                                    <td>PIL</td>
+                                                    <td>Payment in lieu of dividend</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>REC</td>
+                                                    <td>Receipt of securities (incoming)</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>SELL</td>
+                                                    <td>Sell</td>
+                                                </tr>
+                                                <tr>
+                                                    <td>STAX</td>
+                                                    <td>
+                                                        <p>Sales tax, including
+</p>
+                                                        <ul>
+                                                            <li>
+                                                                <p>Australia GST
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Canada PST/GST/HST
+</p>
+                                                            </li>
+                                                            <li>
+                                                                <p>Singapore GST</p>
+                                                            </li>
+                                                        </ul>
+                                                    </td>
+                                                </tr>
+                                                <tr>
+                                                    <td>TTAX</td>
+                                                    <td>
+                                                        <p>Transaction tax, including
+</p>
+                                                        <p>UK Stamp Duty
+</p>
+                                                        <p>UK PTM Levy
+</p>
+                                                        <p>French Transaction Tax
+</p>
+                                                        <p>Italian Transaction Tax
+</p>
+                                                        <p>HK Stamp Duty
+</p>
+                                                        <p>Spanish Transaction Tax
+</p>
+                                                        <p>Italian Transaction Tax
+</p>
+                                                        <p>Belgian Transaction Tax</p>
+                                                    </td>
+                                                </tr>
+                                                <tr>
+                                                    <td>WITH</td>
+                                                    <td>Withdrawal of Funds (including cash transferring out)</td>
+                                                </tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    <p>&#160;</p>
+                                    <p>Last updated on <span class="mc-variable MainVariableSet.Updates_on_Change_--_Date variable">August 4, 2026</span></p>
+                                    <footer class="footer noprint" id="footer">
+                                        <div class="container">
+                                            <div class="row">
+                                                <div class="col">
+                                                    <p class="text-start" style="text-align: left;"><span class="mc-variable MainVariableSet.NameofUserGuide variable">Reporting Reference User Guide</span> | Copyright © <span class="mc-variable MainVariableSet.CopyrightYear variable">2026</span></p>
+                                                    <p class="text-start" style="text-align: left;" data-mc-conditions="NewSet.IBKR&#160;branding">Interactive Brokers ®, IB<sup>SM</sup>, InteractiveBrokers.com ®, Interactive Analytics ®, IB Options Analytics<sup>SM</sup>, IB SmartRouting<sup>SM</sup>, BestX<sup>SM</sup>, PortfolioAnalyst ®, IB Trader Workstation<sup>SM</sup> and One World, One Account<sup>SM</sup> are service marks and/or trademarks of Interactive Brokers LLC. Supporting documentation for any claims and statistical information will be provided upon request. Any trading symbols displayed are for illustrative purposes only and are not intended to portray recommendations. </p>
+                                                    <p class="text-start" style="text-align: left;" data-mc-conditions="NewSet.IBKR&#160;branding">The risk of loss in online trading of stocks, options, futures, currencies, foreign equities, and fixed income can be substantial.
+
+</p>
+                                                    <p class="text-start" style="text-align: left;" data-mc-conditions="NewSet.IBKR&#160;branding">Options involve risk and are not suitable for all investors. For more information read the <a href="https://www.theocc.com/about/publications/character-risks.jsp" target="_blank">Characteristics and Risks of Standardized Options</a>, also known as the options disclosure document (ODD). Alternatively, please contact <a href="https://www.interactivebrokers.com/en/support/customer-service.php?p=contact" target="_blank">IB Customer Service</a> to receive a copy of the ODD. Before trading, clients must read the relevant risk disclosure statements on our <a href="https://www.interactivebrokers.com/en/general/homepage-disclosures.php" target="_blank">Warnings and Disclosures page</a>. Trading on margin is only for experienced investors with high risk tolerance. You may lose more than your initial investment. For additional information about rates on margin loans, please see <a href="https://www.interactivebrokers.com/en/trading/margin-rates.php" target="_blank">Margin Loan Rates</a>. Security futures involve a high degree of risk and are not suitable for all investors. The amount you may lose may be greater than your initial investment. Before trading security futures, read the <a href="https://www.interactivebrokers.com/en/general/homepage-disclosures.php" target="_blank">Security Futures Risk Disclosure Statement</a>. Structured products and fixed income products such as bonds are complex products that are riskier and not suitable for all investors. Before trading, please read the <a href="https://www.interactivebrokers.com/en/general/homepage-disclosures.php" target="_blank">Risk Warning and Disclosure Statement</a>.
+</p>
+                                                    <p class="text-start" style="text-align: left;" data-mc-conditions="NewSet.IBKR&#160;branding">For information on the IBKR ATS and IBKR Eos ATS, please <a href="https://www.sec.gov/about/divisions-offices/division-trading-markets/alternative-trading-systems/form-ats-n-filings-information#ats-n" target="_blank">visit the SEC site</a>.
+</p>
+                                                    <p class="text-start" style="text-align: left;" data-mc-conditions="NewSet.IBKR&#160;branding">40 countries include both countries and territories.</p>
+                                                    <p class="text-start" style="text-align: left;" data-mc-conditions="NewSet.IBKR&#160;branding">IBKR charges no custody fees. Custody fees may be charged by third parties.
+
+</p>
+                                                    <div class="footer-entities" id="footerEntities" data-mc-conditions="NewSet.IBKR&#160;branding">
+                                                        <div class="row">
+                                                            <div class="col">
+                                                                <div class="footer-entity">
+                                                                    <p class="entity-name"><span class="mc-variable MainVariableSet.CompanyName variable">Interactive Brokers LLC</span>
+                                                                    </p>
+                                                                    <p>Is a member <a href="http://www.nyse.com/" target="_blank">NYSE</a> - <a href="http://www.finra.org/" target="_blank">FINRA</a> - <a href="http://www.sipc.org/" target="_blank">SIPC</a> and regulated by the US Securities and Exchange Commission and the Commodity Futures Trading Commission.<br /> <b>Headquarters: </b><span class="mc-variable MainVariableSet.StreetAddress variable">One Pickwick Plaza</span>, <span class="mc-variable MainVariableSet.CityStateZip variable">Greenwich, CT 06830</span>, <span class="mc-variable MainVariableSet.Country variable">USA</span><br /><b>Website:</b> <a href="http://www.interactivebrokers.com/">www.interactivebrokers.com</a></p>
+                                                                    <div class="MCDropDown MCDropDown_Closed dropDown"><span class="MCDropDownHead dropDownHead"><p class="footer-entities-link"><a href="#" class="MCDropDownHotSpot dropDownHotspot MCDropDownHotSpot_ MCHotSpotImage" aria-expanded="false"><img class="MCDropDown_Image_Icon" src="../Skins/Default/Stylesheets/Images/transparent.gif" height="11" width="16" alt="Closed" data-mc-alt2="Open" />Information on Other Interactive Brokers Affiliates</a></p></span>
+                                                                        <div class="MCDropDownBody dropDownBody">
+                                                                            <div class="footer-entities-list" id="">
+                                                                                <div class="row">
+                                                                                    <div class="col-12 col-md-6">
+                                                                                        <!-- IBKR CA -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.ca/en/home.php" target="_self">Interactive Brokers Canada Inc.</a>
+                                                                                        </p>
+                                                                                        <p>Is a member of the <a href="http://www.ciro.ca" target="_blank" rel="noreferrer noopener">Canadian Investment Regulatory Organization (CIRO)</a> and Member - <a href="http://www.cipf.ca" target="_blank" rel="noreferrer noopener">Canadian Investor Protection Fund.</a><br /> <strong>Registered Office:</strong> 1800 McGill College Avenue, Suite 2106, Montreal, Quebec, H3A 3J6, Canada.<br /> <strong>Website:</strong> <a href="https://www.interactivebrokers.ca/en/home.php" target="_self">www.interactivebrokers.ca</a></p>
+                                                                                        <!-- IBKR UK -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.co.uk/en/home.php" target="_self">Interactive Brokers (U.K.) Limited </a>
+                                                                                        </p>
+                                                                                        <p>Is authorised and regulated by the <a href="http://www.fca.org.uk" target="_blank" rel="noreferrer noopener">Financial Conduct Authority</a>. FCA register entry number 208159. Incorporated in England &amp; Wales under company number 03958476. <a href="https://www.fca.org.uk/firms/financial-services-register" target="_blank" rel="noreferrer noopener">[https://www.fca.org.uk/firms/financial-services-register]</a><br /> <strong>Registered Office:</strong> 20 Fenchurch Street, Floor 12, London EC3M 3BY.<br /> <strong>Website:</strong> <a href="https://www.interactivebrokers.co.uk/en/home.php" target="_self">www.interactivebrokers.co.uk</a></p>
+                                                                                        <!-- IBKR IE -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.ie/en/home.php" target="_self">Interactive Brokers Ireland Limited</a>
+                                                                                        </p>
+                                                                                        <p>Is regulated by the <a href="https://www.centralbank.ie" target="_blank" rel="noreferrer noopener">Central Bank of Ireland</a> (CBI, reference number C423427), registered with the Companies Registration Office (CRO, registration number 657406), and is a member of the Irish Investor Compensation Scheme (ICS).<br /> <strong>Registered Office:</strong> North Dock One, 91/92 North Wall Quay, Dublin 1 D01 H7V7, Ireland.<br /> <strong>Website:</strong> <a href="https://www.interactivebrokers.ie/en/home.php" target="_self">www.interactivebrokers.ie</a></p>
+                                                                                        <!-- IBKR HU -->
+                                                                                        <!-- IBKR AUS -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.com.au/en/home.php" target="_self">Interactive Brokers Australia Pty. Ltd.</a>
+                                                                                        </p>
+                                                                                        <p>ABN 98 166 929 568 is licensed and regulated by the <a href="http://asic.gov.au/" target="_blank" rel="noreferrer noopener">Australian Securities and Investments Commission</a> (AFSL: 453554) and is a participant of <a href="http://www.asx.com.au/" target="_blank" rel="noreferrer noopener">ASX</a>, <a href="http://www.asx.com.au/" target="_blank" rel="noreferrer noopener">ASX 24</a> and <a href="https://www.cboe.com.au/" target="_blank" rel="noreferrer noopener">Cboe Australia</a>.<br /> <strong>Registered Office:</strong> Level 11, 175 Pitt Street, Sydney, New South Wales 2000, Australia.<br /> <strong>Website:</strong> <a href="https://www.interactivebrokers.com.au/en/home.php" target="_self">www.interactivebrokers.com.au </a></p>
+                                                                                    </div>
+                                                                                    <div class="col-12 col-md-6">
+                                                                                        <!-- IBKR HK -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.com.hk/en/home.php" target="_self">Interactive Brokers Hong Kong Limited</a>
+                                                                                        </p>
+                                                                                        <p>Is regulated by the Hong Kong Securities and Futures Commission, and is a member of the <a href="https://www.hkex.com.hk" target="_blank" rel="noreferrer noopener">SEHK</a> and the <a href="https://www.hkex.com.hk" target="_blank" rel="noreferrer noopener">HKFE</a>.<br /> <strong>Registered Office:</strong> Suite 1512, Two Pacific Place, 88 Queensway, Admiralty, Hong Kong SAR.<br /> <strong>Website:</strong> <a href="https://www.interactivebrokers.com.hk/en/home.php" target="_self">www.interactivebrokers.com.hk</a></p>
+                                                                                        <!-- IBKR IN -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.co.in/en/home.php" target="_self">Interactive Brokers India Pvt. Ltd.</a>
+                                                                                        </p>
+                                                                                        <p>Is a trading member of <a href="http://www.nseindia.com/" target="_blank" rel="noreferrer noopener">NSE</a>, <a href="http://www.bseindia.com/" target="_blank" rel="noreferrer noopener">BSE</a>, and depository participant of <a href="https://nsdl.co.in/" target="_blank" rel="noreferrer noopener">NSDL</a>. <a href="https://www.sebi.gov.in" target="_blank" rel="noreferrer noopener">SEBI</a> Registration No. INZ000217730; NSDL: IN-DP-602-2021. CIN-U67120MH2007FTC170004.<br /> <strong>Registered Office:</strong> 502/A, Times Square, Andheri Kurla Road, Andheri East, Mumbai 400059, India.<br /> <strong>Phone:</strong> +91-22-61289888 <span class="pipe">|</span> <strong>Fax:</strong> +91-22-61289898.<br /> <strong>Website:</strong> <a href="https://www.interactivebrokers.co.in/en/home.php" target="_self">www.interactivebrokers.co.in</a></p>
+                                                                                        <!-- IBKR JP -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.co.jp/en/home.php" target="_self">Interactive Brokers Securities Japan Inc.</a>
+                                                                                        </p>
+                                                                                        <p>Is regulated by Kanto Local Finance Bureau (Registration No.187) and is a member of <a href="https://www.jsda.or.jp/" target="_blank" rel="noreferrer noopener">Japan Securities Dealers Association</a> and <a href="https://www.nisshokyo.or.jp" target="_blank" rel="noreferrer noopener">The Commodity Futures Association of Japan</a>.<br /> <strong>Registered Office:</strong> Kasumigaseki Building 25F, 2-5 Kasumigaseki 3-chome, Chiyoda-ku, Tokyo, 100-6025 Japan.<br /> <strong>Phone:</strong> +81 03-4578-0082 <em>(On business days from 8:30-17:30 JST)</em>.<br /> <strong>Website:</strong><a href="https://www.interactivebrokers.co.jp/en/home.php" target="_self">www.interactivebrokers.co.jp</a></p>
+                                                                                        <!-- IBKR SG -->
+                                                                                        <p class="entity-name"><a href="https://www.interactivebrokers.com.sg/en/home.php" target="_self">Interactive Brokers Singapore Pte. Ltd.</a>
+                                                                                        </p>
+                                                                                        <p>Is licensed and regulated by the Monetary Authority of Singapore (Licence No. CMS100917).<br /> <strong>Registered Office:</strong> 1 Harbourfront Place #12-01/03, Harbourfront Tower 1, Singapore 098633.<br /> <strong>Website:</strong><a href="https://www.interactivebrokers.com.sg/en/home.php" target="_self">www.interactivebrokers.com.sg</a></p>
+                                                                                    </div>
+                                                                                </div>
+                                                                            </div>
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </footer>
+                                </div>
+                            </div>
+                        </div>
+                    </div><a data-close="true"></a>
+                </div>
+            </div>
+        </div>
+    </body>
+</html>

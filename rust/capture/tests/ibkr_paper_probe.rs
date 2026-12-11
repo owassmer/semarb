@@ -675,6 +675,7 @@ fn live_ibkr_paper_custodian_order_drill() {
             client_order_id: cid_buy.clone(),
             listing_code: listing_code.clone(),
             side: Side::Buy,
+            context: vec![("order_entry".to_owned(), "api".to_owned())],
             qty: parse_q("1"),
             limit_price: parse_q("0.01"),
             worst_debit: parse_q("0.02"),

@@ -22,6 +22,7 @@ pub mod archive;
 #[cfg(feature = "encoder")]
 pub mod boundary;
 pub mod corpus;
+pub mod continuation;
 #[cfg(feature = "encoder")]
 pub mod encoder;
 pub mod prefill;

@@ -267,7 +267,8 @@ impl Budget {
     /// Exact worst-case loss risk of `fills` PLUS per-side non-convex `flat_ticket_fee` —
     /// delegates directly to `#![no_std]` `exact::certificate::budget_risk_of_bounds`.
     pub fn risk_of(&self, books: &[InstrumentBook], fills: &[CanonicalLegFill]) -> Q {
-        let cert_books: Vec<CertInstrumentBook> = books.iter().map(InstrumentBook::to_cert).collect();
+        let cert_books: Vec<CertInstrumentBook> =
+            books.iter().map(InstrumentBook::to_cert).collect();
         let cert_fills: Vec<CertFill> = fills
             .iter()
             .map(|f| CertFill {
@@ -277,7 +278,12 @@ impl Budget {
                 qty: f.qty.clone(),
             })
             .collect();
-        budget_risk_of_bounds(&cert_books, &self.payout_floors, &self.payout_caps, &cert_fills)
+        budget_risk_of_bounds(
+            &cert_books,
+            &self.payout_floors,
+            &self.payout_caps,
+            &cert_fills,
+        )
     }
 }
 
@@ -733,7 +739,10 @@ pub fn solve_tier1_bracket(
     let mut k3: usize = 0;
     while k3 < n {
         let (floor, cap) = match budget {
-            Some(budget) => (budget.payout_floors[k3].clone(), budget.payout_caps[k3].clone()),
+            Some(budget) => (
+                budget.payout_floors[k3].clone(),
+                budget.payout_caps[k3].clone(),
+            ),
             None => (Q::zero(), Q::zero()),
         };
         upper_bound = upper_bound.add(&books[k3].conjugate_at_bounds(

@@ -1,11 +1,13 @@
 import SemArb.Realization.PolicyBellman
 import SemArb.Realization.PolicyInformation
+import SemArb.Realization.PolicyDomain
 
 set_option autoImplicit false
 
 namespace SemArb.Realization.PolicyCertificate
 open Aeneas Aeneas.Std Aeneas.Std.WP Result exact
 open SemArb.Realization.Numbers SemArb.Realization.LinearKernel
+open SemArb.Realization.PolicyDomain
 
 /-- Public witness representation and capacity requirements. They do not include any
 probability, fundedness, Bellman inequality, rate ordering or claimed gap. -/
@@ -58,13 +60,30 @@ def CheckedPolicyFacts {model : policy_certificate.PolicyModel} {witness : polic
   checked.upper_rate = witness.upper_rate ∧ checked.action_probability = witness.action_probability ∧
   FamilyGainFacts h model.laws.val.length checked.stationary_gain_lower checked.stationary_gain_upper
 
+/-- A failed region dual is evidence about that submitted certificate. It need not refute
+an economic bound that another dual could establish. The actual failure is preserved. -/
+def LowerGateFailure (model : policy_certificate.PolicyModel)
+    (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
+    (witness : policy_certificate.PolicyWitness)
+    (verdict : certificate.Verdict policy_certificate.CheckedPolicy) : Prop :=
+  match verdict with
+  | .Established _ => False
+  | .Refuted kind loc violation =>
+    policy_domain.check_lower_regions model (alloc.vec.Vec.deref gains) witness =
+      ok (.Refuted kind loc violation)
+  | .Rejected reason =>
+    policy_domain.check_lower_regions model (alloc.vec.Vec.deref gains) witness = ok (.Rejected reason)
+
 def PolicyVerdictFacts {model : policy_certificate.PolicyModel} {witness : policy_certificate.PolicyWitness}
     {moments : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments)} {B : Nat}
+    (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
     (h : FamilyDomain model witness (alloc.vec.Vec.deref moments) B)
     (verdict : certificate.Verdict policy_certificate.CheckedPolicy) : Prop :=
   match verdict with
-  | .Established checked => CheckedPolicyFacts h checked
-  | .Refuted _ _ _ | .Rejected _ => ¬ NumericalPolicy h
+  | .Established checked =>
+    CheckedPolicyFacts h checked ∧ AllLowerBounds model (alloc.vec.Vec.deref gains) witness
+  | .Refuted _ _ _ | .Rejected _ =>
+    (¬ NumericalPolicy h) ∨ LowerGateFailure model gains witness verdict
 
 private theorem policy_vector_clone (values : alloc.vec.Vec num.Q) :
     alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone values = ok values := by
@@ -74,19 +93,23 @@ private theorem policy_vector_clone (values : alloc.vec.Vec num.Q) :
   rw [hs]
   simp
 
-/-- Continuation lemma for the actual public function after its source-data evaluator has
-returned. The public composition below supplies this equality from the evaluator's proof;
-it is not a correctness assumption about rewards, probabilities or inequalities. -/
+/-- Continuation lemma for the actual public function after its source-data evaluators have
+returned. Source composition supplies these equalities from the evaluator refinements;
+they are not correctness assumptions about rewards, probabilities or inequalities. -/
 theorem check_policy_certificate_after_moments
     (model : policy_certificate.PolicyModel) (witness : policy_certificate.PolicyWitness)
-    (terms : Std.U64) (moments : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments))
-    (B : Nat) (h : FamilyDomain model witness (alloc.vec.Vec.deref moments) B)
+    (terms : Std.U64) (gains : alloc.vec.Vec (alloc.vec.Vec logarithm.LogInterval))
+    (moments : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments))
+    (B D E : Nat) (h : FamilyDomain model witness (alloc.vec.Vec.deref moments) B)
     (hw : WitnessDomain model witness B)
-    (hevaluated : policy_certificate.derive_policy_moments model terms = ok (.Established moments))
+    (hderived : policy_certificate.derive_policy_gains model terms = ok (.Established gains))
+    (hevaluated : policy_certificate.all_law_moments model (alloc.vec.Vec.deref gains)
+      (alloc.vec.Vec.deref witness.law_lifts) = ok (.Established moments))
+    (hregions : LowerResources model (alloc.vec.Vec.deref gains) witness D E)
     (hcap : 2 * (model.actions.val.length * (actionLimbCap model.states.val.length B + 1) +
       actionLimbCap model.states.val.length B + 4) + 4 < Usize.max) :
     policy_certificate.check_policy_certificate model witness terms ⦃ verdict =>
-      PolicyVerdictFacts h verdict ⦄ := by
+      PolicyVerdictFacts gains h verdict ⦄ := by
   have hbase := h.per_law witness.upper_law hw.upper_law_index
   have hinfo : InformationDomain model (alloc.vec.Vec.deref witness.action_probability) B :=
     ⟨by simpa [alloc.vec.Vec.deref] using hbase.policy_length, hbase.policy_wf,
@@ -107,6 +130,8 @@ theorem check_policy_certificate_after_moments
   have hrow : (moments.val.getD witness.upper_law.val (alloc.vec.Vec.new _)) =
       moments.val[witness.upper_law.val]'him := List.getD_eq_getElem _ _ him
   unfold policy_certificate.check_policy_certificate
+  rw [hderived]
+  simp only [ok_bind]
   rw [hevaluated]
   simp only [ok_bind]
   have hocclen : alloc.vec.Vec.len witness.occupancy = alloc.vec.Vec.len model.laws :=
@@ -124,6 +149,7 @@ theorem check_policy_certificate_after_moments
   by_cases hneg : negative = true
   · rw [ite_eq_left hneg]
     simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
+    left
     intro hvalid
     have hn := hnegative.mp hneg
     exact (not_lt_of_ge hvalid.2.2.2.1) hn
@@ -136,103 +162,105 @@ theorem check_policy_certificate_after_moments
     cases information with
     | Refuted kind loc violation =>
       simp only [policy_certificate.refuted, spec_ok, PolicyVerdictFacts]
+      left
       exact fun hvalid => hinformation hvalid.1
     | Rejected reason =>
       simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
+      left
       exact fun hvalid => hinformation hvalid.1
     | Established checkedInformation =>
-      apply WP.spec_bind (check_all_policy_laws_spec model witness (alloc.vec.Vec.deref moments) B h hcap)
-      intro gains hgains
-      cases gains with
+      obtain ⟨lowerVerdict, hlower, hlowerFacts⟩ := spec_value _ _
+        (check_lower_regions_spec model (alloc.vec.Vec.deref gains) witness D E hregions)
+      rw [hlower]
+      simp only [ok_bind]
+      cases lowerVerdict with
       | Refuted kind loc violation =>
         simp only [policy_certificate.refuted, spec_ok, PolicyVerdictFacts]
-        exact fun hvalid => hgains hvalid.2.1
+        exact Or.inr hlower
       | Rejected reason =>
         simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
-        exact fun hvalid => hgains hvalid.2.1
-      | Established checkedGains =>
-        dsimp only
-        simp only [alloc.vec.Vec.index_slice_index]
-        rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec moments witness.upper_law
-          (by simpa [alloc.vec.Vec.length] using him))]
-        simp only [ok_bind]
-        apply WP.spec_bind (check_policy_upper_spec model witness
-          (alloc.vec.Vec.deref (moments.val[witness.upper_law.val]'him)) B
-          (by simpa [alloc.vec.Vec.deref] using hbase.moments_length)
-          hbase.action_states (by simpa [alloc.vec.Vec.deref] using hbase.moments_wf)
-          hw.upper_wf hw.upper_length
-          hw.upper_rate_wf hw.upper_rate_size hbase.actions_index hbase.states_index hupperCap)
-        intro upper hupper
-        cases upper with
+        exact Or.inr hlower
+      | Established checkedRegions =>
+        apply WP.spec_bind (check_all_policy_laws_spec model witness (alloc.vec.Vec.deref moments) B h hcap)
+        intro gains hgains
+        cases gains with
         | Refuted kind loc violation =>
           simp only [policy_certificate.refuted, spec_ok, PolicyVerdictFacts]
-          intro hvalid
-          apply hupper
-          simpa only [upperMoments, hrow] using hvalid.2.2.1
+          left
+          exact fun hvalid => hgains hvalid.2.1
         | Rejected reason =>
           simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
-          intro hvalid
-          apply hupper
-          simpa only [upperMoments, hrow] using hvalid.2.2.1
-        | Established checkedUpper =>
-          apply WP.spec_bind (q_sub_spec witness.upper_rate witness.lower_rate hw.upper_rate_wf
-            hbase.rate_wf (by have := hw.upper_rate_size; have := hbase.rate_size; unfold actionLimbCap at hcap; omega))
-          intro gap ⟨hgap, hgapwf, hgapsize⟩
-          apply WP.spec_bind (q_is_negative_spec gap hgapwf)
-          intro gapNegative hgapNegative
-          by_cases hgapNeg : gapNegative = true
-          · rw [ite_eq_left hgapNeg]
-            simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
+          left
+          exact fun hvalid => hgains hvalid.2.1
+        | Established checkedGains =>
+          dsimp only
+          simp only [alloc.vec.Vec.index_slice_index]
+          rw [eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec moments witness.upper_law
+            (by simpa [alloc.vec.Vec.length] using him))]
+          simp only [ok_bind]
+          apply WP.spec_bind (check_policy_upper_spec model witness
+            (alloc.vec.Vec.deref (moments.val[witness.upper_law.val]'him)) B
+            (by simpa [alloc.vec.Vec.deref] using hbase.moments_length)
+            hbase.action_states (by simpa [alloc.vec.Vec.deref] using hbase.moments_wf)
+            hw.upper_wf hw.upper_length
+            hw.upper_rate_wf hw.upper_rate_size hbase.actions_index hbase.states_index hupperCap)
+          intro upper hupper
+          cases upper with
+          | Refuted kind loc violation =>
+            simp only [policy_certificate.refuted, spec_ok, PolicyVerdictFacts]
+            left
             intro hvalid
-            have hn := hgapNegative.mp hgapNeg
-            rw [hgap] at hn
-            exact (not_lt_of_ge hvalid.2.2.2.2.1) hn
-          · rw [ite_eq_right hgapNeg]
-            have hgapNonneg : 0 ≤ absQ witness.upper_rate - absQ witness.lower_rate := by
-              rw [← hgap]
-              exact le_of_not_gt (fun hn => hgapNeg (hgapNegative.mpr hn))
-            apply WP.spec_bind (q_sub_spec gap witness.maximum_gap hgapwf hw.maximum_gap_wf
-              (by have := hw.upper_rate_size; have := hbase.rate_size; have := hw.maximum_gap_size;
-                  unfold actionLimbCap at hcap; omega))
-            intro excessGap ⟨hover, hoverwf, _⟩
-            apply WP.spec_bind (q_is_positive_spec excessGap hoverwf)
-            intro overPositive hoverPositive
-            by_cases hoverPos : overPositive = true
-            · rw [ite_eq_left hoverPos]
-              simp only [policy_certificate.refuted, spec_ok, PolicyVerdictFacts]
+            apply hupper
+            simpa only [upperMoments, hrow] using hvalid.2.2.1
+          | Rejected reason =>
+            simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
+            left
+            intro hvalid
+            apply hupper
+            simpa only [upperMoments, hrow] using hvalid.2.2.1
+          | Established checkedUpper =>
+            apply WP.spec_bind (q_sub_spec witness.upper_rate witness.lower_rate hw.upper_rate_wf
+              hbase.rate_wf (by have := hw.upper_rate_size; have := hbase.rate_size; unfold actionLimbCap at hcap; omega))
+            intro gap ⟨hgap, hgapwf, hgapsize⟩
+            apply WP.spec_bind (q_is_negative_spec gap hgapwf)
+            intro gapNegative hgapNegative
+            by_cases hgapNeg : gapNegative = true
+            · rw [ite_eq_left hgapNeg]
+              simp only [policy_certificate.rejected, spec_ok, PolicyVerdictFacts]
+              left
               intro hvalid
-              have hb := hoverPositive.mp hoverPos
-              rw [hover, hgap] at hb
-              have hg := hvalid.2.2.2.2.2
-              linarith
-            · rw [ite_eq_right hoverPos]
-              rw [q_clone_eq, q_clone_eq]
-              simp only [ok_bind]
-              rw [policy_vector_clone]
-              simp only [ok_bind, spec_ok]
-              refine ⟨?_, rfl, rfl, rfl, hgains.2⟩
-              refine ⟨hinformation, hgains.1, ?_, hmaximum, hgapNonneg, ?_⟩
-              · simpa only [upperMoments, hrow, UnitVerdict] using hupper
-              · have hb : ¬ 0 < absQ excessGap := fun hb => hoverPos (hoverPositive.mpr hb)
+              have hn := hgapNegative.mp hgapNeg
+              rw [hgap] at hn
+              exact (not_lt_of_ge hvalid.2.2.2.2.1) hn
+            · rw [ite_eq_right hgapNeg]
+              have hgapNonneg : 0 ≤ absQ witness.upper_rate - absQ witness.lower_rate := by
+                rw [← hgap]
+                exact le_of_not_gt (fun hn => hgapNeg (hgapNegative.mpr hn))
+              apply WP.spec_bind (q_sub_spec gap witness.maximum_gap hgapwf hw.maximum_gap_wf
+                (by have := hw.upper_rate_size; have := hbase.rate_size; have := hw.maximum_gap_size;
+                    unfold actionLimbCap at hcap; omega))
+              intro excessGap ⟨hover, hoverwf, _⟩
+              apply WP.spec_bind (q_is_positive_spec excessGap hoverwf)
+              intro overPositive hoverPositive
+              by_cases hoverPos : overPositive = true
+              · rw [ite_eq_left hoverPos]
+                simp only [policy_certificate.refuted, spec_ok, PolicyVerdictFacts]
+                left
+                intro hvalid
+                have hb := hoverPositive.mp hoverPos
                 rw [hover, hgap] at hb
+                have hg := hvalid.2.2.2.2.2
                 linarith
-
-theorem check_policy_certificate_admits_after_moments
-    (model : policy_certificate.PolicyModel) (witness : policy_certificate.PolicyWitness)
-    (terms : Std.U64) (moments : alloc.vec.Vec (alloc.vec.Vec policy_certificate.PolicyActionMoments))
-    (B : Nat) (h : FamilyDomain model witness (alloc.vec.Vec.deref moments) B)
-    (hw : WitnessDomain model witness B)
-    (hevaluated : policy_certificate.derive_policy_moments model terms = ok (.Established moments))
-    (hcap : 2 * (model.actions.val.length * (actionLimbCap model.states.val.length B + 1) +
-      actionLimbCap model.states.val.length B + 4) + 4 < Usize.max)
-    (hvalid : NumericalPolicy h) :
-    ∃ checked, policy_certificate.check_policy_certificate model witness terms = ok (.Established checked) ∧
-      CheckedPolicyFacts h checked := by
-  obtain ⟨verdict, hok, hresult⟩ := spec_value _ _
-    (check_policy_certificate_after_moments model witness terms moments B h hw hevaluated hcap)
-  cases verdict with
-  | Established checked => exact ⟨checked, hok, hresult⟩
-  | Refuted kind loc violation => exact False.elim (hresult hvalid)
-  | Rejected reason => exact False.elim (hresult hvalid)
+              · rw [ite_eq_right hoverPos]
+                rw [q_clone_eq, q_clone_eq]
+                simp only [ok_bind]
+                rw [policy_vector_clone]
+                simp only [ok_bind, spec_ok]
+                refine ⟨⟨?_, rfl, rfl, rfl, hgains.2⟩, hlowerFacts⟩
+                refine ⟨hinformation, hgains.1, ?_, hmaximum, hgapNonneg, ?_⟩
+                · simpa only [upperMoments, hrow, UnitVerdict] using hupper
+                · have hb : ¬ 0 < absQ excessGap := fun hb => hoverPos (hoverPositive.mpr hb)
+                  rw [hover, hgap] at hb
+                  linarith
 
 end SemArb.Realization.PolicyCertificate

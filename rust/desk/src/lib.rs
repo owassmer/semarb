@@ -10,7 +10,9 @@
 pub mod decide;
 pub mod economic;
 pub mod persistence;
+pub mod policy_entropy;
 pub mod settlement;
+pub mod shadow;
 
 pub use proposer;
 
@@ -261,6 +263,8 @@ impl Desk {
                 None
             }
             Record::Began { .. }
+            | Record::DecisionEntropy { .. }
+            | Record::PolicyCommitment { .. }
             | Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
@@ -339,6 +343,67 @@ impl Desk {
             n += 1;
         }
         Ok(n)
+    }
+
+    fn complete_prefix_cut(&self) -> Result<u64, DeskError> {
+        let cut = self.view().cut_u64();
+        if self.counts.records != cut {
+            return Err(DeskError::Tape(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "reader cut {cut} has only {} recorded prefix entries",
+                    self.counts.records
+                ),
+            )));
+        }
+        Ok(cut)
+    }
+
+    /// Fold the next record only as part of a complete prefix. Production decisions require
+    /// this stronger boundary; an inspection reader may instead use retained-range jumps.
+    pub fn step_one_contiguous(&mut self) -> Result<Option<u64>, DeskError> {
+        let expected = self.complete_prefix_cut()?;
+        let actual = self.step_one()?;
+        if let Some(actual) = actual {
+            if actual != expected {
+                return Err(DeskError::Tape(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "evidence prefix missing at {expected}; next retained record is {actual}"
+                    ),
+                )));
+            }
+        }
+        Ok(actual)
+    }
+
+    /// Reconstruct exactly an exclusive evidence cut, without reading a later record. A
+    /// retained-range jump is useful for monitoring but cannot establish this prefix. Keeping
+    /// the optimizer's reader here avoids copying or locking another desk's changing view.
+    pub fn catch_up_to_cut(&mut self, target: u64) -> Result<u64, DeskError> {
+        let starting_cut = self.complete_prefix_cut()?;
+        if starting_cut > target {
+            return Err(DeskError::Tape(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("evidence cut {target} precedes reader cut {starting_cut}"),
+            )));
+        }
+        let mut expected = starting_cut;
+        while expected < target {
+            self.step_one_contiguous()?.ok_or_else(|| {
+                DeskError::Tape(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("evidence ends at {expected} before requested cut {target}"),
+                ))
+            })?;
+            expected = expected.checked_add(1).ok_or_else(|| {
+                DeskError::Tape(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "evidence sequence overflow",
+                ))
+            })?;
+        }
+        Ok(target - starting_cut)
     }
 
     /// Consume up to `max_records` currently available records on the tape, returning the count

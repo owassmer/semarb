@@ -129,6 +129,33 @@ fn balance_at(view: &mut View, cut: u64, amount: Q) {
         },
     );
 }
+fn closed_instruction_order(view: &mut View, native: &str, client: &str) {
+    // Constructed non-trade instruction: the separate order source closes zero executions;
+    // its signed instruction postings below still have independent conservation evidence.
+    view.apply(0, stamp(), &coverage_source().into_event());
+    view.apply(0, stamp(), &Event::OrderState {
+        origin: "control".to_owned(),
+        account: "account".to_owned(),
+        asset: usd(),
+        listing: Agreement::of(Scoped::of(b"control", b"instruction")),
+        order_id: native.to_owned(),
+        client_order_id: client.to_owned(),
+        side: exact::schema::Side::Buy,
+        context: Vec::new(),
+        limit: Q::zero(),
+        size: view::OrderSize::for_listing(Q::zero(), &(Agreement::of(Scoped::of(b"control", b"instruction")))),
+        filled: (Some(Q::zero())).map(|amount| view::OrderSize::for_listing(amount, &(Agreement::of(Scoped::of(b"control", b"instruction"))))),
+        terminal: true,
+        status: "complete".to_owned(),
+    });
+    fact_at(view, 0, AccountFact::OrderStatement {
+        order_id: native.to_owned(),
+        client_order_id: client.to_owned(),
+        terminal: true,
+        executed_quantity: Some(Q::zero()),
+        source: coverage_source().version().clone(),
+    });
+}
 fn posting(view: &mut View, id: &str, occurrence_id: u64, amount: Q, order: Option<&str>) {
     posting_at(view, 1, id, occurrence_id, amount, order);
 }
@@ -432,6 +459,7 @@ fn positive_admission_needs_every_evidence_coordinate_and_detects_both_residual_
 #[test]
 fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
     let mut view = admitted_account();
+    closed_instruction_order(&mut view, "keeper-order", "order");
     view.apply(
         2,
         stamp(),
@@ -444,8 +472,8 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
             worst_loss: q("2.61"),
         },
     );
-    posting(&mut view, "principal", 2, q("-2.58"), Some("order"));
-    posting(&mut view, "fee", 3, q("-0.03"), Some("order"));
+    posting(&mut view, "principal", 2, q("-2.58"), Some("keeper-order"));
+    posting(&mut view, "fee", 3, q("-0.03"), Some("keeper-order"));
     fact(
         &mut view,
         AccountFact::OrderPostingClosure {
@@ -588,6 +616,7 @@ fn native_position_inventory_pins_each_attestation_and_has_separate_coverage() {
 #[test]
 fn a_refuted_continuation_transition_halts_affected_admission_without_releasing_reserve() {
     let mut view = admitted_account();
+    closed_instruction_order(&mut view, "keeper-underreserved", "underreserved");
     view.apply(
         2,
         stamp(),
@@ -600,8 +629,8 @@ fn a_refuted_continuation_transition_halts_affected_admission_without_releasing_
             worst_loss: q("2.60"),
         },
     );
-    posting(&mut view, "principal", 2, q("-2.58"), Some("underreserved"));
-    posting(&mut view, "fee", 3, q("-0.03"), Some("underreserved"));
+    posting(&mut view, "principal", 2, q("-2.58"), Some("keeper-underreserved"));
+    posting(&mut view, "fee", 3, q("-0.03"), Some("keeper-underreserved"));
     balance(&mut view, q("7.39"));
     assert!(matches!(
         view.check_account_conservation("control", "account"),

@@ -440,6 +440,25 @@ pub(crate) fn event(
             }
             b.finish()
         }
+        Event::AgreementTermsRevision { revision, .. } => {
+            let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
+            b.push(count_of(revision.params.len()));
+            b.opt_instant(Some(&revision.effective_at), &wall);
+            b.flag(matches!(subject, Subject::Source(source) if source == &revision.source.source));
+            for parameter in &revision.params {
+                let row = term(parameter, subject, Some(&wall))?;
+                b.member(Set::Params, &row);
+            }
+            b.finish()
+        }
+        Event::AgreementTermsHistory(history) => {
+            let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
+            b.push(count_of(history.revisions.len()));
+            b.opt_instant(Some(&history.observed_at), &wall);
+            b.flag(history.sources.iter().any(|source|
+                matches!(subject, Subject::Source(value) if value == &source.source)));
+            b.finish()
+        }
         Event::VenueTermDeclared(_) => {
             let b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.finish()
@@ -605,7 +624,10 @@ pub(crate) fn event(
             b.opt_instant(effective_at.as_ref(), &wall);
             b.finish()
         }
-        Event::AccountEvidence { .. }
+        Event::AgreementTermsObservation { .. }
+        | Event::AccountEvidence { .. }
+        | Event::AccountStatement { .. }
+        | Event::OrderInventory { .. }
         | Event::PositionEvidence { .. }
         | Event::PositionAttested { .. } => {
             // Authoritative accounting evidence stays in the exact account fold and has no
@@ -657,9 +679,10 @@ pub(crate) fn event(
             b.finish()
         }
         Event::OrderState {
+            asset,
             side,
             limit,
-            qty,
+            size,
             filled,
             terminal,
             ..
@@ -667,8 +690,16 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::OrderState, subject, since_ns);
             b.extend(&side_bits(*side));
             b.q(limit);
-            b.q(qty);
-            b.opt_q(filled.as_ref());
+            b.valued(&size.amount, &size.unit);
+            b.flag(matches!(size.unit.numerator(), Dimension::Asset { asset: sized } if sized == asset));
+            match filled {
+                Some(quantity) => {
+                    b.flag(true);
+                    b.valued(&quantity.amount, &quantity.unit);
+                    b.flag(quantity.unit == size.unit);
+                }
+                None => { b.flag(false); b.zeros(NUMBER + 12); }
+            }
             b.flag(*terminal);
             b.finish()
         }

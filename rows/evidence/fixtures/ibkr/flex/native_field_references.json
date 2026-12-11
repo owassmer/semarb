@@ -1,0 +1,97 @@
+{
+  "native_issuer": "Interactive Brokers",
+  "scope": "Native report fields and configuration. Custom report inclusion and statement dates are not an inception or live-environment attestation.",
+  "documents": [
+    {
+      "doc_key": "ibkr_flex_account_information_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/reportingreference/reportguide/account%20information%20activity%20flex.htm",
+      "final_url": "https://www.ibkrguides.com/reportingreference/reportguide/account%20information%20activity%20flex.htm",
+      "sha256": "d3c5009162cff81166a69e31dc1a07d84ad395e7446257e98fe3df482cd64121",
+      "file": "d3c5009162cff81166a69e31dc1a07d84ad395e7446257e98fe3df482cd64121.html",
+      "fetched_utc": "2026-12-11T15:16:07.171902+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 62793
+    },
+    {
+      "doc_key": "ibkr_flex_cash_report_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/reportingreference/reportguide/cash%20reportfq.htm",
+      "final_url": "https://www.ibkrguides.com/reportingreference/reportguide/cash%20reportfq.htm",
+      "sha256": "6d0227188ae7435a434428590f287633b5ed0e0d6119394b8b9971e4a7357972",
+      "file": "6d0227188ae7435a434428590f287633b5ed0e0d6119394b8b9971e4a7357972.html",
+      "fetched_utc": "2026-12-11T15:16:07.173045+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 56448
+    },
+    {
+      "doc_key": "ibkr_flex_statement_of_funds_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/reportingreference/reportguide/statement%20of%20fundsfq.htm",
+      "final_url": "https://www.ibkrguides.com/reportingreference/reportguide/statement%20of%20fundsfq.htm",
+      "sha256": "30c3e377a5ef5f30ad91931301caab7928b95cbcf09b089c852e45468e1969a1",
+      "file": "30c3e377a5ef5f30ad91931301caab7928b95cbcf09b089c852e45468e1969a1.html",
+      "fetched_utc": "2026-12-11T15:16:07.173647+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 58390
+    },
+    {
+      "doc_key": "ibkr_flex_open_positions_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/reportingreference/reportguide/open%20positionsfq.htm",
+      "final_url": "https://www.ibkrguides.com/reportingreference/reportguide/open%20positionsfq.htm",
+      "sha256": "7e2483063965107fbaacb8a8c348a1545d84476593ef053d2efe1a02dbc3c0f4",
+      "file": "7e2483063965107fbaacb8a8c348a1545d84476593ef053d2efe1a02dbc3c0f4.html",
+      "fetched_utc": "2026-12-11T15:16:07.174118+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 54619
+    },
+    {
+      "doc_key": "ibkr_flex_general_configuration_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/reportingreference/reportguide/delivery%20configuration%20and%20general%20configuration.htm",
+      "final_url": "https://www.ibkrguides.com/reportingreference/reportguide/delivery%20configuration%20and%20general%20configuration.htm",
+      "sha256": "9d70780be8dafd712e407b2910438f8ebdb6c6db7822e31081aa5cd9befb2e27",
+      "file": "9d70780be8dafd712e407b2910438f8ebdb6c6db7822e31081aa5cd9befb2e27.html",
+      "fetched_utc": "2026-12-11T15:16:12.978458+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 59722
+    },
+    {
+      "doc_key": "ibkr_flex_flex_service_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/complianceportal/complianceportal/flexweb3.htm",
+      "final_url": "https://www.ibkrguides.com/complianceportal/complianceportal/flexweb3.htm",
+      "sha256": "57547a6c33b5efd2efb9cf62cf43a3057d94db0b19e2a76989d80f30f8558e52",
+      "file": "57547a6c33b5efd2efb9cf62cf43a3057d94db0b19e2a76989d80f30f8558e52.html",
+      "fetched_utc": "2026-12-11T15:16:13.039942+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 40648
+    },
+    {
+      "doc_key": "ibkr_flex_cash_transactions_html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers",
+      "url": "https://www.ibkrguides.com/reportingreference/reportguide/cash%20transactionsfq.htm",
+      "final_url": "https://www.ibkrguides.com/reportingreference/reportguide/cash%20transactionsfq.htm",
+      "sha256": "f8e06521672c2d7d0fbe204fdcdf14dc47bb40bfabccfb55272e6a8377042ff8",
+      "file": "f8e06521672c2d7d0fbe204fdcdf14dc47bb40bfabccfb55272e6a8377042ff8.html",
+      "fetched_utc": "2026-12-11T15:16:13.067914+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 46464
+    }
+  ]
+}

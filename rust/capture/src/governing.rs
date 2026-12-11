@@ -102,6 +102,19 @@ impl GoverningQueue {
             let params = match ev {
                 view::Event::ListingDeclared { params, .. }
                 | view::Event::AgreementTerms { params, .. } => params.as_slice(),
+                view::Event::AgreementTermsRevision { revision, .. } => revision.params.as_slice(),
+                view::Event::AgreementTermsObservation { observation, .. } => observation.params.as_slice(),
+                view::Event::AgreementTermsHistory(history) => {
+                    for version in &history.sources {
+                        let source = &version.source;
+                        if source.id().registry() == b"url" {
+                            if let Ok(url) = std::str::from_utf8(source.id().code()) {
+                                if self.enqueue_url(url) { added += 1; }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 view::Event::VenueTermDeclared(_)
                 | view::Event::BookSnapshot { .. }
                 | view::Event::BookUpdates { .. }
@@ -127,6 +140,8 @@ impl GoverningQueue {
                 | view::Event::OrderDispatched { .. }
                 | view::Event::ForecastIssued { .. }
                 | view::Event::AccountEvidence { .. }
+                | view::Event::AccountStatement { .. }
+                | view::Event::OrderInventory { .. }
                 | view::Event::PositionEvidence { .. } => continue,
             };
             for p in params {

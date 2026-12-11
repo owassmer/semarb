@@ -1,0 +1,15 @@
+{
+  "source": "Complete unfiltered public fee-change inventory acquired after the independently selected public series snapshot",
+  "host": "api.elections.kalshi.com",
+  "file": "rest_series_fee_changes.raw.json",
+  "method": "GET",
+  "path": "/trade-api/v2/series/fee_changes",
+  "params": {
+    "show_historical": "true"
+  },
+  "http_status": 200,
+  "content_type": "application/json; charset=utf-8",
+  "fetched_at_utc": "2026-12-11T11:56:03.416796+00:00",
+  "bytes": 17840,
+  "sha256": "c57db622a6662e1a8a2f393681e3dbedd4e847408bfa5de5bd305f29583a690e"
+}

@@ -42,6 +42,7 @@ pub struct Document {
     version: SourceVersion,
     bytes: Arc<[u8]>,
     sections: Arc<OnceLock<Result<Vec<Section>, Fault>>>,
+    source_text: Option<Arc<view::source_text::ExtractedSourceText>>,
 }
 
 impl Document {
@@ -53,6 +54,7 @@ impl Document {
             version,
             bytes,
             sections: Arc::default(),
+            source_text: None,
         })
     }
 
@@ -74,11 +76,16 @@ impl Document {
             },
             bytes: Arc::from(bytes),
             sections: Arc::default(),
+            source_text: None,
         })
     }
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(crate) fn source_text(&self) -> Option<&view::source_text::ExtractedSourceText> {
+        self.source_text.as_deref()
     }
 
     pub fn sections(&self) -> Result<&[Section], &Fault> {
@@ -251,8 +258,7 @@ impl<'view> Rulebook<'view> {
     }
 
     pub fn listings(view: &'view View) -> impl Iterator<Item = Rulebook<'view>> {
-        view.listings()
-            .into_iter()
+        view.listings_iter()
             .map(move |listing| Self::of(view, listing))
     }
 
@@ -392,8 +398,9 @@ impl Corpus {
         for lineage in view.source_lineages().values() {
             if let Some(active) = lineage.revisions.get(lineage.active_index) {
                 if let Some(ref bytes) = active.body {
-                    if let Ok(doc) = Document::of(active.version.clone(), Arc::from(bytes.bytes()))
+                    if let Ok(mut doc) = Document::of(active.version.clone(), bytes.shared_bytes())
                     {
+                        doc.source_text = view.source_text(&active.version).cloned();
                         let _ = corpus.receive(doc);
                     }
                 }
@@ -418,7 +425,7 @@ impl Corpus {
                 continue;
             };
             let bytes: Arc<[u8]> = if let Some(ref inline) = active.body {
-                Arc::from(inline.bytes())
+                inline.shared_bytes()
             } else if active.body_stored {
                 let raw = active.version.digest.bytes();
                 if raw.len() != 32 {
@@ -438,8 +445,9 @@ impl Corpus {
                     "document byte length differs from its recorded source header".to_owned(),
                 );
             }
-            let doc = Document::of(active.version.clone(), bytes)
+            let mut doc = Document::of(active.version.clone(), bytes)
                 .map_err(|err| format!("document digest verification failed: {err}"))?;
+            doc.source_text = view.source_text(&active.version).cloned();
             let _ = corpus.receive(doc);
         }
         Ok(corpus)

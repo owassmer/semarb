@@ -12,8 +12,8 @@ use exact::amount::ScalarExpr;
 use exact::fees::FeeSchedule;
 use exact::instant::{Precision, UtcInstant};
 use exact::name::{Clock, Scoped};
-use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
-use exact::schema::{Digest, ParamValue};
+use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Q, Sign};
+use exact::schema::{Digest, Param, ParamValue, SourceVersion};
 
 use crate::state::Listing;
 
@@ -22,6 +22,22 @@ use crate::state::Listing;
 pub enum TermRole {
     Taker,
     Maker,
+}
+
+/// Distinguish an issuer-effective rule from an undated parameter observed at one source cut.
+/// An observation establishes only its recorded instant, never a historical or future interval.
+#[derive(Clone, Copy)]
+pub enum TermParameterQuery<'a> {
+    Effective(&'a UtcInstant),
+    Observed { at: &'a UtcInstant, cut: u64 },
+}
+
+impl<'a> TermParameterQuery<'a> {
+    pub fn at(self) -> &'a UtcInstant {
+        match self {
+            Self::Effective(at) | Self::Observed { at, .. } => at,
+        }
+    }
 }
 
 /// Verbatim provenance anchor binding a venue term to an archived primary source document.
@@ -200,10 +216,23 @@ pub struct SharedBookMirrorRule {
 pub struct CashHistorySpec {
     pub supports_genesis_from_api: bool,
     pub required_streams: Vec<String>,
-    /// Exact unfiltered endpoint paths governed by the coverage assertion. Pagination controls
-    /// may be appended; arbitrary account/type/market/time filters cannot establish inception.
+    /// Exact publisher-declared endpoint scopes. A declared partition may include its native
+    /// query, but an acquisition cannot add account, market, status or time filters to it.
     pub unfiltered_paths: BTreeMap<String, String>,
     pub position_inventory_stream: Option<String>,
+    /// The complete current inventory can share a channel with a historical partition while
+    /// using a different native path or query. Its source observation remains independent.
+    pub position_inventory_path: Option<String>,
+    /// This complete native scope includes every currently working order. Historical
+    /// terminal rows alone cannot establish this inventory.
+    pub order_inventory_stream: Option<String>,
+    pub order_inventory_path: Option<String>,
+    /// Published final-position partitions and their independent execution/settlement records.
+    /// A prior position observation needs these later complete records and their original
+    /// effective clocks before it can support a later account cut.
+    pub settled_position_streams: Vec<String>,
+    pub execution_history_streams: Vec<String>,
+    pub settlement_history_streams: Vec<String>,
 }
 
 /// Request priority tier declared on a feed endpoint (mapped directly onto `RateGovernor`).
@@ -218,6 +247,37 @@ pub enum FeedPriority {
 pub enum RestHostKind {
     Primary,
     Public,
+}
+
+/// What initiates a declared endpoint acquisition. Reference-driven endpoints retain the same
+/// protocol grammar without asking the periodic collector to traverse them without a scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestAcquisition {
+    Automatic,
+    Reference,
+}
+
+/// A publisher's query scopes each returned child agreement to the requested parent.
+/// Identity comes from the recorded parameter and returned field, never ticker spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestParentSpec {
+    pub parameter: String,
+    pub items_path: Vec<String>,
+    pub child_field: String,
+    pub child_registry: String,
+    pub parent_registry: String,
+    pub parent_parameter: String,
+}
+
+/// A publisher's complete revision inventory for a named family of agreements. The actual
+/// request must contain exactly these query parameters; a filtered or future-only response
+/// cannot establish a past interval by absence of a revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermRevisionHistorySpec {
+    pub agreement_registry: String,
+    pub parameter_registry: String,
+    pub parameters: Vec<String>,
+    pub required_query: Vec<(String, String)>,
 }
 
 /// Declarative pagination grammar for one REST endpoint (driven by the generic REST poller with
@@ -294,6 +354,9 @@ pub struct RestEndpointSpec {
     pub auth_only: bool,
     pub priority: FeedPriority,
     pub pagination: PaginationSpec,
+    pub acquisition: RestAcquisition,
+    pub request_parent: Option<RequestParentSpec>,
+    pub term_revision_history: Option<TermRevisionHistorySpec>,
     /// Run when `cycle % every_n_cycles == phase_offset` (`1` = every cycle).
     pub every_n_cycles: u32,
     pub phase_offset: u32,
@@ -548,6 +611,7 @@ pub struct ResolvedVenueTerms {
     pub taker_trade_rounding: Option<(Rounding, PosQ)>,
     pub maker_trade_rounding: Option<(Rounding, PosQ)>,
     pub term_ids_used: Vec<String>,
+    pub parameter_sources: Vec<SourceVersion>,
 }
 
 /// Convert a nanosecond Unix UTC timestamp (`u64`) into an exact `UtcInstant`.
@@ -579,40 +643,142 @@ pub fn is_term_active_at(record: &VenueTermRecord, at: &UtcInstant) -> bool {
     after_start && before_end
 }
 
-/// Check whether `scope` matches `(role, ctx)`, returning specificity (`when.len()`) on match.
+enum ScopeMatch {
+    Excluded,
+    Matching(usize),
+    Undetermined(usize),
+}
+
+fn scope_match(
+    scope: &TermScope,
+    role: Option<TermRole>,
+    ctx: &BTreeMap<String, String>,
+) -> ScopeMatch {
+    if scope.role != role {
+        return ScopeMatch::Excluded;
+    }
+    let mut missing = false;
+    for condition in &scope.when {
+        if condition.values.is_empty() {
+            return ScopeMatch::Excluded;
+        }
+        match ctx.get(&condition.term) {
+            Some(actual) if !condition.values.iter().any(|value| value == actual) => {
+                return ScopeMatch::Excluded;
+            }
+            Some(_) => {}
+            None => missing = true,
+        }
+    }
+    if missing {
+        ScopeMatch::Undetermined(scope.when.len())
+    } else {
+        ScopeMatch::Matching(scope.when.len())
+    }
+}
+
+/// Check whether all applicability conditions match the recorded context.
 pub fn scope_specificity(
     scope: &TermScope,
     role: Option<TermRole>,
     ctx: &BTreeMap<String, String>,
 ) -> Option<usize> {
-    if scope.role != role {
-        return None;
+    match scope_match(scope, role, ctx) {
+        ScopeMatch::Matching(specificity) => Some(specificity),
+        ScopeMatch::Excluded | ScopeMatch::Undetermined(_) => None,
     }
-    for cond in &scope.when {
-        let actual = ctx.get(&cond.term)?;
-        if !cond.values.iter().any(|v| v == actual) {
-            return None;
-        }
-    }
-    Some(scope.when.len())
 }
 
-/// Build the exact matching context from a resolved listing's symbolic `Quantity` parameters plus
-/// explicit caller/order tags and `listing_code`.
+/// Select one applicable declaration by specificity. An unobserved condition may exclude a
+/// rule only when a known condition already contradicts it, or a strictly more-specific known
+/// rule wins. An unresolved exception cannot silently turn into the general rule.
+pub fn select_venue_term<'a, T>(
+    records: impl Iterator<Item = &'a VenueTermRecord>,
+    origin: &str,
+    role: Option<TermRole>,
+    ctx: &BTreeMap<String, String>,
+    at: &UtcInstant,
+    project: impl Fn(&'a VenueTermRule) -> Option<&'a T>,
+) -> Result<Option<(&'a VenueTermRecord, &'a T)>, &'static str> {
+    let mut best: Option<(usize, &VenueTermRecord, &T)> = None;
+    let mut tied = false;
+    let mut unresolved: Option<usize> = None;
+    for record in records {
+        if record.origin != origin || !is_term_active_at(record, at) {
+            continue;
+        }
+        let Some(value) = project(&record.rule) else {
+            continue;
+        };
+        match scope_match(&record.scope, role, ctx) {
+            ScopeMatch::Excluded => {}
+            ScopeMatch::Undetermined(score) => {
+                unresolved = Some(match unresolved {
+                    Some(previous) => previous.max(score),
+                    None => score,
+                });
+            }
+            ScopeMatch::Matching(score) => match best {
+                None => {
+                    best = Some((score, record, value));
+                    tied = false;
+                }
+                Some((previous, _, _)) => match score.cmp(&previous) {
+                    std::cmp::Ordering::Greater => {
+                        best = Some((score, record, value));
+                        tied = false;
+                    }
+                    std::cmp::Ordering::Equal => tied = true,
+                    std::cmp::Ordering::Less => {}
+                },
+            },
+        }
+    }
+    if unresolved.is_some_and(|score| best.is_none_or(|(selected, _, _)| score >= selected)) {
+        return Err("missing_venue_term_context");
+    }
+    if tied {
+        return Err("ambiguous_venue_terms");
+    }
+    Ok(best.map(|(_, record, value)| (record, value)))
+}
+
+/// Build matching context from native symbolic quantities and parent agreements, explicit
+/// caller/order tags, and the listing code. Parent identity comes from the recorded relation.
 pub fn build_term_context(
     listing_code: &str,
     listing: Option<&Listing>,
     extra_tags: &[(String, String)],
 ) -> BTreeMap<String, String> {
+    let parameters = match listing {
+        Some(listing) => listing.params.as_slice(),
+        None => &[],
+    };
+    build_parameter_context(listing_code, parameters, extra_tags)
+}
+
+pub fn build_parameter_context(
+    listing_code: &str,
+    parameters: &[Param],
+    extra_tags: &[(String, String)],
+) -> BTreeMap<String, String> {
     let mut ctx = BTreeMap::new();
     ctx.insert("listing_code".to_owned(), listing_code.to_owned());
-    if let Some(l) = listing {
-        for p in &l.params {
-            if let ParamValue::Quantity { quantity } = &p.value {
-                let k = String::from_utf8_lossy(p.quantity.id().code()).into_owned();
-                let v = String::from_utf8_lossy(quantity.id().code()).into_owned();
-                ctx.insert(k, v);
-            }
+    for p in parameters {
+        let value = match &p.value {
+            ParamValue::Quantity { quantity } => Some(quantity.id().code()),
+            ParamValue::Agreement { agreement } => Some(agreement.id().code()),
+            ParamValue::Scalar { .. }
+            | ParamValue::Instant { .. }
+            | ParamValue::Asset { .. }
+            | ParamValue::Flag { .. }
+            | ParamValue::Legs { .. }
+            | ParamValue::Source { .. }
+            | ParamValue::Inline { .. } => None,
+        };
+        if let Some(value) = value {
+            let key = String::from_utf8_lossy(p.quantity.id().code()).into_owned();
+            ctx.insert(key, String::from_utf8_lossy(value).into_owned());
         }
     }
     for (k, v) in extra_tags {

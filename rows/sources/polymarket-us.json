@@ -26,14 +26,27 @@
       "scope": {
         "role": "taker",
         "when": [
-          { "term": "order_entry", "in": ["api"] },
-          { "term": "product_kind", "in": ["straight"] }
+          {
+            "term": "order_entry",
+            "in": [
+              "api"
+            ]
+          },
+          {
+            "term": "product_kind",
+            "in": [
+              "straight"
+            ]
+          }
         ]
       },
       "rule": {
         "kind": "fee_formula",
         "formula": "quadratic",
-        "rate": { "source": "const", "value": "0.0695" },
+        "rate": {
+          "source": "const",
+          "value": "0.0695"
+        },
         "trade_rounding": null
       }
     },
@@ -54,7 +67,12 @@
       "scope": {
         "role": "maker",
         "when": [
-          { "term": "product_kind", "in": ["straight"] }
+          {
+            "term": "product_kind",
+            "in": [
+              "straight"
+            ]
+          }
         ]
       },
       "rule": {
@@ -86,7 +104,12 @@
       "scope": {
         "role": "taker",
         "when": [
-          { "term": "order_entry", "in": ["api"] }
+          {
+            "term": "order_entry",
+            "in": [
+              "api"
+            ]
+          }
         ]
       },
       "rule": {
@@ -108,16 +131,9 @@
           "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
           "from": "* All fees and rebates are rounded to the nearest",
           "through": "Maker rebates are computed per fill, independently."
-        },
-        {
-          "doc_key": "pmus_changelog",
-          "sha256": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
-          "file": "sources/528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f.md",
-          "from": "`price_to_quantity_filled` (field 41",
-          "through": "the value is the quantity filled at that price."
         }
       ],
-      "why": "Published PMUS law rounds order fees half-to-even to $0.01 with cumulative order total capped at HalfEven($0.01, sum raw_i). EMPIRICAL TIE-OUT NOTE: On the 1,258 retained fills in 20261205T073848Z, opening buy multi-fills accumulate raw fee per price level (e.g. E3KDFGY015P1: two fills of 5 @ 0.61 with 0.0827 exact each posted 0.08 then 0.09, matching price_to_quantity_filled), whereas closing sells post min(HalfEven(raw_i), room under cumulative order cap). Set empirical_buy_per_price_level=true explicitly as data rather than unlabeled kernel law.",
+      "why": "The published order fee rule states half-even cent rounding and a cumulative cap at the half-even rounded cumulative exact fee. Its stated per-fill adjustment only reduces the individually rounded fee. A different recorded allocation is not this prospective pricing law; the original execution assessment retains its own issuer authority and source identity.",
       "scope": {
         "role": null,
         "when": []
@@ -127,7 +143,7 @@
         "mode": "cumulative_cap",
         "rounding": "half_even",
         "quantum": "0.01",
-        "empirical_buy_per_price_level": true
+        "empirical_buy_per_price_level": false
       }
     },
     {
@@ -140,10 +156,10 @@
           "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
           "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
           "from": "The commission fields are **notional units**, scaled by *both* the price scale and the quantity scale:",
-          "through": "One dollar is `price_scale × fractional_quantity_scale`"
+          "through": "One dollar is `price_scale \u00d7 fractional_quantity_scale`"
         }
       ],
-      "why": "PMUS notional and balance ledger precision is 1 / (price_scale * fractional_quantity_scale) = $0.0001 (confirmed by $155.4499 balance and 4dp trade costs).",
+      "why": "The published price scale and fractional-quantity scale jointly define the notional and balance ledger unit, 1 / (price_scale * fractional_quantity_scale) = $0.0001.",
       "scope": {
         "role": null,
         "when": []
@@ -164,7 +180,7 @@
           "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
           "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
           "from": "There is one order book per market, expressed in instrument (YES) terms.",
-          "through": "SELL q NO @ p ≡ BUY q YES @ (1 − p)"
+          "through": "SELL q NO @ p \u2261 BUY q YES @ (1 \u2212 p)"
         }
       ],
       "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Tick (`orderPriceMinTickSize`) and lot (`minimumTradeQty`) come strictly from each market payload.",
@@ -211,13 +227,36 @@
         "transport": "http1_tls",
         "default_host": "api.polymarket.us",
         "ack_channel": null,
-        "idempotency_body_keys": ["clientOrderId", "client_order_id"],
+        "idempotency_body_keys": [
+          "clientOrderId",
+          "client_order_id"
+        ],
         "endpoints": [
-          { "method": "POST", "path": "/v1/orders", "is_cancel": false },
-          { "method": "POST", "path": "/v2/orders", "is_cancel": false },
-          { "method": "DELETE", "path": "/v1/orders/{id}", "is_cancel": true },
-          { "method": "DELETE", "path": "/v2/orders/{id}", "is_cancel": true },
-          { "method": "POST", "path": "/v1/order/{id}/cancel", "is_cancel": true }
+          {
+            "method": "POST",
+            "path": "/v1/orders",
+            "is_cancel": false
+          },
+          {
+            "method": "POST",
+            "path": "/v2/orders",
+            "is_cancel": false
+          },
+          {
+            "method": "DELETE",
+            "path": "/v1/orders/{id}",
+            "is_cancel": true
+          },
+          {
+            "method": "DELETE",
+            "path": "/v2/orders/{id}",
+            "is_cancel": true
+          },
+          {
+            "method": "POST",
+            "path": "/v1/order/{id}/cancel",
+            "is_cancel": true
+          }
         ]
       }
     },
@@ -274,7 +313,8 @@
           "rest/activities": "/v1/portfolio/activities",
           "rest/positions": "/v1/portfolio/positions"
         },
-        "position_inventory_stream": "rest/positions"
+        "position_inventory_stream": "rest/positions",
+        "position_inventory_path": "/v1/portfolio/positions"
       }
     },
     {
@@ -315,7 +355,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -326,7 +368,9 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "single" },
+            "pagination": {
+              "kind": "single"
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -337,7 +381,15 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "nextCursor", "limit": 100, "eof_field": "eof", "full_walk_once": false, "stamp_genesis": true },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "nextCursor",
+              "limit": 100,
+              "eof_field": "eof",
+              "full_walk_once": false,
+              "stamp_genesis": true
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -348,12 +400,22 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "live_discovery",
-            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": false },
+            "pagination": {
+              "kind": "offset",
+              "limit": 100,
+              "array_field": "events",
+              "full_walk_once": false
+            },
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+            "extract_symbols": {
+              "kind": "nested_event_markets",
+              "events_field": "events",
+              "markets_field": "markets",
+              "symbol_field": "slug"
+            }
           },
           {
             "channel": "rest/activities",
@@ -362,7 +424,15 @@
             "require_auth": true,
             "auth_only": true,
             "priority": "history_backfill",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "nextCursor", "limit": 100, "eof_field": "eof", "full_walk_once": true, "stamp_genesis": true },
+            "pagination": {
+              "kind": "cursor",
+              "cursor_param": "cursor",
+              "cursor_field": "nextCursor",
+              "limit": 100,
+              "eof_field": "eof",
+              "full_walk_once": true,
+              "stamp_genesis": true
+            },
             "every_n_cycles": 1,
             "phase_offset": 0
           },
@@ -373,7 +443,11 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "page_token", "token_param": "page_token", "token_field": "nextPageToken" },
+            "pagination": {
+              "kind": "page_token",
+              "token_param": "page_token",
+              "token_field": "nextPageToken"
+            },
             "every_n_cycles": 10,
             "phase_offset": 0,
             "dedup_unchanged": true
@@ -385,7 +459,12 @@
             "require_auth": false,
             "auth_only": false,
             "priority": "history_backfill",
-            "pagination": { "kind": "offset", "limit": 100, "array_field": "events", "full_walk_once": true },
+            "pagination": {
+              "kind": "offset",
+              "limit": 100,
+              "array_field": "events",
+              "full_walk_once": true
+            },
             "every_n_cycles": 20,
             "phase_offset": 1,
             "extract_governing_urls": true,
@@ -395,7 +474,9 @@
         "ws_streams": [
           {
             "channel": "ws/markets",
-            "default_hosts": ["api.polymarket.us"],
+            "default_hosts": [
+              "api.polymarket.us"
+            ],
             "server_override_key": null,
             "path": "/v1/ws/markets",
             "auth_mode": "optional_header",
@@ -407,7 +488,10 @@
               "kind": "nested_subscribe_object",
               "type_field": "subscriptionType",
               "symbol_field": "marketSlugs",
-              "symbol_channels": ["SUBSCRIPTION_TYPE_MARKET_DATA", "SUBSCRIPTION_TYPE_TRADE"],
+              "symbol_channels": [
+                "SUBSCRIPTION_TYPE_MARKET_DATA",
+                "SUBSCRIPTION_TYPE_TRADE"
+              ],
               "empty_symbol_channels": []
             },
             "global_channels": [],
@@ -417,7 +501,9 @@
           },
           {
             "channel": "ws/private",
-            "default_hosts": ["api.polymarket.us"],
+            "default_hosts": [
+              "api.polymarket.us"
+            ],
             "server_override_key": null,
             "path": "/v1/ws/private",
             "auth_mode": "required_header",
@@ -428,7 +514,10 @@
               "type_field": "subscriptionType",
               "symbol_field": "marketSlugs",
               "symbol_channels": [],
-              "empty_symbol_channels": ["SUBSCRIPTION_TYPE_ORDER", "SUBSCRIPTION_TYPE_POSITION"]
+              "empty_symbol_channels": [
+                "SUBSCRIPTION_TYPE_ORDER",
+                "SUBSCRIPTION_TYPE_POSITION"
+              ]
             },
             "global_channels": [],
             "authed_channels": [
@@ -454,7 +543,7 @@
           "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
           "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
           "from": "There is one order book per market, expressed in instrument (YES) terms.",
-          "through": "Commission is additional—\\$0.08 in this example."
+          "through": "Commission is additional\u2014\\$0.08 in this example."
         }
       ],
       "scope": {
@@ -523,7 +612,7 @@
           "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
           "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
           "from": "There is one order book per market, expressed in instrument (YES) terms.",
-          "through": "Commission is additional—\\$0.08 in this example."
+          "through": "Commission is additional\u2014\\$0.08 in this example."
         }
       ],
       "scope": {
@@ -589,6 +678,795 @@
               }
             }
           ]
+        }
+      }
+    },
+    {
+      "id": "pmus.settlement_cash",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Position Resolution Object",
+          "through": "Resolution timestamp"
+        },
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "A final native position resolution applies the recorded contract settlement price to the signed YES quantity. The independently observed account cash attestation checks the sum of these derived settlement entries; a resolution record is not misrepresented as a separately reported cash amount.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_cash",
+        "inputs": [
+          "quantity",
+          "settlement_price"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "settlement_price"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.cash_transfer",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Account Balance Change Object",
+          "through": "Last update timestamp"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "An authenticated transfer occurrence records the completed amount, actual advance against a pending transfer, or a rejected transfer with no cash movement. A rebate or incentive cash receipt is an actual issuer credit, distinct from a prospective fee entitlement. Its signed movement is checked against the independent keeper balance.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "cash_transfer",
+        "inputs": [
+          "transaction_amount",
+          "cash_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "transaction_amount"
+            },
+            {
+              "input": "cash_direction"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.position_value",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Position Resolution Object",
+          "through": "Resolution timestamp"
+        },
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Position Fields",
+          "through": "Beginning of day position in contracts"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native netPositionDecimal is a signed YES-book holding, and beforePosition is the remaining holding immediately before a position-resolution transition. Its signed quantity times the YES settlement price is that transition\u2019s cash component. Instantiate only from the retained current-position coordinate after all intervening quantity changes; a historical pre-resolution quantity cannot be valued again after discharge. The law neither converts every negative quantity to prepaid NO nor supplies collateral-release cash or a payment time.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "position_value",
+        "inputs": [
+          "position_quantity",
+          "settlement_price"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "position_quantity"
+            },
+            {
+              "input": "settlement_price"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.order_principal.buy_long",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "## Order Intent",
+          "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_BUY_LONG"
+            ]
+          }
+        ]
+      },
+      "why": "The actual native order intent fixes the cash direction and YES/NO contract. This is the published execution-principal law specialized to that intent, with continuous executed quantity and the native YES execution price; fees and collateral movements remain distinct.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_principal",
+        "inputs": [
+          "quantity",
+          "yes_price"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "quantity"
+              },
+              {
+                "input": "yes_price"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "pmus.order_principal.sell_long",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "## Order Intent",
+          "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_SELL_LONG"
+            ]
+          }
+        ]
+      },
+      "why": "The actual native order intent fixes the cash direction and YES/NO contract. This is the published execution-principal law specialized to that intent, with continuous executed quantity and the native YES execution price; fees and collateral movements remain distinct.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_principal",
+        "inputs": [
+          "quantity",
+          "yes_price"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "yes_price"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.order_principal.buy_short",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "## Order Intent",
+          "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_BUY_SHORT"
+            ]
+          }
+        ]
+      },
+      "why": "The actual native order intent fixes the cash direction and YES/NO contract. This is the published execution-principal law specialized to that intent, with continuous executed quantity and the native YES execution price; fees and collateral movements remain distinct.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_principal",
+        "inputs": [
+          "quantity",
+          "yes_price"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "quantity"
+              },
+              {
+                "add": [
+                  {
+                    "const": "1"
+                  },
+                  {
+                    "neg": {
+                      "input": "yes_price"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "pmus.order_principal.sell_short",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "## Order Intent",
+          "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_SELL_SHORT"
+            ]
+          }
+        ]
+      },
+      "why": "The actual native order intent fixes the cash direction and YES/NO contract. This is the published execution-principal law specialized to that intent, with continuous executed quantity and the native YES execution price; fees and collateral movements remain distinct.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_principal",
+        "inputs": [
+          "quantity",
+          "yes_price"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "add": [
+                {
+                  "const": "1"
+                },
+                {
+                  "neg": {
+                    "input": "yes_price"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.order_position.increase",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "## Order Intent",
+          "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_BUY_LONG",
+              "ORDER_INTENT_SELL_SHORT"
+            ]
+          }
+        ]
+      },
+      "why": "The retained native intent determines the change in the single YES-terms position. The same executed-quantity coordinate feeds this quantity transition and the source principal expression.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "input": "quantity"
+        }
+      }
+    },
+    {
+      "id": "pmus.order_position.decrease",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "## Order Intent",
+          "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_SELL_LONG",
+              "ORDER_INTENT_BUY_SHORT"
+            ]
+          }
+        ]
+      },
+      "why": "The retained native intent determines the change in the single YES-terms position. The same executed-quantity coordinate feeds this quantity transition and the source principal expression.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "neg": {
+            "input": "quantity"
+          }
+        }
+      }
+    },
+    {
+      "id": "pmus.terminated_position_quantity",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Position Resolution Object",
+          "through": "Resolution timestamp"
+        },
+        {
+          "doc_key": "pmus_stream_mktdata",
+          "sha256": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+          "file": "sources/e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09.md",
+          "from": "| `INSTRUMENT_STATE_TERMINATED` | 5 |",
+          "through": "Historical data will still remain in Polymarket US ledgers. |"
+        }
+      ],
+      "why": "At final termination the published state transition closes positions and cancels orders. This is the native position coordinate after that final closure, not the payout amount, not a daily futures mark, and not a payment timestamp. The independently sourced settlement cash occurrence remains required.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_instrument_state",
+            "in": [
+              "INSTRUMENT_STATE_TERMINATED"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "closed_position_quantity",
+        "inputs": [],
+        "expression": {
+          "const": "0"
+        }
+      }
+    },
+    {
+      "id": "pmus.position_basis",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The native Order Intent table distinguishes buying and selling NO contracts from YES contracts. NO units change the complementary prepaid claim basis by acquired less disposed quantity, independently of the signed YES position. The basis is reconstructed over complete original execution history and is never reset merely because a native position resolution closes the signed position. Any nonzero basis at resolution requires its own source-defined discharge law.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "position_basis",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "cash_direction"
+              },
+              {
+                "mul": [
+                  {
+                    "input": "no_contract"
+                  },
+                  {
+                    "input": "quantity"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "pmus.position_market_value",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        },
+        {
+          "doc_key": "pmus_collateral_and_margin",
+          "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+          "file": "sources/a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md",
+          "from": "## Portfolio Value Calculation",
+          "through": "Portfolio Value: \\$4.70 + \\$0.30 = \\$5.00"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "The marked non-cash claim component is the signed YES holding at the YES mark plus full payout times the independently reconstructed complementary NO basis. This expression is added to fiat cash, not buying power. A naked YES short has no prepaid NO basis; a bought NO retains its prepaid complementary claim. Margin maintenance and any collateral receipt remain separate sourced constraints. The mark is a source/world-state coordinate, never an assumed zero or an execution-cost proxy.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "position_market_value",
+        "inputs": [
+          "position_quantity",
+          "mark_price",
+          "prepaid_no_basis",
+          "full_payout"
+        ],
+        "expression": {
+          "add": [
+            {
+              "mul": [
+                {
+                  "input": "position_quantity"
+                },
+                {
+                  "input": "mark_price"
+                }
+              ]
+            },
+            {
+              "mul": [
+                {
+                  "input": "prepaid_no_basis"
+                },
+                {
+                  "input": "full_payout"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.order_position_basis.yes",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_BUY_LONG",
+              "ORDER_INTENT_SELL_LONG"
+            ]
+          }
+        ]
+      },
+      "why": "The source native order intent specializes the same execution basis law. This quantity is updated in the same fill as the signed YES position and cash principal; it is not a collateral receipt or payment.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position_basis",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "const": "0"
+        }
+      }
+    },
+    {
+      "id": "pmus.order_position_basis.buy_no",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_BUY_SHORT"
+            ]
+          }
+        ]
+      },
+      "why": "The source native order intent specializes the same execution basis law. This quantity is updated in the same fill as the signed YES position and cash principal; it is not a collateral receipt or payment.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position_basis",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "input": "quantity"
+        }
+      }
+    },
+    {
+      "id": "pmus.order_position_basis.sell_no",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "There is one order book per market, expressed in instrument (YES) terms.",
+          "through": "Commission is additional\u2014\\$0.08 in this example."
+        },
+        {
+          "doc_key": "pmus_ws_private",
+          "sha256": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
+          "from": "wss://api.polymarket.us/v1/ws/private",
+          "through": "SUBSCRIPTION_TYPE_RFQ"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "native_intent",
+            "in": [
+              "ORDER_INTENT_SELL_SHORT"
+            ]
+          }
+        ]
+      },
+      "why": "The source native order intent specializes the same execution basis law. This quantity is updated in the same fill as the signed YES position and cash principal; it is not a collateral receipt or payment.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "order_position_basis",
+        "inputs": [
+          "quantity"
+        ],
+        "expression": {
+          "neg": {
+            "input": "quantity"
+          }
+        }
+      }
+    },
+    {
+      "id": "pmus.execution_fee_assessment",
+      "effective_from": "2026-09-30T00:00:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_rulebook_2026_09_30_pdf",
+          "sha256": "1635f93f6ee65f0daea036f816ec52ff2d85381692e4415c81efa3695c3d43bc",
+          "file": "sources/1635f93f6ee65f0daea036f816ec52ff2d85381692e4415c81efa3695c3d43bc.pdf",
+          "from": "A printable record of all of the terms of each trade",
+          "through": "serve as a confirmation of each such trade."
+        },
+        {
+          "doc_key": "pmus_rulebook_2026_09_30_pdf",
+          "sha256": "1635f93f6ee65f0daea036f816ec52ff2d85381692e4415c81efa3695c3d43bc",
+          "file": "sources/1635f93f6ee65f0daea036f816ec52ff2d85381692e4415c81efa3695c3d43bc.pdf",
+          "from": "The Company shall have the sole authority to establish the amounts of any fees",
+          "through": "any other charges agreed upon between the Participant and the Company;"
+        },
+        {
+          "doc_key": "pmus_orders_data_model",
+          "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+          "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
+          "from": "| `commission_notional_collected` | execution | Fee collected for this fill",
+          "through": "Negative values are rebates credited to the account."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Rule5.6 gives the original executed trade confirmation legal authority over a previous agreement; Rule3.8 authorizes assessed fees and account debits. The native execution report separately identifies the commission actually collected for that execution, including negative rebate assessments. Its original execution/order/listing/time and source must match the keeper fee member, whose requested amount is checked independently. This proves historical issuer-assessed cash. A disagreement with a published pricing or allocation formula remains a distinct schedule discrepancy and never creates a prospective per-price recurrence.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_fee_assessment",
+        "inputs": [
+          "assessed_fee"
+        ],
+        "expression": {
+          "neg": {
+            "input": "assessed_fee"
+          }
         }
       }
     }
