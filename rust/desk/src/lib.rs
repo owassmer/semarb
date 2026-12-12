@@ -500,7 +500,12 @@ fn is_skippable_public_catalog_frame(origin: &str, channel: &str, payload: &[u8]
     if origin == "kalshi-margin" && channel == "ws/margin" {
         return is_public_kalshi_margin_ws_payload(payload);
     }
-    if origin == "coinbase" && matches!(channel, "ws/l2" | "ws/ticker" | "ws/market_trades") {
+    if origin == "coinbase"
+        && matches!(
+            channel,
+            "ws/advanced" | "ws/l2" | "ws/ticker" | "ws/market_trades"
+        )
+    {
         return !has_bytes(payload, b"\"channel\":\"user\"");
     }
     matches!(
@@ -525,6 +530,13 @@ fn is_skippable_public_catalog_frame(origin: &str, channel: &str, payload: &[u8]
                 | "rest/live_data_batch"
                 | "rest/live_data_game_stats"
                 | "rest/margin_trades"
+        ) | (
+            "kalshi-margin",
+            "rest/margin_markets"
+                | "rest/margin_risk_parameters"
+                | "rest/margin_corporate_actions"
+                | "rest/margin_exchange_status"
+                | "rest/margin_funding_historical"
         ) | (
             "polymarket-us",
             "ws/markets"
@@ -617,8 +629,9 @@ fn is_public_kalshi_ws_payload(payload: &[u8]) -> bool {
     .any(|pat| has_bytes(payload, pat))
 }
 
-/// Positive content check for `kalshi-margin` `ws/margin` frames: strictly public SBE v1 templates
-/// (`1` snapshot, `2` delta, `4` trade, `5` ticker).
+/// Positive content check for `kalshi-margin` `ws/margin` frames: strictly public Kalshi Margin
+/// SBE v1 templates (`schemaId = 2`, `version = 1`; `1` snapshot, `2` delta, `4` trade, `5`
+/// ticker — strictly refusing `3` owner delta, `6` fill, `7` user order, `9` order group updates).
 fn is_public_kalshi_margin_ws_payload(payload: &[u8]) -> bool {
     if payload.len() < 8 || payload[0] == b'{' {
         return false;
@@ -626,7 +639,7 @@ fn is_public_kalshi_margin_ws_payload(payload: &[u8]) -> bool {
     let template_id = u16::from_le_bytes([payload[2], payload[3]]);
     let schema_id = u16::from_le_bytes([payload[4], payload[5]]);
     let version = u16::from_le_bytes([payload[6], payload[7]]);
-    schema_id == 1 && version == 1 && matches!(template_id, 1 | 2 | 4 | 5)
+    schema_id == 2 && version == 1 && matches!(template_id, 1 | 2 | 4 | 5)
 }
 
 fn is_venue_term_or_doc_frame(record: &Record) -> bool {
@@ -678,17 +691,22 @@ pub fn is_strictly_public_frame(record: &Record) -> bool {
 /// any socket key ID from `Record::Frame.account` (`""`) and writing exact original-sequence
 /// lineage into `dst_dir/source_seq_map.jsonl`.
 ///
-/// When `last_segments` is `Some(n)`, reads venue terms from `ledger_00000000.zst` plus the newest
-/// `n` closed `ledger_*.zst` and `seg_*.zst` files (never touching open live tails when `> 1`
-/// segment exists) so live 35+ GB host tapes export in seconds with zero private exposure.
+/// When `from_last_began` is `true`, locates the latest `Record::Began` across `ledger_*.zst`
+/// (scanning newest-first) and streams strictly every public frame with `orig_seq > began_seq`
+/// from that real session startup (capturing startup `venue/terms`, full REST catalog bootstrap,
+/// and every WebSocket stream's initial `OrderbookSnapshot` through the newest closed rolling
+/// segment — zero pre-restart stale frames).
+/// When `last_segments` is `Some(n)` (and `!from_last_began`), reads venue terms from
+/// `ledger_00000000.zst` plus the newest `n` closed `ledger_*.zst` and `seg_*.zst` files.
 /// When `min_wall_ns` is `Some(cut_ns)`, every non-term frame exported strictly satisfies
-/// `env.stamp.wall_ns > cut_ns` (preserving `venue/terms` and `governing-document` seed frames).
+/// `env.stamp.wall_ns > cut_ns` (preserving `venue/terms` and `governing-document` frames).
 pub fn export_public_tape(
     src_dir: &Path,
     dst_dir: &Path,
     last_segments: Option<usize>,
     max_records: Option<u64>,
     min_wall_ns: Option<u64>,
+    from_last_began: bool,
 ) -> Result<PublicExportSummary, String> {
     use std::io::Write;
     use tape::retention::StorageClass;
@@ -706,46 +724,102 @@ pub fn export_public_tape(
     let mut seed_terms_path: Option<PathBuf> = None;
     let mut perm_paths: Vec<PathBuf> = Vec::new();
     let mut roll_paths: Vec<PathBuf> = Vec::new();
-    match last_segments {
-        Some(n) => {
-            let closed_ledgers = if ledgers.len() > 1 {
-                &ledgers[..ledgers.len() - 1]
-            } else {
-                &ledgers[..]
-            };
-            let l_start = if closed_ledgers.len() > n {
-                closed_ledgers.len() - n
-            } else {
-                0
-            };
-            if let Some((_, first_ledger)) = ledgers.first() {
-                if closed_ledgers[l_start..].iter().all(|(_, p)| p != first_ledger) {
-                    seed_terms_path = Some(first_ledger.clone());
+    let mut min_orig_seq_exclusive: Option<u64> = None;
+
+    if from_last_began {
+        let mut found_began: Option<(usize, u64)> = None;
+        for (idx, (_, path)) in ledgers.iter().enumerate().rev() {
+            let mut sr = SegmentReader::open(path)
+                .map_err(|e| format!("scan ledger {}: {e}", path.display()))?;
+            let mut last_in_file: Option<u64> = None;
+            while let Some(env) = sr
+                .next_envelope()
+                .map_err(|e| format!("read ledger {}: {e}", path.display()))?
+            {
+                if matches!(env.record, Record::Began { .. }) {
+                    last_in_file = Some(env.seq.0);
                 }
             }
-            for (_, p) in &closed_ledgers[l_start..] {
-                perm_paths.push(p.clone());
-            }
-            let closed_rollings = if rollings.len() > 1 {
-                &rollings[..rollings.len() - 1]
-            } else {
-                &rollings[..]
-            };
-            let r_start = if closed_rollings.len() > n {
-                closed_rollings.len() - n
-            } else {
-                0
-            };
-            for (_, p) in &closed_rollings[r_start..] {
-                roll_paths.push(p.clone());
+            if let Some(bseq) = last_in_file {
+                found_began = Some((idx, bseq));
+                break;
             }
         }
-        None => {
-            for (_, p) in &ledgers {
-                perm_paths.push(p.clone());
+        let (began_idx, began_seq) = found_began
+            .ok_or_else(|| "export-public --from-last-began: no Record::Began found".to_owned())?;
+        min_orig_seq_exclusive = Some(began_seq);
+        for (_, p) in &ledgers[began_idx..] {
+            perm_paths.push(p.clone());
+        }
+        let closed_rollings = if rollings.len() > 1 {
+            &rollings[..rollings.len() - 1]
+        } else {
+            &rollings[..]
+        };
+        let mut first_roll_idx = closed_rollings.len();
+        for (idx, (_, path)) in closed_rollings.iter().enumerate().rev() {
+            let mut sr = SegmentReader::open(path)
+                .map_err(|e| format!("peek rolling {}: {e}", path.display()))?;
+            if let Some(first_env) = sr
+                .next_envelope()
+                .map_err(|e| format!("read rolling {}: {e}", path.display()))?
+            {
+                first_roll_idx = idx;
+                if first_env.seq.0 <= began_seq {
+                    break;
+                }
             }
-            for (_, p) in &rollings {
-                roll_paths.push(p.clone());
+        }
+        for (_, p) in &closed_rollings[first_roll_idx..] {
+            roll_paths.push(p.clone());
+        }
+        if let Some(n) = last_segments {
+            if roll_paths.len() > n {
+                roll_paths.truncate(n);
+            }
+        }
+    } else {
+        match last_segments {
+            Some(n) => {
+                let closed_ledgers = if ledgers.len() > 1 {
+                    &ledgers[..ledgers.len() - 1]
+                } else {
+                    &ledgers[..]
+                };
+                let l_start = if closed_ledgers.len() > n {
+                    closed_ledgers.len() - n
+                } else {
+                    0
+                };
+                if let Some((_, first_ledger)) = ledgers.first() {
+                    if closed_ledgers[l_start..].iter().all(|(_, p)| p != first_ledger) {
+                        seed_terms_path = Some(first_ledger.clone());
+                    }
+                }
+                for (_, p) in &closed_ledgers[l_start..] {
+                    perm_paths.push(p.clone());
+                }
+                let closed_rollings = if rollings.len() > 1 {
+                    &rollings[..rollings.len() - 1]
+                } else {
+                    &rollings[..]
+                };
+                let r_start = if closed_rollings.len() > n {
+                    closed_rollings.len() - n
+                } else {
+                    0
+                };
+                for (_, p) in &closed_rollings[r_start..] {
+                    roll_paths.push(p.clone());
+                }
+            }
+            None => {
+                for (_, p) in &ledgers {
+                    perm_paths.push(p.clone());
+                }
+                for (_, p) in &rollings {
+                    roll_paths.push(p.clone());
+                }
             }
         }
     }
@@ -756,6 +830,7 @@ pub fn export_public_tape(
         class: StorageClass,
         terms_only: bool,
         min_wall_ns: Option<u64>,
+        min_orig_seq: Option<u64>,
         skipped: u64,
     }
 
@@ -765,6 +840,7 @@ pub fn export_public_tape(
             class: StorageClass,
             terms_only: bool,
             min_wall_ns: Option<u64>,
+            min_orig_seq: Option<u64>,
         ) -> Self {
             Self {
                 paths: paths.into_iter(),
@@ -772,6 +848,7 @@ pub fn export_public_tape(
                 class,
                 terms_only,
                 min_wall_ns,
+                min_orig_seq,
                 skipped: 0,
             }
         }
@@ -795,6 +872,11 @@ pub fn export_public_tape(
                         self.current = None;
                     }
                     Some(mut env) => {
+                        if let Some(min_seq) = self.min_orig_seq {
+                            if env.seq.0 <= min_seq {
+                                continue;
+                            }
+                        }
                         if !is_strictly_public_frame(&env.record) {
                             if !self.terms_only {
                                 self.skipped += 1;
@@ -903,7 +985,8 @@ pub fn export_public_tape(
     // 1. Stream seed venue terms from `ledger_00000000.zst` when `last_segments` excludes it.
     let mut hit_limit = false;
     if let Some(seed_path) = seed_terms_path {
-        let mut seed_rd = ChainReader::new(vec![seed_path], StorageClass::Permanent, true, None);
+        let mut seed_rd =
+            ChainReader::new(vec![seed_path], StorageClass::Permanent, true, None, None);
         while let Some((env, class)) = seed_rd.next_public()? {
             if !emit(env, class, &mut batch)? {
                 hit_limit = true;
@@ -913,14 +996,28 @@ pub fn export_public_tape(
     }
 
     // 2. O(1)-RAM streaming 2-way merge across permanent `ledger_*` and rolling `seg_*` chains.
-    let mut perm_rd = ChainReader::new(perm_paths, StorageClass::Permanent, false, min_wall_ns);
-    let mut roll_rd = ChainReader::new(roll_paths, StorageClass::Rolling, false, min_wall_ns);
+    let bound_to_closed_rollings = from_last_began && !roll_paths.is_empty();
+    let mut perm_rd = ChainReader::new(
+        perm_paths,
+        StorageClass::Permanent,
+        false,
+        min_wall_ns,
+        min_orig_seq_exclusive,
+    );
+    let mut roll_rd = ChainReader::new(
+        roll_paths,
+        StorageClass::Rolling,
+        false,
+        min_wall_ns,
+        min_orig_seq_exclusive,
+    );
     if !hit_limit {
         let mut perm_head = perm_rd.next_public()?;
         let mut roll_head = roll_rd.next_public()?;
         loop {
             let take_perm = match (&perm_head, &roll_head) {
                 (Some((pe, _)), Some((re, _))) => pe.seq.0 <= re.seq.0,
+                (Some(_), None) if bound_to_closed_rollings => break,
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (None, None) => break,
@@ -1224,7 +1321,7 @@ mod keeper_projection_tests {
         writer.flush().expect("flush");
         drop(writer);
 
-        let sum = export_public_tape(&src, &dst, None, None, Some(1_500_000_000))
+        let sum = export_public_tape(&src, &dst, None, None, Some(1_500_000_000), false)
             .expect("export public");
         assert_eq!(sum.exported_records, 2, "only venue/terms + post-cutoff public trade");
         assert_eq!(sum.skipped_records, 21, "old trade + 13 priv SBE + quote_created + 6 priv/custody");
@@ -1280,9 +1377,136 @@ mod keeper_projection_tests {
             account: String::new(),
             direction: Direction::In,
             kind: 2,
-            payload: vec![68, 0, 4, 0, 2, 0, 1, 0], // schemaId=2 (unknown)
+            payload: vec![68, 0, 4, 0, 2, 0, 1, 0], // schemaId=2 (unknown for predictions)
         };
         assert!(!is_strictly_public_frame(&bad_schema));
+
+        // Exhaustive Kalshi Margin SBE v1 (`schemaId = 2`, `version = 1`) template check:
+        // admits ONLY 1/2/4/5, strictly refuses 3 OwnerOrderbookDelta, 6 Fill, 7 UserOrder,
+        // 9 OrderGroupUpdates, and schemaId != 2.
+        for tid in 0u16..=12 {
+            let [lo, hi] = tid.to_le_bytes();
+            let rec = Record::Frame {
+                stream_id: 10,
+                origin: "kalshi-margin".to_owned(),
+                channel: "ws/margin".to_owned(),
+                account: "kalshi-margin-socket-key-id".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: vec![74, 0, lo, hi, 2, 0, 1, 0],
+            };
+            let expected = matches!(tid, 1 | 2 | 4 | 5);
+            assert_eq!(
+                is_strictly_public_frame(&rec),
+                expected,
+                "Kalshi Margin SBE v1 templateId={tid} public classification mismatch"
+            );
+        }
+        let bad_margin_schema = Record::Frame {
+            stream_id: 10,
+            origin: "kalshi-margin".to_owned(),
+            channel: "ws/margin".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 2,
+            payload: vec![74, 0, 4, 0, 1, 0, 1, 0], // schemaId=1 (wrong for margin)
+        };
+        assert!(!is_strictly_public_frame(&bad_margin_schema));
+
+        // Coinbase `ws/advanced`: admits public market-data channels, refuses `"channel":"user"`
+        // and refuses `ws/user`.
+        let cb_pub = Record::Frame {
+            stream_id: 11,
+            origin: "coinbase".to_owned(),
+            channel: "ws/advanced".to_owned(),
+            account: "cb-key".to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"channel":"l2_data","events":[]}"#.to_vec(),
+        };
+        assert!(is_strictly_public_frame(&cb_pub));
+        let cb_priv_payload = Record::Frame {
+            stream_id: 11,
+            origin: "coinbase".to_owned(),
+            channel: "ws/advanced".to_owned(),
+            account: "cb-key".to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"channel":"user","events":[]}"#.to_vec(),
+        };
+        assert!(!is_strictly_public_frame(&cb_priv_payload));
+        let cb_priv_ch = Record::Frame {
+            stream_id: 12,
+            origin: "coinbase".to_owned(),
+            channel: "ws/user".to_owned(),
+            account: "cb-key".to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"channel":"heartbeats","events":[]}"#.to_vec(),
+        };
+        assert!(!is_strictly_public_frame(&cb_priv_ch));
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn export_public_from_last_began_keeps_only_post_restart_session() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let src = std::env::temp_dir().join(format!("semarb-began-pub-src-{nanos}"));
+        let dst = std::env::temp_dir().join(format!("semarb-began-pub-dst-{nanos}"));
+        let writer = TapeWriter::open(&src, TapeConfig::unbounded()).expect("create src");
+        writer
+            .append(Record::Began {
+                run_id: 1,
+                monotonic_clock: "old".to_owned(),
+                binary_sha256: [0u8; 32],
+            })
+            .expect("began1");
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "old-key".to_owned(),
+                direction: Direction::In,
+                kind: 1,
+                payload: br#"{"type":"trade","sid":1,"seq":1,"msg":{"market_ticker":"KXOLD","yes_price_dollars":"0.40","count_fp":"1.00","taker_side":"yes","trade_id":"t0","ts":1797000000},"sending_ts_ms":1797000000000}"#.to_vec(),
+            })
+            .expect("old trade");
+        writer
+            .append(Record::Stopped {
+                reason: "restart".to_owned(),
+            })
+            .expect("stopped1");
+        let began2 = writer
+            .append(Record::Began {
+                run_id: 2,
+                monotonic_clock: "new".to_owned(),
+                binary_sha256: [1u8; 32],
+            })
+            .expect("began2");
+        let new_trade = writer
+            .append(Record::Frame {
+                stream_id: 2,
+                origin: "coinbase".to_owned(),
+                channel: "ws/advanced".to_owned(),
+                account: "cb-key".to_owned(),
+                direction: Direction::In,
+                kind: 1,
+                payload: br#"{"channel":"heartbeats","events":[]}"#.to_vec(),
+            })
+            .expect("new cb");
+        writer.flush().expect("flush");
+        drop(writer);
+
+        let sum = export_public_tape(&src, &dst, None, None, None, true).expect("export");
+        assert_eq!(sum.exported_records, 1);
+        assert_eq!(sum.first_orig_seq, Some(new_trade.seq.0));
+        assert!(new_trade.seq.0 > began2.seq.0);
 
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);

@@ -33,7 +33,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -129,6 +129,7 @@ fn run() -> Result<(), String> {
     let mut shadow_output: Option<String> = None;
     let mut persist_economic = false;
     let mut keeper_only = false;
+    let mut from_last_began = false;
     let mut out_dir: Option<PathBuf> = None;
     let mut archive: Option<String> = None;
     let mut blob_dir: Option<PathBuf> = None;
@@ -136,6 +137,7 @@ fn run() -> Result<(), String> {
         match flag.as_str() {
             "--persist-economic" => persist_economic = true,
             "--keeper-only" => keeper_only = true,
+            "--from-last-began" => from_last_began = true,
             "--out" => {
                 let raw = args
                     .next()
@@ -236,8 +238,14 @@ fn run() -> Result<(), String> {
 
     if cmd == "export-public" {
         let dst = out_dir.ok_or_else(|| "export-public requires --out PATH".to_owned())?;
-        let sum =
-            desk::export_public_tape(tape_dir, &dst, segments_arg, max_records, min_wall_ns)?;
+        let sum = desk::export_public_tape(
+            tape_dir,
+            &dst,
+            segments_arg,
+            max_records,
+            min_wall_ns,
+            from_last_began,
+        )?;
         println!(
             "source_tape_id={} exported_records={} skipped_records={} first_orig_seq={} last_orig_seq={} out={}",
             sum.source_tape_id,
