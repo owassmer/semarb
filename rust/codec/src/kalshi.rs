@@ -3859,11 +3859,32 @@ fn decode_live_data_game_stats(
     if pbp.is_null() {
         return Ok(Vec::new());
     }
-    let Some(periods) = pbp.get("periods").and_then(Value::as_array) else {
+    let Some(pbp_obj) = pbp.as_object() else {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
-            "game_stats pbp missing periods array",
+            "game_stats pbp must be a JSON object",
+        ));
+    };
+    let Some(periods_val) = pbp_obj.get("periods") else {
+        // Observed in 2,176 real Kalshi replies: `{"pbp":{}}` when no periods exist yet.
+        if pbp_obj.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "game_stats non-empty pbp missing periods array",
+        ));
+    };
+    if periods_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(periods) = periods_val.as_array() else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "game_stats pbp periods must be an array",
         ));
     };
     let mut milestone_prefix = "unscoped";
@@ -3912,16 +3933,30 @@ fn decode_live_data_game_stats(
         let Some(pobj) = period.as_object() else {
             continue;
         };
-        let period_tag = match pobj.get("period_number").and_then(Value::as_u64) {
-            Some(n) => format!("p{n}"),
-            None => match pobj
-                .get("period_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                Some(name) => name.to_owned(),
-                None => format!("p{p_idx}"),
-            },
+        // Disambiguate periods carrying identical `period_number` (e.g., baseball top vs bottom
+        // of the 10th inning) by combining period_type, period_name, period_number, and index.
+        let mut p_parts: Vec<String> = Vec::new();
+        if let Some(pt) = pobj
+            .get("period_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            p_parts.push(pt.to_owned());
+        }
+        if let Some(pn) = pobj
+            .get("period_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            p_parts.push(pn.to_owned());
+        }
+        if let Some(n) = pobj.get("period_number").and_then(Value::as_u64) {
+            p_parts.push(format!("p{n}"));
+        }
+        let period_tag = if p_parts.is_empty() {
+            format!("p{p_idx}")
+        } else {
+            format!("{}#{}", p_parts.join("/"), p_idx)
         };
         let Some(ev_list) = pobj.get("events").and_then(Value::as_array) else {
             continue;
@@ -3937,19 +3972,44 @@ fn decode_live_data_game_stats(
                 .filter(|s| !s.is_empty())
             {
                 Some(id) => id.to_owned(),
-                None => format!("e{e_idx}"),
+                None => match eobj.get("sequence").and_then(Value::as_u64) {
+                    Some(seq) => format!("seq{seq}"),
+                    None => format!("ord{e_idx}"),
+                },
             };
-            let mut ev_label = "event";
+            let mut ev_label = "event".to_owned();
             if let Some(ty) = eobj
-                .get("type")
+                .get("event_type")
+                .or_else(|| eobj.get("type"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                ev_label = ty;
+                ev_label = match eobj
+                    .get("clock")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(clk) => format!("{ty}@{clk}"),
+                    None => ty.to_owned(),
+                };
             }
             let ev_valid = wall_clock_instant(eobj);
             let ev_scope = format!("{milestone_prefix}:{period_tag}:{ev_id}");
-            emit_numeric_fields(&mut events, &ev_scope, ev_label, eobj, ev_valid);
+            let before_ev = events.len();
+            emit_numeric_fields(&mut events, &ev_scope, &ev_label, eobj, ev_valid.clone());
+            // Preserve authoritative non-numeric play-by-play events (e.g., basketball free_throw_in
+            // carrying id + event_type + clock with no raw numeric score fields) rather than dropping.
+            if events.len() == before_ev && eobj.get("plays").is_none() {
+                let qname = format!("{ev_scope}:event");
+                events.push(Event::StreamTick {
+                    party: party.clone(),
+                    quantity: Quantity::of(Scoped::of(b"kalshi game_stats", qname.as_bytes())),
+                    stream_label: ev_label.clone(),
+                    value: Q::one(),
+                    unit: pure_unit(),
+                    valid_at: ev_valid,
+                });
+            }
 
             if let Some(plays) = eobj.get("plays").and_then(Value::as_array) {
                 for (pl_idx, play) in plays.iter().enumerate() {
@@ -3963,20 +4023,45 @@ fn decode_live_data_game_stats(
                         .filter(|s| !s.is_empty())
                     {
                         Some(id) => id.to_owned(),
-                        None => format!("pl{pl_idx}"),
+                        None => match plobj.get("sequence").and_then(Value::as_u64) {
+                            Some(seq) => format!("seq{seq}"),
+                            None => format!("ord{pl_idx}"),
+                        },
                     };
-                    let mut pl_label = "play";
+                    let mut pl_label = "play".to_owned();
                     if let Some(ty) = plobj
                         .get("play_type")
                         .or_else(|| plobj.get("type"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        pl_label = ty;
+                        pl_label = match plobj
+                            .get("clock")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(clk) => format!("{ty}@{clk}"),
+                            None => ty.to_owned(),
+                        };
                     }
                     let pl_valid = wall_clock_instant(plobj);
                     let pl_scope = format!("{ev_scope}:play:{pl_id}");
-                    emit_numeric_fields(&mut events, &pl_scope, pl_label, plobj, pl_valid);
+                    let before_pl = events.len();
+                    emit_numeric_fields(&mut events, &pl_scope, &pl_label, plobj, pl_valid.clone());
+                    if events.len() == before_pl {
+                        let qname = format!("{pl_scope}:event");
+                        events.push(Event::StreamTick {
+                            party: party.clone(),
+                            quantity: Quantity::of(Scoped::of(
+                                b"kalshi game_stats",
+                                qname.as_bytes(),
+                            )),
+                            stream_label: pl_label,
+                            value: Q::one(),
+                            unit: pure_unit(),
+                            valid_at: pl_valid,
+                        });
+                    }
                 }
             }
         }
@@ -4545,9 +4630,12 @@ mod live_data_and_overflow_tests {
 
     #[test]
     fn decode_live_data_game_stats_extracts_pbp_events_and_nested_plays() {
-        let empty = b"{}";
-        assert!(decode("rest/live_data_game_stats", "", 1, empty)
+        assert!(decode("rest/live_data_game_stats", "", 1, b"{}")
             .expect("empty object ok")
+            .is_empty());
+        // Real observed Kalshi shape (`2,176` of `32,766` replies): `{"pbp":{}}`
+        assert!(decode("rest/live_data_game_stats", "", 1, br#"{"pbp":{}}"#)
+            .expect("empty pbp object ok")
             .is_empty());
 
         let live_sample = br#"{"pbp":{"periods":[{"period_name":"OT4","period_number":8,"period_type":"overtime","events":[{"away_points":24,"def_points":0,"end_reason":"Conversion","gain":0,"home_points":22,"off_points":2,"play_count":1,"plays":[{"away_points":24,"clock":"","description":"TWO-POINT CONVERSION ATTEMPT.","down":0,"home_points":22,"play_id":"74358440-19b6-11ed-a27e-031346de53a8","play_type":"conversion","possession":"19775492-f1eb-4bc5-9e15-078ebd689c0f","sequence":1660250723866,"turnover":"","type":"football_play","wall_clock":1660250715,"yfd":0}],"possession":"19775492-f1eb-4bc5-9e15-078ebd689c0f","type":"football_drive"}]}]}}"#;
@@ -4562,7 +4650,8 @@ mod live_data_and_overflow_tests {
             evs.iter().any(|ev| matches!(
                 ev,
                 Event::StreamTick { quantity, value, .. }
-                    if quantity.id().code() == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:p8:e0:away_points"
+                    if quantity.id().code()
+                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:ord0:away_points"
                     && *value == Q::from_u64(24)
             )),
             "must decode period event away_points=24"
@@ -4572,12 +4661,42 @@ mod live_data_and_overflow_tests {
                 ev,
                 Event::StreamTick { quantity, value, valid_at, .. }
                     if quantity.id().code()
-                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:p8:e0:play:74358440-19b6-11ed-a27e-031346de53a8:home_points"
+                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:ord0:play:74358440-19b6-11ed-a27e-031346de53a8:home_points"
                     && *value == Q::from_u64(22)
                     && valid_at.is_some()
             )),
             "must decode nested play home_points=22 with wall_clock valid_at"
         );
+
+        // Baseball top/bottom same period_number MUST NOT collide!
+        let baseball_same_inning = br#"{"pbp":{"periods":[{"period_name":"Bottom 10","period_number":10,"period_type":"bottom","events":[{"away_points":4,"home_points":5}]},{"period_name":"Top 10","period_number":10,"period_type":"top","events":[{"away_points":4,"home_points":3}]}]}}"#;
+        let bb = decode("rest/live_data_game_stats/ab7605ac", "", 1, baseball_same_inning)
+            .expect("baseball decode");
+        let bb_keys: std::collections::BTreeSet<Vec<u8>> = bb
+            .iter()
+            .filter_map(|e| {
+                if let Event::StreamTick { quantity, .. } = e {
+                    Some(quantity.id().code().to_vec())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(bb_keys.len(), 4, "top & bottom 10th must have 4 distinct coordinates");
+
+        // Non-numeric basketball event (`id + event_type + clock`) MUST be preserved!
+        let bball = br#"{"pbp":{"periods":[{"period_name":"Q4","period_number":4,"period_type":"quarter","events":[{"id":"1-79005231","event_type":"free_throw_in","clock":"0:43"}]}]}}"#;
+        let bbevs = decode("rest/live_data_game_stats/8c7e3fb7", "", 1, bball).expect("bball ok");
+        assert!(
+            bbevs.iter().any(|ev| matches!(
+                ev,
+                Event::StreamTick { quantity, stream_label, .. }
+                    if quantity.id().code() == b"8c7e3fb7:quarter/Q4/p4#0:1-79005231:event"
+                    && stream_label == "free_throw_in@0:43"
+            )),
+            "must preserve authoritative non-numeric basketball event"
+        );
+
         assert!(decode("rest/live_data_game_stats", "", 1, b"[]").is_err());
     }
 }

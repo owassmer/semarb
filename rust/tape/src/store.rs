@@ -1841,6 +1841,96 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
         }
     }
 
+    // Detect if an existing `VerifiedPrefix` was straddled by any later sealed segment; if so,
+    // drop the stale summary so every affected segment is re-verified directly from disk below.
+    if let Some(prev_end) = orig_state.verified_prefix_through {
+        let prev_run = SeqRun {
+            start: 0,
+            end_inclusive: prev_end,
+        };
+        let straddled = orig_state
+            .sealed_ledgers
+            .iter()
+            .filter(|(idx, _)| !orig_state.prefix_ledgers.contains_key(idx))
+            .flat_map(|(_, (_, _, runs))| runs.iter())
+            .chain(
+                orig_state
+                    .sealed_markets
+                    .iter()
+                    .filter(|(idx, _)| {
+                        !orig_state.pruned_segments.contains(idx)
+                            && !orig_state.prefix_markets.contains_key(idx)
+                    })
+                    .flat_map(|(_, (_, _, runs))| runs.iter()),
+            )
+            .any(|r| r.start <= prev_run.end_inclusive);
+        if straddled {
+            orig_state.verified_prefix_through = None;
+            orig_state.prefix_ledgers.clear();
+            orig_state.prefix_markets.clear();
+        }
+    }
+
+    // Backfill exact receipts for any closed unsealed segments on disk so 100% of historical
+    // segments participate in the contiguous `VerifiedPrefix` checkpoint.
+    let ledger_segs_on_disk = list_ledger_segments(dir)?;
+    let ledger_last_pos = ledger_segs_on_disk.len().checked_sub(1);
+    for (pos, (idx, seg_path)) in ledger_segs_on_disk.iter().enumerate() {
+        if orig_state.prefix_ledgers.contains_key(idx)
+            || orig_state.sealed_ledgers.contains_key(idx)
+        {
+            continue;
+        }
+        let envs = if Some(pos) == ledger_last_pos {
+            let r = recover_envelopes_tail(seg_path)?;
+            if r.removed_empty {
+                continue;
+            }
+            r.items
+        } else {
+            verify_closed_envelopes(seg_path)?
+        };
+        let mut runs = SeqRuns::new();
+        for env in &envs {
+            runs.insert_seq(env.seq);
+        }
+        if !runs.is_empty() {
+            let (sha, bytes) = hash_file(seg_path)?;
+            orig_state
+                .sealed_ledgers
+                .insert(*idx, (sha, bytes, runs.to_vec()));
+        }
+    }
+    let market_segs_on_disk = list_segments(dir)?;
+    let market_last_pos = market_segs_on_disk.len().checked_sub(1);
+    for (pos, (idx, seg_path)) in market_segs_on_disk.iter().enumerate() {
+        if orig_state.pruned_segments.contains(idx)
+            || orig_state.prefix_markets.contains_key(idx)
+            || orig_state.sealed_markets.contains_key(idx)
+        {
+            continue;
+        }
+        let envs = if Some(pos) == market_last_pos {
+            let r = recover_envelopes_tail(seg_path)?;
+            if r.removed_empty {
+                continue;
+            }
+            r.items
+        } else {
+            verify_closed_envelopes(seg_path)?
+        };
+        let mut runs = SeqRuns::new();
+        for env in &envs {
+            runs.insert_seq(env.seq);
+        }
+        if !runs.is_empty() {
+            let (sha, bytes) = hash_file(seg_path)?;
+            orig_state
+                .sealed_markets
+                .insert(*idx, (sha, bytes, runs.to_vec()));
+        }
+    }
+
     // Compute the exact maximal verified contiguous prefix `[0..=covered_through_seq]` across all
     // sealed segments (checking zero duplicates and exact on-disk file lengths) so millions of
     // interleaved micro-runs collapse into one O(segments) `VerifiedPrefix` checkpoint.
@@ -1927,11 +2017,65 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
     for run in orig_state.torn_runs.to_vec() {
         all_covered.insert_run(run);
     }
-    let new_prefix_through = all_covered
+    let mut new_prefix_through = all_covered
         .to_vec()
         .first()
         .filter(|r| r.start == 0)
         .map(|r| r.end_inclusive);
+
+    // Fixed-point non-straddling cut: shrink `new_prefix_through` strictly below the `min_seq` of
+    // any segment whose `max_seq > new_prefix_through`, mathematically guaranteeing ZERO tail
+    // segment can ever overlap `[0..=new_prefix_through]` on reopen.
+    if let Some(mut through) = new_prefix_through {
+        let mut valid = true;
+        loop {
+            let mut shrunk = false;
+            for (&idx, (_, _, runs)) in &orig_state.sealed_ledgers {
+                if orig_state.prefix_ledgers.contains_key(&idx) {
+                    continue;
+                }
+                if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
+                    if first.start <= through && last.end_inclusive > through {
+                        if first.start == 0 {
+                            valid = false;
+                            break;
+                        }
+                        through = first.start - 1;
+                        shrunk = true;
+                    }
+                }
+            }
+            if !valid {
+                break;
+            }
+            for (&idx, (_, _, runs)) in &orig_state.sealed_markets {
+                if orig_state.pruned_segments.contains(&idx)
+                    || orig_state.prefix_markets.contains_key(&idx)
+                {
+                    continue;
+                }
+                if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
+                    if first.start <= through && last.end_inclusive > through {
+                        if first.start == 0 {
+                            valid = false;
+                            break;
+                        }
+                        through = first.start - 1;
+                        shrunk = true;
+                    }
+                }
+            }
+            if !valid || !shrunk {
+                break;
+            }
+        }
+        new_prefix_through = if valid { Some(through) } else { None };
+        if let (Some(prev), Some(cur)) = (orig_state.verified_prefix_through, new_prefix_through) {
+            if cur < prev {
+                new_prefix_through = Some(prev);
+            }
+        }
+    }
 
     let mut prefix_ledgers: BTreeMap<u64, SealedSegmentSummary> = orig_state.prefix_ledgers.clone();
     let mut prefix_markets: BTreeMap<u64, SealedSegmentSummary> = orig_state.prefix_markets.clone();
@@ -2008,6 +2152,28 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
         }
     }
 
+    if let Some(through) = new_prefix_through {
+        for (idx, _, _, runs) in &tail_ledgers {
+            if runs.first().is_some_and(|r| r.start <= through) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "internal compaction invariant violation: tail ledger_{idx:08}.zst overlaps VerifiedPrefix {through}"
+                    ),
+                ));
+            }
+        }
+        for (idx, _, _, runs) in &tail_markets {
+            if runs.first().is_some_and(|r| r.start <= through) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "internal compaction invariant violation: tail seg_{idx:08}.zst overlaps VerifiedPrefix {through}"
+                    ),
+                ));
+            }
+        }
+    }
     let tmp_path = dir.join(format!("{RETENTION_FILE}.compact.tmp"));
     if tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
@@ -4344,6 +4510,62 @@ mod tests {
             TapeWriter::open(&dir, TapeConfig::unbounded()).is_err(),
             "checkpointed segment size mismatch MUST fail closed"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_retention_manifest_backfills_unsealed_segments_and_never_creates_straddling_prefix() {
+        let dir = fresh_dir("compact-straddle");
+        {
+            let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+            // Interleave permanent & rolling records so rolling seg_0 spans across ledger records.
+            w.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x11; 32],
+            })
+            .expect("began");
+            for i in 0u64..6 {
+                w.append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"i\":{i}}}").into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("rolling");
+                if i == 2 {
+                    w.append_durable(Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "rest/balance".to_owned(),
+                        account: "a".to_owned(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: b"{\"balance\":100}".to_vec(),
+                    })
+                    .expect("permanent frame");
+                }
+            }
+            // Drop writer WITHOUT calling close() (simulating legacy abrupt SIGTERM unsealed tail!).
+            std::mem::drop(w);
+        }
+        // Reopen recovers the unsealed tail, then compact_retention_manifest backfills its
+        // receipts and collapses into a non-straddling VerifiedPrefix cleanly.
+        {
+            let w2 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("recover open");
+            w2.close("clean").expect("clean close");
+        }
+        let sum = compact_retention_manifest(&dir).expect("compact with backfilled segments");
+        assert_eq!(sum.records_after, 1, "all segments collapse into 1 VerifiedPrefix");
+        let w3 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("reopen after compact");
+        assert_eq!(w3.next_seq(), Seq(9));
+        w3.close("done").expect("done");
         let _ = fs::remove_dir_all(&dir);
     }
 }
