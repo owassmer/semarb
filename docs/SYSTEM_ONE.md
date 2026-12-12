@@ -223,6 +223,68 @@ models strictly to the microsecond/sub-ms p99.9 floors locked in `ACCEPTANCE.md`
 - **Funding and growth** run through the exact core, which funds every policy through every
   execution prefix and intermediate margin state in every admissible continuation.
 
+### Separating a graded rank product without a table of outcomes
+
+An ordered statistic and a count of binary successes are different operators. For example, the
+[COMBOFLEX payout criterion](https://assets.kalshi.com/contract_terms/COMBOFLEX.pdf) retains the
+largest $k=n-m$ selected-side settlement values, multiplies them **without intermediate rounding**,
+then rounds down to a quantum $\delta=1/10000$. The other side receives the balance. With three
+components, one allowed miss and each selected side settling at $0.70$, the nominal product is
+$0.49$. The binary subhedge $1-\sum_i(1-y_i)/2$ pays $0.55$. The latter is invalid on this support.
+
+**Scope.** The following is a mathematical separation result for the nominal expression on the
+full box $y\in[0,1]^n$, with $1\le k\le n$. It needs no statistical independence. A smaller support
+can improve the bounds. Neither the box nor a nominal-only reading discharges exceptional branches,
+correction windows, prohibitions, actual funding or release times. For instance,
+[FOOTBALLSTATS](https://assets.kalshi.com/contract_terms/FOOTBALLSTATS.pdf) allows an exchange
+Fair Price different from the product on nonbinary components; the product is a fallback.
+[MENTIONCOMBO](https://assets.kalshi.com/contract_terms/MENTIONCOMBO.pdf) has the same heading
+in the retrieved text but specifies a product rounded down to a cent. The applicability of each
+version must come from its own evidence at the decision cut.
+
+Write $f(y)$ for the product of the $k$ largest entries. For nonnegative slopes $w$ sorted in
+nonincreasing order, put $W_r=\sum_{i\le r} w_i$ and $S_r=W_n-W_r$. Rearrangement allows $y$ to
+be sorted in the same order when minimizing $f-w\cdot y$. For a fixed slope the greatest feasible
+intercept of an affine minorant is
+
+$$b(w)=\min_{0\le r<k}\min_{0\le t\le1}\{t^{k-r}-W_r-t S_r\}.$$
+
+Indeed, fix $t=y_k$, raise the tail to $t$, and minimize the resulting multi-affine expression
+on $[t,1]^{k-1}$. A minimum is attained at a vertex. Sorting that vertex gives $r$ ones followed
+by $t$. This also covers ties and zero values.
+
+**One-shot floor.** For $f_\delta=\delta\lfloor f/\delta\rfloor$, $\delta=1/M$, $M$ a positive
+integer, the sharp intercept is
+
+$$b_\delta(w)=\min_{0\le r<k,\ 0\le j<M}
+ \{j\delta-W_r-S_r((j+1)\delta)^{1/(k-r)}\}.$$
+
+Within bin $j$, maximize $w\cdot y$ as $f$ approaches $u=(j+1)\delta$ from below. Monotonicity
+and continuity let us take the supremum on $f=u$ (raise components toward one to reach it;
+scale down to approach from below). On that boundary define $z_i=-\log y_i$ for the top $k$.
+Then $0\le z_1\le\cdots\le z_k$ and $\sum z_i=-\log u$. Put the remaining entries at $y_k$.
+The objective is convex in $z$. Writing it in nonnegative successive differences of $z$ leaves
+one weighted sum constraint, a simplex: at a vertex the first $r$ coordinates vanish and all
+remaining coordinates agree. Thus $w\cdot y=W_r+S_r u^{1/(k-r)}$ at the maximizing vertex.
+For $u=1$ the simplex is a single point. The isolated bin $f=1$ cannot lower the intercept.
+The infimum need not be attained; treating the right edge of a bin as a paid value loses one tick.
+
+With $h=k-r>1$, convexity in $u$ reduces the search to the two grid points bracketing
+$(S_r/h)^{h/(h-1)}$ clipped to $[\delta,1]$; for $h=1$ check the endpoints. Compare
+$h^h u^{h-1}$ with $S_r^h$ to locate the bracket. For a proposed rational intercept $b$, test
+$A=j\delta-W_r-b\ge0$ and $A^h\ge S_r^h(j+1)\delta$ at those points. No floating-point roots
+are needed. This takes a sort and $O(k\log M)$ integer-power comparisons, not constant bit cost.
+Taking the supremum over slopes gives the closed convex envelope: a negative slope can be
+replaced by zero since minimizing the residual sets that component to zero by monotonicity.
+
+For $n=3,k=2,w_i=7/15$, the unrounded intercept is $-0.49$, and the rounded intercept is
+$-0.4901$ (the bin immediately below $0.49$). At three $0.70$ inputs this yields $0.4899$,
+whereas the top-two sum minus one gives $0.40$. A nominal upper bound is obtained separately:
+for nonnegative $w$, the least intercept of a majorant for either product is the maximum of zero
+and one minus the sum of the $k$ smallest weights. The unrounded product is the maximum of the
+$k$-subset products; each minus a linear form attains a maximum at a box vertex. Flooring cannot
+raise the maximum and preserves every vertex.
+
 ## 5. How it learns
 
 The reader's weights are the desk's own. They initialize from the strongest ownable decision models

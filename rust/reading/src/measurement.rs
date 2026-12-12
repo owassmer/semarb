@@ -2,7 +2,12 @@
 //! common measurement. A join here requires the publisher, series, valid instant, unit and
 //! complete induced method to agree. A join is a hypothesis, not a venue-enforced constraint.
 
+pub(crate) mod align;
 pub mod calendar;
+pub mod column;
+pub mod link;
+pub mod projection;
+pub mod separation;
 
 use crate::program::{Kind, Operand, Program};
 use crate::source_text::{PassageText, SourceText};

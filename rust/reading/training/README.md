@@ -80,3 +80,21 @@ python reading/training/feedback.py "$OUT/pages.jsonl" "$OUT/archive" "$OUT/feed
 ```
 
 The archive pass measures **graph reuse**. Only the texts of the seed examples reach the parser. Substitution transports all compatible graphs to fresh source coordinates and recompiles literals. It never runs a new neural pass on each unmatched row. It exits nonzero on residuals. The timing measures successful transport, not the complete packet-to-repricing path. The feedback process checks disjoint row coverage, emits competing assignments and refutations (not independent labels for each edge), and checks calendar conflicts against the IANA zone database. The separating cases are selected on disagreement; their counts are not estimates of a general error probability.
+
+## Source-conditioned measurements and factored decisions
+
+For scalar order questions the reader learns lexical operator extent from the source graph training partition and its interventions. It scores whole typed attachments including negative endpoint scores. `Chart::order_questions` exposes the best scored derivations per operator and direction; the point prediction uses the learned terminal and the full derivation score against null. These are hypotheses, not constraints. The general clause decoder still has a separate learned-null mention proposal. An unfilled operator variable is not evidence for any one of its possible settings.
+
+`measurement::link` fits a sparse relation between the question and numeric mentions in published text, with separate supervision for the operation in the governing document. It keeps the argument chart and joins paired arguments before choosing a prediction. The temporal test uses first-release text layers from the Federal Reserve and BLS. Training offsets, publication URLs and SHA-256s are in link-anchors.jsonl. The two earlier FOMC releases also appear in the historical replay. Counterfactual mutations of the definition and challenge strikes for FFRANGE are never historical settlements. The replay supplies the operative question address, publication calendar, authority documents and declared strike inputs. It tests the resulting nominal predicate, not all event contingencies or when cash was available. Effective dates read from an archived table must not be used as receipt timestamps.
+
+Run from rust/ with DATA pointing to the retained data/ tree containing xvenue/settle_full and reading/{evidence,d4/{definition,generalization-v8}}. The preparation step verifies the pinned training and declaration layers and freezes requests without payout labels. Save to new paths. The separate grader returns nonzero on any unresolved side, including missing receipts. Check exact signed amounts as well as activations; a wrong amount can give the right side.
+
+    python reading/training/definitions.py prepare "$DATA" "$PANEL"
+    cargo run --locked --release -p reading --example definitions -- "$CHECKPOINT" "$HEAD" "$PANEL" "$RESULT"
+    python reading/training/verify_factors.py "$RESULT"
+    python reading/training/definitions.py score "$DATA" "$PANEL" "$RESULT"
+    cargo test --locked --release -p desk --test reader_projection
+
+Each coordinate owns one sorted threshold index with incidences grouped by the exact three-cell truth profile. The hot update branches on the ranks before and after a change and visits only changed occurrences. The cold replay tests every update against direct recomputation and expands the factor to decision:v1 for comparison to the original exact expression at every candidate. The independent verifier reconstructs every assignment and activated effect from the incidence representation, including ties and reversals. Timing is an in-process microbenchmark over successive candidate values in digest order; these transitions are not a live market path. The size comparison counts canonical UTF-8 bytes for activations with source identities, not heap usage or the source archive.
+
+The projection has one row per whole assignment and one cited guard per parameter occurrence. Assignment IDs do not depend on insertion order. False means inactive, not No. The desk control checks the pinned DOGE digest, all four activation rows, missing and conflicting identities, and an atom with non-ASCII characters. The projection is not a custody or order-submission interface.

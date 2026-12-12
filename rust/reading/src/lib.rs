@@ -26,10 +26,12 @@ pub mod boundary;
 pub mod clause;
 pub mod comparison;
 pub mod corpus;
+pub mod decision;
 #[cfg(feature = "encoder")]
 pub mod encoder;
 #[cfg(feature = "encoder")]
 pub mod extraction;
+pub mod factor;
 #[cfg(feature = "encoder")]
 pub mod induction;
 #[cfg(feature = "encoder")]

@@ -768,3 +768,122 @@ fn grouped_numerals_preserve_exact_values_and_reject_broken_groups() {
         assert!(numeral(invalid).is_none());
     }
 }
+
+#[test]
+fn factorized_mixed_ladders_match_exact_in_both_directions_and_at_ties() {
+    use crate::factor::Axis;
+    use crate::measurement::{
+        link::{exercise, quantity},
+        separation::{cells, partition, Test},
+    };
+    let mut programs = Vec::new();
+    for row in records().filter(|r| r["issuer"] == "CME" || r["issuer"] == "ForecastEx") {
+        let (doc, nodes) = annotation(&row);
+        let source = SourceText::read(&doc).unwrap();
+        let clause = source.cite(1, 0..doc.bytes().len()).unwrap();
+        programs.push(compile(&source, clause, nodes).unwrap());
+    }
+    // Actual FF_121026_3.875 strike and other observed publication levels.
+    let strikes = ["4.125", "3.875", "3.875", "-0.1", "4.00", "3.75"].map(|s| quantity(s).unwrap());
+    let claims = programs
+        .iter()
+        .zip(strikes.iter().cycle())
+        .collect::<Vec<_>>();
+    let axis = Axis::new(
+        claims
+            .iter()
+            .map(|(p, k)| ((*k).clone(), cells(p).unwrap())),
+    )
+    .unwrap();
+    assert_eq!(axis.cuts().len(), 5);
+    assert_eq!(axis.claims(), programs.len());
+    let points = [
+        "4-1/4", "3.875", "3‑3/4", "-0.2", "-0.1", "0", "4", "3.875", "4.125",
+    ]
+    .map(|s| quantity(s).unwrap());
+    for x in &points {
+        for y in &points {
+            let mut expected = BTreeMap::new();
+            for (i, (program, k)) in claims.iter().enumerate() {
+                let before = exercise(program, x, k).unwrap();
+                let after = exercise(program, y, k).unwrap();
+                assert_eq!(axis.at(x).active(i), Some(before));
+                if before != after {
+                    expected.insert(i, after);
+                }
+            }
+            let mut actual = BTreeMap::new();
+            axis.changes(x, y, |i, b| assert!(actual.insert(i, b).is_none()));
+            assert_eq!(actual, expected);
+        }
+    }
+    let tests = claims
+        .iter()
+        .map(|(program, k)| Test {
+            program,
+            point: &points[0],
+            threshold: k,
+        })
+        .collect::<Vec<_>>();
+    let witnesses = partition(&tests).unwrap();
+    assert_eq!(witnesses.len(), 2 * axis.cuts().len() + 1);
+    for cell in witnesses {
+        let x = points[0].add(&cell.offset);
+        let pos = axis.at(&x);
+        assert_eq!(cell.boundary, axis.cuts().contains(&x));
+        for (i, y) in cell.activations.into_iter().enumerate() {
+            assert_eq!(Some(y), pos.active(i));
+        }
+    }
+}
+
+#[test]
+fn a_quoted_level_is_scoped_by_version_and_date_not_table_position() {
+    use crate::measurement::{
+        calendar::Calendar,
+        column::Columns,
+        link::{quantity, Reduction},
+    };
+    // ForecastEx FFTermsandConditions and the Federal Reserve openmarket.htm
+    // table, December 2026. Only the physical order of the two rows is varied.
+    let rule="the official website of the Federal Reserve in the latest table entry under the Column titled “Level (%)”";
+    let terms = Document::field(b"terms", b"FF", Arc::from(rule.as_bytes())).unwrap();
+    let source = SourceText::read(&terms).unwrap();
+    let site = source.cite(1, 0..rule.len()).unwrap();
+    let rows = [
+        "| December 10  | 25       | 0        | 4.00-4.25 |",
+        "| September 17 | 25       | 0        | 3.75-4.00 |",
+    ];
+    let mut previous = None;
+    for order in [[0, 1], [1, 0]] {
+        let table=format!("#### 2026\n\n| Date         | Increase | Decrease | Level (%) |\n|--------------|----------|----------|-----------|\n{}\n{}\n",rows[order[0]],rows[order[1]]);
+        let snapshot = Document::field(
+            b"Federal Reserve",
+            b"openmarket.htm",
+            Arc::from(table.as_bytes()),
+        )
+        .unwrap();
+        let layer = SourceText::read(&snapshot).unwrap();
+        let columns = Columns::read(&layer, &Calendar::english()).unwrap();
+        let names = columns.references(&source, &site).unwrap();
+        let [field] = names.as_slice() else {
+            panic!("expected one quoted column")
+        };
+        assert!(field.latest_at(20260916).is_err());
+        assert!(field.latest_at(20260229).is_err());
+        let prior = &field.latest_at(20261209).unwrap()[0];
+        let current = &field.latest_at(20261210).unwrap()[0];
+        assert!(prior.reduce(&layer, Reduction::Mean).unwrap() == quantity("3.875").unwrap());
+        assert!(current.reduce(&layer, Reduction::Mean).unwrap() == quantity("4.125").unwrap());
+        assert!(current.reduce(&layer, Reduction::Least).unwrap() == quantity("4").unwrap());
+        assert!(current.reduce(&layer, Reduction::Greatest).unwrap() == quantity("4.25").unwrap());
+        if let Some(ref old) = previous {
+            assert!(layer.text_at(old).is_err());
+        }
+        previous = Some(current.cell.clone());
+    }
+    assert!(quantity("-3‑1/2") == quantity("-3.5"));
+    for bad in ["1/0", "1/2/3", "3‑/4", "1--2/3"] {
+        assert!(quantity(bad).is_none());
+    }
+}

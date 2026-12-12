@@ -3710,24 +3710,7 @@ fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
                 ));
             }
         }
-        if let Some(assoc) = item.get("associated_event_tickers").and_then(Value::as_array) {
-            for ev_t in assoc.iter().filter_map(Value::as_str) {
-                if !ev_t.is_empty() {
-                    params.push(term_param(
-                        b"associated_event",
-                        ParamValue::Agreement {
-                            agreement: Agreement::of(Scoped::of(b"kalshi event", ev_t.as_bytes())),
-                        },
-                    ));
-                }
-            }
-        }
-        if let Some(is_all_yes) = item.get("is_all_yes").and_then(Value::as_bool) {
-            params.push(term_param(
-                b"is_all_yes",
-                ParamValue::Flag { value: is_all_yes },
-            ));
-        }
+        let mut seen_assoc_events = std::collections::BTreeSet::new();
         if let Some(assoc_objs) = item.get("associated_events").and_then(Value::as_array) {
             for ev_obj in assoc_objs {
                 let Some(ev_t) = ev_obj
@@ -3737,12 +3720,14 @@ fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
                 else {
                     continue;
                 };
-                params.push(term_param(
-                    b"associated_event",
-                    ParamValue::Agreement {
-                        agreement: Agreement::of(Scoped::of(b"kalshi event", ev_t.as_bytes())),
-                    },
-                ));
+                if seen_assoc_events.insert(ev_t.to_owned()) {
+                    params.push(term_param(
+                        b"associated_event",
+                        ParamValue::Agreement {
+                            agreement: Agreement::of(Scoped::of(b"kalshi event", ev_t.as_bytes())),
+                        },
+                    ));
+                }
                 if let Some(yes_only) = ev_obj.get("is_yes_only").and_then(Value::as_bool) {
                     let k = format!("associated_event:{ev_t}:is_yes_only");
                     params.push(term_param(k.as_bytes(), ParamValue::Flag { value: yes_only }));
@@ -3758,6 +3743,39 @@ fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
                     params.push(term_param(k.as_bytes(), ParamValue::Scalar { value: q }));
                 }
             }
+        }
+        if let Some(assoc) = item.get("associated_event_tickers").and_then(Value::as_array) {
+            for ev_t in assoc.iter().filter_map(Value::as_str) {
+                if !ev_t.is_empty() && seen_assoc_events.insert(ev_t.to_owned()) {
+                    params.push(term_param(
+                        b"associated_event",
+                        ParamValue::Agreement {
+                            agreement: Agreement::of(Scoped::of(b"kalshi event", ev_t.as_bytes())),
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some(is_all_yes) = item.get("is_all_yes").and_then(Value::as_bool) {
+            params.push(term_param(
+                b"is_all_yes",
+                ParamValue::Flag { value: is_all_yes },
+            ));
+        }
+        if let Some(is_ord) = item.get("is_ordered").and_then(Value::as_bool) {
+            params.push(term_param(
+                b"is_ordered",
+                ParamValue::Flag { value: is_ord },
+            ));
+        }
+        if let Some(is_single) = item
+            .get("is_single_market_per_event")
+            .and_then(Value::as_bool)
+        {
+            params.push(term_param(
+                b"is_single_market_per_event",
+                ParamValue::Flag { value: is_single },
+            ));
         }
         if let Some(is_unord) = item.get("is_unordered").and_then(Value::as_bool) {
             params.push(term_param(

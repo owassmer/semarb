@@ -7,7 +7,7 @@ use crate::prefill::{IntervalQuestion, Reply};
 use crate::program::{Binding, Fault, Kind, Node, Operand, Program};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub type Key = [u8; 32];
+pub use crate::decision::{Assignment, Key, Reports};
 
 /// Text equality cannot couple two different contracts' disclosures. Share by the
 /// source, version, layer and byte address of the semantic dependency itself.
@@ -16,8 +16,6 @@ pub fn dependency(site: &crate::source_text::PassageText, role: &str) -> Result<
     let address = crate::prefill::address(site).map_err(|e| e.to_string())?;
     Ok(Sha256::digest(serde_json::json!([address, role]).to_string().as_bytes()).into())
 }
-pub type Assignment = BTreeMap<Key, String>;
-pub type Reports = BTreeMap<Key, BTreeMap<String, f64>>;
 
 /// A row in a factor. Atom names come from the source partition or publication address.
 #[derive(Clone)]
