@@ -10,7 +10,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import gzip
 import json
-import re
 import sys
 
 
@@ -198,7 +197,14 @@ def prepare(root,out):
                 if sym in seen:
                     raise ValueError(('repeated event across cuts',sym))
                 seen.add(sym)
-                urls=re.findall(r'https[^) ]+',x.get('description',''))
+                # The issuer attaches the terms as an inline Markdown link.
+                urls = []
+                for target in x.get('description','').split('](')[1:]:
+                    url, end, _ = target.partition(')')
+                    ref = urlsplit(url)
+                    if not end or ref.scheme != 'https' or not ref.hostname:
+                        raise ValueError(('invalid authority link',sym,target))
+                    urls.append(url)
                 if not urls:
                     rec,loc=extra[sym]
                     issued=datetime.fromisoformat(rec['createdAt'])
