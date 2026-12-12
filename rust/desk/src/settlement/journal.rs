@@ -249,6 +249,8 @@ pub struct Entry {
     pub first_usable: Option<u64>,
     pub resolved: Vec<Option<(u64, Q)>>,
     consumed: bool,
+    // Commitment of the independent model replay at manifest.cut, not issue.seq.
+    evidence_prefix: Option<Prefix>,
 }
 
 impl Entry {
@@ -373,11 +375,18 @@ pub struct CheckedAssessment {
     pub survivors: Vec<Survivor>,
 }
 
+#[path = "comparison.rs"]
+mod comparison;
+pub(crate) use comparison::{EconomicCursor, Prefix};
+
 pub struct Journal {
     dir: PathBuf,
+    archive: Option<PathBuf>,
     tape: [u8; 32],
     desk: Desk,
     verifier: Option<Desk>,
+    receipt_prefix: Option<Prefix>,
+    verifier_prefix: Option<Prefix>,
     seen: BTreeMap<[u8; 32], usize>,
     pending: BTreeMap<Key, Vec<(usize, usize)>>,
     entries: Vec<Entry>,
@@ -402,14 +411,25 @@ impl Journal {
             blobs,
         )
     }
-    fn from_desk(dir: &Path, mut desk: Desk, blobs: Option<PathBuf>) -> Result<Self, String> {
+    fn from_desk(dir: &Path, desk: Desk, blobs: Option<PathBuf>) -> Result<Self, String> {
+        Self::from_archive(dir, desk, blobs, None)
+    }
+    fn from_archive(
+        dir: &Path,
+        mut desk: Desk,
+        blobs: Option<PathBuf>,
+        archive: Option<&Path>,
+    ) -> Result<Self, String> {
         if let Some(path) = blobs {
             desk.set_blob_dir(path);
         }
-        let first = TapeReader::open(dir)
-            .and_then(|mut r| r.read_next())
-            .map_err(|e| e.to_string())?
-            .ok_or("empty tape")?;
+        let first = match archive {
+            Some(path) => TapeReader::open_with_archive(dir, path),
+            None => TapeReader::open(dir),
+        }
+        .and_then(|mut r| r.read_next())
+        .map_err(|e| e.to_string())?
+        .ok_or("empty tape")?;
         if first.seq.0 != 0 {
             return Err("missing origin".into());
         }
@@ -418,7 +438,10 @@ impl Journal {
             dir: dir.to_owned(),
             desk,
             tape,
+            archive: archive.map(Path::to_path_buf),
             verifier: None,
+            receipt_prefix: None,
+            verifier_prefix: None,
             seen: BTreeMap::new(),
             pending: BTreeMap::new(),
             entries: Vec::new(),
@@ -456,14 +479,19 @@ impl Journal {
                 .get_verified(&m.model_sha256)
                 .map_err(|e| e.to_string())?;
             let model = Latent::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            let mut replay = Desk::open(&self.dir, model).map_err(|e| e.to_string())?;
+            let mut replay = self.replay_desk()?;
+            replay.latent = Some((model, LatentState::new()));
             replay.set_blob_dir(store.root().to_owned());
             self.verifier = Some(replay);
+            self.verifier_prefix = self.receipt_prefix.map(|_| Prefix::default());
         }
         let replay = self.verifier.as_mut().ok_or("no replay cursor")?;
         while replay.view().cut_u64() < m.cut {
             replay
-                .step_one()
+                .step_observed(|env| match &mut self.verifier_prefix {
+                    Some(prefix) => prefix.push(env),
+                    None => Ok(()),
+                })
                 .map_err(|e| e.to_string())?
                 .ok_or("truncated prefix")?;
         }
@@ -507,6 +535,7 @@ impl Journal {
             first_usable: None,
             resolved: vec![None; claims.len()],
             consumed: false,
+            evidence_prefix: self.verifier_prefix,
         })
     }
 
@@ -548,7 +577,14 @@ impl Journal {
     }
     fn step_checked(&mut self) -> Result<Option<u64>, String> {
         let expected = self.desk.view().cut_u64();
-        let Some(out) = self.desk.step_with_events().map_err(|e| e.to_string())? else {
+        let Some(out) = self
+            .desk
+            .step_observed(|env| match &mut self.receipt_prefix {
+                Some(prefix) => prefix.push(env),
+                None => Ok(()),
+            })
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(None);
         };
         let seq = out.cut;
@@ -753,7 +789,7 @@ impl Journal {
         // Re-read the original receipt prefix. A stale in-memory assessment must
         // not survive a replaced tape, modified document, or lost model artifact.
         let root = self.desk.blob_store().root().to_owned();
-        let mut audit = Self::audit(&self.dir, Some(root.clone()))?;
+        let mut audit = Self::comparison_audit(&self.dir, root, self.archive.as_deref())?;
         if audit.tape != tape {
             return Err("different replay origin".into());
         }
@@ -770,6 +806,23 @@ impl Journal {
             })
         {
             return Err("different physical issue chain".into());
+        }
+        let mut cursor = EconomicCursor::default();
+        cursor.advance(&audit, i)?;
+        cursor.check(self, &audit, i)
+    }
+
+    fn check_history(
+        &self,
+        audit: &Self,
+        i: usize,
+    ) -> Result<(ShadowAssessment, Vec<Survivor>), String> {
+        let current = audit.binding(i)?;
+        let evidence_cut = current.manifest.cut;
+        let compiled = &current.manifest.domain;
+        let reading = current.manifest.reading.as_ref();
+        if current.manifest.calibration.is_none() {
+            return Err("uncalibrated issue".into());
         }
         let witness = audit.assessment(i)?;
         if let Some(o) = &witness.current.manifest.observation {
@@ -816,72 +869,7 @@ impl Journal {
                 return Err("calibration outcome changed on replay".into());
             }
         }
-        drop(audit);
-        let mut desk = Desk::open_view_only(&self.dir).map_err(|e| e.to_string())?;
-        desk.set_blob_dir(root);
-        let mut authorities: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for law in witness
-            .history
-            .iter()
-            .map(|s| &s.issue)
-            .chain(std::iter::once(&witness.current))
-        {
-            for source in law
-                .manifest
-                .domain
-                .factors
-                .iter()
-                .flat_map(|f| &f.authority)
-            {
-                authorities.entry(source.seq).or_default().push(source);
-            }
-        }
-        for expected in 0..evidence_cut {
-            let out = desk
-                .step_with_events()
-                .map_err(|e| e.to_string())?
-                .ok_or("truncated economic prefix")?;
-            if out.cut != expected {
-                return Err(format!("missing economic record {expected}"));
-            }
-            if let Some(sources) = authorities.remove(&expected) {
-                for source in sources {
-                    let id = Source::of(Scoped::of(&source.registry, &source.code));
-                    let external = desk.view().source_lineage(&id).is_some_and(|line| {
-                        line.revisions.iter().any(|r| {
-                            r.has_body()
-                                && r.version.digest.bytes() == source.sha256
-                                && r.observed_cut == expected
-                        })
-                    });
-                    // A digest also present on another declaration (or attached to
-                    // an inherited parent) does not license an arbitrary receipt.
-                    let inline=out.events.iter().any(|event|{
-                        let (view::Event::ListingDeclared {params,..}|view::Event::AgreementTerms{params,..})=event else {return false;};
-                        params.iter().any(|p|matches!(&p.value,ParamValue::Inline{source:s,text} if s==&id && sha256_bytes(text.bytes())==source.sha256))
-                    });
-                    if !external && !inline {
-                        return Err(format!("source not established at cited record {expected}"));
-                    }
-                }
-            }
-        }
-        if !authorities.is_empty() {
-            return Err("authority outside economic prefix".into());
-        }
-        if desk.view().cut_u64() != evidence_cut || desk.counts().decode_errors != 0 {
-            return Err("broken economic prefix".into());
-        }
-        current.manifest.at_receipt(
-            desk.view(),
-            Seq(evidence_cut),
-            desk.view().last_stamp().ok_or("no evidence clock")?.wall_ns,
-        )?;
-        Ok(CheckedAssessment {
-            desk,
-            issue: witness.current,
-            survivors,
-        })
+        Ok((witness, survivors))
     }
 
     fn rebuild(&self, model: Latent, cut: u64, training: bool) -> Result<Desk, String> {

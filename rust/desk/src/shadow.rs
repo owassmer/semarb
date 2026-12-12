@@ -6,8 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::decide::{decide_view, DecideConfig, ShadowAssessment};
-use crate::settlement::journal::Journal;
-use reading::corpus::Corpus;
+use crate::settlement::journal::{EconomicCursor, Journal, Prefix};
 
 use exact::fees::CashCheck;
 use exact::funding::Funded;
@@ -88,7 +87,8 @@ impl<'a> Cash<'a> {
 pub struct ShadowCut<'a> {
     desk: &'a Desk,
     tape: &'a Path,
-    forecasts: &'a [(u64, [u8; 32])],
+    archive: Option<&'a Path>,
+    last_issue: Option<(u64, Prefix)>,
     decision: EconomicDecision,
 }
 
@@ -137,7 +137,9 @@ pub struct ShadowReplay {
     failed: bool,
     last_source_records: u64,
     tape: PathBuf,
-    forecasts: Vec<(u64, [u8; 32])>,
+    archive: Option<PathBuf>,
+    prefix: Prefix,
+    last_issue: Option<(u64, Prefix)>,
 }
 
 impl ShadowReplay {
@@ -155,7 +157,9 @@ impl ShadowReplay {
             failed: false,
             last_source_records: 0,
             tape: tape.to_owned(),
-            forecasts: Vec::new(),
+            archive: archive.map(Path::to_path_buf),
+            prefix: Prefix::default(),
+            last_issue: None,
         })
     }
 
@@ -171,7 +175,10 @@ impl ShadowReplay {
         }
         let expected = self.next_sequence();
         self.failed = true;
-        let receipt = self.desk.step_with_events().map_err(|e| e.to_string())?;
+        let receipt = self
+            .desk
+            .step_observed(|env| self.prefix.push(env))
+            .map_err(|e| e.to_string())?;
         let seq = receipt.as_ref().map(|r| r.cut);
         if let Some(actual) = seq {
             if actual != expected {
@@ -181,8 +188,8 @@ impl ShadowReplay {
                 return Err(format!("decode failed at sequence {actual}"));
             }
         }
-        if let Some((digest, _)) = receipt.and_then(|r| r.forecast_receipt) {
-            self.forecasts.push((expected, digest));
+        if receipt.is_some_and(|r| r.forecast_receipt.is_some()) {
+            self.last_issue = Some((self.next_sequence(), self.prefix));
         }
         self.failed = false;
         Ok(seq)
@@ -221,7 +228,8 @@ impl ShadowReplay {
         Ok(Some(ShadowCut {
             desk: &self.desk,
             tape: &self.tape,
-            forecasts: &self.forecasts,
+            archive: self.archive.as_deref(),
+            last_issue: self.last_issue,
             decision,
         }))
     }
@@ -234,7 +242,8 @@ impl ShadowReplay {
         Ok(ShadowCut {
             desk: &self.desk,
             tape: &self.tape,
-            forecasts: &self.forecasts,
+            archive: self.archive.as_deref(),
+            last_issue: self.last_issue,
             decision: self.recompute()?,
         })
     }
@@ -267,14 +276,24 @@ pub fn assessment_at(journal: &Journal, index: usize) -> Result<ShadowAssessment
 }
 
 /// Independent consumer of forecast receipts on a shadow cut. No journal is built in an
-/// exact-only poll. Each physical receipt is checked before any later outcome is consumed.
+/// exact-only poll. Physical receipts are authenticated in order; the separate
+/// economic cursor and the calibration grades stop at each original evidence cut.
 #[derive(Default)]
 pub struct IssuedComparisons {
     journal: Option<Journal>,
-    source: Option<(PathBuf, PathBuf, PathBuf, bool)>,
-    processed: usize,
+    source: Option<ComparisonSource>,
+    economic: EconomicCursor,
     last_cut: u64,
     invalid: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct ComparisonSource {
+    tape: PathBuf,
+    archive: Option<PathBuf>,
+    blobs: PathBuf,
+    directory: PathBuf,
+    verify: bool,
 }
 
 #[derive(Default)]
@@ -285,6 +304,12 @@ pub struct ComparisonCount {
 }
 
 impl IssuedComparisons {
+    /// Number of envelopes folded on the independent economic lane, including
+    /// any reconstruction forced by a later issue citing an earlier cut.
+    pub fn economic_records(&self) -> u64 {
+        self.economic.records()
+    }
+
     /// Write once, compare on restart. In verify mode even a missing file is an error.
     /// Failures invalidate this cursor, not the independent exact decision on `cut`.
     pub fn through(
@@ -293,91 +318,80 @@ impl IssuedComparisons {
         directory: &Path,
         verify: bool,
     ) -> Result<ComparisonCount, String> {
-        if self.invalid
-            || self.processed > cut.forecasts.len()
-            || self.last_cut > cut.view().cut_u64()
-        {
+        if self.invalid || self.last_cut > cut.view().cut_u64() {
             return Err("invalid or backwards issue cursor".into());
         }
         self.invalid = true;
-        let source = (
-            cut.tape.to_owned(),
-            cut.blob_store().root().to_owned(),
-            directory.to_owned(),
+        let source = ComparisonSource {
+            tape: cut.tape.to_owned(),
+            archive: cut.archive.map(Path::to_path_buf),
+            blobs: cut.blob_store().root().to_owned(),
+            directory: directory.to_owned(),
             verify,
-        );
+        };
         if self.source.as_ref().is_some_and(|s| s != &source) {
             return Err("different assessment source, destination or verification mode".into());
         }
         let mut count = ComparisonCount::default();
-        for &(seq, digest) in &cut.forecasts[self.processed..] {
-            if seq >= cut.view().cut_u64() {
-                return Err("forecast receipt outside shadow cut".into());
-            }
+        if let Some((end, prefix)) = cut.last_issue {
             if self.journal.is_none() {
-                self.journal = Some(Journal::audit(&source.0, Some(source.1.clone()))?);
-                self.source = Some(source.clone());
+                self.journal = Some(Journal::comparison_audit(
+                    &source.tape,
+                    source.blobs.clone(),
+                    cut.archive,
+                )?);
+                self.source = Some(source);
             }
             let journal = self.journal.as_mut().expect("opened receipt journal");
-            let index = journal.entries().len();
             let duplicates = journal.duplicates();
-            while journal.desk().view().cut_u64() <= seq {
-                journal.step()?.ok_or("incomplete forecast prefix")?;
-            }
-            match journal.entries().get(index) {
-                Some(entry) if entry.issue.seq == seq && entry.issue.manifest_sha256 == digest => {
-                    let issue = &entry.issue;
-                    let path = directory.join(format!(
-                        "{}-{seq}.json",
-                        tape::blob::digest_hex(&issue.tape)
-                    ));
-                    match assessment_at(journal, index) {
-                        Ok(assessment) => {
-                            let blobs = assessment.desk().blob_store();
-                            let corpus = Corpus::from_view_with_loader(assessment.view(), |d| {
-                                blobs.get_verified(d)
-                            })?;
-                            let summary = decide_view(
-                                assessment.view(),
-                                &corpus,
-                                Some(&assessment),
-                                &DecideConfig::default(),
-                            );
-                            persistence::comparison_file(&path, verify, |mut w| {
-                                persistence::write_assessed_payload(&assessment, &summary, &mut w)
-                            })?;
-                            if matches!(summary.shadow, Some(Ok(_))) {
-                                count.paired += 1;
-                            } else {
+            let indices = journal.advance_comparisons(end, prefix)?;
+            count.duplicates = usize::try_from(journal.duplicates() - duplicates)
+                .map_err(|_| "duplicate count overflow")?;
+            for index in indices {
+                let issue = journal.binding(index)?;
+                let seq = issue.seq;
+                let path = directory.join(format!(
+                    "{}-{seq}.json",
+                    tape::blob::digest_hex(&issue.tape)
+                ));
+                self.economic
+                    .with_issue(journal, index, |result| -> Result<(), String> {
+                        match result {
+                            Ok((assessment, corpus)) => {
+                                let summary = decide_view(
+                                    assessment.view(),
+                                    corpus,
+                                    Some(assessment),
+                                    &DecideConfig::default(),
+                                );
+                                persistence::comparison_file(&path, verify, |mut w| {
+                                    persistence::write_assessed_payload(
+                                        assessment, &summary, &mut w,
+                                    )
+                                })?;
+                                if matches!(summary.shadow, Some(Ok(_))) {
+                                    count.paired += 1;
+                                } else {
+                                    count.refused += 1;
+                                }
+                            }
+                            Err(reason) => {
+                                let refusal = serde_json::json!({
+                                    "schema":1,"kind":"assessment_refused","tape":issue.tape,
+                                    "issue_seq":seq,"issued_law_sha256":issue.manifest_sha256,
+                                    "evidence_cut":issue.manifest.cut,"reason":reason
+                                });
+                                persistence::comparison_file(&path, verify, |w| {
+                                    serde_json::to_writer(w, &refusal).map_err(|e| e.to_string())
+                                })?;
                                 count.refused += 1;
                             }
                         }
-                        Err(reason) => {
-                            // For example, the first issuance has no settled calibration stake.
-                            // Never retrospectively promote it using labels visible at the tail.
-                            let refusal = serde_json::json!({
-                                "schema":1,"kind":"assessment_refused","tape":issue.tape,
-                                "issue_seq":seq,"issued_law_sha256":digest,
-                                "evidence_cut":issue.manifest.cut,"reason":reason
-                            });
-                            persistence::comparison_file(&path, verify, |w| {
-                                serde_json::to_writer(w, &refusal).map_err(|e| e.to_string())
-                            })?;
-                            count.refused += 1;
-                        }
-                    }
-                }
-                None if journal.duplicates() > duplicates
-                    && journal
-                        .entries()
-                        .iter()
-                        .any(|e| e.issue.manifest_sha256 == digest) =>
-                {
-                    count.duplicates += 1;
-                }
-                _ => return Err(format!("different physical forecast at sequence {seq}")),
+                        Ok(())
+                    })??;
             }
-            self.processed += 1;
+        } else if self.journal.is_some() {
+            return Err("forecast prefix disappeared".into());
         }
         self.last_cut = cut.view().cut_u64();
         self.invalid = false;

@@ -471,16 +471,38 @@ impl ShadowAssessment {
             proposal,
             reading,
         )?;
-        let blobs = checked.desk.blob_store();
-        let corpus = Corpus::from_view_with_loader(checked.desk.view(), |digest| {
-            blobs.get_verified(digest)
-        })?;
-        let compiled =
-            crate::economic::shadow::native_domain(checked.desk.view(), &corpus, proposal)?;
-        if compiled != checked.issue.manifest.domain {
+        let assessment = Self { checked };
+        assessment.checked_corpus()?;
+        Ok(assessment)
+    }
+
+    fn checked_corpus(&self) -> Result<Corpus, String> {
+        let blobs = self.desk().blob_store();
+        let corpus =
+            Corpus::from_view_with_loader(self.view(), |digest| blobs.get_verified(digest))?;
+        let domain = &self.issue().manifest.domain;
+        let compiled = crate::economic::shadow::native_domain(self.view(), &corpus, domain)?;
+        if compiled != *domain {
             return Err("issued law differs from the independently compiled native domain".into());
         }
-        Ok(Self { checked })
+        Ok(corpus)
+    }
+
+    /// Lend the verified desk only for this assessment, then return it unchanged
+    /// to the forward cursor. A refusal must not discard the consumed prefix.
+    pub(crate) fn visit_checked<T>(
+        checked: crate::settlement::journal::CheckedAssessment,
+        consume: impl FnOnce(Result<(&Self, &Corpus), String>) -> T,
+    ) -> (crate::Desk, T) {
+        let assessment = Self { checked };
+        let corpus = assessment.checked_corpus();
+        let result = consume(
+            corpus
+                .as_ref()
+                .map(|c| (&assessment, c))
+                .map_err(Clone::clone),
+        );
+        (assessment.checked.desk, result)
     }
 
     pub fn desk(&self) -> &crate::Desk {

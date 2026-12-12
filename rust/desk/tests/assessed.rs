@@ -302,6 +302,7 @@ fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tamperin
     let missing = IssuedComparisons::default().through(&first, &dir, true);
     assert!(missing.is_err() && !dir.exists());
     let count = writer.through(&first, &dir, false).unwrap();
+    assert_eq!(writer.economic_records(), 4);
     assert_eq!((count.paired, count.refused, count.duplicates), (1, 1, 0));
     let refused: serde_json::Value = serde_json::from_slice(&fs::read(file(1)).unwrap()).unwrap();
     assert_eq!(refused["kind"], "assessment_refused");
@@ -310,6 +311,23 @@ fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tamperin
     let tail = history.poll().unwrap().unwrap();
     let exact = desk::persistence::canonical_payload(tail.decision()).unwrap();
     let count = writer.through(&tail, &dir, false).unwrap();
+    assert_eq!(
+        writer.economic_records(),
+        5,
+        "advance by one, not a new prefix"
+    );
+    for i in 1..=2 {
+        let assessment = desk::shadow::assessment_at(&fixture.journal, i).unwrap();
+        let decision = decide_view(
+            assessment.view(),
+            &Corpus::from_view(assessment.view()),
+            Some(&assessment),
+            &DecideConfig::default(),
+        );
+        let mut cold = Vec::new();
+        desk::persistence::write_assessed_payload(&assessment, &decision, &mut cold).unwrap();
+        assert_eq!(cold, fs::read(file(assessment.issue().seq)).unwrap());
+    }
     assert_eq!((count.paired, count.refused, count.duplicates), (1, 0, 1));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     let verified = std::process::Command::new(env!("CARGO_BIN_EXE_desk"))
@@ -362,6 +380,51 @@ fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tamperin
     assert!(IssuedComparisons::default()
         .through(&cold_cut, &dir, false)
         .is_ok());
+}
+
+#[test]
+fn equal_issue_ids_do_not_license_a_substituted_physical_prefix() {
+    use desk::shadow::{IssuedComparisons, ShadowReplay};
+    use std::fs;
+    use tape::store::TapeReader;
+    let fixture = recorded_issues();
+    let dir = &fixture.dir;
+    let mut history = ShadowReplay::open(dir, None, None).unwrap();
+    let cut = history.poll().unwrap().unwrap();
+    // Same first record, all issue manifests, wall times, and settlement amounts.
+    // Only a receipt's monotonic clock differs, after origin and before reissue.
+    let copy = dir.join("replacement");
+    let writer = TapeWriter::open(&copy, TapeConfig::unbounded()).unwrap();
+    let mut original = TapeReader::open(dir).unwrap();
+    while let Some(mut record) = original.read_next().unwrap() {
+        if record.seq.0 == 2 {
+            record.stamp.monotonic_ns -= 1;
+        }
+        writer
+            .append_batch_stamped(vec![(record.stamp, record.record, StorageClass::Permanent)])
+            .unwrap();
+    }
+    writer.close("replacement").unwrap();
+    drop(writer);
+    for (index, path) in tape::store::list_ledger_segments(&copy).unwrap() {
+        let (_, old) = tape::store::list_ledger_segments(dir)
+            .unwrap()
+            .into_iter()
+            .find(|(i, _)| *i == index)
+            .unwrap();
+        fs::rename(path, old).unwrap();
+    }
+    let mut cursor = IssuedComparisons::default();
+    let out = dir.join("must-not-appear");
+    let Err(err) = cursor.through(&cut, &out, false) else {
+        panic!("changed physical prefix");
+    };
+    assert_eq!(
+        err,
+        "journal and exact follower read different physical prefixes"
+    );
+    assert!(!out.exists());
+    assert!(cursor.through(&cut, &out, false).is_err());
 }
 
 #[test]
