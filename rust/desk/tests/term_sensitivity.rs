@@ -2711,6 +2711,107 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             true,
         );
     }
+    for (term_id, fee_type_val, expected_rate, mutated_factor) in [
+        (
+            "kalshi.maker_fee_quadratic_maker",
+            "quadratic_with_maker_fees",
+            "0.0175",
+            "0.035",
+        ),
+        (
+            "kalshi.maker_fee_quadratic_combo",
+            "quadratic_with_combo_maker_fees",
+            "0.035",
+            "0.0175",
+        ),
+    ] {
+        let eval_maker_series = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            let mkt = Agreement::of(Scoped::of(b"kalshi market", b"KXMVECROSS-TEST-1"));
+            view.apply(
+                1,
+                stamp(1),
+                &Event::ListingDeclared {
+                    listing: mkt.clone(),
+                    constituting_source: exact::name::Source::of(Scoped::of(
+                        b"kalshi",
+                        b"KXMVECROSS-TEST-1",
+                    )),
+                    params: vec![
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_type")),
+                            value: exact::schema::ParamValue::Quantity {
+                                quantity: exact::name::Quantity::of(Scoped::of(
+                                    b"fee_type",
+                                    fee_type_val.as_bytes(),
+                                )),
+                            },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"term",
+                                b"fee_multiplier",
+                            )),
+                            value: exact::schema::ParamValue::Scalar { value: Q::one() },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"term",
+                                b"full_payout",
+                            )),
+                            value: exact::schema::ParamValue::Scalar { value: Q::one() },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
+                            value: exact::schema::ParamValue::Scalar {
+                                value: parse_q("0.01"),
+                            },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"term",
+                                b"quote_currency",
+                            )),
+                            value: exact::schema::ParamValue::Asset {
+                                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                            },
+                        },
+                    ],
+                    legs: Vec::new(),
+                },
+            );
+            let tags = [("order_entry".to_owned(), "api".to_owned())];
+            let terms = view
+                .resolve_venue_terms("kalshi", "primary", "KXMVECROSS-TEST-1", None, &tags, &today)
+                .expect("resolve kalshi maker series terms");
+            let maker_rate = terms.maker_rate.clone().expect("maker rate must resolve");
+            let per_ct = level_maker_fee_per_ct(&terms, &parse_q("0.50"))
+                .expect("maker fee per ct must resolve");
+            let replay_failures = usize::from(maker_rate != parse_q(expected_rate));
+            EvalSnapshot {
+                native_funding: None,
+                replay_failures,
+                replay_detail: format!("maker_rate={}", fmt_q(&maker_rate)),
+                consumer_metric: format!("maker_fee_at_50c={}", fmt_q(&per_ct)),
+            }
+        };
+        let base_s = eval_maker_series(&kalshi_raw);
+        assert_eq!(base_s.replay_failures, 0);
+        let m = mutate_term(&kalshi_raw, term_id, |t| {
+            t["rule"]["rate"]["factor"] = json!(mutated_factor);
+        });
+        record_row(
+            "kalshi",
+            term_id,
+            &format!("maker factor {expected_rate} -> {mutated_factor}"),
+            &base_s,
+            &eval_maker_series(&m),
+            &eval_maker_series(&kalshi_raw),
+            true,
+            true,
+        );
+    }
     {
         let m = mutate_term(&kalshi_raw, "kalshi.order_fee_fold", |t| {
             t["rule"] = json!({"kind": "order_fee_fold", "mode": "per_fill"});

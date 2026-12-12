@@ -164,6 +164,9 @@ fn with_account_sources(
 #[derive(Default)]
 pub struct SessionDecoder {
     tws_v228: ibkr::IbkrSessionFold,
+    /// Per-stream Kalshi `ws/v2` `use_yes_price` subscription flag captured strictly from
+    /// outbound `Direction::Out` `cmd == "subscribe"` frames (defaults to `false` = NO-price mode).
+    kalshi_use_yes_price: std::collections::BTreeMap<u64, bool>,
 }
 
 impl SessionDecoder {
@@ -172,16 +175,28 @@ impl SessionDecoder {
     }
 
     /// Observe any outbound (`Direction::Out`) wire frame to update protocol session bindings
-    /// (e.g., request-scoped `req_id -> contract` subscriptions).
+    /// (e.g., request-scoped `req_id -> contract` subscriptions and Kalshi `use_yes_price` mode).
     pub fn observe_outbound(
         &mut self,
-        _origin: &str,
+        origin: &str,
         channel: &str,
         stream_id: u64,
         payload: &[u8],
     ) {
         if channel == "tws/v228" {
             self.tws_v228.on_outbound(stream_id, payload);
+        } else if origin == "kalshi" && channel == "ws/v2" {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
+                if val.get("cmd").and_then(serde_json::Value::as_str) == Some("subscribe") {
+                    if let Some(flag) = val
+                        .get("params")
+                        .and_then(|p| p.get("use_yes_price"))
+                        .and_then(serde_json::Value::as_bool)
+                    {
+                        self.kalshi_use_yes_price.insert(stream_id, flag);
+                    }
+                }
+            }
         }
     }
 
@@ -202,6 +217,14 @@ impl SessionDecoder {
             let events = self
                 .tws_v228
                 .decode_inbound(channel, account, stream_id, payload)?;
+            return Ok(with_account_sources(
+                origin, channel, account, payload, events,
+            ));
+        }
+        if origin == "kalshi" && channel == "ws/v2" {
+            let use_yes_price = matches!(self.kalshi_use_yes_price.get(&stream_id), Some(true));
+            let events =
+                kalshi::decode_with_price_mode(channel, account, stream_id, payload, use_yes_price)?;
             return Ok(with_account_sources(
                 origin, channel, account, payload, events,
             ));
@@ -420,6 +443,9 @@ fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
         }
         return Some(true);
     }
+    if bytes_contain(payload, b"\"marketDataLite\"") {
+        return Some(true);
+    }
     if channel == "ws/markets" && bytes_contain(payload, b"\"trade\"") {
         return Some(true);
     }
@@ -430,6 +456,7 @@ fn fast_ws_is_rolling(channel: &str, payload: &[u8]) -> Option<bool> {
             || bytes_contain(payload, b"\"rfqCanceled\"")
             || bytes_contain(payload, b"\"quoteCreated\"")
             || bytes_contain(payload, b"\"rfqQuoteCreated\"")
+            || bytes_contain(payload, b"\"rfqTrade\"")
         {
             return Some(true);
         }
@@ -1528,5 +1555,51 @@ mod tests {
             1,
             seq175_real_frame,
         ));
+    }
+
+    #[test]
+    fn kalshi_session_decoder_respects_use_yes_price_subscription_on_real_fixture() {
+        let fixture_raw = include_bytes!(
+            "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+        );
+        let wrap: serde_json::Value =
+            serde_json::from_slice(fixture_raw).expect("valid kalshi fixture json");
+        let payload =
+            serde_json::to_vec(wrap.get("payload").expect("payload")).expect("payload bytes");
+
+        // 1. With outbound subscribe setting `use_yes_price: true` on stream 7, NO levels
+        //    [0.9990 .. 0.3300] are already in YES-price space => best YES bid = 0.32, best ask = 0.33!
+        let mut sess = SessionDecoder::new();
+        sess.observe_outbound(
+            "kalshi",
+            "ws/v2",
+            7,
+            br#"{"id":1,"cmd":"subscribe","params":{"channels":["orderbook_delta"],"market_tickers":["KXBTC15M-26DEC071715-15"],"use_yes_price":true}}"#,
+        );
+        let evs = sess
+            .decode_inbound("kalshi", "ws/v2", "", 7, &payload)
+            .expect("decode yes-price snapshot");
+        let [Event::BookSnapshot { bids, asks, .. }] = evs.as_slice() else {
+            panic!("expected BookSnapshot");
+        };
+        assert!(bids.iter().any(|l| l.price == q("0.32")));
+        assert!(asks.iter().any(|l| l.price == q("0.33")));
+        assert!(
+            !asks.iter().any(|l| l.price == q("0.001")),
+            "use_yes_price=true must NOT invert 0.999 into a bogus 0.001 ask"
+        );
+
+        // 2. Default stream (no `use_yes_price: true`) preserves Kalshi's published NO-price
+        //    inversion (`1 - no_px`) on a separate stream_id 8!
+        let evs_default = sess
+            .decode_inbound("kalshi", "ws/v2", "", 8, &payload)
+            .expect("decode default no-price snapshot");
+        let [Event::BookSnapshot {
+            asks: default_asks, ..
+        }] = evs_default.as_slice()
+        else {
+            panic!("expected default BookSnapshot");
+        };
+        assert!(default_asks.iter().any(|l| l.price == q("0.001")));
     }
 }

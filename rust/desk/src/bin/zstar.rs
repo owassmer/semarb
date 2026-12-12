@@ -747,6 +747,7 @@ fn lag(
                     price,
                     qty,
                     trade_id,
+                    ..
                 } => {
                     if !lag.is_selected(view, listing) {
                         continue;

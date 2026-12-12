@@ -417,6 +417,7 @@ fn read_mve_selected_legs(cur: &mut SbeCursor<'_>) -> Result<Vec<RfqLegSelection
         legs.push(RfqLegSelection {
             event_id: non_empty_str(ev_t),
             market_id: mk_t.to_owned(),
+            listing: Some(listing(mk_t)),
             side,
             yes_settlement_value,
         });
@@ -445,12 +446,26 @@ fn advance_block_tail(
     Ok(())
 }
 
-/// Decode one Kalshi Predictions SBE v1 binary frame into canonical [`view::Event`]s.
+/// Decode one Kalshi Predictions SBE v1 binary frame into canonical [`view::Event`]s using the
+/// default NO-price mode (`use_yes_price = false`).
 pub fn decode_sbe(
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    decode_sbe_with_price_mode(channel, account, stream_id, payload, false)
+}
+
+/// Decode one Kalshi Predictions SBE v1 binary frame with explicit session `use_yes_price` mode:
+/// when `use_yes_price == false` (Kalshi default), NO book levels are inverted via `1 - no_px`
+/// into YES-price space; when `use_yes_price == true`, NO levels are already in YES-price space.
+pub fn decode_sbe_with_price_mode(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+    use_yes_price: bool,
 ) -> Result<Vec<Event>, DecodeError> {
     let mut cur = SbeCursor::new(payload, channel);
     let block_len = usize::from(cur.u16()?);
@@ -518,8 +533,13 @@ pub fn decode_sbe(
                 let qty = q_scaled_i64(cur.i64()?, 100);
                 advance_block_tail(&mut cur, gstart, no_bl, 10)?;
                 if qty.is_positive() {
+                    let ask_px = if use_yes_price {
+                        no_px
+                    } else {
+                        Q::one().sub(&no_px)
+                    };
                     asks.push(BookLevel {
-                        price: Q::one().sub(&no_px),
+                        price: ask_px,
                         qty,
                     });
                 }
@@ -559,7 +579,14 @@ pub fn decode_sbe(
             }
             let (side, price) = match side_code {
                 1 => (Side::Buy, raw_px),
-                2 => (Side::Sell, Q::one().sub(&raw_px)),
+                2 => (
+                    Side::Sell,
+                    if use_yes_price {
+                        raw_px
+                    } else {
+                        Q::one().sub(&raw_px)
+                    },
+                ),
                 other => {
                     return Err(cur.err(format!("sbe orderbook delta unknown marketSide {other}")))
                 }
@@ -578,9 +605,9 @@ pub fn decode_sbe(
             }])
         }
         T_TRADE => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             let qty = q_scaled_i64(cur.i64()?, 100);
-            let _event_ts_ms = cur.i64()?;
+            let event_ts_ms = cur.i64()?;
             let price = q_centicents_u16(cur.u16()?);
             let taker_side_code = cur.u8()?;
             let _is_block = cur.u8()?;
@@ -599,6 +626,8 @@ pub fn decode_sbe(
                 price,
                 qty,
                 trade_id: format_uuid(&trade_uuid),
+                event_ts: sending_ts_opt(event_ts_ms),
+                sending_ts: sending_ts_opt(sending_ts_ms),
             }])
         }
         T_TICKER => {
@@ -1708,10 +1737,10 @@ mod tests {
 
     #[test]
     fn decodes_sbe_trade_orderbook_delta_and_cfbenchmarks_5hz_exactly() {
-        // Template 4: Trade (blockLength = 68)
+        // Template 4: Trade (blockLength = 68) with distinct native eventTsMs vs sendingTsMs
         let mut trade = Vec::new();
         push_header(&mut trade, 68, T_TRADE);
-        push_delivery(&mut trade, 2, 77, 1_796_957_000_000, 0);
+        push_delivery(&mut trade, 2, 77, 1_796_957_000_050, 0);
         trade.extend_from_slice(&250i64.to_le_bytes()); // 2.50 contracts
         trade.extend_from_slice(&1_796_957_000_000i64.to_le_bytes());
         trade.extend_from_slice(&4_325u16.to_le_bytes()); // $0.4325
@@ -1723,12 +1752,41 @@ mod tests {
         let evs = decode_sbe("ws/v2", "k", 9, &trade).expect("trade");
         assert!(matches!(
             evs.as_slice(),
-            [Event::TradePrint { side: Some(Side::Buy), price, qty, .. }]
-                if *price == q("0.4325") && *qty == q("2.5")
+            [Event::TradePrint {
+                side: Some(Side::Buy),
+                price,
+                qty,
+                event_ts: Some(ev_ts),
+                sending_ts: Some(sd_ts),
+                ..
+            }] if *price == q("0.4325")
+                && *qty == q("2.5")
+                && *ev_ts == crate::num::unix_millis_instant("kalshi", 1_796_957_000_000)
+                && *sd_ts == crate::num::unix_millis_instant("kalshi", 1_796_957_000_050)
         ));
 
-        // Template 2: OrderbookDelta (NO side inverted to YES ask, blockLength = 75)
+        // Template 2: OrderbookDelta (default NO-price mode inverts $0.38 -> $0.62;
+        // `use_yes_price=true` keeps $0.38 directly in YES-price space).
         let mut delta = Vec::new();
+        push_header(&mut delta, 75, T_ORDERBOOK_DELTA);
+        push_delivery(&mut delta, 1, 99, 1_796_957_000_000, 0);
+        delta.extend_from_slice(&1u64.to_le_bytes()); // clock
+        delta.extend_from_slice(&[0u8; 16]); // market_id
+        delta.extend_from_slice(&3_800u16.to_le_bytes()); // NO price $0.38 -> YES ask $0.62
+        delta.extend_from_slice(&1_500i64.to_le_bytes());
+        delta.push(2); // NO side
+        delta.extend_from_slice(&1_796_957_000_000i64.to_le_bytes());
+        push_utf8(&mut delta, "KXBTC-26DEC-T100K");
+        let yes_mode_evs =
+            decode_sbe_with_price_mode("ws/v2", "k", 9, &delta, true).expect("yes-mode delta");
+        assert!(matches!(
+            yes_mode_evs.as_slice(),
+            [Event::BookUpdates { updates, .. }]
+                if updates.len() == 1
+                && updates[0].side == Side::Sell
+                && updates[0].price == q("0.38")
+        ));
+        delta.clear();
         push_header(&mut delta, 75, T_ORDERBOOK_DELTA);
         push_delivery(&mut delta, 1, 99, 1_796_957_000_000, 0);
         delta.extend_from_slice(&1u64.to_le_bytes()); // clock

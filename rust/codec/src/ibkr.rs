@@ -3470,6 +3470,10 @@ impl IbkrSessionFold {
                 if !price.is_positive() || !qty.is_positive() {
                     return Ok(Vec::new());
                 }
+                let event_ts = match ts_s.parse::<i64>() {
+                    Ok(ms) if ms > 0 => Some(crate::num::unix_millis_instant(ORIGIN, ms)),
+                    _ => None,
+                };
                 Ok(vec![Event::TradePrint {
                     origin: ORIGIN.to_owned(),
                     listing: listing_agreement(&sub.listing_code),
@@ -3477,6 +3481,8 @@ impl IbkrSessionFold {
                     price,
                     qty,
                     trade_id: format!("ibkr:{req_id}:{ts_s}"),
+                    event_ts,
+                    sending_ts: None,
                 }])
             }
             TwsMessage::ManagedAccounts { accounts } => {

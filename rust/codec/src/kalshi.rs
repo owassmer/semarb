@@ -40,18 +40,39 @@ fn source(code: &str) -> Source {
 }
 
 /// Decode one Kalshi REST or WebSocket (JSON or Predictions SBE v1 binary) payload by exact
-/// channel name.
+/// channel name using the default NO-price book mode (`use_yes_price = false`).
 pub fn decode(
     channel: &str,
     account: &str,
     stream_id: u64,
     payload: &[u8],
 ) -> Result<Vec<Event>, DecodeError> {
+    decode_with_price_mode(channel, account, stream_id, payload, false)
+}
+
+/// Decode one Kalshi REST or WebSocket payload with explicit session `use_yes_price` mode for
+/// `ws/v2` orderbook snapshots and deltas.
+pub fn decode_with_price_mode(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+    use_yes_price: bool,
+) -> Result<Vec<Event>, DecodeError> {
     if channel == "ws/v2" && !payload.is_empty() && payload[0] != b'{' {
-        return crate::kalshi_sbe::decode_sbe(channel, account, stream_id, payload);
+        return crate::kalshi_sbe::decode_sbe_with_price_mode(
+            channel,
+            account,
+            stream_id,
+            payload,
+            use_yes_price,
+        );
     }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
+    if channel == "ws/v2" {
+        return decode_ws(channel, account, stream_id, &val, use_yes_price);
+    }
     match channel {
         "rest/balance" => decode_balance(channel, account, &val),
         "rest/fills" | "rest/historical_fills" => decode_fills(channel, account, &val),
@@ -89,7 +110,7 @@ pub fn decode(
         | "rest/event"
         | "rest/multivariate_events" => decode_markets_or_events(channel, &val),
         "rest/series" => decode_series(channel, &val),
-        "ws/v2" => decode_ws(channel, account, stream_id, &val),
+        "ws/v2" => decode_ws(channel, account, stream_id, &val, use_yes_price),
         other => {
             if let Some(city) = strip_weather_channel_city(other) {
                 return decode_weather_index(other, city, &val);
@@ -2174,6 +2195,7 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
                 legs.push(RfqLegSelection {
                     event_id: ev,
                     market_id: mk.to_owned(),
+                    listing: Some(listing(mk)),
                     side,
                     yes_settlement_value,
                 });
@@ -2213,6 +2235,9 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
                     .map(ToOwned::to_owned),
                 allowed_leg_misses,
                 legs,
+                target_cost_excludes_fees: r
+                    .get("target_cost_excludes_fees")
+                    .and_then(Value::as_bool),
                 target_cost,
                 ..RfqDetails::default()
             })),
@@ -2455,6 +2480,7 @@ fn decode_ws(
     account: &str,
     stream_id: u64,
     val: &Value,
+    use_yes_price: bool,
 ) -> Result<Vec<Event>, DecodeError> {
     let msg_type = val
         .get("type")
@@ -2472,6 +2498,9 @@ fn decode_ws(
                 .ok_or_else(|| {
                     DecodeError::new(ORIGIN, channel, "snapshot missing market_ticker")
                 })?;
+            let msg_yes_mode = use_yes_price
+                || m.get("use_yes_price").and_then(Value::as_bool) == Some(true)
+                || val.get("use_yes_price").and_then(Value::as_bool) == Some(true);
             let bids = parse_kalshi_levels(
                 channel,
                 m.get("yes_dollars_fp")
@@ -2484,7 +2513,7 @@ fn decode_ws(
                 m.get("no_dollars_fp")
                     .or_else(|| m.get("no_dollars"))
                     .and_then(Value::as_array),
-                true,
+                !msg_yes_mode,
             )?;
             Ok(vec![Event::BookSnapshot {
                 origin: ORIGIN.to_owned(),
@@ -2515,9 +2544,19 @@ fn decode_ws(
                 .or_else(|| m.get("delta"))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "delta missing delta_fp"))?;
             let delta_qty = parse_q_value(ORIGIN, channel, "delta_fp", delta_val)?;
+            let msg_yes_mode = use_yes_price
+                || m.get("use_yes_price").and_then(Value::as_bool) == Some(true)
+                || val.get("use_yes_price").and_then(Value::as_bool) == Some(true);
             let (side, price) = match side_str {
                 "yes" => (Side::Buy, raw_px),
-                "no" => (Side::Sell, Q::one().sub(&raw_px)),
+                "no" => (
+                    Side::Sell,
+                    if msg_yes_mode {
+                        raw_px
+                    } else {
+                        Q::one().sub(&raw_px)
+                    },
+                ),
                 other => {
                     return Err(DecodeError::new(
                         ORIGIN,
@@ -2614,6 +2653,20 @@ fn decode_ws(
                     ))
                 }
             };
+            let event_ts = m.get("ts").and_then(Value::as_i64).and_then(|ts| {
+                if ts > 100_000_000_000 {
+                    Some(unix_millis_instant(ORIGIN, ts))
+                } else if ts > 0 {
+                    Some(unix_secs_instant(ORIGIN, ts))
+                } else {
+                    None
+                }
+            });
+            let sending_ts = val
+                .get("sending_ts_ms")
+                .and_then(Value::as_i64)
+                .filter(|&ms| ms > 0)
+                .map(|ms| unix_millis_instant(ORIGIN, ms));
             Ok(vec![Event::TradePrint {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
@@ -2621,6 +2674,8 @@ fn decode_ws(
                 price,
                 qty,
                 trade_id,
+                event_ts,
+                sending_ts,
             }])
         }
         "market_lifecycle_v2" | "multivariate_market_lifecycle" | "cover_market_lifecycle" => {
@@ -3490,6 +3545,7 @@ fn decode_ws(
                     legs.push(RfqLegSelection {
                         event_id: ev,
                         market_id: mk.to_owned(),
+                        listing: Some(listing(mk)),
                         side: leg_side,
                         yes_settlement_value,
                     });
@@ -3522,6 +3578,9 @@ fn decode_ws(
                     allowed_leg_misses,
                     legs,
                     target_cost,
+                    target_cost_excludes_fees: m
+                        .get("target_cost_excludes_fees")
+                        .and_then(Value::as_bool),
                     yes_bid,
                     yes_qty,
                     no_bid,
@@ -4790,6 +4849,10 @@ fn decode_margin_trades(channel: &str, val: &Value) -> Result<Vec<Event>, Decode
             Some(s) => s.to_owned(),
             None => String::new(),
         };
+        let event_ts = t
+            .get("created_time")
+            .and_then(Value::as_str)
+            .and_then(|s| parse_rfc3339("kalshi-margin", s));
         events.push(Event::TradePrint {
             origin: "kalshi-margin".to_owned(),
             listing: margin_listing(ticker),
@@ -4797,6 +4860,8 @@ fn decode_margin_trades(channel: &str, val: &Value) -> Result<Vec<Event>, Decode
             price: px,
             qty,
             trade_id,
+            event_ts,
+            sending_ts: None,
         });
     }
     Ok(events)

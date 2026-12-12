@@ -673,28 +673,12 @@ fn append_with_known_class(
 
 fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bool {
     let stamp = clock::now();
-    let class = match &record {
-        Record::Frame {
-            origin,
-            channel,
-            account,
-            direction: Direction::In,
-            kind,
-            payload,
-            ..
-        } if codec::frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
-            StorageClass::Rolling
-        }
-        Record::Began { .. }
-        | Record::Stopped { .. }
-        | Record::Word { .. }
-        | Record::OrderIntent { .. }
-        | Record::OrderOutcome { .. }
-        | Record::Forecast { .. }
-        | Record::EconomicDecision { .. }
-        | Record::Frame { .. } => StorageClass::Permanent,
-    };
-    append_with_known_class(sink, stop, stamp, record, class)
+    if sink.enqueue_classify(stamp, record, true) {
+        true
+    } else {
+        stop.trigger("tape_write_error");
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2762,36 +2746,19 @@ fn process_ws_payload(
     }
     let first_frame = !*seen_first_in;
     *seen_first_in = true;
-    let is_rolling = !first_frame
-        && codec::frame_is_rolling_market_data(
-            origin,
-            &spec.channel,
-            account,
-            frame_kind,
-            &payload,
-        );
-    if !is_rolling && frame_kind == 1 {
-        if payload.windows(4).any(|w| w == b"http") {
-            enqueue_governing_from_frame(
-                governing,
-                origin,
-                &spec.channel,
-                account,
-                stream_id,
-                &payload,
-                None,
-            );
-        }
-        publish_ws_lifecycle_symbols(origin, &spec.channel, account, stream_id, &payload, symbol_bus);
-    }
-    let storage_class = if is_rolling {
-        StorageClass::Rolling
+    // Clone raw JSON bytes ONLY for the rare non-binary frames that may carry governing URLs or
+    // new-listing lifecycle announcements so the hot `enqueue_classify` path stays zero-copy and
+    // offloads `frame_is_rolling_market_data` strictly onto the `tape-writer` thread (`B3`).
+    let post_enqueue_scan = if frame_kind == 1
+        && (payload.windows(4).any(|w| w == b"http")
+            || payload.windows(10).any(|w| w == b"_lifecycle")
+            || payload.windows(10).any(|w| w == b"\"status\":\""))
+    {
+        Some(payload.clone())
     } else {
-        StorageClass::Permanent
+        None
     };
-    if !append_with_known_class(
-        sink,
-        stop,
+    if !sink.enqueue_classify(
         stamp,
         Record::Frame {
             stream_id,
@@ -2802,12 +2769,34 @@ fn process_ws_payload(
             kind: frame_kind,
             payload,
         },
-        storage_class,
+        !first_frame,
     ) {
+        stop.trigger("tape_write_error");
         return WsFrameOutcome {
             action: WsFrameAction::Stop,
             sub_acked,
         };
+    }
+    if let Some(scan_payload) = post_enqueue_scan {
+        if scan_payload.windows(4).any(|w| w == b"http") {
+            enqueue_governing_from_frame(
+                governing,
+                origin,
+                &spec.channel,
+                account,
+                stream_id,
+                &scan_payload,
+                None,
+            );
+        }
+        publish_ws_lifecycle_symbols(
+            origin,
+            &spec.channel,
+            account,
+            stream_id,
+            &scan_payload,
+            symbol_bus,
+        );
     }
     WsFrameOutcome {
         action: if should_reconnect {

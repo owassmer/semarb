@@ -18,7 +18,7 @@ use exact::text::Text;
 use serde_json::Value;
 use view::{
     AccountFact, Event, LifecycleKind, OrderFeeInputs, OrderIntent, PositionFact, PostingInputs,
-    RfqAction, RfqDetails, SettlementClaimInput, StatedValue, TermRole,
+    RfqAction, RfqDetails, RfqLegSelection, SettlementClaimInput, StatedValue, TermRole,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
@@ -1719,6 +1719,13 @@ fn decode_ws_markets(
                 ))
             }
         };
+        let event_ts = tr
+            .get("executedTime")
+            .or_else(|| tr.get("tradeTime"))
+            .or_else(|| tr.get("timestamp"))
+            .or_else(|| tr.get("transactTime"))
+            .and_then(Value::as_str)
+            .and_then(|s| parse_rfc3339(ORIGIN, s));
         return Ok(vec![Event::TradePrint {
             origin: ORIGIN.to_owned(),
             listing: listing(slug),
@@ -1726,6 +1733,8 @@ fn decode_ws_markets(
             price,
             qty,
             trade_id,
+            event_ts,
+            sending_ts: None,
         }]);
     }
     if let Some(err) = val.get("error") {
@@ -1912,6 +1921,13 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     ))
                 }
             };
+            let event_ts = rt
+                .get("executedTime")
+                .or_else(|| rt.get("tradeTime"))
+                .or_else(|| rt.get("timestamp"))
+                .or_else(|| rt.get("transactTime"))
+                .and_then(Value::as_str)
+                .and_then(|s| parse_rfc3339(ORIGIN, s));
             return Ok(vec![Event::TradePrint {
                 origin: ORIGIN.to_owned(),
                 listing: listing(slug),
@@ -1919,6 +1935,8 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 price,
                 qty,
                 trade_id,
+                event_ts,
+                sending_ts: None,
             }]);
         }
         for (key, action) in [
@@ -1974,18 +1992,72 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.price", v)?),
                     None => None,
                 };
+                let target_cost = match inner
+                    .get("cashOrderQty")
+                    .or_else(|| inner.get("cashOrderQtyDecimal"))
+                    .filter(|v| !v.is_null())
+                {
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.cashOrderQty", v)?),
+                    None => None,
+                };
+                let mut legs = Vec::new();
+                if let Some(arr) = inner.get("comboLegs").and_then(Value::as_array) {
+                    for leg in arr {
+                        let Some(sym) = leg
+                            .get("symbol")
+                            .or_else(|| leg.get("marketSlug"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let leg_side = match leg.get("side").and_then(Value::as_str) {
+                            Some("SIDE_BUY" | "ORDER_SIDE_BUY" | "BUY") => Some(Side::Buy),
+                            Some("SIDE_SELL" | "ORDER_SIDE_SELL" | "SELL") => Some(Side::Sell),
+                            None | Some("" | "SIDE_UNSPECIFIED" | "ORDER_SIDE_UNSPECIFIED") => None,
+                            Some(other) => {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    format!("unexpected PMUS comboLeg side {other:?}"),
+                                ))
+                            }
+                        };
+                        legs.push(RfqLegSelection {
+                            event_id: None,
+                            market_id: sym.to_owned(),
+                            listing: Some(listing(sym)),
+                            side: leg_side,
+                            yes_settlement_value: None,
+                        });
+                    }
+                }
+                let native_ts = inner
+                    .get("updatedTime")
+                    .or_else(|| inner.get("createdTime"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_rfc3339(ORIGIN, s));
                 let quote_id = inner
                     .get("quoteId")
                     .or_else(|| obj.get("quoteId"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                let details = quote_id.map(|qid| {
-                    Box::new(RfqDetails {
-                        quote_id: Some(qid),
+                let has_details = quote_id.is_some()
+                    || target_cost.is_some()
+                    || !legs.is_empty()
+                    || native_ts.is_some();
+                let details = if has_details {
+                    Some(Box::new(RfqDetails {
+                        quote_id,
+                        legs,
+                        target_cost,
+                        native_ts,
                         ..RfqDetails::default()
-                    })
-                });
+                    }))
+                } else {
+                    None
+                };
                 return Ok(vec![Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(slug),
@@ -2221,5 +2293,51 @@ mod tests {
             );
             assert!(matches!(evs_adv[0], Event::ListingDeclared { .. }));
         }
+    }
+
+    #[test]
+    fn decodes_real_pmus_rfq_created_fixture_with_13_combo_legs_and_cash_order_qty() {
+        let fixture_raw =
+            include_bytes!("../../../rows/evidence/fixtures/polymarket-us/rfq_created.json");
+        let wrap: Value = serde_json::from_slice(fixture_raw).expect("valid fixture json");
+        let payload = serde_json::to_vec(wrap.get("payload").expect("payload")).expect("bytes");
+        let evs = decode("ws/private", "acct", 1, &payload).expect("decode rfq_created");
+        assert_eq!(evs.len(), 1);
+        let Event::RfqSignal {
+            rfq_id,
+            action,
+            qty,
+            price,
+            details,
+            ..
+        } = &evs[0]
+        else {
+            panic!("expected RfqSignal");
+        };
+        assert_eq!(rfq_id, "c3328b96-0ccc-4a54-b47b-1ca7dc427891");
+        assert_eq!(*action, RfqAction::Created);
+        assert!(qty.is_none());
+        assert!(
+            price.is_none(),
+            "cashOrderQty must NOT be conflated with unit price"
+        );
+        let det = details.as_ref().expect("RfqDetails present");
+        assert!(det.target_cost == Some(Q::from_u64(10)));
+        assert!(det.native_ts.is_some());
+        assert_eq!(det.legs.len(), 13);
+        assert_eq!(
+            det.legs[0].market_id,
+            "astatc-nba-lac-min-2026-12-06-pts-ayodos-gte10"
+        );
+        assert!(matches!(det.legs[0].side, Some(Side::Buy)));
+        let leg_ag = det.legs[0]
+            .listing
+            .as_ref()
+            .expect("scoped child Agreement present");
+        assert_eq!(leg_ag.id().registry(), b"polymarket-us market");
+        assert_eq!(
+            leg_ag.id().code(),
+            b"astatc-nba-lac-min-2026-12-06-pts-ayodos-gte10"
+        );
     }
 }

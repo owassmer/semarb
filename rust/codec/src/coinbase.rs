@@ -1158,6 +1158,10 @@ fn decode_ws_market(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Ev
                             ))
                         }
                     };
+                    let event_ts = tr
+                        .get("time")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_rfc3339(ORIGIN, s));
                     events.push(Event::TradePrint {
                         origin: ORIGIN.to_owned(),
                         listing: listing(pid),
@@ -1165,6 +1169,8 @@ fn decode_ws_market(channel: &str, stream_id: u64, val: &Value) -> Result<Vec<Ev
                         price,
                         qty,
                         trade_id,
+                        event_ts,
+                        sending_ts: None,
                     });
                 }
             }

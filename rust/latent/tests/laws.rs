@@ -106,6 +106,8 @@ fn disjoint_subjects_commute_and_batched_matches_incremental_to_the_bit() {
         price: q(61, 100),
         qty: Q::from_u64(5),
         trade_id: "t1".to_owned(),
+        event_ts: None,
+        sending_ts: None,
     };
 
     let mut v1 = View::new();
@@ -580,6 +582,8 @@ fn action_size_moves_only_the_intervention_even_on_a_mixed_receipt() {
         price: q(1, 5),
         qty: Q::one(),
         trade_id: "public".into(),
+        event_ts: None,
+        sending_ts: None,
     };
     let action = |size| Event::Fill {
         origin: "exchange".into(),
@@ -669,6 +673,8 @@ fn a_decode_error_is_not_an_observation_and_pass_is_noop_with_bounded_memory() {
             price: q(50, 100),
             qty: Q::from_u64(1),
             trade_id: "t1".to_owned(),
+            event_ts: None,
+            sending_ts: None,
         }],
     );
     step_both(
@@ -685,6 +691,8 @@ fn a_decode_error_is_not_an_observation_and_pass_is_noop_with_bounded_memory() {
             price: q(50, 100),
             qty: Q::from_u64(1),
             trade_id: "t2".to_owned(),
+            event_ts: None,
+            sending_ts: None,
         }],
     );
     let heap_before = state.heap_bytes();
@@ -703,6 +711,8 @@ fn a_decode_error_is_not_an_observation_and_pass_is_noop_with_bounded_memory() {
                 price: q(50, 100),
                 qty: Q::from_u64(1),
                 trade_id: format!("t{i}"),
+                event_ts: None,
+                sending_ts: None,
             }],
         );
     }

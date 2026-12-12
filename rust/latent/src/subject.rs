@@ -175,6 +175,8 @@ mod tests {
             price: Q::one(),
             qty: Q::one(),
             trade_id: "trade".to_owned(),
+            event_ts: None,
+            sending_ts: None,
         };
         assert!(matches!(
             Subject::of_event(&public).as_slice(),

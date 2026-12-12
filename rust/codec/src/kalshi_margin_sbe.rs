@@ -427,9 +427,9 @@ pub fn decode_sbe(
             }])
         }
         T_TRADE => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             let qty = q_scaled_i64(cur.i64()?, 100);
-            let _event_ts_ms = cur.i64()?;
+            let event_ts_ms = cur.i64()?;
             let price = q_scaled_i64(cur.i64()?, 10_000);
             let side_code = cur.u8()?;
             let side = decode_book_side(&cur, side_code)?;
@@ -437,6 +437,16 @@ pub fn decode_sbe(
             let trade_uuid = cur.uuid()?;
             advance_block_tail(&mut cur, block_start, block_len, 74)?;
             let ticker = cur.utf8_data()?;
+            let event_ts = if event_ts_ms > 0 {
+                Some(crate::num::unix_millis_instant(ORIGIN, event_ts_ms))
+            } else {
+                None
+            };
+            let sending_ts = if sending_ts_ms > 0 {
+                Some(crate::num::unix_millis_instant(ORIGIN, sending_ts_ms))
+            } else {
+                None
+            };
             Ok(vec![Event::TradePrint {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
@@ -444,6 +454,8 @@ pub fn decode_sbe(
                 price,
                 qty,
                 trade_id: format_uuid(&trade_uuid),
+                event_ts,
+                sending_ts,
             }])
         }
         T_TICKER => {

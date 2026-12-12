@@ -90,11 +90,14 @@ pub enum LifecycleKind {
 }
 
 /// One leg selected inside a combinatorial RFQ or multi-leg quote (e.g., Kalshi MVE
-/// `mveSelectedLegs` / `RfqBatchCreated` legs).
+/// `mveSelectedLegs` / `RfqBatchCreated` legs or PMUS `comboLegs`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RfqLegSelection {
     pub event_id: Option<String>,
     pub market_id: String,
+    /// Scoped child [`Agreement`] in the venue's native market registry (`Some(...)` whenever
+    /// decoded from a venue codec so consumers never synthesize venue registry strings).
+    pub listing: Option<Agreement>,
     /// Selected outcome side (`Side::Buy` = YES / long, `Side::Sell` = NO / short, `None` if absent).
     pub side: Option<Side>,
     /// Stated YES settlement value when already fixed/published on the wire.
@@ -104,8 +107,9 @@ pub struct RfqLegSelection {
 /// Lossless venue-agnostic combinatorial and quote metadata attached to [`Event::RfqSignal`].
 ///
 /// Explicitly separates total spend budgets (`target_cost`) from unit prices, preserves `Some(0)`
-/// vs `None` (`allowed_leg_misses`), preserves distinct `quote_id` alongside `rfq_id`, and carries
-/// native/send timestamps with zero private cash inputs.
+/// vs `None` (`allowed_leg_misses`), preserves explicit `target_cost_excludes_fees` (`Some(true)`
+/// / `Some(false)` distinct from `None` when omitted on SBE), preserves distinct `quote_id`
+/// alongside `rfq_id`, and carries native/send timestamps with zero private cash inputs.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RfqDetails {
     pub quote_id: Option<String>,
@@ -115,6 +119,10 @@ pub struct RfqDetails {
     pub allowed_leg_misses: Option<u8>,
     pub legs: Vec<RfqLegSelection>,
     pub target_cost: Option<Q>,
+    /// Explicit fee-inclusion mode for `target_cost` (`Some(true)` = principal-only with taker
+    /// fees charged on top; `Some(false)` = target cost caps principal + fees; `None` = omitted
+    /// by the wire schema such as Kalshi SBE `bc790e31`).
+    pub target_cost_excludes_fees: Option<bool>,
     pub yes_bid: Option<Q>,
     pub yes_qty: Option<Q>,
     pub no_bid: Option<Q>,
@@ -391,6 +399,10 @@ pub enum Event {
         price: Q,
         qty: Q,
         trade_id: String,
+        /// Exchange-native execution timestamp when published on the wire (`None` if omitted).
+        event_ts: Option<UtcInstant>,
+        /// Exchange gateway sending timestamp when published on the wire (`None` if omitted).
+        sending_ts: Option<UtcInstant>,
     },
     /// Request-for-quote (RFQ) or quote lifecycle signal on a listing (Kalshi `communications`,
     /// PMUS `ws/private` `rfqEvent`, or REST RFQ polls). Public creations/deletions are rolling;

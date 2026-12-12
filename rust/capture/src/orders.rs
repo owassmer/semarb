@@ -2054,6 +2054,7 @@ mod tests {
                     legs: vec![RfqLegSelection {
                         event_id: Some("EV-1".to_owned()),
                         market_id: "MK-1".to_owned(),
+                        listing: Some(Agreement::of(Scoped::of(b"kalshi market", b"MK-1"))),
                         side: Some(Side::Buy),
                         yes_settlement_value: None,
                     }],

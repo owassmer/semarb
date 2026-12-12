@@ -32,7 +32,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--max-scopes N] [--max-records N] [--max-rolling N] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -135,11 +135,13 @@ fn run() -> Result<(), String> {
     let mut shadow_issue: Option<u64> = None;
     let mut shadow_output: Option<String> = None;
     let mut persist_economic = false;
+    let mut keeper_only = false;
     let mut archive: Option<String> = None;
     let mut blob_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--persist-economic" => persist_economic = true,
+            "--keeper-only" => keeper_only = true,
             "--shadow-issue" => {
                 let raw = args
                     .next()
@@ -306,6 +308,12 @@ fn run() -> Result<(), String> {
     if (cmd == "decide" || cmd == "shadow") && (max_rolling.is_some() || max_records.is_some()) {
         return Err("economic decisions require the complete available tape prefix; record limits apply only to inspection".to_owned());
     }
+    if keeper_only && cmd != "reconcile" {
+        return Err("--keeper-only is strictly a bounded-RAM keeper reconciliation inspection mode and is forbidden on decisions".to_owned());
+    }
+    if keeper_only && max_rolling.is_none() && archive.is_none() {
+        max_rolling = Some(0);
+    }
     if shadow_issue.is_some() && cmd != "decide" {
         return Err("--shadow-issue requires the decide command".into());
     }
@@ -449,7 +457,24 @@ fn run() -> Result<(), String> {
             }
         }
         "reconcile" => {
-            desk.catch_up().map_err(|err| err.to_string())?;
+            if keeper_only {
+                let (records, skipped_public) = desk
+                    .catch_up_keeper_only()
+                    .map_err(|err| err.to_string())?;
+                println!(
+                    "MODE=keeper-only (bounded-RAM keeper-history projection; omits displayed books & unowned public listings; NOT a full-market decision) cut={} records={} skipped_public={} decode_errors={} max_rolling={}",
+                    desk.view().cut_u64(),
+                    records,
+                    skipped_public,
+                    desk.counts().decode_errors,
+                    match max_rolling {
+                        Some(v) => v.to_string(),
+                        None => "all".to_owned(),
+                    }
+                );
+            } else {
+                desk.catch_up().map_err(|err| err.to_string())?;
+            }
             for ledger in desk.view().accounts().values() {
                 let asset = String::from_utf8_lossy(ledger.asset.id().code());
                 let status = match ledger.reconcile() {

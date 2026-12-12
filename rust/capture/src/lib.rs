@@ -254,12 +254,40 @@ fn current_exe_sha256() -> [u8; 32] {
 /// [`TapeWriter::append_batch_stamped`]. On clean stop, all feed workers join before the sender
 /// drops, guaranteeing 100% flush of buffered records with zero drops.
 pub struct AsyncTapeSink {
-    tx: SyncSender<(clock::Stamp, u64, Record, StorageClass)>,
+    /// `(stamp, enqueue_monotonic_ns, record, fixed_class_or_none_to_classify_on_writer)`.
+    tx: SyncSender<(clock::Stamp, u64, Record, Option<StorageClass>)>,
     latency: Arc<latency::LatencyRegistry>,
 }
 
 const ASYNC_TAPE_CAPACITY: usize = 262_144;
 const ASYNC_TAPE_MAX_BATCH: usize = 2048;
+
+fn resolve_storage_class(record: &Record, fixed: Option<StorageClass>) -> StorageClass {
+    if let Some(class) = fixed {
+        return class;
+    }
+    match record {
+        Record::Frame {
+            origin,
+            channel,
+            account,
+            direction: Direction::In,
+            kind,
+            payload,
+            ..
+        } if codec::frame_is_rolling_market_data(origin, channel, account, *kind, payload) => {
+            StorageClass::Rolling
+        }
+        Record::Began { .. }
+        | Record::Stopped { .. }
+        | Record::Word { .. }
+        | Record::OrderIntent { .. }
+        | Record::OrderOutcome { .. }
+        | Record::Forecast { .. }
+        | Record::EconomicDecision { .. }
+        | Record::Frame { .. } => StorageClass::Permanent,
+    }
+}
 
 impl AsyncTapeSink {
     pub fn spawn(
@@ -267,8 +295,9 @@ impl AsyncTapeSink {
         latency: Arc<latency::LatencyRegistry>,
         stop: StopSignal,
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
-        let (tx, rx) =
-            mpsc::sync_channel::<(clock::Stamp, u64, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<(clock::Stamp, u64, Record, Option<StorageClass>)>(
+            ASYNC_TAPE_CAPACITY,
+        );
         let writer_latency = Arc::clone(&latency);
         let jh = thread::Builder::new()
             .name("tape-writer".to_owned())
@@ -304,11 +333,12 @@ impl AsyncTapeSink {
                         }
                     };
                     queue_marks.clear();
-                    let push_item = |item: (clock::Stamp, u64, Record, StorageClass),
+                    let push_item = |item: (clock::Stamp, u64, Record, Option<StorageClass>),
                                      batch: &mut Vec<(clock::Stamp, Record, StorageClass)>,
                                      queue_marks: &mut Vec<(String, u64)>,
                                      market_unflushed: &mut bool| {
-                        let (stamp, enq_mono, rec, class) = item;
+                        let (stamp, enq_mono, rec, fixed_class) = item;
+                        let class = resolve_storage_class(&rec, fixed_class);
                         if class == StorageClass::Rolling {
                             *market_unflushed = true;
                         }
@@ -362,9 +392,35 @@ impl AsyncTapeSink {
         Ok((Arc::new(Self { tx, latency }), jh))
     }
 
-    /// Enqueue a pre-stamped record onto the dedicated `tape-writer` thread, recording exact
-    /// pre-queue `wire_to_enqueue` latency separately from downstream queueing and disk service.
+    /// Enqueue a pre-stamped record with an explicit [`StorageClass`] onto `tape-writer`,
+    /// recording exact pre-queue `wire_to_enqueue` latency separately from queueing and disk I/O.
     pub fn enqueue(&self, stamp: clock::Stamp, record: Record, class: StorageClass) -> bool {
+        self.enqueue_opt(stamp, record, Some(class))
+    }
+
+    /// Enqueue a pre-stamped inbound record and offload `frame_is_rolling_market_data` storage
+    /// classification onto the `tape-writer` thread so socket readers stay in the single-digit
+    /// microsecond `wire_to_enqueue` regime (`B3`). Pass `allow_rolling = false` to pin permanent.
+    pub fn enqueue_classify(
+        &self,
+        stamp: clock::Stamp,
+        record: Record,
+        allow_rolling: bool,
+    ) -> bool {
+        let fixed = if allow_rolling {
+            None
+        } else {
+            Some(StorageClass::Permanent)
+        };
+        self.enqueue_opt(stamp, record, fixed)
+    }
+
+    fn enqueue_opt(
+        &self,
+        stamp: clock::Stamp,
+        record: Record,
+        class: Option<StorageClass>,
+    ) -> bool {
         let enq_mono = clock::now().monotonic_ns;
         if let Record::Frame {
             ref origin,
