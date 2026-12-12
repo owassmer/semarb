@@ -306,6 +306,7 @@ fn reports(subject: &Subject, quantity: &Quantity) -> bool {
 
 /// A publisher's last report again, scaled by `branch.ratio`, arriving at `now`.
 fn moved_report(
+    view: &View,
     report: &ReportSnapshot,
     subject: &Subject,
     branch: &Branch,
@@ -347,8 +348,10 @@ fn moved_report(
         | Event::ForecastIssued { .. } => return Ok(None),
     }
     let dt = since(now, &Mag::from_u64(report.stamp.wall_ns));
-    encode::event(&moved_ev, subject, report.stamp, Some(&dt)).map_err(|o| LatentError::Encoding {
-        kind: o.kind.index(),
+    encode::event(&moved_ev, subject, report.stamp, Some(&dt), view).map_err(|o| {
+        LatentError::Encoding {
+            kind: o.kind.index(),
+        }
     })
 }
 
@@ -610,7 +613,8 @@ impl Latent {
             if let (Some(branch), Some(now)) = (&question.branch, &now) {
                 if reports(&reporter.subject, &branch.quantity) {
                     if let Some(report) = state.reports.get(related_key) {
-                        if let Some(encoded) = moved_report(report, &reporter.subject, branch, now)?
+                        if let Some(encoded) =
+                            moved_report(view, report, &reporter.subject, branch, now)?
                         {
                             moves.push((i, encoded));
                         }

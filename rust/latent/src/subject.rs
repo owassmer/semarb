@@ -41,7 +41,11 @@ impl Subject {
             | Event::BookSnapshot { listing, .. }
             | Event::BookUpdates { listing, .. }
             | Event::TradePrint { listing, .. }
-            | Event::RfqSignal { listing, .. }
+            | Event::RfqSignal {
+                listing,
+                action: view::RfqAction::Created | view::RfqAction::Deleted,
+                ..
+            }
             | Event::Determination { listing, .. }
             | Event::SettlementFinalized { listing } => {
                 vec![Subject::Agreement(listing.clone())]
@@ -72,7 +76,16 @@ impl Subject {
             }],
             Event::LifecycleSignal { target, .. } => vec![Subject::Agreement(target.clone())],
             Event::ClockReading { .. } | Event::Maintenance { .. } => vec![Subject::Desk],
-            Event::Fill { listing, .. } | Event::OrderState { listing, .. } => {
+            Event::RfqSignal {
+                listing,
+                action:
+                    view::RfqAction::QuoteCreated
+                    | view::RfqAction::QuoteAccepted
+                    | view::RfqAction::QuoteExecuted,
+                ..
+            }
+            | Event::Fill { listing, .. }
+            | Event::OrderState { listing, .. } => {
                 vec![Subject::Intervention(listing.clone())]
             }
             Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {

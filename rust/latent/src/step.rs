@@ -131,7 +131,7 @@ impl Latent {
                         .and_then(|kept| kept.last_wall_ns.as_ref())
                 });
                 let since_ns = previous.map(|p| since(&wall, p));
-                let encoded = encode::event(ev, subject, stamp, since_ns.as_ref())
+                let encoded = encode::event(ev, subject, stamp, since_ns.as_ref(), view)
                     .map_err(|o| LatentError::Encoding {
                         kind: o.kind.index(),
                     })?
@@ -162,6 +162,44 @@ impl Latent {
         // still advances on every record, including records with no predictive observations.
         if advances_world {
             state.now = Some(wall);
+            state.public_stamp = Some(stamp);
+        }
+        let seq = view
+            .cut_u64()
+            .checked_sub(1)
+            .ok_or(LatentError::Range("empty factor prefix"))?;
+        for event in events {
+            if matches!(
+                event,
+                Event::BookSnapshot { .. }
+                    | Event::BookUpdates { .. }
+                    | Event::TradePrint { .. }
+                    | Event::LifecycleSignal { .. }
+                    | Event::StreamTick { .. }
+            ) {
+                match state.market.observe(view, stamp, seq, event) {
+                    Ok(()) => (),
+                    Err(crate::factor::Error::InvalidTouch) => state.non_unit_touches += 1,
+                    Err(e) => {
+                        return Err(LatentError::InvalidEvidence(format!(
+                            "factor receipt: {e:?}"
+                        )))
+                    }
+                }
+            }
+            if let Event::OrderState { .. } = event {
+                match state.working.observe(seq, event) {
+                    Ok(()) => (),
+                    Err(crate::factor::Error::Dimension | crate::factor::Error::Numerical) => {
+                        state.working.censored += 1
+                    }
+                    Err(e) => {
+                        return Err(LatentError::InvalidEvidence(format!(
+                            "order receipt: {e:?}"
+                        )))
+                    }
+                }
+            }
         }
         state.cut = Some(view.cut());
         Ok(Stepped {

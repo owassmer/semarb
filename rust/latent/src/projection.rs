@@ -18,7 +18,7 @@ pub struct Conditioning {
     pub sweeps: usize,
 }
 
-fn real(q: &Q) -> Result<f64, LatentError> {
+pub(crate) fn real(q: &Q) -> Result<f64, LatentError> {
     fn value(m: &Mag) -> f64 {
         let mut x = 0.0;
         for i in (0..m.limb_len()).rev() {

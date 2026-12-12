@@ -462,6 +462,7 @@ pub(crate) fn event(
     subject: &Subject,
     stamp: Stamp,
     since_ns: Option<&Int>,
+    view: &view::View,
 ) -> Result<Option<Encoded>, EncodingOverflow> {
     let wall = Mag::from_u64(stamp.wall_ns);
     match ev {
@@ -552,10 +553,13 @@ pub(crate) fn event(
             b.finish()
         }
         Event::RfqSignal {
+            origin,
+            listing,
             side,
             qty,
             price,
             action,
+            details,
             ..
         } => {
             use view::RfqAction::*;
@@ -569,6 +573,52 @@ pub(crate) fn event(
             }
             b.opt_q(price.as_ref());
             b.opt_q(qty.as_ref());
+            // Scope names are joins, never regressors. Bind side and known
+            // fix to the referenced leg BEFORE the unordered set reduction.
+            // Neither account routing nor requester/quote identifiers enter.
+            b.flag(details.is_some());
+            if let Some(d) = details {
+                b.push(count_of(d.legs.len()));
+                b.flag(d.allowed_leg_misses.is_some());
+                b.push(match d.allowed_leg_misses {
+                    Some(n) => f32::from(n),
+                    None => 0.0,
+                });
+                b.opt_q(d.target_cost.as_ref());
+                for q in [&d.yes_bid, &d.no_bid, &d.yes_qty, &d.no_qty] {
+                    b.opt_q(q.as_ref());
+                }
+                b.opt_instant(d.native_ts.as_ref(), &wall);
+                b.opt_instant(d.sending_ts.as_ref(), &wall);
+                let mut groups = std::collections::BTreeMap::new();
+                for name in d.legs.iter().filter_map(|l| l.event_id.as_ref()) {
+                    *groups.entry(name).or_insert(0usize) += 1;
+                }
+                for leg in &d.legs {
+                    let mut row = [0.0; MEMBER];
+                    if let Some(side) = &leg.side {
+                        row[..2].copy_from_slice(&side_bits(*side));
+                    }
+                    if let Some(grade) = &leg.yes_settlement_value {
+                        row[2] = 1.0;
+                        row[3..6].copy_from_slice(&rational(grade));
+                    }
+                    let claim = crate::factor::instrument(listing, leg);
+                    if let Some(book) = view.book(origin, &claim) {
+                        for (i, level) in [(6, book.bids.first()), (13, book.asks.first())] {
+                            if let Some(level) = level {
+                                row[i] = 1.0;
+                                row[i + 1..i + 4].copy_from_slice(&rational(&level.price));
+                                row[i + 4..i + 7].copy_from_slice(&rational(&level.qty));
+                            }
+                        }
+                    }
+                    if let Some(group) = &leg.event_id {
+                        row[20] = count_of(groups[group]);
+                    }
+                    b.member(Set::Legs, &row);
+                }
+            }
             b.finish()
         }
         Event::Determination {

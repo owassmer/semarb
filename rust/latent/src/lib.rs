@@ -20,6 +20,7 @@
 //!   payout vectors through `fit_native`.
 
 mod encode;
+pub mod factor;
 mod fit;
 mod joint;
 mod model;

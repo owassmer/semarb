@@ -84,6 +84,9 @@ fn replay(model: &Latent, listing: &Agreement, steps: &[Vec<Event>]) -> (LatentS
     (state, issued.reading.answer)
 }
 
+#[path = "factor_controls.rs"]
+mod factor_controls;
+
 #[test]
 fn a_late_parent_and_revised_strike_are_exported_at_their_own_cuts() {
     use exact::name::{Quantity, Scoped};

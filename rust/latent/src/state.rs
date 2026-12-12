@@ -56,6 +56,10 @@ pub(crate) struct ReportSnapshot {
 
 /// The desk's learned state across all subjects.
 pub struct LatentState {
+    pub(crate) market: crate::factor::Filter,
+    pub(crate) working: crate::factor::WorkingOrders,
+    pub(crate) public_stamp: Option<Stamp>,
+    pub(crate) non_unit_touches: u64,
     pub(crate) encoder: Option<[u8; 32]>,
     // Allocated only on the offline training cursor, never on the live decision state.
     pub(crate) training: Option<BTreeMap<Vec<u8>, Vec<crate::encode::Encoded>>>,
@@ -77,7 +81,15 @@ impl Default for LatentState {
 
 impl LatentState {
     pub fn new() -> LatentState {
-        LatentState {
+        Self::with_window(crate::factor::Window::default()).expect("valid observation window")
+    }
+
+    pub fn with_window(window: crate::factor::Window) -> Result<Self, crate::factor::Error> {
+        Ok(LatentState {
+            market: crate::factor::Filter::new(window)?,
+            working: crate::factor::WorkingOrders::default(),
+            public_stamp: None,
+            non_unit_touches: 0,
             encoder: None,
             training: None,
             subjects: BTreeMap::new(),
@@ -87,7 +99,69 @@ impl LatentState {
             world_len: 0,
             cut: None,
             now: None,
+        })
+    }
+
+    /// Establish both past priors before the first observation. The bank of
+    /// prices, active orders, deadlines and score history is never imported.
+    pub fn warm(
+        window: crate::factor::Window,
+        first_sequence: u64,
+        public: &[u64],
+        orders: &[u64],
+    ) -> Result<Self, crate::factor::Error> {
+        let mut state = Self::with_window(window)?;
+        state.market = crate::factor::Filter::warm(window, first_sequence, public)?;
+        state.working = crate::factor::WorkingOrders::warm(crate::factor::Execution::warm(
+            first_sequence,
+            orders,
+        )?);
+        Ok(state)
+    }
+    pub fn bind_driver(
+        &mut self,
+        binding: crate::factor::Binding,
+    ) -> Result<(), crate::factor::Error> {
+        if self.cut.is_some() {
+            return Err(crate::factor::Error::Chronology);
         }
+        self.market.bind(binding)
+    }
+    pub fn market(&self) -> &crate::factor::Filter {
+        &self.market
+    }
+    pub fn working_orders(&self) -> &crate::factor::WorkingOrders {
+        &self.working
+    }
+    pub fn non_unit_touches(&self) -> u64 {
+        self.non_unit_touches
+    }
+
+    /// A non-disturbing read of an actual, still-open RFQ. Private receipts
+    /// may advance cut parity but do not age the predictive book.
+    pub fn price_request(
+        &self,
+        view: &View,
+        origin: &str,
+        id: &str,
+        integration: crate::factor::Integration,
+    ) -> Result<crate::factor::Price, crate::factor::Error> {
+        use crate::factor::Error;
+        if self.cut() != Some(&view.cut()) {
+            return Err(Error::Chronology);
+        }
+        let req = view
+            .open_rfqs()
+            .get(&(origin.to_owned(), id.to_owned()))
+            .ok_or(Error::MissingSelection)?;
+        self.market.price(
+            view,
+            origin,
+            &req.listing,
+            &req.details,
+            self.public_stamp.ok_or(Error::Chronology)?,
+            integration,
+        )
     }
 
     /// Record the exact public recurrent inputs while re-folding a training prefix.
@@ -216,6 +290,10 @@ impl LatentState {
             .keys()
             .map(|k| k.capacity() + std::mem::size_of::<ReportSnapshot>())
             .sum();
-        subjects + reporters + reports + self.universe.capacity() * std::mem::size_of::<i64>()
+        subjects
+            + reporters
+            + reports
+            + self.market.heap_bytes()
+            + self.universe.capacity() * std::mem::size_of::<i64>()
     }
 }

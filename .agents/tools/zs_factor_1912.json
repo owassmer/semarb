@@ -1,0 +1,496 @@
+{
+ "channels": [
+  [
+   "kalshi",
+   "ws/v2"
+  ]
+ ],
+ "start_cut": 0,
+ "exposure_seconds": 300,
+ "follow_seconds": 10,
+ "max_rss_mib": 2200,
+ "bucket_ns": 1000000000,
+ "lookback_ns": 60000000000,
+ "max_age_ns": 30000000000,
+ "pairs": 64,
+ "seed": 43,
+ "observation_delay_ns": 15000000,
+ "drivers": [
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXETH15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "ETHUSD_RTI"
+   ],
+   "stream": "ETHUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXETH15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "ETHUSD_RTI"
+   ],
+   "stream": "ETHUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXBTC15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "BRTI"
+   ],
+   "stream": "BRTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXBTC15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "BRTI"
+   ],
+   "stream": "BRTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXXRP15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "XRPUSD_RTI"
+   ],
+   "stream": "XRPUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXXRP15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "XRPUSD_RTI"
+   ],
+   "stream": "XRPUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXSOL15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "SOLUSD_RTI"
+   ],
+   "stream": "SOLUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXSOL15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "SOLUSD_RTI"
+   ],
+   "stream": "SOLUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXHYPE15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "HYPEUSD_RTI"
+   ],
+   "stream": "HYPEUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXHYPE15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "HYPEUSD_RTI"
+   ],
+   "stream": "HYPEUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXBNB15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "BNBUSD_RTI"
+   ],
+   "stream": "BNBUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXBNB15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "BNBUSD_RTI"
+   ],
+   "stream": "BNBUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXDOGE15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "DOGEUSD_RTI"
+   ],
+   "stream": "DOGEUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXDOGE15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "DOGEUSD_RTI"
+   ],
+   "stream": "DOGEUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXZEC15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "ZECUSD_RTI"
+   ],
+   "stream": "ZECUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXZEC15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "ZECUSD_RTI"
+   ],
+   "stream": "ZECUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXNEAR15M-26DEC111415-15"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "NEARUSD_RTI"
+   ],
+   "stream": "NEARUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXNEAR15M-26DEC111430-30"
+   ],
+   "publisher": [
+    "party",
+    "cfbenchmarks"
+   ],
+   "quantity": [
+    "cfbenchmarks",
+    "NEARUSD_RTI"
+   ],
+   "stream": "NEARUSD_RTI",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXEURUSD15M-26DEC111415-30"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.EUR/USD"
+   ],
+   "stream": "FX.EUR/USD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXEURUSD15M-26DEC111430-45"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.EUR/USD"
+   ],
+   "stream": "FX.EUR/USD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXGBPUSD15M-26DEC111415-30"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.GBP/USD"
+   ],
+   "stream": "FX.GBP/USD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXGBPUSD15M-26DEC111430-45"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.GBP/USD"
+   ],
+   "stream": "FX.GBP/USD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXUSDCAD15M-26DEC111415-30"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.USD/CAD"
+   ],
+   "stream": "FX.USD/CAD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXUSDCAD15M-26DEC111430-45"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.USD/CAD"
+   ],
+   "stream": "FX.USD/CAD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXAUDUSD15M-26DEC111415-30"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.AUD/USD"
+   ],
+   "stream": "FX.AUD/USD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXAUDUSD15M-26DEC111430-45"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.AUD/USD"
+   ],
+   "stream": "FX.AUD/USD",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXUSDMXN15M-26DEC111415-30"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.USD/MXN"
+   ],
+   "stream": "FX.USD/MXN",
+   "increasing": true
+  },
+  {
+   "origin": "kalshi",
+   "listing": [
+    "kalshi market",
+    "KXUSDMXN15M-26DEC111430-45"
+   ],
+   "publisher": [
+    "party",
+    "pyth"
+   ],
+   "quantity": [
+    "pyth",
+    "FX.USD/MXN"
+   ],
+   "stream": "FX.USD/MXN",
+   "increasing": true
+  }
+ ]
+}

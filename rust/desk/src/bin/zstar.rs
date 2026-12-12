@@ -60,6 +60,10 @@ use tape::record::{Envelope, Record};
 use tape::store::TapeReader;
 use view::{Event, LifecycleKind, ObligationKind, Stamp, View};
 
+#[path = "zstar/executions.rs"]
+mod executions;
+#[path = "zstar/factors.rs"]
+mod factors;
 #[path = "zstar/forecast.rs"]
 mod forecast;
 #[cfg(test)]
@@ -75,7 +79,7 @@ mod rfq;
 use quote_projection::{Ancestry, Projection};
 
 const USAGE: &str =
-    "usage: zstar condition TAPE MODEL DOMAIN.json PROFILE.json PANEL.json\n       zstar initialize SEED NEW_MODEL\n       zstar forecast TAPE MODEL DOMAIN.json [FAMILY.json]\n       zstar learn TAPE INITIAL_MODEL RATE\n       zstar score TAPE LOG_SERIES_TERMS\n       zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]\n       zstar rfq TAPE OUT.csv DURATION_SECONDS\n       zstar lag TAPE OUT.csv --under \"REGISTRY=CODE\" [--under ...] [--max-rss-mb N] \
+    "usage: zstar executions ORDER_ARCHIVE.json\n       zstar factors TAPE PLAN.json NEW_OUTPUT_DIR\n       zstar condition TAPE MODEL DOMAIN.json PROFILE.json PANEL.json\n       zstar initialize SEED NEW_MODEL\n       zstar forecast TAPE MODEL DOMAIN.json [FAMILY.json]\n       zstar learn TAPE INITIAL_MODEL RATE\n       zstar score TAPE LOG_SERIES_TERMS\n       zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]\n       zstar rfq TAPE OUT.csv DURATION_SECONDS\n       zstar lag TAPE OUT.csv --under \"REGISTRY=CODE\" [--under ...] [--max-rss-mb N] \
        [--only ORIGIN:CHANNEL ...] [--duration-s N] [--reference-fold]";
 
 /// The process's resident memory in MiB, where the host states it in `/proc/self/statm` (pages of
@@ -907,6 +911,8 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or_else(|| USAGE.to_owned())?;
     match cmd.as_str() {
+        "factors" => factors::run(&args.collect::<Vec<_>>()),
+        "executions" => executions::run(&args.collect::<Vec<_>>()),
         "forecast" | "score" | "learn" | "initialize" | "condition" => {
             forecast::run(&cmd, &args.collect::<Vec<_>>())
         }
