@@ -192,10 +192,15 @@ impl Desk {
     /// Fold (and optionally step `Latent` on) one tape record, returning `Ok(Some(seq))` or
     /// `Ok(None)` at current EOF.
     pub fn step_one(&mut self) -> Result<Option<u64>, DeskError> {
+        Ok(self.step_with_events()?.map(|out| out.cut))
+    }
+
+    /// Same canonical transition, moving out the decoded events and raw receipt
+    /// rather than recovering a timestamp from the view's running maximum.
+    pub(crate) fn step_with_events(&mut self) -> Result<Option<intake::FoldOutcome>, DeskError> {
         let Some(env) = self.reader.read_next().map_err(DeskError::Tape)? else {
             return Ok(None);
         };
-        let seq = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
             monotonic_ns: env.stamp.monotonic_ns,
@@ -330,7 +335,7 @@ impl Desk {
         } else if let Some((_, state)) = &mut self.latent {
             state.pass(self.fold.view());
         }
-        Ok(Some(seq))
+        Ok(Some(out))
     }
 
     /// Consume every record currently available on the tape, returning the count processed.

@@ -1,8 +1,8 @@
 //! WAL-only scorecard. A second cursor reconstructs the issue at its *original*
 //! information cut. Neither current quotes nor post-issue grades enter that replay.
-use super::calibration::{CalibrationStep, IssuedLaw, ShadowAssessment};
+use super::calibration::{CalibrationStep, IssuedLaw, ShadowAssessment, Survivor};
 use crate::Desk;
-use exact::name::{Agreement, Source};
+use exact::name::{Agreement, Scoped, Source};
 use exact::num::{Mag, Q};
 use exact::schema::{BookLevel, ParamValue};
 use intake::forecast::{close, Manifest, NativeDomain, SourceVersion, TestFamily};
@@ -64,6 +64,36 @@ fn lineage(
     Ok(sources.into_values().collect())
 }
 
+fn public_binding(view: &View, name: &Agreement, a: &SourceVersion) -> bool {
+    let Some(terms) = view.listing(name) else {
+        return false;
+    };
+    let source = Source::of(Scoped::of(&a.registry, &a.code));
+    let has_revision = view.source_lineage(&source).is_some_and(|line| {
+        line.revisions.iter().any(|r| {
+            r.has_body() && r.observed_cut == a.seq && r.version.digest.bytes() == a.sha256
+        })
+    });
+    if terms.constituting_source == source && has_revision {
+        return true;
+    }
+    terms.params.iter().any(|p| match &p.value {
+        ParamValue::Source { source: s } => s == &source && has_revision,
+        ParamValue::Inline { source: s, text } => {
+            s == &source
+                && sha256_bytes(text.bytes()) == a.sha256
+                && terms.records.contains(&Mag::from_u64(a.seq))
+        }
+        ParamValue::Asset { .. }
+        | ParamValue::Scalar { .. }
+        | ParamValue::Quantity { .. }
+        | ParamValue::Instant { .. }
+        | ParamValue::Flag { .. }
+        | ParamValue::Legs { .. }
+        | ParamValue::Agreement { .. } => false,
+    })
+}
+
 fn prepare(
     desk: &Desk,
     domain: NativeDomain,
@@ -107,13 +137,19 @@ fn prepare(
             }
         }
     }
-    if domain
-        .factors
-        .iter()
-        .flat_map(|f| &f.authority)
-        .any(|a| !sources.contains(a))
-    {
-        return Err("native authority not bound at cut".into());
+    for factor in &domain.factors {
+        for a in &factor.authority {
+            if !factor.claims.iter().any(|(registry, code)| {
+                let name = Agreement::of(Scoped::of(registry, code));
+                public_binding(view, &name, a)
+            }) {
+                return Err("native authority not bound to its own factor".into());
+            }
+            if !sources.contains(a) {
+                sources.push(a.clone());
+            }
+            seqs.insert(a.seq);
+        }
     }
     if let Some(r) = &reading {
         let bytes = desk
@@ -214,8 +250,14 @@ impl Issuer {
         })
     }
     pub fn advance(&mut self) -> Result<u64, String> {
-        self.desk.catch_up().map_err(|e| e.to_string())?;
-        if self.desk.counts().decode_errors != 0 {
+        while let Some(seq) = self.desk.step_one().map_err(|e| e.to_string())? {
+            if seq.checked_add(1) != Some(self.desk.counts().records) {
+                return Err(format!("broken issuance prefix at {seq}"));
+            }
+        }
+        if self.desk.counts().decode_errors != 0
+            || self.desk.counts().records != self.desk.view().cut_u64()
+        {
             return Err("invalid forecast prefix".into());
         }
         Ok(self.desk.view().cut_u64())
@@ -258,6 +300,15 @@ impl Issuer {
         }
         Ok(seq)
     }
+}
+
+/// A conditional assessment over the supplied independent domain, never a
+/// funding certificate. The desk is at the exclusive evidence cut, not the
+/// forecast receipt, and contains no outcomes from outside that prefix.
+pub struct CheckedAssessment {
+    pub desk: Desk,
+    pub issue: IssuedLaw,
+    pub survivors: Vec<Survivor>,
 }
 
 pub struct Journal {
@@ -393,13 +444,19 @@ impl Journal {
     }
 
     pub fn step(&mut self) -> Result<Option<u64>, String> {
-        let Some(seq) = self.desk.step_one().map_err(|e| e.to_string())? else {
+        let expected = self.desk.view().cut_u64();
+        let Some(out) = self.desk.step_with_events().map_err(|e| e.to_string())? else {
             return Ok(None);
         };
+        let seq = out.cut;
+        let stamp = out.stamp;
+        if seq != expected || seq.checked_add(1) != Some(self.desk.counts().records) {
+            return Err(format!("missing forecast evidence at {expected}"));
+        }
         if self.desk.counts().decode_errors != 0 {
             return Err(format!("invalid evidence at {seq}"));
         }
-        if let Some((reference, stamp)) = self.desk.fold.forecast_receipt() {
+        if let Some(reference) = out.forecast_receipt {
             let m = Manifest::load(&self.desk.blob_store(), reference)?;
             if self.seen.contains_key(&reference.0) {
                 self.duplicates += 1;
@@ -423,7 +480,13 @@ impl Journal {
             self.seen.insert(reference.0, i);
             self.entries.push(entry);
         }
-        for key in self.desk.fold.changed_fixes() {
+        for event in &out.events {
+            let (view::Event::Determination { listing, .. }
+            | view::Event::SettlementFinalized { listing }) = event
+            else {
+                continue;
+            };
+            let key = &scoped_key(listing.id());
             if let Some(links) = self.pending.get(key) {
                 let fix = self
                     .desk
@@ -436,6 +499,12 @@ impl Journal {
                 }
                 for &(i, j) in links {
                     let entry = &mut self.entries[i];
+                    // A socket can deliver a determination before our write but
+                    // enqueue it afterwards. Increasing tape sequence alone is
+                    // insufficient to establish prospective receipt order.
+                    if entry.first_usable.is_none() && fix.stamp.wall_ns <= entry.issue.wall_ns {
+                        return Err(format!("outcome received before physical issue at {seq}"));
+                    }
                     entry.first_usable.get_or_insert(seq);
                     if !fix.preliminary && entry.resolved[j].is_none() {
                         // A dollar per contract is not a cent, a unit of another
@@ -506,6 +575,178 @@ impl Journal {
             }
         }
         Ok(ShadowAssessment { current, history })
+    }
+
+    pub fn tape_identity(&self) -> [u8; 32] {
+        self.tape
+    }
+
+    /// Only a physically replayed, distinct issue can be selected. Deliberately
+    /// do not take a caller-constructed history or use this journal's tail view.
+    pub fn at_economic_cut(
+        &self,
+        tape: [u8; 32],
+        evidence_cut: u64,
+        issue_seq: u64,
+        compiled: &NativeDomain,
+    ) -> Result<CheckedAssessment, String> {
+        self.at_economic_cut_with_reading(tape, evidence_cut, issue_seq, compiled, None)
+    }
+
+    /// The caller supplies the independent pre-reduction domain and reader
+    /// assignment map, and must approve the protocol and its population. This
+    /// function establishes replay and arithmetic, not those external premises.
+    pub fn at_economic_cut_with_reading(
+        &self,
+        tape: [u8; 32],
+        evidence_cut: u64,
+        issue_seq: u64,
+        compiled: &NativeDomain,
+        reading: Option<&intake::forecast::Reading>,
+    ) -> Result<CheckedAssessment, String> {
+        if tape != self.tape || evidence_cut == 0 || evidence_cut > issue_seq {
+            return Err("foreign tape or acausal receipt".into());
+        }
+        let i = self
+            .entries
+            .binary_search_by_key(&issue_seq, |entry| entry.issue.seq)
+            .map_err(|_| "no distinct physical issue")?;
+        let current = &self.entries[i].issue;
+        if current.manifest.cut != evidence_cut
+            || current.manifest.domain != *compiled
+            || current.manifest.reading.as_ref() != reading
+        {
+            return Err("independent domain, cut or reader mismatch".into());
+        }
+        if current.manifest.calibration.is_none() {
+            return Err("uncalibrated issue".into());
+        }
+        // Re-read the original receipt prefix. A stale in-memory assessment must
+        // not survive a replaced tape, modified document, or lost model artifact.
+        let root = self.desk.blob_store().root().to_owned();
+        let mut audit = Self::audit(&self.dir, Some(root.clone()))?;
+        if audit.tape != tape {
+            return Err("different replay origin".into());
+        }
+        for expected in 0..=issue_seq {
+            if audit.step()? != Some(expected) {
+                return Err(format!("incomplete prefix at {expected}"));
+            }
+        }
+        if audit.entries.len() != i + 1
+            || !audit.entries.iter().zip(&self.entries).all(|(a, b)| {
+                a.issue.seq == b.issue.seq
+                    && a.issue.manifest_sha256 == b.issue.manifest_sha256
+                    && a.issue.wall_ns == b.issue.wall_ns
+            })
+        {
+            return Err("different physical issue chain".into());
+        }
+        let witness = audit.assessment(i)?;
+        if witness.history.is_empty() {
+            return Err("no prior resolved calibration evidence".into());
+        }
+        if witness
+            .history
+            .iter()
+            .map(|s| &s.issue)
+            .chain(std::iter::once(&witness.current))
+            .any(|issue| {
+                issue
+                    .manifest
+                    .domain
+                    .factors
+                    .iter()
+                    .any(|f| f.authority.is_empty())
+            })
+        {
+            return Err("unbound public authority".into());
+        }
+        let survivors = witness.invert_with_reading(compiled, evidence_cut, reading)?;
+        // Every prior settlement must come from the recorded prefix, even when
+        // the auditor has subsequently observed additional determinations.
+        for step in &witness.history {
+            let original = self
+                .entries
+                .binary_search_by_key(&step.issue.seq, |e| e.issue.seq)
+                .map_err(|_| "unrecorded calibration issue")?;
+            let stored = &self.entries[original];
+            if stored.first_usable != Some(step.first_usable)
+                || !stored
+                    .resolved
+                    .iter()
+                    .map(Option::as_ref)
+                    .eq(step.resolved.iter().map(Some))
+            {
+                return Err("calibration outcome changed on replay".into());
+            }
+        }
+        drop(audit);
+        let mut desk = Desk::open_view_only(&self.dir).map_err(|e| e.to_string())?;
+        desk.set_blob_dir(root);
+        let mut authorities: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for law in witness
+            .history
+            .iter()
+            .map(|s| &s.issue)
+            .chain(std::iter::once(&witness.current))
+        {
+            for source in law
+                .manifest
+                .domain
+                .factors
+                .iter()
+                .flat_map(|f| &f.authority)
+            {
+                authorities.entry(source.seq).or_default().push(source);
+            }
+        }
+        for expected in 0..evidence_cut {
+            let out = desk
+                .step_with_events()
+                .map_err(|e| e.to_string())?
+                .ok_or("truncated economic prefix")?;
+            if out.cut != expected {
+                return Err(format!("missing economic record {expected}"));
+            }
+            if let Some(sources) = authorities.remove(&expected) {
+                for source in sources {
+                    let id = Source::of(Scoped::of(&source.registry, &source.code));
+                    let external = desk.view().source_lineage(&id).is_some_and(|line| {
+                        line.revisions.iter().any(|r| {
+                            r.has_body()
+                                && r.version.digest.bytes() == source.sha256
+                                && r.observed_cut == expected
+                        })
+                    });
+                    // A digest also present on another declaration (or attached to
+                    // an inherited parent) does not license an arbitrary receipt.
+                    let inline=out.events.iter().any(|event|{
+                        let (view::Event::ListingDeclared {params,..}|view::Event::AgreementTerms{params,..})=event else {return false;};
+                        params.iter().any(|p|matches!(&p.value,ParamValue::Inline{source:s,text} if s==&id && sha256_bytes(text.bytes())==source.sha256))
+                    });
+                    if !external && !inline {
+                        return Err(format!("source not established at cited record {expected}"));
+                    }
+                }
+            }
+        }
+        if !authorities.is_empty() {
+            return Err("authority outside economic prefix".into());
+        }
+        if desk.view().cut_u64() != evidence_cut || desk.counts().decode_errors != 0 {
+            return Err("broken economic prefix".into());
+        }
+        current.manifest.at_receipt(
+            desk.view(),
+            Seq(evidence_cut),
+            desk.view().last_stamp().ok_or("no evidence clock")?.wall_ns,
+        )?;
+        Ok(CheckedAssessment {
+            desk,
+            issue: witness.current,
+            survivors,
+        })
     }
 
     fn rebuild(&self, model: Latent, cut: u64, training: bool) -> Result<Desk, String> {

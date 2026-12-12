@@ -43,6 +43,8 @@ pub struct FoldOutcome {
     pub stamp: Stamp,
     pub events: Vec<Event>,
     pub decode_error: Option<DecodeError>,
+    /// Only a verified joint manifest is a candidate for prospective grading.
+    pub forecast_receipt: Option<([u8; 32], u64)>,
 }
 
 fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
@@ -166,9 +168,6 @@ pub struct Fold {
     decoder: SessionDecoder,
     history: crate::history::HistoryCompiler,
     blob_store: Option<BlobStore>,
-    forecast_receipt: Option<([u8; 32], u64)>,
-    receipt_clock: Option<Stamp>,
-    changed_fixes: Vec<view::Key>,
 }
 
 impl Default for Fold {
@@ -268,9 +267,6 @@ impl Fold {
             decoder: SessionDecoder::new(),
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
-            forecast_receipt: None,
-            receipt_clock: None,
-            changed_fixes: Vec::new(),
         }
     }
 
@@ -293,16 +289,6 @@ impl Fold {
 
     pub fn view_mut(&mut self) -> &mut View {
         &mut self.view
-    }
-
-    /// Only the current envelope can be an issuance receipt. A bare historical
-    /// Forecast without its manifest never qualifies for prospective scoring.
-    pub fn forecast_receipt(&self) -> Option<(([u8; 32], u64), Stamp)> {
-        self.forecast_receipt.zip(self.receipt_clock)
-    }
-
-    pub fn changed_fixes(&self) -> &[view::Key] {
-        &self.changed_fixes
     }
 
     pub fn count(&self) -> &Count {
@@ -361,14 +347,12 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
-        self.forecast_receipt = None;
+        let mut forecast_receipt = None;
         let cut = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
             monotonic_ns: env.stamp.monotonic_ns,
         };
-        self.receipt_clock = Some(stamp);
-        self.changed_fixes.clear();
         self.count.records += 1;
         let mut events = Vec::new();
         let mut decode_error = None;
@@ -794,7 +778,7 @@ impl Fold {
                 self.count.forecasts += 1;
                 match crate::forecast::event(env, &self.view, self.blob_store.as_ref()) {
                     Ok(None) => {
-                        self.forecast_receipt = *manifest_blob;
+                        forecast_receipt = *manifest_blob;
                         self.view.advance(cut, stamp);
                     }
                     Ok(Some(ev)) => {
@@ -839,15 +823,9 @@ impl Fold {
             }
         }
 
-        for ev in &events {
-            if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } =
-                ev
-            {
-                self.changed_fixes.push(view::scoped_key(listing.id()));
-            }
-        }
         FoldOutcome {
             cut,
+            forecast_receipt,
             stamp,
             events,
             decode_error,

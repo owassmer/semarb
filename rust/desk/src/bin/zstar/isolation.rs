@@ -529,6 +529,9 @@ fn replay_checks_the_issued_law_at_its_original_cut_before_grading() {
     assert!(
         issuer.entries()[0].forecast.probabilities == replay.entries()[0].forecast.probabilities
     );
+    assert!(replay
+        .at_economic_cut(replay.tape_identity(), 1, 2, &m.domain)
+        .is_err());
     calibration_controls(&replay.entries()[0].issue);
     let old = issuer.desk().latent().unwrap().clone();
     assert!(issuer.learn(f64::NAN).is_err());
@@ -579,6 +582,149 @@ fn equal_length_public_clause_reversal_moves_the_predictive_state() {
         a != b,
         "text should reach the payout head, not just the state"
     );
+}
+
+/// Four original public GET bodies in chronological order. Receipt stamps for
+/// the injected diagnostic bets are synthetic; no credit for these as live bets.
+#[test]
+fn economic_handoff_rewinds_the_physical_receipt_and_refuses_stale_witnesses() {
+    use desk::settlement::journal::{archive_model, Journal};
+    use intake::forecast::{Hypothesis, NativeDomain, NativeFactor, SourceVersion, TestFamily};
+    use tape::blob::{digest_hex, sha256_bytes};
+    use tape::retention::StorageClass;
+    use tape::store::{TapeConfig, TapeWriter};
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(include_bytes!("btc_pair.json")).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-cut-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+    let append = |wall, rec| {
+        writer
+            .append_batch_stamped(vec![(
+                Stamp {
+                    wall_ns: wall,
+                    monotonic_ns: wall,
+                },
+                rec,
+                StorageClass::Permanent,
+            )])
+            .unwrap();
+    };
+    let raw = |index: usize| {
+        let bytes = rows[index]["body"].as_str().unwrap().as_bytes();
+        assert_eq!(
+            rows[index]["receipt"]["sha256"],
+            digest_hex(&sha256_bytes(bytes))
+        );
+        let mut rec = frame("catalog/rest_market_binary_strike.json", "rest/markets");
+        let Record::Frame { payload, .. } = &mut rec else {
+            panic!("frame")
+        };
+        *payload = bytes.to_vec();
+        (rows[index]["receipt"]["recorded"].as_u64().unwrap(), rec)
+    };
+    let mut previous = None;
+    let mut issues = Vec::new();
+    for (index, seq) in [(0, 0), (2, 4)] {
+        let (wall, active) = raw(index);
+        append(wall, active);
+        let mut journal = Journal::open(&dir, Latent::new(33), None).unwrap();
+        journal.catch_up().unwrap();
+        let listing = journal
+            .desk()
+            .view()
+            .listings()
+            .into_iter()
+            .find(|l| l.records.contains(&Mag::from_u64(seq)))
+            .unwrap();
+        let source = listing
+            .params
+            .iter()
+            .find_map(|p| {
+                if let exact::schema::ParamValue::Inline { source, text } = &p.value {
+                    if p.quantity.id().code() == b"primary rules" {
+                        return Some(SourceVersion {
+                            registry: source.id().registry().to_vec(),
+                            code: source.id().code().to_vec(),
+                            sha256: sha256_bytes(text.bytes()),
+                            seq,
+                        });
+                    }
+                }
+                None
+            })
+            .unwrap();
+        let domain = NativeDomain {
+            factors: vec![NativeFactor {
+                id: "nominal".into(),
+                asset: (b"asset".to_vec(), b"USD".to_vec()),
+                claims: vec![view::scoped_key(listing.agreement.id())],
+                outcomes: vec![vec!["0".into()], vec!["1".into()]],
+                authority: vec![source],
+            }],
+            rows: vec![vec![0], vec![1]],
+        };
+        let family = TestFamily {
+            protocol: [7; 32],
+            risk: "1/10".into(),
+            previous,
+            hypotheses: vec![Hypothesis {
+                id: [1; 32],
+                vertices: vec![vec!["1/2".into(), "1/2".into()]],
+                e: vec!["1/2".into(), "3/2".into()],
+                floor: "0".into(),
+            }],
+        };
+        let m = archive_model(journal.desk(), domain, Some(family), None, None).unwrap();
+        let bytes = serde_json::to_vec(&m).unwrap();
+        let hash = writer.blob_store().put(&bytes).unwrap();
+        previous = Some(hash);
+        // This real private frame must not leak into the economic state at c.
+        append(
+            wall + 1,
+            frame("account/rest_portfolio_balance.json", "rest/balance"),
+        );
+        append(
+            wall + 2,
+            m.record((hash, u64::try_from(bytes.len()).unwrap())),
+        );
+        let (at, settled) = raw(index + 1);
+        append(at, settled);
+        issues.push(m);
+    }
+    writer.close("test").unwrap();
+    let mut journal = Journal::audit(&dir, None).unwrap();
+    journal.catch_up().unwrap();
+    let tape = journal.tape_identity();
+    let query = &issues[1];
+    let checked = journal.at_economic_cut(tape, 5, 6, &query.domain).unwrap();
+    assert_eq!(checked.desk.view().cut_u64(), 5);
+    assert_eq!(checked.issue.seq, 6);
+    assert_eq!(checked.survivors.len(), 1);
+    assert!(checked.survivors[0].wealth == intake::forecast::number("3/2").unwrap());
+    let claim = query.domain.claims().next().unwrap();
+    assert!(checked.desk.view().payout_fix(&claim).is_none());
+    assert!(journal.desk().view().payout_fix(&claim).is_some());
+    assert_eq!(checked.desk.view().last_stamp().unwrap().wall_ns, raw(2).0);
+    assert!(journal
+        .at_economic_cut(tape, 1, 2, &issues[0].domain)
+        .is_err());
+    assert!(journal.at_economic_cut(tape, 6, 6, &query.domain).is_err());
+    assert!(journal.at_economic_cut(tape, 5, 7, &query.domain).is_err());
+    let mut foreign = tape;
+    foreign[0] ^= 1;
+    assert!(journal
+        .at_economic_cut(foreign, 5, 6, &query.domain)
+        .is_err());
+    let mut wrong = query.domain.clone();
+    wrong.factors[0].authority[0].sha256[0] ^= 1;
+    assert!(journal.at_economic_cut(tape, 5, 6, &wrong).is_err());
+    std::fs::remove_file(writer.blob_store().path_for(&query.model_sha256)).unwrap();
+    assert!(journal.at_economic_cut(tape, 5, 6, &query.domain).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
