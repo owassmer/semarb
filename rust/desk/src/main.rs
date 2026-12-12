@@ -9,6 +9,7 @@
 //! desk rulebooks TAPE
 //! desk streams TAPE
 //! desk decide TAPE [--economic-output PATH] [--persist-economic]
+//! desk decide TAPE --shadow-issue SEQ [--shadow-output PATH]
 //! desk shadow TAPE --persist-economic
 //! desk verify-economic TAPE [--archive PATH]
 //! ```
@@ -20,17 +21,18 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use desk::decide::{decide_view, format_scope_line, DecideConfig, ScopeStatus};
+use desk::decide::{
+    decide_view, format_scope_line, DecideConfig, DecisionSummary, ScopeStatus, ShadowAssessment,
+};
 use desk::Desk;
 use exact::fees::CashCheck;
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
-use latent::Latent;
 use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -38,6 +40,42 @@ fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), Str
     output.write_all(b"ECONOMIC ").map_err(|e| e.to_string())?;
     desk::persistence::write_canonical_payload(decision, &mut output)?;
     output.write_all(b"\n").map_err(|e| e.to_string())
+}
+
+fn print_assessed(assessment: &ShadowAssessment, summary: &DecisionSummary) -> Result<(), String> {
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    output.write_all(b"ASSESSED ").map_err(|e| e.to_string())?;
+    desk::persistence::write_assessed_payload(assessment, summary, &mut output)?;
+    output.write_all(b"\n").map_err(|e| e.to_string())
+}
+
+fn read_shadow_assessment(
+    tape_dir: &Path,
+    blob_dir: Option<&Path>,
+    issue_seq: u64,
+) -> Result<ShadowAssessment, String> {
+    let mut journal =
+        desk::settlement::journal::Journal::audit(tape_dir, blob_dir.map(Path::to_path_buf))?;
+    while journal.desk().view().cut_u64() <= issue_seq {
+        journal
+            .step()?
+            .ok_or_else(|| format!("evidence ends before issue {issue_seq}"))?;
+    }
+    let issue = &journal
+        .entries()
+        .iter()
+        .find(|entry| entry.issue.seq == issue_seq)
+        .ok_or_else(|| format!("record {issue_seq} is not a distinct issued law"))?
+        .issue;
+    ShadowAssessment::from_journal(
+        &journal,
+        journal.tape_identity(),
+        issue.manifest.cut,
+        issue_seq,
+        &issue.manifest.domain,
+        issue.manifest.reading.as_ref(),
+    )
 }
 
 fn format_mag(m: &Mag) -> String {
@@ -88,19 +126,35 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or_else(|| USAGE.to_owned())?;
     let tape_arg = args.next().ok_or_else(|| USAGE.to_owned())?;
-    let mut with_latent = false;
     let mut max_scopes: Option<usize> = None;
     let mut max_records: Option<u64> = None;
     let mut max_rolling: Option<u64> = None;
     let mut segments_arg: Option<usize> = None;
     let mut level_arg: i32 = tape::segment::ZSTD_LEVEL_COMPACT;
     let mut economic_output: Option<String> = None;
+    let mut shadow_issue: Option<u64> = None;
+    let mut shadow_output: Option<String> = None;
     let mut persist_economic = false;
     let mut archive: Option<String> = None;
     let mut blob_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--persist-economic" => persist_economic = true,
+            "--shadow-issue" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--shadow-issue requires a sequence".to_owned())?;
+                shadow_issue = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --shadow-issue {raw:?}: {e}"))?,
+                );
+            }
+            "--shadow-output" => {
+                shadow_output = Some(
+                    args.next()
+                        .ok_or_else(|| "--shadow-output requires a path".to_owned())?,
+                );
+            }
             "--archive" => {
                 archive = Some(
                     args.next()
@@ -113,7 +167,6 @@ fn run() -> Result<(), String> {
                         .ok_or_else(|| "--economic-output requires a path".to_owned())?,
                 );
             }
-            "--with-latent" => with_latent = true,
             "--max-scopes" => {
                 let raw = args
                     .next()
@@ -253,7 +306,13 @@ fn run() -> Result<(), String> {
     if (cmd == "decide" || cmd == "shadow") && (max_rolling.is_some() || max_records.is_some()) {
         return Err("economic decisions require the complete available tape prefix; record limits apply only to inspection".to_owned());
     }
-    if archive.is_some() && (with_latent || max_rolling.is_some()) {
+    if shadow_issue.is_some() && cmd != "decide" {
+        return Err("--shadow-issue requires the decide command".into());
+    }
+    if shadow_output.is_some() && shadow_issue.is_none() {
+        return Err("--shadow-output requires --shadow-issue".into());
+    }
+    if archive.is_some() && max_rolling.is_some() {
         return Err("verified archive replay uses the complete exact view".to_owned());
     }
 
@@ -291,16 +350,14 @@ fn run() -> Result<(), String> {
 
     let mut desk = if let Some(path) = archive.as_deref() {
         Desk::open_view_only_with_archive(tape_dir, Path::new(path)).map_err(|e| e.to_string())?
-    } else if cmd == "decide" && with_latent {
-        Desk::open(tape_dir, Latent::new(0)).map_err(|err| format!("open desk: {err}"))?
     } else if let Some(limit) = max_rolling {
         Desk::open_view_only_with_rolling_limit(tape_dir, limit)
             .map_err(|err| format!("open desk: {err}"))?
     } else {
         Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?
     };
-    if let Some(dir) = blob_dir {
-        desk.set_blob_dir(dir);
+    if let Some(dir) = &blob_dir {
+        desk.set_blob_dir(dir.clone());
     }
 
     match cmd.as_str() {
@@ -441,7 +498,8 @@ fn run() -> Result<(), String> {
         "rulebooks" => {
             desk.catch_up().map_err(|err| err.to_string())?;
             let blobs = desk.blob_store();
-            let corpus = Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
+            let corpus =
+                Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
             let compiled = Compiled::at(desk.view(), &corpus);
             println!(
                 "declarations={} shared_values={} supplied_documents={}",
@@ -451,24 +509,31 @@ fn run() -> Result<(), String> {
             );
         }
         "decide" => {
-            desk.catch_up().map_err(|err| err.to_string())?;
-            if desk.counts().decode_errors != 0 {
-                return Err(format!(
-                    "decision evidence contains {} decode errors",
-                    desk.counts().decode_errors
-                ));
-            }
-            let blobs = desk.blob_store();
-            let corpus = Corpus::from_view_with_loader(desk.view(), |digest| blobs.get_verified(digest))?;
+            let assessment = shadow_issue
+                .map(|seq| read_shadow_assessment(tape_dir, blob_dir.as_deref(), seq))
+                .transpose()?;
+            let selected = match &assessment {
+                Some(assessment) => assessment.desk(),
+                None => {
+                    desk.catch_up().map_err(|err| err.to_string())?;
+                    if desk.counts().decode_errors != 0 {
+                        return Err(format!(
+                            "decision evidence contains {} decode errors",
+                            desk.counts().decode_errors
+                        ));
+                    }
+                    &desk
+                }
+            };
+            let blobs = selected.blob_store();
+            let corpus = Corpus::from_view_with_loader(selected.view(), |digest| {
+                blobs.get_verified(digest)
+            })?;
             let config = DecideConfig {
                 max_scopes,
                 ..DecideConfig::default()
             };
-            let latent_ctx = match (desk.latent(), desk.state()) {
-                (Some(l), Some(s)) => Some((l, s)),
-                _ => None,
-            };
-            let summary = decide_view(desk.view(), &corpus, latent_ctx, &config);
+            let summary = decide_view(selected.view(), &corpus, assessment.as_ref(), &config);
             if let Some(decision) = &summary.economic {
                 if let Some(path) = &economic_output {
                     let file = std::fs::File::create(path)
@@ -478,12 +543,28 @@ fn run() -> Result<(), String> {
                     std::io::Write::flush(&mut writer)
                         .map_err(|e| format!("write economic decision: {e}"))?;
                 }
-                print_economic(decision)?;
+                match &assessment {
+                    Some(assessment) => {
+                        print_assessed(assessment, &summary)?;
+                        if let Some(path) = &shadow_output {
+                            let file = std::fs::File::create(path)
+                                .map_err(|e| format!("create assessed decision: {e}"))?;
+                            let mut writer = std::io::BufWriter::new(file);
+                            desk::persistence::write_assessed_payload(
+                                assessment,
+                                &summary,
+                                &mut writer,
+                            )?;
+                            writer.flush().map_err(|e| e.to_string())?;
+                        }
+                    }
+                    None => print_economic(decision)?,
+                }
                 if persist_economic {
                     let seq = desk::persistence::persist_live_with_blob_store(
                         tape_dir,
-                        &desk.blob_store(),
-                        desk.view(),
+                        &blobs,
+                        selected.view(),
                         decision,
                     )?;
                     println!("economic_record_seq={}", seq.0);

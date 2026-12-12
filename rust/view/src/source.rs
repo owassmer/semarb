@@ -110,6 +110,59 @@ pub struct PostingInputs {
     pub order_id: Option<String>,
 }
 
+/// Native inputs to an order-dependent fee. The execution and keeper posting remain separate;
+/// the charged amount is read from the cash ledger. The native cumulative fields establish
+/// which earlier executions are required, independently of page order or receipt cut.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrderFeeInputs {
+    pub occurrence_id: u64,
+    pub record_id: String,
+    pub posting_id: String,
+    pub order_id: String,
+    pub listing: Agreement,
+    pub role: crate::TermRole,
+    pub context: Vec<(String, String)>,
+    pub quantity: Q,
+    pub yes_price: Q,
+    pub cumulative_quantity: Option<Q>,
+    pub cumulative_fee: Option<Q>,
+    pub effective_at: Option<UtcInstant>,
+}
+
+/// Inspectable application of an order fee law to retained native executions. This is a
+/// numerical witness at the current view, not an admission token: account admission rebuilds
+/// it so later records or competing governing terms cannot leave a stale fee acceptance.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrderFeeApplication {
+    pub order_id: String,
+    pub posting_ids: Vec<String>,
+    pub record_ids: Vec<String>,
+    pub posting: exact::conservation::TermPosting,
+    pub prefix: Vec<exact::conservation::OrderFeeOccurrence>,
+    pub term: exact::conservation::CumulativeFeeTerm,
+    pub sources: Vec<SourceVersion>,
+    /// Conditions of the published declaration not established by the native occurrence.
+    /// A numerical comparison under these conditions remains conditional and cannot admit cash.
+    pub unresolved_scope: Vec<crate::TermCondition>,
+}
+
+impl OrderFeeApplication {
+    pub fn check(&self) -> exact::certificate::Verdict<Q> {
+        if !self.unresolved_scope.is_empty() {
+            return exact::certificate::Verdict::Rejected {
+                reason: exact::certificate::RejectReason::PostingTermMissing,
+            };
+        }
+        self.check_amount()
+    }
+
+    /// Numerical comparison under this declaration's explicit scope. Callers must display
+    /// `unresolved_scope` with this result; only `check()` can discharge the fee application.
+    pub fn check_amount(&self) -> exact::certificate::Verdict<Q> {
+        exact::conservation::check_cumulative_fee_posting(&self.posting, &self.prefix, &self.term)
+    }
+}
+
 /// The exact retained frame and native record identifier from which an occurrence was read.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OccurrenceSource {
@@ -167,6 +220,10 @@ pub enum ConservationRequirement {
     ApplicablePostingTerm {
         posting_id: String,
         posting_kind: Option<String>,
+    },
+    OrderFeePrefix {
+        posting_id: String,
+        order_id: String,
     },
     RetainedDocument {
         source: SourceVersion,
@@ -274,6 +331,126 @@ impl crate::View {
                 }
             }
             for id in ledger.postings.keys() {
+                if let Some(inputs) = ledger.order_fee_inputs.get(id) {
+                    if inputs.effective_at.is_none() {
+                        push(
+                            subject.clone(),
+                            Need::OccurrenceEffectiveTime {
+                                posting_id: id.clone(),
+                            },
+                        );
+                    }
+                    if !ledger
+                        .occurrence_sources
+                        .get(&inputs.occurrence_id)
+                        .is_some_and(|sources| {
+                            sources.iter().any(|record| {
+                                record.record_id == inputs.record_id
+                                    && self.has_retained_source(&record.source)
+                            })
+                        })
+                    {
+                        push(
+                            subject.clone(),
+                            Need::RetainedOccurrenceSource {
+                                posting_id: id.clone(),
+                            },
+                        );
+                    }
+                    // Applicability does not depend on having the complete execution prefix.
+                    // Resolve it independently so an earlier prefix failure cannot hide an
+                    // ambiguous law or an unestablished condition of the published schedule.
+                    let needs_term = match self.cumulative_fee_term(origin, inputs) {
+                        Ok((_, _, unresolved)) => !unresolved.is_empty(),
+                        Err(reason) => {
+                            if matches!(
+                                reason,
+                                RejectReason::AccountConflict | RejectReason::DuplicatePosting
+                            ) {
+                                push(
+                                    subject.clone(),
+                                    Need::ConflictingRecords {
+                                        details: vec![format!(
+                                            "conflicting native order fee prefix {id}"
+                                        )],
+                                    },
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    };
+                    if needs_term {
+                        push(
+                            subject.clone(),
+                            Need::ApplicablePostingTerm {
+                                posting_id: id.clone(),
+                                posting_kind: Some("cumulative_order_fee".to_owned()),
+                            },
+                        );
+                    }
+                    // A missing cumulative amount (including an unestablished denomination)
+                    // is also independent of whether a governing term can be selected.
+                    if inputs.cumulative_quantity.is_none() || inputs.cumulative_fee.is_none() {
+                        push(
+                            subject.clone(),
+                            Need::OrderFeePrefix {
+                                posting_id: id.clone(),
+                                order_id: inputs.order_id.clone(),
+                            },
+                        );
+                    }
+                    let checked =
+                        match self.order_fee_application(origin, account, &ledger.asset, id) {
+                            Ok(application) => {
+                                if !application.unresolved_scope.is_empty() {
+                                    push(
+                                        subject.clone(),
+                                        Need::ApplicablePostingTerm {
+                                            posting_id: id.clone(),
+                                            posting_kind: Some("cumulative_order_fee".to_owned()),
+                                        },
+                                    );
+                                }
+                                // Scope evidence and native prefix completeness are independent.
+                                // Report a missing earlier execution even when entry provenance
+                                // has also not arrived.
+                                application.check_amount()
+                            }
+                            Err(reason) => Verdict::Rejected { reason },
+                        };
+                    match checked {
+                        Verdict::Rejected {
+                            reason: RejectReason::IncompleteHistory,
+                        } => push(
+                            subject.clone(),
+                            Need::OrderFeePrefix {
+                                posting_id: id.clone(),
+                                order_id: inputs.order_id.clone(),
+                            },
+                        ),
+                        Verdict::Rejected {
+                            reason: RejectReason::AccountConflict | RejectReason::DuplicatePosting,
+                        } => push(
+                            subject.clone(),
+                            Need::ConflictingRecords {
+                                details: vec![format!("conflicting native order fee prefix {id}")],
+                            },
+                        ),
+                        Verdict::Rejected { .. } => push(
+                            subject.clone(),
+                            Need::ApplicablePostingTerm {
+                                posting_id: id.clone(),
+                                posting_kind: Some("cumulative_order_fee".to_owned()),
+                            },
+                        ),
+                        // An actual charged-versus-published discrepancy is a refutation, not
+                        // a missing occurrence or permission to substitute an empirical law.
+                        Verdict::Established { .. } | Verdict::Refuted { .. } => {}
+                    }
+                    continue;
+                }
                 let inputs = ledger.posting_inputs.get(id);
                 let evidence = ledger.posting_terms.get(id);
                 let occurrence_id = inputs
@@ -490,7 +667,19 @@ impl crate::View {
         &self,
         declaration: &crate::VenueTermRecord,
     ) -> Option<SourceVersion> {
-        let mut first = None;
+        self.retained_governing_sources(declaration)?
+            .into_iter()
+            .next()
+    }
+
+    /// Retain every source needed by a compound term, including secondary citations. The
+    /// single-source accessor remains convenient for scalar laws; fee applications pin all of
+    /// their governing documents alongside all of their native execution records.
+    pub fn retained_governing_sources(
+        &self,
+        declaration: &crate::VenueTermRecord,
+    ) -> Option<Vec<SourceVersion>> {
+        let mut sources = Vec::new();
         if declaration.provenance.is_empty() {
             return None;
         }
@@ -529,11 +718,11 @@ impl crate::View {
                         .position(|w| w == citation.through.as_bytes())?;
                     Some(revision.version.clone())
                 })?;
-            if first.is_none() {
-                first = Some(version);
+            if !sources.contains(&version) {
+                sources.push(version);
             }
         }
-        first
+        Some(sources)
     }
 
     /// Recheck a compiled application against the current source set. Compilation may have
@@ -574,5 +763,280 @@ impl crate::View {
             }
         }
         true
+    }
+
+    fn cumulative_fee_term(
+        &self,
+        origin: &str,
+        inputs: &OrderFeeInputs,
+    ) -> Result<
+        (
+            exact::conservation::CumulativeFeeTerm,
+            Vec<SourceVersion>,
+            Vec<crate::TermCondition>,
+        ),
+        exact::certificate::RejectReason,
+    > {
+        use crate::terms::{build_term_context, is_term_active_at};
+        use crate::{FeeFormulaSpec, OrderFeeFoldSpec, RateSource, VenueTermRule};
+        use exact::certificate::RejectReason;
+        let at = inputs
+            .effective_at
+            .as_ref()
+            .ok_or(RejectReason::PostingTermMissing)?;
+        // These are the occurrence's native tags. Today's mutable listing or account state
+        // cannot retroactively turn a historical manual order into an API order.
+        let mut names = std::collections::BTreeSet::new();
+        if inputs
+            .context
+            .iter()
+            .any(|(name, _)| name == "listing_code" || !names.insert(name.as_str()))
+        {
+            return Err(RejectReason::AccountConflict);
+        }
+        let code = String::from_utf8_lossy(inputs.listing.id().code());
+        let context = build_term_context(&code, None, &inputs.context);
+        let select = |role, applies: fn(&VenueTermRule) -> bool| {
+            let mut candidates = Vec::new();
+            for ((term_origin, _), declaration) in self.venue_terms() {
+                if term_origin != origin
+                    || !is_term_active_at(declaration, at)
+                    || !applies(&declaration.rule)
+                {
+                    continue;
+                }
+                if declaration.scope.role == role
+                    && declaration.scope.when.iter().all(|condition| {
+                        context
+                            .get(&condition.term)
+                            .is_none_or(|value| condition.values.contains(value))
+                    })
+                {
+                    candidates.push((declaration.scope.when.len(), declaration));
+                }
+            }
+            let max = candidates.iter().map(|(score, _)| *score).max()?;
+            candidates.retain(|(score, _)| *score == max);
+            (candidates.len() == 1).then(|| candidates[0].1)
+        };
+        let formula = select(Some(inputs.role), |rule| {
+            matches!(rule, VenueTermRule::FeeFormula(_))
+        })
+        .ok_or(RejectReason::PostingTermMissing)?;
+        let fold = select(None, |rule| matches!(rule, VenueTermRule::OrderFeeFold(_)))
+            .ok_or(RejectReason::PostingTermMissing)?;
+        let contract = select(None, |rule| matches!(rule, VenueTermRule::ContractSpec(_)))
+            .ok_or(RejectReason::PostingTermMissing)?;
+        let VenueTermRule::FeeFormula(FeeFormulaSpec::Quadratic {
+            rate: RateSource::Const(rate),
+            trade_rounding: None,
+        }) = &formula.rule
+        else {
+            return Err(RejectReason::PostingTermMissing);
+        };
+        let VenueTermRule::OrderFeeFold(OrderFeeFoldSpec::CumulativeCap {
+            rounding,
+            quantum,
+            empirical_buy_per_price_level: _,
+        }) = &fold.rule
+        else {
+            return Err(RejectReason::PostingTermMissing);
+        };
+        let VenueTermRule::ContractSpec(spec) = &contract.rule else {
+            return Err(RejectReason::PostingTermMissing);
+        };
+        let full_payout = spec
+            .full_payout
+            .as_ref()
+            .ok_or(RejectReason::PostingTermMissing)?;
+        let mut sources = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut identity = vec!["cumulative-fee-term".to_owned(), origin.to_owned()];
+        for declaration in [formula, fold, contract] {
+            identity.push(declaration.id.clone());
+            for condition in &declaration.scope.when {
+                if !context.contains_key(&condition.term) && !unresolved.contains(condition) {
+                    unresolved.push(condition.clone());
+                }
+            }
+            for source in self
+                .retained_governing_sources(declaration)
+                .ok_or(RejectReason::PostingTermMissing)?
+            {
+                identity.push(String::from_utf8_lossy(source.source.id().registry()).into_owned());
+                identity.push(String::from_utf8_lossy(source.source.id().code()).into_owned());
+                identity.push(String::from_utf8(source.digest.lower_hex()).expect("hex is UTF-8"));
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+        let parts: Vec<_> = identity.iter().map(String::as_str).collect();
+        Ok((
+            exact::conservation::CumulativeFeeTerm {
+                id: evidence_identity(&parts),
+                rate: rate.clone(),
+                rounding: *rounding,
+                quantum: quantum.clone(),
+                full_payout: full_payout.clone(),
+            },
+            sources,
+            unresolved,
+        ))
+    }
+
+    /// Bind an actual fee posting to its native execution prefix and the uniquely compatible,
+    /// retained published fee declaration. Unknown applicability conditions are preserved in
+    /// `unresolved_scope`; they cannot be filled by a numerical fit or an unrelated native tag.
+    pub fn order_fee_application(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &exact::name::Asset,
+        posting_id: &str,
+    ) -> Result<OrderFeeApplication, exact::certificate::RejectReason> {
+        use exact::certificate::RejectReason;
+        use exact::conservation::{OrderFeeOccurrence, TermPosting};
+        use exact::fees::FillTerm;
+        use exact::num::Cmp;
+        let ledger = self
+            .account(origin, account, asset)
+            .ok_or(RejectReason::PostingTermMissing)?;
+        if !ledger.conflicts.is_empty() {
+            return Err(RejectReason::AccountConflict);
+        }
+        let target = ledger
+            .order_fee_inputs
+            .get(posting_id)
+            .ok_or(RejectReason::PostingTermMissing)?;
+        let through = target
+            .cumulative_quantity
+            .as_ref()
+            .ok_or(RejectReason::IncompleteHistory)?;
+        let (term, mut sources, mut unresolved_scope) = self.cumulative_fee_term(origin, target)?;
+        let mut ordered = Vec::new();
+        for inputs in ledger.order_fee_inputs.values() {
+            if inputs.order_id != target.order_id {
+                continue;
+            }
+            let cumulative = inputs
+                .cumulative_quantity
+                .as_ref()
+                .ok_or(RejectReason::IncompleteHistory)?;
+            if cumulative.compare(through) != Cmp::Greater {
+                ordered.push((cumulative, inputs));
+            }
+        }
+        ordered.sort_by(|(a, _), (b, _)| match a.compare(b) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => std::cmp::Ordering::Equal,
+            Cmp::Greater => std::cmp::Ordering::Greater,
+        });
+        let mut prefix = Vec::new();
+        let mut posting_ids = Vec::new();
+        let mut record_ids = Vec::new();
+        let mut previous_time: Option<&UtcInstant> = None;
+        for (cumulative_quantity, inputs) in ordered {
+            if inputs.order_id.is_empty()
+                || inputs.record_id.is_empty()
+                || inputs.listing != target.listing
+                || inputs.role != target.role
+                || ledger.posting_terms.contains_key(&inputs.posting_id)
+            {
+                return Err(RejectReason::AccountConflict);
+            }
+            let at = inputs
+                .effective_at
+                .as_ref()
+                .ok_or(RejectReason::PostingTermMissing)?;
+            if previous_time
+                .is_some_and(|previous| at.ticks_ns().compare(previous.ticks_ns()) == Cmp::Less)
+            {
+                return Err(RejectReason::AccountConflict);
+            }
+            previous_time = Some(at);
+            let (applicable, governing, unresolved) = self.cumulative_fee_term(origin, inputs)?;
+            if applicable != term {
+                return Err(RejectReason::PostingTermMissing);
+            }
+            for source in governing {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+            for condition in unresolved {
+                if !unresolved_scope.contains(&condition) {
+                    unresolved_scope.push(condition);
+                }
+            }
+            let posting = ledger
+                .postings
+                .get(&inputs.posting_id)
+                .ok_or(RejectReason::PostingTermMissing)?;
+            let fill = ledger
+                .fills
+                .get(&inputs.record_id)
+                .ok_or(RejectReason::PostingTermMissing)?;
+            if fill.order_id != inputs.order_id
+                || fill.listing != inputs.listing
+                || fill.qty != inputs.quantity
+                || fill.price != inputs.yes_price
+                || posting.amount != fill.fee.neg()
+                || posting.effective_at != inputs.effective_at
+            {
+                return Err(RejectReason::AccountConflict);
+            }
+            let retained: Vec<_> = ledger
+                .occurrence_sources
+                .get(&inputs.occurrence_id)
+                .into_iter()
+                .flatten()
+                .filter(|record| {
+                    record.record_id == inputs.record_id && self.has_retained_source(&record.source)
+                })
+                .collect();
+            if retained.is_empty() {
+                return Err(RejectReason::PostingTermMissing);
+            }
+            for record in retained {
+                if !sources.contains(&record.source) {
+                    sources.push(record.source.clone());
+                }
+            }
+            prefix.push(OrderFeeOccurrence {
+                id: inputs.occurrence_id,
+                fill: FillTerm {
+                    qty: inputs.quantity.clone(),
+                    yes_price: inputs.yes_price.clone(),
+                    outlay_price: inputs.yes_price.clone(),
+                },
+                cumulative_quantity: cumulative_quantity.clone(),
+                cumulative_fee: inputs
+                    .cumulative_fee
+                    .clone()
+                    .ok_or(RejectReason::IncompleteHistory)?,
+                amount: posting.amount.clone(),
+            });
+            posting_ids.push(inputs.posting_id.clone());
+            record_ids.push(inputs.record_id.clone());
+        }
+        let actual = ledger
+            .postings
+            .get(posting_id)
+            .ok_or(RejectReason::PostingTermMissing)?;
+        Ok(OrderFeeApplication {
+            order_id: target.order_id.clone(),
+            posting_ids,
+            record_ids,
+            posting: TermPosting {
+                occurrence_id: target.occurrence_id,
+                term_id: term.id,
+                amount: actual.amount.clone(),
+            },
+            prefix,
+            term,
+            sources,
+            unresolved_scope,
+        })
     }
 }

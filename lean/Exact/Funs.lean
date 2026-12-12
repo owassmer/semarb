@@ -12706,14 +12706,14 @@ def certificate.check_lp_solution
   | certificate.Check.Err reason => ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::Coordinate}::clone]:
-    Source: 'exact/src/conservation.rs', lines 23:9-23:14
+    Source: 'exact/src/conservation.rs', lines 24:9-24:14
     Visibility: public -/
 def conservation.Coordinate.Insts.CoreCloneClone.clone
   (self : conservation.Coordinate) : Result conservation.Coordinate := do
   ok self
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 23:9-23:14 -/
+    Source: 'exact/src/conservation.rs', lines 24:9-24:14 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreCloneClone : core.clone.Clone
   conservation.Coordinate := {
@@ -12721,7 +12721,7 @@ def conservation.Coordinate.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::Copy for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 23:16-23:20 -/
+    Source: 'exact/src/conservation.rs', lines 24:16-24:20 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreMarkerCopy : core.marker.Copy
   conservation.Coordinate := {
@@ -12729,7 +12729,7 @@ def conservation.Coordinate.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Coordinate> for exact::conservation::Coordinate}::eq]:
-    Source: 'exact/src/conservation.rs', lines 23:22-23:31
+    Source: 'exact/src/conservation.rs', lines 24:22-24:31
     Visibility: public -/
 def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate.eq
   (self : conservation.Coordinate) (other : conservation.Coordinate) :
@@ -12740,7 +12740,7 @@ def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Coordinate> for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 23:22-23:31 -/
+    Source: 'exact/src/conservation.rs', lines 24:22-24:31 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate :
   core.cmp.PartialEq conservation.Coordinate conservation.Coordinate := {
@@ -12748,14 +12748,14 @@ def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 23:22-23:31 -/
+    Source: 'exact/src/conservation.rs', lines 24:22-24:31 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.Coordinate := {
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 23:33-23:35 -/
+    Source: 'exact/src/conservation.rs', lines 24:33-24:35 -/
 @[reducible]
 impl_def conservation.Coordinate.Insts.CoreCmpEq : core.cmp.Eq
   conservation.Coordinate := {
@@ -12765,7 +12765,7 @@ impl_def conservation.Coordinate.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::CoverageRequirement}::clone]:
-    Source: 'exact/src/conservation.rs', lines 31:9-31:14
+    Source: 'exact/src/conservation.rs', lines 32:9-32:14
     Visibility: public -/
 def conservation.CoverageRequirement.Insts.CoreCloneClone.clone
   (self : conservation.CoverageRequirement) :
@@ -12776,7 +12776,7 @@ def conservation.CoverageRequirement.Insts.CoreCloneClone.clone
   ok { stream := i, through := i1 }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 31:9-31:14 -/
+    Source: 'exact/src/conservation.rs', lines 32:9-32:14 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreCloneClone : core.clone.Clone
   conservation.CoverageRequirement := {
@@ -12784,7 +12784,7 @@ def conservation.CoverageRequirement.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::CoverageRequirement> for exact::conservation::CoverageRequirement}::eq]:
-    Source: 'exact/src/conservation.rs', lines 31:16-31:25
+    Source: 'exact/src/conservation.rs', lines 32:16-32:25
     Visibility: public -/
 def
   conservation.CoverageRequirement.Insts.CoreCmpPartialEqCoverageRequirement.eq
@@ -12797,7 +12797,7 @@ def
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::CoverageRequirement> for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 31:16-31:25 -/
+    Source: 'exact/src/conservation.rs', lines 32:16-32:25 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreCmpPartialEqCoverageRequirement
   : core.cmp.PartialEq conservation.CoverageRequirement
@@ -12807,21 +12807,21 @@ def conservation.CoverageRequirement.Insts.CoreCmpPartialEqCoverageRequirement
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 31:16-31:25 -/
+    Source: 'exact/src/conservation.rs', lines 32:16-32:25 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.CoverageRequirement := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::CoverageRequirement}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 31:27-31:29
+    Source: 'exact/src/conservation.rs', lines 32:27-32:29
     Visibility: public -/
 def conservation.CoverageRequirement.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.CoverageRequirement) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 31:27-31:29 -/
+    Source: 'exact/src/conservation.rs', lines 32:27-32:29 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreCmpEq : core.cmp.Eq
   conservation.CoverageRequirement := {
@@ -12832,7 +12832,7 @@ def conservation.CoverageRequirement.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::HistoryCoverage}::clone]:
-    Source: 'exact/src/conservation.rs', lines 40:9-40:14
+    Source: 'exact/src/conservation.rs', lines 41:9-41:14
     Visibility: public -/
 def conservation.HistoryCoverage.Insts.CoreCloneClone.clone
   (self : conservation.HistoryCoverage) :
@@ -12844,7 +12844,7 @@ def conservation.HistoryCoverage.Insts.CoreCloneClone.clone
   ok { stream := i, from_inception := b, through := i1 }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 40:9-40:14 -/
+    Source: 'exact/src/conservation.rs', lines 41:9-41:14 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreCloneClone : core.clone.Clone
   conservation.HistoryCoverage := {
@@ -12852,7 +12852,7 @@ def conservation.HistoryCoverage.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::HistoryCoverage> for exact::conservation::HistoryCoverage}::eq]:
-    Source: 'exact/src/conservation.rs', lines 40:16-40:25
+    Source: 'exact/src/conservation.rs', lines 41:16-41:25
     Visibility: public -/
 def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage.eq
   (self : conservation.HistoryCoverage) (other : conservation.HistoryCoverage)
@@ -12867,7 +12867,7 @@ def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::HistoryCoverage> for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 40:16-40:25 -/
+    Source: 'exact/src/conservation.rs', lines 41:16-41:25 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage :
   core.cmp.PartialEq conservation.HistoryCoverage conservation.HistoryCoverage
@@ -12876,21 +12876,21 @@ def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 40:16-40:25 -/
+    Source: 'exact/src/conservation.rs', lines 41:16-41:25 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.HistoryCoverage := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::HistoryCoverage}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 40:27-40:29
+    Source: 'exact/src/conservation.rs', lines 41:27-41:29
     Visibility: public -/
 def conservation.HistoryCoverage.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.HistoryCoverage) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 40:27-40:29 -/
+    Source: 'exact/src/conservation.rs', lines 41:27-41:29 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreCmpEq : core.cmp.Eq
   conservation.HistoryCoverage := {
@@ -12901,7 +12901,7 @@ def conservation.HistoryCoverage.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::Occurrence}::clone]:
-    Source: 'exact/src/conservation.rs', lines 48:9-48:14
+    Source: 'exact/src/conservation.rs', lines 49:9-49:14
     Visibility: public -/
 def conservation.Occurrence.Insts.CoreCloneClone.clone
   (self : conservation.Occurrence) : Result conservation.Occurrence := do
@@ -12910,7 +12910,7 @@ def conservation.Occurrence.Insts.CoreCloneClone.clone
   ok { id := i, inputs := v }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 48:9-48:14 -/
+    Source: 'exact/src/conservation.rs', lines 49:9-49:14 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreCloneClone : core.clone.Clone
   conservation.Occurrence := {
@@ -12918,7 +12918,7 @@ def conservation.Occurrence.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Occurrence> for exact::conservation::Occurrence}::eq]:
-    Source: 'exact/src/conservation.rs', lines 48:16-48:25
+    Source: 'exact/src/conservation.rs', lines 49:16-49:25
     Visibility: public -/
 def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   (self : conservation.Occurrence) (other : conservation.Occurrence) :
@@ -12931,7 +12931,7 @@ def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Occurrence> for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 48:16-48:25 -/
+    Source: 'exact/src/conservation.rs', lines 49:16-49:25 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence :
   core.cmp.PartialEq conservation.Occurrence conservation.Occurrence := {
@@ -12939,21 +12939,21 @@ def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 48:16-48:25 -/
+    Source: 'exact/src/conservation.rs', lines 49:16-49:25 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.Occurrence := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::Occurrence}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 48:27-48:29
+    Source: 'exact/src/conservation.rs', lines 49:27-49:29
     Visibility: public -/
 def conservation.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.Occurrence) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 48:27-48:29 -/
+    Source: 'exact/src/conservation.rs', lines 49:27-49:29 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreCmpEq : core.cmp.Eq
   conservation.Occurrence := {
@@ -12963,7 +12963,7 @@ def conservation.Occurrence.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingTerm}::clone]:
-    Source: 'exact/src/conservation.rs', lines 56:9-56:14
+    Source: 'exact/src/conservation.rs', lines 57:9-57:14
     Visibility: public -/
 def conservation.PostingTerm.Insts.CoreCloneClone.clone
   (self : conservation.PostingTerm) : Result conservation.PostingTerm := do
@@ -12975,7 +12975,7 @@ def conservation.PostingTerm.Insts.CoreCloneClone.clone
   ok { id := i, input_count := i1, expression := se }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 56:9-56:14 -/
+    Source: 'exact/src/conservation.rs', lines 57:9-57:14 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreCloneClone : core.clone.Clone
   conservation.PostingTerm := {
@@ -12983,7 +12983,7 @@ def conservation.PostingTerm.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingTerm> for exact::conservation::PostingTerm}::eq]:
-    Source: 'exact/src/conservation.rs', lines 56:16-56:25
+    Source: 'exact/src/conservation.rs', lines 57:16-57:25
     Visibility: public -/
 def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm.eq
   (self : conservation.PostingTerm) (other : conservation.PostingTerm) :
@@ -12999,7 +12999,7 @@ def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingTerm> for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 56:16-56:25 -/
+    Source: 'exact/src/conservation.rs', lines 57:16-57:25 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm :
   core.cmp.PartialEq conservation.PostingTerm conservation.PostingTerm := {
@@ -13007,21 +13007,21 @@ def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 56:16-56:25 -/
+    Source: 'exact/src/conservation.rs', lines 57:16-57:25 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.PostingTerm := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingTerm}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 56:27-56:29
+    Source: 'exact/src/conservation.rs', lines 57:27-57:29
     Visibility: public -/
 def conservation.PostingTerm.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.PostingTerm) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 56:27-56:29 -/
+    Source: 'exact/src/conservation.rs', lines 57:27-57:29 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreCmpEq : core.cmp.Eq
   conservation.PostingTerm := {
@@ -13031,7 +13031,7 @@ def conservation.PostingTerm.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::TermPosting}::clone]:
-    Source: 'exact/src/conservation.rs', lines 64:9-64:14
+    Source: 'exact/src/conservation.rs', lines 65:9-65:14
     Visibility: public -/
 def conservation.TermPosting.Insts.CoreCloneClone.clone
   (self : conservation.TermPosting) : Result conservation.TermPosting := do
@@ -13041,7 +13041,7 @@ def conservation.TermPosting.Insts.CoreCloneClone.clone
   ok { occurrence_id := i, term_id := i1, amount := q }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 64:9-64:14 -/
+    Source: 'exact/src/conservation.rs', lines 65:9-65:14 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreCloneClone : core.clone.Clone
   conservation.TermPosting := {
@@ -13049,7 +13049,7 @@ def conservation.TermPosting.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::TermPosting> for exact::conservation::TermPosting}::eq]:
-    Source: 'exact/src/conservation.rs', lines 64:16-64:25
+    Source: 'exact/src/conservation.rs', lines 65:16-65:25
     Visibility: public -/
 def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting.eq
   (self : conservation.TermPosting) (other : conservation.TermPosting) :
@@ -13063,7 +13063,7 @@ def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::TermPosting> for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 64:16-64:25 -/
+    Source: 'exact/src/conservation.rs', lines 65:16-65:25 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting :
   core.cmp.PartialEq conservation.TermPosting conservation.TermPosting := {
@@ -13071,21 +13071,21 @@ def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 64:16-64:25 -/
+    Source: 'exact/src/conservation.rs', lines 65:16-65:25 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.TermPosting := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::TermPosting}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 64:27-64:29
+    Source: 'exact/src/conservation.rs', lines 65:27-65:29
     Visibility: public -/
 def conservation.TermPosting.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.TermPosting) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 64:27-64:29 -/
+    Source: 'exact/src/conservation.rs', lines 65:27-65:29 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreCmpEq : core.cmp.Eq
   conservation.TermPosting := {
@@ -13094,15 +13094,217 @@ def conservation.TermPosting.Insts.CoreCmpEq : core.cmp.Eq
     conservation.TermPosting.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
+/-- [exact::conservation::{impl core::clone::Clone for exact::conservation::CumulativeFeeTerm}::clone]:
+    Source: 'exact/src/conservation.rs', lines 75:9-75:14
+    Visibility: public -/
+def conservation.CumulativeFeeTerm.Insts.CoreCloneClone.clone
+  (self : conservation.CumulativeFeeTerm) :
+  Result conservation.CumulativeFeeTerm
+  := do
+  let i ← lift (core.clone.impls.CloneU64.clone self.id)
+  let q ← num.Q.Insts.CoreCloneClone.clone self.rate
+  let r ← amount.Rounding.Insts.CoreCloneClone.clone self.rounding
+  let pq ← num.PosQ.Insts.CoreCloneClone.clone self.quantum
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.full_payout
+  ok { id := i, rate := q, rounding := r, quantum := pq, full_payout := q1 }
+
+/-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::CumulativeFeeTerm}]
+    Source: 'exact/src/conservation.rs', lines 75:9-75:14 -/
+@[reducible]
+def conservation.CumulativeFeeTerm.Insts.CoreCloneClone : core.clone.Clone
+  conservation.CumulativeFeeTerm := {
+  clone := conservation.CumulativeFeeTerm.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::CumulativeFeeTerm> for exact::conservation::CumulativeFeeTerm}::eq]:
+    Source: 'exact/src/conservation.rs', lines 75:16-75:25
+    Visibility: public -/
+def conservation.CumulativeFeeTerm.Insts.CoreCmpPartialEqCumulativeFeeTerm.eq
+  (self : conservation.CumulativeFeeTerm)
+  (other : conservation.CumulativeFeeTerm) :
+  Result Bool
+  := do
+  if self.id = other.id
+  then
+    let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.rate other.rate
+    if b
+    then
+      let b1 ←
+        amount.Rounding.Insts.CoreCmpPartialEqRounding.eq self.rounding
+          other.rounding
+      if b1
+      then
+        let b2 ←
+          num.PosQ.Insts.CoreCmpPartialEqPosQ.eq self.quantum other.quantum
+        if b2
+        then
+          num.Q.Insts.CoreCmpPartialEqQ.eq self.full_payout other.full_payout
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::CumulativeFeeTerm> for exact::conservation::CumulativeFeeTerm}]
+    Source: 'exact/src/conservation.rs', lines 75:16-75:25 -/
+@[reducible]
+def conservation.CumulativeFeeTerm.Insts.CoreCmpPartialEqCumulativeFeeTerm :
+  core.cmp.PartialEq conservation.CumulativeFeeTerm
+  conservation.CumulativeFeeTerm := {
+  eq :=
+    conservation.CumulativeFeeTerm.Insts.CoreCmpPartialEqCumulativeFeeTerm.eq
+}
+
+/-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::CumulativeFeeTerm}]
+    Source: 'exact/src/conservation.rs', lines 75:16-75:25 -/
+@[reducible]
+def conservation.CumulativeFeeTerm.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq conservation.CumulativeFeeTerm := {
+}
+
+/-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::CumulativeFeeTerm}::assert_fields_are_eq]:
+    Source: 'exact/src/conservation.rs', lines 75:27-75:29
+    Visibility: public -/
+def conservation.CumulativeFeeTerm.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : conservation.CumulativeFeeTerm) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::CumulativeFeeTerm}]
+    Source: 'exact/src/conservation.rs', lines 75:27-75:29 -/
+@[reducible]
+def conservation.CumulativeFeeTerm.Insts.CoreCmpEq : core.cmp.Eq
+  conservation.CumulativeFeeTerm := {
+  partialEqInst :=
+    conservation.CumulativeFeeTerm.Insts.CoreCmpPartialEqCumulativeFeeTerm
+  assert_fields_are_eq :=
+    conservation.CumulativeFeeTerm.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::fees::{impl core::clone::Clone for exact::fees::FillTerm}::clone]:
+    Source: 'exact/src/fees.rs', lines 13:9-13:14
+    Visibility: public -/
+def fees.FillTerm.Insts.CoreCloneClone.clone
+  (self : fees.FillTerm) : Result fees.FillTerm := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.qty
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.yes_price
+  let q2 ← num.Q.Insts.CoreCloneClone.clone self.outlay_price
+  ok { qty := q, yes_price := q1, outlay_price := q2 }
+
+/-- [exact::conservation::{impl core::clone::Clone for exact::conservation::OrderFeeOccurrence}::clone]:
+    Source: 'exact/src/conservation.rs', lines 87:9-87:14
+    Visibility: public -/
+def conservation.OrderFeeOccurrence.Insts.CoreCloneClone.clone
+  (self : conservation.OrderFeeOccurrence) :
+  Result conservation.OrderFeeOccurrence
+  := do
+  let i ← lift (core.clone.impls.CloneU64.clone self.id)
+  let ft ← fees.FillTerm.Insts.CoreCloneClone.clone self.fill
+  let q ← num.Q.Insts.CoreCloneClone.clone self.cumulative_quantity
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.cumulative_fee
+  let q2 ← num.Q.Insts.CoreCloneClone.clone self.amount
+  ok
+    {
+      id := i,
+      fill := ft,
+      cumulative_quantity := q,
+      cumulative_fee := q1,
+      amount := q2
+    }
+
+/-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::OrderFeeOccurrence}]
+    Source: 'exact/src/conservation.rs', lines 87:9-87:14 -/
+@[reducible]
+def conservation.OrderFeeOccurrence.Insts.CoreCloneClone : core.clone.Clone
+  conservation.OrderFeeOccurrence := {
+  clone := conservation.OrderFeeOccurrence.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillTerm> for exact::fees::FillTerm}::eq]:
+    Source: 'exact/src/fees.rs', lines 13:16-13:25
+    Visibility: public -/
+def fees.FillTerm.Insts.CoreCmpPartialEqFillTerm.eq
+  (self : fees.FillTerm) (other : fees.FillTerm) : Result Bool := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.qty other.qty
+  if b
+  then
+    let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.yes_price other.yes_price
+    if b1
+    then num.Q.Insts.CoreCmpPartialEqQ.eq self.outlay_price other.outlay_price
+    else ok false
+  else ok false
+
+/-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::OrderFeeOccurrence> for exact::conservation::OrderFeeOccurrence}::eq]:
+    Source: 'exact/src/conservation.rs', lines 87:16-87:25
+    Visibility: public -/
+def conservation.OrderFeeOccurrence.Insts.CoreCmpPartialEqOrderFeeOccurrence.eq
+  (self : conservation.OrderFeeOccurrence)
+  (other : conservation.OrderFeeOccurrence) :
+  Result Bool
+  := do
+  if self.id = other.id
+  then
+    let b ←
+      fees.FillTerm.Insts.CoreCmpPartialEqFillTerm.eq self.fill other.fill
+    if b
+    then
+      let b1 ←
+        num.Q.Insts.CoreCmpPartialEqQ.eq self.cumulative_quantity
+          other.cumulative_quantity
+      if b1
+      then
+        let b2 ←
+          num.Q.Insts.CoreCmpPartialEqQ.eq self.cumulative_fee
+            other.cumulative_fee
+        if b2
+        then num.Q.Insts.CoreCmpPartialEqQ.eq self.amount other.amount
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::OrderFeeOccurrence> for exact::conservation::OrderFeeOccurrence}]
+    Source: 'exact/src/conservation.rs', lines 87:16-87:25 -/
+@[reducible]
+def conservation.OrderFeeOccurrence.Insts.CoreCmpPartialEqOrderFeeOccurrence :
+  core.cmp.PartialEq conservation.OrderFeeOccurrence
+  conservation.OrderFeeOccurrence := {
+  eq :=
+    conservation.OrderFeeOccurrence.Insts.CoreCmpPartialEqOrderFeeOccurrence.eq
+}
+
+/-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::OrderFeeOccurrence}]
+    Source: 'exact/src/conservation.rs', lines 87:16-87:25 -/
+@[reducible]
+def conservation.OrderFeeOccurrence.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq conservation.OrderFeeOccurrence := {
+}
+
+/-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::OrderFeeOccurrence}::assert_fields_are_eq]:
+    Source: 'exact/src/conservation.rs', lines 87:27-87:29
+    Visibility: public -/
+def conservation.OrderFeeOccurrence.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : conservation.OrderFeeOccurrence) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::OrderFeeOccurrence}]
+    Source: 'exact/src/conservation.rs', lines 87:27-87:29 -/
+@[reducible]
+def conservation.OrderFeeOccurrence.Insts.CoreCmpEq : core.cmp.Eq
+  conservation.OrderFeeOccurrence := {
+  partialEqInst :=
+    conservation.OrderFeeOccurrence.Insts.CoreCmpPartialEqOrderFeeOccurrence
+  assert_fields_are_eq :=
+    conservation.OrderFeeOccurrence.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingKey}::clone]:
-    Source: 'exact/src/conservation.rs', lines 72:9-72:14
+    Source: 'exact/src/conservation.rs', lines 97:9-97:14
     Visibility: public -/
 def conservation.PostingKey.Insts.CoreCloneClone.clone
   (self : conservation.PostingKey) : Result conservation.PostingKey := do
   ok self
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 72:9-72:14 -/
+    Source: 'exact/src/conservation.rs', lines 97:9-97:14 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreCloneClone : core.clone.Clone
   conservation.PostingKey := {
@@ -13110,7 +13312,7 @@ def conservation.PostingKey.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::Copy for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 72:16-72:20 -/
+    Source: 'exact/src/conservation.rs', lines 97:16-97:20 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreMarkerCopy : core.marker.Copy
   conservation.PostingKey := {
@@ -13118,7 +13320,7 @@ def conservation.PostingKey.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingKey> for exact::conservation::PostingKey}::eq]:
-    Source: 'exact/src/conservation.rs', lines 72:22-72:31
+    Source: 'exact/src/conservation.rs', lines 97:22-97:31
     Visibility: public -/
 def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey.eq
   (self : conservation.PostingKey) (other : conservation.PostingKey) :
@@ -13129,7 +13331,7 @@ def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingKey> for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 72:22-72:31 -/
+    Source: 'exact/src/conservation.rs', lines 97:22-97:31 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey :
   core.cmp.PartialEq conservation.PostingKey conservation.PostingKey := {
@@ -13137,21 +13339,21 @@ def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 72:22-72:31 -/
+    Source: 'exact/src/conservation.rs', lines 97:22-97:31 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.PostingKey := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingKey}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 72:33-72:35
+    Source: 'exact/src/conservation.rs', lines 97:33-97:35
     Visibility: public -/
 def conservation.PostingKey.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.PostingKey) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 72:33-72:35 -/
+    Source: 'exact/src/conservation.rs', lines 97:33-97:35 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreCmpEq : core.cmp.Eq
   conservation.PostingKey := {
@@ -13161,7 +13363,7 @@ def conservation.PostingKey.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::posting_key_is_new]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 80:4-89:1 -/
+    Source: 'exact/src/conservation.rs', lines 105:4-114:1 -/
 @[rust_loop_body]
 def conservation.posting_key_is_new_loop.body
   (keys : Slice conservation.PostingKey) (index : Std.Usize) (i : Std.Usize) :
@@ -13182,7 +13384,7 @@ def conservation.posting_key_is_new_loop.body
   else ok (done true)
 
 /-- [exact::conservation::posting_key_is_new]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 80:4-89:1 -/
+    Source: 'exact/src/conservation.rs', lines 105:4-114:1 -/
 @[rust_loop]
 def conservation.posting_key_is_new_loop
   (keys : Slice conservation.PostingKey) (index : Std.Usize) (i : Std.Usize) :
@@ -13193,7 +13395,7 @@ def conservation.posting_key_is_new_loop
     i
 
 /-- [exact::conservation::posting_key_is_new]:
-    Source: 'exact/src/conservation.rs', lines 78:0-89:1 -/
+    Source: 'exact/src/conservation.rs', lines 103:0-114:1 -/
 @[reducible]
 def conservation.posting_key_is_new
   (keys : Slice conservation.PostingKey) (index : Std.Usize) :
@@ -13202,7 +13404,7 @@ def conservation.posting_key_is_new
   conservation.posting_key_is_new_loop keys index 0#usize
 
 /-- [exact::conservation::check_posting_uniqueness]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 95:4-106:1
+    Source: 'exact/src/conservation.rs', lines 120:4-131:1
     Visibility: public -/
 @[rust_loop_body]
 def conservation.check_posting_uniqueness_loop.body
@@ -13223,7 +13425,7 @@ def conservation.check_posting_uniqueness_loop.body
        ok (done (certificate.Verdict.Established i2))
 
 /-- [exact::conservation::check_posting_uniqueness]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 95:4-106:1
+    Source: 'exact/src/conservation.rs', lines 120:4-131:1
     Visibility: public -/
 @[rust_loop]
 def conservation.check_posting_uniqueness_loop
@@ -13235,7 +13437,7 @@ def conservation.check_posting_uniqueness_loop
     i
 
 /-- [exact::conservation::check_posting_uniqueness]:
-    Source: 'exact/src/conservation.rs', lines 93:0-106:1
+    Source: 'exact/src/conservation.rs', lines 118:0-131:1
     Visibility: public -/
 @[reducible]
 def conservation.check_posting_uniqueness
@@ -13245,7 +13447,7 @@ def conservation.check_posting_uniqueness
   conservation.check_posting_uniqueness_loop keys 0#usize
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::PositionChange}::clone]:
-    Source: 'exact/src/conservation.rs', lines 110:9-110:14
+    Source: 'exact/src/conservation.rs', lines 135:9-135:14
     Visibility: public -/
 def conservation.PositionChange.Insts.CoreCloneClone.clone
   (self : conservation.PositionChange) :
@@ -13255,7 +13457,7 @@ def conservation.PositionChange.Insts.CoreCloneClone.clone
   ok { quantity := q }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 110:9-110:14 -/
+    Source: 'exact/src/conservation.rs', lines 135:9-135:14 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreCloneClone : core.clone.Clone
   conservation.PositionChange := {
@@ -13263,7 +13465,7 @@ def conservation.PositionChange.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PositionChange> for exact::conservation::PositionChange}::eq]:
-    Source: 'exact/src/conservation.rs', lines 110:16-110:25
+    Source: 'exact/src/conservation.rs', lines 135:16-135:25
     Visibility: public -/
 def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange.eq
   (self : conservation.PositionChange) (other : conservation.PositionChange) :
@@ -13272,7 +13474,7 @@ def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange.eq
   num.Q.Insts.CoreCmpPartialEqQ.eq self.quantity other.quantity
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PositionChange> for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 110:16-110:25 -/
+    Source: 'exact/src/conservation.rs', lines 135:16-135:25 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange :
   core.cmp.PartialEq conservation.PositionChange conservation.PositionChange
@@ -13281,21 +13483,21 @@ def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 110:16-110:25 -/
+    Source: 'exact/src/conservation.rs', lines 135:16-135:25 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.PositionChange := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::PositionChange}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 110:27-110:29
+    Source: 'exact/src/conservation.rs', lines 135:27-135:29
     Visibility: public -/
 def conservation.PositionChange.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.PositionChange) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 110:27-110:29 -/
+    Source: 'exact/src/conservation.rs', lines 135:27-135:29 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreCmpEq : core.cmp.Eq
   conservation.PositionChange := {
@@ -13306,7 +13508,7 @@ def conservation.PositionChange.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::ClaimPosition}::clone]:
-    Source: 'exact/src/conservation.rs', lines 121:9-121:14
+    Source: 'exact/src/conservation.rs', lines 146:9-146:14
     Visibility: public -/
 def conservation.ClaimPosition.Insts.CoreCloneClone.clone
   (self : conservation.ClaimPosition) : Result conservation.ClaimPosition := do
@@ -13315,7 +13517,7 @@ def conservation.ClaimPosition.Insts.CoreCloneClone.clone
   ok { quantity := q, cash_entitlement := q1 }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::ClaimPosition}]
-    Source: 'exact/src/conservation.rs', lines 121:9-121:14 -/
+    Source: 'exact/src/conservation.rs', lines 146:9-146:14 -/
 @[reducible]
 def conservation.ClaimPosition.Insts.CoreCloneClone : core.clone.Clone
   conservation.ClaimPosition := {
@@ -13323,7 +13525,7 @@ def conservation.ClaimPosition.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::ClaimPosition> for exact::conservation::ClaimPosition}::eq]:
-    Source: 'exact/src/conservation.rs', lines 121:16-121:25
+    Source: 'exact/src/conservation.rs', lines 146:16-146:25
     Visibility: public -/
 def conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition.eq
   (self : conservation.ClaimPosition) (other : conservation.ClaimPosition) :
@@ -13337,7 +13539,7 @@ def conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::ClaimPosition> for exact::conservation::ClaimPosition}]
-    Source: 'exact/src/conservation.rs', lines 121:16-121:25 -/
+    Source: 'exact/src/conservation.rs', lines 146:16-146:25 -/
 @[reducible]
 def conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition :
   core.cmp.PartialEq conservation.ClaimPosition conservation.ClaimPosition := {
@@ -13345,21 +13547,21 @@ def conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::ClaimPosition}]
-    Source: 'exact/src/conservation.rs', lines 121:16-121:25 -/
+    Source: 'exact/src/conservation.rs', lines 146:16-146:25 -/
 @[reducible]
 def conservation.ClaimPosition.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.ClaimPosition := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::ClaimPosition}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 121:27-121:29
+    Source: 'exact/src/conservation.rs', lines 146:27-146:29
     Visibility: public -/
 def conservation.ClaimPosition.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.ClaimPosition) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::ClaimPosition}]
-    Source: 'exact/src/conservation.rs', lines 121:27-121:29 -/
+    Source: 'exact/src/conservation.rs', lines 146:27-146:29 -/
 @[reducible]
 def conservation.ClaimPosition.Insts.CoreCmpEq : core.cmp.Eq
   conservation.ClaimPosition := {
@@ -13370,7 +13572,7 @@ def conservation.ClaimPosition.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::claim_value]:
-    Source: 'exact/src/conservation.rs', lines 130:0-135:1
+    Source: 'exact/src/conservation.rs', lines 155:0-160:1
     Visibility: public -/
 def conservation.claim_value
   (position : conservation.ClaimPosition) (unit_payoff : num.Q) :
@@ -13380,7 +13582,7 @@ def conservation.claim_value
   num.Q.add q position.cash_entitlement
 
 /-- [exact::conservation::claim_after]:
-    Source: 'exact/src/conservation.rs', lines 139:0-144:1
+    Source: 'exact/src/conservation.rs', lines 164:0-169:1
     Visibility: public -/
 def conservation.claim_after
   (position : conservation.ClaimPosition) (change : conservation.ClaimPosition)
@@ -13392,7 +13594,7 @@ def conservation.claim_after
   ok { quantity := q, cash_entitlement := q1 }
 
 /-- [exact::conservation::funded_binary_claim]:
-    Source: 'exact/src/conservation.rs', lines 150:0-172:1
+    Source: 'exact/src/conservation.rs', lines 175:0-197:1
     Visibility: public -/
 def conservation.funded_binary_claim
   (side : schema.Side) (quantity : num.Q) (full_payout : num.Q) :
@@ -13421,7 +13623,7 @@ def conservation.funded_binary_claim
       ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::conservation::binary_execution_claim]:
-    Source: 'exact/src/conservation.rs', lines 182:0-234:1
+    Source: 'exact/src/conservation.rs', lines 207:0-259:1
     Visibility: public -/
 def conservation.binary_execution_claim
   (native_quantity : num.Q) (cash_direction : num.Q)
@@ -13533,7 +13735,7 @@ def conservation.binary_execution_claim
   else ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::conservation::sum_postings]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 379:4-382:5
+    Source: 'exact/src/conservation.rs', lines 404:4-407:5
     Visibility: public -/
 @[rust_loop_body]
 def conservation.sum_postings_loop.body
@@ -13550,7 +13752,7 @@ def conservation.sum_postings_loop.body
   else ok (done total)
 
 /-- [exact::conservation::sum_postings]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 379:4-382:5
+    Source: 'exact/src/conservation.rs', lines 404:4-407:5
     Visibility: public -/
 @[rust_loop]
 def conservation.sum_postings_loop
@@ -13561,14 +13763,14 @@ def conservation.sum_postings_loop
     (total, i)
 
 /-- [exact::conservation::sum_postings]:
-    Source: 'exact/src/conservation.rs', lines 376:0-384:1
+    Source: 'exact/src/conservation.rs', lines 401:0-409:1
     Visibility: public -/
 def conservation.sum_postings (postings : Slice num.Q) : Result num.Q := do
   let total ← num.Q.zero
   conservation.sum_postings_loop postings total 0#usize
 
 /-- [exact::conservation::unsettled_cash]:
-    Source: 'exact/src/conservation.rs', lines 241:0-243:1
+    Source: 'exact/src/conservation.rs', lines 266:0-268:1
     Visibility: public -/
 def conservation.unsettled_cash
   (entitlement : num.Q) (applications : Slice num.Q) : Result num.Q := do
@@ -13576,7 +13778,7 @@ def conservation.unsettled_cash
   num.Q.sub entitlement q
 
 /-- [exact::conservation::remaining_commitment]:
-    Source: 'exact/src/conservation.rs', lines 253:0-269:1
+    Source: 'exact/src/conservation.rs', lines 278:0-294:1
     Visibility: public -/
 def conservation.remaining_commitment
   (cumulative_debit_cap : num.Q) (posted_signed_debit : num.Q) :
@@ -13598,7 +13800,7 @@ def conservation.remaining_commitment
     else ok (certificate.Verdict.Established remaining)
 
 /-- [exact::conservation::check_attestation_binding]:
-    Source: 'exact/src/conservation.rs', lines 273:0-293:1
+    Source: 'exact/src/conservation.rs', lines 298:0-318:1
     Visibility: public -/
 def conservation.check_attestation_binding
   (covered_cut : opt.Opt Std.U64) (attested_cut : opt.Opt Std.U64) :
@@ -13622,7 +13824,7 @@ def conservation.check_attestation_binding
           certificate.RejectReason.IncompleteHistory)
 
 /-- [exact::conservation::residual_kind]:
-    Source: 'exact/src/conservation.rs', lines 295:0-300:1 -/
+    Source: 'exact/src/conservation.rs', lines 320:0-325:1 -/
 def conservation.residual_kind
   (coordinate : conservation.Coordinate) : Result certificate.WitnessKind := do
   match coordinate with
@@ -13631,7 +13833,7 @@ def conservation.residual_kind
     ok certificate.WitnessKind.PositionResidual
 
 /-- [exact::conservation::compare_amounts]:
-    Source: 'exact/src/conservation.rs', lines 304:0-317:1
+    Source: 'exact/src/conservation.rs', lines 329:0-342:1
     Visibility: public -/
 def conservation.compare_amounts
   (coordinate : conservation.Coordinate) (computed : num.Q) (attested : num.Q)
@@ -13651,7 +13853,7 @@ def conservation.compare_amounts
       q)
 
 /-- [exact::conservation::stream_unique_before]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 321:4-328:1 -/
+    Source: 'exact/src/conservation.rs', lines 346:4-353:1 -/
 @[rust_loop_body]
 def conservation.stream_unique_before_loop.body
   (required : Slice conservation.CoverageRequirement) (index : Std.Usize)
@@ -13669,7 +13871,7 @@ def conservation.stream_unique_before_loop.body
   else ok (done true)
 
 /-- [exact::conservation::stream_unique_before]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 321:4-328:1 -/
+    Source: 'exact/src/conservation.rs', lines 346:4-353:1 -/
 @[rust_loop]
 def conservation.stream_unique_before_loop
   (required : Slice conservation.CoverageRequirement) (index : Std.Usize)
@@ -13682,7 +13884,7 @@ def conservation.stream_unique_before_loop
     earlier
 
 /-- [exact::conservation::stream_unique_before]:
-    Source: 'exact/src/conservation.rs', lines 319:0-328:1 -/
+    Source: 'exact/src/conservation.rs', lines 344:0-353:1 -/
 @[reducible]
 def conservation.stream_unique_before
   (required : Slice conservation.CoverageRequirement) (index : Std.Usize) :
@@ -13691,7 +13893,7 @@ def conservation.stream_unique_before
   conservation.stream_unique_before_loop required index 0#usize
 
 /-- [exact::conservation::observed_covers]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 333:4-343:1 -/
+    Source: 'exact/src/conservation.rs', lines 358:4-368:1 -/
 @[rust_loop_body]
 def conservation.observed_covers_loop.body
   (required : conservation.CoverageRequirement)
@@ -13717,7 +13919,7 @@ def conservation.observed_covers_loop.body
   else ok (done covered)
 
 /-- [exact::conservation::observed_covers]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 333:4-343:1 -/
+    Source: 'exact/src/conservation.rs', lines 358:4-368:1 -/
 @[rust_loop]
 def conservation.observed_covers_loop
   (required : conservation.CoverageRequirement)
@@ -13731,7 +13933,7 @@ def conservation.observed_covers_loop
     (covered, j)
 
 /-- [exact::conservation::observed_covers]:
-    Source: 'exact/src/conservation.rs', lines 330:0-343:1 -/
+    Source: 'exact/src/conservation.rs', lines 355:0-368:1 -/
 @[reducible]
 def conservation.observed_covers
   (required : conservation.CoverageRequirement)
@@ -13741,7 +13943,7 @@ def conservation.observed_covers
   conservation.observed_covers_loop required observed false 0#usize
 
 /-- [exact::conservation::check_inception_coverage]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 357:4-373:1
+    Source: 'exact/src/conservation.rs', lines 382:4-398:1
     Visibility: public -/
 @[rust_loop_body]
 def conservation.check_inception_coverage_loop.body
@@ -13771,7 +13973,7 @@ def conservation.check_inception_coverage_loop.body
     ok (done (certificate.Verdict.Established i2))
 
 /-- [exact::conservation::check_inception_coverage]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 357:4-373:1
+    Source: 'exact/src/conservation.rs', lines 382:4-398:1
     Visibility: public -/
 @[rust_loop]
 def conservation.check_inception_coverage_loop
@@ -13785,7 +13987,7 @@ def conservation.check_inception_coverage_loop
     i
 
 /-- [exact::conservation::check_inception_coverage]:
-    Source: 'exact/src/conservation.rs', lines 347:0-373:1
+    Source: 'exact/src/conservation.rs', lines 372:0-398:1
     Visibility: public -/
 def conservation.check_inception_coverage
   (required : Slice conservation.CoverageRequirement)
@@ -13800,7 +14002,7 @@ def conservation.check_inception_coverage
   else conservation.check_inception_coverage_loop required observed 0#usize
 
 /-- [exact::conservation::check_conservation]:
-    Source: 'exact/src/conservation.rs', lines 389:0-423:1
+    Source: 'exact/src/conservation.rs', lines 414:0-448:1
     Visibility: public -/
 def conservation.check_conservation
   (coordinate : conservation.Coordinate)
@@ -13829,7 +14031,7 @@ def conservation.check_conservation
       ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::conservation::inputs_covered]:
-    Source: 'exact/src/conservation.rs', lines 425:0-454:1 -/
+    Source: 'exact/src/conservation.rs', lines 450:0-479:1 -/
 def conservation.inputs_covered
   (expression : amount.ScalarExpr Std.Usize) (count : Std.Usize) :
   Result Bool
@@ -13884,7 +14086,7 @@ def conservation.inputs_covered
 partial_fixpoint
 
 /-- [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::Occurrence}::value]:
-    Source: 'exact/src/conservation.rs', lines 457:4-459:5
+    Source: 'exact/src/conservation.rs', lines 482:4-484:5
     Visibility: public -/
 def conservation.Occurrence.Insts.ExactAmountInputsUsize.value
   (self : conservation.Occurrence) (input : Std.Usize) : Result num.Q := do
@@ -13894,7 +14096,7 @@ def conservation.Occurrence.Insts.ExactAmountInputsUsize.value
   num.Q.Insts.CoreCloneClone.clone q
 
 /-- Trait implementation: [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 456:0-460:1 -/
+    Source: 'exact/src/conservation.rs', lines 481:0-485:1 -/
 @[reducible]
 def conservation.Occurrence.Insts.ExactAmountInputsUsize : amount.Inputs
   conservation.Occurrence Std.Usize := {
@@ -13902,7 +14104,7 @@ def conservation.Occurrence.Insts.ExactAmountInputsUsize : amount.Inputs
 }
 
 /-- [exact::conservation::check_posting_term]:
-    Source: 'exact/src/conservation.rs', lines 465:0-493:1
+    Source: 'exact/src/conservation.rs', lines 490:0-518:1
     Visibility: public -/
 def conservation.check_posting_term
   (posting : conservation.TermPosting) (occurrence : conservation.Occurrence)
@@ -13945,8 +14147,424 @@ def conservation.check_posting_term
           ok (certificate.Verdict.Rejected
             certificate.RejectReason.DimensionMismatch)
 
+/-- [exact::conservation::eq_q]:
+    Source: 'exact/src/conservation.rs', lines 520:0-525:1 -/
+def conservation.eq_q (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok false
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::conservation::order_fee_occurrence_is_new]: loop body 0:
+    Source: 'exact/src/conservation.rs', lines 529:4-536:1 -/
+@[rust_loop_body]
+def conservation.order_fee_occurrence_is_new_loop.body
+  («prefix» : Slice conservation.OrderFeeOccurrence) (index : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if i < index
+  then
+    let ofo ← Slice.index_usize «prefix» i
+    let ofo1 ← Slice.index_usize «prefix» index
+    if ofo.id = ofo1.id
+    then ok (done false)
+    else let i1 ← i + 1#usize
+         ok (cont i1)
+  else ok (done true)
+
+/-- [exact::conservation::order_fee_occurrence_is_new]: loop 0:
+    Source: 'exact/src/conservation.rs', lines 529:4-536:1 -/
+@[rust_loop]
+def conservation.order_fee_occurrence_is_new_loop
+  («prefix» : Slice conservation.OrderFeeOccurrence) (index : Std.Usize)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => conservation.order_fee_occurrence_is_new_loop.body «prefix»
+      index i1)
+    i
+
+/-- [exact::conservation::order_fee_occurrence_is_new]:
+    Source: 'exact/src/conservation.rs', lines 527:0-536:1 -/
+@[reducible]
+def conservation.order_fee_occurrence_is_new
+  («prefix» : Slice conservation.OrderFeeOccurrence) (index : Std.Usize) :
+  Result Bool
+  := do
+  conservation.order_fee_occurrence_is_new_loop «prefix» index 0#usize
+
+/-- [exact::conservation::check_order_fee_prefix]: loop body 0:
+    Source: 'exact/src/conservation.rs', lines 543:4-574:1 -/
+@[rust_loop_body]
+def conservation.check_order_fee_prefix_loop.body
+  («prefix» : Slice conservation.OrderFeeOccurrence) (quantity : num.Q)
+  (commission : num.Q) (fills : alloc.vec.Vec fees.FillTerm) (i : Std.Usize) :
+  Result (ControlFlow (num.Q × num.Q × (alloc.vec.Vec fees.FillTerm) ×
+    Std.Usize) (certificate.Verdict (alloc.vec.Vec fees.FillTerm)))
+  := do
+  let i1 := Slice.len «prefix»
+  if i < i1
+  then
+    let b ← conservation.order_fee_occurrence_is_new «prefix» i
+    if b
+    then
+      let occurrence ← Slice.index_usize «prefix» i
+      let b1 ← num.Q.is_positive occurrence.fill.qty
+      if b1
+      then
+        let quantity1 ← num.Q.add quantity occurrence.fill.qty
+        let b2 ← conservation.eq_q quantity1 occurrence.cumulative_quantity
+        if b2
+        then
+          let commission1 ← num.Q.sub commission occurrence.amount
+          let residual ← num.Q.sub occurrence.cumulative_fee commission1
+          let b3 ← num.Q.is_zero residual
+          if b3
+          then
+            let ft ← fees.FillTerm.Insts.CoreCloneClone.clone occurrence.fill
+            let fills1 ← alloc.vec.Vec.push fills ft
+            let i2 ← i + 1#usize
+            ok (cont (quantity1, commission1, fills1, i2))
+          else
+            let q ← num.Q.abs residual
+            ok (done (certificate.Verdict.Refuted
+              certificate.WitnessKind.CashResidual
+              (certificate.WitnessLoc.Index i) q))
+        else
+          ok (done (certificate.Verdict.Rejected
+            certificate.RejectReason.IncompleteHistory))
+      else
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.NegativeQuantity))
+    else
+      ok (done (certificate.Verdict.Rejected
+        certificate.RejectReason.DuplicatePosting))
+  else ok (done (certificate.Verdict.Established fills))
+
+/-- [exact::conservation::check_order_fee_prefix]: loop 0:
+    Source: 'exact/src/conservation.rs', lines 543:4-574:1 -/
+@[rust_loop]
+def conservation.check_order_fee_prefix_loop
+  («prefix» : Slice conservation.OrderFeeOccurrence) (quantity : num.Q)
+  (commission : num.Q) (fills : alloc.vec.Vec fees.FillTerm) (i : Std.Usize) :
+  Result (certificate.Verdict (alloc.vec.Vec fees.FillTerm))
+  := do
+  loop
+    (fun (quantity1, commission1, fills1, i1) =>
+      conservation.check_order_fee_prefix_loop.body «prefix» quantity1
+      commission1 fills1 i1)
+    (quantity, commission, fills, i)
+
+/-- [exact::conservation::check_order_fee_prefix]:
+    Source: 'exact/src/conservation.rs', lines 538:0-574:1 -/
+def conservation.check_order_fee_prefix
+  («prefix» : Slice conservation.OrderFeeOccurrence) :
+  Result (certificate.Verdict (alloc.vec.Vec fees.FillTerm))
+  := do
+  let quantity ← num.Q.zero
+  conservation.check_order_fee_prefix_loop «prefix» quantity quantity
+    (alloc.vec.Vec.new fees.FillTerm) 0#usize
+
+/-- [exact::fees::eval_cumulative_capped_fees]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
+@[rust_loop_body]
+def fees.eval_cumulative_capped_fees_loop.body
+  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × num.Q × Std.Usize)
+    (opt.Opt (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len fills
+  if i < i1
+  then
+    let f ← Slice.index_usize fills i
+    let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
+    match o with
+    | opt.Opt.None => ok (done opt.Opt.None)
+    | opt.Opt.Some value =>
+      let next_cum ← num.Q.add cum_raw1 value
+      let per_fill ← amount.Rounding.apply rounding quantum value
+      let cap_total ← amount.Rounding.apply rounding quantum next_cum
+      let q ← num.Q.sub cap_total cum_collected
+      let room ← num.Q.max cum_raw q
+      let posted ← num.Q.min per_fill room
+      let cum_collected1 ← num.Q.add cum_collected posted
+      let out1 ← alloc.vec.Vec.push out posted
+      let i2 ← i + 1#usize
+      ok (cont (out1, next_cum, cum_collected1, i2))
+  else ok (done (opt.Opt.Some out))
+
+/-- [exact::fees::eval_cumulative_capped_fees]: loop 0:
+    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
+@[rust_loop]
+def fees.eval_cumulative_capped_fees_loop
+  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
+  (i : Std.Usize) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (out1, cum_raw2, cum_collected1, i1) =>
+      fees.eval_cumulative_capped_fees_loop.body cum_raw rate rounding quantum
+      fills full_payout out1 cum_raw2 cum_collected1 i1)
+    (out, cum_raw1, cum_collected, i)
+
+/-- [exact::fees::eval_cumulative_capped_fees]:
+    Source: 'exact/src/fees.rs', lines 507:0-535:1 -/
+def fees.eval_cumulative_capped_fees
+  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let cum_raw ← num.Q.zero
+  fees.eval_cumulative_capped_fees_loop cum_raw rate rounding quantum fills
+    full_payout (alloc.vec.Vec.new num.Q) cum_raw cum_raw 0#usize
+
+/-- [exact::fees::find_price_accum]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
+@[rust_loop_body]
+def fees.find_price_accum_loop.body
+  (levels : Slice fees.PriceLevelAccum) (price : num.Q) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (opt.Opt Std.Usize))
+  := do
+  let i1 := Slice.len levels
+  if i < i1
+  then
+    let pla ← Slice.index_usize levels i
+    let q ← num.Q.sub pla.price price
+    let b ← num.Q.is_zero q
+    if b
+    then ok (done (opt.Opt.Some i))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done opt.Opt.None)
+
+/-- [exact::fees::find_price_accum]: loop 0:
+    Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
+@[rust_loop]
+def fees.find_price_accum_loop
+  (levels : Slice fees.PriceLevelAccum) (price : num.Q) (i : Std.Usize) :
+  Result (opt.Opt Std.Usize)
+  := do
+  loop
+    (fun i1 => fees.find_price_accum_loop.body levels price i1)
+    i
+
+/-- [exact::fees::find_price_accum]:
+    Source: 'exact/src/fees.rs', lines 437:0-446:1 -/
+@[reducible]
+def fees.find_price_accum
+  (levels : Slice fees.PriceLevelAccum) (price : num.Q) :
+  Result (opt.Opt Std.Usize)
+  := do
+  fees.find_price_accum_loop levels price 0#usize
+
+/-- [exact::fees::step_price_accum]:
+    Source: 'exact/src/fees.rs', lines 448:0-474:1 -/
+def fees.step_price_accum
+  (levels : alloc.vec.Vec fees.PriceLevelAccum) (price : num.Q) (raw : num.Q)
+  (rounding : amount.Rounding) (quantum : num.PosQ) :
+  Result (num.Q × (alloc.vec.Vec fees.PriceLevelAccum))
+  := do
+  let s := alloc.vec.Vec.deref levels
+  let o ← fees.find_price_accum s price
+  match o with
+  | opt.Opt.None =>
+    let now_rounded ← amount.Rounding.apply rounding quantum raw
+    let q ← num.Q.Insts.CoreCloneClone.clone price
+    let q1 ← num.Q.Insts.CoreCloneClone.clone now_rounded
+    let levels1 ←
+      alloc.vec.Vec.push levels
+        ({ price := q, cum_raw := raw, prev_rounded := q1 } :
+        fees.PriceLevelAccum)
+    ok (now_rounded, levels1)
+  | opt.Opt.Some idx =>
+    let pla ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        fees.PriceLevelAccum) levels idx
+    let next_raw ← num.Q.add pla.cum_raw raw
+    let now_rounded ← amount.Rounding.apply rounding quantum next_raw
+    let delta ← num.Q.sub now_rounded pla.prev_rounded
+    let (pla1, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        fees.PriceLevelAccum) levels idx
+    let levels1 := index_mut_back { pla1 with cum_raw := next_raw }
+    let (pla2, index_mut_back1) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        fees.PriceLevelAccum) levels1 idx
+    let levels2 := index_mut_back1 { pla2 with prev_rounded := now_rounded }
+    ok (delta, levels2)
+
+/-- [exact::fees::eval_cumulative_per_price_fees]: loop body 0:
+    Source: 'exact/src/fees.rs', lines 488:4-505:1 -/
+@[rust_loop_body]
+def fees.eval_cumulative_per_price_fees_loop.body
+  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (levels : alloc.vec.Vec fees.PriceLevelAccum)
+  (cum_raw1 : num.Q) (cum_collected : num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × (alloc.vec.Vec
+    fees.PriceLevelAccum) × num.Q × num.Q × Std.Usize) (opt.Opt
+    (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len fills
+  if i < i1
+  then
+    let f ← Slice.index_usize fills i
+    let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
+    match o with
+    | opt.Opt.None => ok (done opt.Opt.None)
+    | opt.Opt.Some value =>
+      let next_cum ← num.Q.add cum_raw1 value
+      let (delta, levels1) ←
+        fees.step_price_accum levels f.yes_price value rounding quantum
+      let cap_total ← amount.Rounding.apply rounding quantum next_cum
+      let q ← num.Q.sub cap_total cum_collected
+      let room ← num.Q.max cum_raw q
+      let posted ← num.Q.min delta room
+      let cum_collected1 ← num.Q.add cum_collected posted
+      let out1 ← alloc.vec.Vec.push out posted
+      let i2 ← i + 1#usize
+      ok (cont (out1, levels1, next_cum, cum_collected1, i2))
+  else ok (done (opt.Opt.Some out))
+
+/-- [exact::fees::eval_cumulative_per_price_fees]: loop 0:
+    Source: 'exact/src/fees.rs', lines 488:4-505:1 -/
+@[rust_loop]
+def fees.eval_cumulative_per_price_fees_loop
+  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (out : alloc.vec.Vec num.Q) (levels : alloc.vec.Vec fees.PriceLevelAccum)
+  (cum_raw1 : num.Q) (cum_collected : num.Q) (i : Std.Usize) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (out1, levels1, cum_raw2, cum_collected1, i1) =>
+      fees.eval_cumulative_per_price_fees_loop.body cum_raw rate rounding
+      quantum fills full_payout out1 levels1 cum_raw2 cum_collected1 i1)
+    (out, levels, cum_raw1, cum_collected, i)
+
+/-- [exact::fees::eval_cumulative_per_price_fees]:
+    Source: 'exact/src/fees.rs', lines 476:0-505:1 -/
+def fees.eval_cumulative_per_price_fees
+  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
+  (fills : Slice fees.FillTerm) (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let cum_raw ← num.Q.zero
+  fees.eval_cumulative_per_price_fees_loop cum_raw rate rounding quantum fills
+    full_payout (alloc.vec.Vec.new num.Q) (alloc.vec.Vec.new
+    fees.PriceLevelAccum) cum_raw cum_raw 0#usize
+
+/-- [exact::fees::eval_cumulative_cap_order_fees]:
+    Source: 'exact/src/fees.rs', lines 546:0-562:1
+    Visibility: public -/
+def fees.eval_cumulative_cap_order_fees
+  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
+  (per_price_level_accum : Bool) (fills : Slice fees.FillTerm)
+  (full_payout : num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let b ← num.Q.is_negative rate
+  if b
+  then ok opt.Opt.None
+  else
+    let q ← num.Q.one
+    let b1 ← fees.le_q rate q
+    if b1
+    then
+      let b2 ← num.Q.is_positive full_payout
+      if b2
+      then
+        if per_price_level_accum
+        then
+          fees.eval_cumulative_per_price_fees rate rounding quantum fills
+            full_payout
+        else
+          fees.eval_cumulative_capped_fees rate rounding quantum fills
+            full_payout
+      else ok opt.Opt.None
+    else ok opt.Opt.None
+
+/-- [exact::conservation::check_cumulative_fee_posting]:
+    Source: 'exact/src/conservation.rs', lines 584:0-646:1
+    Visibility: public -/
+def conservation.check_cumulative_fee_posting
+  (posting : conservation.TermPosting)
+  («prefix» : Slice conservation.OrderFeeOccurrence)
+  (term : conservation.CumulativeFeeTerm) :
+  Result (certificate.Verdict num.Q)
+  := do
+  if posting.term_id != term.id
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.PostingTermMissing)
+  else
+    let b ← core.slice.Slice.is_empty «prefix»
+    if b
+    then
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.PostingTermMissing)
+    else
+      let i := Slice.len «prefix»
+      let last ← i - 1#usize
+      let ofo ← Slice.index_usize «prefix» last
+      if posting.occurrence_id != ofo.id
+      then
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.AccountConflict)
+      else
+        let b1 ← conservation.eq_q posting.amount ofo.amount
+        if b1
+        then
+          let v ← conservation.check_order_fee_prefix «prefix»
+          match v with
+          | certificate.Verdict.Established checked =>
+            let s := alloc.vec.Vec.deref checked
+            let o ←
+              fees.eval_cumulative_cap_order_fees term.rate term.rounding
+                term.quantum false s term.full_payout
+            match o with
+            | opt.Opt.None =>
+              ok (certificate.Verdict.Rejected
+                certificate.RejectReason.InvalidFeeSchedule)
+            | opt.Opt.Some value =>
+              let i1 := alloc.vec.Vec.len value
+              let i2 := Slice.len «prefix»
+              if i1 != i2
+              then
+                ok (certificate.Verdict.Rejected
+                  certificate.RejectReason.DimensionMismatch)
+              else
+                let q ←
+                  alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                    num.Q) value last
+                let evaluated ← num.Q.neg q
+                let residual ← num.Q.sub posting.amount evaluated
+                let b2 ← num.Q.is_zero residual
+                if b2
+                then ok (certificate.Verdict.Established evaluated)
+                else
+                  let q1 ← num.Q.abs residual
+                  ok (certificate.Verdict.Refuted
+                    certificate.WitnessKind.PostingTermMismatch
+                    (certificate.WitnessLoc.Index last) q1)
+          | certificate.Verdict.Refuted kind loc violation =>
+            ok (certificate.Verdict.Refuted kind loc violation)
+          | certificate.Verdict.Rejected reason =>
+            ok (certificate.Verdict.Rejected reason)
+        else
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.AccountConflict)
+
 /-- [exact::conservation::price_independent]:
-    Source: 'exact/src/conservation.rs', lines 495:0-528:1 -/
+    Source: 'exact/src/conservation.rs', lines 648:0-681:1 -/
 def conservation.price_independent
   (expression : amount.ScalarExpr Std.Usize) (price_input : Std.Usize) :
   Result Bool
@@ -14002,7 +14620,7 @@ def conservation.price_independent
 partial_fixpoint
 
 /-- [exact::conservation::price_affine]:
-    Source: 'exact/src/conservation.rs', lines 533:0-562:1 -/
+    Source: 'exact/src/conservation.rs', lines 686:0-715:1 -/
 def conservation.price_affine
   (expression : amount.ScalarExpr Std.Usize) (price_input : Std.Usize) :
   Result Bool
@@ -14064,7 +14682,7 @@ def conservation.price_affine
 partial_fixpoint
 
 /-- [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::QuotedOccurrence<'_0>}::value]:
-    Source: 'exact/src/conservation.rs', lines 571:4-577:5
+    Source: 'exact/src/conservation.rs', lines 724:4-730:5
     Visibility: public -/
 def conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize.value
   (self : conservation.QuotedOccurrence) (input : Std.Usize) :
@@ -14079,7 +14697,7 @@ def conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize.value
     num.Q.Insts.CoreCloneClone.clone q
 
 /-- Trait implementation: [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::QuotedOccurrence<'_0>}]
-    Source: 'exact/src/conservation.rs', lines 570:0-578:1 -/
+    Source: 'exact/src/conservation.rs', lines 723:0-731:1 -/
 @[reducible]
 def conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize : amount.Inputs
   conservation.QuotedOccurrence Std.Usize := {
@@ -14087,7 +14705,7 @@ def conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize : amount.Inputs
 }
 
 /-- [exact::conservation::check_principal_claim]:
-    Source: 'exact/src/conservation.rs', lines 591:0-660:1
+    Source: 'exact/src/conservation.rs', lines 744:0-813:1
     Visibility: public -/
 def conservation.check_principal_claim
   (posting : conservation.TermPosting) (occurrence : conservation.Occurrence)
@@ -14145,7 +14763,7 @@ def conservation.check_principal_claim
     ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::conservation::check_continuation_transition]:
-    Source: 'exact/src/conservation.rs', lines 665:0-672:1
+    Source: 'exact/src/conservation.rs', lines 818:0-825:1
     Visibility: public -/
 def conservation.check_continuation_transition
   (before : num.Q) (signed_debit : num.Q) (after : num.Q) :
@@ -14161,7 +14779,7 @@ def conservation.check_continuation_transition
     conservation.remaining_commitment before q
 
 /-- [exact::conservation::check_cash_path]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 685:4-704:5
+    Source: 'exact/src/conservation.rs', lines 838:4-857:5
     Visibility: public -/
 @[rust_loop_body]
 def conservation.check_cash_path_loop.body
@@ -14195,7 +14813,7 @@ def conservation.check_cash_path_loop.body
         ok (cont (cash1, i2))
 
 /-- [exact::conservation::check_cash_path]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 685:4-704:5
+    Source: 'exact/src/conservation.rs', lines 838:4-857:5
     Visibility: public -/
 @[rust_loop]
 def conservation.check_cash_path_loop
@@ -14209,7 +14827,7 @@ def conservation.check_cash_path_loop
     (cash, i)
 
 /-- [exact::conservation::check_cash_path]:
-    Source: 'exact/src/conservation.rs', lines 677:0-705:1
+    Source: 'exact/src/conservation.rs', lines 830:0-858:1
     Visibility: public -/
 def conservation.check_cash_path
   (opening : num.Q) (signed_postings : Slice num.Q) (maintenance : Slice num.Q)
@@ -14235,7 +14853,7 @@ def conservation.check_cash_path
         0#usize
 
 /-- [exact::conservation::releasable_after_reconciliation]:
-    Source: 'exact/src/conservation.rs', lines 709:0-722:1
+    Source: 'exact/src/conservation.rs', lines 862:0-875:1
     Visibility: public -/
 def conservation.releasable_after_reconciliation
   (reserved : num.Q) (posted_debit : num.Q) (remaining : num.Q)
@@ -14256,7 +14874,7 @@ def conservation.releasable_after_reconciliation
       certificate.RejectReason.IncompleteHistory)
 
 /-- [exact::conservation::conservation_admits]:
-    Source: 'exact/src/conservation.rs', lines 726:0-736:1
+    Source: 'exact/src/conservation.rs', lines 879:0-889:1
     Visibility: public -/
 def conservation.conservation_admits
   (check : certificate.Verdict num.Q) : Result Bool := do
@@ -14266,14 +14884,14 @@ def conservation.conservation_admits
   | certificate.Verdict.Rejected _ => ok false
 
 /-- [exact::conservation::position_after]:
-    Source: 'exact/src/conservation.rs', lines 740:0-742:1
+    Source: 'exact/src/conservation.rs', lines 893:0-895:1
     Visibility: public -/
 def conservation.position_after
   (current : num.Q) (change : conservation.PositionChange) : Result num.Q := do
   num.Q.add current change.quantity
 
 /-- [exact::conservation::nonincreasing_requirement]:
-    Source: 'exact/src/conservation.rs', lines 745:0-753:1
+    Source: 'exact/src/conservation.rs', lines 898:0-906:1
     Visibility: public -/
 def conservation.nonincreasing_requirement
   (before : num.Q) (after : num.Q) : Result Bool := do
@@ -14987,36 +15605,12 @@ def decimal.read
         let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
         ok (some q)
 
-/-- [exact::fees::{impl core::clone::Clone for exact::fees::FillTerm}::clone]:
-    Source: 'exact/src/fees.rs', lines 13:9-13:14
-    Visibility: public -/
-def fees.FillTerm.Insts.CoreCloneClone.clone
-  (self : fees.FillTerm) : Result fees.FillTerm := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.qty
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.yes_price
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.outlay_price
-  ok { qty := q, yes_price := q1, outlay_price := q2 }
-
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::FillTerm}]
     Source: 'exact/src/fees.rs', lines 13:9-13:14 -/
 @[reducible]
 def fees.FillTerm.Insts.CoreCloneClone : core.clone.Clone fees.FillTerm := {
   clone := fees.FillTerm.Insts.CoreCloneClone.clone
 }
-
-/-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillTerm> for exact::fees::FillTerm}::eq]:
-    Source: 'exact/src/fees.rs', lines 13:16-13:25
-    Visibility: public -/
-def fees.FillTerm.Insts.CoreCmpPartialEqFillTerm.eq
-  (self : fees.FillTerm) (other : fees.FillTerm) : Result Bool := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.qty other.qty
-  if b
-  then
-    let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.yes_price other.yes_price
-    if b1
-    then num.Q.Insts.CoreCmpPartialEqQ.eq self.outlay_price other.outlay_price
-    else ok false
-  else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillTerm> for exact::fees::FillTerm}]
     Source: 'exact/src/fees.rs', lines 13:16-13:25 -/
@@ -15579,230 +16173,6 @@ def fees.eval_rebate
         let q2 ← amount.Rounding.apply rounding quantum q1
         ok (opt.Opt.Some q2)
       else ok opt.Opt.None
-
-/-- [exact::fees::find_price_accum]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
-@[rust_loop_body]
-def fees.find_price_accum_loop.body
-  (levels : Slice fees.PriceLevelAccum) (price : num.Q) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize (opt.Opt Std.Usize))
-  := do
-  let i1 := Slice.len levels
-  if i < i1
-  then
-    let pla ← Slice.index_usize levels i
-    let q ← num.Q.sub pla.price price
-    let b ← num.Q.is_zero q
-    if b
-    then ok (done (opt.Opt.Some i))
-    else let i2 ← i + 1#usize
-         ok (cont i2)
-  else ok (done opt.Opt.None)
-
-/-- [exact::fees::find_price_accum]: loop 0:
-    Source: 'exact/src/fees.rs', lines 439:4-446:1 -/
-@[rust_loop]
-def fees.find_price_accum_loop
-  (levels : Slice fees.PriceLevelAccum) (price : num.Q) (i : Std.Usize) :
-  Result (opt.Opt Std.Usize)
-  := do
-  loop
-    (fun i1 => fees.find_price_accum_loop.body levels price i1)
-    i
-
-/-- [exact::fees::find_price_accum]:
-    Source: 'exact/src/fees.rs', lines 437:0-446:1 -/
-@[reducible]
-def fees.find_price_accum
-  (levels : Slice fees.PriceLevelAccum) (price : num.Q) :
-  Result (opt.Opt Std.Usize)
-  := do
-  fees.find_price_accum_loop levels price 0#usize
-
-/-- [exact::fees::step_price_accum]:
-    Source: 'exact/src/fees.rs', lines 448:0-474:1 -/
-def fees.step_price_accum
-  (levels : alloc.vec.Vec fees.PriceLevelAccum) (price : num.Q) (raw : num.Q)
-  (rounding : amount.Rounding) (quantum : num.PosQ) :
-  Result (num.Q × (alloc.vec.Vec fees.PriceLevelAccum))
-  := do
-  let s := alloc.vec.Vec.deref levels
-  let o ← fees.find_price_accum s price
-  match o with
-  | opt.Opt.None =>
-    let now_rounded ← amount.Rounding.apply rounding quantum raw
-    let q ← num.Q.Insts.CoreCloneClone.clone price
-    let q1 ← num.Q.Insts.CoreCloneClone.clone now_rounded
-    let levels1 ←
-      alloc.vec.Vec.push levels
-        ({ price := q, cum_raw := raw, prev_rounded := q1 } :
-        fees.PriceLevelAccum)
-    ok (now_rounded, levels1)
-  | opt.Opt.Some idx =>
-    let pla ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        fees.PriceLevelAccum) levels idx
-    let next_raw ← num.Q.add pla.cum_raw raw
-    let now_rounded ← amount.Rounding.apply rounding quantum next_raw
-    let delta ← num.Q.sub now_rounded pla.prev_rounded
-    let (pla1, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-        fees.PriceLevelAccum) levels idx
-    let levels1 := index_mut_back { pla1 with cum_raw := next_raw }
-    let (pla2, index_mut_back1) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-        fees.PriceLevelAccum) levels1 idx
-    let levels2 := index_mut_back1 { pla2 with prev_rounded := now_rounded }
-    ok (delta, levels2)
-
-/-- [exact::fees::eval_cumulative_per_price_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 488:4-505:1 -/
-@[rust_loop_body]
-def fees.eval_cumulative_per_price_fees_loop.body
-  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
-  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
-  (out : alloc.vec.Vec num.Q) (levels : alloc.vec.Vec fees.PriceLevelAccum)
-  (cum_raw1 : num.Q) (cum_collected : num.Q) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × (alloc.vec.Vec
-    fees.PriceLevelAccum) × num.Q × num.Q × Std.Usize) (opt.Opt
-    (alloc.vec.Vec num.Q)))
-  := do
-  let i1 := Slice.len fills
-  if i < i1
-  then
-    let f ← Slice.index_usize fills i
-    let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
-    match o with
-    | opt.Opt.None => ok (done opt.Opt.None)
-    | opt.Opt.Some value =>
-      let next_cum ← num.Q.add cum_raw1 value
-      let (delta, levels1) ←
-        fees.step_price_accum levels f.yes_price value rounding quantum
-      let cap_total ← amount.Rounding.apply rounding quantum next_cum
-      let q ← num.Q.sub cap_total cum_collected
-      let room ← num.Q.max cum_raw q
-      let posted ← num.Q.min delta room
-      let cum_collected1 ← num.Q.add cum_collected posted
-      let out1 ← alloc.vec.Vec.push out posted
-      let i2 ← i + 1#usize
-      ok (cont (out1, levels1, next_cum, cum_collected1, i2))
-  else ok (done (opt.Opt.Some out))
-
-/-- [exact::fees::eval_cumulative_per_price_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 488:4-505:1 -/
-@[rust_loop]
-def fees.eval_cumulative_per_price_fees_loop
-  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
-  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
-  (out : alloc.vec.Vec num.Q) (levels : alloc.vec.Vec fees.PriceLevelAccum)
-  (cum_raw1 : num.Q) (cum_collected : num.Q) (i : Std.Usize) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  loop
-    (fun (out1, levels1, cum_raw2, cum_collected1, i1) =>
-      fees.eval_cumulative_per_price_fees_loop.body cum_raw rate rounding
-      quantum fills full_payout out1 levels1 cum_raw2 cum_collected1 i1)
-    (out, levels, cum_raw1, cum_collected, i)
-
-/-- [exact::fees::eval_cumulative_per_price_fees]:
-    Source: 'exact/src/fees.rs', lines 476:0-505:1 -/
-def fees.eval_cumulative_per_price_fees
-  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
-  (fills : Slice fees.FillTerm) (full_payout : num.Q) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  let cum_raw ← num.Q.zero
-  fees.eval_cumulative_per_price_fees_loop cum_raw rate rounding quantum fills
-    full_payout (alloc.vec.Vec.new num.Q) (alloc.vec.Vec.new
-    fees.PriceLevelAccum) cum_raw cum_raw 0#usize
-
-/-- [exact::fees::eval_cumulative_capped_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
-@[rust_loop_body]
-def fees.eval_cumulative_capped_fees_loop.body
-  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
-  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
-  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
-  (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × num.Q × Std.Usize)
-    (opt.Opt (alloc.vec.Vec num.Q)))
-  := do
-  let i1 := Slice.len fills
-  if i < i1
-  then
-    let f ← Slice.index_usize fills i
-    let o ← fees.raw_quadratic_fee rate f.qty f.yes_price full_payout
-    match o with
-    | opt.Opt.None => ok (done opt.Opt.None)
-    | opt.Opt.Some value =>
-      let next_cum ← num.Q.add cum_raw1 value
-      let per_fill ← amount.Rounding.apply rounding quantum value
-      let cap_total ← amount.Rounding.apply rounding quantum next_cum
-      let q ← num.Q.sub cap_total cum_collected
-      let room ← num.Q.max cum_raw q
-      let posted ← num.Q.min per_fill room
-      let cum_collected1 ← num.Q.add cum_collected posted
-      let out1 ← alloc.vec.Vec.push out posted
-      let i2 ← i + 1#usize
-      ok (cont (out1, next_cum, cum_collected1, i2))
-  else ok (done (opt.Opt.Some out))
-
-/-- [exact::fees::eval_cumulative_capped_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
-@[rust_loop]
-def fees.eval_cumulative_capped_fees_loop
-  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
-  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
-  (out : alloc.vec.Vec num.Q) (cum_raw1 : num.Q) (cum_collected : num.Q)
-  (i : Std.Usize) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  loop
-    (fun (out1, cum_raw2, cum_collected1, i1) =>
-      fees.eval_cumulative_capped_fees_loop.body cum_raw rate rounding quantum
-      fills full_payout out1 cum_raw2 cum_collected1 i1)
-    (out, cum_raw1, cum_collected, i)
-
-/-- [exact::fees::eval_cumulative_capped_fees]:
-    Source: 'exact/src/fees.rs', lines 507:0-535:1 -/
-def fees.eval_cumulative_capped_fees
-  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
-  (fills : Slice fees.FillTerm) (full_payout : num.Q) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  let cum_raw ← num.Q.zero
-  fees.eval_cumulative_capped_fees_loop cum_raw rate rounding quantum fills
-    full_payout (alloc.vec.Vec.new num.Q) cum_raw cum_raw 0#usize
-
-/-- [exact::fees::eval_cumulative_cap_order_fees]:
-    Source: 'exact/src/fees.rs', lines 546:0-562:1
-    Visibility: public -/
-def fees.eval_cumulative_cap_order_fees
-  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
-  (per_price_level_accum : Bool) (fills : Slice fees.FillTerm)
-  (full_payout : num.Q) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  let b ← num.Q.is_negative rate
-  if b
-  then ok opt.Opt.None
-  else
-    let q ← num.Q.one
-    let b1 ← fees.le_q rate q
-    if b1
-    then
-      let b2 ← num.Q.is_positive full_payout
-      if b2
-      then
-        if per_price_level_accum
-        then
-          fees.eval_cumulative_per_price_fees rate rounding quantum fills
-            full_payout
-        else
-          fees.eval_cumulative_capped_fees rate rounding quantum fills
-            full_payout
-      else ok opt.Opt.None
-    else ok opt.Opt.None
 
 /-- [exact::fees::eval_accumulator_order_fees]: loop body 0:
     Source: 'exact/src/fees.rs', lines 587:4-610:1

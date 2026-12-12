@@ -447,6 +447,59 @@ pub struct RankedMove {
     pub net_gain_per_sec: Q,
 }
 
+/// An actual issued law and its calibration history, replayed by the settlement
+/// journal. Construction retains the journal's checked economic View privately;
+/// a caller cannot substitute a fabricated history, mutable View or chosen K.
+/// The protocol's population premise remains conditional, as in the journal.
+pub struct ShadowAssessment {
+    checked: crate::settlement::journal::CheckedAssessment,
+}
+
+impl ShadowAssessment {
+    pub fn from_journal(
+        journal: &crate::settlement::journal::Journal,
+        tape: [u8; 32],
+        evidence_cut: u64,
+        issue_seq: u64,
+        proposal: &intake::forecast::NativeDomain,
+        reading: Option<&intake::forecast::Reading>,
+    ) -> Result<Self, String> {
+        let checked = journal.at_economic_cut_with_reading(
+            tape,
+            evidence_cut,
+            issue_seq,
+            proposal,
+            reading,
+        )?;
+        let blobs = checked.desk.blob_store();
+        let corpus = Corpus::from_view_with_loader(checked.desk.view(), |digest| {
+            blobs.get_verified(digest)
+        })?;
+        let compiled =
+            crate::economic::shadow::native_domain(checked.desk.view(), &corpus, proposal)?;
+        if compiled != checked.issue.manifest.domain {
+            return Err("issued law differs from the independently compiled native domain".into());
+        }
+        Ok(Self { checked })
+    }
+
+    pub fn desk(&self) -> &crate::Desk {
+        &self.checked.desk
+    }
+
+    pub fn view(&self) -> &View {
+        self.checked.desk.view()
+    }
+
+    pub fn issue(&self) -> &crate::settlement::calibration::IssuedLaw {
+        &self.checked.issue
+    }
+
+    pub fn survivors(&self) -> &[crate::settlement::calibration::Survivor] {
+        &self.checked.survivors
+    }
+}
+
 /// Aggregate result of running the whole-view decision engine at one tape cut.
 #[derive(Clone)]
 pub struct DecisionSummary {
@@ -463,6 +516,9 @@ pub struct DecisionSummary {
     /// Retained for older report readers; selection is the checked joint economic decision.
     pub ranked_moves: Vec<RankedMove>,
     pub economic: Option<crate::economic::EconomicDecision>,
+    /// Evidence-conditioned valuation. Its success or failure never changes
+    /// `economic`, which remains the independently checked exact-only decision.
+    pub shadow: Option<Result<crate::economic::EconomicDecision, String>>,
     pub decisions: Vec<ScopeDecision>,
     pub total_elapsed_us: u128,
 }
@@ -1179,10 +1235,16 @@ pub fn evaluate_semantic_clauses(
 
 /// The production decision path: current native inventory, one joint sparse portfolio, and exact
 /// static/funding/capacity certificates. Conditional scope reports never select production acts.
+///
+/// An optional assessment is an authenticated replay capability. Supply its
+/// borrowed `view()` as `view`; a separately constructed View, even at the same
+/// numbered cut, does not carry that authentication. The shadow uses the cut's
+/// recorded time. Neither an invalid capability nor a shadow valuation failure
+/// prevents the independent exact-only result from being returned.
 pub fn decide_view(
     view: &View,
     corpus: &Corpus,
-    _latent_ctx: Option<(&Latent, &LatentState)>,
+    assessment: Option<&ShadowAssessment>,
     config: &DecideConfig,
 ) -> DecisionSummary {
     let start = Instant::now();
@@ -1190,9 +1252,25 @@ pub fn decide_view(
         .evaluation_time
         .clone()
         .or_else(|| view.current_utc());
-    let economic = at.as_ref().map(|at| {
-        crate::economic::decide_input_owned(crate::economic::compile_view(view, corpus, at))
-    });
+    let (economic, shadow) = match at.as_ref() {
+        Some(at) => {
+            let input = crate::economic::compile_view(view, corpus, at);
+            let shadow = assessment.map(|assessment| {
+                if !std::ptr::eq(view, assessment.view()) {
+                    return Err("shadow requires the assessment's authenticated View".into());
+                }
+                if view.current_utc().as_ref() != Some(at) {
+                    return Err("shadow evaluation time differs from its evidence cut".into());
+                }
+                crate::economic::shadow::decide(view, corpus, &input, assessment)
+            });
+            (Some(crate::economic::decide_input_owned(input)), shadow)
+        }
+        None => (
+            None,
+            assessment.map(|_| Err("shadow evidence cut has no recorded UTC time".into())),
+        ),
+    };
     let active_full_books = view
         .books()
         .iter()
@@ -1216,6 +1294,7 @@ pub fn decide_view(
         unpriced_by_reason,
         ranked_moves: Vec::new(),
         economic,
+        shadow,
         decisions: Vec::new(),
         total_elapsed_us: start.elapsed().as_micros(),
     }
@@ -1536,6 +1615,7 @@ pub fn inspect_scopes(
         unpriced_by_reason,
         ranked_moves,
         economic,
+        shadow: None,
         decisions,
         total_elapsed_us: t_start.elapsed().as_micros(),
     }

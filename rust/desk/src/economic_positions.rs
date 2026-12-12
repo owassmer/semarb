@@ -5,19 +5,20 @@
 use std::collections::BTreeMap;
 
 use exact::conservation::{
-    ClaimPosition, TermPosting, binary_execution_claim, check_posting_term, check_principal_claim,
-    claim_after, conservation_admits,
+    binary_execution_claim, check_posting_term, check_principal_claim, claim_after, claim_value,
+    conservation_admits, funded_binary_claim, unsettled_cash, ClaimPosition, TermPosting,
 };
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset};
-use exact::num::Q;
-use exact::schema::SourceVersion;
-use serde_json::{Value, json};
-use view::state::{AccountPositions, PositionLedger};
+use exact::num::{Cmp, Q};
+use exact::schema::{Side, SourceVersion};
+use serde_json::{json, Value};
+use view::source::OccurrenceSource;
+use view::state::{AccountPositions, PositionLedger, SettlementClaimRecord};
 use view::terms::{build_term_context, is_term_active_at, scope_specificity};
-use view::{AccountLedger, PostingInputs, VenueTermRecord, VenueTermRule, View, scoped_key};
+use view::{scoped_key, AccountLedger, PostingInputs, VenueTermRecord, VenueTermRule, View};
 
-use super::{NameKey, checked, integer, name, qs, quote_asset, scalar_expression_json};
+use super::{checked, integer, name, qs, quote_asset, scalar_expression_json, NameKey};
 
 pub(super) struct Holding {
     pub origin: String,
@@ -31,6 +32,83 @@ pub(super) struct Holding {
 
 type PrincipalIndex<'a> =
     BTreeMap<(String, NameKey, u64), Vec<(&'a AccountLedger, &'a PostingInputs)>>;
+type SettlementIndex<'a> =
+    BTreeMap<(String, NameKey), Vec<(&'a AccountLedger, &'a SettlementClaimRecord)>>;
+
+struct ClaimSources<'a> {
+    principals: PrincipalIndex<'a>,
+    settlements: SettlementIndex<'a>,
+}
+
+impl<'a> ClaimSources<'a> {
+    fn new(ledgers: impl IntoIterator<Item = &'a AccountLedger>) -> Self {
+        let mut principals: PrincipalIndex<'a> = BTreeMap::new();
+        let mut settlements: SettlementIndex<'a> = BTreeMap::new();
+        for cash in ledgers {
+            for input in cash
+                .posting_inputs
+                .values()
+                .filter(|input| input.kind == "execution_principal")
+            {
+                principals
+                    .entry((
+                        input.record_id.clone(),
+                        scoped_key(input.listing.id()),
+                        input.occurrence_id,
+                    ))
+                    .or_default()
+                    .push((cash, input));
+            }
+            for claim in cash.settlement_claims.values() {
+                settlements
+                    .entry((claim.record_id.clone(), scoped_key(claim.listing.id())))
+                    .or_default()
+                    .push((cash, claim));
+            }
+        }
+        Self {
+            principals,
+            settlements,
+        }
+    }
+}
+
+fn native_input<'a>(posting: &'a PostingInputs, name: &str) -> Result<&'a Q, String> {
+    let mut matching = posting.inputs.iter().filter(|(field, _)| field == name);
+    let value = matching
+        .next()
+        .ok_or_else(|| format!("native claim input does not bind {name}"))?;
+    if matching.next().is_some() {
+        return Err(format!("native claim input ambiguously binds {name}"));
+    }
+    Ok(&value.1)
+}
+
+/// Reuse the exact four-way rights operator for the producer's signed YES/NO
+/// decomposition. A disposal negates the right; a negative YES holding is not a prepaid NO.
+fn signed_binary_claim(
+    quantity: &Q,
+    complement: bool,
+    full_payout: &Q,
+) -> Result<ClaimPosition, String> {
+    let cash_direction = if quantity.is_negative() {
+        Q::one()
+    } else {
+        Q::one().neg()
+    };
+    let position_direction = if complement {
+        cash_direction.clone()
+    } else {
+        cash_direction.neg()
+    };
+    checked(binary_execution_claim(
+        &quantity.abs(),
+        &cash_direction,
+        &position_direction,
+        &if complement { Q::one() } else { Q::zero() },
+        full_payout,
+    ))
+}
 
 fn source_identity(source: &SourceVersion) -> Value {
     json!({"source":name(source.source.id()),
@@ -99,12 +177,184 @@ fn contract_law<'a>(
     Ok(term)
 }
 
+/// Bind the position resolution to its cash application before discharging either claim
+/// coordinate. The producer's decomposition is checked against the independently compiled
+/// execution prefix, not accepted merely because its derived cash balances the account.
+fn compile_settlement(
+    view: &View,
+    origin: &str,
+    input: &PostingInputs,
+    held: &ClaimPosition,
+    settlements: &SettlementIndex<'_>,
+    position_sources: &[&OccurrenceSource],
+) -> Result<(ClaimPosition, Value), String> {
+    let matches = settlements
+        .get(&(input.record_id.clone(), scoped_key(input.listing.id())))
+        .ok_or("settlement requires source-bound claim discharge and cash application")?;
+    let [(cash, claim)] = matches.as_slice() else {
+        return Err("settlement currency or native resolution identity is ambiguous".to_owned());
+    };
+    let effective = input
+        .effective_at
+        .as_ref()
+        .ok_or("settlement effective time is missing")?;
+    let listing = view
+        .listing(&input.listing)
+        .ok_or("settlement listing and currency are missing")?;
+    if cash.origin != origin
+        || !cash.conflicts.is_empty()
+        || quote_asset(&listing).as_ref() != Some(&cash.asset)
+        || claim.effective_at != input.effective_at
+        || input.order_id.is_some()
+        || native_input(input, "before_quantity")? != &claim.before_quantity
+        || native_input(input, "after_quantity")? != &claim.after_quantity
+    {
+        return Err("position resolution and cash application coordinates disagree".to_owned());
+    }
+    if held.quantity != claim.before_quantity || !claim.after_quantity.is_zero() {
+        return Err("settlement does not discharge the compiled native claim prefix".to_owned());
+    }
+    let contract = contract_law(view, origin, &input.listing, effective)?;
+    let VenueTermRule::ContractSpec(spec) = &contract.rule else {
+        unreachable!()
+    };
+    let full_payout = spec
+        .full_payout
+        .as_ref()
+        .ok_or("settlement contract payout is missing")?;
+    let complement = checked(funded_binary_claim(Side::Sell, &Q::one(), full_payout))?;
+    if claim.yes_payout.is_negative()
+        || claim.no_payout.is_negative()
+        || claim_value(&complement, &claim.yes_payout) != claim.no_payout
+    {
+        return Err(
+            "settlement payouts disagree with the declared complementary rights".to_owned(),
+        );
+    }
+    let yes = claim
+        .bound_yes_claim
+        .as_ref()
+        .ok_or("settlement YES discharge is not bound")?;
+    let no = claim
+        .bound_no_claim
+        .as_ref()
+        .ok_or("settlement NO discharge is not bound")?;
+    let discharged = claim_after(
+        &signed_binary_claim(yes, false, full_payout)?,
+        &signed_binary_claim(no, true, full_payout)?,
+    );
+    if discharged != *held {
+        return Err(
+            "settlement decomposition disagrees with the compiled YES/NO rights".to_owned(),
+        );
+    }
+
+    let posting = cash
+        .postings
+        .get(&claim.posting_id)
+        .ok_or("settlement cash posting is missing")?;
+    let payment = cash
+        .posting_inputs
+        .get(&claim.posting_id)
+        .ok_or("settlement cash law inputs are missing")?;
+    if payment.kind != "settlement_cash"
+        || payment.posting_id != claim.posting_id
+        || payment.occurrence_id != claim.occurrence_id
+        || payment.record_id != input.record_id
+        || payment.listing != input.listing
+        || payment.effective_at != input.effective_at
+        || payment.order_id.is_some()
+        || posting.posting_id != claim.posting_id
+        || posting.effective_at != input.effective_at
+        || claim.applied_cash.as_ref() != Some(&posting.amount)
+        || native_input(payment, "yes_claim")? != yes
+        || native_input(payment, "no_claim")? != no
+        || native_input(payment, "yes_payout")? != &claim.yes_payout
+        || native_input(payment, "no_payout")? != &claim.no_payout
+    {
+        return Err(
+            "settlement cash inputs do not name this resolution and discharged claim".to_owned(),
+        );
+    }
+    let evidence = cash
+        .posting_terms
+        .get(&claim.posting_id)
+        .ok_or("governing settlement cash application is missing")?;
+    let occurrence = cash
+        .occurrences
+        .get(&evidence.occurrence_id)
+        .ok_or("settlement cash occurrence is missing")?;
+    let (term, source) = cash
+        .published_posting_terms
+        .get(&evidence.term_id)
+        .ok_or("governing settlement cash law is missing")?;
+    let originals: Vec<_> = cash
+        .occurrence_sources
+        .get(&evidence.occurrence_id)
+        .into_iter()
+        .flatten()
+        .filter(|record| {
+            record.record_id == input.record_id && view.has_retained_source(&record.source)
+        })
+        .collect();
+    if evidence.occurrence_id != claim.occurrence_id
+        || evidence.order_id.is_some()
+        || !originals.iter().any(|cash_record| {
+            position_sources
+                .iter()
+                .any(|position_record| cash_record.source == position_record.source)
+        })
+        || !view.posting_declaration_matches(origin, payment, occurrence, term, source)
+    {
+        return Err(
+            "retained settlement position and cash source correspondence is missing".to_owned(),
+        );
+    }
+    let paid = checked(check_posting_term(
+        &TermPosting {
+            occurrence_id: evidence.occurrence_id,
+            term_id: evidence.term_id,
+            amount: posting.amount.clone(),
+        },
+        occurrence,
+        term,
+    ))?;
+    let entitlement = claim_value(held, &claim.yes_payout);
+    if paid != entitlement {
+        return Err(
+            "settlement cash law does not apply the discharged claim's entitlement".to_owned(),
+        );
+    }
+    let next = ClaimPosition {
+        quantity: claim.after_quantity.clone(),
+        cash_entitlement: unsettled_cash(&entitlement, std::slice::from_ref(&paid)),
+    };
+    let declaration = view
+        .posting_formula(origin, payment)
+        .ok_or("effective settlement cash formula is missing")?;
+    Ok((
+        next.clone(),
+        json!({"record_id":input.record_id,"position_occurrence_id":input.occurrence_id,
+            "cash_occurrence_id":claim.occurrence_id,"position_posting_id":input.posting_id,
+            "cash_posting_id":claim.posting_id,"asset":name(cash.asset.id()),
+            "effective_at":integer(effective.ticks_ns()),"cash_term_id":term.id,
+            "contract_law":declaration_identity(contract),"cash_law":declaration_identity(declaration),
+            "cash_expression":scalar_expression_json(&term.expression),
+            "inputs":payment.inputs.iter().map(|(field,value)|json!([field,qs(value)])).collect::<Vec<_>>(),
+            "discharged_quantity":qs(&held.quantity),"discharged_cash_entitlement":qs(&held.cash_entitlement),
+            "settlement_entitlement":qs(&entitlement),"applied_cash":qs(&paid),
+            "quantity":qs(&next.quantity),"cash_entitlement":qs(&next.cash_entitlement),
+            "position_sources":position_sources.iter().map(|record|source_identity(&record.source)).collect::<Vec<_>>(),
+            "cash_sources":originals.iter().map(|record|source_identity(&record.source)).collect::<Vec<_>>() }),
+    ))
+}
+
 fn compile_claim(
     view: &View,
     origin: &str,
     ledger: &AccountPositions,
     held: &PositionLedger,
-    principals: &PrincipalIndex<'_>,
+    sources: &ClaimSources<'_>,
     quantity: &Q,
 ) -> Result<(ClaimPosition, Value), String> {
     let key = scoped_key(held.listing.id());
@@ -112,13 +362,16 @@ fn compile_claim(
         quantity: Q::zero(),
         cash_entitlement: Q::zero(),
     };
-    let mut applications = Vec::new();
+    let mut postings = Vec::new();
     for (posting_id, delta) in &held.postings {
         let input = ledger
             .posting_inputs
             .get(posting_id)
             .ok_or_else(|| format!("native inputs missing for position posting {posting_id}"))?;
-        if input.listing != held.listing || input.record_id.is_empty() {
+        if input.listing != held.listing
+            || input.posting_id != *posting_id
+            || input.record_id.is_empty()
+        {
             return Err(format!(
                 "position occurrence identity disagrees for {posting_id}"
             ));
@@ -127,6 +380,28 @@ fn compile_claim(
             .effective_at
             .as_ref()
             .ok_or_else(|| format!("native effective time missing for {posting_id}"))?;
+        postings.push((posting_id, delta, input, effective));
+    }
+    // REST activity pages arrive newest first. Settlement consumes the native effective-time
+    // prefix, never the map's posting-ID order or the order in which pages were received.
+    postings.sort_by(
+        |left, right| match left.3.ticks_ns().compare(right.3.ticks_ns()) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => left.0.cmp(right.0),
+            Cmp::Greater => std::cmp::Ordering::Greater,
+        },
+    );
+    let mut applications = Vec::new();
+    let mut previous: Option<(&UtcInstant, bool)> = None;
+    for (posting_id, delta, input, effective) in postings {
+        let settlement = input.kind == "settlement_position";
+        if previous.is_some_and(|(at, was_settlement)| {
+            at.clock() != effective.clock()
+                || ((settlement || was_settlement) && !at.strictly_before(effective))
+        }) {
+            return Err("native execution and settlement chronology is not established".to_owned());
+        }
+        previous = Some((effective, settlement));
         let evidence = ledger
             .posting_terms
             .get(&(key.clone(), posting_id.clone()))
@@ -167,7 +442,8 @@ fn compile_claim(
         match input.kind.as_str() {
             "execution_position" => {
                 let principal_key = (input.record_id.clone(), key.clone(), input.occurrence_id);
-                let matches = principals
+                let matches = sources
+                    .principals
                     .get(&principal_key)
                     .ok_or_else(|| format!("native principal missing for {}", input.record_id))?;
                 let [(cash, principal)] = matches.as_slice() else {
@@ -237,24 +513,14 @@ fn compile_claim(
                 // The original decoder's canonical intent roles define acquired/disposed
                 // YES/NO rights independently of cash. Principal is checked against that
                 // claim; a fixed charge can never become an asset through an intercept.
-                let native_input = |name: &str| -> Result<&Q, String> {
-                    let mut matching = input.inputs.iter().filter(|(field, _)| field == name);
-                    let value = matching
-                        .next()
-                        .ok_or_else(|| format!("native claim intent does not bind {name}"))?;
-                    if matching.next().is_some() {
-                        return Err(format!("native claim intent ambiguously binds {name}"));
-                    }
-                    Ok(&value.1)
-                };
                 let VenueTermRule::ContractSpec(spec) = &contract.rule else {
                     unreachable!()
                 };
                 let expected = checked(binary_execution_claim(
-                    native_input("quantity")?,
-                    native_input("cash_direction")?,
-                    native_input("position_direction")?,
-                    native_input("no_contract")?,
+                    native_input(input, "quantity")?,
+                    native_input(input, "cash_direction")?,
+                    native_input(input, "position_direction")?,
+                    native_input(input, "no_contract")?,
                     spec.full_payout
                         .as_ref()
                         .ok_or("declared binary payout is missing")?,
@@ -306,14 +572,17 @@ fn compile_claim(
                     "principal_sources":cash_originals.iter().map(|record|source_identity(&record.source)).collect::<Vec<_>>() }));
             }
             "settlement_position" => {
-                // A quantity closure alone neither pays nor cancels the claim. Even an
-                // ordinary YES position can turn into an unpaid settlement receivable.
-                // The native position application supplies no discharge/payoff or cash
-                // application correspondence, so it cannot establish the resulting claim.
-                return Err(
-                    "settlement requires source-bound claim discharge, cash entitlement and cash applications"
-                        .to_owned(),
-                );
+                let (next, mut application) = compile_settlement(
+                    view,
+                    origin,
+                    input,
+                    &result,
+                    &sources.settlements,
+                    &originals,
+                )?;
+                application["position_term_id"] = json!(term.id);
+                applications.push(application);
+                result = next;
             }
             kind => {
                 return Err(format!(
@@ -339,27 +608,11 @@ pub(super) fn compile(view: &View) -> Vec<Holding> {
     let mut holdings = Vec::new();
     for ((origin, account), ledger) in view.all_account_positions() {
         let conservation = conservation_admits(&view.check_account_positions(origin, account));
-        let mut principals: PrincipalIndex<'_> = BTreeMap::new();
-        for cash in view
-            .accounts()
-            .values()
-            .filter(|cash| cash.origin == *origin && cash.account == *account)
-        {
-            for input in cash
-                .posting_inputs
+        let sources = ClaimSources::new(
+            view.accounts()
                 .values()
-                .filter(|input| input.kind == "execution_principal")
-            {
-                principals
-                    .entry((
-                        input.record_id.clone(),
-                        scoped_key(input.listing.id()),
-                        input.occurrence_id,
-                    ))
-                    .or_default()
-                    .push((cash, input));
-            }
-        }
+                .filter(|cash| cash.origin == *origin && cash.account == *account),
+        );
         for (key, held) in &ledger.positions {
             let attested = held.attestation.as_ref();
             let quantity = if conservation
@@ -383,7 +636,7 @@ pub(super) fn compile(view: &View) -> Vec<Holding> {
                 .and_then(|record| record.asset.clone())
                 .or_else(|| view.listing(&held.listing).as_ref().and_then(quote_asset));
             let claim = if conservation {
-                compile_claim(view, origin, ledger, held, &principals, &quantity)
+                compile_claim(view, origin, ledger, held, &sources, &quantity)
             } else {
                 Err("whole-account position inventory and native posting conservation are unestablished".to_owned())
             };
@@ -407,7 +660,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use exact::conservation::claim_value;
     use exact::name::{Scoped, Source};
     use intake::Fold;
     use tape::record::{Direction, Envelope, Record, Seq};
@@ -415,7 +667,7 @@ mod tests {
 
     use super::*;
 
-    fn original_execution_page() -> Fold {
+    fn source_fold() -> Fold {
         let raw = include_bytes!("../../../rows/sources/polymarket-us.json");
         let mut fold = Fold::new();
         fold.load_venue_terms_bytes(raw)
@@ -456,27 +708,25 @@ mod tests {
                 fold.view_mut().apply(0, stamp, &document.into_event());
             }
         }
-        let payload = evidence::list("20261205T073848Z/pmus")
+        fold
+    }
+
+    fn original_activity_paths() -> Vec<String> {
+        evidence::list("20261205T073848Z/pmus")
             .into_iter()
             .filter(|path| {
                 let mut parts = evidence::file_name(path).split('_');
                 parts.next() == Some("portfolio") && parts.next() == Some("activities")
             })
-            .map(|path| evidence::read(&path))
-            .find(|bytes| {
-                serde_json::from_slice::<Value>(bytes).expect("original activity page")
-                    ["activities"]
-                    .as_array()
-                    .expect("activities")
-                    .iter()
-                    .any(|activity| activity["type"] == "ACTIVITY_TYPE_TRADE")
-            })
-            .expect("retained native executions");
+            .collect()
+    }
+
+    fn take_activity_page(fold: &mut Fold, cut: u64, payload: Vec<u8>) {
         let taken = fold.take(&Envelope {
-            seq: Seq(1),
+            seq: Seq(cut),
             stamp: tape::clock::Stamp {
-                wall_ns: stamp.wall_ns,
-                monotonic_ns: stamp.monotonic_ns,
+                wall_ns: 1_796_452_800_000_000_000,
+                monotonic_ns: cut,
             },
             record: Record::Frame {
                 stream_id: 1,
@@ -489,6 +739,37 @@ mod tests {
             },
         });
         assert!(taken.decode_error.is_none(), "{:?}", taken.decode_error);
+    }
+
+    fn original_execution_page() -> Fold {
+        let mut fold = source_fold();
+        let payload = original_activity_paths()
+            .into_iter()
+            .map(|path| evidence::read(&path))
+            .find(|bytes| {
+                serde_json::from_slice::<Value>(bytes).expect("original activity page")
+                    ["activities"]
+                    .as_array()
+                    .expect("activities")
+                    .iter()
+                    .any(|activity| activity["type"] == "ACTIVITY_TYPE_TRADE")
+            })
+            .expect("retained native executions");
+        take_activity_page(&mut fold, 1, payload);
+        fold
+    }
+
+    fn original_settlement_history() -> Fold {
+        let mut fold = source_fold();
+        let paths = original_activity_paths();
+        assert_eq!(paths.len(), 71, "complete pinned activity traversal");
+        for (index, path) in paths.iter().enumerate() {
+            take_activity_page(
+                &mut fold,
+                u64::try_from(index).expect("page index") + 1,
+                evidence::read(path),
+            );
+        }
         fold
     }
 
@@ -499,27 +780,11 @@ mod tests {
         let mut directions = BTreeSet::new();
         let mut count = 0;
         for ((origin, account), ledger) in view.all_account_positions() {
-            let mut principals: PrincipalIndex<'_> = BTreeMap::new();
-            for cash in view
-                .accounts()
-                .values()
-                .filter(|cash| cash.origin == *origin && cash.account == *account)
-            {
-                for input in cash
-                    .posting_inputs
+            let sources = ClaimSources::new(
+                view.accounts()
                     .values()
-                    .filter(|input| input.kind == "execution_principal")
-                {
-                    principals
-                        .entry((
-                            input.record_id.clone(),
-                            scoped_key(input.listing.id()),
-                            input.occurrence_id,
-                        ))
-                        .or_default()
-                        .push((cash, input));
-                }
-            }
+                    .filter(|cash| cash.origin == *origin && cash.account == *account),
+            );
             for input in ledger
                 .posting_inputs
                 .values()
@@ -535,7 +800,7 @@ mod tests {
                     attestation: None,
                 };
                 let (claim, evidence) =
-                    match compile_claim(view, origin, ledger, &held, &principals, delta) {
+                    match compile_claim(view, origin, ledger, &held, &sources, delta) {
                         Ok(value) => value,
                         Err(reason) => panic!("original execution {}: {reason}", input.record_id),
                     };
@@ -581,7 +846,7 @@ mod tests {
                         origin,
                         ledger,
                         &altered,
-                        &principals,
+                        &sources,
                         &delta.add(&Q::one())
                     )
                     .is_err(),
@@ -623,12 +888,226 @@ mod tests {
                 // The original position application and governing quantity law are intact.
                 // Presented alone, they cannot establish payment or cancellation of the
                 // settlement entitlement, even when no NO-contract offset is involved.
-                let result = compile_claim(view, origin, ledger, &held, &BTreeMap::new(), delta);
-                assert!(matches!(result, Err(ref reason) if reason ==
-                    "settlement requires source-bound claim discharge, cash entitlement and cash applications"));
+                let result = compile_claim(
+                    view,
+                    origin,
+                    ledger,
+                    &held,
+                    &ClaimSources::new(std::iter::empty()),
+                    delta,
+                );
+                assert!(
+                    result.is_err(),
+                    "position closure alone cannot discharge a cash entitlement"
+                );
                 checked += 1;
             }
         }
         assert!(checked > 0, "retained positive-quantity settlement control");
+    }
+
+    #[test]
+    fn original_settlements_discharge_claims_against_their_checked_cash_applications() {
+        let fold = original_settlement_history();
+        let view = fold.view();
+        let mut count = 0;
+        let mut positive = 0;
+        let mut negative = 0;
+        let mut zero = 0;
+        let mut payments = Vec::new();
+        for ((origin, account), ledger) in view.all_account_positions() {
+            let sources = ClaimSources::new(
+                view.accounts()
+                    .values()
+                    .filter(|cash| cash.origin == *origin && cash.account == *account),
+            );
+            for input in ledger
+                .posting_inputs
+                .values()
+                .filter(|input| input.kind == "settlement_position")
+            {
+                let held = &ledger.positions[&scoped_key(input.listing.id())];
+                let (closed, receipt) =
+                    match compile_claim(view, origin, ledger, held, &sources, &Q::zero()) {
+                        Ok(result) => result,
+                        Err(reason) => panic!("retained settlement: {reason}"),
+                    };
+                assert!(closed.quantity.is_zero());
+                assert!(closed.cash_entitlement.is_zero());
+                let [(cash, resolution)] = sources.settlements
+                    [&(input.record_id.clone(), scoped_key(input.listing.id()))]
+                    .as_slice()
+                else {
+                    panic!("one native resolution");
+                };
+                let paid = &cash.postings[&resolution.posting_id].amount;
+                positive += usize::from(paid.is_positive());
+                negative += usize::from(paid.is_negative());
+                zero += usize::from(paid.is_zero());
+                payments.push(paid.clone());
+                let applications = receipt["applications"].as_array().expect("applications");
+                let settlement = applications.last().expect("settlement after executions");
+                assert_eq!(settlement["cash_posting_id"], resolution.posting_id);
+                assert_eq!(settlement["applied_cash"], qs(paid));
+                assert_eq!(settlement["cash_entitlement"], "0");
+                assert!(applications.len() > 1, "actual acquisition prefix retained");
+                count += 1;
+            }
+        }
+        assert_eq!((count, positive, negative, zero), (154, 18, 49, 87));
+        assert!(
+            exact::conservation::sum_postings(&payments)
+                == Q::from_u64_ratio(
+                    exact::num::Sign::Neg,
+                    47_329,
+                    exact::num::PosMag::from_u64(100).expect("positive denominator"),
+                )
+        );
+        // An activity traversal is still not a whole-account inventory completion. These
+        // positive claim applications do not manufacture that independent admission evidence.
+        assert!(compile(view).iter().all(|holding| holding.claim.is_err()));
+    }
+
+    #[test]
+    fn retained_settlement_rejects_payment_identity_law_rights_and_chronology_mutations() {
+        let fold = original_settlement_history();
+        let view = fold.view();
+        let ((origin, account), ledger) = view
+            .all_account_positions()
+            .iter()
+            .find(|((origin, _), _)| origin == "polymarket-us")
+            .expect("native PMUS positions");
+        let cash = view
+            .accounts()
+            .values()
+            .find(|cash| cash.origin == *origin && cash.account == *account)
+            .expect("native cash ledger");
+        let resolution = cash
+            .settlement_claims
+            .values()
+            .find(|claim| claim.applied_cash.as_ref().is_some_and(Q::is_positive))
+            .expect("a retained cash-paying settlement");
+        let listing_key = scoped_key(resolution.listing.id());
+        let compile_with = |cash: &AccountLedger, positions: &AccountPositions| {
+            compile_claim(
+                view,
+                origin,
+                positions,
+                &positions.positions[&listing_key],
+                &ClaimSources::new(std::iter::once(cash)),
+                &Q::zero(),
+            )
+        };
+        assert!(compile_with(cash, ledger).is_ok());
+        let cause = &cash.posting_terms[&resolution.posting_id];
+
+        let mut missing_law = cash.clone();
+        missing_law.published_posting_terms.remove(&cause.term_id);
+        assert!(compile_with(&missing_law, ledger).is_err());
+
+        let mut missing_source = cash.clone();
+        missing_source
+            .occurrence_sources
+            .remove(&cause.occurrence_id);
+        assert!(compile_with(&missing_source, ledger).is_err());
+
+        let mut wrong_identity = cash.clone();
+        wrong_identity
+            .settlement_claims
+            .get_mut(&resolution.posting_id)
+            .expect("resolution")
+            .record_id
+            .push_str("-different-resolution");
+        assert!(compile_with(&wrong_identity, ledger).is_err());
+
+        let mut wrong_payment = cash.clone();
+        let amount = wrong_payment
+            .postings
+            .get_mut(&resolution.posting_id)
+            .expect("payment");
+        amount.amount = amount.amount.add(&Q::one());
+        wrong_payment
+            .settlement_claims
+            .get_mut(&resolution.posting_id)
+            .expect("resolution")
+            .applied_cash = Some(amount.amount.clone());
+        assert!(compile_with(&wrong_payment, ledger).is_err());
+
+        // Add a YES and a NO to the producer's decomposition and its derived payment. Native
+        // quantity is unchanged, and the cash formula still verifies, but no recorded execution
+        // acquired that extra dollar of fixed entitlement. The claim compiler must reject it.
+        let mut extra_pair = cash.clone();
+        let claim = extra_pair
+            .settlement_claims
+            .get_mut(&resolution.posting_id)
+            .expect("resolution");
+        claim.bound_yes_claim = Some(claim.bound_yes_claim.as_ref().expect("YES").add(&Q::one()));
+        claim.bound_no_claim = Some(claim.bound_no_claim.as_ref().expect("NO").add(&Q::one()));
+        let amount = extra_pair
+            .postings
+            .get_mut(&resolution.posting_id)
+            .expect("payment");
+        amount.amount = amount.amount.add(&Q::one());
+        claim.applied_cash = Some(amount.amount.clone());
+        let inputs = extra_pair
+            .posting_inputs
+            .get_mut(&resolution.posting_id)
+            .expect("cash inputs");
+        for (field, value) in &mut inputs.inputs {
+            if field == "yes_claim" || field == "no_claim" {
+                *value = value.add(&Q::one());
+            }
+        }
+        let declaration = view.posting_formula(origin, inputs).expect("cash law");
+        let VenueTermRule::PostingFormula(formula) = &declaration.rule else {
+            unreachable!()
+        };
+        extra_pair
+            .occurrences
+            .get_mut(&cause.occurrence_id)
+            .expect("cash occurrence")
+            .inputs = formula
+            .inputs
+            .iter()
+            .map(|field| native_input(inputs, field).expect("cash field").clone())
+            .collect();
+        assert!(matches!(
+            check_posting_term(
+                &TermPosting {
+                    occurrence_id: cause.occurrence_id,
+                    term_id: cause.term_id,
+                    amount: extra_pair.postings[&resolution.posting_id].amount.clone(),
+                },
+                &extra_pair.occurrences[&cause.occurrence_id],
+                &extra_pair.published_posting_terms[&cause.term_id].0,
+            ),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        assert!(matches!(compile_with(&extra_pair, ledger), Err(reason)
+            if reason == "settlement decomposition disagrees with the compiled YES/NO rights"));
+
+        // Move a real execution onto the resolution's time in both ledger views. The native
+        // amounts and laws remain intact; without a distinct ordering witness it cannot be
+        // used to acquire the claim discharged by that resolution.
+        let mut simultaneous_positions = ledger.clone();
+        let mut simultaneous_cash = cash.clone();
+        let execution = simultaneous_positions
+            .posting_inputs
+            .values_mut()
+            .find(|input| input.kind == "execution_position" && input.listing == resolution.listing)
+            .expect("native execution");
+        execution.effective_at = resolution.effective_at.clone();
+        simultaneous_cash
+            .posting_inputs
+            .values_mut()
+            .find(|input| {
+                input.kind == "execution_principal" && input.record_id == execution.record_id
+            })
+            .expect("native principal")
+            .effective_at = resolution.effective_at.clone();
+        assert!(
+            matches!(compile_with(&simultaneous_cash, &simultaneous_positions), Err(reason)
+            if reason == "native execution and settlement chronology is not established")
+        );
     }
 }
