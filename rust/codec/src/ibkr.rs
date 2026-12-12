@@ -22,7 +22,7 @@ use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use view::{Event, OrderIntent};
 
 use crate::num::{
-    asset, parse_q_str, parse_rfc3339, unix_millis_instant, unix_secs_instant, usd_asset, usd_unit,
+    asset, parse_q_str, parse_rfc3339, unix_millis_instant, unix_secs_instant, usd_asset,
 };
 use crate::DecodeError;
 
@@ -2623,11 +2623,11 @@ fn decode_balance_tag(
     value_str: &str,
     currency: &str,
 ) -> Result<Vec<Event>, DecodeError> {
-    if value_str.is_empty() || currency.is_empty() {
+    if acct.is_empty() || value_str.is_empty() || currency.is_empty() {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
-            format!("IBKR balance tag {tag:?} missing value or currency"),
+            format!("IBKR balance tag {tag:?} missing account, value or currency"),
         ));
     }
     let amount = parse_q_str(ORIGIN, channel, tag, value_str)?;
@@ -2659,13 +2659,16 @@ fn decode_balance_tag(
             hold: None,
             net_liquidation: Some(amount),
         }]),
-        "BuyingPower" | "SettledCash" => Ok(vec![Event::StreamTick {
-            party: Party::of(Scoped::of(b"party", b"ibkr")),
-            quantity: Quantity::of(Scoped::of(b"ibkr account_summary", tag.as_bytes())),
-            stream_label: format!("{acct}:{currency}"),
-            value: amount,
-            unit: usd_unit(),
-            valid_at: None,
+        // These are distinct keeper quantities, neither a public measurement nor
+        // another TotalCashValue attestation. BASE remains the keeper's BASE.
+        "BuyingPower" | "SettledCash" => Ok(vec![Event::AccountTerms {
+            origin: ORIGIN.to_owned(),
+            account: acct,
+            scope: Agreement::of(Scoped::of(b"ibkr account currency", currency.as_bytes())),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"ibkr account_summary", tag.as_bytes())),
+                value: ParamValue::Scalar { value: amount },
+            }],
         }]),
         other => Err(DecodeError::new(
             ORIGIN,
@@ -2720,13 +2723,14 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             let val_s = value
                 .as_deref()
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "AccountValue missing value"))?;
-            let ccy_s = match currency.as_deref() {
-                Some(c) if !c.is_empty() => c,
-                _ => return Ok(Vec::new()),
-            };
             match key_s {
                 "AvailableFunds" | "TotalCashValue" | "NetLiquidation" | "BuyingPower"
-                | "SettledCash" => decode_balance_tag(channel, acct, key_s, val_s, ccy_s),
+                | "SettledCash" => {
+                    let ccy_s = currency.as_deref().ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "AccountValue missing currency")
+                    })?;
+                    decode_balance_tag(channel, acct, key_s, val_s, ccy_s)
+                }
                 _ => Ok(Vec::new()),
             }
         }
@@ -4619,6 +4623,94 @@ mod tests {
             i += 2;
         }
         out
+    }
+
+    #[test]
+    fn buying_power_and_settled_cash_are_private_per_currency_on_both_wire_paths() {
+        // Reproduce both recorded protobuf frames before mutating their tag,
+        // currency, account and value fields. No outside account required.
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/ibkr/account");
+        let mut view = view::View::new();
+        let mut seq = 0;
+        for (file, summary) in [
+            ("tws_v228_account_summary.json", true),
+            ("tws_v228_account_value.json", false),
+        ] {
+            let input: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap();
+            let raw = decode_b64(input["payload_b64"].as_str().unwrap());
+            let fields = &input["decoded_wire_fields"];
+            let encode = |name: &str, ccy: &str, account: &str, value: &str| {
+                let mut data = raw[..4].to_vec();
+                if summary {
+                    pb_put_int32(&mut data, 1, 9001);
+                    pb_put_str(&mut data, 2, account);
+                    pb_put_str(&mut data, 3, name);
+                    pb_put_str(&mut data, 4, value);
+                    pb_put_str(&mut data, 5, ccy);
+                } else {
+                    pb_put_str(&mut data, 1, name);
+                    pb_put_str(&mut data, 2, value);
+                    pb_put_str(&mut data, 3, ccy);
+                    pb_put_str(&mut data, 4, account);
+                }
+                data
+            };
+            let tag = if summary { "tag" } else { "key" };
+            let account = fields["account"].as_str().unwrap();
+            assert_eq!(
+                raw,
+                encode(
+                    fields[tag].as_str().unwrap(),
+                    "USD",
+                    account,
+                    fields["value"].as_str().unwrap()
+                )
+            );
+            assert!(matches!(
+                decode("tws/v228", account, &raw).unwrap().as_slice(),
+                [Event::BalanceAttested { .. }]
+            ));
+            for (acct, ccy, name, value) in [
+                (account, "USD", "BuyingPower", "110.01"),
+                (account, "USD", "SettledCash", "-5.00001"),
+                (account, "EUR", "BuyingPower", "20.5"),
+                ("other", "EUR", "BuyingPower", "12.0"),
+                (account, "BASE", "SettledCash", "30"),
+            ] {
+                let bytes = encode(name, ccy, acct, value);
+                let events = IbkrSessionFold::new()
+                    .decode_inbound("tws/v228", "external", 1, &bytes)
+                    .unwrap();
+                assert!(
+                    matches!(events.as_slice(),[Event::AccountTerms{origin,account,..}] if origin==ORIGIN && account==acct)
+                );
+                view.apply(
+                    seq,
+                    view::Stamp {
+                        wall_ns: seq,
+                        monotonic_ns: seq,
+                    },
+                    &events[0],
+                );
+                seq += 1;
+                let scope = Agreement::of(Scoped::of(b"ibkr account currency", ccy.as_bytes()));
+                assert!(
+                    view.account_term_scalar(ORIGIN, acct, &scope, name.as_bytes())
+                        == Some(parse_q_str(ORIGIN, "tws/v228", name, value).unwrap())
+                );
+            }
+            assert!(decode(
+                "tws/v228",
+                account,
+                &encode("BuyingPower", "", account, "1")
+            )
+            .is_err());
+            assert!(decode("tws/v228", "", &encode("SettledCash", "EUR", "", "1")).is_err());
+        }
+        assert_eq!(view.account_terms_len(), 4);
+        assert!(view.stream_ticks().is_empty() && view.accounts().is_empty());
     }
 
     #[test]
