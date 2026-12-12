@@ -3949,9 +3949,17 @@ fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     }
 }
 
+fn flex_error_is_retryable(code: &str) -> bool {
+    matches!(code, "1018" | "1019" | "1021")
+}
+
 /// Dedicated isolated IBKR Flex Web Service statement poller (`SendRequest` -> `GetStatement`),
 /// recording raw Activity Flex XML statements verbatim onto permanent `ledger_*` as
 /// `channel = "flex/statement"` whenever `IBKR_FLEX_TOKEN` and `IBKR_FLEX_QUERY_ID` are set.
+///
+/// Honors IBKR Flex Web Service error codes (`1019` statement generation in progress, `1021` retry,
+/// `1018` rate limit) by polling the same `ReferenceCode` up to 10 bounded attempts under the
+/// shared rate governor and retrying in 60s (not 3600s) if the initial startup fetch is deferred.
 #[allow(clippy::too_many_arguments)]
 pub fn run_ibkr_flex_worker(
     origin: String,
@@ -3968,6 +3976,7 @@ pub fn run_ibkr_flex_worker(
     let mut last_sha256: Option<[u8; 32]> = None;
 
     while !stop.is_stopped() {
+        let mut fetched_ok = false;
         let send_path = format!(
             "/AccountManagement/FlexWebService/SendRequest?t={}&q={}&v=3",
             percent_encode_query(&token),
@@ -4000,65 +4009,107 @@ pub fn run_ibkr_flex_worker(
                                         "/AccountManagement/FlexWebService/GetStatement".to_owned(),
                                     ),
                                 };
-                                // IBKR recommends a brief pause while the statement generates.
-                                stop.sleep_interruptible(Duration::from_secs(2));
-                                if stop.is_stopped() {
-                                    return;
-                                }
                                 let get_path = format!(
                                     "{get_base}?q={}&t={}&v=3",
                                     percent_encode_query(ref_code),
                                     percent_encode_query(&token),
                                 );
-                                if let Ok(resp2) = pool.get(
-                                    &origin,
-                                    Priority::HistoryBackfill,
-                                    &governor,
-                                    &get_host,
-                                    443,
-                                    &get_path,
-                                    &headers,
-                                    &trust,
-                                    &stop,
-                                ) {
-                                    if resp2.status == 200 {
-                                        if let Ok((_, body2)) = gunzip_strict(resp2) {
-                                            if codec::ibkr::decode("flex/statement", "", &body2)
-                                                .is_ok()
-                                            {
-                                                let digest = sha256(&body2);
-                                                if last_sha256 != Some(digest) {
-                                                    if !record_http_body(
-                                                        &writer,
-                                                        &stop,
-                                                        stream_id,
-                                                        &origin,
-                                                        "flex/statement",
-                                                        "",
-                                                        200,
-                                                        body2,
-                                                    ) {
-                                                        return;
-                                                    }
-                                                    last_sha256 = Some(digest);
-                                                }
+                                for attempt in 0..10u64 {
+                                    stop.sleep_interruptible(Duration::from_secs(2 + attempt));
+                                    if stop.is_stopped() {
+                                        return;
+                                    }
+                                    let Ok(resp2) = pool.get(
+                                        &origin,
+                                        Priority::HistoryBackfill,
+                                        &governor,
+                                        &get_host,
+                                        443,
+                                        &get_path,
+                                        &headers,
+                                        &trust,
+                                        &stop,
+                                    ) else {
+                                        break;
+                                    };
+                                    if resp2.status != 200 {
+                                        eprintln!(
+                                            "capture: ibkr flex GetStatement HTTP {} (attempt {})",
+                                            resp2.status,
+                                            attempt + 1
+                                        );
+                                        continue;
+                                    }
+                                    let Ok((_, body2)) = gunzip_strict(resp2) else {
+                                        break;
+                                    };
+                                    if codec::ibkr::decode("flex/statement", "", &body2).is_ok() {
+                                        let digest = sha256(&body2);
+                                        if last_sha256 != Some(digest) {
+                                            if !record_http_body(
+                                                &writer,
+                                                &stop,
+                                                stream_id,
+                                                &origin,
+                                                "flex/statement",
+                                                "",
+                                                200,
+                                                body2,
+                                            ) {
+                                                return;
                                             }
+                                            last_sha256 = Some(digest);
+                                        }
+                                        fetched_ok = true;
+                                        break;
+                                    }
+                                    if let Ok(xml2) = std::str::from_utf8(&body2) {
+                                        if let Some(code) = extract_xml_tag_text(xml2, "ErrorCode")
+                                        {
+                                            if flex_error_is_retryable(code) {
+                                                continue;
+                                            }
+                                            eprintln!(
+                                                "capture: ibkr flex GetStatement error code={code}"
+                                            );
                                         }
                                     }
+                                    break;
                                 }
                             }
+                        } else if let Some(code) = extract_xml_tag_text(xml1, "ErrorCode") {
+                            eprintln!("capture: ibkr flex SendRequest error code={code}");
                         }
                     }
                 }
             }
         }
-        stop.sleep_interruptible(Duration::from_secs(3600));
+        let sleep_secs = if fetched_ok {
+            3600
+        } else if last_sha256.is_none() {
+            60
+        } else {
+            300
+        };
+        stop.sleep_interruptible(Duration::from_secs(sleep_secs));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{append_query_param, ends_with_bytes, shard_of_symbol, substitute_uuid_template};
+    use super::{
+        append_query_param, ends_with_bytes, flex_error_is_retryable, shard_of_symbol,
+        substitute_uuid_template,
+    };
+
+    #[test]
+    fn flex_error_retry_policy_handles_documented_transient_codes_only() {
+        assert!(flex_error_is_retryable("1018"));
+        assert!(flex_error_is_retryable("1019"));
+        assert!(flex_error_is_retryable("1021"));
+        assert!(!flex_error_is_retryable("1012"));
+        assert!(!flex_error_is_retryable("1015"));
+    }
 
     #[test]
     fn append_query_param_handles_bare_and_existing_query_paths() {
