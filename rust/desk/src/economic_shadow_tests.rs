@@ -1,0 +1,497 @@
+//! Retained PMUS declarations, depth, and pinned keeper balances through the production
+//! compiler. The probabilities below are diagnostic inputs to the lowerer, not recorded
+//! forecasts, successful calibration, or a claim of executable admission.
+
+use std::path::Path;
+
+use exact::certificate::RejectReason;
+use exact::growth_certificate::matrix_vector;
+use exact::sparse::{after_cost_affine, check_sparse_growth};
+use intake::Fold;
+use tape::clock::Stamp;
+use tape::record::{Direction, Envelope, Record, Seq};
+
+use super::*;
+
+fn number_q(raw: &str) -> Q {
+    number(raw).expect("exact diagnostic numeral")
+}
+
+fn public_payload(path: &str) -> Vec<u8> {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../rows/evidence/fixtures")
+        .join(path);
+    let document: Value = serde_json::from_slice(&std::fs::read(full).expect("retained fixture"))
+        .expect("retained JSON");
+    serde_json::to_vec(&document["payload"]).expect("original payload values")
+}
+
+fn append(fold: &mut Fold, origin: &str, channel: &str, account: &str, payload: Vec<u8>) -> u64 {
+    let seq = fold.view().cut_u64();
+    let outcome = fold.take(&Envelope {
+        seq: Seq(seq),
+        stamp: Stamp {
+            wall_ns: 1_796_835_491_000_000_000 + seq,
+            monotonic_ns: seq + 1,
+        },
+        record: Record::Frame {
+            stream_id: seq + 1,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            account: account.to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload,
+        },
+    });
+    assert!(outcome.decode_error.is_none(), "{:?}", outcome.decode_error);
+    seq
+}
+
+fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
+    let mut fold = Fold::new();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for source in intake::provenance::load_source_bundle(&sources)
+        .expect("source declarations and archived law")
+        .frames
+    {
+        append(
+            &mut fold,
+            &source.origin,
+            &source.channel,
+            "",
+            source.payload,
+        );
+    }
+    let catalog_seq = append(
+        &mut fold,
+        "polymarket-us",
+        "rest/events",
+        "",
+        public_payload("polymarket-us/catalog/rest_events_price_range.json"),
+    );
+    append(
+        &mut fold,
+        "polymarket-us",
+        "rest/book",
+        "",
+        public_payload("polymarket-us/catalog/rest_market_book.json"),
+    );
+    let listing = fold
+        .view()
+        .listings()
+        .into_iter()
+        .find(|listing| listing.agreement.id().code() == b"cpc-btc-pricerange-yr-12-31-2026-47500")
+        .expect("the original recorded BTC range market");
+    let authority = listing
+        .params
+        .iter()
+        .find_map(|parameter| {
+            if parameter.quantity.id().code() == b"description" {
+                if let ParamValue::Inline { source, text } = &parameter.value {
+                    return Some(SourceVersion {
+                        registry: source.id().registry().to_vec(),
+                        code: source.id().code().to_vec(),
+                        sha256: tape::blob::sha256_bytes(text.bytes()),
+                        seq: catalog_seq,
+                    });
+                }
+            }
+            None
+        })
+        .expect("retained public settlement clause");
+    let (asset, full) = public_payout(fold.view(), &listing).expect("declared payout unit");
+    let proposal = NativeDomain {
+        factors: vec![NativeFactor {
+            id: "recorded-pmus-btc-range".to_owned(),
+            asset: scoped_key(asset.id()),
+            claims: vec![scoped_key(listing.agreement.id())],
+            outcomes: vec![vec!["0".into()], vec![qs(&full)]],
+            authority: vec![authority],
+        }],
+        rows: vec![vec![0], vec![1]],
+    };
+    let public = native_domain(fold.view(), &Corpus::from_view(fold.view()), &proposal)
+        .expect("public domain before any account input");
+    assert!(fold.view().accounts().is_empty());
+    append(
+        &mut fold,
+        "polymarket-us",
+        "rest/balances",
+        "recorded-account",
+        evidence::read("20261205T0700Z/pmus/account_balances.json"),
+    );
+    let funded = native_domain(fold.view(), &Corpus::from_view(fold.view()), &proposal)
+        .expect("same public domain with private keeper coordinates");
+    assert_eq!(
+        public, funded,
+        "cash cannot rewrite the predictive payout domain"
+    );
+    let at = fold.view().current_utc().expect("recorded clock");
+    let input = compile_view(fold.view(), &Corpus::from_view(fold.view()), &at);
+    assert!(
+        !input.orders.is_empty(),
+        "the original book must reach the native order compiler"
+    );
+    assert_eq!(input.factors.len(), 1);
+    assert!(input.pools.iter().any(|pool| pool.cash.is_positive()));
+    assert!(input
+        .orders
+        .iter()
+        .all(|order| order.provenance.cut > catalog_seq));
+    (fold, input, funded)
+}
+
+fn diagnostic_survivor(id: u8, probabilities: &[Q]) -> Survivor {
+    Survivor {
+        id: [id; 32],
+        wealth: Q::one(),
+        domain: ProjectedCredalDomain {
+            a: vec![vec![Q::one()]],
+            b: vec![Q::one()],
+            projection: probabilities.iter().cloned().map(|p| vec![p]).collect(),
+        },
+    }
+}
+
+fn checked_wealth(problem: &SparseGrowthProblem, candidate: &[Q]) -> Vec<Q> {
+    let (base, exposure) = opt(after_cost_affine(problem, candidate.len()), "dimensions")
+        .expect("compiled affine wealth");
+    let contribution =
+        opt(matrix_vector(&exposure, candidate), "dimensions").expect("complete native candidate");
+    base.iter()
+        .zip(contribution)
+        .map(|(base, change)| base.add(&change))
+        .collect()
+}
+
+#[test]
+fn diagnostic_joint_law_changes_retained_pmus_orders_with_native_checks_intact() {
+    let (_fold, input, domain) = recorded_market();
+    let baseline = decide_input(&input);
+    assert!(baseline.failure.is_none(), "{:?}", baseline.failure);
+    assert!(baseline.portfolio.is_some());
+    assert!(
+        baseline.selected.is_empty(),
+        "a lone unlinked range claim has no static surplus"
+    );
+
+    // Two persistent-law alternatives are convexified only inside this static expectation.
+    // Their probabilities are an explicit sensitivity control, never a calibration receipt.
+    let survivors = vec![
+        diagnostic_survivor(1, &[number_q("1/4"), number_q("3/4")]),
+        diagnostic_survivor(2, &[number_q("1/5"), number_q("4/5")]),
+    ];
+    let law = JointValuation {
+        domain: &domain,
+        survivors: &survivors,
+    };
+    let decision = decide_input_conditioned(&input, Some(&law));
+    assert!(decision.failure.is_none(), "{:?}", decision.failure);
+    assert!(
+        !decision.selected.is_empty(),
+        "K must change actual native quantities"
+    );
+    assert!(decision
+        .selected
+        .iter()
+        .all(|order| matches!(order.side, Side::Buy)));
+    assert!(
+        !decision.admitted,
+        "diagnostic K and an incomplete account history do not admit an order"
+    );
+    let certificate = decision
+        .portfolio
+        .as_ref()
+        .expect("independently checked joint portfolio");
+    assert!(certificate.checked.lower.is_positive());
+
+    let mut problem = compile_problem(&input).expect("complete original native problem");
+    let original_a = problem.growth.portfolio_a.clone();
+    let original_b = problem.growth.portfolio_b.clone();
+    condition_problem(&input, &mut problem, &law).expect("joint payout lowering");
+    assert!(problem.growth.portfolio_a == original_a);
+    assert!(problem.growth.portfolio_b == original_b);
+    assert!(problem.growth.credal.projection[0].iter().all(Q::is_zero));
+    let independently_checked = checked(check_sparse_growth(&problem.growth, &certificate.witness))
+        .expect("the pure checker accepts the complete conditioned problem");
+    assert!(independently_checked == certificate.checked);
+    assert!(certificate
+        .checked
+        .candidate_wealth
+        .iter()
+        .all(Q::is_positive));
+
+    let mut entries = Vec::new();
+    let mut uses = Vec::new();
+    for selected in &decision.selected {
+        let (index, order) = input
+            .orders
+            .iter()
+            .enumerate()
+            .find(|(_, o)| o.id == selected.id)
+            .expect("selection names its original native order");
+        assert!(selected.provenance == order.provenance);
+        let spec = OrderSpec {
+            side: order.side,
+            quantity: selected.quantity.clone(),
+            limit: selected.limit_price.clone(),
+            least_fill: order.terms.least_fill.clone(),
+            price_tick: order.terms.price_tick.clone(),
+        };
+        let debit = opt(
+            binary_order_debit(
+                &spec,
+                &order.terms.full_payout,
+                std::slice::from_ref(&order.terms.taker_fee),
+                &order.terms.balance_grid,
+            ),
+            "native order debit",
+        )
+        .expect("source-law debit bound");
+        assert!(debit == selected.worst_debit);
+        assert!(
+            selected.gross_fee.is_positive(),
+            "retained taker fees are not zeroed by K"
+        );
+        assert!(
+            certificate.witness.candidate[problem.order_columns[index].fee]
+                == selected.fee_and_slippage_bound
+        );
+        assert!(!q_lt(&selected.fee_and_slippage_bound, &selected.gross_fee));
+        entries.push(CertPoolEntry {
+            pool_id: order.pool_id,
+            amount: debit,
+        });
+        uses.extend(selected.route_uses.iter().cloned());
+    }
+    let pools: Vec<_> = input
+        .pools
+        .iter()
+        .map(|pool| CertPoolBalance {
+            pool_id: pool.id,
+            cash: pool.cash.clone(),
+            existing_encumbrance: pool.encumbrance.clone(),
+        })
+        .collect();
+    checked(check_pool_funding(&pools, &entries, &[]))
+        .expect("actual retained native cash funds the orders");
+    checked(view::liquidity::check_inventory_uses(
+        &input.resources,
+        &input.routes,
+        &input.reserved,
+        &uses,
+    ))
+    .expect("each original native depth resource is counted once");
+    let first = &pools[0];
+    assert!(!matches!(
+        check_pool_funding(
+            &pools,
+            &[CertPoolEntry {
+                pool_id: first.pool_id,
+                amount: first.cash.add(&Q::one()),
+            }],
+            &[]
+        ),
+        Verdict::Established { .. }
+    ));
+    let first_route = &input.routes[0];
+    assert!(!matches!(
+        view::liquidity::check_inventory_uses(
+            &input.resources,
+            &input.routes,
+            &input.reserved,
+            &[RouteUse {
+                route_id: first_route.id,
+                quantity: first_route.capacity.add(&Q::one())
+            }],
+        ),
+        Verdict::Established { .. }
+    ));
+}
+
+#[test]
+fn finite_diagnostic_payout_domain_keeps_omitted_native_support_and_zero_mass_solvency() {
+    let (fold, input, mut domain) = recorded_market();
+    // Forecast only the actual declared high payout. This finite integration model deliberately
+    // omits the native low endpoint; that endpoint still constrains the entire portfolio.
+    let full = domain.factors[0].outcomes[1].clone();
+    domain.factors[0].outcomes = vec![full];
+    domain.rows = vec![vec![0]];
+    let domain = native_domain(fold.view(), &Corpus::from_view(fold.view()), &domain)
+        .expect("a probability integration domain need not enumerate hard support");
+    let survivors = vec![diagnostic_survivor(1, &[Q::one()])];
+    let law = JointValuation {
+        domain: &domain,
+        survivors: &survivors,
+    };
+    let mut problem = compile_problem(&input).expect("original native support");
+    let original_a = problem.growth.portfolio_a.clone();
+    let original_b = problem.growth.portfolio_b.clone();
+    let seed = solve_static_portfolio(&problem.growth, problem.native_columns)
+        .expect("strictly solvent original static candidate");
+    condition_problem(&input, &mut problem, &law).expect("condition finite expectation only");
+    assert!(problem.growth.portfolio_a == original_a);
+    assert!(problem.growth.portfolio_b == original_b);
+    assert_eq!(problem.growth.base_cash.len(), 2);
+    assert!(problem.growth.credal.projection[0].iter().all(Q::is_zero));
+    let reference = checked_wealth(&problem.growth, &seed.primal);
+    let positive = proposer::sparse_portfolio::certify_joint_portfolio(
+        &problem.growth,
+        &seed.primal,
+        &reference,
+        problem.native_columns,
+        12,
+    )
+    .expect("the full native hard-support witness is checked despite zero probability");
+    assert!(positive.checked.adverse_law[0].is_zero());
+
+    // Decrease the independent worst-payoff witness until hard-support wealth is exactly zero.
+    // This keeps the original sparse inequalities feasible and leaves the finite K row unchanged.
+    // A checker that silently dropped its probability-zero row would accept this forged witness.
+    let mut invalid = seed.primal.clone();
+    let (_, negative) = problem.factor_columns[0];
+    invalid[negative] = invalid[negative].add(&reference[0].mul(&problem.growth.bankroll.to_q()));
+    invalid[problem.native_columns..].fill(Q::zero());
+    let used = opt(
+        sparse_matrix_vector(&problem.growth.portfolio_a, &invalid),
+        "dimensions",
+    )
+    .expect("altered support witness");
+    for (i, (bound, used)) in problem.growth.portfolio_b.iter().zip(used).enumerate() {
+        invalid[problem.native_columns + i] = bound.sub(&used);
+    }
+    checked(check_sparse_primal(
+        &problem.growth.portfolio_a,
+        &problem.growth.portfolio_b,
+        &invalid,
+    ))
+    .expect("the source funding, capacity and endpoint inequalities remain feasible");
+    let wealth = checked_wealth(&problem.growth, &invalid);
+    assert!(wealth[0].is_zero());
+    assert!(wealth[1] == reference[1] && wealth[1].is_positive());
+    let mut forged = positive.witness;
+    forged.candidate = invalid;
+    assert!(matches!(
+        check_sparse_growth(&problem.growth, &forged),
+        Verdict::Rejected {
+            reason: RejectReason::LogDomain
+        }
+    ));
+}
+
+#[test]
+fn production_fee_dispatch_keeps_published_law_when_retained_fills_fit_empirical_mode() {
+    let (mut fold, input, _domain) = recorded_market();
+    let order = input
+        .orders
+        .iter()
+        .find(|order| matches!(order.side, Side::Buy))
+        .expect("a prospective native buy with retained published terms");
+    let OrderFeeFoldSpec::CumulativeCap {
+        rounding,
+        quantum,
+        empirical_buy_per_price_level,
+    } = &order.terms.order_fold
+    else {
+        panic!("the retained PMUS cumulative-cap declaration");
+    };
+    assert!(
+        *empirical_buy_per_price_level,
+        "the empirical observation remains source metadata"
+    );
+
+    // Original receipt order is the reverse of this order's execution prefix. Preserve both
+    // complete pages; the production application must recover the prefix from cumQuantity.
+    // Execution receipts are not invented L2 levels or a new claim about available depth.
+    let account = "recorded-fee-history";
+    for page in ["p042", "p043"] {
+        append(
+            &mut fold,
+            "polymarket-us",
+            "rest/activities",
+            account,
+            evidence::read(&format!(
+                "20261205T073848Z/pmus/portfolio_activities_{page}.json"
+            )),
+        );
+    }
+    let usd = input
+        .pools
+        .iter()
+        .find(|pool| pool.id == order.pool_id)
+        .expect("the prospective order's bound native cash pool")
+        .asset
+        .clone();
+    let ledger = fold
+        .view()
+        .account("polymarket-us", account, &usd)
+        .expect("the retained executions' native cash ledger");
+    assert!(ledger.conflicts.is_empty());
+    let (posting_id, _) = ledger
+        .order_fee_inputs
+        .iter()
+        .find(|(_, inputs)| {
+            inputs.order_id == "E3KDFGY015P1"
+                && inputs.cumulative_quantity.as_ref() == Some(&number_q("10"))
+        })
+        .expect("the second actual execution, identified by its native cumulative quantity");
+    let application =
+        match fold
+            .view()
+            .order_fee_application("polymarket-us", account, &usd, posting_id)
+        {
+            Ok(application) => application,
+            Err(_) => panic!("the source-bound complete execution prefix was rejected"),
+        };
+    assert_eq!(application.prefix.len(), 2);
+    assert!(application
+        .sources
+        .iter()
+        .all(|source| fold.view().has_retained_source(source)));
+    assert!(application.term.rate == order.terms.taker_rate);
+    assert!(application.term.rounding == *rounding);
+    assert!(application.term.quantum == *quantum);
+    assert!(application.term.full_payout == order.terms.full_payout);
+    assert!(application.prefix[0].cumulative_quantity == number_q("5"));
+    assert!(application.prefix[1].cumulative_quantity == number_q("10"));
+    assert!(application.prefix.iter().all(|occurrence| {
+        occurrence.fill.qty == number_q("5") && occurrence.fill.yes_price == number_q("0.61")
+    }));
+    assert!(application.prefix[0].amount == number_q("-0.08"));
+    assert!(application.prefix[1].amount == number_q("-0.09"));
+    assert!(application.prefix[1].cumulative_fee == number_q("0.17"));
+
+    let fills: Vec<_> = application
+        .prefix
+        .iter()
+        .map(|occurrence| occurrence.fill.clone())
+        .collect();
+    let fees =
+        evaluate_order_fees(&order.terms, &fills).expect("production published fee dispatch");
+    // At the source rate, each original fill has raw fee 0.08267025. Its independently
+    // rounded charge is 0.08, and the published cumulative cap may only reduce it.
+    assert!(fees == vec![number_q("0.08"), number_q("0.08")]);
+    assert!(sum(fees) == number_q("0.16"));
+    assert!(matches!(application.check_amount(),
+        Verdict::Refuted {
+            kind: exact::certificate::WitnessKind::PostingTermMismatch,
+            loc: exact::certificate::WitnessLoc::Index { index: 1 },
+            violation,
+        } if violation == number_q("0.01")));
+
+    // Prospective API terms do not prove this historical order's entry channel. Retain
+    // the numerical comparison as conditional; automatic generation is not API entry.
+    assert_eq!(application.unresolved_scope.len(), 1);
+    assert_eq!(application.unresolved_scope[0].term, "order_entry");
+    assert_eq!(
+        application.unresolved_scope[0].values,
+        vec!["api".to_owned()]
+    );
+    assert!(matches!(
+        application.check(),
+        Verdict::Rejected {
+            reason: RejectReason::PostingTermMissing
+        }
+    ));
+}

@@ -36,6 +36,12 @@ impl std::io::Write for InputDigest {
     }
 }
 
+pub(crate) fn input_identity_digest(identity: &Value) -> Result<[u8; 32], String> {
+    let mut hasher = InputDigest(Sha256::new());
+    serde_json::to_writer(&mut hasher, identity).map_err(|e| e.to_string())?;
+    Ok(hasher.0.finalize())
+}
+
 /// The complete deterministic output, with its potentially repeated native input committed once.
 /// The inputs themselves remain on tape and are independently reconstructed during replay.
 pub fn canonical_payload(decision: &EconomicDecision) -> Result<Value, String> {
@@ -49,16 +55,88 @@ pub fn write_canonical_payload<W: Write>(
     decision: &EconomicDecision,
     writer: &mut W,
 ) -> Result<(), String> {
-    let mut hasher = InputDigest(Sha256::new());
-    serde_json::to_writer(&mut hasher, &decision.input_identity).map_err(|e| e.to_string())?;
     let fields = BTreeMap::from([
-        ("input_sha256", json!(hasher.0.finalize())),
+        (
+            "input_sha256",
+            json!(input_identity_digest(&decision.input_identity)?),
+        ),
         (
             "input_encoding",
             json!("canonical serde_json ordered-map UTF-8, schema 1"),
         ),
     ]);
     decision.write_outcome_json_with_fields(writer, &fields)
+}
+
+/// A paired inspection artifact. The exact-only member keeps its existing
+/// canonical encoding; the separately identified shadow is never submitted as
+/// an exact EconomicDecision record or accepted by that record's replay schema.
+pub fn write_assessed_payload<W: Write>(
+    assessment: &crate::decide::ShadowAssessment,
+    summary: &crate::decide::DecisionSummary,
+    writer: &mut W,
+) -> Result<(), String> {
+    let exact = summary
+        .economic
+        .as_ref()
+        .ok_or("assessed output has no exact-only decision")?;
+    let shadow = summary
+        .shadow
+        .as_ref()
+        .ok_or("assessed output has no shadow outcome")?;
+    let issue = assessment.issue();
+    if summary.cut != assessment.view().cut_u64()
+        || exact.cut != summary.cut
+        || issue.manifest.cut != summary.cut
+        || match shadow {
+            Ok(decision) => decision.cut != summary.cut,
+            Err(_) => false,
+        }
+    {
+        return Err("assessed output and issued evidence have different cuts".into());
+    }
+    let family = issue
+        .manifest
+        .calibration
+        .as_ref()
+        .ok_or("assessed output has no calibration protocol")?;
+    let receipt = json!({
+        "tape": issue.tape,
+        "issue_seq": issue.seq,
+        "issued_law_sha256": issue.manifest_sha256,
+        "evidence_cut": issue.manifest.cut,
+        "protocol": family.protocol,
+        "risk": family.risk,
+        "survivors": assessment.survivors().iter().map(|survivor| json!({
+            "id": survivor.id,
+            "wealth": proposer::q_to_ratio_string(&survivor.wealth),
+        })).collect::<Vec<_>>(),
+    });
+    writer
+        .write_all(b"{\"schema\":1,\"kind\":\"assessed_economic_decision\",\"assessment\":")
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut *writer, &receipt).map_err(|e| e.to_string())?;
+    writer
+        .write_all(b",\"exact\":")
+        .map_err(|e| e.to_string())?;
+    write_canonical_payload(exact, writer)?;
+    writer
+        .write_all(b",\"shadow\":")
+        .map_err(|e| e.to_string())?;
+    match shadow {
+        Ok(decision) => {
+            writer
+                .write_all(b"{\"decision\":")
+                .map_err(|e| e.to_string())?;
+            write_canonical_payload(decision, writer)?;
+            writer.write_all(b"}").map_err(|e| e.to_string())?;
+        }
+        Err(reason) => {
+            serde_json::to_writer(&mut *writer, &json!({"error": reason}))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    writer.write_all(b"}").map_err(|e| e.to_string())
 }
 
 /// Rebuild the native problem at the View's own recorded time, without a wall-clock override.

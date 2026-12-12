@@ -323,25 +323,31 @@ For BOTH `per_price_level_accum = false` (literal per-fill cap) AND `per_price_l
 3. For **every execution prefix `j ≤ fills.val.length`**, cumulative collected fees obey the
    published global cumulative cap:
    `∑_{k < j} c_k ≤ R_mode(quantum, ∑_{k < j} quadRaw(rate, q_k, p_k, F))`. -/
-theorem eval_cumulative_cap_order_fees_prefix_bounded
+theorem eval_cumulative_cap_order_fees_bounded
     (rate : num.Q) (mode : amount.Rounding) (quantum : num.PosQ)
     (per_price : Bool) (fills : Slice fees.FillTerm) (full_payout : num.Q)
+    (B : Nat)
     (hwfr : QWF rate) (hwfqm : PosQWF quantum) (hwff : QWF full_payout)
     (hfills_wf : ∀ f ∈ fills.val, FillTermWF f)
-    (hcap : EvalCumulativeLimbsOk rate quantum fills full_payout) :
+    (hflen : fills.val.length < Usize.max)
+    (hr_lc : qLimbs rate ≤ B) (hqm_lc : posQLimbs quantum ≤ B)
+    (hF_lc : qLimbs full_payout ≤ B)
+    (hf_lims : ∀ f ∈ fills.val, qLimbs f.qty ≤ B ∧ qLimbs f.yes_price ≤ B)
+    (hcap_lin : (fills.val.length + 2) * (48 * B + 96) < Usize.max) :
     fees.eval_cumulative_cap_order_fees rate mode quantum per_price fills full_payout ⦃ res =>
       match res with
       | .None => True
       | .Some out =>
           0 ≤ absQ rate ∧
           out.val.length = fills.val.length ∧
-          (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧ ∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+          (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧
+            (∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+            qLimbs c ≤ (fills.val.length + 1) * (6 * B + 2) + 3 * B + 2) ∧
           ∀ j : Nat, j ≤ fills.val.length →
             ((out.val.take j).map absQ).sum ≤
               (absRounding mode).apply (absQuantum quantum hwfqm)
                 (((fills.val.take j).map fun f =>
                   quadRaw (absQ rate) (absQ f.qty) (absQ f.yes_price) (absQ full_payout)).sum) ⦄ := by
-  obtain ⟨B, hflen, hr_lc, hqm_lc, hF_lc, hf_lims, hcap_lin⟩ := hcap
   unfold fees.eval_cumulative_cap_order_fees
   apply WP.spec_bind (q_is_negative_spec rate hwfr)
   intro b hb
@@ -379,7 +385,9 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
               absQ cc = (out.val.map absQ).sum ∧
               absQ cc ≤ (absRounding mode).apply (absQuantum quantum hwfqm) (absQ cr1) ∧
               qLimbs cc ≤ i.val * (6 * B + 2) + 3 * B + 2 ∧
-              (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧ ∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+              (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧
+                (∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+                qLimbs c ≤ (fills.val.length + 1) * (6 * B + 2) + 3 * B + 2) ∧
               (∀ j : Nat, j ≤ i.val →
                 ((out.val.take j).map absQ).sum ≤
                   (absRounding mode).apply (absQuantum quantum hwfqm)
@@ -457,6 +465,18 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
                   have hcop := qLimbs_le_of_nonneg_le_int_mul cc1 cap_t quantum hcc1wf hctwf hwfqm
                     (by linarith) hcc1_le hcc1_mul ⟨kct, by rw [hctv]; exact hkct⟩
                   rw [hi2v, hstep_mul]; omega
+                have hposted_lc : qLimbs posted ≤
+                    (fills.val.length + 1) * (6 * B + 2) + 3 * B + 2 := by
+                  have hpcap : absQ posted ≤ absQ cap_t := by
+                    have : absQ posted ≤ absQ room := by rw [hpv]; exact min_le_right _ _
+                    rw [hrm_eq] at this
+                    linarith
+                  have hcop := qLimbs_le_of_nonneg_le_int_mul posted cap_t quantum hpwf hctwf hwfqm
+                    hp_nn hpcap ⟨kp, hkp⟩ ⟨kct, by rw [hctv]; exact hkct⟩
+                  have hmul := Nat.mul_le_mul_right (6 * B + 2)
+                    (show i.val + 1 ≤ fills.val.length + 1 by omega)
+                  rw [hstep_mul] at hmul
+                  omega
                 have htake_f : ((fills.val.take i2.val).map fun g =>
                     quadRaw (absQ rate) (absQ g.qty) (absQ g.yes_price) (absQ full_payout)).sum = absQ next_cum := by
                   rw [hi2v, List.take_succ_eq_append_getElem hilt, List.map_append, List.sum_append]
@@ -474,7 +494,8 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
                   rw [hout1] at hc
                   rcases List.mem_append.mp hc with h1 | h2
                   · exact hout_ok c h1
-                  · simp only [List.mem_singleton] at h2; subst h2; exact ⟨hpwf, hp_nn, ⟨kp, hkp⟩⟩
+                  · simp only [List.mem_singleton] at h2; subst h2
+                    exact ⟨hpwf, hp_nn, ⟨kp, hkp⟩, hposted_lc⟩
                 · intro j hj
                   by_cases hji : j ≤ i.val
                   · have h1 : out1.val.take j = out.val.take j := by
@@ -515,7 +536,9 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
               absQ cc = (out.val.map absQ).sum ∧
               absQ cc ≤ (absRounding mode).apply (absQuantum quantum hwfqm) (absQ cr1) ∧
               qLimbs cc ≤ i.val * (6 * B + 2) + 3 * B + 2 ∧
-              (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧ ∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+              (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧
+                (∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+                qLimbs c ≤ (fills.val.length + 1) * (6 * B + 2) + 3 * B + 2) ∧
               (∀ j : Nat, j ≤ i.val →
                 ((out.val.take j).map absQ).sum ≤
                   (absRounding mode).apply (absQuantum quantum hwfqm)
@@ -599,6 +622,18 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
                   have hcop := qLimbs_le_of_nonneg_le_int_mul cc1 cap_t quantum hcc1wf hctwf hwfqm
                     (by linarith) hcc1_le hcc1_mul ⟨kct, by rw [hctv]; exact hkct⟩
                   rw [hi2v, hstep_mul]; omega
+                have hposted_lc : qLimbs posted ≤
+                    (fills.val.length + 1) * (6 * B + 2) + 3 * B + 2 := by
+                  have hpcap : absQ posted ≤ absQ cap_t := by
+                    have : absQ posted ≤ absQ room := by rw [hpv]; exact min_le_right _ _
+                    rw [hrm_eq] at this
+                    linarith
+                  have hcop := qLimbs_le_of_nonneg_le_int_mul posted cap_t quantum hpwf hctwf hwfqm
+                    hp_nn hpcap ⟨kp, hkp⟩ ⟨kct, by rw [hctv]; exact hkct⟩
+                  have hmul := Nat.mul_le_mul_right (6 * B + 2)
+                    (show i.val + 1 ≤ fills.val.length + 1 by omega)
+                  rw [hstep_mul] at hmul
+                  omega
                 have htake_f : ((fills.val.take i2.val).map fun g =>
                     quadRaw (absQ rate) (absQ g.qty) (absQ g.yes_price) (absQ full_payout)).sum = absQ next_cum := by
                   rw [hi2v, List.take_succ_eq_append_getElem hilt, List.map_append, List.sum_append]
@@ -617,7 +652,8 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
                   rw [hout1] at hc
                   rcases List.mem_append.mp hc with h1 | h2
                   · exact hout_ok c h1
-                  · simp only [List.mem_singleton] at h2; subst h2; exact ⟨hpwf, hp_nn, ⟨kp, hkp⟩⟩
+                  · simp only [List.mem_singleton] at h2; subst h2
+                    exact ⟨hpwf, hp_nn, ⟨kp, hkp⟩, hposted_lc⟩
                 · intro j hj
                   by_cases hji : j ≤ i.val
                   · have h1 : out1.val.take j = out.val.take j := by
@@ -642,6 +678,37 @@ theorem eval_cumulative_cap_order_fees_prefix_bounded
             subst hj0; simp [alloc.vec.Vec.new, rounding_apply_zero]
       · rw [if_neg hb2t, spec_ok]; trivial
     · rw [if_neg hb1t, spec_ok]; trivial
+
+
+/-- The original prefix-cap interface, obtained without discarding the stronger
+resource theorem needed when a posting checker subsequently uses an evaluated fee. -/
+theorem eval_cumulative_cap_order_fees_prefix_bounded
+    (rate : num.Q) (mode : amount.Rounding) (quantum : num.PosQ)
+    (per_price : Bool) (fills : Slice fees.FillTerm) (full_payout : num.Q)
+    (hwfr : QWF rate) (hwfqm : PosQWF quantum) (hwff : QWF full_payout)
+    (hfills_wf : ∀ f ∈ fills.val, FillTermWF f)
+    (hcap : EvalCumulativeLimbsOk rate quantum fills full_payout) :
+    fees.eval_cumulative_cap_order_fees rate mode quantum per_price fills full_payout ⦃ res =>
+      match res with
+      | .None => True
+      | .Some out =>
+          0 ≤ absQ rate ∧
+          out.val.length = fills.val.length ∧
+          (∀ c ∈ out.val, QWF c ∧ 0 ≤ absQ c ∧ ∃ k : ℤ, absQ c = (k : ℚ) * absPosQ quantum) ∧
+          ∀ j : Nat, j ≤ fills.val.length →
+            ((out.val.take j).map absQ).sum ≤
+              (absRounding mode).apply (absQuantum quantum hwfqm)
+                (((fills.val.take j).map fun f =>
+                  quadRaw (absQ rate) (absQ f.qty) (absQ f.yes_price) (absQ full_payout)).sum) ⦄ := by
+  obtain ⟨B, hflen, hr_lc, hqm_lc, hF_lc, hf_lims, hcap_lin⟩ := hcap
+  refine spec_mono (eval_cumulative_cap_order_fees_bounded rate mode quantum per_price
+    fills full_payout B hwfr hwfqm hwff hfills_wf hflen hr_lc hqm_lc hF_lc hf_lims hcap_lin) ?_
+  intro result hresult
+  cases result with
+  | None => trivial
+  | Some out =>
+    obtain ⟨hr, hlen, hfees, hprefix⟩ := hresult
+    exact ⟨hr, hlen, fun c hc => ⟨(hfees c hc).1, (hfees c hc).2.1, (hfees c hc).2.2.1⟩, hprefix⟩
 
 
 /-- **End-to-end PMUS execution-prefix corollary (`eval_cumulative_cap_feeds_binary_order_debit`):**

@@ -169,6 +169,8 @@ pub enum AccountFact {
     PostingInputs {
         posting: crate::source::PostingInputs,
     },
+    /// Execution-prefix inputs for a fee whose published law depends on prior order fills.
+    OrderFeeInputs(Box<crate::source::OrderFeeInputs>),
     /// Binds occurrence values to the retained native wire record, not merely its receipt time.
     OccurrenceSource {
         occurrence_id: u64,

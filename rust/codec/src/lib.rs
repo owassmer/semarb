@@ -136,6 +136,7 @@ fn with_account_sources(
             Event::BalanceAttested { .. }
                 | Event::AccountEvidence {
                     fact: view::AccountFact::PostingInputs { .. }
+                        | view::AccountFact::OrderFeeInputs(_)
                         | view::AccountFact::SettlementClaim(_),
                     ..
                 }
@@ -607,7 +608,9 @@ mod tests {
             Event::PositionEvidence { fact: view::PositionFact::PostingInputs { posting }, .. }
                 if posting.kind == "execution_position"
         )));
-        assert!(fevs.iter().any(|e| matches!(e, Event::AccountSourceServed { .. })));
+        assert!(fevs
+            .iter()
+            .any(|e| matches!(e, Event::AccountSourceServed { .. })));
 
         // Coinbase ticker emits Top extent with real bid/ask sizes
         let ticker = br#"{"channel":"ticker","sequence_num":43,"events":[{"type":"update","tickers":[{"product_id":"BTC-USD","best_bid":"94000","best_bid_quantity":"0.5","best_ask":"94001","best_ask_quantity":"0.75"}]}]}"#;
@@ -1021,7 +1024,10 @@ mod tests {
             "settlement_ts".to_owned(),
             serde_json::json!("2026-12-11T03:16:02Z"),
         );
-        obj.insert("expiration_value".to_owned(), serde_json::json!("0.1682450"));
+        obj.insert(
+            "expiration_value".to_owned(),
+            serde_json::json!("0.1682450"),
+        );
         obj.insert("yes_bid_dollars".to_owned(), serde_json::json!("0.9900"));
         obj.insert("yes_ask_dollars".to_owned(), serde_json::json!("1.0000"));
         obj.insert("volume_fp".to_owned(), serde_json::json!("9999.00"));
@@ -1096,10 +1102,7 @@ mod tests {
             "Closes early if resolved prior to expiration."
         ));
         assert!(has_inline(b"functional_strike", "avg_60s >= 0.1681234"));
-        assert!(has_inline(
-            b"custom_strike.benchmark",
-            "CF_DOGEUSD_RTI"
-        ));
+        assert!(has_inline(b"custom_strike.benchmark", "CF_DOGEUSD_RTI"));
         assert!(has_inline(
             b"future_constituting_clause_2027",
             "preserved-losslessly"
@@ -1488,7 +1491,14 @@ mod tests {
         // to ListingDeclared (permanent) AND stay on the permanent ledger (never rolling) so
         // ledger-only declaration planning is 100% complete!
         assert!(decode_frame("kalshi", "rest/weather/nyc", "", 0, b"{}").is_err());
-        assert!(decode_frame("kalshi-margin", "ws/margin", "", 2, br#"{"type":"error","msg":{"code":11}}"#).is_err());
+        assert!(decode_frame(
+            "kalshi-margin",
+            "ws/margin",
+            "",
+            2,
+            br#"{"type":"error","msg":{"code":11}}"#
+        )
+        .is_err());
         let seq175_real_frame = concat!(
             r#"{"type":"multivariate_market_lifecycle","sid":2,"seq":14,"msg":{"market_ticker":"KXMVECROSSCATEGORY-S2026K5APFCXCY5MQOCSX-JEMBR77ZZ","exchange_index":1,"open_ts":1797016334,"close_ts":1797364800,"additional_metadata":{"name":"","title":"no 1st Half: Both Teams To Score,yes Manchester City,yes Manchester United,yes Over 1.5 goals scored,yes Barcelona,no Tie,yes Real Madrid,no 1st Half: Both Teams To Score,yes Tie","yes_sub_title":"","no_sub_title":"","rules_primary":"","rules_secondary":"","can_close_early":false,"event_ticker":"KXMVECROSSCATEGORY-S2026K5APFCXCY5MQOCSX","expected_expiration_ts":0},"event_type":"created","price_level_structure":"center_deci_edge_centi_cent"},"sending_ts_ms":1797016334767}"#,
             "\n"
@@ -1497,11 +1507,9 @@ mod tests {
         assert_eq!(seq175_real_frame.len(), 713);
         let seq175_events =
             decode_frame("kalshi", "ws/v2", "", 1, seq175_real_frame).expect("seq 175 decode");
-        assert!(
-            seq175_events
-                .iter()
-                .any(|ev| matches!(ev, Event::ListingDeclared { .. }) && ev.is_permanent())
-        );
+        assert!(seq175_events
+            .iter()
+            .any(|ev| matches!(ev, Event::ListingDeclared { .. }) && ev.is_permanent()));
         assert!(!frame_is_rolling_market_data(
             "kalshi",
             "ws/v2",

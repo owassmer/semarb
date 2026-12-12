@@ -210,10 +210,273 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             "keeper cost must not determine the expected principal"
         );
     }
+    // The remaining fees have order-dependent laws. Native cumulative quantity orders every
+    // prefix even when receipt pages run backwards and exchange timestamps are tied.
+    assert_eq!(ledger.order_fee_inputs.len(), 244);
+    let mut matched_fees = 0;
+    let mut refuted_orders = std::collections::BTreeSet::new();
+    let mut orders = std::collections::BTreeSet::new();
+    let mut actual_fees = Q::zero();
+    let mut published_fees = Q::zero();
+    let mut multi_fill_control = None;
+    for (id, inputs) in &ledger.order_fee_inputs {
+        let application =
+            match fold
+                .view()
+                .order_fee_application("polymarket-us", "pmus-retail", &usd, id)
+            {
+                Ok(application) => application,
+                Err(_) => panic!("missing source-bound order fee application {id}"),
+            };
+        assert_eq!(application.prefix.len(), application.record_ids.len());
+        assert_eq!(application.prefix.len(), application.posting_ids.len());
+        assert!(application
+            .sources
+            .iter()
+            .all(|source| fold.view().has_retained_source(source)));
+        assert!(application.sources.iter().any(|source| {
+            source.source.id().registry() == b"governing-document"
+                && source.source.id().code() == b"pmus_changelog"
+        }));
+        assert!(application
+            .sources
+            .iter()
+            .any(|source| { source.source.id().registry() == b"venue-frame" }));
+        assert_eq!(application.unresolved_scope.len(), 1);
+        assert_eq!(application.unresolved_scope[0].term, "order_entry");
+        assert_eq!(
+            application.unresolved_scope[0].values,
+            vec!["api".to_owned()]
+        );
+        orders.insert(inputs.order_id.clone());
+        let expected = match exact::fees::eval_cumulative_cap_order_fees(
+            &application.term.rate,
+            application.term.rounding,
+            &application.term.quantum,
+            false,
+            &application
+                .prefix
+                .iter()
+                .map(|occurrence| occurrence.fill.clone())
+                .collect::<Vec<_>>(),
+            &application.term.full_payout,
+        ) {
+            exact::opt::Opt::Some { value } => value.last().expect("nonempty prefix").clone(),
+            exact::opt::Opt::None => panic!("published fee evaluation"),
+        };
+        actual_fees = actual_fees.sub(&application.posting.amount);
+        published_fees = published_fees.add(&expected);
+        assert!(matches!(
+            fold.view()
+                .check_cash_posting("polymarket-us", "pmus-retail", &usd, id),
+            exact::certificate::Verdict::Rejected {
+                reason: exact::certificate::RejectReason::PostingTermMissing
+            }
+        ));
+        let check = application.check_amount();
+        match check {
+            exact::certificate::Verdict::Established { checked } => {
+                assert!(checked == expected.neg());
+                matched_fees += 1;
+                if application.prefix.len() > 1 && expected.is_positive() {
+                    multi_fill_control = Some(application);
+                }
+            }
+            exact::certificate::Verdict::Refuted {
+                kind: exact::certificate::WitnessKind::PostingTermMismatch,
+                loc: exact::certificate::WitnessLoc::Index { index },
+                violation,
+            } => {
+                assert_eq!(index + 1, application.prefix.len());
+                assert!(violation == q(1, 100));
+                assert!(application.posting.amount.neg() == expected.add(&q(1, 100)));
+                refuted_orders.insert(application.order_id);
+            }
+            exact::certificate::Verdict::Refuted { .. }
+            | exact::certificate::Verdict::Rejected { .. } => {
+                panic!("unexpected order fee verdict for {id}")
+            }
+        }
+    }
+    assert_eq!(orders.len(), 203);
+    assert_eq!((matched_fees, refuted_orders.len()), (241, 3));
+    assert!(actual_fees == q(3_117, 100));
+    assert!(published_fees == q(3_114, 100));
+    let control = multi_fill_control.expect("a positive matching native multi-fill order");
+    assert_order_fee_binding_controls(fold.view(), &usd, &control);
+    // All244 have identified native causes and complete execution prefixes. The API schedule
+    // comparison remains conditional until original order-entry provenance is retained: the
+    // native automatic/manual flag states how an order was generated, not its entry channel.
+    let fee_ids: std::collections::BTreeSet<_> = ledger.order_fee_inputs.keys().cloned().collect();
+    let obligations = fold
+        .view()
+        .account_conservation_obligations("polymarket-us", "pmus-retail");
+    assert!(!obligations
+        .iter()
+        .any(|obligation| match &obligation.required {
+            view::ConservationRequirement::RecordedOccurrence { posting_id }
+            | view::ConservationRequirement::RetainedOccurrenceSource { posting_id }
+            | view::ConservationRequirement::OrderFeePrefix { posting_id, .. } => {
+                fee_ids.contains(posting_id)
+            }
+            view::ConservationRequirement::KeeperAttestation
+            | view::ConservationRequirement::HistoryScopeDeclaration
+            | view::ConservationRequirement::InceptionCoverage { .. }
+            | view::ConservationRequirement::CompletePositionInventory
+            | view::ConservationRequirement::OccurrenceEffectiveTime { .. }
+            | view::ConservationRequirement::ApplicablePostingTerm { .. }
+            | view::ConservationRequirement::RetainedDocument { .. }
+            | view::ConservationRequirement::ConflictingRecords { .. } => false,
+        }));
+    assert_eq!(
+        obligations
+            .iter()
+            .filter(|obligation| {
+                matches!(&obligation.required,
+                view::ConservationRequirement::ApplicablePostingTerm { posting_id, .. }
+                    if fee_ids.contains(posting_id))
+            })
+            .count(),
+        244,
+    );
     assert!(!exact::conservation::conservation_admits(
         &fold
             .view()
             .check_account_conservation("polymarket-us", "pmus-retail")
+    ));
+}
+
+fn assert_order_fee_binding_controls(
+    view: &view::View,
+    asset: &exact::name::Asset,
+    application: &view::OrderFeeApplication,
+) {
+    use exact::certificate::{RejectReason, Verdict, WitnessKind};
+    use exact::conservation::conservation_admits;
+    assert!(!conservation_admits(&application.check()));
+    assert!(conservation_admits(&application.check_amount()));
+    let mut scope_hypothesis = application.clone();
+    scope_hypothesis.unresolved_scope.clear();
+    assert!(conservation_admits(&scope_hypothesis.check()));
+    let last = application.prefix.len() - 1;
+    let mut wrong = application.clone();
+    wrong.prefix.remove(0);
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Rejected {
+            reason: RejectReason::IncompleteHistory
+        }
+    ));
+    let mut wrong = application.clone();
+    wrong.prefix.swap(0, 1);
+    assert!(!conservation_admits(&wrong.check_amount()));
+    let mut wrong = application.clone();
+    wrong.prefix[last].fill.qty = wrong.prefix[last].fill.qty.add(&Q::one());
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Rejected {
+            reason: RejectReason::IncompleteHistory
+        }
+    ));
+    let mut wrong = application.clone();
+    wrong.prefix[0].id = wrong.prefix[last].id;
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Rejected {
+            reason: RejectReason::DuplicatePosting
+        }
+    ));
+    let mut wrong = application.clone();
+    wrong.prefix[last].cumulative_fee = wrong.prefix[last].cumulative_fee.add(&q(1, 100));
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Refuted {
+            kind: WitnessKind::CashResidual,
+            ..
+        }
+    ));
+    // Even a self-consistent keeper total cannot turn an excessive actual fee into the law.
+    let mut wrong = application.clone();
+    wrong.posting.amount = wrong.posting.amount.sub(&q(1, 100));
+    wrong.prefix[last].amount = wrong.posting.amount.clone();
+    wrong.prefix[last].cumulative_fee = wrong.prefix[last].cumulative_fee.add(&q(1, 100));
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Refuted {
+            kind: WitnessKind::PostingTermMismatch,
+            ..
+        }
+    ));
+    let mut wrong = application.clone();
+    wrong.term.rate = Q::zero();
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Refuted {
+            kind: WitnessKind::PostingTermMismatch,
+            ..
+        }
+    ));
+    let mut wrong = application.clone();
+    wrong.prefix[last].fill.yes_price = wrong.term.full_payout.add(&Q::one());
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Rejected {
+            reason: RejectReason::InvalidFeeSchedule
+        }
+    ));
+    let mut wrong = application.clone();
+    wrong.posting.term_id ^= 1;
+    assert!(matches!(
+        wrong.check_amount(),
+        Verdict::Rejected {
+            reason: RejectReason::PostingTermMissing
+        }
+    ));
+
+    let id = application.posting_ids.last().expect("target posting");
+    let inputs = &view
+        .account("polymarket-us", "pmus-retail", asset)
+        .expect("account")
+        .order_fee_inputs[id];
+    let declaration = &view.venue_terms()[&(
+        "polymarket-us".to_owned(),
+        "pmus.taker_fee_api_straight".to_owned(),
+    )];
+    let mut future = declaration.clone();
+    future.id = "test.future_taker_rate".to_owned();
+    future.effective_from = Some(view::terms::utc_from_wall_ns(2_000_000_000_000_000_000));
+    let stamp = view.last_stamp().expect("receipt clock");
+    let mut future_view = view.clone();
+    future_view.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(future));
+    let future_application =
+        match future_view.order_fee_application("polymarket-us", "pmus-retail", asset, id) {
+            Ok(application) => application,
+            Err(_) => panic!("a future declaration cannot change historical applicability"),
+        };
+    assert!(future_application.unresolved_scope == application.unresolved_scope);
+    assert!(conservation_admits(&future_application.check_amount()));
+
+    let mut competing = declaration.clone();
+    competing.id = "test.competing_taker_rate".to_owned();
+    let mut ambiguous = view.clone();
+    ambiguous.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(competing));
+    assert!(matches!(
+        ambiguous.order_fee_application("polymarket-us", "pmus-retail", asset, id),
+        Err(RejectReason::PostingTermMissing)
+    ));
+
+    let mut unretained = declaration.clone();
+    unretained.id = "test.unretained_taker_rate".to_owned();
+    unretained.scope.when.push(view::TermCondition {
+        term: "listing_code".to_owned(),
+        values: vec![String::from_utf8_lossy(inputs.listing.id().code()).into_owned()],
+    });
+    unretained.provenance[0].sha256 = view::source::sha256_digest(b"unretained fee source");
+    let mut unsupported = view.clone();
+    unsupported.apply(view.cut_u64(), stamp, &Event::VenueTermDeclared(unretained));
+    assert!(matches!(
+        unsupported.order_fee_application("polymarket-us", "pmus-retail", asset, id),
+        Err(RejectReason::PostingTermMissing)
     ));
 }
 
@@ -1439,8 +1702,9 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
     // Pinned rolling L2 book from Run 1 MUST replay identically at its exact Run 1 cut (even after
     // seg_0 pruning), AND MUST be retired once Run 2 emits `Record::Began` so abandoned pre-restart
     // socket depth never masquerades as live executable liquidity across a restart!
-    let replay_book_run1 = replay_book_run1
-        .expect("pinned rolling L2 book must replay identically at its Run 1 cut after seg_0 pruning");
+    let replay_book_run1 = replay_book_run1.expect(
+        "pinned rolling L2 book must replay identically at its Run 1 cut after seg_0 pruning",
+    );
     assert_eq!(live_book_run1.cut, pinned_book_seq.0);
     assert_eq!(replay_book_run1.cut, pinned_book_seq.0);
     assert_eq!(live_book_run1.bids.len(), replay_book_run1.bids.len());
@@ -2106,7 +2370,8 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
 }
 
 #[test]
-fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_range_close_distinct() {
+fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_range_close_distinct(
+) {
     let mut fold = Fold::new();
     fold.load_default_venue_terms().expect("load terms");
     let governing_before: Vec<_> = fold.view().source_lineages().keys().cloned().collect();
@@ -2149,7 +2414,11 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         },
     };
     let out_req = fold.take(&hist_req_env);
-    assert!(out_req.decode_error.is_none(), "err: {:?}", out_req.decode_error);
+    assert!(
+        out_req.decode_error.is_none(),
+        "err: {:?}",
+        out_req.decode_error
+    );
 
     // Public `source_lineages()` MUST remain strictly identical (ZERO private venue-frame or
     // history-request sources leaked into public governing lineages!).
@@ -2166,11 +2435,11 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
     // 2. Fold real 28-market PMUS `rest_events_price_range.json` fixture: `windowEnd` (Jan 1 05:00Z)
     //    vs `endDate` (Jan 15 04:00Z) MUST keep `scheduled_trading_close == Absent` while exposing
     //    `declared_settlement_window_end == 2027-01-01T05:00:00Z` cleanly!
-    let fixture_bytes = fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"),
-    )
-    .expect("read PMUS price_range fixture");
+    let fixture_bytes =
+        fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json",
+        ))
+        .expect("read PMUS price_range fixture");
     let fixture_json: serde_json::Value =
         serde_json::from_slice(&fixture_bytes).expect("parse fixture json");
     let payload_bytes = serde_json::to_vec(&fixture_json["payload"]).expect("serialize payload");
@@ -2191,7 +2460,11 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         },
     };
     let out_pmus = fold.take(&pmus_env);
-    assert!(out_pmus.decode_error.is_none(), "err: {:?}", out_pmus.decode_error);
+    assert!(
+        out_pmus.decode_error.is_none(),
+        "err: {:?}",
+        out_pmus.decode_error
+    );
     let mkt = exact::name::Agreement::of(exact::name::Scoped::of(
         b"polymarket-us market",
         b"cpc-btc-pricerange-yr-12-31-2026-47500",
@@ -2230,7 +2503,11 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         },
     };
     let out_flex = fold.take(&flex_env);
-    assert!(out_flex.decode_error.is_none(), "err: {:?}", out_flex.decode_error);
+    assert!(
+        out_flex.decode_error.is_none(),
+        "err: {:?}",
+        out_flex.decode_error
+    );
     let ibkr_ledger = fold
         .view()
         .account("ibkr", "U30490765", &codec::num::usd_asset())
@@ -2383,7 +2660,8 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
 
     // 3. Stream-scoped book retirement on Kalshi code 25 overflow AND `capture:stream/closed`
     //    invalidates ONLY the affected stream's books while preserving other streams' books.
-    let snap = |seq: u64, sid: u64, ticker: &str| Envelope {
+    let snap = |seq: u64, sid: u64, ticker: &str| {
+        Envelope {
         seq: Seq(seq),
         stamp: st(seq),
         record: Record::Frame {
@@ -2398,9 +2676,16 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
             )
             .into_bytes(),
         },
+    }
     };
-    assert!(fold.take(&snap(8, 100, "KX-STREAM-A")).decode_error.is_none());
-    assert!(fold.take(&snap(9, 200, "KX-STREAM-B")).decode_error.is_none());
+    assert!(fold
+        .take(&snap(8, 100, "KX-STREAM-A"))
+        .decode_error
+        .is_none());
+    assert!(fold
+        .take(&snap(9, 200, "KX-STREAM-B"))
+        .decode_error
+        .is_none());
     assert_eq!(fold.view().books().len(), 2);
 
     let overflow_env = Envelope {

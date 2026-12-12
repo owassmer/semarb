@@ -18,7 +18,7 @@ pub use event::{
 };
 pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
-    PostingInputs, RetainedSourceDocument,
+    OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation, Book,
@@ -30,10 +30,11 @@ pub use state::{
     StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
-    BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec,
-    FeedPriority, GoverningRootKind, GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule,
-    OrderFeeFoldSpec, OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec,
-    RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind,
-    SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
+    BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
+    ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority,
+    GoverningRootKind, GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec,
+    OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,
+    RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind, SharedBookMirrorRule,
+    SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
     VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
 };
