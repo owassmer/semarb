@@ -53,8 +53,20 @@ impl Valuation {
 /// realized balance, a release time or an authorization to use an empirical law.
 pub fn terminal_sensitivity(response: &Responses<'_>) -> Result<Value, String> {
     let assessment = response.assessment();
-    let view = assessment.view();
-    let domain = &assessment.issue().manifest.domain;
+    sensitivity(
+        assessment.view(),
+        &assessment.issue().manifest.domain,
+        response.actions(),
+        response.laws(),
+    )
+}
+
+pub(super) fn sensitivity(
+    view: &View,
+    domain: &NativeDomain,
+    actions: &[Basket],
+    forecasts: &[Law],
+) -> Result<Value, String> {
     let claims = domain
         .claims()
         .enumerate()
@@ -66,7 +78,7 @@ pub fn terminal_sensitivity(response: &Responses<'_>) -> Result<Value, String> {
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let outcomes = domain.payouts()?;
     let mut report = Vec::new();
-    for (i, action) in response.actions().iter().enumerate() {
+    for (i, action) in actions.iter().enumerate() {
         let mut flows = BTreeMap::<view::Key, Vec<Q>>::new();
         let mut censored = Vec::new();
         let mut filled = Vec::new();
@@ -102,7 +114,7 @@ pub fn terminal_sensitivity(response: &Responses<'_>) -> Result<Value, String> {
             }
         }
         let mut laws = Vec::new();
-        for law in response.laws() {
+        for law in forecasts {
             let p = law.probabilities.get(i).ok_or("missing intervention law")?;
             if !exact::growth_certificate::probability_law(p) {
                 return Err("invalid action mass".into());
@@ -133,6 +145,14 @@ pub fn value(
 ) -> Result<Valuation, String> {
     let assessment = response.assessment();
     let issue = assessment.issue();
+    if response
+        .actions()
+        .iter()
+        .flat_map(|b| &b.outcomes)
+        .any(|p| !p.released)
+    {
+        return Err("censored release cannot supply a recovery clock".into());
+    }
     let view = assessment.view();
     let at = view.current_utc().ok_or("no issue clock")?;
     let blobs = assessment.desk().blob_store();

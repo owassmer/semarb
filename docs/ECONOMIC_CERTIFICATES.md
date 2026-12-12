@@ -362,9 +362,16 @@ desk shadow TAPE --shadow-output DIRECTORY
 desk verify-shadow TAPE --shadow-output DIRECTORY
 ~~~
 
-The ordinary tail decision remains exact-only. For each distinct joint forecast
-receipt, the observer advances an independent journal through that physical issue
-and reopens the authenticated desk at the earlier exclusive evidence cut. It writes
+The ordinary tail decision remains exact-only. The follower and the independent
+journal commit the contiguous sequence of canonical envelopes through the last
+forecast, including intermediate non-forecast records. Within each batch the
+observer visits distinct issues by exclusive evidence cut, checking the economic
+cursor against the issuer replay's prefix digest at each cut. Calibration uses only
+receipts and grades available at that particular issue, even when the journal has
+advanced further. A later batch citing an older cut requires a fresh prefix, never
+a substitution of the current view. A standalone check also reopens the tape.
+This avoids replaying genesis per issue on advancing cuts; the journal still keeps
+forecast histories and rebuilds the model cursor on model changes. It writes
 one synced file per tape identity and physical issue sequence. A calibration refusal
 (e.g. no prior settled stake) is recorded separately from a paired valuation. A
 retransmission creates no additional pair. A restart compares existing bytes rather
@@ -385,8 +392,53 @@ calibration hypothesis permits its conditional convex weights to change between
 issuances; it does not identify one fixed transition kernel for every future action.
 The policy must select between complete baskets according to its common action
 probabilities. Executing the union of all positive-probability action names has a
-different cash path. The production compiler currently emits no such transition
-model, and the source-binding admission requirement remains in force.
+different cash path. The conditional studies below do not supply the production
+transition law, and the source-binding admission requirement remains in force.
+
+### Static separation and execution forecasts
+
+From the Rust workspace, run
+
+~~~sh
+cargo run --release --locked --offline -p desk --example issue_frontier -- TAPE DIRECTORY
+~~~
+
+The example verifies the existing paired artifacts and reads each authenticated
+assessment. For each joint law domain, it maximizes the common distance inside
+all observed bid and ask constraints, expressed as a fraction of each claim's full
+payout. Every displayed level enters the extremum for its claim and side. A single
+lift must simultaneously price all claims. The kernel checks the LP primal, dual,
+objective and projected probability law. A strictly positive distance rules out
+strictly positive robust expected log growth for nonzero fixed baskets taken from
+flat inventory at those prices with nonnegative charges and positive final wealth:
+expectation is linear in the law, and log growth is bounded above by relative
+cash gain. A convex combination suffices for this static upper bound. A negative
+distance alone does not certify an executable opportunity. This argument says
+nothing about an inventory hedge, a subsidy, a maker fill or an exit.
+
+A plan committed before issue may also specify joint paths conditional on each
+settlement row, with fill quantities, prices, roles and times per leg. The response
+keeps the hypothesis and vertex index across baskets. Gross terminal sensitivity
+can be computed from those paths even when the forecast is right-censored; no
+recovery clock or credit is inferred from the censoring horizon. Settlement-law
+survival does not validate the conditional execution distribution, and no plan
+can be attached retrospectively to an old forecast.
+
+### Joint reservation at an evidence cut
+
+A reservation book compiles baskets against a borrowed view and its recorded
+clock. It reconstructs the original native order sweep, checks exact wire decoding,
+and indexes the remaining cash, route, underlying resource and applicable loss
+limits separately. A nonblocking critical section stages the remaining commitments
+and publishes all debits together, only after the last check succeeds. There is no
+release on a request, refusal, or dropped receipt. The caller must share the same
+book across competing requests. A shadow reservation returns only exposure and
+payload digests; it does not change the tape or a balance. The wire consumer no
+longer trusts a caller-editable decision flag. It additionally requires production
+identity, keeper conservation, operator authority and an independently reconstructed
+admitted growth selection. This local reservation is not a durable custody WAL,
+a clock check immediately before transmission, a release acknowledgement, or a
+source of production eligibility.
 
 ## Time-normalized policies
 
@@ -447,9 +499,36 @@ Calibration of the law family and correspondence of structural outcomes to actua
 continuations remain evidence obligations of the production model.
 
 `proposer::growth::solve_certified_policy` constructs the witness and calls the exact
-checker before returning `CertifiedPolicySolution`. The current desk scope assembler is
-not yet a production emitter of this full policy model; connecting actual queue, latency,
-recovery-time, and governing-support evidence is the next integration boundary.
+checker before returning `CertifiedPolicySolution`. It evaluates seeds from every
+whole law and improves the common policy by observable information class. The LP
+maximizes the worst Bellman improvement over hidden states and laws, with a
+conservative time normalization. Every resulting candidate is evaluated again
+with its actual conditional duration. The reported upper witness retains any
+remaining gap; this is not a global convergence claim for the search.
+
+### One decision through native cash release
+
+A finite set of actual balances cannot generate a positive recurrent log rate by
+returning to the same wealth. For one decision, `economic::release` instead binds
+ordered paths to the issue's cash pools, original book and fee terms, retaining
+held claims and hold as a real alternative. It requires a common native unit,
+unambiguous account allocation, a release clock on every path and a defined
+order-level fee fold. Gross fees are debited before settlement credits. The
+compiler refuses unsupported mixed-role accumulators, censored paths and
+uncovered holdings. A conditional rate on one native cash denominator is not a
+whole-bankroll rate across other currencies or approval of the issuer's support.
+
+For action probabilities x and each law h, divide the expected log gain by the
+expected elapsed time **after** mixing both with x. The release solver bisects
+on the sign of the maximin expected excess (gain minus trial rate times elapsed
+time). The kernel derives the native path moments and checks two feasibility
+witnesses: at L the same x has nonnegative lower excess for every h, and at U
+one distribution over h has nonpositive upper excess for every action. The latter
+implies that for each competitor at least one original h caps its rate at U;
+the mixture need not itself be an admissible law. `World.ReleaseGame.bracket`
+proves that implication assuming the bound rows, moment enclosures and positive
+durations. The proof does not establish the correspondence of the issued model
+to real queues, legal settlement rules, release times, or executable routing.
 
 ## Verification and acceptance status
 

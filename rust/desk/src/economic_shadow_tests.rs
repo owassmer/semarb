@@ -343,7 +343,25 @@ fn retained_pmus_release_values_joint_toxicity_and_rejects_censoring() {
     // A zero-mass path is still a physical path. No converting the horizon to release.
     menu[1].outcomes[2].released = false;
     assert!(compare(&menu, toxic()).is_err());
-    menu[1].outcomes[2].released = true;
+    // Even without a release date, the gross terminal loss under toxic fills
+    // is identified: half of paths lose the 22-cent purchase, half never fill.
+    let mut censored = menu;
+    for path in &mut censored[1].outcomes {
+        path.released = false;
+    }
+    let diagnostic =
+        crate::economic::release::sensitivity(fold.view(), &domain, &censored, &[toxic()]).unwrap();
+    let row = &diagnostic[1]["laws"][0];
+    assert_eq!(row["fill_probability"], "1/2");
+    assert_eq!(row["censored_probability"], "1");
+    assert_eq!(
+        row["expected_terminal_pnl_before_charges"][0]["gross"],
+        "-11/100"
+    );
+    let mut menu = censored;
+    for path in &mut menu[1].outcomes {
+        path.released = true;
+    }
     menu[1].outcomes[2].fills[0][0].quantity = Q::from_u64(3);
     assert!(compare(&menu, toxic()).is_err());
 }
