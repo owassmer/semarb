@@ -10,6 +10,7 @@ pub mod forecast;
 mod history;
 pub mod transport;
 
+pub use codec::delivery::TradeDelivery;
 pub use codec::order_wire;
 pub use codec::provenance;
 pub use codec::terms;

@@ -59,20 +59,36 @@ pub fn decode_with_price_mode(
     payload: &[u8],
     use_yes_price: bool,
 ) -> Result<Vec<Event>, DecodeError> {
+    decode_delivery(
+        channel,
+        account,
+        stream_id,
+        payload,
+        use_yes_price,
+        &mut None,
+    )
+}
+
+pub(crate) fn decode_delivery(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+    use_yes_price: bool,
+    trade: &mut Option<crate::delivery::TradeDelivery>,
+) -> Result<Vec<Event>, DecodeError> {
     if channel == "ws/v2" && !payload.is_empty() && payload[0] != b'{' {
-        return crate::kalshi_sbe::decode_sbe_with_price_mode(
+        return crate::kalshi_sbe::decode_delivery(
             channel,
             account,
             stream_id,
             payload,
             use_yes_price,
+            trade,
         );
     }
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
-    if channel == "ws/v2" {
-        return decode_ws(channel, account, stream_id, &val, use_yes_price);
-    }
     match channel {
         "rest/balance" => decode_balance(channel, account, &val),
         "rest/fills" | "rest/historical_fills" => decode_fills(channel, account, &val),
@@ -110,7 +126,7 @@ pub fn decode_with_price_mode(
         | "rest/event"
         | "rest/multivariate_events" => decode_markets_or_events(channel, &val),
         "rest/series" => decode_series(channel, &val),
-        "ws/v2" => decode_ws(channel, account, stream_id, &val, use_yes_price),
+        "ws/v2" => decode_ws(channel, account, stream_id, &val, use_yes_price, trade),
         other => {
             if let Some(city) = strip_weather_channel_city(other) {
                 return decode_weather_index(other, city, &val);
@@ -2485,6 +2501,7 @@ fn decode_ws(
     stream_id: u64,
     val: &Value,
     use_yes_price: bool,
+    trade: &mut Option<crate::delivery::TradeDelivery>,
 ) -> Result<Vec<Event>, DecodeError> {
     let msg_type = val
         .get("type")
@@ -2645,32 +2662,75 @@ fn decode_ws(
                 Some(s) => s.to_owned(),
                 None => String::new(),
             };
-            let side = match m.get("taker_side").and_then(Value::as_str) {
-                Some("yes") => Some(Side::Buy),
-                Some("no") => Some(Side::Sell),
-                None => None,
-                Some(other) => {
+            let mut side = None;
+            for (field, buy, sell) in [
+                ("taker_outcome_side", "yes", "no"),
+                ("taker_side", "yes", "no"),
+                ("taker_book_side", "bid", "ask"),
+            ] {
+                let Some(raw) = m.get(field) else {
+                    continue;
+                };
+                let current = match raw.as_str() {
+                    Some(x) if x == buy => Side::Buy,
+                    Some(x) if x == sell => Side::Sell,
+                    _ => {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            "unknown taker orientation",
+                        ))
+                    }
+                };
+                if side.replace(current).is_some_and(|old| old != current) {
                     return Err(DecodeError::new(
                         ORIGIN,
                         channel,
-                        format!("unexpected taker_side {other:?}"),
+                        "contradictory taker orientation",
+                    ));
+                }
+            }
+            let precise = m.get("ts_ms").and_then(Value::as_i64);
+            let event_ts = match precise {
+                Some(ms) if ms > 0 => Some(unix_millis_instant(ORIGIN, ms)),
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "invalid trade event timestamp",
                     ))
                 }
+                None => m
+                    .get("ts")
+                    .and_then(Value::as_i64)
+                    .filter(|s| *s > 0)
+                    .map(|s| unix_secs_instant(ORIGIN, s)),
             };
-            let event_ts = m.get("ts").and_then(Value::as_i64).and_then(|ts| {
-                if ts > 100_000_000_000 {
-                    Some(unix_millis_instant(ORIGIN, ts))
-                } else if ts > 0 {
-                    Some(unix_secs_instant(ORIGIN, ts))
-                } else {
-                    None
-                }
-            });
-            let sending_ts = val
+            let sent = val
                 .get("sending_ts_ms")
                 .and_then(Value::as_i64)
-                .filter(|&ms| ms > 0)
-                .map(|ms| unix_millis_instant(ORIGIN, ms));
+                .filter(|&ms| ms > 0);
+            let sending_ts = sent.map(|ms| unix_millis_instant(ORIGIN, ms));
+            if let (Some(false), Some(sid), Some(event), Some(sent)) = (
+                m.get("is_block_trade").and_then(Value::as_bool),
+                val["sid"].as_u64(),
+                precise,
+                sent,
+            ) {
+                if !trade_id.is_empty()
+                    && !ticker.is_empty()
+                    && side.is_some()
+                    && qty.is_positive()
+                    && !price.is_negative()
+                    && price.compare(&Q::one()) != exact::num::Cmp::Greater
+                    && m.get("ts").is_none_or(|s| s.as_i64() == Some(event / 1000))
+                    && val.get("seq").is_none_or(|s| s.is_u64())
+                {
+                    *trade = crate::delivery::TradeDelivery::from_millis(
+                        stream_id, sid, seq, event, sent,
+                    );
+                }
+            }
             Ok(vec![Event::TradePrint {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),

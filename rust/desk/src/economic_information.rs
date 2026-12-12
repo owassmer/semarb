@@ -222,7 +222,9 @@ pub fn measure(
         .collect::<Result<Vec<_>, _>>()?;
     let mut reads = BTreeMap::new();
     let mut programs = Vec::new();
-    for (index, program) in p.programs.iter().enumerate() {
+    // Open programs have no fixed cash gain, but occupy real capital.
+    // Use the selector's complete allocation order for commitments.
+    for (index, program) in p.allocations().enumerate() {
         if index == p.hold {
             continue;
         }
@@ -300,10 +302,15 @@ pub fn measure(
             Ok(cost) => json!({"lower":qs(&cost.lower),"upper":qs(&cost.upper)}),
             Err(reason) => json!({"excluded":reason}),
         };
-        let screen = check_voi_claim(&Q::zero(), &ceiling, &ceiling, &cap, &free);
+        let screen = p.open_executions.is_empty().then(|| {
+            matches!(
+                check_voi_claim(&Q::zero(), &ceiling, &ceiling, &cap, &free),
+                Verdict::Established { .. }
+            )
+        });
         programs.push(json!({"program":index,"arm":arm.id(),"realization":arm.realization(),"tag":basket.tag,
             "gross_commitment":qs(&cap),"pool_checks":checks,"unrecovered_cash_hurdle_strict":qs(&cap),"unrecovered_log_hurdle_nats":log,
-            "optimistic_menu_cash_exceeds_cap_and_fits_pooled_headroom":matches!(screen,Verdict::Established{..}),
+            "optimistic_menu_cash_exceeds_cap_and_fits_pooled_headroom":screen,
             "disposes_existing_inventory":program.instructions.iter().any(|l|l.reduce_only),
             "successors":basket.outcomes.iter().map(|o|&o.successor).collect::<std::collections::BTreeSet<_>>() }));
     }

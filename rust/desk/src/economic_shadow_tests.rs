@@ -284,6 +284,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
         .unwrap();
     let price = native.levels[1].price.clone();
     let leg = Leg {
+             liquidity: crate::settlement::response::Liquidity::Marketable,
         origin: native.origin.clone(),
         listing: scoped_key(native.listing.id()),
         side: Side::Buy,
@@ -460,6 +461,35 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
         eprintln!("PMUS controlled horizon mass={} charge={} peak={} lower={} relative={}",qs(mass),qs(cost),qs(debit),qs(&rates.0),qs(&rates.1));
         rates
     };
+    let inverse=|cost:&Q|crate::settlement::support::Frontier::solve(horizon(cost)).unwrap().receipt().unwrap();
+    let boundary=inverse(&Q::zero());
+    assert_eq!(boundary["possible"],true);
+    // At capacity the two grades pay 0 and 2. At the break-even gross
+    // debit D, (W-D)(W-D+2)=W², with no logs or LP in this cross-check.
+    let h=horizon(&Q::zero());
+    let opening=&h.model.states[0].pools[0].opening_cash;
+    let difference=|s:&Value| {
+        let d=number_q(s.as_str().unwrap());
+        let left=opening.sub(&d);
+        left.mul(&left.add(&Q::from_u64(2))).sub(&opening.mul(opening))
+    };
+    let band=&boundary["at_capacity"]["cost"]["break_even_debit"];
+    assert!(difference(&band[0]).is_positive()&&difference(&band[1]).is_negative());
+    let unit=&boundary["at_capacity"]["cost"]["break_even_cost_per_unit"];
+    for j in 0..2 {assert!(number_q(unit[j].as_str().unwrap()).mul(&Q::from_u64(2))==number_q(band[j].as_str().unwrap()));}
+    // At 50% execution all successful trades may land on the losing
+    // grade. Test the negative-margin branch independently as well.
+    let q=h.query();
+    let sol=proposer::growth::outer::solve(q.model,q.censored,q.open,q.hold,q.terms,q.support).unwrap();
+    let paid=q.paired_at(&sol,&half).unwrap();
+    let bad=h.economics().unwrap().limits(&paid).unwrap();
+    assert_eq!(bad["break_even_debit"][0],"0");
+    assert!(number_q(bad["break_even_debit"][1].as_str().unwrap()).sub(&number_q("0.4689")).is_negative());
+    let cut=number_q(boundary["required_mass_strictly_above"].as_str().unwrap());
+    assert!(!stress(&Q::zero(),&cut).0.is_positive());
+    assert!(stress(&Q::zero(),&cut.add(&number_q("1/1000000"))).0.is_positive());
+    assert_eq!(inverse(&Q::from_u64(2))["possible"],false);
+    eprintln!("verified native frontier {boundary}");
     let positive=stress(&Q::zero(),&number_q("99/100"));
     assert!(positive.0.is_positive()&&positive.1.is_positive());
     assert!(stress(&Q::zero(),&half).0.is_negative());

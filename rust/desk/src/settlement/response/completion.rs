@@ -107,6 +107,7 @@ mod tests {
             tag: order.to_string(),
             legs: if order {
                 vec![Leg {
+                    liquidity: crate::settlement::response::Liquidity::Marketable,
                     origin: "control".into(),
                     listing: (vec![1], vec![2]),
                     side: Side::Buy,

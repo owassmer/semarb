@@ -30,7 +30,27 @@ pub struct Fill {
     pub elapsed_ns: u64,
     pub role: TermRole,
 }
+/// Price relative to the actual contra touch, not the tag, historical
+/// maker/taker flag, or time in force. The window is an observation
+/// deadline relative to publication, NOT a cancel or a cash receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Liquidity {
+    Marketable,
+    Resting { through_ns: Option<u64> },
+}
+
+pub(crate) fn time_in_force(condition: &str) -> Result<intake::order_wire::TimeInForce, String> {
+    use intake::order_wire::TimeInForce;
+    match condition {
+        "limit_ioc" => Ok(TimeInForce::ImmediateOrCancel),
+        "limit_gtc" => Ok(TimeInForce::GoodTillCanceled),
+        _ => Err("unsupported native instruction condition".into()),
+    }
+}
+
 pub struct Leg {
+    pub liquidity: Liquidity,
     pub origin: String,
     pub listing: Key,
     pub side: Side,
@@ -69,6 +89,8 @@ pub struct Law {
 }
 pub struct Responses<'a> {
     assessment: &'a ShadowAssessment,
+    pub(crate) transfer: Option<transport::Transfer>,
+    pub(crate) horizon_ns: u64,
     actions: Vec<Basket>,
     laws: Vec<Law>,
 }
@@ -109,6 +131,7 @@ struct Order {
     limit: String,
     quantity: String,
     condition: String,
+    rest_until_ns: Option<u64>,
     #[serde(default)]
     reduce_only: bool,
 }
@@ -163,32 +186,45 @@ impl Order {
         {
             return Err("invalid response action".into());
         }
-        let book = view.book(&self.origin, &listing);
-        let (limit, book_seq) = match self.limit.as_str() {
-            "bid" | "ask" => {
-                let b = book.ok_or("no response book")?;
-                let bid = b.bids.first().ok_or("no bid")?;
-                let ask = b.asks.first().ok_or("no ask")?;
-                if !bid.qty.is_positive()
-                    || !ask.qty.is_positive()
-                    || !ask.price.sub(&bid.price).is_positive()
-                    || b.cut >= view.cut_u64()
-                {
-                    return Err("unusable response book".into());
-                }
-                (
-                    if self.limit == "bid" {
-                        &bid.price
-                    } else {
-                        &ask.price
-                    }
-                    .clone(),
-                    Some(b.cut),
-                )
-            }
-            fixed => (number(fixed)?, None),
+        let b = view
+            .book(&self.origin, &listing)
+            .ok_or("no response book")?;
+        let bid = b.bids.first().ok_or("no bid")?;
+        let ask = b.asks.first().ok_or("no ask")?;
+        if !bid.qty.is_positive()
+            || !ask.qty.is_positive()
+            || !ask.price.sub(&bid.price).is_positive()
+            || b.cut >= view.cut_u64()
+        {
+            return Err("unusable response book".into());
+        }
+        let limit = match self.limit.as_str() {
+            "bid" => bid.price.clone(),
+            "ask" => ask.price.clone(),
+            fixed => number(fixed)?,
         };
+        let tif = time_in_force(&self.condition)?;
+        let crosses = if self.buy {
+            !limit.sub(&ask.price).is_negative()
+        } else {
+            !bid.price.sub(&limit).is_negative()
+        };
+        let liquidity = if crosses {
+            if self.rest_until_ns.is_some() {
+                return Err("marketable order requested a resting observation".into());
+            }
+            Liquidity::Marketable
+        } else {
+            if tif != intake::order_wire::TimeInForce::GoodTillCanceled {
+                return Err("nonmarketable immediate order cannot rest".into());
+            }
+            Liquidity::Resting {
+                through_ns: self.rest_until_ns,
+            }
+        };
+        let book_seq = Some(b.cut);
         Ok(Leg {
+            liquidity,
             origin: self.origin.clone(),
             listing: scoped_key(listing.id()),
             side: if self.buy { Side::Buy } else { Side::Sell },
@@ -241,9 +277,41 @@ fn sequence(leg: &Leg, fills: &[Execution], end: u64) -> Result<Vec<Fill>, Strin
         .collect()
 }
 
+impl Offer {
+    /// Both issuance and replayed observation bind the identical order.
+    fn bind(
+        &self,
+        view: &View,
+        domain: &NativeDomain,
+        transfer: Option<&transport::Transfer>,
+        horizon: u64,
+    ) -> Result<Vec<Leg>, String> {
+        self.legs
+            .iter()
+            .map(|order| {
+                let leg = order.at(view, domain)?;
+                if let Liquidity::Resting { through_ns } = leg.liquidity {
+                    if let Some(t) = transfer {
+                        let end = through_ns.ok_or("resting transport requires rest_until_ns")?;
+                        if end <= t.arrival_ns || end >= horizon {
+                            return Err(
+                                "resting observation must follow arrival and precede cash horizon"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                Ok(leg)
+            })
+            .collect()
+    }
+}
+
 impl Design {
     fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Vec<Kernel>, String> {
-        if let Some(t)=&self.transport {t.check(self.horizon_ns)?;}
+        if let Some(t) = &self.transport {
+            t.check(self.horizon_ns)?;
+        }
         let mut tags = BTreeSet::new();
         if self.estimator_sha256 == [0; 32]
             || self.horizon_ns == 0
@@ -261,11 +329,7 @@ impl Design {
                 if offer.tag.is_empty() || !tags.insert(&offer.tag) {
                     return Err("ambiguous action tag".into());
                 }
-                let legs = offer
-                    .legs
-                    .iter()
-                    .map(|l| l.at(view, domain))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let legs = offer.bind(view, domain, self.transport.as_ref(), self.horizon_ns)?;
                 let mut totals = vec![Q::zero(); domain.rows.len()];
                 let mut weights = Vec::new();
                 let mut outcomes = Vec::new();
@@ -396,6 +460,8 @@ pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>,
     }
     Ok(Some(Responses {
         assessment,
+        transfer: design.transport,
+        horizon_ns: design.horizon_ns,
         actions: kernels.into_iter().map(|k| k.action).collect(),
         laws,
     }))

@@ -3,7 +3,8 @@
 //! for the historical conditional average only. Transport to this decision,
 //! selection, latency tails, priority, interference, and keeper delays are
 //! separate model assumptions approved by digest BEFORE the current issue.
-use super::{persistence::Exposure, Program};
+use super::{persistence::Exposure, Leg, Liquidity, Program, Responses};
+use crate::settlement::arm::Instruction;
 use crate::{execution::ReleaseTrial, settlement::success, Desk};
 use exact::num::{Cmp, Q};
 use intake::forecast::{number, Manifest};
@@ -43,7 +44,7 @@ impl Transfer {
         }
         self.discount().map(|_| ())
     }
-    fn discount(&self) -> Result<Q, String> {
+    pub(crate) fn discount(&self) -> Result<Q, String> {
         [
             &self.drift,
             &self.late_or_rejected,
@@ -70,6 +71,18 @@ struct Cohort {
     trials: Vec<ReleaseTrial>,
     pending: Option<Active>,
 }
+struct Arm {
+    id: [u8; 32],
+    observation_ns: u64,
+    // The binder must reproduce both the price and the public event on
+    // the exact archived issue. Failed starts stay in the denominator.
+    binding: Result<Vec<(Instruction, Liquidity)>, String>,
+}
+fn instructions(legs: &[Leg]) -> Vec<(Instruction, Liquidity)> {
+    legs.iter()
+        .map(|l| (Instruction::from(l), l.liquidity))
+        .collect()
+}
 struct Commitment {
     start: u64,
     wall: u64,
@@ -80,7 +93,7 @@ struct Commitment {
     protocol: [u8; 32],
     plan: [u8; 32],
     estimator: [u8; 32],
-    arms: BTreeMap<String, ([u8; 32], bool)>,
+    arms: BTreeMap<String, Arm>,
 }
 #[derive(Default)]
 pub(crate) struct Panel {
@@ -95,7 +108,6 @@ pub(crate) struct Transport {
     pub horizon: u64,
     pub deadline: u64,
     pub wall_end: u64,
-    pub opportunity: Q,
     pub receipt: Value,
     pub alpha: Q,
     pub treatment: [u8; 32],
@@ -119,13 +131,13 @@ impl Panel {
         run: Option<u64>,
         now: u64,
         wall: u64,
-        forecast: Option<([u8; 32], u64)>,
+        out: &intake::FoldOutcome,
     ) -> Result<(), String> {
         let cut = desk.view().cut_u64();
         for id in std::mem::take(&mut self.active) {
             let cohort = self.history.get_mut(&id).ok_or("missing exposure cohort")?;
             let trial = cohort.pending.as_mut().ok_or("missing open exposure")?;
-            if let Some(success) = trial.exposure.observe(desk.view(), now)? {
+            if let Some(success) = trial.exposure.receipt(desk.view(), now, out)? {
                 let r = &mut cohort.trials[trial.row];
                 r.success = success;
                 r.observed_at = cut;
@@ -134,7 +146,7 @@ impl Panel {
                 self.active.insert(id);
             }
         }
-        let Some(reference) = forecast else {
+        let Some(reference) = out.forecast_receipt else {
             return Ok(());
         };
         if !self.seen.insert(reference.0) {
@@ -193,62 +205,114 @@ impl Panel {
             arms: BTreeMap::new(),
         };
         for b in design.baskets.into_iter().filter(|b| !b.legs.is_empty()) {
-            let id = sha256_bytes(
-                &serde_json::to_vec(&("displayed depth through arrival", family.protocol, &b.tag))
-                    .map_err(|e| e.to_string())?,
-            );
-            let cohort = self.history.entry(id).or_default();
-            if cohort.pending.is_some() {
-                c.arms.insert(b.tag, (id, false));
-                continue;
-            }
-            let mut row = ReleaseTrial {
-                decision_seq: seq,
-                arm: id,
-                treatment: c.plan,
-                horizon_ns: c.transfer.arrival_ns,
-                observed_at: cut,
-                success: false,
-            };
-            let mut covered = false;
-            // If the quoted price changed before publication, this trial
-            // failed. Do not reprice it and do not delete its denominator.
-            if let Ok(legs) = b
+            let observation_ns = b
                 .legs
                 .iter()
-                .map(|l| l.at(desk.view(), &m.domain))
-                .collect::<Result<Vec<_>, _>>()
-            {
-                if legs.iter().all(|l| {
-                    l.book_seq
-                        .is_some_and(|s| s < m.cut && m.evidence_seqs.binary_search(&s).is_ok())
-                }) && wall < obs.before_ns
-                {
-                    let exposure = Exposure::start(desk.view(), &legs, now, until)?.with_clock(
-                        wall,
-                        c.run,
-                        Exposure::clock_error(desk.view(), c.run),
-                        c.transfer.issuer_clock_error_ns,
-                        c.transfer.max_age_ns,
-                    );
-                    covered = exposure.start_covered();
-                    if covered {
+                .filter_map(|l| l.rest_until_ns)
+                .fold(c.transfer.arrival_ns, u64::max);
+            let id = sha256_bytes(
+                &serde_json::to_vec(&(
+                    "order opportunity v2",
+                    family.protocol,
+                    &b.tag,
+                    observation_ns,
+                ))
+                .map_err(|e| e.to_string())?,
+            );
+            let cohort = self.history.entry(id).or_default();
+            let binding = if cohort.pending.is_some() {
+                Err("overlapping opportunity window".into())
+            } else {
+                let mut row = ReleaseTrial {
+                    decision_seq: seq,
+                    arm: id,
+                    treatment: c.plan,
+                    horizon_ns: observation_ns,
+                    observed_at: cut,
+                    success: false,
+                };
+                let start = b
+                    .bind(desk.view(), &m.domain, Some(&c.transfer), c.horizon)
+                    .and_then(|legs| {
+                        if !legs.iter().all(|l| {
+                            l.book_seq.is_some_and(|s| {
+                                s < m.cut && m.evidence_seqs.binary_search(&s).is_ok()
+                            })
+                        }) || wall >= obs.before_ns
+                        {
+                            return Err("book changed before publication or issue expired".into());
+                        }
+                        let exposure = Exposure::start(desk.view(), &legs, now, until)?.with_clock(
+                            wall,
+                            c.run,
+                            Exposure::clock_error(desk.view(), c.run),
+                            c.transfer.issuer_clock_error_ns,
+                            c.transfer.max_age_ns,
+                        );
+                        if !exposure.start_covered() {
+                            return Err(
+                                "no fresh sequenced opportunity at the issued limits".into()
+                            );
+                        }
                         row.observed_at = u64::MAX;
                         cohort.pending = Some(Active {
                             exposure,
                             row: cohort.trials.len(),
                         });
                         self.active.insert(id);
-                    }
-                }
+                        Ok(instructions(&legs))
+                    });
+                cohort.trials.push(row);
+                start
+            };
+            if c.arms
+                .insert(
+                    b.tag,
+                    Arm {
+                        id,
+                        observation_ns,
+                        binding,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate observation tag".into());
             }
-            cohort.trials.push(row);
-            c.arms.insert(b.tag, (id, covered));
         }
         self.issues.insert(seq, c);
         Ok(())
     }
     pub fn evidence(
+        &self,
+        r: &Responses<'_>,
+        index: usize,
+        run: u64,
+        pins: &[[u8; 32]],
+    ) -> Result<Transport, String> {
+        let issue = r.assessment().issue();
+        let action = r.actions().get(index).ok_or("missing issued action")?;
+        let c = self
+            .issues
+            .get(&issue.seq)
+            .ok_or("no precommitted public execution evidence")?;
+        if c.plan
+            != issue
+                .manifest
+                .observation
+                .as_ref()
+                .ok_or("no observation")?
+                .plan_sha256
+            || c.horizon != r.horizon_ns
+        {
+            return Err("foreign execution plan or clock".into());
+        }
+        let arm = c.arms.get(&action.tag).ok_or("unbound tag")?;
+        if arm.binding.as_ref().map_err(Clone::clone)? != &instructions(&action.legs) {
+            return Err("order or evidence rule differs from issuance".into());
+        }
+        self.estimate(issue.seq, &action.tag, issue.manifest.cut, run, pins)
+    }
+    fn estimate(
         &self,
         seq: u64,
         tag: &str,
@@ -263,10 +327,17 @@ impl Panel {
         if c.run != run {
             return Err("treatment interrupted by restart".into());
         }
-        let (id, covered) = c.arms.get(tag).ok_or("missing public arm")?;
-        if !covered {
-            return Err("uncovered or overlapping arrival trial".into());
-        }
+        let Arm {
+            id,
+            binding,
+            observation_ns,
+        } = c.arms.get(tag).ok_or("missing public arm")?;
+        let rules = binding
+            .as_ref()
+            .map_err(Clone::clone)?
+            .iter()
+            .map(|(_, rule)| rule)
+            .collect::<Vec<_>>();
         let population = &self
             .history
             .get(id)
@@ -279,7 +350,7 @@ impl Panel {
         }
         let pinned = pins.binary_search(&c.plan).is_ok();
         let alpha = c.alpha.clone();
-        let average = success::lower(rows, *id, c.plan, c.transfer.arrival_ns, &alpha)?;
+        let average = success::lower(rows, *id, c.plan, *observation_ns, &alpha)?;
         let mass = average.sub(&c.transfer.discount()?).max(&Q::zero());
         let deadline = c
             .start
@@ -289,13 +360,12 @@ impl Panel {
             .wall
             .checked_add(c.transfer.write_ns)
             .ok_or("write wall overflow")?;
-        let receipt = json!({"basis":"conditional on public depth, stable selection and explicit transport; not a certified fill","pinned":pinned,"plan":c.plan,"protocol":c.protocol,"estimator":c.estimator,"violations":c.transfer,"alpha":ratio(&alpha),"trials":rows.len(),"covered":rows.iter().filter(|r|r.success).count(),"historical_average_lower":ratio(&average),"completion_lower":ratio(&mass),"start_ns":c.start,"horizon_ns":c.horizon});
+        let receipt = json!({"basis":"conditional on the ordered public execution event and explicit transfer; not a certified fill","liquidity":rules,"observation_ns":observation_ns,"pinned":pinned,"plan":c.plan,"protocol":c.protocol,"estimator":c.estimator,"violations":c.transfer,"alpha":ratio(&alpha),"trials":rows.len(),"covered":rows.iter().filter(|r|r.success).count(),"historical_average_lower":ratio(&average),"completion_lower":ratio(&mass),"start_ns":c.start,"horizon_ns":c.horizon});
         Ok(Transport {
             mass,
             horizon: c.horizon,
             deadline,
             wall_end,
-            opportunity: number(&c.transfer.opportunity_cost)?,
             receipt,
             alpha,
             treatment: *id,
@@ -338,7 +408,14 @@ mod tests {
                 protocol: [2; 32],
                 plan,
                 estimator: [1; 32],
-                arms: BTreeMap::from([(tag.into(), (id, true))]),
+                arms: BTreeMap::from([(
+                    tag.into(),
+                    Arm {
+                        id,
+                        observation_ns: 4,
+                        binding: Ok(Vec::new()),
+                    },
+                )]),
             },
         );
         p.history.entry(id).or_default().trials = (0..100)
@@ -351,16 +428,16 @@ mod tests {
                 observed_at: i * 3 + 3,
             })
             .collect();
-        let a = p.evidence(302, tag, 300, 13, &[plan]).unwrap();
+        let a = p.estimate(302, tag, 300, 13, &[plan]).unwrap();
         assert!(a.mass.sub(&number("0.8").unwrap()).is_positive());
         assert!(a.mass.compare(&number("0.95").unwrap()) == Cmp::Less);
         assert_eq!(a.deadline, 502);
         assert_eq!(a.wall_end, 602);
-        assert!(p.evidence(302, tag, 299, 13, &[plan]).is_err());
-        assert!(p.evidence(302, tag, 300, 14, &[plan]).is_err());
+        assert!(p.estimate(302, tag, 299, 13, &[plan]).is_err());
+        assert!(p.estimate(302, tag, 300, 14, &[plan]).is_err());
         p.issues.get_mut(&302).unwrap().transfer.displacement = "1".into();
         assert!(p
-            .evidence(302, tag, 300, 13, &[plan])
+            .estimate(302, tag, 300, 13, &[plan])
             .unwrap()
             .mass
             .is_zero());

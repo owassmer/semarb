@@ -280,6 +280,238 @@ fn public_releases_at_original_receipts() {
     }
 }
 
+#[test]
+fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() {
+    use desk::shadow::ShadowReplay;
+    use serde_json::{json, Value};
+    let rows: Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/revision/reports.json"
+    ))
+    .unwrap();
+    let contracts: Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/revision/contracts.json"
+    ))
+    .unwrap();
+    let ticker = |m: &Value| {
+        (
+            b"kalshi market".to_vec(),
+            m["ticker"].as_str().unwrap().as_bytes().to_vec(),
+        )
+    };
+    let markets = contracts["markets"].as_array().unwrap();
+    let mut withheld = markets.clone();
+    for m in &mut withheld {
+        m.as_object_mut().unwrap().retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "ticker"
+                    | "event_ticker"
+                    | "market_type"
+                    | "rules_primary"
+                    | "rules_secondary"
+                    | "notional_value_dollars"
+                    | "floor_strike"
+                    | "cap_strike"
+                    | "strike_type"
+                    | "settlement_bounds_type"
+                    | "latest_expiration_time"
+            )
+        });
+    }
+    let root = std::env::temp_dir().join(format!(
+        "public-review-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open_live(&root, TapeConfig::unbounded()).unwrap();
+    let put = |origin: &str, channel: &str, payload: &[u8]| {
+        writer
+            .append(Record::Frame {
+                origin: origin.into(),
+                channel: channel.into(),
+                direction: Direction::In,
+                stream_id: 1,
+                kind: 200,
+                account: String::new(),
+                payload: payload.to_vec(),
+            })
+            .unwrap();
+    };
+    let table = include_bytes!("../../reading/tests/fixtures/2026-12-04.json");
+    put(
+        "issuer_document",
+        "https://weather.com/kalshi/api/climate/primary?date=2026-12-04",
+        table,
+    );
+    let url = "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf";
+    put(
+        "issuer_document",
+        url,
+        include_bytes!("../../reading/tests/fixtures/temperature.pdf"),
+    );
+    put("kalshi","rest/series",&serde_json::to_vec(&json!({"series":[{"ticker":contracts["event"]["series_ticker"],"contract_terms_url":url}]})).unwrap());
+    put(
+        "kalshi",
+        "rest/events",
+        &serde_json::to_vec(&json!({"events":[contracts["event"]]})).unwrap(),
+    );
+    put(
+        "kalshi",
+        "rest/markets",
+        &serde_json::to_vec(&json!({"markets":withheld})).unwrap(),
+    );
+    let mut hot = ShadowReplay::live(&root, None, None).unwrap();
+    assert_eq!(hot.next_sequence(), 5);
+    let mut messages = vec![];
+    let mut elapsed = vec![];
+    for i in [0, 1, 2, 3, 3, 4, 5, 6] {
+        let item = &rows[i];
+        let raw = item["text"].as_str().unwrap().as_bytes();
+        assert_eq!(
+            tape::blob::digest_hex(&tape::blob::sha256_bytes(raw)),
+            item["digest"]
+        );
+        put("issuer_document", item["url"].as_str().unwrap(), raw);
+        let start = std::time::Instant::now();
+        hot.receive_live().unwrap();
+        elapsed.push(start.elapsed().as_nanos());
+        hot.valuation()
+            .unwrap()
+            .write_corrections(&mut messages, false)
+            .unwrap();
+    }
+    let alerts: Vec<Value> = std::str::from_utf8(&messages)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(alerts.len(), 2, "{}", String::from_utf8_lossy(&messages));
+    for (i, record) in alerts.iter().enumerate() {
+        assert_eq!(record["exclusive_cut"], 8 + i);
+        assert_eq!(record["claims"].as_array().unwrap().len(), 2);
+    }
+    println!("live receive + projection ns {elapsed:?}");
+    writer.published_cut().unwrap();
+    let open = || {
+        ShadowReplay::open(&root, None, None)
+            .unwrap()
+            .with_valuation()
+            .unwrap()
+    };
+    let mut reader = open();
+    reader.advance_to(7).unwrap();
+    let states: Vec<_> = markets
+        .iter()
+        .map(|m| reader.valuation().unwrap().get(&ticker(m)).unwrap().clone())
+        .collect();
+    assert!(states
+        .iter()
+        .all(|s| s.challenges.is_empty() && s.effects.len() == 1));
+    reader.advance_to(8).unwrap();
+    let cursor = reader.valuation().unwrap();
+    assert_eq!(
+        cursor.revisions().len(),
+        6,
+        "{:?}",
+        cursor.publications().faults().collect::<Vec<_>>()
+    );
+    for m in markets {
+        let state = cursor.get(&ticker(m)).unwrap();
+        assert_eq!(state.challenges.len(), 1);
+        let c = &state.challenges[0];
+        assert!(c.basis.notice_at.is_none());
+        assert_eq!(c.basis.available_at, 8);
+    }
+    reader.advance_to(9).unwrap();
+    let cursor = reader.valuation().unwrap();
+    let mut flips = vec![];
+    for (m, before) in markets.iter().zip(&states) {
+        let k = ticker(m);
+        let state = cursor.get(&k).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&state.graph, &before.graph));
+        assert_eq!(state.challenges.len(), 1);
+        let c = &state.challenges[0];
+        assert!(
+            c.basis.notice_at == Some(9),
+            "{:?}",
+            cursor.publications().faults().collect::<Vec<_>>()
+        );
+        assert_eq!(c.basis.available_at, 8);
+        assert!(
+            c.basis.original == quantity("88").unwrap()
+                && c.basis.replacement == quantity("86").unwrap()
+        );
+        assert!(before.effects == c.original && before.challenges.is_empty());
+        if c.material() {
+            flips.push(m["ticker"].clone());
+            assert_eq!(state.effects.len(), 2);
+        }
+        assert_eq!(!c.revised[0].is_empty(), m["result"] == "yes");
+        assert!(state.receipts.contains(&8));
+    }
+    assert_eq!(flips.len(), 2);
+    println!("correction: {flips:?}");
+    reader.advance_to(10).unwrap();
+    assert!(reader.valuation().unwrap().revisions().is_empty());
+    reader.advance_to(13).unwrap();
+    assert!(reader.valuation().unwrap().revisions().is_empty());
+    let mut second = open();
+    second.advance_to(13).unwrap();
+    for m in markets {
+        assert!(
+            reader.valuation().unwrap().get(&ticker(m))
+                == second.valuation().unwrap().get(&ticker(m))
+        );
+        assert!(
+            hot.valuation().unwrap().get(&ticker(m)) == second.valuation().unwrap().get(&ticker(m))
+        );
+    }
+    assert_eq!(
+        hot.evaluate().unwrap().decision().to_json(),
+        second.evaluate().unwrap().decision().to_json()
+    );
+    writer.close("done").unwrap();
+    while hot.receive_live().is_ok() {}
+    assert!(hot.valuation().is_err());
+    drop(hot);
+    drop(writer);
+    drop(reader);
+    drop(second);
+    std::fs::remove_dir_all(&root).unwrap();
+    for env in ["SEM_ARB_BULLETINS", "SEM_ARB_ARCHIVE_BULLETINS"] {
+        if let Some(path) = std::env::var_os(env) {
+            let mut r = ShadowReplay::open(std::path::Path::new(&path), None, None)
+                .unwrap()
+                .with_valuation()
+                .unwrap();
+            while r.step().unwrap().is_some() {}
+            let idx = r.valuation().unwrap().publications();
+            let key = states[0].basis.series.as_ref().unwrap();
+            let obs = idx.reports(key).collect::<Vec<_>>();
+            let faults = idx
+                .faults()
+                .map(|(k, _, e)| (String::from_utf8_lossy(&k.1), e))
+                .collect::<Vec<_>>();
+            println!(
+                "{env} {} cuts, {} publications, {} fields, {} relevant, faults {faults:?}",
+                r.next_sequence(),
+                idx.receipts(),
+                idx.series().count(),
+                obs.len()
+            );
+            assert!(faults.is_empty());
+            assert!(obs.iter().any(|e|matches!(&e.role,governing::revision::Role::Correction{before}if *before==quantity("88").unwrap()) && e.literal=="86"));
+            for x in ["88", "86"] {
+                assert!(
+                    obs.iter()
+                        .any(|e| matches!(&e.role, governing::revision::Role::Table)
+                            && e.literal == x)
+                );
+            }
+        }
+    }
+}
+
 /// Cross-check each actual payload and product identifier independently
 /// from the native decoder. The @graph is an index, never a publication.
 fn verify_release_tape(path: &std::path::Path) {

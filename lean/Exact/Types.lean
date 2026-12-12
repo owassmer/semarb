@@ -2058,8 +2058,42 @@ inductive schema.BookExtent where
 | Full : schema.BookExtent
 | Top : schema.BookExtent
 
+/-- [exact::sparse::incremental::Delta]
+    Source: 'exact/src/sparse/incremental.rs', lines 21:0-28:1
+    Visibility: public -/
+structure sparse.incremental.Delta where
+  «from» : Std.U64
+  «to» : Std.U64
+  bounds : Slice (Std.Usize × num.Q)
+  costs : Slice (Std.Usize × num.Q)
+  primal : Slice (Std.Usize × num.Q)
+  dual : Slice (Std.Usize × num.Q)
+
+/-- [exact::sparse::incremental::Axis]
+    Source: 'exact/src/sparse/incremental.rs', lines 30:0-38:1 -/
+structure sparse.incremental.Axis where
+  point : alloc.vec.Vec num.Q
+  price : alloc.vec.Vec num.Q
+  margin : alloc.vec.Vec num.Q
+  edges : alloc.vec.Vec (alloc.vec.Vec (Std.Usize × num.Q))
+  slots : alloc.vec.Vec Std.Usize
+
+/-- [exact::sparse::incremental::Change]
+    Source: 'exact/src/sparse/incremental.rs', lines 40:0-45:1 -/
+structure sparse.incremental.Change where
+  index : Std.Usize
+  point : num.Q
+  price : num.Q
+  margin : num.Q
+
+/-- [exact::sparse::incremental::Patch]
+    Source: 'exact/src/sparse/incremental.rs', lines 47:0-50:1 -/
+structure sparse.incremental.Patch where
+  changes : alloc.vec.Vec sparse.incremental.Change
+  objective : num.Q
+
 /-- [exact::sparse::SparseCoefficient]
-    Source: 'exact/src/sparse.rs', lines 22:0-26:1
+    Source: 'exact/src/sparse.rs', lines 24:0-28:1
     Visibility: public -/
 structure sparse.SparseCoefficient where
   row : Std.Usize
@@ -2067,15 +2101,33 @@ structure sparse.SparseCoefficient where
   value : num.Q
 
 /-- [exact::sparse::SparseMatrix]
-    Source: 'exact/src/sparse.rs', lines 29:0-33:1
+    Source: 'exact/src/sparse.rs', lines 31:0-35:1
     Visibility: public -/
 structure sparse.SparseMatrix where
   rows : Std.Usize
   columns : Std.Usize
   coefficients : alloc.vec.Vec sparse.SparseCoefficient
 
+/-- [exact::sparse::incremental::Certified]
+    Source: 'exact/src/sparse/incremental.rs', lines 54:0-60:1
+    Visibility: public -/
+structure sparse.incremental.Certified where
+  matrix : sparse.SparseMatrix
+  rows : sparse.incremental.Axis
+  columns : sparse.incremental.Axis
+  revision : Std.U64
+  objective : num.Q
+
+/-- [exact::sparse::CheckedSparseLp]
+    Source: 'exact/src/sparse.rs', lines 52:0-56:1
+    Visibility: public -/
+structure sparse.CheckedSparseLp where
+  primal_objective : num.Q
+  dual_objective : num.Q
+  gap : num.Q
+
 /-- [exact::sparse::SparseGrowthProblem]
-    Source: 'exact/src/sparse.rs', lines 37:0-47:1
+    Source: 'exact/src/sparse.rs', lines 39:0-49:1
     Visibility: public -/
 structure sparse.SparseGrowthProblem where
   portfolio_a : sparse.SparseMatrix
@@ -2087,14 +2139,6 @@ structure sparse.SparseGrowthProblem where
   cash_flow : alloc.vec.Vec (alloc.vec.Vec num.Q)
   unit_cost : alloc.vec.Vec (alloc.vec.Vec num.Q)
   continuation : alloc.vec.Vec num.Q
-
-/-- [exact::sparse::CheckedSparseLp]
-    Source: 'exact/src/sparse.rs', lines 50:0-54:1
-    Visibility: public -/
-structure sparse.CheckedSparseLp where
-  primal_objective : num.Q
-  dual_objective : num.Q
-  gap : num.Q
 
 /-- [exact::unit::Sized]
     Source: 'exact/src/unit.rs', lines 143:0-146:1 -/

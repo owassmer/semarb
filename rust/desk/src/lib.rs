@@ -1,8 +1,5 @@
-//! The desk: key-less tape follower, optional learned state stepper, rulebook reader, and decision
-//! engine.
-//!
-//! Security boundary: `desk` never links `wire` or `capture` and holds no venue keys or sockets.
-//! Live following and historical replay both execute `Desk::step_one`, running the identical
+//! Key-less desk consuming the sequencer's local stream or replaying a recorded prefix.
+//! It never links wire or capture or holds a venue connection. Both sources use the identical
 //! `intake::Fold` (+ optional `latent::Latent::step`) transition record by record. Inspection
 //! commands (`count`, `streams`, `books`, `reconcile`, `rulebooks`) open in view-only mode via
 //! [`Desk::open_view_only`] so zero neural steps are wasted when no latent read is requested.
@@ -12,6 +9,7 @@ pub mod economic;
 pub mod execution;
 pub mod persistence;
 mod publication;
+mod receipts;
 pub mod settlement;
 pub mod shadow;
 
@@ -34,6 +32,7 @@ use view::{Stamp, View};
 #[derive(Debug)]
 pub enum DeskError {
     Tape(io::Error),
+    Evidence(String),
     Latent(LatentError),
 }
 
@@ -41,6 +40,7 @@ impl fmt::Display for DeskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DeskError::Tape(err) => write!(f, "tape read error: {err}"),
+            DeskError::Evidence(reason) => f.write_str(reason),
             DeskError::Latent(err) => write!(f, "latent step error: {err}"),
         }
     }
@@ -103,7 +103,7 @@ impl DeskCounts {
 
 /// The desk following a tape through `intake::Fold` and optional `latent::Latent`.
 pub struct Desk {
-    reader: TapeReader,
+    reader: receipts::Reader,
     fold: Fold,
     latent: Option<(Latent, LatentState)>,
     counts: DeskCounts,
@@ -111,65 +111,45 @@ pub struct Desk {
 }
 
 impl Desk {
-    /// Open a desk with both exact `View` folding and `Latent` stepping enabled.
+    fn from_reader(reader: receipts::Reader, latent: Option<Latent>) -> Self {
+        Self {
+            fold: Fold::with_blob_store(reader.blob_store()),
+            reader,
+            latent: latent.map(|model| (model, LatentState::new())),
+            counts: DeskCounts::default(),
+            stopped_reason: None,
+        }
+    }
+
     pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let fold = Fold::with_blob_store(reader.blob_store());
-        Ok(Self {
-            reader,
-            fold,
-            latent: Some((latent, LatentState::new())),
-            counts: DeskCounts::default(),
-            stopped_reason: None,
-        })
+        Ok(Self::from_reader(
+            receipts::Reader::Tape(reader),
+            Some(latent),
+        ))
     }
 
-    /// Open a pure exact `View` desk without instantiating or stepping `Latent` weights.
     pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
-        let fold = Fold::with_blob_store(reader.blob_store());
-        Ok(Self {
-            reader,
-            fold,
-            latent: None,
-            counts: DeskCounts::default(),
-            stopped_reason: None,
-        })
+        Ok(Self::from_reader(receipts::Reader::Tape(reader), None))
     }
 
-    /// Reconstruct the full timeline using SHA-256-verified archived rolling segments.
     pub fn open_view_only_with_archive(
         tape_dir: &Path,
         archive_dir: &Path,
     ) -> Result<Self, DeskError> {
         let reader =
             TapeReader::open_with_archive(tape_dir, archive_dir).map_err(DeskError::Tape)?;
-        let fold = Fold::with_blob_store(reader.blob_store());
-        Ok(Self {
-            reader,
-            fold,
-            latent: None,
-            counts: DeskCounts::default(),
-            stopped_reason: None,
-        })
+        Ok(Self::from_reader(receipts::Reader::Tape(reader), None))
     }
 
-    /// Open a pure exact `View` desk reading 100% of permanent `ledger_*` records to live EOF
-    /// while capping rolling `seg_*` frames at `max_rolling` (for fast promotion readiness checks).
     pub fn open_view_only_with_rolling_limit(
         tape_dir: &Path,
         max_rolling: u64,
     ) -> Result<Self, DeskError> {
         let reader =
             TapeReader::open_with_rolling_limit(tape_dir, max_rolling).map_err(DeskError::Tape)?;
-        let fold = Fold::with_blob_store(reader.blob_store());
-        Ok(Self {
-            reader,
-            fold,
-            latent: None,
-            counts: DeskCounts::default(),
-            stopped_reason: None,
-        })
+        Ok(Self::from_reader(receipts::Reader::Tape(reader), None))
     }
 
     /// Override the content-addressed blob directory checked during folding and lazy document loads.
@@ -217,19 +197,32 @@ impl Desk {
 
     /// Apply exactly the sequencer's next receipt. Never go back to a disk
     /// follower at a different cursor after switching to the live lane.
-    pub fn step_live(&mut self, env:&tape::record::Envelope)->Result<intake::FoldOutcome,DeskError>{
+    pub fn step_live(
+        &mut self,
+        env: &tape::record::Envelope,
+    ) -> Result<intake::FoldOutcome, DeskError> {
         self.step_live_observed(env, |_| Ok(()))
     }
 
-    pub fn step_live_observed(&mut self, env:&tape::record::Envelope, observe:impl FnOnce(&tape::record::Envelope)->Result<(),DeskError>)->Result<intake::FoldOutcome,DeskError>{
-        if env.seq.0 != self.fold.view().cut_u64() || env.seq.0!=self.counts.records {
-            return Err(DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData,"discontinuous live receipt")));
+    pub fn step_live_observed(
+        &mut self,
+        env: &tape::record::Envelope,
+        observe: impl FnOnce(&tape::record::Envelope) -> Result<(), DeskError>,
+    ) -> Result<intake::FoldOutcome, DeskError> {
+        if env.seq.0 != self.fold.view().cut_u64() || env.seq.0 != self.counts.records {
+            return Err(DeskError::Tape(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "discontinuous live receipt",
+            )));
         }
         observe(env)?;
         self.apply_envelope(env)
     }
 
-    fn apply_envelope(&mut self,env:&tape::record::Envelope)->Result<intake::FoldOutcome,DeskError>{
+    fn apply_envelope(
+        &mut self,
+        env: &tape::record::Envelope,
+    ) -> Result<intake::FoldOutcome, DeskError> {
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
             monotonic_ns: env.stamp.monotonic_ns,
@@ -469,11 +462,7 @@ impl Desk {
             if let Some(ref err) = out.decode_error {
                 self.counts.decode_errors += 1;
                 let key = (err.origin.clone(), err.channel.clone(), err.detail.clone());
-                *self
-                    .counts
-                    .decode_error_counts
-                    .entry(key)
-                    .or_insert(0) += 1;
+                *self.counts.decode_error_counts.entry(key).or_insert(0) += 1;
             }
         }
         Ok((total, skipped_public))
@@ -672,7 +661,10 @@ pub fn export_public_tape(
                     0
                 };
                 if let Some((_, first_ledger)) = ledgers.first() {
-                    if closed_ledgers[l_start..].iter().all(|(_, p)| p != first_ledger) {
+                    if closed_ledgers[l_start..]
+                        .iter()
+                        .all(|(_, p)| p != first_ledger)
+                    {
                         seed_terms_path = Some(first_ledger.clone());
                     }
                 }
@@ -733,7 +725,9 @@ pub fn export_public_tape(
             }
         }
 
-        fn next_public(&mut self) -> Result<Option<(tape::record::Envelope, StorageClass)>, String> {
+        fn next_public(
+            &mut self,
+        ) -> Result<Option<(tape::record::Envelope, StorageClass)>, String> {
             loop {
                 if self.current.is_none() {
                     let Some(path) = self.paths.next() else {
@@ -1061,10 +1055,7 @@ mod keeper_projection_tests {
             "keeper-only projection must NOT retain hydrated governing PDFs in RAM"
         );
         assert_eq!(full.view().listings().len(), 1);
-        assert_eq!(
-            keeper.view().accounts().len(),
-            full.view().accounts().len()
-        );
+        assert_eq!(keeper.view().accounts().len(), full.view().accounts().len());
         for (k, full_l) in full.view().accounts() {
             let keep_l = keeper.view().accounts().get(k).expect("matching account");
             assert!(keep_l.attested_total_cash == full_l.attested_total_cash);
@@ -1078,40 +1069,72 @@ mod keeper_projection_tests {
     #[test]
     fn keeper_projection_reconstructs_settlements_even_when_the_discharge_arrives_first() {
         let root = "20261205T073848Z";
-        let manifest: Value = serde_json::from_slice(&evidence::read(&format!("{root}/manifest.json"))).unwrap();
-        let pages: Vec<_> = manifest["entries"].as_array().unwrap().iter()
+        let manifest: Value =
+            serde_json::from_slice(&evidence::read(&format!("{root}/manifest.json"))).unwrap();
+        let pages: Vec<_> = manifest["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
             .filter(|r| r["path"] == "/v1/portfolio/activities")
             .map(|r| evidence::read(&format!("{root}/{}", r["file"].as_str().unwrap())))
             .collect();
         assert_eq!(pages.len(), 71);
         for reverse in [false, true] {
-            let dir = std::env::temp_dir().join(format!("pm-discharge-{}-{}", std::process::id(), tape::clock::now().monotonic_ns));
+            let dir = std::env::temp_dir().join(format!(
+                "pm-discharge-{}-{}",
+                std::process::id(),
+                tape::clock::now().monotonic_ns
+            ));
             let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
             for i in 0..pages.len() {
                 let index = if reverse { pages.len() - 1 - i } else { i };
-                writer.append(Record::Frame {
-                    stream_id: 1, origin: "polymarket-us".into(), channel: "rest/activities".into(),
-                    account: "pmus-retail".into(), direction: Direction::In, kind: 200,
-                    payload: pages[index].clone(),
-                }).unwrap();
+                writer
+                    .append(Record::Frame {
+                        stream_id: 1,
+                        origin: "polymarket-us".into(),
+                        channel: "rest/activities".into(),
+                        account: "pmus-retail".into(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: pages[index].clone(),
+                    })
+                    .unwrap();
             }
             writer.close("end").unwrap();
             let mut full = Desk::open_view_only(&dir).unwrap();
             let mut compact = Desk::open_view_only_with_rolling_limit(&dir, 0).unwrap();
             full.catch_up().unwrap();
             compact.catch_up_keeper_only().unwrap();
-            assert_eq!((full.counts().decode_errors, compact.counts().decode_errors), (0, 0));
+            assert_eq!(
+                (full.counts().decode_errors, compact.counts().decode_errors),
+                (0, 0)
+            );
             assert_eq!(full.view().accounts().len(), 1);
             for (key, actual) in full.view().accounts() {
                 let projected = &compact.view().accounts()[key];
-                assert_eq!((actual.fills.len(), actual.settlement_claims.len(), actual.postings.len()), (1258, 154, 2676));
+                assert_eq!(
+                    (
+                        actual.fills.len(),
+                        actual.settlement_claims.len(),
+                        actual.postings.len()
+                    ),
+                    (1258, 154, 2676)
+                );
                 assert_eq!(projected.postings.len(), actual.postings.len());
                 assert!(projected.settlement_claims == actual.settlement_claims);
                 for (id, p) in &actual.postings {
                     let q = &projected.postings[id];
-                    assert!(p.amount == q.amount && p.kind == q.kind && p.cut == q.cut && p.effective_at == q.effective_at);
+                    assert!(
+                        p.amount == q.amount
+                            && p.kind == q.kind
+                            && p.cut == q.cut
+                            && p.effective_at == q.effective_at
+                    );
                 }
-                assert!(matches!(projected.reconcile(), exact::fees::CashCheck::Unestablished { .. }));
+                assert!(matches!(
+                    projected.reconcile(),
+                    exact::fees::CashCheck::Unestablished { .. }
+                ));
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -1207,8 +1230,7 @@ mod keeper_projection_tests {
         let writer = TapeWriter::open(&src, TapeConfig::unbounded()).expect("create src");
         // Public venue term bundle frame (real capture producer format: origin=venue,
         // channel="venue/terms", kind=200): MUST export cleanly!
-        let kalshi_terms_bytes =
-            include_bytes!("../../../rows/sources/kalshi.json").to_vec();
+        let kalshi_terms_bytes = include_bytes!("../../../rows/sources/kalshi.json").to_vec();
         writer
             .append(Record::Frame {
                 stream_id: 1,
@@ -1376,14 +1398,23 @@ mod keeper_projection_tests {
 
         let sum = export_public_tape(&src, &dst, None, None, Some(1_500_000_000), false)
             .expect("export public");
-        assert_eq!(sum.exported_records, 2, "only venue/terms + post-cutoff public trade");
-        assert_eq!(sum.skipped_records, 21, "old trade + 13 priv SBE + quote_created + 6 priv/custody");
+        assert_eq!(
+            sum.exported_records, 2,
+            "only venue/terms + post-cutoff public trade"
+        );
+        assert_eq!(
+            sum.skipped_records, 21,
+            "old trade + 13 priv SBE + quote_created + 6 priv/custody"
+        );
         let map_txt =
             std::fs::read_to_string(dst.join("source_seq_map.jsonl")).expect("read seq map");
         assert_eq!(map_txt.lines().count(), 2);
         assert!(has_bytes(map_txt.as_bytes(), b"\"orig_seq\":0"));
         assert!(has_bytes(map_txt.as_bytes(), b"\"seq\":1"));
-        assert!(has_bytes(map_txt.as_bytes(), b"\"channel\":\"venue/terms\""));
+        assert!(has_bytes(
+            map_txt.as_bytes(),
+            b"\"channel\":\"venue/terms\""
+        ));
 
         // Verify every exported Frame has scrubbed `account == ""`!
         let mut raw_rd = TapeReader::open(&dst).expect("open raw exported");
@@ -1576,7 +1607,10 @@ mod keeper_projection_tests {
         );
         let map_txt =
             std::fs::read_to_string(dst.join("source_seq_map.jsonl")).expect("read seq map");
-        assert!(has_bytes(map_txt.as_bytes(), b"\"channel\":\"record/began\""));
+        assert!(has_bytes(
+            map_txt.as_bytes(),
+            b"\"channel\":\"record/began\""
+        ));
         assert!(has_bytes(
             map_txt.as_bytes(),
             format!("\"orig_seq\":{}", began2.seq.0).as_bytes()

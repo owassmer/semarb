@@ -59,6 +59,7 @@ fn desk_replays_kalshi_rulebook_and_runs_prospective_settlement_fit() {
     // 2. Book snapshot before settlement
     let book_payload = serde_json::to_vec(&json!({
         "type": "orderbook_snapshot",
+        "sid": 1,
         "seq": 1,
         "msg": {
             "market_ticker": "KXTEST-100",

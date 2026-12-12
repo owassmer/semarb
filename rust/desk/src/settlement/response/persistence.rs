@@ -1,13 +1,13 @@
-//! Displayed execution opportunities, not fills. A success witnesses that
-//! every observed native book along one contiguous receipt path could have
-//! absorbed the entire ordered basket, at its limits, through at least the
-//! requested horizon. No assumption about unseen exchange events or queue
-//! priority. Call once per envelope, on the same tape/run, before any filter.
-use super::Leg;
+//! Public execution opportunities, not fills. A marketable order needs
+//! continuous contra depth through arrival. A resting order needs opposing
+//! volume strictly through its limit AFTER arrival. Neither proves the
+//! order was accepted, had priority, or got paid. Observe each envelope.
+use super::{Leg, Liquidity};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Scoped};
 use exact::num::{Cmp, Mag, Q};
 use exact::schema::{BookLevel, Side};
+use std::collections::BTreeSet;
 use view::{liquidity::retired, Book, ScheduledTradingClose, VenueTermRule, View};
 
 #[derive(PartialEq, Eq)]
@@ -83,7 +83,18 @@ fn covers(levels: &[BookLevel], demands: &[Demand], buy: bool) -> bool {
     true
 }
 
+struct Resting {
+    buy: bool,
+    limit: Q,
+    left: Q,
+    through_ns: u64,
+    until: u64,
+}
+
 struct Ladder {
+    resting: Vec<Resting>,
+    trade_channel: Option<((u64, u64), Option<u64>)>,
+    arrived: bool,
     origin: String,
     listing: Agreement,
     stream: u64,
@@ -100,6 +111,9 @@ struct Ladder {
 impl Ladder {
     fn new(book: &Book, start: u64) -> Option<Self> {
         Some(Self {
+            resting: Vec::new(),
+            trade_channel: None,
+            arrived: false,
             origin: book.origin.clone(),
             listing: book.listing.clone(),
             stream: book.stream_id,
@@ -120,10 +134,17 @@ impl Ladder {
                 return false;
             }
         }
-        covers(&book.asks, &self.buy, true) && covers(&book.bids, &self.sell, false)
+        self.arrived
+            || (covers(&book.asks, &self.buy, true) && covers(&book.bids, &self.sell, false))
     }
 
+    fn complete(&self) -> bool {
+        self.arrived && self.resting.iter().all(|r| r.left.is_zero())
+    }
     fn advance(&mut self, view: &View, now: u64) -> bool {
+        if self.complete() {
+            return true;
+        }
         let Some(b) = view.book(&self.origin, &self.listing) else {
             return false;
         };
@@ -161,9 +182,106 @@ impl Ladder {
 struct Menu {
     routes: Vec<Route>,
     books: Vec<Ladder>,
+    prints: BTreeSet<(String, String)>,
 }
 
 impl Menu {
+    fn apply_trade(
+        &mut self,
+        g: &Gateway,
+        latest: u64,
+        out: &intake::FoldOutcome,
+    ) -> Result<bool, String> {
+        let d = out.trade.ok_or("missing trade metadata")?;
+        let mut prints = out
+            .events
+            .iter()
+            .filter(|e| matches!(e, view::Event::TradePrint { .. }));
+        let Some(view::Event::TradePrint {
+            origin,
+            listing,
+            side: Some(side),
+            price,
+            qty,
+            trade_id,
+            ..
+        }) = prints.next()
+        else {
+            return Err("unmatched trade delivery".into());
+        };
+        if prints.next().is_some()
+            || trade_id.is_empty()
+            || !qty.is_positive()
+            || d.resolution_ns == 0
+        {
+            return Err("ambiguous trade delivery".into());
+        }
+        let Some(b) = self.books.iter_mut().find(|b| {
+            b.origin == *origin && b.listing == *listing && !b.resting.is_empty() && !b.complete()
+        }) else {
+            return Ok(true);
+        };
+        if !self.prints.insert((origin.clone(), trade_id.clone())) {
+            return Ok(true);
+        }
+        let error = g
+            .source_error
+            .checked_add(d.resolution_ns)
+            .ok_or("trade clock overflow")?;
+        let lower = d.event_wall_ns.checked_sub(error);
+        let upper = d
+            .event_wall_ns
+            .checked_add(error)
+            .ok_or("trade timestamp overflow")?;
+        let sent = d.sending_wall_ns.checked_sub(error);
+        if lower.is_none_or(|at| at <= g.through)
+            || d.sending_wall_ns < d.event_wall_ns
+            || sent.is_none_or(|at| at > latest || latest - at > g.age)
+        {
+            return Ok(true);
+        }
+        let channel = (d.stream, d.sid);
+        if let Some((source, prev)) = b.trade_channel {
+            if source != channel
+                || match (prev, d.sequence) {
+                    // Public trades multiplex listings. A missing print
+                    // never contributes volume. Require source order, not
+                    // adjacent numbers on this instrument; the BOOK run
+                    // independently needs a gapless multiplexed sequence.
+                    (Some(p), Some(q)) => q <= p,
+                    (None, None) => false,
+                    _ => true,
+                }
+            {
+                return Ok(false);
+            }
+        }
+        b.trade_channel = Some((channel, d.sequence));
+        let mut volume = qty.clone();
+        for r in &mut b.resting {
+            if volume.is_zero() {
+                break;
+            }
+            if r.left.is_zero()
+                || r.buy != matches!(side, Side::Sell)
+                || price.compare(&r.limit) != if r.buy { Cmp::Less } else { Cmp::Greater }
+            {
+                continue;
+            }
+            if upper
+                > g.earliest
+                    .checked_add(r.through_ns)
+                    .ok_or("resting clock overflow")?
+            {
+                continue;
+            }
+            let used = volume.min(&r.left);
+            volume = volume.sub(&used);
+            r.left = r.left.sub(&used);
+        }
+        Ok(true)
+    }
+
     fn compile(view: &View, legs: &[Leg], start: u64) -> Option<Self> {
         let at = view.current_utc()?;
         let mut menu = Self::default();
@@ -196,17 +314,52 @@ impl Menu {
                 None => (buy, leg.limit.clone()),
             };
             let book = &mut menu.books[i];
-            let demands = if buy { &mut book.buy } else { &mut book.sell };
-            let through = match demands.last() {
-                None => leg.quantity.clone(),
-                Some(d) => d.through.add(&leg.quantity),
-            };
-            demands.push(Demand { limit, through });
+            match leg.liquidity {
+                Liquidity::Marketable => {
+                    let demands = if buy { &mut book.buy } else { &mut book.sell };
+                    let through = match demands.last() {
+                        None => leg.quantity.clone(),
+                        Some(d) => d.through.add(&leg.quantity),
+                    };
+                    demands.push(Demand { limit, through });
+                }
+                Liquidity::Resting { through_ns } => {
+                    let end = through_ns?;
+                    // Confirm the classification on canonical, not mirrored,
+                    // prices before assigning any incoming volume.
+                    let passive = if buy {
+                        b.asks.first()?.price.compare(&limit) == Cmp::Greater
+                    } else {
+                        b.bids.first()?.price.compare(&limit) == Cmp::Less
+                    };
+                    if !passive {
+                        return None;
+                    }
+                    book.resting.push(Resting {
+                        buy,
+                        limit,
+                        left: leg.quantity.clone(),
+                        through_ns: end,
+                        until: start.checked_add(end)?,
+                    });
+                }
+            }
             if !menu.routes.contains(&binding) {
                 menu.routes.push(binding);
             }
         }
-        for book in &menu.books {
+        for book in &mut menu.books {
+            // Stable price-time order. A print's quantity is shared by the
+            // entire ordered basket, including native mirror aliases.
+            book.resting.sort_by(|a, b| {
+                a.buy.cmp(&b.buy).then_with(|| {
+                    if a.buy {
+                        proposer::qmath::q_cmp(&b.limit, &a.limit)
+                    } else {
+                        proposer::qmath::q_cmp(&a.limit, &b.limit)
+                    }
+                })
+            });
             if !book.enough(view.book(&book.origin, &book.listing)?) {
                 return None;
             }
@@ -232,8 +385,10 @@ pub struct Exposure {
 // clock error is a precommitted model assumption, not a measured venue RTT.
 struct Gateway {
     first: u64,
+    earliest: u64,
     run: u64,
     through: u64,
+    source_error: u64,
     error: u64,
     age: u64,
 }
@@ -302,8 +457,10 @@ impl Exposure {
             let first = wall.checked_add(u)?;
             Some(Gateway {
                 first,
+                earliest: wall.checked_sub(u)?,
                 run,
                 through: first.checked_add(self.until - self.stamp)?,
+                source_error,
                 error: source_error.checked_add(1_000_000)?,
                 age,
             })
@@ -325,6 +482,25 @@ impl Exposure {
     }
 
     pub fn observe(&mut self, view: &View, now_ns: u64) -> Result<Option<bool>, String> {
+        self.advance(view, now_ns, None)
+    }
+    pub(super) fn receipt(
+        &mut self,
+        view: &View,
+        now_ns: u64,
+        out: &intake::FoldOutcome,
+    ) -> Result<Option<bool>, String> {
+        if out.cut.checked_add(1) != Some(view.cut_u64()) || out.decode_error.is_some() {
+            return Err("unbound market receipt".into());
+        }
+        self.advance(view, now_ns, Some(out))
+    }
+    fn advance(
+        &mut self,
+        view: &View,
+        now_ns: u64,
+        out: Option<&intake::FoldOutcome>,
+    ) -> Result<Option<bool>, String> {
         if let Some(done) = self.end {
             return Ok(Some(done));
         }
@@ -346,14 +522,44 @@ impl Exposure {
             let latest = view
                 .last_stamp()
                 .and_then(|s| s.wall_ns.checked_add(Self::clock_error(view, g.run)?));
-            if !latest.is_some_and(|at| menu.books.iter().all(|b| g.fresh(b.sent, at))) {
+            let Some(latest) = latest else {
                 self.end = Some(false);
-            } else if menu.books.iter().all(|b| {
-                b.covered_until >= self.until
-                    && g.lower(b.sent).is_some_and(|sent| sent >= g.through)
-            }) {
+                return Ok(self.end);
+            };
+            for b in &mut menu.books {
+                if b.complete() {
+                    continue;
+                }
+                if !b.arrived && !g.fresh(b.sent, latest)
+                    || b.resting
+                        .iter()
+                        .any(|r| !r.left.is_zero() && now_ns > r.until)
+                {
+                    self.end = Some(false);
+                    return Ok(self.end);
+                }
+                // For resting flow the execution's own timestamp is the
+                // affirmative post-arrival observation, not a book debit.
+                if b.buy.is_empty() && b.sell.is_empty()
+                    || b.covered_until >= self.until
+                        && g.lower(b.sent).is_some_and(|sent| sent >= g.through)
+                {
+                    b.arrived = true;
+                }
+            }
+            if let Some(out) =
+                out.filter(|o| o.trade.is_some() && o.stamp.monotonic_ns >= self.until)
+            {
+                if !menu.apply_trade(g, latest, out)? {
+                    self.end = Some(false);
+                    return Ok(self.end);
+                }
+            }
+            if menu.books.iter().all(Ladder::complete) {
                 self.end = Some(true);
             }
+        } else if menu.books.iter().any(|b| !b.resting.is_empty()) {
+            self.end = Some(false);
         } else if menu.books.iter().all(|b| b.covered_until >= self.until) {
             self.end = Some(true);
         }
@@ -405,6 +611,7 @@ mod tests {
             qty: q("yes_ask_size_fp"),
         };
         let leg = Leg {
+            liquidity: crate::settlement::response::Liquidity::Marketable,
             origin: "kalshi".into(),
             listing: view::scoped_key(listing.id()),
             side: Side::Buy,
@@ -445,6 +652,163 @@ mod tests {
             }],
         };
         (v, leg, change)
+    }
+    /// One received public trade through the actual codec/intake path.
+    /// The surrounding book and clock are controlled; the print itself is
+    /// the retained 96-unit sale at .20, not a claim about our order.
+    #[test]
+    fn declared_orders_share_one_opposing_print_but_never_borrow_taker_depth() {
+        use intake::{
+            forecast::{NativeDomain, NativeFactor},
+            Fold,
+        };
+        use serde_json::{json, Value};
+        use tape::record::{Direction, Envelope, Record, Seq};
+        let raw: Value = serde_json::from_str(include_str!(
+            "../../../../../rows/evidence/fixtures/kalshi/trade_print.json"
+        ))
+        .unwrap();
+        let msg = &raw["payload"];
+        let name = msg["msg"]["market_ticker"].as_str().unwrap();
+        let listing = Agreement::of(Scoped::of(b"kalshi market", name.as_bytes()));
+        let domain = NativeDomain {
+            factors: vec![NativeFactor {
+                id: name.into(),
+                asset: (b"asset".to_vec(), b"USD".to_vec()),
+                claims: vec![view::scoped_key(listing.id())],
+                outcomes: vec![vec!["0".into()], vec!["1".into()]],
+                authority: vec![],
+            }],
+            rows: vec![vec![0], vec![1]],
+        };
+        let mut f = Fold::new();
+        let start = msg["msg"]["ts_ms"].as_u64().unwrap() * 1_000_000 - 20_000_000;
+        let stamp = Stamp {
+            wall_ns: start,
+            monotonic_ns: 1,
+        };
+        f.view_mut().apply(
+            0,
+            stamp,
+            &Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: Source::of(Scoped::of(b"test", b"market")),
+                params: vec![],
+                legs: vec![],
+            },
+        );
+        f.view_mut().apply(
+            1,
+            stamp,
+            &Event::ClockReading {
+                authority: exact::name::Party::of(Scoped::of(b"clock", b"control")),
+                server_utc: view::terms::utc_from_wall_ns(start),
+                offset_ns: Some(0),
+                uncertainty_ns: Some(100),
+            },
+        );
+        let qty = Q::from_u64(100);
+        f.view_mut().apply_delivery(
+            2,
+            stamp,
+            &Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 55,
+                listing,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: read(b"0.21", Exponents::None).unwrap(),
+                    qty: qty.clone(),
+                }],
+                asks: vec![BookLevel {
+                    price: read(b"0.22", Exponents::None).unwrap(),
+                    qty,
+                }],
+                sequence: Some(1),
+            },
+            true,
+            Some(start),
+        );
+        let t:super::super::transport::Transfer=serde_json::from_value(json!({"write_ns":1000000,"arrival_ns":10000000,"max_age_ns":50000000,"issuer_clock_error_ns":100,"drift":"0","displacement":"0","late_or_rejected":"0","unpaid_at_horizon":"0","opportunity_cost":"0"})).unwrap();
+        let bind = |buy, limit: &str, tif: &str, rest: Option<u64>, amount: &str| {
+            let a:super::super::Offer=serde_json::from_value(json!({"tag":"arbitrary","legs":[{"origin":"kalshi","claim":0,"buy":buy,"limit":limit,"quantity":amount,"condition":tif,"rest_until_ns":rest}],"outcomes":[]})).unwrap();
+            a.bind(f.view(), &domain, Some(&t), 100_000_000)
+                .map(|mut v| v.remove(0))
+        };
+        let end = Some(40_000_000);
+        for (buy, same, opposite) in [(true, "bid", "ask"), (false, "ask", "bid")] {
+            assert!(bind(buy, same, "limit_ioc", end, "1").is_err());
+            assert!(bind(buy, same, "limit_gtc", None, "1").is_err());
+            assert!(bind(buy, same, "limit_gtc", Some(t.arrival_ns), "1").is_err());
+            assert!(bind(buy, opposite, "limit_gtc", end, "1").is_err());
+            assert!(
+                bind(buy, opposite, "limit_ioc", None, "1")
+                    .unwrap()
+                    .liquidity
+                    == Liquidity::Marketable
+            );
+        }
+        let watch = |legs: &[Leg]| {
+            Exposure::start(f.view(), legs, 1, 10_000_001)
+                .unwrap()
+                .with_clock(start, 0, Some(100), 100, 50_000_000)
+        };
+        let buy = |amount| bind(true, "bid", "limit_gtc", end, amount).unwrap();
+        let mut good = watch(&[buy("96")]);
+        let mut split = watch(&[buy("48"), buy("49")]);
+        let mut equal = watch(&[bind(true, "0.20", "limit_gtc", end, "1").unwrap()]);
+        let mut wrong = watch(&[bind(false, "ask", "limit_gtc", end, "1").unwrap()]);
+        let mut late = watch(&[bind(true, "bid", "limit_gtc", Some(19_000_000), "1").unwrap()]);
+        let mut taker = watch(&[bind(true, "ask", "limit_ioc", None, "1").unwrap()]);
+        assert!(good.start_covered() && split.start_covered() && taker.start_covered());
+        let receive = |f: &mut Fold, v: &Value, ns| {
+            f.take(&Envelope {
+                seq: Seq(f.view().cut_u64()),
+                stamp: tape::clock::Stamp {
+                    wall_ns: start + ns,
+                    monotonic_ns: ns,
+                },
+                record: Record::Frame {
+                    origin: "kalshi".into(),
+                    stream_id: 55,
+                    channel: "ws/v2".into(),
+                    account: String::new(),
+                    kind: 1,
+                    direction: Direction::In,
+                    payload: serde_json::to_vec(v).unwrap(),
+                },
+            })
+        };
+        let mut block = msg.clone();
+        block["msg"]["is_block_trade"] = json!(true);
+        let out = receive(&mut f, &block, 22_000_000);
+        for e in [&mut good, &mut split, &mut equal, &mut wrong, &mut taker] {
+            assert_eq!(
+                e.receipt(f.view(), out.stamp.monotonic_ns, &out).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            late.receipt(f.view(), out.stamp.monotonic_ns, &out)
+                .unwrap(),
+            Some(false)
+        );
+        for ns in [23_000_000, 24_000_000] {
+            let out = receive(&mut f, msg, ns);
+            assert!(out.trade.is_some());
+            assert_eq!(good.receipt(f.view(), ns, &out).unwrap(), Some(true));
+            for e in [&mut split, &mut equal, &mut wrong, &mut taker] {
+                assert_eq!(e.receipt(f.view(), ns, &out).unwrap(), None);
+            }
+        }
+        let mut second = msg.clone();
+        second["msg"]["trade_id"] = json!("different-print");
+        second["seq"] = json!(1176008);
+        let out = receive(&mut f, &second, 25_000_000);
+        assert_eq!(
+            split.receipt(f.view(), 25_000_000, &out).unwrap(),
+            Some(true)
+        );
     }
     #[test]
     fn queued_gateway_update_cannot_complete_the_horizon() {

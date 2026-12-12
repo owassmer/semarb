@@ -30,6 +30,82 @@ fn fixture(raw: &str) -> Value {
 }
 
 #[test]
+fn receipt_qualified_trade_prints_exclude_blocks_and_preserve_both_clocks() {
+    let mut f = Fold::new();
+    let mut msg = fixture(include_str!(
+        "../../../rows/evidence/fixtures/kalshi/trade_print.json"
+    ));
+    let out = f.take(&frame(1, 55, &msg));
+    assert_eq!(
+        out.trade,
+        Some(intake::TradeDelivery {
+            stream: 55,
+            sid: 1,
+            sequence: Some(1176005),
+            event_wall_ns: 1796608720161000000,
+            sending_wall_ns: 1796608720162000000,
+            resolution_ns: 1000000
+        })
+    );
+    assert!(matches!(
+        out.events.as_slice(),
+        [view::Event::TradePrint {
+            side: Some(exact::schema::Side::Sell),
+            ..
+        }]
+    ));
+    msg["msg"]["is_block_trade"] = json!(true);
+    let block = f.take(&frame(2, 55, &msg));
+    assert!(block.trade.is_none() && block.decode_error.is_none() && block.events.len() == 1);
+    msg["msg"]["is_block_trade"] = json!(false);
+    msg["msg"]["taker_book_side"] = json!("bid");
+    let conflict = f.take(&frame(3, 55, &msg));
+    assert!(conflict.trade.is_none() && conflict.decode_error.is_some());
+    let mut packet = frame(4, 9, &msg);
+    // Decoded binary payload of the recorded public trade. Verify against its issuer-wire digest.
+    let original = serde_json::from_str::<Value>(include_str!(
+        "../../../rows/evidence/fixtures/kalshi/sbe_trade.json"
+    ))
+    .unwrap();
+    let bytes = vec![
+        68, 0, 4, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 94, 21, 136, 78,
+        162, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 228, 36, 0, 0, 0, 0, 0, 0, 94, 21, 136, 78, 162, 1,
+        0, 0, 132, 28, 1, 0, 7, 43, 116, 168, 67, 57, 178, 99, 118, 224, 218, 142, 115, 215, 136,
+        21, 23, 0, 0, 0, 75, 88, 69, 84, 72, 49, 53, 77, 45, 50, 54, 68, 69, 67, 48, 54, 50, 50,
+        51, 48, 45, 51, 48,
+    ];
+    assert_eq!(
+        tape::blob::digest_hex(&tape::blob::sha256_bytes(&bytes)),
+        original["payload_sha256"]
+    );
+    if let Record::Frame { payload, kind, .. } = &mut packet.record {
+        *payload = bytes;
+        *kind = 2;
+    }
+    let good = f.take(&packet);
+    assert_eq!(
+        good.trade,
+        Some(intake::TradeDelivery {
+            stream: 9,
+            sid: 1,
+            sequence: Some(1),
+            event_wall_ns: 1796613870942000000,
+            sending_wall_ns: 1796613870942000000,
+            resolution_ns: 1000000
+        })
+    );
+    for flag in [1, 2] {
+        packet.seq = packet.seq.next();
+        if let Record::Frame { payload, .. } = &mut packet.record {
+            payload[59] = flag;
+        }
+        let out = f.take(&packet);
+        assert!(out.trade.is_none());
+        assert_eq!(out.decode_error.is_some(), flag == 2);
+    }
+}
+
+#[test]
 fn subscription_sequence_is_not_a_listing_sequence() {
     let base = fixture(include_str!(
         "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"

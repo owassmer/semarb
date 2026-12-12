@@ -467,6 +467,24 @@ pub fn decode_sbe_with_price_mode(
     payload: &[u8],
     use_yes_price: bool,
 ) -> Result<Vec<Event>, DecodeError> {
+    decode_delivery(
+        channel,
+        account,
+        stream_id,
+        payload,
+        use_yes_price,
+        &mut None,
+    )
+}
+
+pub(crate) fn decode_delivery(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+    use_yes_price: bool,
+    trade: &mut Option<crate::delivery::TradeDelivery>,
+) -> Result<Vec<Event>, DecodeError> {
     let mut cur = SbeCursor::new(payload, channel);
     let block_len = usize::from(cur.u16()?);
     let template_id = cur.u16()?;
@@ -605,15 +623,32 @@ pub fn decode_sbe_with_price_mode(
             }])
         }
         T_TRADE => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
+            let (sid, seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             let qty = q_scaled_i64(cur.i64()?, 100);
             let event_ts_ms = cur.i64()?;
-            let price = q_centicents_u16(cur.u16()?);
+            let cents = cur.u16()?;
+            if cents > 10_000 || !qty.is_positive() {
+                return Err(cur.err("invalid trade price or quantity"));
+            }
+            let price = q_centicents_u16(cents);
             let taker_side_code = cur.u8()?;
-            let _is_block = cur.u8()?;
+            let is_block = match cur.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(cur.err("invalid block-trade flag")),
+            };
             let trade_uuid = cur.uuid()?;
             advance_block_tail(&mut cur, block_start, block_len, 68)?;
             let ticker = cur.utf8_data()?;
+            if !is_block && trade_uuid != [0; 16] && !ticker.is_empty() {
+                *trade = crate::delivery::TradeDelivery::from_millis(
+                    stream_id,
+                    sid,
+                    seq,
+                    event_ts_ms,
+                    sending_ts_ms,
+                );
+            }
             let side = match taker_side_code {
                 1 => Some(Side::Buy),
                 2 => Some(Side::Sell),

@@ -662,7 +662,7 @@ fn archived_forecastex_pdf_replays_from_relocated_blobs_and_rejects_missing_or_c
     let assert_rejected = |blob_dir: Option<&Path>, reason: &str| {
         let error = verify_tape_with_blob_dir(&directory, None, blob_dir)
             .expect_err("unavailable original PDF must prevent economic verification");
-        assert_eq!(error, "evidence prefix has 1 decode errors");
+        assert_eq!(error, format!("invalid execution evidence at {header_cut}: governing body unavailable: sha256={hex} expected_bytes={body_len} reason={reason}"));
         let (failed, errors) = replay_evidence_prefix(&directory, blob_dir, decision.cut);
         assert_eq!(
             errors,
@@ -687,7 +687,7 @@ fn archived_forecastex_pdf_replays_from_relocated_blobs_and_rejects_missing_or_c
     };
     assert_eq!(
         verify_tape(&directory, None).expect_err("default archive was moved"),
-        "evidence prefix has 1 decode errors"
+        format!("invalid execution evidence at {header_cut}: governing body unavailable: sha256={hex} expected_bytes={body_len} reason=missing")
     );
     assert_rejected(None, "missing");
 

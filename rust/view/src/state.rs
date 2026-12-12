@@ -5024,11 +5024,13 @@ impl View {
             let Some(rec) = self.venue_terms.get(&(origin.to_owned(), term_id.clone())) else {
                 continue;
             };
-            let Some(version) = self.retained_governing_source(rec) else {
+            let Some(versions) = self.retained_governing_sources(rec) else {
                 continue;
             };
-            if !out.contains(&version) {
-                out.push(version);
+            for version in versions {
+                if !out.contains(&version) {
+                    out.push(version);
+                }
             }
         }
         out

@@ -6,7 +6,7 @@ use exact::name::{Party, Quantity, Scoped};
 use exact::{
     instant::UtcInstant,
     num::Q,
-    schema::{Digest, Passage},
+    schema::{Digest, Passage, SourceVersion},
     unit::UnitSpec,
 };
 
@@ -37,6 +37,38 @@ pub struct Observation {
     pub supersedes: Option<Digest>,
     pub seq: u64,
     pub stamp: Stamp,
+}
+/// A publication envelope from a verified public source. The map addresses
+/// decoded UTF-8 boundaries back into the original response, including JSON
+/// escapes. Its logical issue time is not the date of a measurement.
+pub struct Bulletin {
+    pub version: SourceVersion,
+    pub product: String,
+    pub office: String,
+    pub heading: String,
+    pub issued: UtcInstant,
+    pub issue_label: String,
+    pub seq: u64,
+    pub text: String,
+    pub boundaries: Vec<usize>,
+}
+impl Bulletin {
+    pub fn cite(&self, span: std::ops::Range<usize>) -> Result<Passage, String> {
+        if self.text.get(span.clone()).is_none_or(str::is_empty) {
+            return Err("empty or foreign bulletin span".into());
+        }
+        let offset = |i: usize| {
+            u64::try_from(*self.boundaries.get(i).ok_or("unmapped byte")?)
+                .map(exact::num::Mag::from_u64)
+                .map_err(|_| "bulletin address overflow")
+        };
+        let span = exact::schema::ByteSpan::of(offset(span.start)?, offset(span.end)?)
+            .ok_or("reversed release address")?;
+        Ok(Passage {
+            version: self.version.clone(),
+            span,
+        })
+    }
 }
 impl Observation {
     pub fn series_keys(&self) -> impl Iterator<Item = &Series> {

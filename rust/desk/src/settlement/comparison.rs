@@ -21,16 +21,22 @@ pub(crate) struct Prefix([u8; 32]);
 
 impl Prefix {
     pub(crate) fn push(&mut self, envelope: &Envelope) -> Result<(), DeskError> {
+        self.commit(&encode_envelope(envelope).map_err(DeskError::Tape)?);
+        Ok(())
+    }
+    pub(crate) fn commit(&mut self, encoded:&[u8]) {
         let mut h = tape::sha256::Sha256::new();
         h.update(&self.0);
-        h.update(&encode_envelope(envelope).map_err(DeskError::Tape)?);
+        h.update(encoded);
         self.0 = h.finalize();
-        Ok(())
     }
 }
 
 impl Journal {
     pub(super) fn replay_desk(&self) -> Result<Desk, String> {
+        if let Some(rows)=self.desk.reader.receipts(){
+            return Ok(Desk::from_reader(crate::receipts::Reader::prefix(rows,&self.dir,self.archive.as_deref(),self.desk.blob_store()),None));
+        }
         match &self.archive {
             Some(path) => Desk::open_view_only_with_archive(&self.dir, path),
             None => Desk::open_view_only(&self.dir),

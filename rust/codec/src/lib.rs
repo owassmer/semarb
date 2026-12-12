@@ -213,6 +213,19 @@ impl SessionDecoder {
         stream_id: u64,
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
+        self.decode_receipt(origin, channel, account, stream_id, payload)
+            .map(|(events, _)| events)
+    }
+
+    /// Return print metadata only after the complete frame decoded successfully.
+    pub fn decode_receipt(
+        &mut self,
+        origin: &str,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+        payload: &[u8],
+    ) -> Result<(Vec<Event>, Option<delivery::TradeDelivery>), DecodeError> {
         if channel == "tws/v228" {
             if origin != "ibkr" {
                 return Err(DecodeError::new(origin, channel, "TWS origin mismatch"));
@@ -220,19 +233,28 @@ impl SessionDecoder {
             let events = self
                 .tws_v228
                 .decode_inbound(channel, account, stream_id, payload)?;
-            return Ok(with_account_sources(
-                origin, channel, account, payload, events,
+            return Ok((
+                with_account_sources(origin, channel, account, payload, events),
+                None,
             ));
         }
         if origin == "kalshi" && channel == "ws/v2" {
             let use_yes_price = matches!(self.kalshi_use_yes_price.get(&stream_id), Some(true));
-            let events =
-                kalshi::decode_with_price_mode(channel, account, stream_id, payload, use_yes_price)?;
-            return Ok(with_account_sources(
-                origin, channel, account, payload, events,
+            let mut trade = None;
+            let events = kalshi::decode_delivery(
+                channel,
+                account,
+                stream_id,
+                payload,
+                use_yes_price,
+                &mut trade,
+            )?;
+            return Ok((
+                with_account_sources(origin, channel, account, payload, events),
+                trade,
             ));
         }
-        decode_frame(origin, channel, account, stream_id, payload)
+        decode_frame(origin, channel, account, stream_id, payload).map(|events| (events, None))
     }
 }
 

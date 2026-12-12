@@ -135,7 +135,7 @@ impl Valuation {
         Ok(Self::encode(&input,view,program,prefix,deadline)?.iter().map(|b|tape::blob::sha256_bytes(b)).collect())
     }
     pub(crate) fn encode(input:&EconomicInput,view:&View,program:&Program,prefix:&str,deadline:u64)->Result<Vec<Vec<u8>>,String>{
-        use intake::order_wire::{OutboundOrderIntent, TimeInForce};
+        use intake::order_wire::OutboundOrderIntent;
         use view::OrderIntent;
         if input.cut!=view.cut_u64() || prefix.is_empty() || deadline==0 {return Err("stale native instruction".into());}
         let mut wires = Vec::new();
@@ -156,11 +156,7 @@ impl Valuation {
                 .iter()
                 .find(|pool| pool.id == p.pool_id)
                 .ok_or("missing native cash pool")?;
-            let time_in_force = match p.condition.as_str() {
-                "limit_ioc" => TimeInForce::ImmediateOrCancel,
-                "limit_gtc" => TimeInForce::GoodTillCanceled,
-                _ => return Err("unsupported native instruction condition".into()),
-            };
+            let time_in_force=crate::settlement::response::time_in_force(&p.condition)?;
             let intent = match (p.buy, p.reduce_only) {
                 (true, false) => OrderIntent::BuyLong,
                 (false, false) => OrderIntent::BuyShort,

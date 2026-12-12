@@ -35,23 +35,118 @@ pub fn marginal_audit(r: &Responses<'_>) -> Result<Value, String> {
             Ok(v)=>json!(v.iter().map(|q|json!({"id":q.id,"vertex":q.vertex,"lower":ratio(&q.lower),"upper":ratio(&q.upper)})).collect::<Vec<_>>()),
             Err(reason)=>json!({"support_obligation":reason}),
         };
-        rows.push(json!({"action":i,"tag":a.tag,"hold_compatible":env.hold_completion().is_ok(),"any_fill_on_listed_paths":bounds}));
+        rows.push(json!({"action":i,"tag":a.tag,"legs":a.legs.iter().map(|l|json!({"origin":l.origin,"listing":l.listing,"quantity":ratio(&l.quantity),"limit":ratio(&l.limit),"buy":matches!(l.side,exact::schema::Side::Buy),"book":l.book_seq,"condition":l.condition,"liquidity":l.liquidity})).collect::<Vec<_>>(),"transport_declared":r.transfer.is_some(),"hold_compatible":env.hold_completion().is_ok(),"any_fill_on_listed_paths":bounds}));
     }
     Ok(Value::Array(rows))
 }
 
+/// The inverse and forward decisions are evaluations of one native program.
+/// No price, law, route, reserve or clock comes from a second optimizer.
+pub(crate) struct Frontier {
+    economics: horizon::Economics,
+    envelope: Envelope,
+    solution: outer::Solution,
+    cuts: outer::frontier::Paired,
+}
+
 pub(crate) struct Identified {
+    pub economics: horizon::Economics,
     pub envelope: Envelope,
     pub transport: Transport,
     solution: outer::Solution,
+    cuts: outer::frontier::Paired,
     pub bound: outer::frontier::At,
 }
-impl Identified {
-    pub fn check(&self) -> Result<(), String> {
+
+fn strict(cuts: &outer::frontier::Paired, mass: &Q) -> Result<bool, String> {
+    Ok(cuts.test(mass).map_err(|e| e.to_string())? == outer::frontier::Test::Strict)
+}
+
+impl Frontier {
+    pub(crate) fn solve(envelope: Envelope) -> Result<Self, String> {
+        let q = envelope.query();
+        let solution = outer::solve(q.model, q.censored, q.open, q.hold, q.terms, q.support)
+            .map_err(|e| e.to_string())?;
+        let cuts = q.paired(&solution).map_err(|e| e.to_string())?;
+        q.verify_paired(&solution, &cuts)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            economics: envelope.economics()?,
+            envelope,
+            solution,
+            cuts,
+        })
+    }
+    /// The maximum adverse completion mass is a strict boundary. The
+    /// smallest feasible capacity across laws is inclusive. Do not drop
+    /// a law to increase capacity, or round a tie into a positive decision.
+    pub(crate) fn boundary(&self) -> Option<Q> {
+        self.cuts
+            .positive
+            .iter()
+            .chain(&self.cuts.relative)
+            .filter_map(|l| l.adverse.as_ref().map(|a| a.0.clone()))
+            .reduce(|a, b| a.max(&b))
+    }
+    pub(crate) fn receipt(&self) -> Result<Value, String> {
+        let all = self.cuts.positive.iter().chain(&self.cuts.relative);
+        let capacity = all
+            .clone()
+            .map(|l| l.capacity.value.neg())
+            .reduce(|a, b| a.min(&b))
+            .ok_or("empty frontier")?;
+        let limit = self.boundary();
+        let rows = |laws: &[outer::frontier::Law]| {
+            laws.iter().map(|l|json!({"law":l.id,"capacity":ratio(&l.capacity.value.neg()),"largest_nonpositive_mass":l.adverse.as_ref().map(|(v,_)|ratio(v))})).collect::<Vec<_>>()
+        };
+        let optimistic = self
+            .envelope
+            .query()
+            .paired_at(&self.solution, &capacity)
+            .map_err(|e| e.to_string())?;
         self.envelope
             .query()
-            .verify_at(&self.solution, &self.transport.mass, &self.bound)
-            .map_err(|e| e.to_string())
+            .verify_at(&self.solution, &capacity, &optimistic)
+            .map_err(|e| e.to_string())?;
+        let required = limit.as_ref().map(ratio);
+        let possible = strict(&self.cuts, &capacity)?;
+        let peak = &self.economics.prefix;
+        Ok(
+            json!({"event":"whole ordered basket completed and usable by the common horizon",
+            "peak_cash_draw":ratio(&peak.cash_draw),"seconds":ratio(&optimistic.elapsed),"required_mass_strictly_above":required,"maximum_compatible_mass":ratio(&capacity),
+            "possible":possible,"absolute":rows(&self.cuts.positive),"vs_hold":rows(&self.cuts.relative),
+            "at_capacity":{"cost":self.economics.limits(&optimistic)?,"rate_lower":ratio(&optimistic.positive_lower),"vs_hold_lower":ratio(&optimistic.relative_lower)}}),
+        )
+    }
+    pub(crate) fn identify(self, transport: Transport) -> Result<Identified, String> {
+        let q = self.envelope.query();
+        let bound = q
+            .paired_at(&self.solution, &transport.mass)
+            .map_err(|e| e.to_string())?;
+        let result = Identified {
+            economics: self.economics,
+            envelope: self.envelope,
+            transport,
+            solution: self.solution,
+            cuts: self.cuts,
+            bound,
+        };
+        result.check()?;
+        Ok(result)
+    }
+}
+
+impl Identified {
+    pub fn check(&self) -> Result<(), String> {
+        let q = self.envelope.query();
+        q.verify_paired(&self.solution, &self.cuts)
+            .map_err(|e| e.to_string())?;
+        q.verify_at(&self.solution, &self.transport.mass, &self.bound)
+            .map_err(|e| e.to_string())?;
+        if strict(&self.cuts, &self.transport.mass)? != self.beats_hold() {
+            return Err("inverse frontier and achieved growth disagree".into());
+        }
+        Ok(())
     }
     pub fn beats_hold(&self) -> bool {
         self.bound.positive_lower.is_positive() && self.bound.relative_lower.is_positive()
@@ -67,39 +162,28 @@ impl Identified {
     }
 }
 
-pub(crate) fn identify(
+pub(crate) fn frontier(
     input: &EconomicInput,
     r: &Responses<'_>,
     p: &Valuation,
     index: usize,
-    transport: Transport,
-) -> Result<Identified, String> {
+) -> Result<Frontier, String> {
     let action = p.program(index)?.action;
     let env = response::outer::analyze(r, action, p.action_indices[p.hold])?;
-    let marginals = env.marginals().map(<[Q]>::to_vec).collect();
-    let seconds =
-        proposer::q_ratio_u64(transport.horizon, 1_000_000_000).map_err(|e| e.to_string())?;
-    let envelope = horizon::build(
+    let seconds = proposer::q_ratio_u64(r.horizon_ns, 1_000_000_000).map_err(|e| e.to_string())?;
+    // Without a transfer premise this is only an optimistic screen at
+    // zero displacement. Such a menu cannot produce Transport evidence.
+    let opportunity = match &r.transfer {
+        Some(t) => intake::forecast::number(&t.opportunity_cost)?,
+        None => Q::zero(),
+    };
+    Frontier::solve(horizon::build(
         input,
         p,
         &r.assessment().issue().manifest.domain,
         index,
         seconds,
-        &transport.opportunity,
-        marginals,
-    )?;
-    let q = envelope.query();
-    let solution = outer::solve(q.model, q.censored, q.open, q.hold, q.terms, q.support)
-        .map_err(|e| e.to_string())?;
-    let bound = q
-        .paired_at(&solution, &transport.mass)
-        .map_err(|e| e.to_string())?;
-    let result = Identified {
-        envelope,
-        transport,
-        solution,
-        bound,
-    };
-    result.check()?;
-    Ok(result)
+        &opportunity,
+        env.marginals().map(<[Q]>::to_vec).collect(),
+    )?)
 }

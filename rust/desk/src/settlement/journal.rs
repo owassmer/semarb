@@ -434,7 +434,17 @@ impl Journal {
             return Err("missing origin".into());
         }
         let tape = sha256_bytes(&encode_envelope(&first).map_err(|e| e.to_string())?);
-        Ok(Self {
+        Ok(Self::from_origin(dir,desk,archive,tape))
+    }
+    pub(crate) fn receipt_audit(dir:&Path, blobs:tape::blob::BlobStore, archive:Option<&Path>, rows:crate::receipts::Receipts)->Result<Self,String>{
+        let tape=rows.identity()?;
+        let desk=Desk::from_reader(crate::receipts::Reader::prefix(rows,dir,archive,blobs),None);
+        let mut audit=Self::from_origin(dir,desk,archive,tape);
+        audit.receipt_prefix=Some(Prefix::default());
+        Ok(audit)
+    }
+    fn from_origin(dir:&Path,desk:Desk,archive:Option<&Path>,tape:[u8;32])->Self {
+        Self {
             dir: dir.to_owned(),
             desk,
             tape,
@@ -449,7 +459,7 @@ impl Journal {
             duplicates: 0,
             delivered: 0,
             failed: false,
-        })
+        }
     }
     pub fn desk(&self) -> &Desk {
         &self.desk

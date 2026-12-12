@@ -44,6 +44,8 @@ pub struct Basis {
     /// assigned to a score by assuming an orientation of a reported total.
     pub reported: Option<String>,
     pub series: Option<view::release::Series>,
+    /// Latest declared expiry bounds ordinary admissibility, not release of funds.
+    pub latest_expiration: Option<exact::instant::UtcInstant>,
     pub conversions: BTreeMap<String, Q>,
     /// Overrides are separately exercisable even when the ordinary
     /// measurement does not exist. Their guards are world statements.
@@ -236,6 +238,9 @@ pub fn declaration(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Meaning, 
         whole,
         Some(book),
     )?;
+    if let Some(ParamValue::Instant { value }) = rules::term(book, b"latest_expiration_time") {
+        meaning.basis.latest_expiration = Some(value.clone());
+    }
     meaning.govern(book, scope)?;
     Ok(meaning)
 }

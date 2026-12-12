@@ -271,7 +271,7 @@ fn run() -> Result<(), String> {
     }
 
     if live {
-        if cmd != "decide"
+        if !matches!(cmd.as_str(), "decide" | "shadow")
             || max_records.is_some()
             || max_rolling.is_some()
             || max_scopes.is_some()
@@ -286,6 +286,22 @@ fn run() -> Result<(), String> {
             || segments_arg.is_some()
         {
             return Err("--live requires a full current decision stream".into());
+        }
+        if cmd == "shadow" {
+            if persist_economic || dispatch {
+                return Err("public revision feed is read-only".into());
+            }
+            let mut replay = desk::shadow::ShadowReplay::live(
+                tape_dir,
+                archive.as_deref().map(Path::new),
+                blob_dir.as_deref(),
+            )?;
+            let mut stdout = std::io::stdout().lock();
+            replay.valuation()?.write_corrections(&mut stdout, true)?;
+            loop {
+                replay.receive_live()?;
+                replay.valuation()?.write_corrections(&mut stdout, false)?;
+            }
         }
         return desk::execution::live::serve(
             tape_dir,

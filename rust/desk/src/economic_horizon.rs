@@ -13,8 +13,116 @@ pub(crate) struct Envelope {
     event: Vec<Vec<bool>>,
     draw: [Q; 2],
     terms: u64,
+    single_purchase: Option<Q>,
+}
+
+/// Price sensitivity of the already checked native cash paths. The same
+/// prefix certificate goes to the selector and the eventual activation.
+pub(crate) struct Economics {
+    pub prefix: proposer::growth::prefix::Requirements,
+    smallest: Q,
+    largest: Q,
+    action_width: Q,
+    hold_width: Q,
+    single_purchase: Option<Q>,
+    pools: Vec<Value>,
+}
+impl Economics {
+    /// For terminal wealth w and a signed increase x<w in gross debit,
+    /// -x/(w-x) <= log(1-x/w) <= -x/w. Apply on every path, then take
+    /// the law minima. For a rebate the worst wealth endpoint switches.
+    /// Clip to nonnegative total cost; [0,0] allows no positive price.
+    pub(crate) fn limits(
+        &self,
+        at: &proposer::growth::outer::frontier::At,
+    ) -> Result<Value, String> {
+        let d = &self.prefix.cash_draw;
+        let a = at.positive_lower.mul(&at.elapsed);
+        let b = at.relative_lower.mul(&at.elapsed);
+        let low = a.min(&b);
+        let high = a.min(&b.add(&self.hold_width)).add(&self.action_width);
+        let lower = if Q::one().add(&low).is_positive() {
+            let w = if low.is_negative() {
+                &self.largest
+            } else {
+                &self.smallest
+            };
+            let change = proposer::qmath::q_div(&low.mul(w), &Q::one().add(&low))
+                .map_err(|e| e.to_string())?;
+            d.add(&change).max(&Q::zero())
+        } else {
+            Q::zero()
+        };
+        let w = if high.is_negative() {
+            &self.smallest
+        } else {
+            &self.largest
+        };
+        let upper = d.add(&high.mul(w).min(&self.smallest)).max(&Q::zero());
+        if lower.sub(&upper).is_positive() {
+            return Err("inverted all-in debit frontier".into());
+        }
+        let mut result = json!({"gross_debit":qs(d),"break_even_debit":[qs(&lower),qs(&upper)],
+            "net_margin_nats":[qs(&low),qs(&high)],"pools":self.pools,
+            "scope":"fixed clocks, completion law, quantities and credits; all-in debit charged on every branch, not a limit price. Each pool and changed order must be checked separately."});
+        if let Some(q) = &self.single_purchase {
+            let unit = |x: &Q| {
+                proposer::qmath::q_div(x, q)
+                    .map(|v| qs(&v))
+                    .map_err(|e| e.to_string())
+            };
+            result["break_even_cost_per_unit"] = json!([unit(&lower)?, unit(&upper)?]);
+        }
+        Ok(result)
+    }
 }
 impl Envelope {
+    pub(crate) fn economics(&self) -> Result<Economics, String> {
+        let prefix = proposer::growth::prefix::requirements(&self.model, 1, self.terms)
+            .map_err(|e| e.to_string())?;
+        let gains = checked(exact::policy_certificate::derive_path_gains(
+            &self.model,
+            self.terms,
+        ))?;
+        let width = |i: usize| {
+            gains[i]
+                .iter()
+                .map(|g| g.upper.sub(&g.lower))
+                .reduce(|a, b| a.max(&b))
+                .ok_or("missing gain row")
+        };
+        let mut levels = self.model.actions[1].outcomes.iter().map(|o| {
+            sum_postings(
+                &self.model.states[o.next_state]
+                    .pools
+                    .iter()
+                    .map(|p| p.opening_cash.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let first = levels.next().ok_or("missing funded path")?;
+        let (smallest, largest) = levels.fold((first.clone(), first), |(lo, hi), w| {
+            (lo.min(&w), hi.max(&w))
+        });
+        let pools = self.model.states[0]
+            .pools
+            .iter()
+            .zip(&prefix.reserve)
+            .map(|(p, held)| {
+                let slack = checked(remaining_commitment(&p.opening_cash, held))?;
+                Ok(json!({"pool":p.pool_id,"required":qs(held),"spare_cash":qs(&slack)}))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Economics {
+            prefix,
+            smallest,
+            largest,
+            action_width: width(1)?,
+            hold_width: width(0)?,
+            single_purchase: self.single_purchase.clone(),
+            pools,
+        })
+    }
     pub fn query(&self) -> Query<'_> {
         Query {
             model: &self.model,
@@ -233,6 +341,10 @@ pub(crate) fn build(
         event,
         flags,
         draw: [Q::zero(), Q::one()],
+        single_purchase: match choice.instructions.as_slice() {
+            [leg] if !leg.reduce_only => Some(leg.quantity.clone()),
+            _ => None,
+        },
         terms: p.policy.log_terms,
     })
 }

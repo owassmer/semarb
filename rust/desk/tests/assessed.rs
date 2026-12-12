@@ -156,6 +156,35 @@ fn recorded_issues() -> RecordedIssues {
     RecordedIssues { dir, journal }
 }
 
+#[test]
+fn live_issue_audit_does_not_reopen_market_segments() {
+    let fixture=recorded_issues();
+    let tape=&fixture.dir;
+    let mut cold=desk::execution::ExecutionJournal::open(tape,None,None).unwrap();
+    cold.catch_up().unwrap();
+    let (expected,comparisons)=cold.select().unwrap();
+    assert!(expected.is_none());
+    assert!(!comparisons.is_empty());
+    let writer=TapeWriter::open_live(tape,TapeConfig::unbounded()).unwrap();
+    let mut hot=desk::execution::ExecutionJournal::live(tape,None,None).unwrap();
+    // Leave the signed model blobs in place but move every market and ledger
+    // segment away. A fresh replay now has no evidence from which to select.
+    let parked=tape.join("parked");
+    std::fs::create_dir(&parked).unwrap();
+    for file in std::fs::read_dir(tape).unwrap() {
+        let file=file.unwrap();
+        if file.path().extension()==Some(std::ffi::OsStr::new("zst")) {
+            std::fs::rename(file.path(),parked.join(file.file_name())).unwrap();
+        }
+    }
+    assert!(Journal::audit(tape,None).is_err());
+    let (choice,hot_comparisons)=hot.select().unwrap();
+    assert!(choice.is_none());
+    assert_eq!(hot_comparisons,comparisons);
+    for file in std::fs::read_dir(&parked).unwrap(){let file=file.unwrap();std::fs::rename(file.path(),tape.join(file.file_name())).unwrap();}
+    writer.close("verified").unwrap();
+}
+
 fn assessment(fixture: &RecordedIssues) -> ShadowAssessment {
     let issue = &fixture.journal.entries()[1].issue;
     ShadowAssessment::from_journal(

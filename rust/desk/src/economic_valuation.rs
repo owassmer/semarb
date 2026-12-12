@@ -6,7 +6,11 @@ use exact::{num::Q, schema::SourceVersion};
 use reading::{
     corpus::{Closure, Corpus, Rulebook},
     formula::{Awards, Bindings, Graph},
-    governing::{disagreement::Effects, Basis, Delta, Public},
+    governing::{
+        disagreement::Effects,
+        revision::{Change, Index},
+        Basis, Delta, Public,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -173,6 +177,9 @@ pub struct State {
     /// One projection per distinct simultaneous reading. No award is
     /// represented by an empty Awards map, not an invented cash zero.
     pub effects: Vec<Awards>,
+    /// Whole alternative assessments, including evidence that changed a
+    /// measurement without changing this particular claim's effect.
+    pub challenges: Vec<Change>,
     pub errors: BTreeSet<String>,
 }
 pub struct Revision {
@@ -215,10 +222,59 @@ pub struct Cursor {
     reports: BTreeMap<String, BTreeMap<Key, (u64, Q)>>,
     states: BTreeMap<Key, Arc<State>>,
     revisions: Vec<Revision>,
+    publications: Index,
 }
 impl Cursor {
     pub fn cut(&self) -> u64 {
         self.valuation.cut()
+    }
+    /// The public stream is independent of the authenticated economic
+    /// payload. A withdrawn challenge is a revision too. No balances,
+    /// accounts, orders or assumed complement prices are serialized here.
+    pub fn write_corrections(
+        &self,
+        writer: &mut impl std::io::Write,
+        bootstrap: bool,
+    ) -> Result<(), String> {
+        use serde_json::json;
+        let amounts = |alternatives: &[Awards]| {
+            alternatives.iter().map(|awards|awards.iter().map(|(k,q)|json!({"obligation":k.obligation,"asset":k.asset,"amount":proposer::q_to_ratio_string(q)})).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let mut rows = vec![];
+        let mut emit = |key: &Key, state: Option<&State>, prior: bool| {
+            let changes=state.into_iter().flat_map(|s|s.challenges.iter()).filter(|c|c.material()).map(|c|{
+                let b=&c.basis;let s=&b.series;
+                let evidence=b.evidence.iter().map(|p|json!({"seq":p.seq,"digest":p.site.version.digest.bytes(),"source":scoped_key(p.site.version.source.id())})).collect::<Vec<_>>();
+                json!({"measurement":[s.party,s.subject,s.quantity,s.period,s.unit],"original":proposer::q_to_ratio_string(&b.original),"replacement":proposer::q_to_ratio_string(&b.replacement),"reported_effects":amounts(&c.original),"revised_effects":amounts(&c.revised),"notice_cut":b.notice_at,"available_at":b.available_at,"evidence":evidence})
+            }).collect::<Vec<_>>();
+            if prior || !changes.is_empty() {
+                rows.push(json!({"claim":key,"alternatives":changes}));
+            }
+        };
+        if bootstrap {
+            for (key, state) in &self.states {
+                emit(key, Some(state), false);
+            }
+        } else {
+            for delta in &self.revisions {
+                emit(
+                    &delta.claim,
+                    delta.after.as_deref(),
+                    delta
+                        .before
+                        .as_ref()
+                        .is_some_and(|s| s.challenges.iter().any(Change::material)),
+                );
+            }
+        }
+        if bootstrap || !rows.is_empty() {
+            let record = json!({"kind":"public_corrections","bootstrap":bootstrap,"exclusive_cut":self.cut(),"claims":rows});
+            writeln!(writer, "{record}").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    pub fn publications(&self) -> &Index {
+        &self.publications
     }
     pub fn revisions(&self) -> &[Revision] {
         &self.revisions
@@ -263,7 +319,16 @@ impl Cursor {
             if factor.claims.get(order.claim) != Some(&order.listing) {
                 return Err("inconsistent claim incidence".into());
             }
-            match impact(order, &factor.asset, state) {
+            for change in state.challenges.iter().filter(|c| c.material()) {
+                let mark = |cell: &[Awards]| award_impact(order, &factor.asset, state, cell);
+                result.revisions.push(OrderChange {
+                    order: order.id.clone(),
+                    change: change.clone(),
+                    original: mark(&change.original),
+                    revised: mark(&change.revised),
+                });
+            }
+            match award_impact(order, &factor.asset, state, &state.effects) {
                 Ok(v) => result.conditional.push(v),
                 Err(why) => *result.excluded.entry(why).or_default() += 1,
             }
@@ -345,8 +410,40 @@ impl Cursor {
                 evaluate(Ok(facts));
             }
         }
+        let mut challenges = vec![];
+        if let Some(series) = &basis.series {
+            for row in view.observations(series) {
+                for challenge in self
+                    .publications
+                    .challenges(row, basis.latest_expiration.as_ref())
+                {
+                    for entry in &challenge.evidence {
+                        receipts.insert(entry.seq);
+                        if !sources.contains(&entry.site.version) {
+                            sources.push(entry.site.version.clone());
+                        }
+                    }
+                    match challenge.project(&basis, &graph, row) {
+                        Ok(change) => {
+                            for a in &change.revised {
+                                if !effects.contains(a) {
+                                    effects.push(a.clone());
+                                }
+                            }
+                            if !challenges.contains(&change) {
+                                challenges.push(change);
+                            }
+                        }
+                        Err(reason) => {
+                            errors.insert(reason);
+                        }
+                    }
+                }
+            }
+        }
         Some(State {
             graph,
+            challenges,
             basis,
             sources,
             receipts,
@@ -462,6 +559,11 @@ impl Cursor {
                     .insert(k.clone());
             }
         }
+        for bulletin in &step.bulletins {
+            for series in self.publications.observe(bulletin) {
+                touched.extend(self.by_series.get(&series).into_iter().flatten().cloned());
+            }
+        }
         for o in &step.observations {
             for key in o.series_keys() {
                 touched.extend(self.by_series.get(key).into_iter().flatten().cloned());
@@ -534,6 +636,15 @@ pub struct Marks {
     pub no_observation: usize,
     pub excluded: BTreeMap<String, usize>,
     pub conditional: Vec<Impact>,
+    pub revisions: Vec<OrderChange>,
+}
+/// Re-evaluate the same complete order in each alternative. An inactive
+/// antecedent removes a mark. It never implies a free or losing claim.
+pub struct OrderChange {
+    pub order: String,
+    pub change: Change,
+    pub original: Result<Impact, String>,
+    pub revised: Result<Impact, String>,
 }
 pub struct Impact {
     pub proposal: super::SelectedOrder,
@@ -541,15 +652,16 @@ pub struct Impact {
     pub after_debit: Q,
     pub state: Arc<State>,
 }
-fn impact(
+fn award_impact(
     order: &super::NativeOrder,
     asset: &exact::name::Asset,
     s: &Arc<State>,
+    alternatives: &[Awards],
 ) -> Result<Impact, String> {
     if !order.terms.is_binary || !s.errors.is_empty() {
         return Err("unresolved observation or price basis".into());
     }
-    let [effects] = s.effects.as_slice() else {
+    let [effects] = alternatives else {
         return Err("competing award vectors".into());
     };
     if effects.len() != 1 {

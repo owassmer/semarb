@@ -243,9 +243,7 @@ fn activation(
     if resources != choice.resources {
         return Err("program did not reserve the same routes".into());
     }
-    let requirement =
-        proposer::growth::prefix::requirements(&identified.envelope.model, 1, p.policy.log_terms)
-            .map_err(|e| e.to_string())?;
+    let requirement = &identified.economics.prefix;
     let prefix_proof = json!({"peak_cash_draw":qs(&requirement.cash_draw),"unit":requirement.unit,"reserve":requirement.reserve.iter().map(qs).collect::<Vec<_>>(),"paths":requirement.paths.iter().map(|path|path.iter().map(|r|json!([r.pool_id,qs(&r.required),qs(&r.peak_draw),r.binding_prefix,r.draw_prefix])).collect::<Vec<_>>()).collect::<Vec<_>>()});
     if !identified.beats_hold() {
         return Err("nonpositive absolute or paired log growth".into());
@@ -377,10 +375,24 @@ pub(crate) fn select(
                 let tag=&r.actions()[program.action].tag;
                 let mut assessed=json!({"program":index,"tag":tag});
                 let candidate=(||->Result<(),String>{
-                    let t=e.panel.evidence(issue.seq,tag,issue.manifest.cut,e.run.ok_or("run stopped")?,e.pins)?;
+                    let frontier=support::frontier(&input,&r,p,index)?;
+                    assessed["frontier"]=frontier.receipt()?;
+                    assessed["frontier"]["displacement_cost"]=json!(r.transfer.as_ref().map(|t|&t.opportunity_cost));
+                    assessed["frontier"]["orders"]=program.receipt();
+                    if let Some(terms)=&r.transfer {
+                        // On this event the full permitted transfer discount is
+                        // spent BEFORE the minimum completion mass is compared.
+                        let discount=terms.discount()?;
+                        assessed["frontier"]["required_public_floor_strictly_above"]=json!(frontier.boundary().map(|m|qs(&m.add(&discount))));
+                        assessed["frontier"]["arrival_ns"]=json!(terms.arrival_ns);
+                        assessed["frontier"]["write_ns"]=json!(terms.write_ns);
+                    }
+                    let t=e.panel.evidence(&r,program.action,e.run.ok_or("run stopped")?,e.pins)?;
                     assessed["transport"]=t.receipt.clone();
-                    let identified=support::identify(&input,&r,p,index,t)?;
+                    assessed["frontier"]["completion_mass_slack"]=json!(frontier.boundary().map(|m|qs(&t.mass.sub(&m))));
+                    let identified=frontier.identify(t)?;
                     assessed["horizon"]=identified.receipt();
+                    assessed["frontier"]["at_evidence"]=identified.economics.limits(&identified.bound)?;
                     if !identified.beats_hold(){return Err("no positive paired improvement".into());}
                     let rate=identified.bound.positive_lower.clone();
                     let epoch=e.epoch.ok_or("no armed verifier in this run")?;

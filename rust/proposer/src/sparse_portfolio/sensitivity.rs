@@ -2,10 +2,12 @@
 //! active region is x_B + B⁻¹ Δb ≥ 0 and r_N + Δc_N − Δc_B B⁻¹ A_N ≥ 0.
 //! No second inverse: B⁻¹ is already indexed by the original slack columns.
 //! `advance` visits only the affected dictionary entries and never pivots.
-//! It produces a search hint, NOT a checked order, funding or cash claim.
-//! `certify` rebinds the complete current LP to the independent exact kernel.
+//! The exact kernel binds and certifies each replacement against its own
+//! fixed incidence indexes. A certified LP is not authorization to trade.
 use super::{invalid, ProposerError, SparseMatrix, SparseSolution, Tableau};
+use crate::qmath::verdict_to_result;
 use exact::num::Q;
+use exact::sparse::incremental::{Certified, Delta};
 use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, ProposerError>;
@@ -23,7 +25,7 @@ pub struct Update<'a> {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Region {
-    /// Updated untrusted optimum, including the mixed Δc_B B⁻¹ Δb term.
+    /// Updated exact optimum, including the mixed Δc_B B⁻¹ Δb term.
     Inside {
         objective: Q,
     },
@@ -112,13 +114,18 @@ impl Basis {
 }
 
 pub struct Book {
-    matrix: SparseMatrix,
-    b: Vec<Q>,
-    c: Vec<Q>,
+    certificate: Certified,
     basis: Basis,
-    objective: Q,
     native: usize,
-    revision: u64,
+}
+
+fn replacements(old: &[Q], new: &[Q]) -> Vec<(usize, Q)> {
+    old.iter()
+        .zip(new)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(j, (_, v))| (j, v.clone()))
+        .collect()
 }
 
 fn valid(changes: &[(usize, Q)], length: usize) -> bool {
@@ -160,22 +167,33 @@ impl Book {
             Tableau::new(&matrix, &b, &c, native)?
         };
         t.primal()?;
-        let objective = t.solution(&matrix, &b, &c)?.objective;
+        let (x, y) = t.witness(&matrix);
+        let certificate = verdict_to_result(Certified::start(matrix, b, c, x, y, revision))?;
         Ok(Self {
-            matrix,
-            b,
-            c,
+            certificate,
             basis: Basis::index(t),
-            objective,
             native,
-            revision,
         })
     }
 
+    /// Borrow the full certificate at this cut without reconstructing vectors.
+    pub fn certified(&self) -> &Certified {
+        &self.certificate
+    }
+
+    pub fn solution(&self) -> SparseSolution {
+        SparseSolution {
+            primal: self.certificate.primal().to_vec(),
+            dual: self.certificate.dual().to_vec(),
+            objective: self.certificate.objective().clone(),
+            pivots: self.basis.table.pivots,
+        }
+    }
+
     fn validate(&self, u: &Update<'_>) -> Result<()> {
-        if u.from != self.revision
+        if u.from != self.certificate.revision()
             || u.to <= u.from
-            || !valid(u.bounds, self.b.len())
+            || !valid(u.bounds, self.certificate.bounds().len())
             || !valid(u.costs, self.native)
         {
             return Err(invalid(
@@ -185,24 +203,26 @@ impl Book {
         Ok(())
     }
 
-    fn commit(&mut self, u: &Update<'_>, objective: Q) {
-        for (i, b) in u.bounds {
-            self.b[*i] = b.clone();
-        }
-        for (j, c) in u.costs {
-            self.c[*j] = c.clone();
-        }
-        self.objective = objective;
-        self.revision = u.to;
+    fn check(&mut self, u: &Update<'_>, primal: &[(usize, Q)], dual: &[(usize, Q)]) -> Result<Q> {
+        verdict_to_result(self.certificate.advance(&Delta {
+            from: u.from,
+            to: u.to,
+            bounds: u.bounds,
+            costs: u.costs,
+            primal,
+            dual,
+        }))
     }
 
     /// No full scans or pivots. A batch is simultaneous, never a sequence of
     /// intermediate economic cuts. An exit retains the prior basis unchanged.
     pub fn advance(&mut self, u: &Update<'_>) -> Result<Region> {
         self.validate(u)?;
-        let rhs = self.basis.rhs(self.native, &self.b, u.bounds);
+        let rhs = self
+            .basis
+            .rhs(self.native, self.certificate.bounds(), u.bounds);
         let t = &self.basis.table;
-        let mut value = self.objective.clone();
+        let mut primal = Vec::with_capacity(rhs.len());
         for (&i, x) in &rhs {
             let j = t.basic[i];
             if x.is_negative() {
@@ -211,9 +231,13 @@ impl Book {
                     value: x.clone(),
                 });
             }
-            value = value.add(&self.c[j].mul(&x.sub(&t.rhs[i])));
+            if *x != t.rhs[i] {
+                primal.push((j, x.clone()));
+            }
         }
-        let prices = self.basis.costs(&self.c, u.costs);
+        primal.sort_unstable_by_key(|(j, _)| *j);
+        let prices = self.basis.costs(self.certificate.costs(), u.costs);
+        let mut dual = Vec::new();
         for (&j, v) in &prices {
             if v.is_negative() {
                 return Ok(Region::DualExit {
@@ -222,21 +246,21 @@ impl Book {
                 });
             }
         }
-        for (j, c) in u.costs {
-            if let Some(i) = self.basis.row[*j] {
-                let x = match rhs.get(&i) {
-                    Some(v) => v,
-                    None => &t.rhs[i],
-                };
-                value = value.add(&c.sub(&self.c[*j]).mul(x));
+        // Zero-cost slack j is the identity column for row j−native.
+        // Its reduced cost equals minus that row's dual variable.
+        for (&j, v) in prices.range(self.native..) {
+            let y = v.neg();
+            let i = j - self.native;
+            if y != self.certificate.dual()[i] {
+                dual.push((i, y));
             }
         }
+        let value = self.check(u, &primal, &dual)?;
         for (i, x) in rhs {
             self.basis.table.rhs[i] = x;
         }
         self.basis.install(prices);
         self.basis.table.pivots = 0;
-        self.commit(u, value.clone());
         Ok(Region::Inside { objective: value })
     }
 
@@ -247,25 +271,28 @@ impl Book {
         self.validate(u)?;
         let mut t = self.basis.table.clone();
         t.pivots = 0;
-        for (i, x) in self.basis.rhs(self.native, &self.b, u.bounds) {
+        for (i, x) in self
+            .basis
+            .rhs(self.native, self.certificate.bounds(), u.bounds)
+        {
             t.rhs[i] = x;
         }
         t.dual()?;
         let mut next = Basis::index(t);
-        next.install(next.costs(&self.c, u.costs));
+        next.install(next.costs(self.certificate.costs(), u.costs));
         next.table.primal()?;
-        let mut b = self.b.clone();
-        let mut c = self.c.clone();
-        for (i, v) in u.bounds {
-            b[*i] = v.clone();
-        }
-        for (j, v) in u.costs {
-            c[*j] = v.clone();
-        }
-        let solution = next.table.solution(&self.matrix, &b, &c)?;
+        let (primal, dual) = next.table.witness(self.certificate.matrix());
+        let dx = replacements(self.certificate.primal(), &primal);
+        let dy = replacements(self.certificate.dual(), &dual);
+        let objective = self.check(u, &dx, &dy)?;
+        let pivots = next.table.pivots;
         self.basis = Basis::index(next.table);
-        self.commit(u, solution.objective.clone());
-        Ok(solution)
+        Ok(SparseSolution {
+            primal,
+            dual,
+            objective,
+            pivots,
+        })
     }
 
     /// Require the caller's complete reconstruction, including untouched rows.
@@ -276,13 +303,21 @@ impl Book {
         c: &[Q],
         revision: u64,
     ) -> Result<SparseSolution> {
-        if revision != self.revision || matrix != &self.matrix || b != self.b || c != self.c {
+        let cert = &self.certificate;
+        if revision != cert.revision()
+            || matrix != cert.matrix()
+            || b != cert.bounds()
+            || c != cert.costs()
+        {
             return Err(invalid("current LP differs from compiled cut"));
         }
         let sol = self.basis.table.solution(matrix, b, c)?;
-        if sol.objective != self.objective {
+        if sol.objective != *cert.objective()
+            || sol.primal != cert.primal()
+            || sol.dual != cert.dual()
+        {
             return Err(ProposerError::VerificationFailed(
-                "incremental objective differs".into(),
+                "incremental witness differs".into(),
             ));
         }
         Ok(sol)

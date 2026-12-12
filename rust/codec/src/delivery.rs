@@ -5,6 +5,40 @@ use crate::{DecodeError, SessionDecoder};
 use serde_json::Value;
 use view::Event;
 
+/// Transport fields of the single named regular print in this receipt.
+/// A sequence is a publisher coordinate, never a claim of gapless delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradeDelivery {
+    pub stream: u64,
+    pub sid: u64,
+    pub sequence: Option<u64>,
+    pub event_wall_ns: u64,
+    pub sending_wall_ns: u64,
+    pub resolution_ns: u64,
+}
+impl TradeDelivery {
+    pub(crate) fn from_millis(
+        stream: u64,
+        sid: u64,
+        sequence: Option<u64>,
+        event: i64,
+        sent: i64,
+    ) -> Option<Self> {
+        const MS: u64 = 1_000_000;
+        if sid == 0 || event <= 0 || sent < event || sequence == Some(0) {
+            return None;
+        }
+        Some(Self {
+            stream,
+            sid,
+            sequence,
+            event_wall_ns: event.unsigned_abs().checked_mul(MS)?,
+            sending_wall_ns: sent.unsigned_abs().checked_mul(MS)?,
+            resolution_ns: MS,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Delivery {
     pub retire: bool,

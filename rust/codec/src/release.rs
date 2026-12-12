@@ -3,14 +3,14 @@
 use exact::{
     instant::{Precision, UtcInstant},
     name::{Clock, Scoped},
-    num::{Mag, PosMag},
-    schema::{ByteSpan, Passage, SourceVersion},
+    num::PosMag,
+    schema::{Passage, SourceVersion},
 };
 use serde_json::Value;
 mod columns;
 use std::{collections::BTreeMap, sync::OnceLock};
 use view::{
-    release::{Observation, Series},
+    release::{Bulletin, Observation, Series},
     Event, Stamp,
 };
 
@@ -23,62 +23,13 @@ fn unique<'a>(mut hits: impl Iterator<Item = &'a str>, name: &str) -> Result<&'a
     }
     Ok(v)
 }
-struct Layer<'a> {
-    stamp: &'a str,
-    body: &'a str,
-    wire: &'a str,
-    base: Option<usize>,
-}
-impl Layer<'_> {
-    fn address(&self, at: usize, length: usize) -> Result<(usize, usize), String> {
-        let Some(base) = self.base else {
-            return Ok((at, at + length));
-        };
-        let width = |x: &str| {
-            serde_json::to_string(x)
-                .map(|s| s.len() - 2)
-                .map_err(|e| e.to_string())
-        };
-        let start = base + width(&self.body[..at])?;
-        let stop = start + width(&self.body[at..at + length])?;
-        if self.wire.get(start..stop) != self.body.get(at..at + length) {
-            return Err("encoded non-verbatim release field".into());
-        }
-        Ok((start, stop))
-    }
-}
-fn projection(
-    spec: &Value,
-    layer: Layer<'_>,
-    version: &SourceVersion,
-    seq: u64,
-    stamp: Stamp,
-) -> Result<Observation, String> {
-    let raw = layer.body;
-    let part = layer.stamp;
+fn projection(spec: &Value, bulletin: &Bulletin, stamp: Stamp) -> Result<Observation, String> {
+    let raw = &bulletin.text;
     let field = |key: &str| {
         spec[key]
             .as_str()
             .ok_or_else(|| format!("missing schema {key}"))
     };
-    if part.len() != 12 || !part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("invalid release stamp".into());
-    }
-    let utc = format!(
-        "{}-{}-{}T{}:{}:00Z",
-        &part[..4],
-        &part[4..6],
-        &part[6..8],
-        &part[8..10],
-        &part[10..]
-    );
-    let instant =
-        crate::num::parse_rfc3339(field("party")?, &utc).ok_or("invalid publication date")?;
-    let published_at = UtcInstant::on(
-        Clock::of(Scoped::of(b"clock", field("party")?.as_bytes())),
-        instant.ticks_ns().clone(),
-        Precision::of(PosMag::from_u64(60_000_000_000).expect("minute")),
-    );
     let lines = || raw.lines().map(str::trim).filter(|l| !l.is_empty());
     let header = field("header")?;
     let product = field("product")?;
@@ -93,10 +44,8 @@ fn projection(
         }),
         "publication header",
     )?;
-    if stamp_row
-        .split_whitespace()
-        .nth(header.split_whitespace().count())
-        != Some(&part[6..])
+    if stamp_row.split_whitespace().nth(2)
+        != Some(bulletin.issue_label.get(6..).ok_or("invalid date")?)
     {
         return Err("publication header and address disagree".into());
     }
@@ -153,16 +102,7 @@ fn projection(
         if body.is_empty() || raw.get(index..index + body.len()) != Some(body) {
             return Err("invalid release span".into());
         }
-        let (start, stop) = layer.address(index, body.len())?;
-        let span = ByteSpan::of(
-            Mag::from_u64(u64::try_from(start).map_err(|_| "span overflow")?),
-            Mag::from_u64(u64::try_from(stop).map_err(|_| "span overflow")?),
-        )
-        .ok_or("invalid span")?;
-        Ok(Passage {
-            version: version.clone(),
-            span,
-        })
+        bulletin.cite(index..index + body.len())
     };
     let mut fields = BTreeMap::new();
     for (k, v) in [
@@ -194,7 +134,7 @@ fn projection(
         unit: field("unit")?.into(),
     };
     Ok(Observation {
-        seq,
+        seq: bulletin.seq,
         stamp,
         series,
         fields,
@@ -204,15 +144,24 @@ fn projection(
         official: None,
         status: None,
         numeric: exact::decimal::read(literal.as_bytes(), exact::decimal::Exponents::None),
-        published_at: Some(published_at),
+        published_at: Some(bulletin.issued.clone()),
         valid_at: None,
         revision_seq: None,
         supersedes: None,
         scale: None,
     })
 }
-/// Only public SourceServed bodies verified in this fold can be decoded.
+/// A decoded publication and its wire fields share one byte index. The
+/// bulletin travels only on its receipt; the versioned source retains bytes.
+#[derive(Default)]
+pub struct Publication {
+    pub observations: Vec<Observation>,
+    pub bulletin: Option<Bulletin>,
+}
 pub fn decode(event: &Event, seq: u64, stamp: Stamp) -> Result<Vec<Observation>, String> {
+    Ok(publication(event, seq, stamp)?.observations)
+}
+pub fn publication(event: &Event, seq: u64, stamp: Stamp) -> Result<Publication, String> {
     let Event::SourceServed {
         source,
         digest,
@@ -222,136 +171,163 @@ pub fn decode(event: &Event, seq: u64, stamp: Stamp) -> Result<Vec<Observation>,
         ..
     } = event
     else {
-        return Ok(vec![]);
+        return Ok(Publication::default());
     };
     if source.id().registry() != b"url" {
-        return Ok(vec![]);
+        return Ok(Publication::default());
     }
-    let Ok(url) = std::str::from_utf8(source.id().code()) else {
-        return Ok(vec![]);
+    let url = std::str::from_utf8(source.id().code()).map_err(|e| e.to_string())?;
+    let version = SourceVersion {
+        source: source.clone(),
+        digest: digest.clone(),
     };
-    static SCHEMAS: OnceLock<Vec<Value>> = OnceLock::new();
-    let schemas = SCHEMAS
-        .get_or_init(|| serde_json::from_str(include_str!("release.json")).expect("table schemas"));
-    let mut out = columns::decode(
-        url,
-        bytes,
-        &SourceVersion {
-            source: source.clone(),
-            digest: digest.clone(),
-        },
-        seq,
-        stamp,
-    )?;
-    for row in &mut out {
+    let mut observations = columns::decode(url, bytes, &version, seq, stamp)?;
+    for row in &mut observations {
         row.supersedes = supersedes.clone();
         row.published_at = published_at.clone();
     }
-    for schema in schemas {
-        let prefix = schema["prefix"].as_str().ok_or("no archive")?;
-        let suffix = schema["suffix"].as_str().ok_or("no product")?;
-        let Some((base, token)) = url.rsplit_once('/') else {
-            continue;
-        };
-        let root = &url[..base.len() + 1];
-        let direct = (schema["json_prefix"].as_str() == Some(root))
-            .then_some(token)
-            .filter(|id| {
-                id.len() == 36
-                    && id.bytes().enumerate().all(|(i, c)| {
-                        if matches!(i, 8 | 13 | 18 | 23) {
-                            c == b'-'
-                        } else {
-                            c.is_ascii_hexdigit()
-                        }
-                    })
-            });
-        let archive = token
-            .get(..12)
-            .filter(|_| root == prefix && token.get(12..) == Some(suffix));
-        if direct.is_none() && archive.is_none() {
+    static SCHEMAS: OnceLock<Vec<Value>> = OnceLock::new();
+    let schemas = SCHEMAS
+        .get_or_init(|| serde_json::from_str(include_str!("release.json")).expect("table schemas"));
+    let mut bulletin = None;
+    for spec in schemas {
+        if bulletin.is_none() {
+            bulletin = envelope(spec, url, &version, bytes, seq)?;
+        }
+        let Some(b) = &bulletin else { continue };
+        if spec["product"] != b.product {
             continue;
         }
-        if &view::source::sha256_digest(bytes) != digest {
-            return Err("release digest mismatch".into());
+        if spec["issuingOffice"] != b.office || spec["wmoCollectiveId"] != b.heading {
+            return Err("conflicting release header".into());
         }
-        let version = SourceVersion {
-            source: source.clone(),
-            digest: digest.clone(),
-        };
-        let wire = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-        let mut item = if let Some(id) = direct {
-            let v: Value = serde_json::from_str(wire).map_err(|e| e.to_string())?;
-            if v["id"] != id || v["@id"] != url {
-                return Err("issuer identity differs from document address".into());
-            }
-            let body = v["productText"].as_str().ok_or("no product text")?;
-            if !body.lines().any(|l| schema["product"] == l.trim()) {
-                continue;
-            }
-            if v["productCode"] != schema["productCode"]
-                || v["issuingOffice"] != schema["issuingOffice"]
-                || v["wmoCollectiveId"] != schema["wmoCollectiveId"]
-            {
-                return Err("conflicting release header".into());
-            }
-            let encoded = serde_json::to_string(body).map_err(|e| e.to_string())?;
-            let mut fields = wire.split("\"productText\"");
-            let before = fields.next().ok_or("invalid document")?;
-            let field = fields.next().ok_or("missing text")?;
-            let (gap, value) = field.split_once(':').ok_or("unbound product text")?;
-            let value = value.trim_start();
-            if fields.next().is_some()
-                || !gap.trim().is_empty()
-                || value.get(..encoded.len()) != Some(encoded.as_str())
-                || before.trim_end().is_empty()
-            {
-                return Err("ambiguous or noncanonical product text".into());
-            }
-            let offset = value.as_ptr().addr() - wire.as_ptr().addr();
-            let ts = v["issuanceTime"].as_str().ok_or("no publication time")?;
-            if !(ts.get(19..) == Some("+00:00") || ts.get(19..) == Some("Z"))
-                || crate::num::parse_rfc3339("release", ts).is_none()
-            {
-                return Err("invalid publication UTC".into());
-            }
-            let date: String = ts.chars().filter(char::is_ascii_digit).take(12).collect();
-            projection(
-                schema,
-                Layer {
-                    stamp: &date,
-                    body,
-                    wire,
-                    base: Some(offset + 1),
-                },
-                &version,
-                seq,
-                stamp,
-            )?
-        } else {
-            let address = archive.ok_or("invalid publication locator")?;
-            projection(
-                schema,
-                Layer {
-                    stamp: address,
-                    body: wire,
-                    wire,
-                    base: None,
-                },
-                &version,
-                seq,
-                stamp,
-            )?
-        };
+        let mut item = projection(spec, b, stamp)?;
         if published_at
             .as_ref()
-            .zip(item.published_at.as_ref())
-            .is_some_and(|(a, b)| a.strictly_before(b) || b.strictly_before(a))
+            .is_some_and(|a| a.strictly_before(&b.issued) || b.issued.strictly_before(a))
         {
             return Err("conflicting publication instants".into());
         }
         item.supersedes = supersedes.clone();
-        out.push(item);
+        observations.push(item);
     }
-    Ok(out)
+    Ok(Publication {
+        observations,
+        bulletin,
+    })
+}
+
+fn envelope(
+    spec: &Value,
+    url: &str,
+    v: &SourceVersion,
+    bytes: &[u8],
+    seq: u64,
+) -> Result<Option<Bulletin>, String> {
+    let Some((base, token)) = url.rsplit_once('/') else {
+        return Ok(None);
+    };
+    let root = &url[..base.len() + 1];
+    let direct = spec["json_prefix"].as_str() == Some(root)
+        && token.len() == 36
+        && token.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if !direct && spec["prefix"].as_str() != Some(root) {
+        return Ok(None);
+    }
+    if view::source::sha256_digest(bytes) != v.digest {
+        return Err("publication digest mismatch".into());
+    }
+    let wire = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let (text, boundaries, issue, heading, office, product) = if direct {
+        let doc: Value = serde_json::from_str(wire).map_err(|e| e.to_string())?;
+        let field = |k: &str| {
+            doc[k]
+                .as_str()
+                .ok_or_else(|| format!("missing publication {k}"))
+        };
+        if field("id")? != token || field("@id")? != url {
+            return Err("issuer identity differs from document address".into());
+        }
+        let body = field("productText")?;
+        let stamp = field("issuanceTime")?;
+        if !matches!(stamp.get(19..), Some("+00:00" | "Z"))
+            || crate::num::parse_rfc3339("release", stamp).is_none()
+        {
+            return Err("invalid publication UTC".into());
+        }
+        let label = stamp
+            .chars()
+            .filter(char::is_ascii_digit)
+            .take(12)
+            .collect::<String>();
+        (
+            body.to_owned(),
+            columns::text_offsets(bytes, &doc, "/productText")?,
+            label,
+            field("wmoCollectiveId")?.to_owned(),
+            field("issuingOffice")?.to_owned(),
+            field("productCode")?.to_owned(),
+        )
+    } else {
+        let mut fields = token.split('-');
+        let (Some(label), Some(office), Some(heading), Some(product)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("invalid archived bulletin address".into());
+        };
+        (
+            wire.to_owned(),
+            (0..=wire.len()).collect(),
+            label.into(),
+            heading.into(),
+            office.into(),
+            product.into(),
+        )
+    };
+    if issue.len() != 12 || !issue.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid release stamp".into());
+    }
+    let utc = format!(
+        "{}-{}-{}T{}:{}:00Z",
+        &issue[..4],
+        &issue[4..6],
+        &issue[6..8],
+        &issue[8..10],
+        &issue[10..]
+    );
+    let instant = crate::num::parse_rfc3339(&office, &utc).ok_or("invalid publication date")?;
+    let issued = UtcInstant::on(
+        Clock::of(Scoped::of(b"clock", office.as_bytes())),
+        instant.ticks_ns().clone(),
+        Precision::of(PosMag::from_u64(60_000_000_000).expect("minute")),
+    );
+    let mut body = text.lines().map(str::trim).filter(|s| !s.is_empty());
+    let Some(header) = body.find(|line| line.split_whitespace().next() == Some(&heading)) else {
+        return Err("publication heading absent".into());
+    };
+    let pil = body.next().ok_or("no product identifier")?;
+    if header.split_whitespace().nth(1) != Some(&office)
+        || (direct && pil.get(..product.len()) != Some(&product))
+        || (!direct && pil != product)
+    {
+        return Err("publication and archive disagree".into());
+    }
+    let product = pil.to_owned();
+    Ok(Some(Bulletin {
+        version: v.clone(),
+        seq,
+        text,
+        boundaries,
+        office,
+        heading,
+        issued,
+        issue_label: issue,
+        product,
+    }))
 }

@@ -1000,7 +1000,7 @@ impl TapeWriter {
         Ok(writer)
     }
     pub fn ingest(&self,stamp:crate::clock::Stamp,record:Record,class:StorageClass)->io::Result<()>{
-        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class)
+        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class).map(drop)
     }
     pub fn live_failed(&self)->bool{self.live.as_ref().is_some_and(|live|live.failed())}
     fn ordered(&self)->io::Result<Option<std::sync::MutexGuard<'_,crate::live::Front>>>{
@@ -1094,6 +1094,15 @@ impl TapeWriter {
                 io::ErrorKind::InvalidInput,
                 "only transient Record::Frame records may use StorageClass::Rolling",
             ));
+        }
+        if let Some(live)=&self.live {
+            if matches!(record,Record::Frame{..}) {
+                // Publish non-durable origin and governing frames through the
+                // same ingress, not through a barrier under the sequencer lock.
+                let env=live.ingest(now(),record,class)?;
+                live.visible()?;
+                return Ok(Arc::unwrap_or_clone(env));
+            }
         }
         self.append_inner(record, class, false, &[], None)
     }
@@ -1796,6 +1805,7 @@ impl TapeWriter {
 
     /// Next sequence number to be assigned.
     pub fn next_seq(&self) -> Seq {
+        if let Some(live)=&self.live{return live.next_seq();}
         let guard = self.inner.lock().expect("tape mutex poisoned");
         guard.next_seq
     }
@@ -1886,7 +1896,7 @@ impl TapeWriter {
         }
         guard.closed = true;
         guard.subscribers.clear();
-        if let Some(f)=&mut front { f.committed(&env)?; f.finish(); }
+        if let Some(f)=&mut front { f.committed(&env)?; f.finish(&guard.dir); }
         guard.lock = None;
         Ok(env.seq)
     }

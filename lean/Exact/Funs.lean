@@ -36115,8 +36115,1189 @@ impl_def schema.FixBasis.Insts.CoreCmpEq : core.cmp.Eq schema.FixBasis := {
     schema.FixBasis.Insts.CoreCmpEq
 }
 
+/-- [exact::sparse::incremental::ordered]: loop body 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 64:4-71:1 -/
+@[rust_loop_body]
+def sparse.incremental.ordered_loop.body
+  (edits : Slice (Std.Usize × num.Q)) (len : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len edits
+  if i < i1
+  then
+    let (i2, _) ← Slice.index_usize edits i
+    if i2 >= len
+    then ok (done false)
+    else
+      if i > 0#usize
+      then
+        let i3 ← i - 1#usize
+        let (i4, _) ← Slice.index_usize edits i3
+        if i4 >= i2
+        then ok (done false)
+        else let i5 ← i + 1#usize
+             ok (cont i5)
+      else let i3 ← i + 1#usize
+           ok (cont i3)
+  else ok (done true)
+
+/-- [exact::sparse::incremental::ordered]: loop 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 64:4-71:1 -/
+@[rust_loop]
+def sparse.incremental.ordered_loop
+  (edits : Slice (Std.Usize × num.Q)) (len : Std.Usize) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => sparse.incremental.ordered_loop.body edits len i1)
+    i
+
+/-- [exact::sparse::incremental::ordered]:
+    Source: 'exact/src/sparse/incremental.rs', lines 62:0-71:1 -/
+@[reducible]
+def sparse.incremental.ordered
+  (edits : Slice (Std.Usize × num.Q)) (len : Std.Usize) : Result Bool := do
+  sparse.incremental.ordered_loop edits len 0#usize
+
+/-- [exact::sparse::incremental::revalue]:
+    Source: 'exact/src/sparse/incremental.rs', lines 75:0-79:1 -/
+def sparse.incremental.revalue
+  (total : num.Q) (old_point : num.Q) (old_price : num.Q) (new_point : num.Q)
+  (new_price : num.Q) :
+  Result num.Q
+  := do
+  let q ← num.Q.mul old_point old_price
+  let q1 ← num.Q.sub total q
+  let q2 ← num.Q.mul new_point new_price
+  num.Q.add q1 q2
+
+/-- [exact::sparse::incremental::scatter]:
+    Source: 'exact/src/sparse/incremental.rs', lines 81:0-83:1 -/
+def sparse.incremental.scatter
+  (margin : num.Q) (coefficient : num.Q) (delta : num.Q) : Result num.Q := do
+  let q ← num.Q.mul coefficient delta
+  num.Q.sub margin q
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::new]: loop body 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 90:8-94:9 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.new_loop.body
+  (point : alloc.vec.Vec num.Q)
+  (edges : alloc.vec.Vec (alloc.vec.Vec (Std.Usize × num.Q)))
+  (slots : alloc.vec.Vec Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec (Std.Usize × num.Q))) ×
+    (alloc.vec.Vec Std.Usize) × Std.Usize) ((alloc.vec.Vec (alloc.vec.Vec
+    (Std.Usize × num.Q))) × (alloc.vec.Vec Std.Usize)))
+  := do
+  let i1 := alloc.vec.Vec.len point
+  if i < i1
+  then
+    let edges1 ←
+      alloc.vec.Vec.push edges (alloc.vec.Vec.new (Std.Usize × num.Q))
+    let slots1 ← alloc.vec.Vec.push slots 0#usize
+    let i2 ← i + 1#usize
+    ok (cont (edges1, slots1, i2))
+  else ok (done (edges, slots))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::new]: loop 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 90:8-94:9 -/
+@[rust_loop]
+def sparse.incremental.Axis.new_loop
+  (point : alloc.vec.Vec num.Q)
+  (edges : alloc.vec.Vec (alloc.vec.Vec (Std.Usize × num.Q)))
+  (slots : alloc.vec.Vec Std.Usize) (i : Std.Usize) :
+  Result ((alloc.vec.Vec (alloc.vec.Vec (Std.Usize × num.Q))) ×
+    (alloc.vec.Vec Std.Usize))
+  := do
+  loop
+    (fun (edges1, slots1, i1) => sparse.incremental.Axis.new_loop.body point
+      edges1 slots1 i1)
+    (edges, slots, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::new]:
+    Source: 'exact/src/sparse/incremental.rs', lines 86:4-102:5 -/
+def sparse.incremental.Axis.new
+  (point : alloc.vec.Vec num.Q) (price : alloc.vec.Vec num.Q)
+  (margin : alloc.vec.Vec num.Q) :
+  Result sparse.incremental.Axis
+  := do
+  let (edges, slots) ←
+    sparse.incremental.Axis.new_loop point (alloc.vec.Vec.new (alloc.vec.Vec
+      (Std.Usize × num.Q))) (alloc.vec.Vec.new Std.Usize) 0#usize
+  ok { point, price, margin, edges, slots }
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::slot]:
+    Source: 'exact/src/sparse/incremental.rs', lines 104:4-118:5 -/
+def sparse.incremental.Axis.slot
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (index : Std.Usize) :
+  Result (Std.Usize × sparse.incremental.Axis × (alloc.vec.Vec
+    sparse.incremental.Change))
+  := do
+  let k ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      self.slots index
+  let i := alloc.vec.Vec.len changes
+  if k < i
+  then
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes k
+    if c.index = index
+    then ok (k, self, changes)
+    else
+      let next := alloc.vec.Vec.len changes
+      let q ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          self.point index
+      let q1 ← num.Q.Insts.CoreCloneClone.clone q
+      let q2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          self.price index
+      let q3 ← num.Q.Insts.CoreCloneClone.clone q2
+      let q4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          self.margin index
+      let q5 ← num.Q.Insts.CoreCloneClone.clone q4
+      let changes1 ←
+        alloc.vec.Vec.push changes
+          ({ index, point := q1, price := q3, margin := q5 } :
+          sparse.incremental.Change)
+      let (_, index_mut_back) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          Std.Usize) self.slots index
+      let v := index_mut_back next
+      ok (next, { self with slots := v }, changes1)
+  else
+    let next := alloc.vec.Vec.len changes
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.point index
+    let q1 ← num.Q.Insts.CoreCloneClone.clone q
+    let q2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.price index
+    let q3 ← num.Q.Insts.CoreCloneClone.clone q2
+    let q4 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.margin index
+    let q5 ← num.Q.Insts.CoreCloneClone.clone q4
+    let changes1 ←
+      alloc.vec.Vec.push changes
+        ({ index, point := q1, price := q3, margin := q5 } :
+        sparse.incremental.Change)
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        self.slots index
+    let v := index_mut_back next
+    ok (next, { self with slots := v }, changes1)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop body 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 129:8-133:9 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.stage_loop0.body
+  (points : Slice (Std.Usize × num.Q)) (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (i : Std.Usize) :
+  Result (ControlFlow (sparse.incremental.Axis × (alloc.vec.Vec
+    sparse.incremental.Change) × Std.Usize) (sparse.incremental.Axis ×
+    (alloc.vec.Vec sparse.incremental.Change)))
+  := do
+  let i1 := Slice.len points
+  if i < i1
+  then
+    let (i2, q) ← Slice.index_usize points i
+    let (k, self1, changes1) ← sparse.incremental.Axis.slot self changes i2
+    let q1 ← num.Q.Insts.CoreCloneClone.clone q
+    let (c, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes1 k
+    let i3 ← i + 1#usize
+    let changes2 := index_mut_back { c with point := q1 }
+    ok (cont (self1, changes2, i3))
+  else ok (done (self, changes))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 129:8-133:9 -/
+@[rust_loop]
+def sparse.incremental.Axis.stage_loop0
+  (self : sparse.incremental.Axis) (points : Slice (Std.Usize × num.Q))
+  (changes : alloc.vec.Vec sparse.incremental.Change) (i : Std.Usize) :
+  Result (sparse.incremental.Axis × (alloc.vec.Vec sparse.incremental.Change))
+  := do
+  loop
+    (fun (self1, changes1, i1) => sparse.incremental.Axis.stage_loop0.body
+      points self1 changes1 i1)
+    (self, changes, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop body 1:
+    Source: 'exact/src/sparse/incremental.rs', lines 135:8-142:9 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.stage_loop1.body
+  (prices : Slice (Std.Usize × num.Q)) (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (i : Std.Usize) :
+  Result (ControlFlow (sparse.incremental.Axis × (alloc.vec.Vec
+    sparse.incremental.Change) × Std.Usize) (sparse.incremental.Axis ×
+    (alloc.vec.Vec sparse.incremental.Change)))
+  := do
+  let i1 := Slice.len prices
+  if i < i1
+  then
+    let (j, q) ← Slice.index_usize prices i
+    let (k, self1, changes1) ← sparse.incremental.Axis.slot self changes j
+    let q1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self1.price j
+    let delta ← num.Q.sub q q1
+    let q2 ← num.Q.Insts.CoreCloneClone.clone q
+    let (c, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes1 k
+    let changes2 := index_mut_back { c with price := q2 }
+    let c1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes2 k
+    let q3 ← num.Q.add c1.margin delta
+    let (c2, index_mut_back1) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes2 k
+    let i2 ← i + 1#usize
+    let changes3 := index_mut_back1 { c2 with margin := q3 }
+    ok (cont (self1, changes3, i2))
+  else ok (done (self, changes))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop 1:
+    Source: 'exact/src/sparse/incremental.rs', lines 135:8-142:9 -/
+@[rust_loop]
+def sparse.incremental.Axis.stage_loop1
+  (self : sparse.incremental.Axis) (prices : Slice (Std.Usize × num.Q))
+  (changes : alloc.vec.Vec sparse.incremental.Change) (i : Std.Usize) :
+  Result (sparse.incremental.Axis × (alloc.vec.Vec sparse.incremental.Change))
+  := do
+  loop
+    (fun (self1, changes1, i1) => sparse.incremental.Axis.stage_loop1.body
+      prices self1 changes1 i1)
+    (self, changes, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop body 3:
+    Source: 'exact/src/sparse/incremental.rs', lines 150:16-154:17 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.stage_loop2_loop0.body
+  (delta : num.Q) (edges : alloc.vec.Vec (Std.Usize × num.Q))
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (h : Std.Usize) :
+  Result (ControlFlow (sparse.incremental.Axis × (alloc.vec.Vec
+    sparse.incremental.Change) × Std.Usize) (sparse.incremental.Axis ×
+    (alloc.vec.Vec sparse.incremental.Change)))
+  := do
+  let i := alloc.vec.Vec.len edges
+  if h < i
+  then
+    let (i1, q) ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Std.Usize ×
+        num.Q)) edges h
+    let (k, self1, changes1) ← sparse.incremental.Axis.slot self changes i1
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes1 k
+    let q1 ← sparse.incremental.scatter c.margin q delta
+    let (c1, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes1 k
+    let h1 ← h + 1#usize
+    let changes2 := index_mut_back { c1 with margin := q1 }
+    ok (cont (self1, changes2, h1))
+  else ok (done (self, changes))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop 3:
+    Source: 'exact/src/sparse/incremental.rs', lines 150:16-154:17 -/
+@[rust_loop]
+def sparse.incremental.Axis.stage_loop2_loop0
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (delta : num.Q)
+  (edges : alloc.vec.Vec (Std.Usize × num.Q)) (h : Std.Usize) :
+  Result (sparse.incremental.Axis × (alloc.vec.Vec sparse.incremental.Change))
+  := do
+  loop
+    (fun (self1, changes1, h1) =>
+      sparse.incremental.Axis.stage_loop2_loop0.body delta edges self1 changes1
+      h1)
+    (self, changes, h)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop body 2:
+    Source: 'exact/src/sparse/incremental.rs', lines 144:8-157:9 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.stage_loop2.body
+  (other : sparse.incremental.Axis) (moves : Slice (Std.Usize × num.Q))
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (i : Std.Usize) :
+  Result (ControlFlow (sparse.incremental.Axis × (alloc.vec.Vec
+    sparse.incremental.Change) × Std.Usize) ((alloc.vec.Vec
+    sparse.incremental.Change) × sparse.incremental.Axis))
+  := do
+  let i1 := Slice.len moves
+  if i < i1
+  then
+    let (j, q) ← Slice.index_usize moves i
+    let q1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        other.point j
+    let delta ← num.Q.sub q q1
+    let b ← num.Q.is_zero delta
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont (self, changes, i2))
+    else
+      let edges ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec (Std.Usize × num.Q))) other.edges j
+      let (self1, changes1) ←
+        sparse.incremental.Axis.stage_loop2_loop0 self changes delta edges
+          0#usize
+      let i2 ← i + 1#usize
+      ok (cont (self1, changes1, i2))
+  else ok (done (changes, self))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]: loop 2:
+    Source: 'exact/src/sparse/incremental.rs', lines 144:8-157:9 -/
+@[rust_loop]
+def sparse.incremental.Axis.stage_loop2
+  (self : sparse.incremental.Axis) (other : sparse.incremental.Axis)
+  (moves : Slice (Std.Usize × num.Q))
+  (changes : alloc.vec.Vec sparse.incremental.Change) (i : Std.Usize) :
+  Result ((alloc.vec.Vec sparse.incremental.Change) × sparse.incremental.Axis)
+  := do
+  loop
+    (fun (self1, changes1, i1) => sparse.incremental.Axis.stage_loop2.body
+      other moves self1 changes1 i1)
+    (self, changes, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::stage]:
+    Source: 'exact/src/sparse/incremental.rs', lines 120:4-159:5 -/
+def sparse.incremental.Axis.stage
+  (self : sparse.incremental.Axis) (points : Slice (Std.Usize × num.Q))
+  (prices : Slice (Std.Usize × num.Q)) (other : sparse.incremental.Axis)
+  (moves : Slice (Std.Usize × num.Q)) :
+  Result ((alloc.vec.Vec sparse.incremental.Change) × sparse.incremental.Axis)
+  := do
+  let (self1, changes) ←
+    sparse.incremental.Axis.stage_loop0 self points (alloc.vec.Vec.new
+      sparse.incremental.Change) 0#usize
+  let (self2, changes1) ←
+    sparse.incremental.Axis.stage_loop1 self1 prices changes 0#usize
+  sparse.incremental.Axis.stage_loop2 self2 other moves changes1 0#usize
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::check]: loop body 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 164:8-201:5 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.check_loop.body
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (columns : Bool)
+  (objective : num.Q) (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) (certificate.Verdict
+    sparse.incremental.Patch))
+  := do
+  let i1 := alloc.vec.Vec.len changes
+  if i < i1
+  then
+    let cell ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.incremental.Change) changes i
+    if columns
+    then
+      let b ← num.Q.is_negative cell.point
+      if b
+      then
+        let q ← num.Q.neg cell.point
+        ok (done (certificate.Verdict.Refuted
+          certificate.WitnessKind.LpPrimalNegative
+          (certificate.WitnessLoc.Index cell.index) q))
+      else
+        let b1 ← num.Q.is_negative cell.margin
+        if b1
+        then
+          let q ← num.Q.neg cell.margin
+          ok (done (certificate.Verdict.Refuted
+            certificate.WitnessKind.LpDualInfeasible
+            (certificate.WitnessLoc.Index cell.index) q))
+        else
+          let q ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+              self.point cell.index
+          let q1 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+              self.price cell.index
+          let objective1 ←
+            sparse.incremental.revalue objective q q1 cell.point cell.price
+          let i2 ← i + 1#usize
+          ok (cont (objective1, i2))
+    else
+      let b ← num.Q.is_zero cell.margin
+      if b
+      then
+        let q ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+            self.point cell.index
+        let q1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+            self.price cell.index
+        let objective1 ←
+          sparse.incremental.revalue objective q q1 cell.point cell.price
+        let i2 ← i + 1#usize
+        ok (cont (objective1, i2))
+      else
+        let q ← num.Q.abs cell.margin
+        ok (done (certificate.Verdict.Refuted
+          certificate.WitnessKind.LpPrimalEquality
+          (certificate.WitnessLoc.Index cell.index) q))
+  else ok (done (certificate.Verdict.Established { changes, objective }))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::check]: loop 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 164:8-201:5 -/
+@[rust_loop]
+def sparse.incremental.Axis.check_loop
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (columns : Bool)
+  (objective : num.Q) (i : Std.Usize) :
+  Result (certificate.Verdict sparse.incremental.Patch)
+  := do
+  loop
+    (fun (objective1, i1) => sparse.incremental.Axis.check_loop.body self
+      changes columns objective1 i1)
+    (objective, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::check]:
+    Source: 'exact/src/sparse/incremental.rs', lines 161:4-201:5 -/
+def sparse.incremental.Axis.check
+  (self : sparse.incremental.Axis)
+  (changes : alloc.vec.Vec sparse.incremental.Change) (columns : Bool)
+  (total : num.Q) :
+  Result (certificate.Verdict sparse.incremental.Patch)
+  := do
+  let objective ← num.Q.Insts.CoreCloneClone.clone total
+  sparse.incremental.Axis.check_loop self changes columns objective 0#usize
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::commit]: loop body 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 205:8-212:9 -/
+@[rust_loop_body]
+def sparse.incremental.Axis.commit_loop.body
+  (changes : Slice sparse.incremental.Change) (self : sparse.incremental.Axis)
+  (i : Std.Usize) :
+  Result (ControlFlow (sparse.incremental.Axis × Std.Usize)
+    sparse.incremental.Axis)
+  := do
+  let i1 := Slice.len changes
+  if i < i1
+  then
+    let cell ← Slice.index_usize changes i
+    let q ← num.Q.Insts.CoreCloneClone.clone cell.point
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.point cell.index
+    let q1 ← num.Q.Insts.CoreCloneClone.clone cell.price
+    let (_, index_mut_back1) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.price cell.index
+    let q2 ← num.Q.Insts.CoreCloneClone.clone cell.margin
+    let (_, index_mut_back2) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.margin cell.index
+    let i2 ← i + 1#usize
+    let v := index_mut_back2 q2
+    let v1 := index_mut_back1 q1
+    let v2 := index_mut_back q
+    ok (cont ({ self with point := v2, price := v1, margin := v }, i2))
+  else ok (done self)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::commit]: loop 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 205:8-212:9 -/
+@[rust_loop]
+def sparse.incremental.Axis.commit_loop
+  (self : sparse.incremental.Axis) (changes : Slice sparse.incremental.Change)
+  (i : Std.Usize) :
+  Result sparse.incremental.Axis
+  := do
+  loop
+    (fun (self1, i1) => sparse.incremental.Axis.commit_loop.body changes self1
+      i1)
+    (self, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Axis}::commit]:
+    Source: 'exact/src/sparse/incremental.rs', lines 203:4-213:5 -/
+@[reducible]
+def sparse.incremental.Axis.commit
+  (self : sparse.incremental.Axis) (changes : Slice sparse.incremental.Change)
+  :
+  Result sparse.incremental.Axis
+  := do
+  sparse.incremental.Axis.commit_loop self changes 0#usize
+
+/-- [exact::sparse::zeros]: loop body 0:
+    Source: 'exact/src/sparse.rs', lines 89:4-92:5 -/
+@[rust_loop_body]
+def sparse.zeros_loop.body
+  (length : Std.Usize) (values : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  if i < length
+  then
+    let q ← num.Q.zero
+    let values1 ← alloc.vec.Vec.push values q
+    let i1 ← i + 1#usize
+    ok (cont (values1, i1))
+  else ok (done values)
+
+/-- [exact::sparse::zeros]: loop 0:
+    Source: 'exact/src/sparse.rs', lines 89:4-92:5 -/
+@[rust_loop]
+def sparse.zeros_loop
+  (length : Std.Usize) (values : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (values1, i1) => sparse.zeros_loop.body length values1 i1)
+    (values, i)
+
+/-- [exact::sparse::zeros]:
+    Source: 'exact/src/sparse.rs', lines 86:0-94:1 -/
+@[reducible]
+def sparse.zeros (length : Std.Usize) : Result (alloc.vec.Vec num.Q) := do
+  sparse.zeros_loop length (alloc.vec.Vec.new num.Q) 0#usize
+
+/-- [exact::sparse::check_sparse_structure]: loop body 0:
+    Source: 'exact/src/sparse.rs', lines 64:4-84:1
+    Visibility: public -/
+@[rust_loop_body]
+def sparse.check_sparse_structure_loop.body
+  (matrix : sparse.SparseMatrix) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i1 := alloc.vec.Vec.len matrix.coefficients
+  if i < i1
+  then
+    let coefficient ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.SparseCoefficient) matrix.coefficients i
+    if coefficient.row >= matrix.rows
+    then
+      ok (done (certificate.Verdict.Rejected
+        certificate.RejectReason.InvalidIndex))
+    else
+      if coefficient.column >= matrix.columns
+      then
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.InvalidIndex))
+      else
+        if i > 0#usize
+        then
+          let i2 ← i - 1#usize
+          let previous ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              sparse.SparseCoefficient) matrix.coefficients i2
+          if coefficient.row < previous.row
+          then
+            ok (done (certificate.Verdict.Rejected
+              certificate.RejectReason.SparseCoordinateOrder))
+          else
+            if coefficient.row = previous.row
+            then
+              if coefficient.column <= previous.column
+              then
+                ok (done (certificate.Verdict.Rejected
+                  certificate.RejectReason.SparseCoordinateOrder))
+              else let i3 ← i + 1#usize
+                   ok (cont i3)
+            else let i3 ← i + 1#usize
+                 ok (cont i3)
+        else let i2 ← i + 1#usize
+             ok (cont i2)
+  else ok (done (certificate.Verdict.Established true))
+
+/-- [exact::sparse::check_sparse_structure]: loop 0:
+    Source: 'exact/src/sparse.rs', lines 64:4-84:1
+    Visibility: public -/
+@[rust_loop]
+def sparse.check_sparse_structure_loop
+  (matrix : sparse.SparseMatrix) (i : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  loop
+    (fun i1 => sparse.check_sparse_structure_loop.body matrix i1)
+    i
+
+/-- [exact::sparse::check_sparse_structure]:
+    Source: 'exact/src/sparse.rs', lines 62:0-84:1
+    Visibility: public -/
+@[reducible]
+def sparse.check_sparse_structure
+  (matrix : sparse.SparseMatrix) : Result (certificate.Verdict Bool) := do
+  sparse.check_sparse_structure_loop matrix 0#usize
+
+/-- [exact::sparse::sparse_product]: loop body 0:
+    Source: 'exact/src/sparse.rs', lines 118:4-134:5 -/
+@[rust_loop_body]
+def sparse.sparse_product_loop.body
+  (v : alloc.vec.Vec sparse.SparseCoefficient) (values : Slice num.Q)
+  (transposed : Bool) (result : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let coefficient ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.SparseCoefficient) v i
+    let «from» ←
+      if transposed
+      then ok coefficient.row
+      else ok coefficient.column
+    let «to» ←
+      if transposed
+      then ok coefficient.column
+      else ok coefficient.row
+    let q ← Slice.index_usize values «from»
+    let product ← num.Q.mul coefficient.value q
+    let q1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) result
+        «to»
+    let total ← num.Q.add q1 product
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        result «to»
+    let i2 ← i + 1#usize
+    let result1 := index_mut_back total
+    ok (cont (result1, i2))
+  else ok (done result)
+
+/-- [exact::sparse::sparse_product]: loop 0:
+    Source: 'exact/src/sparse.rs', lines 118:4-134:5 -/
+@[rust_loop]
+def sparse.sparse_product_loop
+  (v : alloc.vec.Vec sparse.SparseCoefficient) (values : Slice num.Q)
+  (transposed : Bool) (result : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (result1, i1) => sparse.sparse_product_loop.body v values transposed
+      result1 i1)
+    (result, i)
+
+/-- [exact::sparse::sparse_product]:
+    Source: 'exact/src/sparse.rs', lines 98:0-136:1 -/
+def sparse.sparse_product
+  (matrix : sparse.SparseMatrix) (values : Slice num.Q) (transposed : Bool) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  let input ← if transposed
+                then ok matrix.rows
+                else ok matrix.columns
+  let output ← if transposed
+                 then ok matrix.columns
+                 else ok matrix.rows
+  let i := Slice.len values
+  if i != input
+  then ok opt.Opt.None
+  else
+    let v ← sparse.check_sparse_structure matrix
+    match v with
+    | certificate.Verdict.Established _ =>
+      let result ← sparse.zeros output
+      let result1 ←
+        sparse.sparse_product_loop matrix.coefficients values transposed result
+          0#usize
+      ok (opt.Opt.Some result1)
+    | certificate.Verdict.Refuted _ _ _ => ok opt.Opt.None
+    | certificate.Verdict.Rejected _ => ok opt.Opt.None
+
+/-- [exact::sparse::sparse_transpose_vector]:
+    Source: 'exact/src/sparse.rs', lines 142:0-144:1
+    Visibility: public -/
+def sparse.sparse_transpose_vector
+  (matrix : sparse.SparseMatrix) (values : Slice num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  sparse.sparse_product matrix values true
+
+/-- [exact::sparse::le]:
+    Source: 'exact/src/sparse.rs', lines 58:0-60:1 -/
+def sparse.le (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::sparse::check_sparse_dual]: loop body 0:
+    Source: 'exact/src/sparse.rs', lines 209:4-220:1
+    Visibility: public -/
+@[rust_loop_body]
+def sparse.check_sparse_dual_loop.body
+  (c : Slice num.Q) (activity : alloc.vec.Vec num.Q) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i := Slice.len c
+  if j < i
+  then
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        activity j
+    let q1 ← Slice.index_usize c j
+    let b ← sparse.le q q1
+    if b
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else
+      let q2 ← num.Q.sub q q1
+      ok (done (certificate.Verdict.Refuted
+        certificate.WitnessKind.LpDualInfeasible (certificate.WitnessLoc.Index
+        j) q2))
+  else ok (done (certificate.Verdict.Established true))
+
+/-- [exact::sparse::check_sparse_dual]: loop 0:
+    Source: 'exact/src/sparse.rs', lines 209:4-220:1
+    Visibility: public -/
+@[rust_loop]
+def sparse.check_sparse_dual_loop
+  (c : Slice num.Q) (activity : alloc.vec.Vec num.Q) (j : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  loop
+    (fun j1 => sparse.check_sparse_dual_loop.body c activity j1)
+    j
+
+/-- [exact::sparse::check_sparse_dual]:
+    Source: 'exact/src/sparse.rs', lines 194:0-220:1
+    Visibility: public -/
+def sparse.check_sparse_dual
+  (matrix : sparse.SparseMatrix) (c : Slice num.Q) (dual : Slice num.Q) :
+  Result (certificate.Verdict Bool)
+  := do
+  let i := Slice.len c
+  if i != matrix.columns
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.DimensionMismatch)
+  else
+    let i1 := Slice.len dual
+    if i1 != matrix.rows
+    then
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.DimensionMismatch)
+    else
+      let o ← sparse.sparse_transpose_vector matrix dual
+      match o with
+      | opt.Opt.None =>
+        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+      | opt.Opt.Some value => sparse.check_sparse_dual_loop c value 0#usize
+
+/-- [exact::sparse::check_sparse_equal]: loop body 0:
+    Source: 'exact/src/sparse.rs', lines 180:4-192:1 -/
+@[rust_loop_body]
+def sparse.check_sparse_equal_loop.body
+  (activity : Slice num.Q) (b : Slice num.Q) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i1 := Slice.len b
+  if i < i1
+  then
+    let q ← Slice.index_usize activity i
+    let q1 ← Slice.index_usize b i
+    let difference ← num.Q.sub q q1
+    let b1 ← num.Q.is_zero difference
+    if b1
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else
+      let q2 ← num.Q.abs difference
+      ok (done (certificate.Verdict.Refuted
+        certificate.WitnessKind.LpPrimalEquality (certificate.WitnessLoc.Index
+        i) q2))
+  else ok (done (certificate.Verdict.Established true))
+
+/-- [exact::sparse::check_sparse_equal]: loop 0:
+    Source: 'exact/src/sparse.rs', lines 180:4-192:1 -/
+@[rust_loop]
+def sparse.check_sparse_equal_loop
+  (activity : Slice num.Q) (b : Slice num.Q) (i : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  loop
+    (fun i1 => sparse.check_sparse_equal_loop.body activity b i1)
+    i
+
+/-- [exact::sparse::check_sparse_equal]:
+    Source: 'exact/src/sparse.rs', lines 178:0-192:1 -/
+@[reducible]
+def sparse.check_sparse_equal
+  (activity : Slice num.Q) (b : Slice num.Q) :
+  Result (certificate.Verdict Bool)
+  := do
+  sparse.check_sparse_equal_loop activity b 0#usize
+
+/-- [exact::sparse::sparse_matrix_vector]:
+    Source: 'exact/src/sparse.rs', lines 138:0-140:1
+    Visibility: public -/
+def sparse.sparse_matrix_vector
+  (matrix : sparse.SparseMatrix) (values : Slice num.Q) :
+  Result (opt.Opt (alloc.vec.Vec num.Q))
+  := do
+  sparse.sparse_product matrix values false
+
+/-- [exact::sparse::check_sparse_primal]:
+    Source: 'exact/src/sparse.rs', lines 146:0-176:1
+    Visibility: public -/
+def sparse.check_sparse_primal
+  (matrix : sparse.SparseMatrix) (b : Slice num.Q) (primal : Slice num.Q) :
+  Result (certificate.Verdict Bool)
+  := do
+  let i := Slice.len b
+  if i != matrix.rows
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.DimensionMismatch)
+  else
+    let i1 := Slice.len primal
+    if i1 != matrix.columns
+    then
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.DimensionMismatch)
+    else
+      let v ← certificate.check_lp_primal_nonneg primal
+      match v with
+      | certificate.Verdict.Established _ =>
+        let o ← sparse.sparse_matrix_vector matrix primal
+        match o with
+        | opt.Opt.None =>
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.InvalidBasis)
+        | opt.Opt.Some value =>
+          let s := alloc.vec.Vec.deref value
+          sparse.check_sparse_equal s b
+      | certificate.Verdict.Refuted _ _ _ => ok v
+      | certificate.Verdict.Rejected _ => ok v
+
+/-- [exact::sparse::check_sparse_lp]:
+    Source: 'exact/src/sparse.rs', lines 224:0-290:1
+    Visibility: public -/
+def sparse.check_sparse_lp
+  (matrix : sparse.SparseMatrix) (b : Slice num.Q) (c : Slice num.Q)
+  (primal : Slice num.Q) (dual : Slice num.Q) :
+  Result (certificate.Verdict sparse.CheckedSparseLp)
+  := do
+  let v ← sparse.check_sparse_primal matrix b primal
+  match v with
+  | certificate.Verdict.Established _ =>
+    let v1 ← sparse.check_sparse_dual matrix c dual
+    match v1 with
+    | certificate.Verdict.Established _ =>
+      let o ← certificate.dot_q c primal
+      match o with
+      | opt.Opt.None =>
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.DimensionMismatch)
+      | opt.Opt.Some value =>
+        let o1 ← certificate.dot_q b dual
+        match o1 with
+        | opt.Opt.None =>
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.DimensionMismatch)
+        | opt.Opt.Some value1 =>
+          let gap ← num.Q.sub value value1
+          let b1 ← num.Q.is_negative gap
+          if b1
+          then
+            ok (certificate.Verdict.Rejected
+              certificate.RejectReason.WeakDualityViolated)
+          else
+            ok (certificate.Verdict.Established
+              { primal_objective := value, dual_objective := value1, gap })
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
+  | certificate.Verdict.Refuted kind loc violation =>
+    ok (certificate.Verdict.Refuted kind loc violation)
+  | certificate.Verdict.Rejected reason =>
+    ok (certificate.Verdict.Rejected reason)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::start]: loop body 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 256:8-259:9
+    Visibility: public -/
+@[rust_loop_body]
+def sparse.incremental.Certified.start_loop0.body
+  (c : alloc.vec.Vec num.Q) (margin : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  let i1 := alloc.vec.Vec.len c
+  if i < i1
+  then
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) c i
+    let q1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) margin
+        i
+    let q2 ← num.Q.sub q q1
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        margin i
+    let i2 ← i + 1#usize
+    let margin1 := index_mut_back q2
+    ok (cont (margin1, i2))
+  else ok (done margin)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::start]: loop 0:
+    Source: 'exact/src/sparse/incremental.rs', lines 256:8-259:9
+    Visibility: public -/
+@[rust_loop]
+def sparse.incremental.Certified.start_loop0
+  (c : alloc.vec.Vec num.Q) (margin : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (margin1, i1) => sparse.incremental.Certified.start_loop0.body c
+      margin1 i1)
+    (margin, i)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::start]: loop body 1:
+    Source: 'exact/src/sparse/incremental.rs', lines 263:8-268:9
+    Visibility: public -/
+@[rust_loop_body]
+def sparse.incremental.Certified.start_loop1.body
+  (v : alloc.vec.Vec sparse.SparseCoefficient) (i : Std.Usize)
+  (columns : sparse.incremental.Axis) (rows : sparse.incremental.Axis) :
+  Result (ControlFlow (Std.Usize × sparse.incremental.Axis ×
+    sparse.incremental.Axis) (sparse.incremental.Axis ×
+    sparse.incremental.Axis))
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let e ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        sparse.SparseCoefficient) v i
+    let (v1, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        (alloc.vec.Vec (Std.Usize × num.Q))) columns.edges e.column
+    let q ← num.Q.Insts.CoreCloneClone.clone e.value
+    let v2 ← alloc.vec.Vec.push v1 (e.row, q)
+    let (v3, index_mut_back1) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        (alloc.vec.Vec (Std.Usize × num.Q))) rows.edges e.row
+    let v4 ← alloc.vec.Vec.push v3 (e.column, q)
+    let i2 ← i + 1#usize
+    let v5 := index_mut_back1 v4
+    let v6 := index_mut_back v2
+    ok (cont (i2, { columns with edges := v6 }, { rows with edges := v5 }))
+  else ok (done (columns, rows))
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::start]: loop 1:
+    Source: 'exact/src/sparse/incremental.rs', lines 263:8-268:9
+    Visibility: public -/
+@[rust_loop]
+def sparse.incremental.Certified.start_loop1
+  (v : alloc.vec.Vec sparse.SparseCoefficient) (i : Std.Usize)
+  (columns : sparse.incremental.Axis) (rows : sparse.incremental.Axis) :
+  Result (sparse.incremental.Axis × sparse.incremental.Axis)
+  := do
+  loop
+    (fun (i1, columns1, rows1) => sparse.incremental.Certified.start_loop1.body
+      v i1 columns1 rows1)
+    (i, columns, rows)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::start]:
+    Source: 'exact/src/sparse/incremental.rs', lines 217:4-278:5
+    Visibility: public -/
+def sparse.incremental.Certified.start
+  (matrix : sparse.SparseMatrix) (b : alloc.vec.Vec num.Q)
+  (c : alloc.vec.Vec num.Q) (primal : alloc.vec.Vec num.Q)
+  (dual : alloc.vec.Vec num.Q) (revision : Std.U64) :
+  Result (certificate.Verdict sparse.incremental.Certified)
+  := do
+  let s := alloc.vec.Vec.deref b
+  let s1 := alloc.vec.Vec.deref c
+  let s2 := alloc.vec.Vec.deref primal
+  let s3 := alloc.vec.Vec.deref dual
+  let v ← sparse.check_sparse_lp matrix s s1 s2 s3
+  match v with
+  | certificate.Verdict.Established checked =>
+    let b1 ← num.Q.is_zero checked.gap
+    if b1
+    then
+      let s4 := alloc.vec.Vec.deref dual
+      let o ← sparse.sparse_transpose_vector matrix s4
+      match o with
+      | opt.Opt.None =>
+        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+      | opt.Opt.Some value =>
+        let margin ← sparse.incremental.Certified.start_loop0 c value 0#usize
+        let columns ← sparse.incremental.Axis.new primal c margin
+        let v1 ← sparse.zeros matrix.rows
+        let rows ← sparse.incremental.Axis.new dual b v1
+        let (columns1, rows1) ←
+          sparse.incremental.Certified.start_loop1 matrix.coefficients 0#usize
+            columns rows
+        ok (certificate.Verdict.Established
+          {
+            matrix,
+            rows := rows1,
+            columns := columns1,
+            revision,
+            objective := checked.primal_objective
+          })
+    else
+      ok (certificate.Verdict.Refuted certificate.WitnessKind.LpDualityGap
+        (certificate.WitnessLoc.Index 0#usize) checked.gap)
+  | certificate.Verdict.Refuted kind loc violation =>
+    ok (certificate.Verdict.Refuted kind loc violation)
+  | certificate.Verdict.Rejected reason =>
+    ok (certificate.Verdict.Rejected reason)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::advance]:
+    Source: 'exact/src/sparse/incremental.rs', lines 282:4-344:5
+    Visibility: public -/
+def sparse.incremental.Certified.advance
+  (self : sparse.incremental.Certified) (d : sparse.incremental.Delta) :
+  Result ((certificate.Verdict num.Q) × sparse.incremental.Certified)
+  := do
+  if self.revision != d.from
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.InvalidContinuation, self)
+  else
+    if d.to <= d.from
+    then
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.InvalidContinuation, self)
+    else
+      let b ← sparse.incremental.ordered d.primal self.matrix.columns
+      if b
+      then
+        let b1 ← sparse.incremental.ordered d.costs self.matrix.columns
+        if b1
+        then
+          let b2 ← sparse.incremental.ordered d.dual self.matrix.rows
+          if b2
+          then
+            let b3 ← sparse.incremental.ordered d.bounds self.matrix.rows
+            if b3
+            then
+              let (pending, a) ←
+                sparse.incremental.Axis.stage self.rows d.dual d.bounds
+                  self.columns d.primal
+              let v ←
+                sparse.incremental.Axis.check a pending false self.objective
+              match v with
+              | certificate.Verdict.Established checked =>
+                let (pending1, a1) ←
+                  sparse.incremental.Axis.stage self.columns d.primal 
+                    d.costs a d.dual
+                let v1 ←
+                  sparse.incremental.Axis.check a1 pending1 true self.objective
+                match v1 with
+                | certificate.Verdict.Established checked1 =>
+                  let gap ← num.Q.sub checked1.objective checked.objective
+                  let b4 ← num.Q.is_zero gap
+                  if b4
+                  then
+                    let s := alloc.vec.Vec.deref checked1.changes
+                    let a2 ← sparse.incremental.Axis.commit a1 s
+                    let s1 := alloc.vec.Vec.deref checked.changes
+                    let a3 ← sparse.incremental.Axis.commit a s1
+                    let q ←
+                      num.Q.Insts.CoreCloneClone.clone checked1.objective
+                    ok (certificate.Verdict.Established q,
+                      {
+                        self
+                          with
+                          rows := a3,
+                          columns := a2,
+                          revision := d.to,
+                          objective := checked1.objective
+                      })
+                  else
+                    let q ← num.Q.abs gap
+                    ok (certificate.Verdict.Refuted
+                      certificate.WitnessKind.LpDualityGap
+                      (certificate.WitnessLoc.Index 0#usize) q,
+                      { self with rows := a, columns := a1 })
+                | certificate.Verdict.Refuted kind loc violation =>
+                  ok (certificate.Verdict.Refuted kind loc violation,
+                    { self with rows := a, columns := a1 })
+                | certificate.Verdict.Rejected reason =>
+                  ok (certificate.Verdict.Rejected reason,
+                    { self with rows := a, columns := a1 })
+              | certificate.Verdict.Refuted kind loc violation =>
+                ok (certificate.Verdict.Refuted kind loc violation,
+                  { self with rows := a })
+              | certificate.Verdict.Rejected reason =>
+                ok (certificate.Verdict.Rejected reason,
+                  { self with rows := a })
+            else
+              ok (certificate.Verdict.Rejected
+                certificate.RejectReason.SparseCoordinateOrder, self)
+          else
+            ok (certificate.Verdict.Rejected
+              certificate.RejectReason.SparseCoordinateOrder, self)
+        else
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.SparseCoordinateOrder, self)
+      else
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.SparseCoordinateOrder, self)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::matrix]:
+    Source: 'exact/src/sparse/incremental.rs', lines 346:4-348:5
+    Visibility: public -/
+def sparse.incremental.Certified.impl.matrix
+  (self : sparse.incremental.Certified) : Result sparse.SparseMatrix := do
+  ok self.matrix
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::bounds]:
+    Source: 'exact/src/sparse/incremental.rs', lines 349:4-351:5
+    Visibility: public -/
+def sparse.incremental.Certified.bounds
+  (self : sparse.incremental.Certified) : Result (Slice num.Q) := do
+  ok (alloc.vec.Vec.deref self.rows.price)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::costs]:
+    Source: 'exact/src/sparse/incremental.rs', lines 352:4-354:5
+    Visibility: public -/
+def sparse.incremental.Certified.costs
+  (self : sparse.incremental.Certified) : Result (Slice num.Q) := do
+  ok (alloc.vec.Vec.deref self.columns.price)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::primal]:
+    Source: 'exact/src/sparse/incremental.rs', lines 355:4-357:5
+    Visibility: public -/
+def sparse.incremental.Certified.primal
+  (self : sparse.incremental.Certified) : Result (Slice num.Q) := do
+  ok (alloc.vec.Vec.deref self.columns.point)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::dual]:
+    Source: 'exact/src/sparse/incremental.rs', lines 358:4-360:5
+    Visibility: public -/
+def sparse.incremental.Certified.dual
+  (self : sparse.incremental.Certified) : Result (Slice num.Q) := do
+  ok (alloc.vec.Vec.deref self.rows.point)
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::revision]:
+    Source: 'exact/src/sparse/incremental.rs', lines 361:4-363:5
+    Visibility: public -/
+def sparse.incremental.Certified.impl.revision
+  (self : sparse.incremental.Certified) : Result Std.U64 := do
+  ok self.revision
+
+/-- [exact::sparse::incremental::{exact::sparse::incremental::Certified}::objective]:
+    Source: 'exact/src/sparse/incremental.rs', lines 364:4-366:5
+    Visibility: public -/
+def sparse.incremental.Certified.impl.objective
+  (self : sparse.incremental.Certified) : Result num.Q := do
+  ok self.objective
+
 /-- [exact::sparse::{impl core::clone::Clone for exact::sparse::SparseCoefficient}::clone]:
-    Source: 'exact/src/sparse.rs', lines 21:9-21:14
+    Source: 'exact/src/sparse.rs', lines 23:9-23:14
     Visibility: public -/
 def sparse.SparseCoefficient.Insts.CoreCloneClone.clone
   (self : sparse.SparseCoefficient) : Result sparse.SparseCoefficient := do
@@ -36126,7 +37307,7 @@ def sparse.SparseCoefficient.Insts.CoreCloneClone.clone
   ok { row := i, column := i1, value := q }
 
 /-- Trait implementation: [exact::sparse::{impl core::clone::Clone for exact::sparse::SparseCoefficient}]
-    Source: 'exact/src/sparse.rs', lines 21:9-21:14 -/
+    Source: 'exact/src/sparse.rs', lines 23:9-23:14 -/
 @[reducible]
 def sparse.SparseCoefficient.Insts.CoreCloneClone : core.clone.Clone
   sparse.SparseCoefficient := {
@@ -36134,7 +37315,7 @@ def sparse.SparseCoefficient.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::SparseCoefficient> for exact::sparse::SparseCoefficient}::eq]:
-    Source: 'exact/src/sparse.rs', lines 21:16-21:25
+    Source: 'exact/src/sparse.rs', lines 23:16-23:25
     Visibility: public -/
 def sparse.SparseCoefficient.Insts.CoreCmpPartialEqSparseCoefficient.eq
   (self : sparse.SparseCoefficient) (other : sparse.SparseCoefficient) :
@@ -36148,7 +37329,7 @@ def sparse.SparseCoefficient.Insts.CoreCmpPartialEqSparseCoefficient.eq
   else ok false
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::SparseCoefficient> for exact::sparse::SparseCoefficient}]
-    Source: 'exact/src/sparse.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/sparse.rs', lines 23:16-23:25 -/
 @[reducible]
 def sparse.SparseCoefficient.Insts.CoreCmpPartialEqSparseCoefficient :
   core.cmp.PartialEq sparse.SparseCoefficient sparse.SparseCoefficient := {
@@ -36156,21 +37337,21 @@ def sparse.SparseCoefficient.Insts.CoreCmpPartialEqSparseCoefficient :
 }
 
 /-- Trait implementation: [exact::sparse::{impl core::marker::StructuralPartialEq for exact::sparse::SparseCoefficient}]
-    Source: 'exact/src/sparse.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/sparse.rs', lines 23:16-23:25 -/
 @[reducible]
 def sparse.SparseCoefficient.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq sparse.SparseCoefficient := {
 }
 
 /-- [exact::sparse::{impl core::cmp::Eq for exact::sparse::SparseCoefficient}::assert_fields_are_eq]:
-    Source: 'exact/src/sparse.rs', lines 21:27-21:29
+    Source: 'exact/src/sparse.rs', lines 23:27-23:29
     Visibility: public -/
 def sparse.SparseCoefficient.Insts.CoreCmpEq.assert_fields_are_eq
   (self : sparse.SparseCoefficient) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::Eq for exact::sparse::SparseCoefficient}]
-    Source: 'exact/src/sparse.rs', lines 21:27-21:29 -/
+    Source: 'exact/src/sparse.rs', lines 23:27-23:29 -/
 @[reducible]
 def sparse.SparseCoefficient.Insts.CoreCmpEq : core.cmp.Eq
   sparse.SparseCoefficient := {
@@ -36181,7 +37362,7 @@ def sparse.SparseCoefficient.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::sparse::{impl core::clone::Clone for exact::sparse::SparseMatrix}::clone]:
-    Source: 'exact/src/sparse.rs', lines 28:9-28:14
+    Source: 'exact/src/sparse.rs', lines 30:9-30:14
     Visibility: public -/
 def sparse.SparseMatrix.Insts.CoreCloneClone.clone
   (self : sparse.SparseMatrix) : Result sparse.SparseMatrix := do
@@ -36193,7 +37374,7 @@ def sparse.SparseMatrix.Insts.CoreCloneClone.clone
   ok { rows := i, columns := i1, coefficients := v }
 
 /-- Trait implementation: [exact::sparse::{impl core::clone::Clone for exact::sparse::SparseMatrix}]
-    Source: 'exact/src/sparse.rs', lines 28:9-28:14 -/
+    Source: 'exact/src/sparse.rs', lines 30:9-30:14 -/
 @[reducible]
 def sparse.SparseMatrix.Insts.CoreCloneClone : core.clone.Clone
   sparse.SparseMatrix := {
@@ -36201,7 +37382,7 @@ def sparse.SparseMatrix.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::SparseMatrix> for exact::sparse::SparseMatrix}::eq]:
-    Source: 'exact/src/sparse.rs', lines 28:16-28:25
+    Source: 'exact/src/sparse.rs', lines 30:16-30:25
     Visibility: public -/
 def sparse.SparseMatrix.Insts.CoreCmpPartialEqSparseMatrix.eq
   (self : sparse.SparseMatrix) (other : sparse.SparseMatrix) :
@@ -36218,7 +37399,7 @@ def sparse.SparseMatrix.Insts.CoreCmpPartialEqSparseMatrix.eq
   else ok false
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::SparseMatrix> for exact::sparse::SparseMatrix}]
-    Source: 'exact/src/sparse.rs', lines 28:16-28:25 -/
+    Source: 'exact/src/sparse.rs', lines 30:16-30:25 -/
 @[reducible]
 def sparse.SparseMatrix.Insts.CoreCmpPartialEqSparseMatrix : core.cmp.PartialEq
   sparse.SparseMatrix sparse.SparseMatrix := {
@@ -36226,21 +37407,21 @@ def sparse.SparseMatrix.Insts.CoreCmpPartialEqSparseMatrix : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::sparse::{impl core::marker::StructuralPartialEq for exact::sparse::SparseMatrix}]
-    Source: 'exact/src/sparse.rs', lines 28:16-28:25 -/
+    Source: 'exact/src/sparse.rs', lines 30:16-30:25 -/
 @[reducible]
 def sparse.SparseMatrix.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq sparse.SparseMatrix := {
 }
 
 /-- [exact::sparse::{impl core::cmp::Eq for exact::sparse::SparseMatrix}::assert_fields_are_eq]:
-    Source: 'exact/src/sparse.rs', lines 28:27-28:29
+    Source: 'exact/src/sparse.rs', lines 30:27-30:29
     Visibility: public -/
 def sparse.SparseMatrix.Insts.CoreCmpEq.assert_fields_are_eq
   (self : sparse.SparseMatrix) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::Eq for exact::sparse::SparseMatrix}]
-    Source: 'exact/src/sparse.rs', lines 28:27-28:29 -/
+    Source: 'exact/src/sparse.rs', lines 30:27-30:29 -/
 @[reducible]
 def sparse.SparseMatrix.Insts.CoreCmpEq : core.cmp.Eq sparse.SparseMatrix := {
   partialEqInst := sparse.SparseMatrix.Insts.CoreCmpPartialEqSparseMatrix
@@ -36249,7 +37430,7 @@ def sparse.SparseMatrix.Insts.CoreCmpEq : core.cmp.Eq sparse.SparseMatrix := {
 }
 
 /-- [exact::sparse::{impl core::clone::Clone for exact::sparse::SparseGrowthProblem}::clone]:
-    Source: 'exact/src/sparse.rs', lines 36:9-36:14
+    Source: 'exact/src/sparse.rs', lines 38:9-38:14
     Visibility: public -/
 def sparse.SparseGrowthProblem.Insts.CoreCloneClone.clone
   (self : sparse.SparseGrowthProblem) : Result sparse.SparseGrowthProblem := do
@@ -36285,7 +37466,7 @@ def sparse.SparseGrowthProblem.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::sparse::{impl core::clone::Clone for exact::sparse::SparseGrowthProblem}]
-    Source: 'exact/src/sparse.rs', lines 36:9-36:14 -/
+    Source: 'exact/src/sparse.rs', lines 38:9-38:14 -/
 @[reducible]
 def sparse.SparseGrowthProblem.Insts.CoreCloneClone : core.clone.Clone
   sparse.SparseGrowthProblem := {
@@ -36293,7 +37474,7 @@ def sparse.SparseGrowthProblem.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::SparseGrowthProblem> for exact::sparse::SparseGrowthProblem}::eq]:
-    Source: 'exact/src/sparse.rs', lines 36:16-36:25
+    Source: 'exact/src/sparse.rs', lines 38:16-38:25
     Visibility: public -/
 def sparse.SparseGrowthProblem.Insts.CoreCmpPartialEqSparseGrowthProblem.eq
   (self : sparse.SparseGrowthProblem) (other : sparse.SparseGrowthProblem) :
@@ -36352,7 +37533,7 @@ def sparse.SparseGrowthProblem.Insts.CoreCmpPartialEqSparseGrowthProblem.eq
   else ok false
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::SparseGrowthProblem> for exact::sparse::SparseGrowthProblem}]
-    Source: 'exact/src/sparse.rs', lines 36:16-36:25 -/
+    Source: 'exact/src/sparse.rs', lines 38:16-38:25 -/
 @[reducible]
 def sparse.SparseGrowthProblem.Insts.CoreCmpPartialEqSparseGrowthProblem :
   core.cmp.PartialEq sparse.SparseGrowthProblem sparse.SparseGrowthProblem := {
@@ -36360,21 +37541,21 @@ def sparse.SparseGrowthProblem.Insts.CoreCmpPartialEqSparseGrowthProblem :
 }
 
 /-- Trait implementation: [exact::sparse::{impl core::marker::StructuralPartialEq for exact::sparse::SparseGrowthProblem}]
-    Source: 'exact/src/sparse.rs', lines 36:16-36:25 -/
+    Source: 'exact/src/sparse.rs', lines 38:16-38:25 -/
 @[reducible]
 def sparse.SparseGrowthProblem.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq sparse.SparseGrowthProblem := {
 }
 
 /-- [exact::sparse::{impl core::cmp::Eq for exact::sparse::SparseGrowthProblem}::assert_fields_are_eq]:
-    Source: 'exact/src/sparse.rs', lines 36:27-36:29
+    Source: 'exact/src/sparse.rs', lines 38:27-38:29
     Visibility: public -/
 def sparse.SparseGrowthProblem.Insts.CoreCmpEq.assert_fields_are_eq
   (self : sparse.SparseGrowthProblem) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::Eq for exact::sparse::SparseGrowthProblem}]
-    Source: 'exact/src/sparse.rs', lines 36:27-36:29 -/
+    Source: 'exact/src/sparse.rs', lines 38:27-38:29 -/
 @[reducible]
 def sparse.SparseGrowthProblem.Insts.CoreCmpEq : core.cmp.Eq
   sparse.SparseGrowthProblem := {
@@ -36385,7 +37566,7 @@ def sparse.SparseGrowthProblem.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::sparse::{impl core::clone::Clone for exact::sparse::CheckedSparseLp}::clone]:
-    Source: 'exact/src/sparse.rs', lines 49:9-49:14
+    Source: 'exact/src/sparse.rs', lines 51:9-51:14
     Visibility: public -/
 def sparse.CheckedSparseLp.Insts.CoreCloneClone.clone
   (self : sparse.CheckedSparseLp) : Result sparse.CheckedSparseLp := do
@@ -36395,7 +37576,7 @@ def sparse.CheckedSparseLp.Insts.CoreCloneClone.clone
   ok { primal_objective := q, dual_objective := q1, gap := q2 }
 
 /-- Trait implementation: [exact::sparse::{impl core::clone::Clone for exact::sparse::CheckedSparseLp}]
-    Source: 'exact/src/sparse.rs', lines 49:9-49:14 -/
+    Source: 'exact/src/sparse.rs', lines 51:9-51:14 -/
 @[reducible]
 def sparse.CheckedSparseLp.Insts.CoreCloneClone : core.clone.Clone
   sparse.CheckedSparseLp := {
@@ -36403,7 +37584,7 @@ def sparse.CheckedSparseLp.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::CheckedSparseLp> for exact::sparse::CheckedSparseLp}::eq]:
-    Source: 'exact/src/sparse.rs', lines 49:16-49:25
+    Source: 'exact/src/sparse.rs', lines 51:16-51:25
     Visibility: public -/
 def sparse.CheckedSparseLp.Insts.CoreCmpPartialEqCheckedSparseLp.eq
   (self : sparse.CheckedSparseLp) (other : sparse.CheckedSparseLp) :
@@ -36422,7 +37603,7 @@ def sparse.CheckedSparseLp.Insts.CoreCmpPartialEqCheckedSparseLp.eq
   else ok false
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::PartialEq<exact::sparse::CheckedSparseLp> for exact::sparse::CheckedSparseLp}]
-    Source: 'exact/src/sparse.rs', lines 49:16-49:25 -/
+    Source: 'exact/src/sparse.rs', lines 51:16-51:25 -/
 @[reducible]
 def sparse.CheckedSparseLp.Insts.CoreCmpPartialEqCheckedSparseLp :
   core.cmp.PartialEq sparse.CheckedSparseLp sparse.CheckedSparseLp := {
@@ -36430,21 +37611,21 @@ def sparse.CheckedSparseLp.Insts.CoreCmpPartialEqCheckedSparseLp :
 }
 
 /-- Trait implementation: [exact::sparse::{impl core::marker::StructuralPartialEq for exact::sparse::CheckedSparseLp}]
-    Source: 'exact/src/sparse.rs', lines 49:16-49:25 -/
+    Source: 'exact/src/sparse.rs', lines 51:16-51:25 -/
 @[reducible]
 def sparse.CheckedSparseLp.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq sparse.CheckedSparseLp := {
 }
 
 /-- [exact::sparse::{impl core::cmp::Eq for exact::sparse::CheckedSparseLp}::assert_fields_are_eq]:
-    Source: 'exact/src/sparse.rs', lines 49:27-49:29
+    Source: 'exact/src/sparse.rs', lines 51:27-51:29
     Visibility: public -/
 def sparse.CheckedSparseLp.Insts.CoreCmpEq.assert_fields_are_eq
   (self : sparse.CheckedSparseLp) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::sparse::{impl core::cmp::Eq for exact::sparse::CheckedSparseLp}]
-    Source: 'exact/src/sparse.rs', lines 49:27-49:29 -/
+    Source: 'exact/src/sparse.rs', lines 51:27-51:29 -/
 @[reducible]
 def sparse.CheckedSparseLp.Insts.CoreCmpEq : core.cmp.Eq sparse.CheckedSparseLp
   := {
@@ -36453,398 +37634,8 @@ def sparse.CheckedSparseLp.Insts.CoreCmpEq : core.cmp.Eq sparse.CheckedSparseLp
     sparse.CheckedSparseLp.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::sparse::le]:
-    Source: 'exact/src/sparse.rs', lines 56:0-58:1 -/
-def sparse.le (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok true
-  | num.Cmp.Greater => ok false
-
-/-- [exact::sparse::check_sparse_structure]: loop body 0:
-    Source: 'exact/src/sparse.rs', lines 62:4-82:1
-    Visibility: public -/
-@[rust_loop_body]
-def sparse.check_sparse_structure_loop.body
-  (matrix : sparse.SparseMatrix) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
-  := do
-  let i1 := alloc.vec.Vec.len matrix.coefficients
-  if i < i1
-  then
-    let coefficient ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        sparse.SparseCoefficient) matrix.coefficients i
-    if coefficient.row >= matrix.rows
-    then
-      ok (done (certificate.Verdict.Rejected
-        certificate.RejectReason.InvalidIndex))
-    else
-      if coefficient.column >= matrix.columns
-      then
-        ok (done (certificate.Verdict.Rejected
-          certificate.RejectReason.InvalidIndex))
-      else
-        if i > 0#usize
-        then
-          let i2 ← i - 1#usize
-          let previous ←
-            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-              sparse.SparseCoefficient) matrix.coefficients i2
-          if coefficient.row < previous.row
-          then
-            ok (done (certificate.Verdict.Rejected
-              certificate.RejectReason.SparseCoordinateOrder))
-          else
-            if coefficient.row = previous.row
-            then
-              if coefficient.column <= previous.column
-              then
-                ok (done (certificate.Verdict.Rejected
-                  certificate.RejectReason.SparseCoordinateOrder))
-              else let i3 ← i + 1#usize
-                   ok (cont i3)
-            else let i3 ← i + 1#usize
-                 ok (cont i3)
-        else let i2 ← i + 1#usize
-             ok (cont i2)
-  else ok (done (certificate.Verdict.Established true))
-
-/-- [exact::sparse::check_sparse_structure]: loop 0:
-    Source: 'exact/src/sparse.rs', lines 62:4-82:1
-    Visibility: public -/
-@[rust_loop]
-def sparse.check_sparse_structure_loop
-  (matrix : sparse.SparseMatrix) (i : Std.Usize) :
-  Result (certificate.Verdict Bool)
-  := do
-  loop
-    (fun i1 => sparse.check_sparse_structure_loop.body matrix i1)
-    i
-
-/-- [exact::sparse::check_sparse_structure]:
-    Source: 'exact/src/sparse.rs', lines 60:0-82:1
-    Visibility: public -/
-@[reducible]
-def sparse.check_sparse_structure
-  (matrix : sparse.SparseMatrix) : Result (certificate.Verdict Bool) := do
-  sparse.check_sparse_structure_loop matrix 0#usize
-
-/-- [exact::sparse::zeros]: loop body 0:
-    Source: 'exact/src/sparse.rs', lines 87:4-90:5 -/
-@[rust_loop_body]
-def sparse.zeros_loop.body
-  (length : Std.Usize) (values : alloc.vec.Vec num.Q) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
-    num.Q))
-  := do
-  if i < length
-  then
-    let q ← num.Q.zero
-    let values1 ← alloc.vec.Vec.push values q
-    let i1 ← i + 1#usize
-    ok (cont (values1, i1))
-  else ok (done values)
-
-/-- [exact::sparse::zeros]: loop 0:
-    Source: 'exact/src/sparse.rs', lines 87:4-90:5 -/
-@[rust_loop]
-def sparse.zeros_loop
-  (length : Std.Usize) (values : alloc.vec.Vec num.Q) (i : Std.Usize) :
-  Result (alloc.vec.Vec num.Q)
-  := do
-  loop
-    (fun (values1, i1) => sparse.zeros_loop.body length values1 i1)
-    (values, i)
-
-/-- [exact::sparse::zeros]:
-    Source: 'exact/src/sparse.rs', lines 84:0-92:1 -/
-@[reducible]
-def sparse.zeros (length : Std.Usize) : Result (alloc.vec.Vec num.Q) := do
-  sparse.zeros_loop length (alloc.vec.Vec.new num.Q) 0#usize
-
-/-- [exact::sparse::sparse_product]: loop body 0:
-    Source: 'exact/src/sparse.rs', lines 116:4-132:5 -/
-@[rust_loop_body]
-def sparse.sparse_product_loop.body
-  (v : alloc.vec.Vec sparse.SparseCoefficient) (values : Slice num.Q)
-  (transposed : Bool) (result : alloc.vec.Vec num.Q) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
-    num.Q))
-  := do
-  let i1 := alloc.vec.Vec.len v
-  if i < i1
-  then
-    let coefficient ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        sparse.SparseCoefficient) v i
-    let «from» ←
-      if transposed
-      then ok coefficient.row
-      else ok coefficient.column
-    let «to» ←
-      if transposed
-      then ok coefficient.column
-      else ok coefficient.row
-    let q ← Slice.index_usize values «from»
-    let product ← num.Q.mul coefficient.value q
-    let q1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) result
-        «to»
-    let total ← num.Q.add q1 product
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
-        result «to»
-    let i2 ← i + 1#usize
-    let result1 := index_mut_back total
-    ok (cont (result1, i2))
-  else ok (done result)
-
-/-- [exact::sparse::sparse_product]: loop 0:
-    Source: 'exact/src/sparse.rs', lines 116:4-132:5 -/
-@[rust_loop]
-def sparse.sparse_product_loop
-  (v : alloc.vec.Vec sparse.SparseCoefficient) (values : Slice num.Q)
-  (transposed : Bool) (result : alloc.vec.Vec num.Q) (i : Std.Usize) :
-  Result (alloc.vec.Vec num.Q)
-  := do
-  loop
-    (fun (result1, i1) => sparse.sparse_product_loop.body v values transposed
-      result1 i1)
-    (result, i)
-
-/-- [exact::sparse::sparse_product]:
-    Source: 'exact/src/sparse.rs', lines 96:0-134:1 -/
-def sparse.sparse_product
-  (matrix : sparse.SparseMatrix) (values : Slice num.Q) (transposed : Bool) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  let input ← if transposed
-                then ok matrix.rows
-                else ok matrix.columns
-  let output ← if transposed
-                 then ok matrix.columns
-                 else ok matrix.rows
-  let i := Slice.len values
-  if i != input
-  then ok opt.Opt.None
-  else
-    let v ← sparse.check_sparse_structure matrix
-    match v with
-    | certificate.Verdict.Established _ =>
-      let result ← sparse.zeros output
-      let result1 ←
-        sparse.sparse_product_loop matrix.coefficients values transposed result
-          0#usize
-      ok (opt.Opt.Some result1)
-    | certificate.Verdict.Refuted _ _ _ => ok opt.Opt.None
-    | certificate.Verdict.Rejected _ => ok opt.Opt.None
-
-/-- [exact::sparse::sparse_matrix_vector]:
-    Source: 'exact/src/sparse.rs', lines 136:0-138:1
-    Visibility: public -/
-def sparse.sparse_matrix_vector
-  (matrix : sparse.SparseMatrix) (values : Slice num.Q) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  sparse.sparse_product matrix values false
-
-/-- [exact::sparse::sparse_transpose_vector]:
-    Source: 'exact/src/sparse.rs', lines 140:0-142:1
-    Visibility: public -/
-def sparse.sparse_transpose_vector
-  (matrix : sparse.SparseMatrix) (values : Slice num.Q) :
-  Result (opt.Opt (alloc.vec.Vec num.Q))
-  := do
-  sparse.sparse_product matrix values true
-
-/-- [exact::sparse::check_sparse_equal]: loop body 0:
-    Source: 'exact/src/sparse.rs', lines 178:4-190:1 -/
-@[rust_loop_body]
-def sparse.check_sparse_equal_loop.body
-  (activity : Slice num.Q) (b : Slice num.Q) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
-  := do
-  let i1 := Slice.len b
-  if i < i1
-  then
-    let q ← Slice.index_usize activity i
-    let q1 ← Slice.index_usize b i
-    let difference ← num.Q.sub q q1
-    let b1 ← num.Q.is_zero difference
-    if b1
-    then let i2 ← i + 1#usize
-         ok (cont i2)
-    else
-      let q2 ← num.Q.abs difference
-      ok (done (certificate.Verdict.Refuted
-        certificate.WitnessKind.LpPrimalEquality (certificate.WitnessLoc.Index
-        i) q2))
-  else ok (done (certificate.Verdict.Established true))
-
-/-- [exact::sparse::check_sparse_equal]: loop 0:
-    Source: 'exact/src/sparse.rs', lines 178:4-190:1 -/
-@[rust_loop]
-def sparse.check_sparse_equal_loop
-  (activity : Slice num.Q) (b : Slice num.Q) (i : Std.Usize) :
-  Result (certificate.Verdict Bool)
-  := do
-  loop
-    (fun i1 => sparse.check_sparse_equal_loop.body activity b i1)
-    i
-
-/-- [exact::sparse::check_sparse_equal]:
-    Source: 'exact/src/sparse.rs', lines 176:0-190:1 -/
-@[reducible]
-def sparse.check_sparse_equal
-  (activity : Slice num.Q) (b : Slice num.Q) :
-  Result (certificate.Verdict Bool)
-  := do
-  sparse.check_sparse_equal_loop activity b 0#usize
-
-/-- [exact::sparse::check_sparse_primal]:
-    Source: 'exact/src/sparse.rs', lines 144:0-174:1
-    Visibility: public -/
-def sparse.check_sparse_primal
-  (matrix : sparse.SparseMatrix) (b : Slice num.Q) (primal : Slice num.Q) :
-  Result (certificate.Verdict Bool)
-  := do
-  let i := Slice.len b
-  if i != matrix.rows
-  then
-    ok (certificate.Verdict.Rejected
-      certificate.RejectReason.DimensionMismatch)
-  else
-    let i1 := Slice.len primal
-    if i1 != matrix.columns
-    then
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.DimensionMismatch)
-    else
-      let v ← certificate.check_lp_primal_nonneg primal
-      match v with
-      | certificate.Verdict.Established _ =>
-        let o ← sparse.sparse_matrix_vector matrix primal
-        match o with
-        | opt.Opt.None =>
-          ok (certificate.Verdict.Rejected
-            certificate.RejectReason.InvalidBasis)
-        | opt.Opt.Some value =>
-          let s := alloc.vec.Vec.deref value
-          sparse.check_sparse_equal s b
-      | certificate.Verdict.Refuted _ _ _ => ok v
-      | certificate.Verdict.Rejected _ => ok v
-
-/-- [exact::sparse::check_sparse_dual]: loop body 0:
-    Source: 'exact/src/sparse.rs', lines 207:4-218:1
-    Visibility: public -/
-@[rust_loop_body]
-def sparse.check_sparse_dual_loop.body
-  (c : Slice num.Q) (activity : alloc.vec.Vec num.Q) (j : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
-  := do
-  let i := Slice.len c
-  if j < i
-  then
-    let q ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
-        activity j
-    let q1 ← Slice.index_usize c j
-    let b ← sparse.le q q1
-    if b
-    then let j1 ← j + 1#usize
-         ok (cont j1)
-    else
-      let q2 ← num.Q.sub q q1
-      ok (done (certificate.Verdict.Refuted
-        certificate.WitnessKind.LpDualInfeasible (certificate.WitnessLoc.Index
-        j) q2))
-  else ok (done (certificate.Verdict.Established true))
-
-/-- [exact::sparse::check_sparse_dual]: loop 0:
-    Source: 'exact/src/sparse.rs', lines 207:4-218:1
-    Visibility: public -/
-@[rust_loop]
-def sparse.check_sparse_dual_loop
-  (c : Slice num.Q) (activity : alloc.vec.Vec num.Q) (j : Std.Usize) :
-  Result (certificate.Verdict Bool)
-  := do
-  loop
-    (fun j1 => sparse.check_sparse_dual_loop.body c activity j1)
-    j
-
-/-- [exact::sparse::check_sparse_dual]:
-    Source: 'exact/src/sparse.rs', lines 192:0-218:1
-    Visibility: public -/
-def sparse.check_sparse_dual
-  (matrix : sparse.SparseMatrix) (c : Slice num.Q) (dual : Slice num.Q) :
-  Result (certificate.Verdict Bool)
-  := do
-  let i := Slice.len c
-  if i != matrix.columns
-  then
-    ok (certificate.Verdict.Rejected
-      certificate.RejectReason.DimensionMismatch)
-  else
-    let i1 := Slice.len dual
-    if i1 != matrix.rows
-    then
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.DimensionMismatch)
-    else
-      let o ← sparse.sparse_transpose_vector matrix dual
-      match o with
-      | opt.Opt.None =>
-        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
-      | opt.Opt.Some value => sparse.check_sparse_dual_loop c value 0#usize
-
-/-- [exact::sparse::check_sparse_lp]:
-    Source: 'exact/src/sparse.rs', lines 222:0-288:1
-    Visibility: public -/
-def sparse.check_sparse_lp
-  (matrix : sparse.SparseMatrix) (b : Slice num.Q) (c : Slice num.Q)
-  (primal : Slice num.Q) (dual : Slice num.Q) :
-  Result (certificate.Verdict sparse.CheckedSparseLp)
-  := do
-  let v ← sparse.check_sparse_primal matrix b primal
-  match v with
-  | certificate.Verdict.Established _ =>
-    let v1 ← sparse.check_sparse_dual matrix c dual
-    match v1 with
-    | certificate.Verdict.Established _ =>
-      let o ← certificate.dot_q c primal
-      match o with
-      | opt.Opt.None =>
-        ok (certificate.Verdict.Rejected
-          certificate.RejectReason.DimensionMismatch)
-      | opt.Opt.Some value =>
-        let o1 ← certificate.dot_q b dual
-        match o1 with
-        | opt.Opt.None =>
-          ok (certificate.Verdict.Rejected
-            certificate.RejectReason.DimensionMismatch)
-        | opt.Opt.Some value1 =>
-          let gap ← num.Q.sub value value1
-          let b1 ← num.Q.is_negative gap
-          if b1
-          then
-            ok (certificate.Verdict.Rejected
-              certificate.RejectReason.WeakDualityViolated)
-          else
-            ok (certificate.Verdict.Established
-              { primal_objective := value, dual_objective := value1, gap })
-    | certificate.Verdict.Refuted kind loc violation =>
-      ok (certificate.Verdict.Refuted kind loc violation)
-    | certificate.Verdict.Rejected reason =>
-      ok (certificate.Verdict.Rejected reason)
-  | certificate.Verdict.Refuted kind loc violation =>
-    ok (certificate.Verdict.Refuted kind loc violation)
-  | certificate.Verdict.Rejected reason =>
-    ok (certificate.Verdict.Rejected reason)
-
 /-- [exact::sparse::after_cost_affine]: loop body 0:
-    Source: 'exact/src/sparse.rs', lines 306:4-327:1
+    Source: 'exact/src/sparse.rs', lines 308:4-329:1
     Visibility: public -/
 @[rust_loop_body]
 def sparse.after_cost_affine_loop.body
@@ -36884,7 +37675,7 @@ def sparse.after_cost_affine_loop.body
   else ok (done (opt.Opt.Some (base, exposure)))
 
 /-- [exact::sparse::after_cost_affine]: loop 0:
-    Source: 'exact/src/sparse.rs', lines 306:4-327:1
+    Source: 'exact/src/sparse.rs', lines 308:4-329:1
     Visibility: public -/
 @[rust_loop]
 def sparse.after_cost_affine_loop
@@ -36902,7 +37693,7 @@ def sparse.after_cost_affine_loop
     (base, exposure, i)
 
 /-- [exact::sparse::after_cost_affine]:
-    Source: 'exact/src/sparse.rs', lines 290:0-327:1
+    Source: 'exact/src/sparse.rs', lines 292:0-329:1
     Visibility: public -/
 def sparse.after_cost_affine
   (problem : sparse.SparseGrowthProblem) (columns : Std.Usize) :
@@ -36935,7 +37726,7 @@ def sparse.after_cost_affine
               num.Q)) 0#usize
 
 /-- [exact::sparse::check_sparse_growth]:
-    Source: 'exact/src/sparse.rs', lines 329:0-545:1
+    Source: 'exact/src/sparse.rs', lines 331:0-547:1
     Visibility: public -/
 def sparse.check_sparse_growth
   (problem : sparse.SparseGrowthProblem)

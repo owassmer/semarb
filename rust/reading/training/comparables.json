@@ -1,0 +1,71 @@
+{
+  "party": "The Weather Company",
+  "tables": [
+    {
+      "product": "CF6",
+      "heading": "CX",
+      "subject": "STATION",
+      "month": "MONTH",
+      "year": "YEAR",
+      "day": "DY",
+      "fields": {"DY":"1", "MAX":"2", "MIN":"3", "WTR":"7"},
+      "symbols": ["M", "MM", "T"],
+      "column": {
+        "MAX": [
+          "maxTemp",
+          "F"
+        ],
+        "MIN": [
+          "minTemp",
+          "F"
+        ],
+        "WTR": [
+          "precipitation",
+          "IN"
+        ]
+      },
+      "units": "TEMPERATURE IN F:"
+    }
+  ],
+  "summaries": [
+    {
+      "product": "CLI",
+      "heading": "CD",
+      "title": "CLIMATE SUMMARY FOR",
+      "basis": "YESTERDAY",
+      "symbols": ["M", "MM"],
+      "column": {
+        "MAXIMUM": [
+          "maxTemp",
+          "F"
+        ],
+        "MINIMUM": [
+          "minTemp",
+          "F"
+        ]
+      },
+      "units": "TEMPERATURE (F)",
+      "flags": [
+        "R"
+      ]
+    }
+  ],
+  "notices": [
+    {
+      "product": "RER",
+      "heading": "SX",
+      "roles": [
+        [
+          "RECORD HIGH TEMPERATURE",
+          "maxTemp",
+          "F"
+        ],
+        [
+          "RECORD LOW TEMPERATURE",
+          "minTemp",
+          "F"
+        ]
+      ]
+    }
+  ]
+}

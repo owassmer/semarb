@@ -446,12 +446,7 @@ impl Tableau {
         }
     }
 
-    fn solution(
-        &self,
-        matrix: &SparseMatrix,
-        b: &[Q],
-        c: &[Q],
-    ) -> Result<SparseSolution, ProposerError> {
+    fn witness(&self, matrix: &SparseMatrix) -> (Vec<Q>, Vec<Q>) {
         let native_columns = matrix.columns - matrix.rows;
         let Self {
             basic,
@@ -459,7 +454,6 @@ impl Tableau {
             reduced,
             ..
         } = self;
-        let pivots = self.pivots;
         let mut primal = vec![Q::zero(); matrix.columns];
         for (row, &column) in basic.iter().enumerate() {
             primal[column] = rhs[row].clone();
@@ -470,6 +464,17 @@ impl Tableau {
                 None => Q::zero(),
             })
             .collect();
+        (primal, dual)
+    }
+
+    fn solution(
+        &self,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+    ) -> Result<SparseSolution, ProposerError> {
+        let (primal, dual) = self.witness(matrix);
+        let pivots = self.pivots;
         let checked = verdict_to_result(check_sparse_lp(matrix, b, c, &primal, &dual))?;
         if !checked.gap.is_zero() {
             return Err(ProposerError::VerificationFailed(

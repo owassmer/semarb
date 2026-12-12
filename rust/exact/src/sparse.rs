@@ -6,6 +6,8 @@
 //! accumulates every coefficient, and tests every dual inequality, including all omitted columns.
 //! Storage is linear in the coefficient count and dimensions; no dense portfolio matrix is built.
 
+pub mod incremental;
+
 use crate::certificate::{
     check_lp_dual, check_lp_primal_nonneg, dot_q, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };

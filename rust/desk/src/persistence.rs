@@ -563,6 +563,7 @@ pub(crate) fn open_desk(
 /// original issuance, the host run, a word, or an independent verifier.
 #[derive(Default)]
 pub(crate) struct PolicyContext {
+    receipts: crate::receipts::Receipts,
     panel: crate::settlement::response::transport::Panel,
     cursor: crate::settlement::journal::EconomicCursor,
     prefix: crate::settlement::journal::Prefix,
@@ -581,7 +582,9 @@ impl PolicyContext {
         env: &tape::record::Envelope,
     ) -> Result<bool, crate::DeskError> {
         let mut ended = false;
-        self.prefix.push(env)?;
+        let bytes=tape::record::encode_envelope(env).map_err(crate::DeskError::Tape)?;
+        self.prefix.commit(&bytes);
+        self.receipts.push(env.seq.0,bytes).map_err(crate::DeskError::Tape)?;
         match &env.record {
             Record::Began { run_id, .. } => {
                 ended = true;
@@ -645,7 +648,7 @@ impl PolicyContext {
             self.run.map(|x| x.0),
             clock.monotonic_ns,
             clock.wall_ns,
-            out.forecast_receipt,
+            out,
         )?;
         Ok(())
     }
@@ -698,11 +701,7 @@ impl PolicyContext {
         let epoch = self.epoch();
         if self.journal.is_none() {
             self.journal = Some(Box::new(
-                crate::settlement::journal::Journal::comparison_audit(
-                    tape,
-                    desk.blob_store().root().to_owned(),
-                    archive,
-                )?,
+                crate::settlement::journal::Journal::receipt_audit(tape,desk.blob_store(),archive,self.receipts.clone())?,
             ));
         }
         let journal = self.journal.as_mut().ok_or("missing physical audit")?;
@@ -759,11 +758,7 @@ impl DecisionCursor {
         if ctx.journal.is_none() {
             let desk = self.desk.as_ref().ok_or("no verifier prefix")?;
             ctx.journal = Some(Box::new(
-                crate::settlement::journal::Journal::comparison_audit(
-                    &self.tape,
-                    desk.blob_store().root().to_owned(),
-                    self.archive.as_deref(),
-                )?,
+                crate::settlement::journal::Journal::receipt_audit(&self.tape,desk.blob_store(),self.archive.as_deref(),ctx.receipts.clone())?,
             ));
         }
         let journal = ctx.journal.as_mut().ok_or("no forecast replay")?;

@@ -248,8 +248,8 @@ impl Scope {
             .map(|face| {
                 let mut b = face.b.clone();
                 b[face.a.rows - 1] = mass.neg();
-                let book = Book::compile(face.a.clone(), b.clone(), face.excess.clone(), 0)?;
-                let sol = book.certify(&face.a, &b, &face.excess, 0)?;
+                let book = Book::compile(face.a.clone(), b, face.excess.clone(), 0)?;
+                let sol = book.solution();
                 Ok(Certificate {
                     primal: sol.primal,
                     dual: sol.dual,
@@ -501,7 +501,6 @@ impl Face {
 
     fn solve(&self) -> Result<Law> {
         let mut book = Book::compile(self.a.clone(), self.b.clone(), self.event.clone(), 0)?;
-        let mut b = self.b.clone();
         let mut cost = self.event.clone();
         let mut revision = 0u64;
         let last = self.a.rows - 1;
@@ -516,15 +515,14 @@ impl Face {
                 .filter(|(_, (old, new))| old != new)
                 .map(|(i, (_, x))| (i, x.clone()))
                 .collect();
-            b[last] = p.neg();
             let u = Update {
                 from: revision,
                 to,
-                bounds: &[(last, b[last].clone())],
+                bounds: &[(last, p.neg())],
                 costs: &changes,
             };
             let sol = match book.advance(&u)? {
-                Region::Inside { .. } => book.certify(&self.a, &b, c, to)?,
+                Region::Inside { .. } => book.solution(),
                 Region::PrimalExit { .. } | Region::DualExit { .. } => book.repair(&u)?,
             };
             cost.clone_from_slice(c);

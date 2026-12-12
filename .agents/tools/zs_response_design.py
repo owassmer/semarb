@@ -1,7 +1,11 @@
-"""Fit an empirical conditional *whole-path* kernel, no traded RFQ or causal claim.
-Run from a checkout with the public declarations from zs_intervention_sources.py:
+"""Materialize recorded path weights in a declared response policy.
+
 python3 .agents/tools/zs_response_design.py SOURCES BASE_PLAN START_S NEW_PLAN
-All published paths remove order/trade IDs. No synthesized independent fills.
+
+Orders, horizons and transfer premises belong to BASE_PLAN.responses. This
+reader owns none of them. Only arms explicitly requesting outcomes="recorded"
+use this archive. The archive does NOT identify quote survival or queue position.
+The issuer compiles the resulting plan against its actual native books.
 """
 import collections
 import datetime as dt
@@ -27,9 +31,19 @@ def canonical(x):
 
 
 def fit(directory, base, start):
+    plan = json.loads(base.read_bytes())
+    plan['start_s'] = start
+    response = plan['responses']
+    horizon = response['horizon_ns']
+    if type(horizon) is not int or horizon <= 0:
+        raise ValueError('nonpositive native response horizon')
+    selected = [a for a in response['baskets'] if a['outcomes'] == 'recorded']
+    if not selected:
+        raise ValueError('no historical fit requested; supply the complete plan directly to the issuer')
     fixtures = Path('tests/fixtures/exchange_truth')
     market = {}
     inputs = hashlib.sha256(Path(__file__).read_bytes())
+    inputs.update(canonical(response).encode())
     for path in sorted(directory.glob('markets-*.json')):
         body = path.read_bytes()
         assert hashlib.sha256(body).hexdigest() == json.loads(Path(str(path)+'.receipt').read_bytes())['sha256']
@@ -46,15 +60,23 @@ def fit(directory, base, start):
     assert len({o['order_id'] for o in orders})==len(orders)
     for f in fills:
         grouped[f['order_id']].append(f)
-    horizon = 600*10**9
     def scenario(row, paths):
         return dict(fills=paths, settlement_row=row, elapsed_ns=horizon, released=False,
                     successor='observation-horizon', weight='1')
-    offers = [dict(tag='hold', legs=[], outcomes=[scenario(i, []) for i in range(2)])]
-    for buy in [False, True]:
+    for offer in selected:
+        # A single historical order cannot furnish a joint execution law
+        # for a multi-leg action, or an immediate-cancel distribution.
+        leg, = offer['legs']
+        if (leg['origin'] != 'kalshi' or leg['claim'] != 0 or leg.get('reduce_only')
+                or leg['condition'] != 'limit_gtc' or type(leg['buy']) is not bool):
+            raise ValueError(f"unmatched historical order population: {offer['tag']}")
+        buy = leg['buy']
+        quantity = F(leg['quantity'])
+        if quantity <= 0:
+            raise ValueError('nonpositive historical order size')
         paths = collections.Counter()
         for o in orders:
-            if F(o['initial_count_fp']) != 2 or (o['outcome_side']=='yes')!=buy:
+            if F(o['initial_count_fp']) != quantity or (o['outcome_side']=='yes')!=buy:
                 continue
             assert o['outcome_side'] in ['yes','no'] and o['type']=='limit'
             assert o['status'] in ['executed','canceled']
@@ -72,14 +94,10 @@ def fit(directory, base, start):
         outcomes=[]
         for x,n in sorted(paths.items()):
             s=json.loads(x);s['weight']=str(n);outcomes.append(s)
-        leg=dict(origin='kalshi',claim=0,buy=buy,limit='bid' if buy else 'ask',quantity='2',condition='limit_gtc')
-        offers.append(dict(tag='bid' if buy else 'ask',legs=[leg],outcomes=outcomes))
-        print(leg['limit'],sum(paths.values()),len(paths))
-    plan=json.loads(base.read_bytes());plan['start_s']=start
-    plan['opponents']=[1,0,0]
-    plan['target']='All scheduled roles, binary final. Compare market against source, source against market, blend against market, per-role likelihood ratio, floor 1/2. Every late or missing issue reported. No live authority.'
-    plan['responses']=dict(estimator_sha256=list(inputs.digest()),horizon_ns=horizon,baskets=offers)
-    plan['target']+=' Research response analog: 2-unit limit at same-side touch. Preserve joint relative fill times, quantities and maker/taker roles from all historical 2-unit orders on this side conditional on the public final. Price at limit, no assumed improvement. Policy, queue, timing and population transfer not established. Censor recovery at observation horizon; never infer a recovery or permission. Empirical support is not physical support.'
+        if {s['settlement_row'] for s in outcomes} != {0, 1}:
+            raise ValueError(f"missing historical conditional: {offer['tag']}")
+        offer['outcomes'] = outcomes
+    response['estimator_sha256'] = list(inputs.digest())
     return plan
 
 

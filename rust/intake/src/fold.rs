@@ -39,10 +39,14 @@ pub struct Count {
 
 /// Result of folding one tape [`Envelope`].
 pub struct FoldOutcome {
+    /// When present, exactly one regular, named, oriented print on this receipt.
+    /// Does not assert continuity, queue priority or causation by a desk order.
+    pub trade: Option<crate::TradeDelivery>,
     pub cut: u64,
     pub stamp: Stamp,
     pub events: Vec<Event>,
     pub observations: Vec<std::sync::Arc<view::release::Observation>>,
+    pub bulletins: Vec<view::release::Bulletin>,
     pub decode_error: Option<DecodeError>,
     /// Only a verified joint manifest is a candidate for prospective grading.
     pub forecast_receipt: Option<([u8; 32], u64)>,
@@ -325,7 +329,9 @@ impl Fold {
         F: FnMut(&Event) -> bool,
     {
         let mut observations = Vec::new();
+        let mut bulletins = Vec::new();
         let mut forecast_receipt = None;
+        let mut trade=None;
         let cut = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
@@ -464,11 +470,12 @@ impl Fold {
                                 }
                             }
                         } else {
-                            let delivery = self.decoder.decode_inbound(origin, channel, account, *stream_id, payload)
-                                .and_then(|decoded| self.decoder.delivery(origin, channel, *stream_id, payload, &decoded)
-                                    .map(|state| (decoded, state)));
+                            let delivery = self.decoder.decode_receipt(origin, channel, account, *stream_id, payload)
+                                .and_then(|(decoded,print)| self.decoder.delivery(origin, channel, *stream_id, payload, &decoded)
+                                    .map(|state| (decoded, state, print)));
                             match delivery {
-                                Ok((mut decoded, delivery)) => {
+                                Ok((mut decoded, delivery, print)) => {
+                                    trade=print;
                                     if delivery.retire {
                                         self.view.retire_stream_books(origin, *stream_id);
                                     }
@@ -605,13 +612,14 @@ impl Fold {
                                         self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         applied_any = true;
                                         if account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
-                                            let result=codec::release::decode(ev,cut,stamp).and_then(|rows| {
-                                                for row in rows {
+                                            let result=codec::release::publication(ev,cut,stamp).and_then(|release| {
+                                                for row in release.observations {
                                                     let row=std::sync::Arc::new(row);
                                                     self.view.record_observation(row.clone())?;
                                                     if let Some(event)=row.numbered(){numbered.push(event);}
                                                     observations.push(row);
                                                 }
+                                                bulletins.extend(release.bulletin);
                                                 Ok(())
                                             });
                                             if let Err(reason)=result {
@@ -894,9 +902,11 @@ impl Fold {
         }
 
         FoldOutcome {
+            trade: if decode_error.is_none() {trade} else {None},
             cut,
             forecast_receipt,
             observations,
+            bulletins,
             stamp,
             events,
             decode_error,

@@ -34,7 +34,8 @@ fn broken() -> io::Error {
 /// A local read-only consumer. The bootstrap cut is exclusive. All later
 /// deliveries must be contiguous, even those irrelevant to a given policy.
 pub struct Client {
-    stream: UnixStream,
+    stream: io::BufReader<UnixStream>,
+    nonblocking: bool,
     next: u64,
     bytes: Vec<u8>,
     used: usize,
@@ -50,7 +51,8 @@ impl Client {
         }
         let next = u64::from_le_bytes(header[8..].try_into().expect("cut"));
         Ok(Self {
-            stream,
+            stream: io::BufReader::with_capacity(64 * 1024, stream),
+            nonblocking: false,
             next,
             bytes: vec![0; 4],
             used: 0,
@@ -71,7 +73,10 @@ impl Client {
             return Err(broken());
         }
         self.failed = true;
-        self.stream.set_nonblocking(nonblocking)?;
+        if self.nonblocking != nonblocking {
+            self.stream.get_ref().set_nonblocking(nonblocking)?;
+            self.nonblocking = nonblocking;
+        }
         loop {
             match self.stream.read(&mut self.bytes[self.used..]) {
                 Ok(0) => return Err(broken()),
@@ -149,7 +154,9 @@ impl Front {
     fn barrier(&self) -> io::Result<Receiver<Seq>> {
         self.check()?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.archive.send(Job::Fence(tx)).map_err(|_| broken())?;
+        self.archive
+            .try_send(Job::Fence(tx))
+            .map_err(|_| broken())?;
         Ok(rx)
     }
     pub(crate) fn drain(&self) -> io::Result<()> {
@@ -172,7 +179,8 @@ impl Front {
             let _ = s.cancel.shutdown(std::net::Shutdown::Both);
         }
     }
-    pub(crate) fn finish(&mut self) {
+    pub(crate) fn finish(&mut self, dir: &Path) {
+        let _ = fs::remove_file(dir.join("live"));
         self.closed = true;
         self.subscribers.clear();
     }
@@ -187,6 +195,7 @@ impl Hub {
         self.lock().failed.load(Ordering::Acquire)
     }
     pub(crate) fn start(dir: &Path, disk: TapeWriter) -> io::Result<Self> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let path = dir.join("live");
         let staging = dir.join(".lv");
         if staging.exists() {
@@ -226,12 +235,15 @@ impl Hub {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Front> {
         self.front.lock().expect("sequencer")
     }
+    pub(crate) fn next_seq(&self) -> Seq {
+        self.lock().next
+    }
     pub(crate) fn ingest(
         &self,
         stamp: Stamp,
         record: Record,
         class: StorageClass,
-    ) -> io::Result<()> {
+    ) -> io::Result<Arc<Envelope>> {
         if !matches!(record, Record::Frame { .. }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -252,8 +264,8 @@ impl Hub {
             f.revoke();
             return Err(broken());
         }
-        f.fanout(env);
-        Ok(())
+        f.fanout(Arc::clone(&env));
+        Ok(env)
     }
     pub(crate) fn visible(&self) -> io::Result<Seq> {
         let reply = self.lock().barrier()?;
@@ -262,7 +274,11 @@ impl Hub {
 }
 impl Drop for Hub {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // A closed writer may still be referenced after the successor has
+        // acquired the tape. Never unlink the successor's endpoint.
+        if !self.lock().closed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

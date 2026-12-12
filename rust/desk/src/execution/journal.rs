@@ -649,12 +649,15 @@ impl ExecutionJournal {
         Ok(json!({"decision":key,"execution":a.manifest,"certificate":a.certificate}))
     }
 
-    /// Register before reading the exclusive prefix. Once attached we never
-    /// touch the cold reader again on this cursor, even on disconnect.
+    /// Cold catch-up must not consume the subscriber's finite queue. Attach
+    /// after the historical walk, then bridge the race through the exact
+    /// handshake barrier. Never switch back silently on subscriber overrun.
     pub fn live(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<Self, String> {
-        let feed = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
         let mut journal = Self::open(tape, archive, blobs)?;
         journal.production = Some(Box::default());
+        journal.catch_up()?;
+        let feed = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
+        if journal.audit.next>feed.cut(){return Err("live sequencer regressed during attachment".into());}
         while journal.audit.next < feed.cut() {
             journal
                 .step()?
@@ -694,9 +697,7 @@ impl ExecutionJournal {
             if let Some(context) = &mut self.production {
                 ended = context.before(e)?;
             }
-            self.audit.observe(e, &self.index.feedback).map_err(|why| {
-                DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
-            })?;
+            self.audit.observe(e, &self.index.feedback).map_err(DeskError::Evidence)?;
             if let Record::Began { run_id, .. } = &e.record {
                 self.index.run = Some(e.seq.0);
                 self.index.run_id = Some(*run_id);
@@ -846,8 +847,8 @@ impl ExecutionJournal {
                 self.latest_issue = Some(out.cut);
             }
         }
-        if out.decode_error.is_some() {
-            return Err(format!("invalid execution evidence at {}", out.cut));
+        if let Some(error) = &out.decode_error {
+            return Err(format!("invalid execution evidence at {}: {}", out.cut, error.detail));
         }
         let t = self
             .index

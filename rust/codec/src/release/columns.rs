@@ -90,6 +90,45 @@ impl Addresses {
         Ok(())
     }
 }
+/// Decode the field through the same path index as numeric observations.
+/// Each scalar's source run belongs to its own field even when a document
+/// repeats the same text elsewhere. Never locate a value by spelling.
+pub(super) fn text_offsets(raw: &[u8], doc: &Value, path: &str) -> Result<Vec<usize>, String> {
+    let mut addresses = Addresses::default();
+    addresses.index(raw, doc, "")?;
+    let span = addresses
+        .spans
+        .get(path)
+        .ok_or("missing publication text")?;
+    let text = doc
+        .pointer(path)
+        .and_then(Value::as_str)
+        .ok_or("non-string publication text")?;
+    let mut at = span.start + 1;
+    let mut offsets = vec![at];
+    for c in text.chars() {
+        let start = at;
+        if raw.get(at) == Some(&b'\\') {
+            at += if raw.get(at + 1) == Some(&b'u') {
+                if c.len_utf16() == 2 {
+                    12
+                } else {
+                    6
+                }
+            } else {
+                2
+            };
+        } else {
+            at += c.len_utf8();
+        }
+        offsets.extend(std::iter::repeat_n(start, c.len_utf8() - 1));
+        offsets.push(at);
+    }
+    if at + 1 != span.end {
+        return Err("incorrect string extent".into());
+    }
+    Ok(offsets)
+}
 fn string<'a>(spec: &'a Value, k: &str) -> Result<&'a str, String> {
     spec[k]
         .as_str()

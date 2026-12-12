@@ -138,6 +138,7 @@ pub struct ShadowReplay {
     failed: bool,
     last_source_records: u64,
     valuation: Option<crate::economic::valuation::Cursor>,
+    feed: Option<tape::live::Client>,
     tape: PathBuf,
     archive: Option<PathBuf>,
     prefix: Prefix,
@@ -159,11 +160,23 @@ impl ShadowReplay {
             failed: false,
             last_source_records: 0,
             valuation: None,
+            feed: None,
             tape: tape.to_owned(),
             archive: archive.map(Path::to_path_buf),
             prefix: Prefix::default(),
             last_issue: None,
         })
+    }
+
+    /// Register for the next physical receipt before reading the cold
+    /// prefix. The barrier is exclusive. Once crossed, never read the same
+    /// prefix from the archive again, including on a subscriber failure.
+    pub fn live(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<Self, String> {
+        let feed = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
+        let mut replay = Self::open(tape, archive, blobs)?.with_valuation()?;
+        replay.advance_to(feed.cut())?;
+        replay.feed = Some(feed);
+        Ok(replay)
     }
 
     /// Subscribe before the first envelope so original releases, revisions
@@ -190,15 +203,36 @@ impl ShadowReplay {
     /// `None` means no further receipt at the current live tail. Never skip to a
     /// later record after an error, including an error in an unrelated channel.
     pub fn step(&mut self) -> Result<Option<u64>, String> {
+        self.receive(false)
+    }
+    pub fn receive_live(&mut self) -> Result<u64, String> {
+        if self.feed.is_none() {
+            return Err("not attached to the live sequencer".into());
+        }
+        self.receive(true)?
+            .ok_or_else(|| "publication stream ended".into())
+    }
+    fn receive(&mut self, wait: bool) -> Result<Option<u64>, String> {
         if self.failed {
             return Err("invalid shadow evidence prefix".into());
         }
         let expected = self.next_sequence();
         self.failed = true;
-        let receipt = self
-            .desk
-            .step_observed(|env| self.prefix.push(env))
+        let receipt = if let Some(feed) = &mut self.feed {
+            let next = if wait {
+                feed.recv().map(Some)
+            } else {
+                feed.try_recv()
+            }
             .map_err(|e| e.to_string())?;
+            next.map(|env| self.desk.step_live_observed(&env, |e| self.prefix.push(e)))
+                .transpose()
+                .map_err(|e| e.to_string())?
+        } else {
+            self.desk
+                .step_observed(|env| self.prefix.push(env))
+                .map_err(|e| e.to_string())?
+        };
         let seq = receipt.as_ref().map(|r| r.cut);
         if let Some(actual) = seq {
             if actual != expected {
