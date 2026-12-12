@@ -1270,7 +1270,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
 
     for h in handles {

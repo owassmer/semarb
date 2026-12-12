@@ -3369,6 +3369,55 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         );
     }
 
+    // --- CAPITAL ENVIRONMENT (3 TLS remote venues: verify host->environment resolution moves on mutation) ---
+    for (origin, term_id, host, raw) in [
+        ("kalshi", "kalshi.capital_environment", "external-api.kalshi.com", &kalshi_raw),
+        ("polymarket-us", "pmus.capital_environment", "api.polymarket.us", &pmus_raw),
+        ("coinbase", "coinbase.capital_environment", "api.coinbase.com", &cb_raw),
+    ] {
+        let eval_ce = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            match view.capital_environment_term(origin, &today) {
+                Some((_, spec)) => match spec.hosts.get(host) {
+                    Some(env) => EvalSnapshot {
+                        native_funding: None,
+                        replay_failures: 0,
+                        replay_detail: format!("env={env} domain={}", spec.domain),
+                        consumer_metric: format!("{host}={env}"),
+                    },
+                    None => EvalSnapshot {
+                        native_funding: None,
+                        replay_failures: 1,
+                        replay_detail: "host_missing".to_owned(),
+                        consumer_metric: "none".to_owned(),
+                    },
+                },
+                None => EvalSnapshot {
+                    native_funding: None,
+                    replay_failures: 1,
+                    replay_detail: "missing_capital_env".to_owned(),
+                    consumer_metric: "none".to_owned(),
+                },
+            }
+        };
+        let base_ce = eval_ce(raw);
+        let mutated = mutate_term(raw, term_id, |t| {
+            t["rule"]["hosts"][host] = json!("sandbox");
+        });
+        assert_eq!(eval_ce(&drop_term(raw, term_id)).replay_failures, 1);
+        record_row(
+            origin,
+            term_id,
+            "host environment -> sandbox",
+            &base_ce,
+            &eval_ce(&mutated),
+            &eval_ce(raw),
+            false,
+            true,
+        );
+    }
+
     // --- SHARED BOOK MIRROR (IBKR ForecastEx Rule 401(d): verify View mirror dedup turns on/off) ---
     {
         let eval_mirror = |bytes: &[u8], retain_source: bool| -> EvalSnapshot {

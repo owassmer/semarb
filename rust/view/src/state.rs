@@ -35,10 +35,10 @@ use crate::event::{
 use crate::source::{OccurrenceSource, PostingInputs};
 use crate::terms::{
     build_term_context, endpoint_rule_matches, instantiate_fee_schedule, is_term_active_at,
-    scope_specificity, utc_from_wall_ns, CashHistorySpec, ContractSpecRule, EndpointDecision,
-    FeeFormulaSpec, FeedManifestSpec, OrderEndpointConfig, OrderFeeFoldSpec, RateQuotaSpec,
-    RateSource, RebateSpec, ResolvedVenueTerms, SharedBookMirrorRule, TermRole, VenueTermRecord,
-    VenueTermRule,
+    scope_specificity, utc_from_wall_ns, CapitalEnvironmentSpec, CashHistorySpec, ContractSpecRule,
+    EndpointDecision, FeeFormulaSpec, FeedManifestSpec, OrderEndpointConfig, OrderFeeFoldSpec,
+    RateQuotaSpec, RateSource, RebateSpec, ResolvedVenueTerms, SharedBookMirrorRule, TermRole,
+    VenueTermRecord, VenueTermRule,
 };
 
 /// Canonical `BTreeMap` key for any `exact::name::Scoped` identifier `(registry, code)`.
@@ -4652,6 +4652,71 @@ impl View {
         None
     }
 
+    /// Invalidate all full L2 books belonging to a disconnected or overflowed `(origin, stream_id)`
+    /// connection, promoting the freshest surviving alternate socket book if one exists or retiring
+    /// the listing's full book until a fresh snapshot arrives.
+    pub fn retire_stream_books(&mut self, origin: &str, stream_id: u64) -> usize {
+        let mut affected_listings: Vec<Key> = Vec::new();
+        self.socket_books.retain(|(o, listing_key, sid), _| {
+            if o == origin && *sid == stream_id {
+                affected_listings.push(listing_key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let removed = affected_listings.len();
+        for listing_key in affected_listings {
+            let key = (origin.to_owned(), listing_key.clone());
+            let should_refresh = self
+                .full_books
+                .get(&key)
+                .is_some_and(|b| b.stream_id == stream_id);
+            if !should_refresh {
+                continue;
+            }
+            let mut best: Option<Book> = None;
+            for ((o, lk, _), book) in &self.socket_books {
+                if o == origin && *lk == listing_key {
+                    let take = match &best {
+                        None => true,
+                        Some(cur) => book.cut > cur.cut,
+                    };
+                    if take {
+                        best = Some(book.clone());
+                    }
+                }
+            }
+            match best {
+                Some(replacement) => {
+                    self.full_books.insert(key, replacement);
+                }
+                None => {
+                    self.full_books.remove(&key);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Return the active declarative [`CapitalEnvironmentSpec`] published for `origin` at `at`
+    /// along with its governing [`VenueTermRecord`].
+    pub fn capital_environment_term(
+        &self,
+        origin: &str,
+        at: &UtcInstant,
+    ) -> Option<(&VenueTermRecord, &CapitalEnvironmentSpec)> {
+        for ((term_origin, _), rec) in &self.venue_terms {
+            if term_origin != origin || !is_term_active_at(rec, at) {
+                continue;
+            }
+            if let VenueTermRule::CapitalEnvironment(spec) = &rec.rule {
+                return Some((rec, spec));
+            }
+        }
+        None
+    }
+
     /// Return the active declarative [`FeedManifestSpec`] published for `origin` at `at`.
     pub fn feed_manifest(&self, origin: &str, at: &UtcInstant) -> Option<&FeedManifestSpec> {
         for ((term_origin, _), rec) in &self.venue_terms {
@@ -5208,7 +5273,8 @@ impl View {
                 | VenueTermRule::SharedBookMirror(_)
                 | VenueTermRule::CashHistoryStreams(_)
                 | VenueTermRule::FeedManifest(_)
-                | VenueTermRule::PostingFormula(_) => {}
+                | VenueTermRule::PostingFormula(_)
+                | VenueTermRule::CapitalEnvironment(_) => {}
             }
         }
 

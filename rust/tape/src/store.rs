@@ -34,8 +34,8 @@ use crate::blob::BlobStore;
 use crate::clock::now;
 use crate::record::{Envelope, Record, Seq};
 use crate::retention::{
-    decode_retention_body, encode_retention_body, RetentionRecord, RetentionState, SeqRun, SeqRuns,
-    StorageClass, StoreKind,
+    decode_retention_body, encode_retention_body, RetentionRecord, RetentionState,
+    SealedSegmentSummary, SeqRun, SeqRuns, StorageClass, StoreKind,
 };
 use crate::segment::{
     compact_segment_file, compact_segment_to_tmp, flush_process, recover_envelopes_tail,
@@ -270,6 +270,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
     let ledger_segs = list_ledger_segments(dir)?;
     let mut ledger_runs = SeqRuns::new();
     let mut max_ledger_idx: Option<u64> = None;
+    let mut seen_prefix_ledgers: BTreeSet<u64> = BTreeSet::new();
     let ledger_last_pos = ledger_segs.len().checked_sub(1);
     for (pos, (idx, path)) in ledger_segs.iter().enumerate() {
         if let Some(prev) = max_ledger_idx {
@@ -291,6 +292,22 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             ));
         }
         let is_last = Some(pos) == ledger_last_pos;
+        if let Some(sum) = retention.prefix_ledgers.get(idx) {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() || meta.len() != sum.file_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "checkpointed permanent ledger_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                        sum.file_bytes,
+                        meta.len()
+                    ),
+                ));
+            }
+            seen_prefix_ledgers.insert(*idx);
+            max_ledger_idx = Some(*idx);
+            continue;
+        }
         if let Some((_sha256, expected_bytes, sealed_runs)) = retention.sealed_ledgers.get(idx) {
             let meta = fs::metadata(path)?;
             if !meta.is_file() || meta.len() != *expected_bytes {
@@ -365,10 +382,22 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         }
     }
 
+    if seen_prefix_ledgers.len() != retention.prefix_ledgers.len() {
+        for &idx in retention.prefix_ledgers.keys() {
+            if !seen_prefix_ledgers.contains(&idx) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing checkpointed permanent ledger_{idx:08}.zst on disk"),
+                ));
+            }
+        }
+    }
+
     // 4. Verify/recover surviving rolling seg_* segments.
     let market_segs = list_segments(dir)?;
     let mut market_runs = SeqRuns::new();
     let mut closed_market_runs: BTreeMap<u64, SeqRuns> = BTreeMap::new();
+    let mut seen_prefix_markets: BTreeSet<u64> = BTreeSet::new();
     let mut max_market_idx: Option<u64> = retention.pruned_segments.iter().next_back().copied();
     let mut last_surviving_market_idx: Option<u64> = None;
     let mut market_tail_repaired: Option<(u64, Option<Seq>)> = None;
@@ -398,6 +427,26 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             }
         }
         let is_last = Some(pos) == market_last_pos;
+        if let Some(sum) = retention.prefix_markets.get(idx) {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() || meta.len() != sum.file_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "checkpointed rolling seg_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                        sum.file_bytes,
+                        meta.len()
+                    ),
+                ));
+            }
+            seen_prefix_markets.insert(*idx);
+            last_surviving_market_idx = Some(*idx);
+            max_market_idx = Some(match max_market_idx {
+                Some(m) => m.max(*idx),
+                None => *idx,
+            });
+            continue;
+        }
         if let Some((_sha256, expected_bytes, sealed_runs)) = retention.sealed_markets.get(idx) {
             let meta = fs::metadata(path)?;
             if !meta.is_file() || meta.len() != *expected_bytes {
@@ -502,7 +551,28 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         }
     }
 
-    // 5. Verify disjointness between surviving stores and pruned/torn runs.
+    for &idx in retention.prefix_markets.keys() {
+        if !retention.pruned_segments.contains(&idx) && !seen_prefix_markets.contains(&idx) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("missing checkpointed rolling seg_{idx:08}.zst on disk"),
+            ));
+        }
+    }
+
+    // 5. Verify disjointness between surviving post-prefix stores and pruned/torn/prefix runs.
+    if let Some(prefix_end) = retention.verified_prefix_through {
+        let prefix_run = SeqRun {
+            start: 0,
+            end_inclusive: prefix_end,
+        };
+        if ledger_runs.intersects_run(prefix_run) || market_runs.intersects_run(prefix_run) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "post-checkpoint tape segment overlaps verified prefix sequence range",
+            ));
+        }
+    }
     if ledger_runs.intersects(&retention.pruned_runs)
         || ledger_runs.intersects(&retention.torn_runs)
         || market_runs.intersects(&retention.pruned_runs)
@@ -514,14 +584,20 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         ));
     }
 
-    // 6. Linear two-pointer disjoint merge across ledger and market stores, detecting ANY cross-
-    //    store duplicate seq in O(|ledger_runs| + |market_runs|) without random BTreeMap lookups.
+    // 6. Linear two-pointer disjoint merge across post-prefix ledger and market stores (plus the
+    //    single `0..=prefix_end` checkpoint run), detecting ANY cross-store duplicate seq in O(n).
     let mut all_covered = ledger_runs.merge_disjoint(&market_runs).map_err(|dup| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("duplicate seq {} across ledger and market stores", dup.0),
         )
     })?;
+    if let Some(prefix_end) = retention.verified_prefix_through {
+        all_covered.insert_run(SeqRun {
+            start: 0,
+            end_inclusive: prefix_end,
+        });
+    }
     for &seq in retention.promoted.keys() {
         all_covered.insert_seq(seq);
     }
@@ -1486,6 +1562,12 @@ impl TapeWriter {
                 .iter()
                 .any(|&r| guard.retention.pinned_ranges.intersects_run(r));
         }
+        if let Some(sum) = guard.retention.prefix_markets.get(&seg_idx) {
+            return guard.retention.pinned_ranges.intersects_run(SeqRun {
+                start: sum.min_seq,
+                end_inclusive: sum.max_seq,
+            });
+        }
         false
     }
 
@@ -1749,7 +1831,8 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
         orig_state.apply(rec.clone())?;
         match rec {
             RetentionRecord::LedgerSegmentSealed { .. }
-            | RetentionRecord::MarketSegmentSealed { .. } => {}
+            | RetentionRecord::MarketSegmentSealed { .. }
+            | RetentionRecord::VerifiedPrefix { .. } => {}
             other @ (RetentionRecord::EvidencePin { .. }
             | RetentionRecord::EvidenceRangePin { .. }
             | RetentionRecord::PromotedEnvelope(_)
@@ -1758,36 +1841,218 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
         }
     }
 
+    // Compute the exact maximal verified contiguous prefix `[0..=covered_through_seq]` across all
+    // sealed segments (checking zero duplicates and exact on-disk file lengths) so millions of
+    // interleaved micro-runs collapse into one O(segments) `VerifiedPrefix` checkpoint.
+    let mut post_ledger_runs = SeqRuns::new();
+    let mut post_market_runs = SeqRuns::new();
+    for (&idx, (_sha, expected_bytes, runs)) in &orig_state.sealed_ledgers {
+        if orig_state.prefix_ledgers.contains_key(&idx) {
+            continue;
+        }
+        let seg_path = dir.join(ledger_segment_name(idx));
+        let meta = fs::metadata(&seg_path)?;
+        if !meta.is_file() || meta.len() != *expected_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot compact manifest: ledger_{idx:08}.zst size mismatch on disk"),
+            ));
+        }
+        for &run in runs {
+            if post_ledger_runs.intersects_run(run) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate seq in sealed ledger_{idx:08}.zst during compaction"),
+                ));
+            }
+            post_ledger_runs.insert_run(run);
+        }
+    }
+    for (&idx, (_sha, expected_bytes, runs)) in &orig_state.sealed_markets {
+        if orig_state.pruned_segments.contains(&idx)
+            || orig_state.prefix_markets.contains_key(&idx)
+        {
+            continue;
+        }
+        let seg_path = dir.join(market_segment_name(idx));
+        let meta = fs::metadata(&seg_path)?;
+        if !meta.is_file() || meta.len() != *expected_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot compact manifest: seg_{idx:08}.zst size mismatch on disk"),
+            ));
+        }
+        for &run in runs {
+            if post_market_runs.intersects_run(run) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate seq in sealed seg_{idx:08}.zst during compaction"),
+                ));
+            }
+            post_market_runs.insert_run(run);
+        }
+    }
+    if let Some(prev_end) = orig_state.verified_prefix_through {
+        let prev_run = SeqRun {
+            start: 0,
+            end_inclusive: prev_end,
+        };
+        if post_ledger_runs.intersects_run(prev_run) || post_market_runs.intersects_run(prev_run) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "post-prefix sealed receipt overlaps existing VerifiedPrefix",
+            ));
+        }
+    }
+    let mut all_covered = post_ledger_runs
+        .merge_disjoint(&post_market_runs)
+        .map_err(|dup| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate seq {} across sealed stores during compaction", dup.0),
+            )
+        })?;
+    if let Some(prev_end) = orig_state.verified_prefix_through {
+        all_covered.insert_run(SeqRun {
+            start: 0,
+            end_inclusive: prev_end,
+        });
+    }
+    for &seq in orig_state.promoted.keys() {
+        all_covered.insert_seq(seq);
+    }
+    for run in orig_state.pruned_runs.to_vec() {
+        all_covered.insert_run(run);
+    }
+    for run in orig_state.torn_runs.to_vec() {
+        all_covered.insert_run(run);
+    }
+    let new_prefix_through = all_covered
+        .to_vec()
+        .first()
+        .filter(|r| r.start == 0)
+        .map(|r| r.end_inclusive);
+
+    let mut prefix_ledgers: BTreeMap<u64, SealedSegmentSummary> = orig_state.prefix_ledgers.clone();
+    let mut prefix_markets: BTreeMap<u64, SealedSegmentSummary> = orig_state.prefix_markets.clone();
+    let mut tail_ledgers: Vec<(u64, [u8; 32], u64, Vec<SeqRun>)> = Vec::new();
+    let mut tail_markets: Vec<(u64, [u8; 32], u64, Vec<SeqRun>)> = Vec::new();
+
+    for (&idx, (sha, bytes, runs)) in &orig_state.sealed_ledgers {
+        if prefix_ledgers.contains_key(&idx) {
+            continue;
+        }
+        let span = runs
+            .first()
+            .zip(runs.last())
+            .map(|(f, l)| (f.start, l.end_inclusive));
+        match (new_prefix_through, span) {
+            (Some(through), Some((min_s, max_s))) if max_s <= through => {
+                prefix_ledgers.insert(
+                    idx,
+                    SealedSegmentSummary {
+                        segment_index: idx,
+                        file_sha256: *sha,
+                        file_bytes: *bytes,
+                        min_seq: min_s,
+                        max_seq: max_s,
+                    },
+                );
+            }
+            _ => tail_ledgers.push((idx, *sha, *bytes, runs.clone())),
+        }
+    }
+    for (&idx, (sha, bytes, runs)) in &orig_state.sealed_markets {
+        if orig_state.pruned_segments.contains(&idx) || prefix_markets.contains_key(&idx) {
+            continue;
+        }
+        let span = runs
+            .first()
+            .zip(runs.last())
+            .map(|(f, l)| (f.start, l.end_inclusive));
+        match (new_prefix_through, span) {
+            (Some(through), Some((min_s, max_s))) if max_s <= through => {
+                prefix_markets.insert(
+                    idx,
+                    SealedSegmentSummary {
+                        segment_index: idx,
+                        file_sha256: *sha,
+                        file_bytes: *bytes,
+                        min_seq: min_s,
+                        max_seq: max_s,
+                    },
+                );
+            }
+            _ => tail_markets.push((idx, *sha, *bytes, runs.clone())),
+        }
+    }
+    for (&idx, sum) in &prefix_ledgers {
+        let meta = fs::metadata(dir.join(ledger_segment_name(idx)))?;
+        if !meta.is_file() || meta.len() != sum.file_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("prefix ledger_{idx:08}.zst size mismatch on disk"),
+            ));
+        }
+    }
+    for (&idx, sum) in &prefix_markets {
+        if orig_state.pruned_segments.contains(&idx) {
+            continue;
+        }
+        let meta = fs::metadata(dir.join(market_segment_name(idx)))?;
+        if !meta.is_file() || meta.len() != sum.file_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("prefix seg_{idx:08}.zst size mismatch on disk"),
+            ));
+        }
+    }
+
     let tmp_path = dir.join(format!("{RETENTION_FILE}.compact.tmp"));
     if tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
     }
+    let mut expected_state = RetentionState::default();
     let mut records_after = 0usize;
     {
         let mut w = SegmentWriter::create(&tmp_path)?;
         for rec in &kept_non_sealed {
+            expected_state.apply(rec.clone())?;
             let body = encode_retention_body(rec)?;
             w.append_raw(&body)?;
             records_after += 1;
         }
-        for (&segment_index, (file_sha256, file_bytes, seq_runs)) in &orig_state.sealed_ledgers {
+        if let Some(through) = new_prefix_through {
+            let vp = RetentionRecord::VerifiedPrefix {
+                covered_through_seq: through,
+                ledgers: prefix_ledgers.into_values().collect(),
+                markets: prefix_markets.into_values().collect(),
+            };
+            expected_state.apply(vp.clone())?;
+            let body = encode_retention_body(&vp)?;
+            w.append_raw(&body)?;
+            records_after += 1;
+        }
+        for (segment_index, file_sha256, file_bytes, seq_runs) in tail_ledgers {
             let rec = RetentionRecord::LedgerSegmentSealed {
                 segment_index,
-                file_sha256: *file_sha256,
-                file_bytes: *file_bytes,
-                seq_runs: seq_runs.clone(),
+                file_sha256,
+                file_bytes,
+                seq_runs,
             };
+            expected_state.apply(rec.clone())?;
             let body = encode_retention_body(&rec)?;
             w.append_raw(&body)?;
             records_after += 1;
         }
-        for (&segment_index, (file_sha256, file_bytes, seq_runs)) in &orig_state.sealed_markets {
+        for (segment_index, file_sha256, file_bytes, seq_runs) in tail_markets {
             let rec = RetentionRecord::MarketSegmentSealed {
                 segment_index,
-                file_sha256: *file_sha256,
-                file_bytes: *file_bytes,
-                seq_runs: seq_runs.clone(),
+                file_sha256,
+                file_bytes,
+                seq_runs,
             };
+            expected_state.apply(rec.clone())?;
             let body = encode_retention_body(&rec)?;
             w.append_raw(&body)?;
             records_after += 1;
@@ -1803,7 +2068,7 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
             check_state.apply(decode_retention_body(&body)?)?;
         }
     }
-    if check_state != orig_state {
+    if check_state != expected_state {
         let _ = fs::remove_file(&tmp_path);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2074,20 +2339,37 @@ impl TapeReader {
         let mut reader = Self::open_inner(dir, None, None)?;
         let target = began_seq.0;
 
-        // 1. Seek permanent ledger cursor via sealed `seq_runs` receipts to the segment containing
-        //    `began_seq` (or the first segment after the last sealed segment strictly below `target`).
+        // 1. Seek permanent ledger cursor via VerifiedPrefix + sealed `seq_runs` receipts to the
+        //    segment containing `began_seq` (or the first segment after the last segment strictly below `target`).
         let mut ledger_start_idx: Option<u64> = None;
         let mut last_sealed_ledger_below: Option<u64> = None;
-        for (&idx, (_, _, runs)) in &reader.retention.sealed_ledgers {
-            if runs
-                .iter()
-                .any(|r| r.start <= target && target <= r.end_inclusive)
-            {
+        for (&idx, sum) in &reader.retention.prefix_ledgers {
+            if sum.min_seq <= target && target <= sum.max_seq {
                 ledger_start_idx = Some(idx);
                 break;
             }
-            if runs.last().is_some_and(|r| r.end_inclusive < target) {
-                last_sealed_ledger_below = Some(idx);
+            if sum.max_seq < target {
+                last_sealed_ledger_below = Some(match last_sealed_ledger_below {
+                    Some(prev) => prev.max(idx),
+                    None => idx,
+                });
+            }
+        }
+        if ledger_start_idx.is_none() {
+            for (&idx, (_, _, runs)) in &reader.retention.sealed_ledgers {
+                if runs
+                    .iter()
+                    .any(|r| r.start <= target && target <= r.end_inclusive)
+                {
+                    ledger_start_idx = Some(idx);
+                    break;
+                }
+                if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                    last_sealed_ledger_below = Some(match last_sealed_ledger_below {
+                        Some(prev) => prev.max(idx),
+                        None => idx,
+                    });
+                }
             }
         }
         let ledger_seek_idx = match (ledger_start_idx, last_sealed_ledger_below) {
@@ -2101,13 +2383,25 @@ impl TapeReader {
             }
         }
 
-        // 2. Seek rolling market cursor via sealed `seq_runs` receipts ONLY past segments whose
-        //    entire sequence span lies strictly below `target`. Never jump ahead to a higher
-        //    sealed segment over unreceipted earlier segments.
+        // 2. Seek rolling market cursor via VerifiedPrefix + sealed `seq_runs` receipts ONLY past
+        //    segments whose entire sequence span lies strictly below `target`.
         let mut last_sealed_market_below: Option<u64> = None;
+        for (&idx, sum) in &reader.retention.prefix_markets {
+            if sum.max_seq < target {
+                last_sealed_market_below = Some(match last_sealed_market_below {
+                    Some(prev) => prev.max(idx),
+                    None => idx,
+                });
+            } else if sum.min_seq >= target {
+                break;
+            }
+        }
         for (&idx, (_, _, runs)) in &reader.retention.sealed_markets {
             if runs.last().is_some_and(|r| r.end_inclusive < target) {
-                last_sealed_market_below = Some(idx);
+                last_sealed_market_below = Some(match last_sealed_market_below {
+                    Some(prev) => prev.max(idx),
+                    None => idx,
+                });
             } else if runs.first().is_some_and(|r| r.start >= target) {
                 break;
             }
@@ -4029,6 +4323,27 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 14);
+
+        // Verify `open_at_run` seeks cleanly through `VerifiedPrefix` checkpoint.
+        let mut r_seek = TapeReader::open_at_run(&dir, Seq(0)).expect("open_at_run on prefix");
+        assert!(matches!(
+            r_seek.read_next().expect("began"),
+            Some(Envelope {
+                seq: Seq(0),
+                record: Record::Began { .. },
+                ..
+            })
+        ));
+
+        // Adversarial control: mutating 1 byte (changing length) of a checkpointed ledger segment
+        // MUST fail closed on `TapeWriter::open`!
+        let mut bytes = fs::read(dir.join(ledger_segment_name(0))).expect("read ledger 0");
+        bytes.push(0u8);
+        fs::write(dir.join(ledger_segment_name(0)), bytes).expect("corrupt ledger 0");
+        assert!(
+            TapeWriter::open(&dir, TapeConfig::unbounded()).is_err(),
+            "checkpointed segment size mismatch MUST fail closed"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -30,11 +30,10 @@ pub use state::{
     StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
-    BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,
-    EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind,
-    GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport,
-    PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming,
-    ResolvedVenueTerms, RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec,
-    TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode,
-    WsStreamSpec, WsSubscribeGrammar,
+    BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec,
+    FeedPriority, GoverningRootKind, GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule,
+    OrderFeeFoldSpec, OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec,
+    RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind,
+    SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
+    VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
 };

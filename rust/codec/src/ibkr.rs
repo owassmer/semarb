@@ -4113,6 +4113,39 @@ fn decode_flex_statement(
             "OpenPositions" => {
                 cur_saw_open_positions = true;
             }
+            "CashReportCurrency" => {
+                let attrs = parse_xml_attrs(attr_body);
+                if attrs
+                    .get("levelOfDetail")
+                    .is_some_and(|l| !l.is_empty() && !l.eq_ignore_ascii_case("Currency"))
+                {
+                    continue;
+                }
+                let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    Some(a) => a.as_str(),
+                    None => &cur_account,
+                };
+                let Some(ccy) = attrs
+                    .get("currency")
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("BASE_SUMMARY"))
+                else {
+                    continue;
+                };
+                if let Some(ending_s) = attrs.get("endingCash").filter(|s| !s.is_empty()) {
+                    let ending =
+                        parse_q_str(ORIGIN, channel, "CashReportCurrency.endingCash", ending_s)?;
+                    cur_currencies.insert(ccy.clone());
+                    events.push(Event::BalanceAttested {
+                        origin: ORIGIN.to_owned(),
+                        account: acct.to_owned(),
+                        asset: asset(ccy),
+                        total_cash: Some(ending),
+                        available: None,
+                        hold: None,
+                        net_liquidation: None,
+                    });
+                }
+            }
             "OpenPosition" => {
                 cur_saw_open_positions = true;
                 let attrs = parse_xml_attrs(attr_body);

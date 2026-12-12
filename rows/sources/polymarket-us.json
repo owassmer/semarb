@@ -714,6 +714,32 @@
           ]
         }
       }
+    },
+    {
+      "id": "pmus.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_ws_markets",
+          "sha256": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "file": "sources/e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0.md",
+          "from": "wss://api.polymarket.us/v1/ws/markets",
+          "through": "wss://api.polymarket.us/v1/ws/markets"
+        }
+      ],
+      "why": "Polymarket US API documentation binds TLS-verified api.polymarket.us to the production Polymarket US API.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Polymarket US API (TLS-verified server host)",
+        "hosts": {
+          "api.polymarket.us": "production"
+        }
+      }
     }
   ]
 }

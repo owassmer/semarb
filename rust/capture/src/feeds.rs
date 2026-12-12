@@ -659,6 +659,77 @@ fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bo
 }
 
 #[allow(clippy::too_many_arguments)]
+fn record_session_environment(
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    stream_id: u64,
+    origin: &str,
+    account: &str,
+    host: &str,
+    tls_verified: bool,
+    channel: &str,
+) {
+    let payload = json!({
+        "schema": 1,
+        "origin": origin,
+        "account": account,
+        "host": host,
+        "tls_verified": tls_verified,
+        "authenticated": true,
+        "channel": channel,
+    })
+    .to_string()
+    .into_bytes();
+    let _ = append_with_known_class(
+        sink,
+        stop,
+        clock::now(),
+        Record::Frame {
+            stream_id,
+            origin: "capture".to_owned(),
+            channel: "session/environment".to_owned(),
+            account: account.to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload,
+        },
+        StorageClass::Permanent,
+    );
+}
+
+fn record_stream_closed(
+    sink: &AsyncTapeSink,
+    stop: &StopSignal,
+    stream_id: u64,
+    origin: &str,
+    reason: &str,
+) {
+    let payload = json!({
+        "schema": 1,
+        "origin": origin,
+        "stream_id": stream_id,
+        "reason": reason,
+    })
+    .to_string()
+    .into_bytes();
+    let _ = append_with_known_class(
+        sink,
+        stop,
+        clock::now(),
+        Record::Frame {
+            stream_id,
+            origin: "capture".to_owned(),
+            channel: "stream/closed".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload,
+        },
+        StorageClass::Permanent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_http_body(
     sink: &AsyncTapeSink,
     stop: &StopSignal,
@@ -1218,6 +1289,7 @@ pub fn run_rest_manifest_poller(
     let mut fetched_historical_tickers: BTreeSet<String> = BTreeSet::new();
     let mut page_dedup = SemanticPageDedup::new();
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut env_recorded_hosts: BTreeSet<String> = BTreeSet::new();
     let mut cycle: u64 = 0;
 
     while !stop.is_stopped() {
@@ -1353,6 +1425,21 @@ pub fn run_rest_manifest_poller(
                     if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                         handle_page(&body, &val, 1);
                         ep_walk_completed = true;
+                    }
+                    if ep.require_auth
+                        && !account.is_empty()
+                        && env_recorded_hosts.insert(host.to_owned())
+                    {
+                        record_session_environment(
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &account,
+                            host,
+                            true,
+                            &ep.channel,
+                        );
                     }
                     let pk = format!("{ep_idx}:single");
                     if page_dedup.should_record_page(
@@ -2508,9 +2595,12 @@ fn process_ws_payload(
                 }
             }
         }
-        // Server-initiated unsubscribe (e.g., terminal subscription overflow or reset): record the
-        // frame verbatim first, then signal a clean reconnect so the stream never sits zombied.
-        if payload.windows(14).any(|w| w == b"\"unsubscribed\"") {
+        // Server-initiated unsubscribe or Kalshi subscription buffer overflow (code 25): record
+        // the frame verbatim first, then signal a clean reconnect so the stream never sits zombied.
+        if payload.windows(14).any(|w| w == b"\"unsubscribed\"")
+            || (payload.windows(7).any(|w| w == b"\"error\"")
+                && payload.windows(9).any(|w| w == b"\"code\":25"))
+        {
             should_reconnect = true;
         }
     }
@@ -2651,7 +2741,7 @@ pub fn run_dynamic_ws_pool(
                 any_pending_dial = true;
                 continue;
             }
-            if dials_this_tick >= 2 {
+            if dials_this_tick >= 8 {
                 any_pending_dial = true;
                 break;
             }
@@ -2733,7 +2823,9 @@ pub fn run_dynamic_ws_pool(
                 }
             }
             if drop_conn {
-                slot.conn = None;
+                if let Some(old) = slot.conn.take() {
+                    record_stream_closed(&sink, &stop, old.stream_id, &origin, "symbol_sync_error");
+                }
                 slot.next_dial_at = Instant::now() + Duration::from_millis(250);
             }
         }
@@ -2838,7 +2930,9 @@ pub fn run_dynamic_ws_pool(
                 }
             }
             if drop_conn {
-                slots[idx].conn = None;
+                if let Some(old) = slots[idx].conn.take() {
+                    record_stream_closed(&sink, &stop, old.stream_id, &origin, "ws_disconnect");
+                }
                 slots[idx].next_dial_at = Instant::now() + slots[idx].backoff;
                 slots[idx].backoff = next_backoff(slots[idx].backoff);
             }
@@ -2860,7 +2954,9 @@ pub fn run_dynamic_ws_pool(
                 }
             }
             if drop_conn {
-                slot.conn = None;
+                if let Some(old) = slot.conn.take() {
+                    record_stream_closed(&sink, &stop, old.stream_id, &origin, "ws_idle_or_ping");
+                }
                 slot.next_dial_at = Instant::now() + slot.backoff;
                 slot.backoff = next_backoff(slot.backoff);
             }
@@ -3055,6 +3151,7 @@ pub fn run_sharded_ws_worker(
                 }
             }
         }
+        record_stream_closed(&sink, &stop, conn.stream_id, &origin, "ws_disconnect");
         drop(conn);
         if !stop.is_stopped() {
             stop.sleep_interruptible(backoff);

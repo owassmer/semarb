@@ -480,6 +480,15 @@ pub struct FeedManifestSpec {
     pub governing_roots: Vec<GoverningRootSpec>,
 }
 
+/// Source-attested mapping from TLS-verified authenticated remote venue hosts to declared capital
+/// environment (`"production"`, `"sandbox"`) and venue API domain (never inferred from account
+/// spelling, balance size, or configurable local gateway ports).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapitalEnvironmentSpec {
+    pub hosts: BTreeMap<String, String>,
+    pub domain: String,
+}
+
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum VenueTermRule {
@@ -496,6 +505,7 @@ pub enum VenueTermRule {
     SharedBookMirror(SharedBookMirrorRule),
     CashHistoryStreams(CashHistorySpec),
     FeedManifest(FeedManifestSpec),
+    CapitalEnvironment(CapitalEnvironmentSpec),
 }
 
 /// A published posting law evaluated on named, independently recorded occurrence values.

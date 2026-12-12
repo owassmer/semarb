@@ -13,12 +13,13 @@ use exact::num::{PosQ, Sign, Q};
 use exact::schema::Digest;
 use serde_json::Value;
 use view::{
-    BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule, Event,
-    FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind, GoverningRootSpec,
-    OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport, PaginationSpec,
-    PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming, RestEndpointSpec,
-    RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation, TermCondition, TermRole,
-    TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec, WsSubscribeGrammar,
+    BrokerageSessionSpec, CapitalEnvironmentSpec, CashHistorySpec, ContractDiscoveryQuery,
+    ContractSpecRule, Event, FeeFormulaSpec, FeedManifestSpec, FeedPriority, GoverningRootKind,
+    GoverningRootSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, OrderTransport,
+    PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec, RebateTiming,
+    RestEndpointSpec, RestHostKind, SharedBookMirrorRule, SymbolExtractSpec, TermCitation,
+    TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule, WsAuthMode, WsStreamSpec,
+    WsSubscribeGrammar,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339};
@@ -771,6 +772,50 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             }))
         }
         "feed_manifest" => parse_feed_manifest(origin, obj).map(VenueTermRule::FeedManifest),
+        "capital_environment" => {
+            let domain = obj
+                .get("domain")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "capital_environment missing domain",
+                    )
+                })?
+                .to_owned();
+            let hosts_obj = obj
+                .get("hosts")
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| {
+                    DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "capital_environment missing non-empty hosts map",
+                    )
+                })?;
+            let mut hosts = std::collections::BTreeMap::new();
+            for (host, entry) in hosts_obj {
+                let environment = entry
+                    .as_str()
+                    .filter(|s| matches!(*s, "production" | "sandbox"))
+                    .ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "capital_environment host environment must be production|sandbox",
+                        )
+                    })?
+                    .to_owned();
+                hosts.insert(host.clone(), environment);
+            }
+            Ok(VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
+                hosts,
+                domain,
+            }))
+        }
         other => Err(DecodeError::new(
             origin,
             "venue/terms",

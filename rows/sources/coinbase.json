@@ -582,6 +582,32 @@
           ]
         }
       }
+    },
+    {
+      "id": "coinbase.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_advanced_openapi",
+          "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
+          "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
+          "from": "- url: https://api.coinbase.com",
+          "through": "- url: https://api.coinbase.com"
+        }
+      ],
+      "why": "Coinbase Advanced Trade OpenAPI binds TLS-verified api.coinbase.com to the production Coinbase API.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Coinbase Advanced Trade API (TLS-verified server host)",
+        "hosts": {
+          "api.coinbase.com": "production"
+        }
+      }
     }
   ]
 }

@@ -281,6 +281,16 @@ impl SeqRuns {
     }
 }
 
+/// Compact `O(1)`-size summary of one sealed segment inside a [`RetentionRecord::VerifiedPrefix`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedSegmentSummary {
+    pub segment_index: u64,
+    pub file_sha256: [u8; 32],
+    pub file_bytes: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+}
+
 /// Durable retention/archival manifest record stored in `retention.zst`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetentionRecord {
@@ -335,6 +345,16 @@ pub enum RetentionRecord {
         file_bytes: u64,
         seq_runs: Vec<SeqRun>,
     },
+    /// Durable `O(segments)` checkpoint certifying that EVERY sequence number in
+    /// `[0..=covered_through_seq]` is accounted for with zero duplicates and zero gaps by the union
+    /// of `ledgers`, `markets`, `pruned_runs`, `torn_runs`, and `promoted` — collapsing millions of
+    /// interleaved micro-runs into ~56 bytes per segment for sub-second `TapeWriter::open` and
+    /// `TapeReader::open_at_run`.
+    VerifiedPrefix {
+        covered_through_seq: u64,
+        ledgers: Vec<SealedSegmentSummary>,
+        markets: Vec<SealedSegmentSummary>,
+    },
 }
 
 /// Reconstructed in-memory view of `retention.zst`.
@@ -351,6 +371,9 @@ pub struct RetentionState {
     pub torn_runs: SeqRuns,
     pub sealed_ledgers: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
     pub sealed_markets: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
+    pub verified_prefix_through: Option<u64>,
+    pub prefix_ledgers: BTreeMap<u64, SealedSegmentSummary>,
+    pub prefix_markets: BTreeMap<u64, SealedSegmentSummary>,
 }
 
 impl RetentionState {
@@ -522,8 +545,86 @@ impl RetentionState {
                         ));
                     }
                 }
+                if let Some(prev) = self.prefix_markets.get_mut(&segment_index) {
+                    let new_min = seq_runs.first().map(|r| r.start);
+                    let new_max = seq_runs.last().map(|r| r.end_inclusive);
+                    if new_min != Some(prev.min_seq) || new_max != Some(prev.max_seq) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting span in MarketSegmentSealed update for prefix seg_{segment_index:08}.zst"
+                            ),
+                        ));
+                    }
+                    prev.file_sha256 = file_sha256;
+                    prev.file_bytes = file_bytes;
+                }
                 self.sealed_markets
                     .insert(segment_index, (file_sha256, file_bytes, seq_runs));
+            }
+            RetentionRecord::VerifiedPrefix {
+                covered_through_seq,
+                ledgers,
+                markets,
+            } => {
+                if let Some(prev) = self.verified_prefix_through {
+                    if covered_through_seq < prev {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "non-monotonic VerifiedPrefix {covered_through_seq} < {prev}"
+                            ),
+                        ));
+                    }
+                }
+                for sum in ledgers {
+                    if sum.min_seq > sum.max_seq || sum.max_seq > covered_through_seq {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid VerifiedPrefix ledger_{:08}.zst span {}..={} (through {})",
+                                sum.segment_index, sum.min_seq, sum.max_seq, covered_through_seq
+                            ),
+                        ));
+                    }
+                    if let Some(prev) = self.prefix_ledgers.get(&sum.segment_index) {
+                        if prev != &sum {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "conflicting VerifiedPrefix entry for ledger_{:08}.zst",
+                                    sum.segment_index
+                                ),
+                            ));
+                        }
+                    } else {
+                        self.prefix_ledgers.insert(sum.segment_index, sum);
+                    }
+                }
+                for sum in markets {
+                    if sum.min_seq > sum.max_seq || sum.max_seq > covered_through_seq {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid VerifiedPrefix seg_{:08}.zst span {}..={} (through {})",
+                                sum.segment_index, sum.min_seq, sum.max_seq, covered_through_seq
+                            ),
+                        ));
+                    }
+                    if let Some(prev) = self.prefix_markets.get(&sum.segment_index) {
+                        if prev.min_seq != sum.min_seq || prev.max_seq != sum.max_seq {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "conflicting VerifiedPrefix span for seg_{:08}.zst",
+                                    sum.segment_index
+                                ),
+                            ));
+                        }
+                    }
+                    self.prefix_markets.insert(sum.segment_index, sum);
+                }
+                self.verified_prefix_through = Some(covered_through_seq);
             }
         }
         Ok(())
@@ -578,6 +679,7 @@ const RTAG_MARKET_SEGMENT_SEALED: u8 = 6;
 const RTAG_EVIDENCE_RANGE_PIN: u8 = 7;
 const RTAG_LEDGER_SEGMENT_SEALED_V2: u8 = 8;
 const RTAG_MARKET_SEGMENT_SEALED_V2: u8 = 9;
+const RTAG_VERIFIED_PREFIX: u8 = 10;
 
 fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -774,13 +876,50 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
                 | RetentionRecord::EvidenceRangePin { .. }
                 | RetentionRecord::PromotedEnvelope(_)
                 | RetentionRecord::SegmentPruned { .. }
-                | RetentionRecord::TornTailDropped { .. } => unreachable!(),
+                | RetentionRecord::TornTailDropped { .. }
+                | RetentionRecord::VerifiedPrefix { .. } => unreachable!(),
             };
             body.push(rtag);
             put_u64(&mut body, *segment_index);
             body.extend_from_slice(file_sha256);
             put_u64(&mut body, *file_bytes);
             encode_runs_delta_varint(&mut body, seq_runs)?;
+        }
+        RetentionRecord::VerifiedPrefix {
+            covered_through_seq,
+            ledgers,
+            markets,
+        } => {
+            if ledgers.len() > MAX_SEQ_RUNS || markets.len() > MAX_SEQ_RUNS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VerifiedPrefix segment count exceeds MAX_SEQ_RUNS",
+                ));
+            }
+            body.push(RTAG_VERIFIED_PREFIX);
+            put_u64(&mut body, *covered_through_seq);
+            let n_l = u32::try_from(ledgers.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "prefix ledger count overflow")
+            })?;
+            put_u32(&mut body, n_l);
+            for s in ledgers {
+                put_u64(&mut body, s.segment_index);
+                body.extend_from_slice(&s.file_sha256);
+                put_u64(&mut body, s.file_bytes);
+                put_u64(&mut body, s.min_seq);
+                put_u64(&mut body, s.max_seq);
+            }
+            let n_m = u32::try_from(markets.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "prefix market count overflow")
+            })?;
+            put_u32(&mut body, n_m);
+            for s in markets {
+                put_u64(&mut body, s.segment_index);
+                body.extend_from_slice(&s.file_sha256);
+                put_u64(&mut body, s.file_bytes);
+                put_u64(&mut body, s.min_seq);
+                put_u64(&mut body, s.max_seq);
+            }
         }
     }
     if body.len() > MAX_ENVELOPE_BYTES {
@@ -1141,6 +1280,53 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                     file_bytes,
                     seq_runs,
                 }
+            }
+        }
+        RTAG_VERIFIED_PREFIX => {
+            let covered_through_seq = cur.u64()?;
+            let read_summaries = |cur: &mut Cursor<'_>| -> io::Result<Vec<SealedSegmentSummary>> {
+                let count = usize::try_from(cur.u32()?).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "prefix count overflow")
+                })?;
+                if count > MAX_SEQ_RUNS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "prefix count exceeds MAX_SEQ_RUNS",
+                    ));
+                }
+                let min_bytes = count.checked_mul(64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "prefix byte bound overflow")
+                })?;
+                if min_bytes > cur.remaining() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "prefix summary count exceeds remaining bytes",
+                    ));
+                }
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let segment_index = cur.u64()?;
+                    let mut file_sha256 = [0u8; 32];
+                    file_sha256.copy_from_slice(cur.take(32)?);
+                    let file_bytes = cur.u64()?;
+                    let min_seq = cur.u64()?;
+                    let max_seq = cur.u64()?;
+                    out.push(SealedSegmentSummary {
+                        segment_index,
+                        file_sha256,
+                        file_bytes,
+                        min_seq,
+                        max_seq,
+                    });
+                }
+                Ok(out)
+            };
+            let ledgers = read_summaries(&mut cur)?;
+            let markets = read_summaries(&mut cur)?;
+            RetentionRecord::VerifiedPrefix {
+                covered_through_seq,
+                ledgers,
+                markets,
             }
         }
         other => {

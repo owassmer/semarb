@@ -70,7 +70,7 @@ pub fn decode(
         "rest/milestones" => decode_milestones(channel, &val),
         "rest/structured_targets" => decode_structured_targets(channel, &val),
         "rest/live_data_batch" => decode_live_data_batch(channel, &val),
-        "rest/live_data_game_stats" => decode_live_data_game_stats(channel, &val),
+        "rest/live_data_game_stats" => decode_live_data_game_stats(channel, None, &val),
         "rest/rfqs" => decode_rfqs(channel, &val),
         "rest/subaccount_balances" => decode_subaccount_balances(channel, account, &val),
         "rest/subaccount_transfers" => decode_subaccount_transfers(channel, account, &val),
@@ -91,9 +91,15 @@ pub fn decode(
             if let Some(city) = strip_weather_channel_city(other) {
                 return decode_weather_index(other, city, &val);
             }
+            if let Some(mid) = strip_game_stats_milestone(other) {
+                return decode_live_data_game_stats(other, Some(mid), &val);
+            }
             match other.split_once(':') {
                 Some(("rest/orderbook", ticker)) if !ticker.is_empty() => {
                     decode_rest_orderbook(other, stream_id, ticker, &val)
+                }
+                Some(("rest/live_data_game_stats", mid)) if !mid.is_empty() => {
+                    decode_live_data_game_stats(other, Some(mid), &val)
                 }
                 _ => Err(DecodeError::new(
                     ORIGIN,
@@ -3428,16 +3434,45 @@ fn decode_ws(
         | "cfbenchmarks_value_5hz_indexlist"
         | "pyth_value_underlying_list"
         | "ebattle_scores_matchlist" => Ok(Vec::new()),
-        "error" => Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            format!("Kalshi WS error frame: {val}"),
-        )),
+        "error" => {
+            // Kalshi WS error code 25 ("Subscription buffer overflow") is a documented server-side
+            // connection continuity drop (immediately followed by `unsubscribed`); intake retires
+            // all L2 books owned by `stream_id` until fresh snapshots arrive rather than raising a
+            // spurious codec decode error or a synthetic venue-wide halt. All other WS error codes
+            // fail closed as decode errors.
+            if val
+                .get("msg")
+                .and_then(|m| m.get("code"))
+                .and_then(Value::as_i64)
+                == Some(25)
+            {
+                Ok(Vec::new())
+            } else {
+                Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("Kalshi WS error frame: {val}"),
+                ))
+            }
+        }
         other => Err(DecodeError::new(
             ORIGIN,
             channel,
             format!("unhandled Kalshi WS type {other:?}"),
         )),
+    }
+}
+
+fn strip_game_stats_milestone(channel: &str) -> Option<&str> {
+    let pfx = b"rest/live_data_game_stats/";
+    let cb = channel.as_bytes();
+    if cb.len() > pfx.len() && &cb[..pfx.len()] == pfx {
+        match std::str::from_utf8(&cb[pfx.len()..]) {
+            Ok(mid) if !mid.is_empty() => Some(mid),
+            Ok(_) | Err(_) => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -3804,15 +3839,149 @@ fn decode_live_data_batch(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
     Ok(events)
 }
 
-fn decode_live_data_game_stats(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    if !val.is_object() {
+fn decode_live_data_game_stats(
+    channel: &str,
+    channel_milestone: Option<&str>,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let Some(root) = val.as_object() else {
         return Err(DecodeError::new(
             ORIGIN,
             channel,
             "game_stats payload must be a JSON object",
         ));
+    };
+    let Some(pbp) = root.get("pbp") else {
+        // Per archived Kalshi OpenAPI GetGameStatsResponse: empty `{}` with `pbp` omitted means no
+        // play-by-play is available for this milestone.
+        return Ok(Vec::new());
+    };
+    if pbp.is_null() {
+        return Ok(Vec::new());
     }
-    Ok(Vec::new())
+    let Some(periods) = pbp.get("periods").and_then(Value::as_array) else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "game_stats pbp missing periods array",
+        ));
+    };
+    let mut milestone_prefix = "unscoped";
+    if let Some(mid) = channel_milestone.or_else(|| {
+        root.get("milestone_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }) {
+        milestone_prefix = mid;
+    }
+    let party = Party::of(Scoped::of(b"venue", b"kalshi"));
+    let mut events = Vec::new();
+    let emit_numeric_fields = |events: &mut Vec<Event>,
+                               scope_prefix: &str,
+                               label: &str,
+                               obj: &serde_json::Map<String, Value>,
+                               valid_at: Option<exact::instant::UtcInstant>| {
+        for (k, v) in obj {
+            if matches!(k.as_str(), "wall_clock" | "sequence") {
+                continue;
+            }
+            if !v.is_number() {
+                continue;
+            }
+            if let Ok(q) = parse_q_value(ORIGIN, channel, k, v) {
+                let qname = format!("{scope_prefix}:{k}");
+                events.push(Event::StreamTick {
+                    party: party.clone(),
+                    quantity: Quantity::of(Scoped::of(b"kalshi game_stats", qname.as_bytes())),
+                    stream_label: label.to_owned(),
+                    value: q,
+                    unit: pure_unit(),
+                    valid_at: valid_at.clone(),
+                });
+            }
+        }
+    };
+    let wall_clock_instant =
+        |obj: &serde_json::Map<String, Value>| -> Option<exact::instant::UtcInstant> {
+        let secs = obj.get("wall_clock").and_then(Value::as_u64)?;
+        let ns = secs.checked_mul(1_000_000_000)?;
+        Some(view::terms::utc_from_wall_ns(ns))
+    };
+
+    for (p_idx, period) in periods.iter().enumerate() {
+        let Some(pobj) = period.as_object() else {
+            continue;
+        };
+        let period_tag = match pobj.get("period_number").and_then(Value::as_u64) {
+            Some(n) => format!("p{n}"),
+            None => match pobj
+                .get("period_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(name) => name.to_owned(),
+                None => format!("p{p_idx}"),
+            },
+        };
+        let Some(ev_list) = pobj.get("events").and_then(Value::as_array) else {
+            continue;
+        };
+        for (e_idx, ev) in ev_list.iter().enumerate() {
+            let Some(eobj) = ev.as_object() else {
+                continue;
+            };
+            let ev_id = match eobj
+                .get("id")
+                .or_else(|| eobj.get("event_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => id.to_owned(),
+                None => format!("e{e_idx}"),
+            };
+            let mut ev_label = "event";
+            if let Some(ty) = eobj
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                ev_label = ty;
+            }
+            let ev_valid = wall_clock_instant(eobj);
+            let ev_scope = format!("{milestone_prefix}:{period_tag}:{ev_id}");
+            emit_numeric_fields(&mut events, &ev_scope, ev_label, eobj, ev_valid);
+
+            if let Some(plays) = eobj.get("plays").and_then(Value::as_array) {
+                for (pl_idx, play) in plays.iter().enumerate() {
+                    let Some(plobj) = play.as_object() else {
+                        continue;
+                    };
+                    let pl_id = match plobj
+                        .get("play_id")
+                        .or_else(|| plobj.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(id) => id.to_owned(),
+                        None => format!("pl{pl_idx}"),
+                    };
+                    let mut pl_label = "play";
+                    if let Some(ty) = plobj
+                        .get("play_type")
+                        .or_else(|| plobj.get("type"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        pl_label = ty;
+                    }
+                    let pl_valid = wall_clock_instant(plobj);
+                    let pl_scope = format!("{ev_scope}:play:{pl_id}");
+                    emit_numeric_fields(&mut events, &pl_scope, pl_label, plobj, pl_valid);
+                }
+            }
+        }
+    }
+    Ok(events)
 }
 
 fn decode_weather_index(
@@ -4357,5 +4526,58 @@ fn decode_margin_ws_json(
             channel,
             format!("unhandled Kalshi Margin WS type {other:?}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod live_data_and_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn kalshi_ws_code_25_overflow_decodes_cleanly_while_other_errors_fail_closed() {
+        let overflow = br#"{"type":"error","sid":1,"seq":5876027,"msg":{"code":25,"msg":"Subscription buffer overflow"},"sending_ts_ms":1797040874505}"#;
+        let evs = decode("ws/v2", "", 7, overflow).expect("code 25 overflow decodes cleanly");
+        assert!(evs.is_empty());
+
+        let bad_sub = br#"{"type":"error","sid":1,"seq":2,"msg":{"code":6,"msg":"Already subscribed"}}"#;
+        assert!(decode("ws/v2", "", 7, bad_sub).is_err());
+    }
+
+    #[test]
+    fn decode_live_data_game_stats_extracts_pbp_events_and_nested_plays() {
+        let empty = b"{}";
+        assert!(decode("rest/live_data_game_stats", "", 1, empty)
+            .expect("empty object ok")
+            .is_empty());
+
+        let live_sample = br#"{"pbp":{"periods":[{"period_name":"OT4","period_number":8,"period_type":"overtime","events":[{"away_points":24,"def_points":0,"end_reason":"Conversion","gain":0,"home_points":22,"off_points":2,"play_count":1,"plays":[{"away_points":24,"clock":"","description":"TWO-POINT CONVERSION ATTEMPT.","down":0,"home_points":22,"play_id":"74358440-19b6-11ed-a27e-031346de53a8","play_type":"conversion","possession":"19775492-f1eb-4bc5-9e15-078ebd689c0f","sequence":1660250723866,"turnover":"","type":"football_play","wall_clock":1660250715,"yfd":0}],"possession":"19775492-f1eb-4bc5-9e15-078ebd689c0f","type":"football_drive"}]}]}}"#;
+        let evs = decode(
+            "rest/live_data_game_stats/29e76d73-ab63-4a85-a3da-d35050bfdc8f",
+            "",
+            1,
+            live_sample,
+        )
+        .expect("decode live pbp game_stats");
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                Event::StreamTick { quantity, value, .. }
+                    if quantity.id().code() == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:p8:e0:away_points"
+                    && *value == Q::from_u64(24)
+            )),
+            "must decode period event away_points=24"
+        );
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                Event::StreamTick { quantity, value, valid_at, .. }
+                    if quantity.id().code()
+                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:p8:e0:play:74358440-19b6-11ed-a27e-031346de53a8:home_points"
+                    && *value == Q::from_u64(22)
+                    && valid_at.is_some()
+            )),
+            "must decode nested play home_points=22 with wall_clock valid_at"
+        );
+        assert!(decode("rest/live_data_game_stats", "", 1, b"[]").is_err());
     }
 }

@@ -950,8 +950,8 @@
             "subprotocol": "kalshi.predictions.sbe.v1",
             "auth_mode": "required_header",
             "shards": 1,
-            "chunk_size": 250,
-            "max_symbols_per_connection": 5000,
+            "chunk_size": 500,
+            "max_symbols_per_connection": 1000,
             "grammar": {
               "kind": "json_cmd_params",
               "symbol_field": "market_tickers",
@@ -1223,6 +1223,49 @@
               "input": "direction"
             }
           ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "url: https://external-api.kalshi.com/trade-api/v2",
+          "through": "description: Production Trade API"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "url: https://demo-api.kalshi.co/trade-api/v2",
+          "through": "description: Demo shared API server, also supported"
+        },
+        {
+          "doc_key": "kalshi_ws_connection",
+          "sha256": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+          "file": "sources/0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad.md",
+          "from": "host: external-api-ws.kalshi.com",
+          "through": "host: external-api-ws.kalshi.com"
+        }
+      ],
+      "why": "Kalshi OpenAPI and WebSocket specifications bind TLS-verified external-api.kalshi.com / api.elections.kalshi.com / external-api-ws.kalshi.com to the production Trade API and demo-api.kalshi.co to the demo sandbox API.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Kalshi Trade API (TLS-verified server host)",
+        "hosts": {
+          "external-api.kalshi.com": "production",
+          "api.elections.kalshi.com": "production",
+          "external-api-ws.kalshi.com": "production",
+          "demo-api.kalshi.co": "sandbox"
         }
       }
     }

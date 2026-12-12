@@ -625,20 +625,71 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
             }
         }
         let id = u64::try_from(input.pools.len()).expect("pool index fits u64") + 1;
-        obligation(
-            &mut input.obligations,
-            format!("capital-environment:{origin}:{account}"),
-            "source-attested account capital environment and clearing identity",
-            json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
-                "required_record":"authenticated keeper or session declaration identifying the account, capital environment and clearing account at this cut",
-                "unestablished":"the current native account fold supplies no capital-environment coordinate; balance size and account spelling are not evidence"}),
-        );
+        let cap_scope = Agreement::of(exact::name::Scoped::of(
+            b"capital_environment",
+            account.as_bytes(),
+        ));
+        let cap_param_str = |code: &[u8]| -> Option<String> {
+            let params = view.account_term_params(origin, account, &cap_scope)?;
+            for p in params {
+                if p.quantity.id().code() == code {
+                    if let exact::schema::ParamValue::Quantity { quantity } = &p.value {
+                        if let Ok(s) = std::str::from_utf8(quantity.id().code()) {
+                            return Some(s.to_owned());
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let cap_env = cap_param_str(b"capital_environment");
+        let cap_clearing = cap_param_str(b"clearing_identity");
+        let cap_host = cap_param_str(b"authenticated_host");
+        let cap_source_digest = cap_param_str(b"term_source");
+        let cap_source_verified = cap_env.is_some()
+            && cap_clearing.is_some()
+            && cap_host.is_some()
+            && cap_source_digest.is_some();
+        match (cap_source_verified, cap_env.as_deref()) {
+            (true, Some("production")) => {}
+            (true, Some(other_env)) => {
+                obligation(
+                    &mut input.obligations,
+                    format!("capital-environment:{origin}:{account}"),
+                    "production capital environment required for live bankroll admission",
+                    json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
+                        "capital_environment":other_env,"authenticated_host":cap_host,"clearing_identity":cap_clearing,
+                        "unestablished":"source-attested session environment is non-production"}),
+                );
+            }
+            _ => {
+                obligation(
+                    &mut input.obligations,
+                    format!("capital-environment:{origin}:{account}"),
+                    "source-attested account capital environment and clearing identity",
+                    json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
+                        "required_record":"authenticated keeper or session declaration identifying the account, capital environment and clearing account at this cut",
+                        "unestablished":"the current native account fold supplies no capital-environment coordinate; balance size and account spelling are not evidence"}),
+                );
+            }
+        }
+        let capital_env_json = match (cap_source_verified, cap_env.as_deref()) {
+            (true, Some(s)) => json!(s),
+            _ => Value::Null,
+        };
+        let capital_domain_str = match (cap_source_verified, cap_clearing.as_deref()) {
+            (true, Some(s)) => s.to_owned(),
+            _ => "recorded account attestation; production-capital correspondence is unestablished"
+                .to_owned(),
+        };
         input.pools.push(NativePool {id,origin:origin.clone(),account:account.clone(),asset:ledger.asset.clone(),cash:cash.clone(),settlement_cash:total_cash.clone(),encumbrance,
             reference_cash:total_cash.clone(),conservation_established:conserved,
             evidence:json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
                 "cash":qs(cash),"total_cash":ledger.attested_total_cash.as_ref().map(qs),
                 "static_reference":{"basis":"keeper_total_cash","value":qs(total_cash)},
-                "capital_environment":null,"capital_domain":"recorded account attestation; production-capital correspondence is unestablished",
+                "capital_environment":capital_env_json,"capital_domain":capital_domain_str,
+                "capital_environment_host":if cap_source_verified { cap_host } else { None },
+                "capital_environment_source":if cap_source_verified { cap_source_digest } else { None },
                 "net_liquidation":ledger.attested_net_liquidation.as_ref().map(qs),"posting_ids":ledger.postings.keys().collect::<Vec<_>>(),
                 "required_streams":ledger.required_streams,"completed_streams":ledger.completed_streams,"conserved":conserved,
                 "conservation_cash":conservation.cash.iter().map(|c|json!({"asset":name(c.asset.id()),"attestation_cut":c.attestation_cut,"completion":c.completion,"evidence_cut":c.evidence_cut})).collect::<Vec<_>>(),
@@ -2147,9 +2198,10 @@ fn initial_decision(input: &EconomicInput) -> EconomicDecision {
     if input.pools.iter().any(|pool| {
         pool.evidence
             .get("capital_environment")
-            .is_none_or(Value::is_null)
+            .and_then(Value::as_str)
+            != Some("production")
     }) {
-        decision.admission_reasons.push("recorded account attestations lack source-bound capital-environment correspondence; they are not an established live bankroll".to_owned());
+        decision.admission_reasons.push("recorded account attestations lack source-bound production capital-environment correspondence; they are not an established live bankroll".to_owned());
     }
     if holding_basis_conditional {
         decision.admission_reasons.push("the static bracket is conditional on holdings whose source-bound payoff and fixed cash entitlement are unestablished".to_owned());

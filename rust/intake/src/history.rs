@@ -45,6 +45,7 @@ struct Completion {
     sources: Vec<SourceVersion>,
     attestations: BTreeMap<Key, u64>,
     positions: BTreeMap<Key, (Agreement, u64)>,
+    has_position_inventory: bool,
     first_request_cut: u64,
     source_cut: u64,
     source_stamp: view::Stamp,
@@ -264,6 +265,7 @@ impl HistoryCompiler {
         env: &Envelope,
         decoded: bool,
         events: &[Event],
+        view: &View,
     ) -> Result<Vec<Event>, DecodeError> {
         let Record::Frame {
             stream_id,
@@ -279,7 +281,158 @@ impl HistoryCompiler {
         };
         let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
         let Some(request) = self.pending.remove(&key) else {
-            return Ok(Vec::new());
+            // Single-frame keeper-signed inception statements (e.g., IBKR Flex Activity XML with
+            // `fromDate <= dateOpened` or `period=Inception`): record completion strictly when an
+            // active, retained `cash_history_streams` declaration licenses this stream and bind
+            // ONLY attestations/positions carried inside the same keeper-signed statement frame
+            // (never fabricating coverage for later external attestations past `toDate`).
+            if !decoded {
+                return Ok(Vec::new());
+            }
+            let at = utc_from_wall_ns(env.stamp.wall_ns);
+            let declarations: Vec<_> = view
+                .venue_terms()
+                .values()
+                .filter(|decl| {
+                    decl.origin == *origin
+                        && is_term_active_at(decl, &at)
+                        && matches!(&decl.rule, VenueTermRule::CashHistoryStreams(spec)
+                            if spec.supports_genesis_from_api
+                                && spec.required_streams.iter().any(|s| s == channel))
+                })
+                .collect();
+            if declarations.len() != 1 {
+                return Ok(Vec::new());
+            }
+            let Some(governing) = retained_governing_source(view, declarations[0]) else {
+                return Ok(Vec::new());
+            };
+            let mut inception_accounts: BTreeSet<String> = BTreeSet::new();
+            let mut non_inception_accounts: BTreeSet<String> = BTreeSet::new();
+            for ev in events {
+                if let Event::HistoryWindow {
+                    origin: ev_o,
+                    account: ev_a,
+                    stream,
+                    window,
+                    ..
+                } = ev
+                {
+                    if ev_o == origin && stream == channel && !ev_a.is_empty() {
+                        match window {
+                            view::ReconciliationWindow::CompleteFromGenesis => {
+                                inception_accounts.insert(ev_a.clone());
+                            }
+                            view::ReconciliationWindow::CompleteTraversal
+                            | view::ReconciliationWindow::Unestablished
+                            | view::ReconciliationWindow::FromWitnessedOpening { .. } => {
+                                non_inception_accounts.insert(ev_a.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            // Never conflate conflicting windows for the same account within one multi-statement frame.
+            inception_accounts.retain(|a| !non_inception_accounts.contains(a));
+            if inception_accounts.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut emitted = Vec::new();
+            let stamp = view::Stamp {
+                wall_ns: env.stamp.wall_ns,
+                monotonic_ns: env.stamp.monotonic_ns,
+            };
+            for stmt_acct in inception_accounts {
+                let doc = document("history-response", origin, &stmt_acct, channel, payload);
+                let mut attestations = BTreeMap::new();
+                let mut positions = BTreeMap::new();
+                let mut witnessed_inventory = false;
+                for ev in events {
+                    match ev {
+                        Event::BalanceAttested {
+                            origin: b_o,
+                            account: b_a,
+                            asset,
+                            total_cash: Some(_),
+                            ..
+                        } if b_o == origin && b_a == &stmt_acct => {
+                            attestations.insert(view::scoped_key(asset.id()), env.seq.0);
+                        }
+                        Event::PositionAttested {
+                            origin: p_o,
+                            account: p_a,
+                            listing,
+                            ..
+                        } if p_o == origin && p_a == &stmt_acct => {
+                            positions.insert(
+                                view::scoped_key(listing.id()),
+                                (listing.clone(), env.seq.0),
+                            );
+                        }
+                        Event::PositionEvidence {
+                            origin: p_o,
+                            account: p_a,
+                            fact: PositionFact::Inventory { .. },
+                        } if p_o == origin && p_a == &stmt_acct => {
+                            witnessed_inventory = true;
+                        }
+                        Event::ListingDeclared { .. }
+                        | Event::AgreementTerms { .. }
+                        | Event::AccountTerms { .. }
+                        | Event::AccountLifecycle { .. }
+                        | Event::AccountSourceServed { .. }
+                        | Event::VenueTermDeclared(_)
+                        | Event::BookSnapshot { .. }
+                        | Event::BookUpdates { .. }
+                        | Event::TradePrint { .. }
+                        | Event::RfqSignal { .. }
+                        | Event::Determination { .. }
+                        | Event::SettlementFinalized { .. }
+                        | Event::StreamTick { .. }
+                        | Event::OfficialRelease { .. }
+                        | Event::LifecycleSignal { .. }
+                        | Event::ClockReading { .. }
+                        | Event::BalanceAttested { .. }
+                        | Event::PositionAttested { .. }
+                        | Event::CashPosting { .. }
+                        | Event::HistoryWindow { .. }
+                        | Event::Fill { .. }
+                        | Event::OrderState { .. }
+                        | Event::SourceServed { .. }
+                        | Event::SourceUnavailable { .. }
+                        | Event::Maintenance { .. }
+                        | Event::WordStated { .. }
+                        | Event::OrderSubmitted { .. }
+                        | Event::OrderDispatched { .. }
+                        | Event::ForecastIssued { .. }
+                        | Event::AccountEvidence { .. }
+                        | Event::PositionEvidence { .. } => {}
+                    }
+                }
+                let walk_id = format!(
+                    "stmt:{}:{}:{}",
+                    origin,
+                    stmt_acct,
+                    String::from_utf8(doc.version().digest.lower_hex()).expect("hex is UTF-8")
+                );
+                let stream_key = (origin.clone(), stmt_acct.clone(), channel.clone());
+                self.complete.insert(
+                    stream_key,
+                    Completion {
+                        id: walk_id,
+                        sources: vec![governing.clone(), doc.version().clone()],
+                        attestations,
+                        positions,
+                        has_position_inventory: witnessed_inventory,
+                        first_request_cut: env.seq.0,
+                        source_cut: env.seq.0,
+                        source_stamp: stamp,
+                        ending_source: doc.version().clone(),
+                    },
+                );
+                emitted.push(doc.into_account_event(origin, &stmt_acct));
+            }
+            return Ok(emitted);
         };
         let error = |detail: &str| DecodeError::new(origin, channel, detail);
         let Some(mut walk) = self.walks.remove(&key) else {
@@ -372,6 +525,7 @@ impl HistoryCompiler {
                         sources: walk.sources,
                         attestations: walk.attestations,
                         positions: walk.positions,
+                        has_position_inventory: request.position_inventory,
                         first_request_cut: walk.first_request_cut,
                         source_cut: env.seq.0,
                         source_stamp: view::Stamp {
@@ -492,6 +646,9 @@ impl HistoryCompiler {
             else {
                 continue;
             };
+            if !inventory.has_position_inventory {
+                continue;
+            }
             if ledger.inventory_cut == ledger.covered_inventory_cut
                 && ledger
                     .inventory_cut

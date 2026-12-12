@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use codec::accounting::retained_governing_source;
 use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
-use exact::name::{Asset, Scoped};
+use exact::name::{Agreement, Asset, Quantity, Scoped};
+use exact::schema::{Param, ParamValue};
+use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
@@ -40,6 +43,120 @@ pub struct FoldOutcome {
     pub stamp: Stamp,
     pub events: Vec<Event>,
     pub decode_error: Option<DecodeError>,
+}
+
+fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
+    let err = |detail: &str| DecodeError::new("capture", "stream/closed", detail);
+    let val: Value =
+        serde_json::from_slice(payload).map_err(|_| err("invalid stream/closed JSON"))?;
+    if val.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err(err("unsupported stream/closed schema"));
+    }
+    let origin = val
+        .get("origin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("stream/closed missing origin"))?
+        .to_owned();
+    let stream_id = val
+        .get("stream_id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| err("stream/closed missing stream_id"))?;
+    Ok((origin, stream_id))
+}
+
+fn decode_capture_session_environment(
+    view: &View,
+    stamp: Stamp,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
+    let err = |detail: &str| DecodeError::new("capture", "session/environment", detail);
+    let val: Value =
+        serde_json::from_slice(payload).map_err(|_| err("invalid session/environment JSON"))?;
+    if val.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err(err("unsupported session/environment schema"));
+    }
+    let native_origin = val
+        .get("origin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("session/environment missing origin"))?;
+    let native_account = val
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("session/environment missing account"))?;
+    let host = val
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("session/environment missing host"))?;
+    let tls_verified = val
+        .get("tls_verified")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| err("session/environment missing tls_verified"))?;
+    let authenticated = val
+        .get("authenticated")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| err("session/environment missing authenticated"))?;
+    if !authenticated || !tls_verified {
+        return Ok(Vec::new());
+    }
+    let at = utc_from_wall_ns(stamp.wall_ns);
+    let Some((rec, spec)) = view.capital_environment_term(native_origin, &at) else {
+        return Ok(Vec::new());
+    };
+    let Some(env_str) = spec.hosts.get(host) else {
+        return Ok(Vec::new());
+    };
+    let Some(governing) = retained_governing_source(view, rec) else {
+        return Ok(Vec::new());
+    };
+    let digest_hex = String::from_utf8(governing.digest.lower_hex()).expect("hex is UTF-8");
+    let mk_param = |key: &[u8], text: &str| Param {
+        quantity: Quantity::of(Scoped::of(b"term", key)),
+        value: ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"value", text.as_bytes())),
+        },
+    };
+    Ok(vec![Event::AccountTerms {
+        origin: native_origin.to_owned(),
+        account: native_account.to_owned(),
+        scope: Agreement::of(Scoped::of(
+            b"capital_environment",
+            native_account.as_bytes(),
+        )),
+        params: vec![
+            mk_param(b"capital_environment", env_str),
+            mk_param(b"clearing_identity", &spec.domain),
+            mk_param(b"authenticated_host", host),
+            mk_param(b"term_source", &digest_hex),
+        ],
+    }])
+}
+
+fn kalshi_ws_invalidates_stream(payload: &[u8]) -> bool {
+    if payload.first() != Some(&b'{') {
+        return false;
+    }
+    if !payload.windows(14).any(|w| w == b"\"unsubscribed\"")
+        && !payload.windows(7).any(|w| w == b"\"error\"")
+    {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(payload) else {
+        return false;
+    };
+    match val.get("type").and_then(Value::as_str) {
+        Some("unsubscribed") => true,
+        Some("error") => {
+            val.get("msg")
+                .and_then(|m| m.get("code"))
+                .and_then(Value::as_i64)
+                == Some(25)
+        }
+        _ => false,
+    }
 }
 
 /// The single venue-agnostic fold composing `tape` → `codec::SessionDecoder` → `view::View` + `Count`.
@@ -298,12 +415,54 @@ impl Fold {
                     }
                     Direction::In => {
                         stats.frames_in += 1;
-                        match self
-                            .decoder
-                            .decode_inbound(origin, channel, account, *stream_id, payload)
-                        {
-                            Ok(mut decoded) => {
-                                if *kind == FRAME_KIND_HISTORY_COMPLETE {
+                        if origin == "capture" && channel == "stream/closed" {
+                            match decode_capture_stream_closed(payload) {
+                                Ok((native_origin, closed_sid)) => {
+                                    self.view.retire_stream_books(&native_origin, closed_sid);
+                                    self.view.advance(cut, stamp);
+                                }
+                                Err(err) => {
+                                    stats.errors += 1;
+                                    self.view.advance(cut, stamp);
+                                    decode_error = Some(err);
+                                }
+                            }
+                        } else if origin == "capture" && channel == "session/environment" {
+                            match decode_capture_session_environment(&self.view, stamp, payload) {
+                                Ok(env_events) => {
+                                    stats.events +=
+                                        u64::try_from(env_events.len()).expect("len fits u64");
+                                    let mut applied_any = false;
+                                    for ev in &env_events {
+                                        if keep(ev) {
+                                            self.view.apply(cut, stamp, ev);
+                                            applied_any = true;
+                                        }
+                                    }
+                                    if !applied_any {
+                                        self.view.advance(cut, stamp);
+                                    }
+                                    events.extend(env_events);
+                                }
+                                Err(err) => {
+                                    stats.errors += 1;
+                                    self.view.advance(cut, stamp);
+                                    decode_error = Some(err);
+                                }
+                            }
+                        } else {
+                            let retire_stream = origin == "kalshi"
+                                && channel == "ws/v2"
+                                && kalshi_ws_invalidates_stream(payload);
+                            match self
+                                .decoder
+                                .decode_inbound(origin, channel, account, *stream_id, payload)
+                            {
+                                Ok(mut decoded) => {
+                                    if retire_stream {
+                                        self.view.retire_stream_books(origin, *stream_id);
+                                    }
+                                    if *kind == FRAME_KIND_HISTORY_COMPLETE {
                                     // A cursor-to-EOF marker records traversal progress across every
                                     // asset posted in this frame AND every attested asset ledger
                                     // already known for `(origin, account)` (so multi-asset fill
@@ -448,15 +607,16 @@ impl Fold {
                                     }
                                     decoded.extend(compiled);
                                 }
-                                if !applied_any {
-                                    self.view.advance(cut, stamp);
+                                    if !applied_any {
+                                        self.view.advance(cut, stamp);
+                                    }
+                                    events.extend(decoded);
                                 }
-                                events.extend(decoded);
-                            }
-                            Err(err) => {
-                                stats.errors += 1;
-                                self.view.advance(cut, stamp);
-                                decode_error = Some(err);
+                                Err(err) => {
+                                    stats.errors += 1;
+                                    self.view.advance(cut, stamp);
+                                    decode_error = Some(err);
+                                }
                             }
                         }
                     }
@@ -653,10 +813,16 @@ impl Fold {
             }
         }
 
-        let mut coverage_changed = events
-            .iter()
-            .any(|event| matches!(event, Event::BalanceAttested { .. }));
-        match self.history.response(env, decode_error.is_none(), &events) {
+        let mut coverage_changed = events.iter().any(|event| {
+            matches!(
+                event,
+                Event::BalanceAttested { .. } | Event::HistoryWindow { .. }
+            )
+        });
+        match self
+            .history
+            .response(env, decode_error.is_none(), &events, &self.view)
+        {
             Ok(recorded) => {
                 coverage_changed |= !recorded.is_empty();
                 for event in recorded {

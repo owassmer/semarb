@@ -324,15 +324,19 @@
           "through": "NetLiquidation"
         }
       ],
-      "why": "Live TWS v228 AccountSummary attests orthogonal live balances without full-inception cash postings; complete inception tie-out requires Flex/statement ingestion rather than TWS stream EOF.",
+      "why": "Interactive Brokers Activity Flex Web Service (`flex/statement`) reports keeper-signed account opening date (`AccountInformation dateOpened`), complete open positions (`OpenPositions`), and full cash/trade/transfer/interest postings; inception coverage holds strictly when `fromDate <= dateOpened` (or `period=Inception`) and statement `toDate` covers the attestation date.",
       "scope": {
         "role": null,
         "when": []
       },
       "rule": {
         "kind": "cash_history_streams",
-        "supports_genesis_from_api": false,
-        "required_streams": []
+        "supports_genesis_from_api": true,
+        "required_streams": ["flex/statement"],
+        "unfiltered_paths": {
+          "flex/statement": "/AccountManagement/FlexWebService/GetStatement"
+        },
+        "position_inventory_stream": "flex/statement"
       }
     },
     {

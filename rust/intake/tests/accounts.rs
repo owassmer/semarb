@@ -2252,6 +2252,231 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
     }
 }
 
+#[test]
+fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
+    use exact::name::{Agreement, Scoped};
+    use exact::schema::ParamValue;
+    use tape::record::Envelope;
+
+    let mut fold = Fold::new();
+    let st = |n: u64| tape::clock::Stamp {
+        // 2026-12-12 UTC (strictly after the 2026-12-04 Flex cash transactions).
+        wall_ns: 1_797_050_000_000_000_000 + n * 1_000_000_000,
+        monotonic_ns: n + 1,
+    };
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let seed = |fold: &mut Fold, seq: u64, origin: &str, file: &str| {
+        let bytes = fs::read(manifest_dir.join(file)).expect("read manifest");
+        let env = Envelope {
+            seq: Seq(seq),
+            stamp: st(seq),
+            record: Record::Frame {
+                stream_id: 1,
+                origin: origin.to_owned(),
+                channel: "venue/terms".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: bytes,
+            },
+        };
+        assert!(fold.take(&env).decode_error.is_none());
+    };
+    let retain_doc = |fold: &mut Fold, seq: u64, doc_key: &str, file: &str| {
+        let body = fs::read(manifest_dir.join("rows/evidence").join(file)).expect("read doc");
+        let ev = view::RetainedSourceDocument::from_bytes(
+            exact::name::Source::of(Scoped::of(b"governing-document", doc_key.as_bytes())),
+            body,
+        )
+        .into_event();
+        let s = st(seq);
+        fold.view_mut().apply(
+            seq,
+            view::Stamp {
+                wall_ns: s.wall_ns,
+                monotonic_ns: s.monotonic_ns,
+            },
+            &ev,
+        );
+    };
+    seed(&mut fold, 1, "kalshi", "rows/sources/kalshi.json");
+    seed(&mut fold, 2, "ibkr", "rows/sources/ibkr.json");
+    retain_doc(
+        &mut fold,
+        3,
+        "kalshi_openapi",
+        "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+    );
+    retain_doc(
+        &mut fold,
+        4,
+        "kalshi_ws_connection",
+        "sources/0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad.md",
+    );
+    retain_doc(
+        &mut fold,
+        5,
+        "ibkr_tws_accounts_summary",
+        "sources/775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e.md",
+    );
+
+    // 1. Adversarial: `tls_verified: false` MUST NOT bind capital_environment!
+    let unverified = Envelope {
+        seq: Seq(6),
+        stamp: st(6),
+        record: Record::Frame {
+            stream_id: 2,
+            origin: "capture".to_owned(),
+            channel: "session/environment".to_owned(),
+            account: "acct-1".to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"schema":1,"origin":"kalshi","account":"acct-1","host":"external-api.kalshi.com","tls_verified":false,"authenticated":true,"channel":"rest/balance"}"#.to_vec(),
+        },
+    };
+    assert!(fold.take(&unverified).decode_error.is_none());
+    let scope = Agreement::of(Scoped::of(b"capital_environment", b"acct-1"));
+    assert!(fold
+        .view()
+        .account_term_params("kalshi", "acct-1", &scope)
+        .is_none());
+
+    // 2. Positive: TLS-verified production host binds `capital_environment=production` privately.
+    let verified = Envelope {
+        seq: Seq(7),
+        stamp: st(7),
+        record: Record::Frame {
+            stream_id: 2,
+            origin: "capture".to_owned(),
+            channel: "session/environment".to_owned(),
+            account: "acct-1".to_owned(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"schema":1,"origin":"kalshi","account":"acct-1","host":"external-api.kalshi.com","tls_verified":true,"authenticated":true,"channel":"rest/balance"}"#.to_vec(),
+        },
+    };
+    assert!(fold.take(&verified).decode_error.is_none());
+    let params = fold
+        .view()
+        .account_term_params("kalshi", "acct-1", &scope)
+        .expect("verified production capital_environment bound");
+    assert!(params.iter().any(|p| p.quantity.id().code() == b"capital_environment"
+        && matches!(&p.value, ParamValue::Quantity { quantity } if quantity.id().code() == b"production")));
+
+    // 3. Stream-scoped book retirement on Kalshi code 25 overflow AND `capture:stream/closed`
+    //    invalidates ONLY the affected stream's books while preserving other streams' books.
+    let snap = |seq: u64, sid: u64, ticker: &str| Envelope {
+        seq: Seq(seq),
+        stamp: st(seq),
+        record: Record::Frame {
+            stream_id: sid,
+            origin: "kalshi".to_owned(),
+            channel: "ws/v2".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload: format!(
+                r#"{{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{{"market_ticker":"{ticker}","yes_dollars_fp":[["0.50","10"]],"no_dollars_fp":[]}}}}"#
+            )
+            .into_bytes(),
+        },
+    };
+    assert!(fold.take(&snap(8, 100, "KX-STREAM-A")).decode_error.is_none());
+    assert!(fold.take(&snap(9, 200, "KX-STREAM-B")).decode_error.is_none());
+    assert_eq!(fold.view().books().len(), 2);
+
+    let overflow_env = Envelope {
+        seq: Seq(10),
+        stamp: st(10),
+        record: Record::Frame {
+            stream_id: 100,
+            origin: "kalshi".to_owned(),
+            channel: "ws/v2".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"type":"error","sid":1,"seq":2,"msg":{"code":25,"msg":"Subscription buffer overflow"}}"#.to_vec(),
+        },
+    };
+    assert!(fold.take(&overflow_env).decode_error.is_none());
+    assert_eq!(
+        fold.view().books().len(),
+        1,
+        "code 25 overflow MUST retire stream 100 books while preserving stream 200"
+    );
+    let closed_env = Envelope {
+        seq: Seq(11),
+        stamp: st(11),
+        record: Record::Frame {
+            stream_id: 200,
+            origin: "capture".to_owned(),
+            channel: "stream/closed".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"schema":1,"origin":"kalshi","stream_id":200,"reason":"ws_disconnect"}"#
+                .to_vec(),
+        },
+    };
+    assert!(fold.take(&closed_env).decode_error.is_none());
+    assert!(
+        fold.view().books().is_empty(),
+        "stream/closed MUST retire stream 200 books"
+    );
+
+    // 4. IBKR Flex adversarial vs positive: omitting `<OpenPositions>` MUST NOT fabricate flat
+    //    position inventory; including `<CashReportCurrency>` + `<OpenPositions>` + `dateOpened`
+    //    establishes full cash & position inception coverage on the statement cut.
+    let no_open_pos_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U-NO-INV" fromDate="20260101" toDate="20261210" period="YearToDate"><AccountInformation dateOpened="20261204" /><CashReport><CashReportCurrency accountId="U-NO-INV" currency="USD" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="59" currency="USD" accountId="U-NO-INV" transactionID="tx1" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+    let env_no_inv = Envelope {
+        seq: Seq(12),
+        stamp: st(12),
+        record: Record::Frame {
+            stream_id: 300,
+            origin: "ibkr".to_owned(),
+            channel: "flex/statement".to_owned(),
+            account: "U-NO-INV".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: no_open_pos_xml.to_vec(),
+        },
+    };
+    assert!(fold.take(&env_no_inv).decode_error.is_none());
+    assert!(
+        fold.view().account_positions("ibkr", "U-NO-INV").is_none(),
+        "omitted <OpenPositions> MUST NOT install empty position inventory"
+    );
+
+    let full_flex_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U-FULL" fromDate="20260101" toDate="20261210" period="YearToDate"><AccountInformation dateOpened="20261204" /><OpenPositions></OpenPositions><CashReport><CashReportCurrency accountId="U-FULL" currency="USD" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U-FULL" transactionID="txA" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U-FULL" transactionID="txB" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+    let env_full = Envelope {
+        seq: Seq(13),
+        stamp: st(13),
+        record: Record::Frame {
+            stream_id: 300,
+            origin: "ibkr".to_owned(),
+            channel: "flex/statement".to_owned(),
+            account: "U-FULL".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: full_flex_xml.to_vec(),
+        },
+    };
+    assert!(fold.take(&env_full).decode_error.is_none());
+    let full_ledger = fold
+        .view()
+        .account("ibkr", "U-FULL", &codec::num::usd_asset())
+        .expect("U-FULL ledger");
+    assert!(
+        !full_ledger.inception_completions.is_empty(),
+        "witnessed CashReportCurrency + dateOpened Flex statement MUST establish cash inception coverage"
+    );
+    let full_pos = fold
+        .view()
+        .account_positions("ibkr", "U-FULL")
+        .expect("U-FULL empty position inventory");
+    assert!(full_pos.covered_inventory_cut.is_some());
+}
+
 fn decode_hex(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
