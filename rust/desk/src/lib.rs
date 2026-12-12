@@ -11,6 +11,7 @@ pub mod decide;
 pub mod economic;
 pub mod persistence;
 pub mod settlement;
+pub mod shadow;
 
 pub use proposer;
 

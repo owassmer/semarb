@@ -257,6 +257,38 @@ fn run() -> Result<(), String> {
         return Err("verified archive replay uses the complete exact view".to_owned());
     }
 
+    if cmd == "shadow" {
+        let mut replay = desk::shadow::ShadowReplay::open(
+            tape_dir,
+            archive.as_deref().map(Path::new),
+            blob_dir.as_deref(),
+        )?;
+        loop {
+            if let Some(cut) = replay.poll()? {
+                let decision = cut.decision();
+                if let Some(path) = &economic_output {
+                    let file = std::fs::File::create(path)
+                        .map_err(|e| format!("create economic decision: {e}"))?;
+                    let mut writer = std::io::BufWriter::new(file);
+                    decision.write_json(&mut writer)?;
+                    std::io::Write::flush(&mut writer)
+                        .map_err(|e| format!("write economic decision: {e}"))?;
+                }
+                print_economic(decision)?;
+                if persist_economic {
+                    let seq = desk::persistence::persist_live_with_blob_store(
+                        tape_dir,
+                        &cut.blob_store(),
+                        cut.view(),
+                        decision,
+                    )?;
+                    println!("economic_record_seq={}", seq.0);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     let mut desk = if let Some(path) = archive.as_deref() {
         Desk::open_view_only_with_archive(tape_dir, Path::new(path)).map_err(|e| e.to_string())?
     } else if cmd == "decide" && with_latent {
@@ -495,42 +527,6 @@ fn run() -> Result<(), String> {
                     q_to_ratio_string(&mv.net_gain),
                     q_to_ratio_string(&mv.net_gain_per_sec)
                 );
-            }
-        }
-        "shadow" => {
-            let mut last_source_records = None;
-            loop {
-                desk.catch_up().map_err(|e| e.to_string())?;
-                if desk.counts().decode_errors != 0 {
-                    return Err(format!(
-                        "shadow evidence contains {} decode errors",
-                        desk.counts().decode_errors
-                    ));
-                }
-                let source_records = desk.counts().records - desk.counts().economic_decisions;
-                if source_records > 0 && last_source_records != Some(source_records) {
-                    let decision = desk::persistence::recompute(desk.view())?;
-                    if let Some(path) = &economic_output {
-                        let file = std::fs::File::create(path)
-                            .map_err(|e| format!("create economic decision: {e}"))?;
-                        let mut writer = std::io::BufWriter::new(file);
-                        decision.write_json(&mut writer)?;
-                        std::io::Write::flush(&mut writer)
-                            .map_err(|e| format!("write economic decision: {e}"))?;
-                    }
-                    print_economic(&decision)?;
-                    if persist_economic {
-                        let seq = desk::persistence::persist_live_with_blob_store(
-                            tape_dir,
-                            &desk.blob_store(),
-                            desk.view(),
-                            &decision,
-                        )?;
-                        println!("economic_record_seq={}", seq.0);
-                    }
-                    last_source_records = Some(source_records);
-                }
-                thread::sleep(Duration::from_millis(10));
             }
         }
         "follow" => loop {

@@ -96,7 +96,7 @@ pub fn decode_frame(
     if origin == "capture" && channel == "runtime/streams" {
         return Ok(Vec::new());
     }
-    let mut events = match origin {
+    let events = match origin {
         #[cfg(feature = "test-fixtures")]
         "loopback-test-issuer" => loopback_fixture::decode(channel, payload),
         "kalshi" => kalshi::decode(channel, account, stream_id, payload).map(|mut events| {
@@ -116,12 +116,27 @@ pub fn decode_frame(
             format!("unrecognized origin {other:?}"),
         )),
     }?;
+    Ok(with_account_sources(
+        origin, channel, account, payload, events,
+    ))
+}
+
+// Stateful and stateless protocol decoders must both bind the original keeper bytes.
+// Never retain a reconstructed event in place of its source frame.
+fn with_account_sources(
+    origin: &str,
+    channel: &str,
+    account: &str,
+    payload: &[u8],
+    mut events: Vec<Event>,
+) -> Vec<Event> {
     if events.iter().any(|event| {
         matches!(
             event,
             Event::BalanceAttested { .. }
                 | Event::AccountEvidence {
-                    fact: view::AccountFact::PostingInputs { .. },
+                    fact: view::AccountFact::PostingInputs { .. }
+                        | view::AccountFact::SettlementClaim(_),
                     ..
                 }
                 | Event::PositionEvidence {
@@ -132,7 +147,7 @@ pub fn decode_frame(
     }) {
         accounting::retain_native_sources(origin, channel, account, payload, &mut events);
     }
-    Ok(events)
+    events
 }
 
 /// Unified stateful protocol session decoder for all origins and channels.
@@ -175,9 +190,15 @@ impl SessionDecoder {
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
         if channel == "tws/v228" {
-            return self
+            if origin != "ibkr" {
+                return Err(DecodeError::new(origin, channel, "TWS origin mismatch"));
+            }
+            let events = self
                 .tws_v228
-                .decode_inbound(channel, account, stream_id, payload);
+                .decode_inbound(channel, account, stream_id, payload)?;
+            return Ok(with_account_sources(
+                origin, channel, account, payload, events,
+            ));
         }
         decode_frame(origin, channel, account, stream_id, payload)
     }

@@ -582,8 +582,17 @@ pub struct AccountLedger {
     pub attested_available: Option<Q>,
     pub attested_hold: Option<Q>,
     pub attested_net_liquidation: Option<Q>,
+    /// Receipt of total cash. Only this coordinate binds cash-history coverage.
     pub attested_cut: Option<u64>,
     pub attested_stamp: Option<Stamp>,
+    /// Other keeper coordinates can be delivered in separate frames. Their source
+    /// versions are indexed by their own cuts in attestation_sources.
+    pub available_cut: Option<u64>,
+    pub available_stamp: Option<Stamp>,
+    pub hold_cut: Option<u64>,
+    pub hold_stamp: Option<Stamp>,
+    pub net_liquidation_cut: Option<u64>,
+    pub net_liquidation_stamp: Option<Stamp>,
     pub attestation_sources: BTreeMap<u64, SourceVersion>,
     pub conflicts: Vec<String>,
     pub inception_completions: BTreeMap<u64, InceptionCompletion>,
@@ -618,6 +627,12 @@ impl AccountLedger {
             attested_net_liquidation: None,
             attested_cut: None,
             attested_stamp: None,
+            available_cut: None,
+            available_stamp: None,
+            hold_cut: None,
+            hold_stamp: None,
+            net_liquidation_cut: None,
+            net_liquidation_stamp: None,
             attestation_sources: BTreeMap::new(),
             conflicts: Vec::new(),
             inception_completions: BTreeMap::new(),
@@ -2032,18 +2047,24 @@ impl View {
                 });
                 if let Some(v) = total_cash {
                     ledger.attested_total_cash = Some(v.clone());
+                    ledger.attested_cut = Some(cut);
+                    ledger.attested_stamp = Some(stamp);
                 }
                 if let Some(v) = available {
                     ledger.attested_available = Some(v.clone());
+                    ledger.available_cut = Some(cut);
+                    ledger.available_stamp = Some(stamp);
                 }
                 if let Some(v) = hold {
                     ledger.attested_hold = Some(v.clone());
+                    ledger.hold_cut = Some(cut);
+                    ledger.hold_stamp = Some(stamp);
                 }
                 if let Some(v) = net_liquidation {
                     ledger.attested_net_liquidation = Some(v.clone());
+                    ledger.net_liquidation_cut = Some(cut);
+                    ledger.net_liquidation_stamp = Some(stamp);
                 }
-                ledger.attested_cut = Some(cut);
-                ledger.attested_stamp = Some(stamp);
 
                 // A later balance receipt does not prove that the order's fills, fees, and
                 // adjustments are complete. Only OrderPostingClosure can release its reserve.
