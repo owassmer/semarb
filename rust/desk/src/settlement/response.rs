@@ -32,6 +32,8 @@ pub struct Leg {
     pub limit: Q,
     pub quantity: Q,
     pub condition: String,
+    /// A disposal of owned units is not an acquisition of the complement.
+    pub reduce_only: bool,
     /// Native book.cut at the exclusive evidence cut, not the issue number.
     pub book_seq: Option<u64>,
 }
@@ -101,6 +103,8 @@ struct Order {
     limit: String,
     quantity: String,
     condition: String,
+    #[serde(default)]
+    reduce_only: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +189,7 @@ impl Order {
             limit,
             quantity,
             condition: self.condition.clone(),
+            reduce_only: self.reduce_only,
             book_seq,
         })
     }

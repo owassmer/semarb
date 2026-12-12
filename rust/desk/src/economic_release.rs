@@ -3,13 +3,13 @@
 //! side of the information boundary; do not send balances or routes to the issuer.
 //! This forecast is not proof of keeper closure, intervention support or authority.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use exact::amount::{Rounding, ScalarExpr};
 use exact::certificate::{check_pool_funding, CertPoolBalance, CertPoolEntry};
 use exact::conservation::{
-    check_cash_path, claim_value, funded_binary_claim, remaining_commitment, Occurrence,
-    PostingTerm, TermPosting,
+    binary_execution_claim, check_cash_path, claim_after, claim_value, funded_binary_claim,
+    remaining_commitment, ClaimPosition, Occurrence, PostingTerm, TermPosting,
 };
 use exact::fees::{FeeSchedule, FillTerm};
 use exact::funding::{binary_order_debit, binary_unit_outlay, fill_debit, least_fills, OrderSpec};
@@ -46,6 +46,7 @@ pub struct Instruction {
     pub origin: String,
     pub listing: view::Key,
     pub buy: bool,
+    pub reduce_only: bool,
     pub limit: Q,
     pub quantity: Q,
     pub condition: String,
@@ -55,7 +56,7 @@ pub struct Instruction {
 impl Program {
     pub fn receipt(&self) -> Value {
         json!({"action":self.action,"epochs":self.strategy.as_ref().map(Strategy::receipt),
-            "instructions":self.instructions.iter().map(|i|json!({"native":i.native_id,"pool":i.pool_id,"origin":i.origin,"account":i.account,"listing":i.listing,"buy":i.buy,"limit":qs(&i.limit),"quantity":qs(&i.quantity),"condition":i.condition,"maximum_debit":qs(&i.maximum_debit)})).collect::<Vec<_>>()})
+            "instructions":self.instructions.iter().map(|i|json!({"native":i.native_id,"pool":i.pool_id,"origin":i.origin,"account":i.account,"listing":i.listing,"buy":i.buy,"reduce_only":i.reduce_only,"limit":qs(&i.limit),"quantity":qs(&i.quantity),"condition":i.condition,"maximum_debit":qs(&i.maximum_debit)})).collect::<Vec<_>>()})
     }
 }
 
@@ -68,6 +69,7 @@ pub struct Valuation {
     /// open is not a known reward with merely an unknown delivery time.
     pub action_indices: Vec<usize>,
     pub open_executions: Vec<usize>,
+    pub excluded_allocations: Vec<Value>,
     programs: Vec<Program>,
     hold: usize,
 }
@@ -103,6 +105,7 @@ impl Valuation {
         let s = &self.solution;
         let witness = |w: &ReleaseSolution| json!({"lower":qs(&w.lower),"upper":qs(&w.upper),"x":w.action_probability.iter().map(qs).collect::<Vec<_>>(),"dual":w.upper_weights.iter().map(qs).collect::<Vec<_>>()});
         json!({"scope":"fixed terminal cash conditional on final executions and unchanged charges through release; one period only; elapsed on censored rows is a lower endpoint, not a release; open executions outside both bounds",
+            "excluded_allocations":self.excluded_allocations,
             "actions":self.action_indices,"open_executions":self.open_executions,"right_censored":s.right_censored,
             "conditional_policy":{"programs":self.programs.iter().map(Program::receipt).collect::<Vec<_>>(),"hold":self.hold,"beats_hold":self.beats_hold()},
             "endpoint_witness":witness(&s.endpoints),"bounded_columns":s.bounded_actions,"bounded_witness":s.bounded.as_ref().map(witness),
@@ -226,7 +229,11 @@ pub(super) fn intervention(
     let terminal = terminal_sensitivity(r)?;
     let paths = json!({
         "actions":r.actions().iter().map(|a|json!({"tag":a.tag,
-            "legs":a.legs.iter().map(|l|json!({"origin":l.origin,"listing":l.listing,"side":super::side_string(l.side),"limit":qs(&l.limit),"quantity":qs(&l.quantity),"condition":l.condition,"book_cut":l.book_seq})).collect::<Vec<_>>(),
+            "legs":a.legs.iter().map(|l|{
+                let mut leg=json!({"origin":l.origin,"listing":l.listing,"side":super::side_string(l.side),"limit":qs(&l.limit),"quantity":qs(&l.quantity),"condition":l.condition,"book_cut":l.book_seq});
+                if l.reduce_only {leg["reduce_only"]=json!(true);}
+                leg
+            }).collect::<Vec<_>>(),
             "outcomes":a.outcomes.iter().map(|o| {
                 let mut path = json!({"row":o.settlement_row,"successor":o.successor,"elapsed_ns":o.elapsed_ns,"released":o.released,
                     "fills":o.fills.iter().map(|leg|leg.iter().map(|f|json!({"role":format!("{:?}",f.role),"quantity":qs(&f.quantity),"price":qs(&f.price),"elapsed_ns":f.elapsed_ns})).collect::<Vec<_>>()).collect::<Vec<_>>()});
@@ -375,6 +382,41 @@ struct Binding<'a> {
     cap: Q,
 }
 
+/// Consume only originally owned rights. The two endpoint payoffs recover
+/// the exact independent YES and NO amounts including prepaid complements.
+/// No projected acquisition or unsettled credit creates a sellable lot.
+fn dispose(owned: &ClaimPosition, side: Side, qty: &Q, full: &Q) -> Result<ClaimPosition, String> {
+    let one = Q::one();
+    let (direction, no) = match side {
+        Side::Sell => (one.neg(), Q::zero()),
+        Side::Buy => (one.clone(), one.clone()),
+    };
+    let change = checked(binary_execution_claim(qty, &one, &direction, &no, full))?;
+    let after = claim_after(owned, &change);
+    if claim_value(&after, &Q::zero()).is_negative() || claim_value(&after, full).is_negative() {
+        return Err("disposal exceeds original keeper inventory".into());
+    }
+    Ok(after)
+}
+
+type Inventory = BTreeMap<(usize, usize), ClaimPosition>;
+
+#[cfg(test)]
+#[test]
+fn exits_do_not_retain_a_claim_or_reuse_a_complement() {
+    let full = Q::one();
+    let quantity = Q::from_u64(8);
+    let yes = checked(funded_binary_claim(Side::Buy, &quantity, &full)).unwrap();
+    let no = checked(funded_binary_claim(Side::Sell, &quantity, &full)).unwrap();
+    let both = claim_after(&yes, &no);
+    assert!(both.quantity.is_zero() && both.cash_entitlement == quantity);
+    let remaining = dispose(&both, Side::Sell, &quantity, &full).unwrap();
+    assert!(remaining == no);
+    assert!(dispose(&remaining, Side::Sell, &full, &full).is_err());
+    let done = dispose(&remaining, Side::Buy, &quantity, &full).unwrap();
+    assert!(done.quantity.is_zero() && done.cash_entitlement.is_zero());
+}
+
 impl Binding<'_> {
     fn append(
         &self,
@@ -382,6 +424,7 @@ impl Binding<'_> {
         payout: &Q,
         end: u64,
         book: &mut CashBook,
+        inventory: &mut Inventory,
     ) -> Result<(), String> {
         let mut remaining = self.leg.quantity.clone();
         let mut at = 0;
@@ -411,15 +454,30 @@ impl Binding<'_> {
                 outlay_price: outlay,
             });
         }
+        if self.leg.reduce_only
+            && matches!(self.terms.order_fold, OrderFeeFoldSpec::FeeAccumulator)
+            && fills.iter().any(|f| {
+                let credit = f.qty.mul(&self.terms.full_payout);
+                Rounding::Up.apply(&self.terms.balance_grid, &credit) != credit
+            })
+        {
+            return Err("exit accumulator requires an aligned collateral return".into());
+        }
         let charges = fees(self.terms, executions, &fills)?;
         let mut reserve = self.cap.clone();
         for ((fill, fee), execution) in fills.into_iter().zip(charges).zip(executions) {
-            let debit = fill_debit(
-                &fill.qty,
-                &fill.outlay_price,
-                &fee,
-                &self.terms.balance_grid,
-            );
+            // The outlay on a disposal is minus the proceeds. Reusing a
+            // complementary buy here would postpone cash until resolution.
+            let price = if self.leg.reduce_only {
+                let owned = inventory
+                    .get_mut(&(self.claim, self.pool))
+                    .ok_or("missing disposal inventory")?;
+                *owned = dispose(owned, self.leg.side, &fill.qty, &self.terms.full_payout)?;
+                fill.outlay_price.sub(&self.terms.full_payout)
+            } else {
+                fill.outlay_price
+            };
+            let debit = fill_debit(&fill.qty, &price, &fee, &self.terms.balance_grid);
             reserve = checked(remaining_commitment(&reserve, &debit))?;
             let expr = ScalarExpr::Neg {
                 a: Box::new(ScalarExpr::Round {
@@ -433,11 +491,14 @@ impl Binding<'_> {
             };
             let item = posting(
                 book.id()?,
-                vec![fill.qty.clone(), fill.outlay_price, fee],
+                vec![fill.qty.clone(), price, fee],
                 expr,
                 debit.neg(),
             );
-            book.flows[self.pool].push((execution.elapsed_ns, false, item));
+            book.flows[self.pool].push((execution.elapsed_ns, debit.is_negative(), item));
+            if self.leg.reduce_only {
+                continue;
+            }
             let claim = checked(funded_binary_claim(
                 self.leg.side,
                 &fill.qty,
@@ -493,34 +554,65 @@ impl CashBook {
     }
 }
 
+/// Lift the public whole-action law onto each distinct private allocation.
+/// No copy of a leg may choose its own probability vertex. This iterates
+/// assignment alternatives, not the exponentially many partial-fill subsets.
+fn allocations<'a>(
+    action: &Basket,
+    input: &'a EconomicInput,
+) -> Result<Vec<Vec<&'a super::NativeOrder>>, String> {
+    let mut assignments = vec![Vec::new()];
+    for leg in &action.legs {
+        let mut next = Vec::new();
+        for order in input.orders.iter().filter(|o| {
+            o.origin == leg.origin
+                && scoped_key(o.listing.id()) == leg.listing
+                && o.side == leg.side
+        }) {
+            for prefix in &assignments {
+                let mut row = prefix.clone();
+                row.push(order);
+                next.push(row);
+            }
+        }
+        if next.is_empty() {
+            return Err("response has no matching native route".into());
+        }
+        assignments = next;
+    }
+    Ok(assignments)
+}
+
 fn bind<'a>(
     action: &'a Basket,
     pools: &[&NativePool],
-    input: &'a EconomicInput,
+    allocation: &[&'a super::NativeOrder],
+    held: &Inventory,
     claims: &BTreeMap<view::Key, usize>,
 ) -> Result<Vec<Binding<'a>>, String> {
     let mut result = Vec::new();
-    let mut names = BTreeSet::new();
+    let mut sides = BTreeMap::new();
     let mut debits = Vec::new();
-    for leg in &action.legs {
-        if !names.insert((&leg.origin, &leg.listing)) {
-            return Err("split or crossed response order".into());
+    let mut reserved = held.clone();
+    for (leg, &order) in action.legs.iter().zip(allocation) {
+        let buy = leg.side == Side::Buy;
+        if sides
+            .insert((&leg.origin, &leg.listing, buy), &leg.limit)
+            .is_some()
+        {
+            return Err("split response order".into());
+        }
+        if let Some(&other) = sides.get(&(&leg.origin, &leg.listing, !buy)) {
+            let (bid, ask) = if buy {
+                (&leg.limit, other)
+            } else {
+                (other, &leg.limit)
+            };
+            if !ask.sub(bid).is_positive() {
+                return Err("crossed response orders".into());
+            }
         }
         let claim = *claims.get(&leg.listing).ok_or("leg outside forecast")?;
-        let choices: Vec<_> = input
-            .orders
-            .iter()
-            .filter(|o| {
-                o.origin == leg.origin
-                    && scoped_key(o.listing.id()) == leg.listing
-                    && o.side == leg.side
-            })
-            .collect();
-        let [order] = choices.as_slice() else {
-            return Err(
-                "response requires a unique native route and keeper allocation per leg".into(),
-            );
-        };
         let pool = pools
             .iter()
             .position(|p| p.id == order.pool_id)
@@ -529,6 +621,15 @@ fn bind<'a>(
             return Err("response and execution book disagree".into());
         }
         let terms = &order.terms;
+        if leg.reduce_only {
+            if !terms.admits_sell {
+                return Err("disposal prohibited by source terms".into());
+            }
+            let owned = reserved
+                .get_mut(&(claim, pool))
+                .ok_or("disposal requires verified existing holdings")?;
+            *owned = dispose(owned, leg.side, &leg.quantity, &terms.full_payout)?;
+        }
         multiple(&leg.limit, &terms.price_tick)?;
         let spec = OrderSpec {
             side: leg.side,
@@ -667,7 +768,7 @@ pub(super) fn compile(
         .map(|(i, a)| (scoped_key(a.id()), i))
         .collect();
     let payouts = domain.payouts()?;
-    let mut held = Vec::new();
+    let mut held = Inventory::new();
     for holding in positions::compile(view) {
         let unit = holding.asset.ok_or("unresolved holding denomination")?;
         if &scoped_key(unit.id()) != asset {
@@ -684,13 +785,16 @@ pub(super) fn compile(
             .iter()
             .position(|p| p.origin == holding.origin && p.account == holding.account)
             .ok_or("held claim without a pool")?;
-        held.push((column, pool, claim));
+        if held.insert((column, pool), claim).is_some() {
+            return Err("duplicate held lot".into());
+        }
     }
     let mut rows = Vec::new();
     let mut evidence = Vec::new();
     let mut mask = Vec::new();
     let mut action_indices = Vec::new();
     let mut open_executions = Vec::new();
+    let mut excluded_allocations = Vec::new();
     let mut programs = Vec::new();
     let mut hold = None;
     if laws.is_empty()
@@ -704,109 +808,135 @@ pub(super) fn compile(
         return Err("incomplete joint action probabilities".into());
     }
     for (i, action) in actions.iter().enumerate() {
-        let strategy = compile_strategy(&action.outcomes)?;
-        let bindings = bind(action, &pools, input, &claims)?;
-        let mut unresolved = false;
-        let from = states.len();
-        let mut outcomes = Vec::new();
-        for path in &action.outcomes {
-            if path.elapsed_ns == 0 {
-                return Err("nonpositive time endpoint".into());
+        let choices = match allocations(action, input) {
+            Ok(choices) => choices,
+            Err(reason) => {
+                excluded_allocations.push(json!({"action":i,"reason":reason}));
+                continue;
             }
-            if !final_executions(action, path) {
-                if path.released {
-                    return Err("release with live unfilled quantity".into());
+        };
+        for allocation in choices {
+            let strategy = compile_strategy(&action.outcomes)?;
+            let bindings = match bind(action, &pools, &allocation, &held, &claims) {
+                Ok(bindings) => bindings,
+                Err(reason) => {
+                    excluded_allocations.push(json!({"action":i,"native":allocation.iter().map(|o|&o.id).collect::<Vec<_>>(),"reason":reason}));
+                    continue;
                 }
-                unresolved = true;
-            }
-            let payout = payouts
-                .get(path.settlement_row)
-                .ok_or("unbound settlement row")?;
-            if path.fills.len() != bindings.len() {
-                return Err("missing execution coordinate".into());
-            }
-            for (leg, fills) in bindings.iter().zip(&path.fills) {
-                leg.append(fills, &payout[leg.claim], path.elapsed_ns, &mut book)?;
-            }
-            for (column, pool, claim) in &held {
-                let value = claim_value(claim, &payout[*column]);
-                if value.is_negative() {
-                    return Err("existing liability requires a maintenance path".into());
+            };
+            let mut unresolved = false;
+            let from = states.len();
+            let mut outcomes = Vec::new();
+            for path in &action.outcomes {
+                if path.elapsed_ns == 0 {
+                    return Err("nonpositive time endpoint".into());
                 }
-                let expr = ScalarExpr::Add {
-                    a: Box::new(product()),
-                    b: Box::new(ScalarExpr::Input { name: 2 }),
-                };
-                let item = posting(
-                    book.id()?,
-                    vec![
-                        claim.quantity.clone(),
-                        payout[*column].clone(),
-                        claim.cash_entitlement.clone(),
-                    ],
-                    expr,
-                    value,
+                if !final_executions(action, path) {
+                    if path.released {
+                        return Err("release with live unfilled quantity".into());
+                    }
+                    unresolved = true;
+                }
+                let payout = payouts
+                    .get(path.settlement_row)
+                    .ok_or("unbound settlement row")?;
+                if path.fills.len() != bindings.len() {
+                    return Err("missing execution coordinate".into());
+                }
+                let mut remaining = held.clone();
+                for (leg, fills) in bindings.iter().zip(&path.fills) {
+                    leg.append(
+                        fills,
+                        &payout[leg.claim],
+                        path.elapsed_ns,
+                        &mut book,
+                        &mut remaining,
+                    )?;
+                }
+                for ((column, pool), claim) in &remaining {
+                    let value = claim_value(claim, &payout[*column]);
+                    if value.is_negative() {
+                        return Err("existing liability requires a maintenance path".into());
+                    }
+                    let expr = ScalarExpr::Add {
+                        a: Box::new(product()),
+                        b: Box::new(ScalarExpr::Input { name: 2 }),
+                    };
+                    let item = posting(
+                        book.id()?,
+                        vec![
+                            claim.quantity.clone(),
+                            payout[*column].clone(),
+                            claim.cash_entitlement.clone(),
+                        ],
+                        expr,
+                        value,
+                    );
+                    book.flows[*pool].push((path.elapsed_ns, true, item));
+                }
+                let next_state = states.len();
+                let (state, pool_paths) =
+                    book.release(&states[0], &floors, ordinal(next_state)?)?;
+                states.push(state);
+                let elapsed = Q::from_u64_ratio(
+                    Sign::Pos,
+                    path.elapsed_ns,
+                    PosMag::from_u64(1_000_000_000).expect("ns per second"),
                 );
-                book.flows[*pool].push((path.elapsed_ns, true, item));
+                outcomes.push(PolicyOutcome {
+                    next_state,
+                    elapsed,
+                    pool_paths,
+                });
             }
-            let next_state = states.len();
-            let (state, pool_paths) = book.release(&states[0], &floors, ordinal(next_state)?)?;
-            states.push(state);
-            let elapsed = Q::from_u64_ratio(
-                Sign::Pos,
-                path.elapsed_ns,
-                PosMag::from_u64(1_000_000_000).expect("ns per second"),
-            );
-            outcomes.push(PolicyOutcome {
-                next_state,
-                elapsed,
-                pool_paths,
+            // All observed cash prefixes, including zero-law-mass ones, passed
+            // funding above. An open order's future executions have no fixed gain.
+            if unresolved {
+                states.truncate(from);
+                if open_executions.last() != Some(&i) {
+                    open_executions.push(i);
+                }
+                continue;
+            }
+            if bindings.is_empty() && hold.replace(rows.len()).is_some() {
+                return Err("multiple hold baselines".into());
+            }
+            programs.push(Program {
+                action: i,
+                strategy,
+                instructions: bindings
+                    .iter()
+                    .map(|b| Instruction {
+                        pool_id: b.order.pool_id,
+                        native_id: b.order.id.clone(),
+                        origin: b.order.origin.clone(),
+                        account: b.order.account.clone(),
+                        listing: b.leg.listing.clone(),
+                        buy: matches!(b.leg.side, Side::Buy),
+                        reduce_only: b.leg.reduce_only,
+                        limit: b.leg.limit.clone(),
+                        quantity: b.leg.quantity.clone(),
+                        condition: b.leg.condition.clone(),
+                        maximum_debit: b.cap.clone(),
+                    })
+                    .collect(),
             });
-        }
-        // All observed cash prefixes, including zero-law-mass ones, passed
-        // funding above. An open order's future executions have no fixed gain.
-        if unresolved {
-            states.truncate(from);
-            open_executions.push(i);
-            continue;
-        }
-        if bindings.is_empty() && hold.replace(rows.len()).is_some() {
-            return Err("multiple hold baselines".into());
-        }
-        programs.push(Program {
-            action: i,
-            strategy,
-            instructions: bindings
-                .iter()
-                .map(|b| Instruction {
-                    pool_id: b.order.pool_id,
-                    native_id: b.order.id.clone(),
-                    origin: b.order.origin.clone(),
-                    account: b.order.account.clone(),
-                    listing: b.leg.listing.clone(),
-                    buy: matches!(b.leg.side, Side::Buy),
-                    limit: b.leg.limit.clone(),
-                    quantity: b.leg.quantity.clone(),
-                    condition: b.leg.condition.clone(),
-                    maximum_debit: b.cap.clone(),
-                })
-                .collect(),
-        });
-        action_indices.push(i);
-        mask.push(
-            action
-                .outcomes
-                .iter()
-                .map(|p| !p.released)
-                .collect::<Vec<_>>(),
-        );
-        rows.push(PolicyAction {
-            from_state: 0,
-            decision_id: ordinal(i)?,
-            outcomes,
-        });
-        evidence.push(json!({"tag":action.tag,"legs":bindings.iter().map(|b|json!({"pool":pools[b.pool].id,"claim":b.claim,"cap":qs(&b.cap),"condition":b.leg.condition,"book_cut":b.leg.book_seq,"terms":b.terms.term_ids_used})).collect::<Vec<_>>(),
+            action_indices.push(i);
+            mask.push(
+                action
+                    .outcomes
+                    .iter()
+                    .map(|p| !p.released)
+                    .collect::<Vec<_>>(),
+            );
+            rows.push(PolicyAction {
+                from_state: 0,
+                decision_id: ordinal(rows.len())?,
+                outcomes,
+            });
+            evidence.push(json!({"tag":action.tag,"legs":bindings.iter().map(|b|json!({"pool":pools[b.pool].id,"claim":b.claim,"cap":qs(&b.cap),"condition":b.leg.condition,"book_cut":b.leg.book_seq,"terms":b.terms.term_ids_used})).collect::<Vec<_>>(),
             "outcomes":action.outcomes.iter().map(|p|json!({"row":p.settlement_row,"successor":p.successor,"release_ns":p.released.then_some(p.elapsed_ns),"elapsed_lower_ns":p.elapsed_ns})).collect::<Vec<_>>() }));
+        }
     }
     evidence.push(json!({"native_asset":name(pools[0].asset.id()),"cash_pools":pools.iter().map(|p|p.id).collect::<Vec<_>>(),"outside_native_scope":input.pools.len()-pools.len(),"laws":laws.iter().map(|l|json!([l.id,l.vertex])).collect::<Vec<_>>() }));
     let kernels = laws
@@ -849,6 +979,7 @@ pub(super) fn compile(
         solution,
         action_indices,
         open_executions,
+        excluded_allocations,
         programs,
         hold: hold.ok_or("missing portfolio hold comparator")?,
     })

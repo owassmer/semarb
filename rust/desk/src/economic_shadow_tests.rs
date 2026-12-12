@@ -283,6 +283,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
         limit: price.clone(),
         quantity: Q::from_u64(2),
         condition: "limit_gtc".into(),
+        reduce_only: false,
         book_seq: Some(native.provenance.cut),
     };
     let path = |settlement_row, fills| Path {
@@ -336,6 +337,38 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert_eq!(choice.instructions[0].native_id, native.id);
     assert!(choice.instructions[0].maximum_debit.is_positive());
     assert!(independent.choose(&Q::one()).is_err());
+    // Same public action, two private allocations. The first is fully
+    // encumbered: a reject here must not throw away the funded competitor.
+    let mut split = input.clone();
+    let mut account = split.pools[0].clone();
+    split.pools[0].encumbrance = split.pools[0].cash.clone();
+    account.id = 2;
+    account.account = "second-keeper".into();
+    let mut route = native.clone();
+    route.pool_id = account.id;
+    route.account = account.account.clone();
+    route.id = "unencumbered-route".into();
+    split.pools.push(account);
+    split.orders.push(route);
+    let funded = compile(
+        fold.view(),
+        &split,
+        &domain,
+        &menu,
+        &[law(vec![number_q("1/4"); 4])],
+        4,
+        &gap,
+    )
+    .unwrap();
+    assert_eq!(funded.excluded_allocations.len(), 1);
+    assert_eq!(funded.choose(&half).unwrap().instructions[0].pool_id, 2);
+    assert_eq!(funded.policy.model.states[0].pools.len(), 2);
+    // No fresh exposure may be disguised as a disposal of inventory.
+    menu[1].legs[0].reduce_only = true;
+    let unowned = compare(&menu, law(vec![number_q("1/4"); 4])).unwrap();
+    assert_eq!(unowned.excluded_allocations.len(), 1);
+    assert!(unowned.choose(&half).unwrap().instructions.is_empty());
+    menu[1].legs[0].reduce_only = false;
     let postings = &independent.policy.model.actions[1].outcomes[0].pool_paths[0].postings;
     assert_eq!(postings.len(), 2);
     assert!(
