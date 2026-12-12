@@ -317,16 +317,27 @@ impl Design {
 /// vertex. Assumes the action does not change the fixing law; self-impact on
 /// the fixing itself requires a separately issued interventional hypothesis.
 pub fn issued(assessment: &ShadowAssessment) -> Result<Responses<'_>, String> {
+    if assessment.issue().manifest.observation.is_none() {
+        return Err("no observation plan".into());
+    }
+    committed(assessment)?.ok_or_else(|| "no precommitted response".into())
+}
+
+/// Absence of a response commitment is a distinct experiment, not a failed
+/// retrieval. A corrupt registered design must never downgrade to settlement-only.
+pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>, String> {
     let m = &assessment.issue().manifest;
-    let obs = m.observation.as_ref().ok_or("no observation plan")?;
+    let Some(obs) = &m.observation else {
+        return Ok(None);
+    };
     let bytes = assessment
         .desk()
         .blob_store()
         .get_verified(&obs.plan_sha256)
         .map_err(|e| e.to_string())?;
-    let design = Program::parse(&bytes)?
-        .responses
-        .ok_or("no precommitted response")?;
+    let Some(design) = Program::parse(&bytes)?.responses else {
+        return Ok(None);
+    };
     let kernels = design.compile(assessment.view(), &m.domain)?;
     if kernels
         .iter()
@@ -361,9 +372,9 @@ pub fn issued(assessment: &ShadowAssessment) -> Result<Responses<'_>, String> {
     if laws.is_empty() {
         return Err("no surviving response law".into());
     }
-    Ok(Responses {
+    Ok(Some(Responses {
         assessment,
         actions: kernels.into_iter().map(|k| k.action).collect(),
         laws,
-    })
+    }))
 }

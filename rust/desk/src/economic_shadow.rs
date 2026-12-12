@@ -365,7 +365,11 @@ pub(crate) fn decide(
         domain: &domain,
         survivors: assessment.survivors(),
     };
+    let intervention = crate::settlement::response::committed(assessment)?
+        .map(|r| super::release::intervention(input, &r).map(Arc::new))
+        .transpose()?;
     let mut decision = super::decide_input_conditioned(input, Some(&law));
+    decision.intervention = intervention;
     decision.input_identity["source_identity_sha256"] =
         json!(crate::persistence::input_identity_digest(&input.identity)?);
     decision.input_identity["assessment"] = json!({

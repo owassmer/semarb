@@ -136,6 +136,45 @@ pub(super) fn sensitivity(
     Ok(Value::Array(report))
 }
 
+/// The actual decision carries the complete joint path distribution, including
+/// censored paths and all structural zeros. A rate, when present, is a
+/// certificate for the supplied model; it does not confer wire authority.
+pub struct Intervention {
+    pub terminal: Value,
+    pub paths: Value,
+    pub release: Result<Valuation, String>,
+}
+
+impl Intervention {
+    pub fn receipt(&self) -> Value {
+        let rate = match &self.release {
+            Ok(valuation) => valuation.receipt(),
+            Err(reason) => json!({"refused":reason}),
+        };
+        json!({"paths":self.paths,"pre_fee_execution_hypothesis":self.terminal,"one_release":rate})
+    }
+}
+
+pub(super) fn intervention(
+    input: &EconomicInput,
+    r: &Responses<'_>,
+) -> Result<Intervention, String> {
+    let terminal = terminal_sensitivity(r)?;
+    let paths = json!({
+        "actions":r.actions().iter().map(|a|json!({"tag":a.tag,
+            "legs":a.legs.iter().map(|l|json!({"origin":l.origin,"listing":l.listing,"side":super::side_string(l.side),"limit":qs(&l.limit),"quantity":qs(&l.quantity),"condition":l.condition,"book_cut":l.book_seq})).collect::<Vec<_>>(),
+            "outcomes":a.outcomes.iter().map(|o|json!({"row":o.settlement_row,"successor":o.successor,"elapsed_ns":o.elapsed_ns,"released":o.released,
+                "fills":o.fills.iter().map(|leg|leg.iter().map(|f|json!({"role":format!("{:?}",f.role),"quantity":qs(&f.quantity),"price":qs(&f.price),"elapsed_ns":f.elapsed_ns})).collect::<Vec<_>>()).collect::<Vec<_>>()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "laws":r.laws().iter().map(|law|json!({"id":law.id,"vertex":law.vertex,"action_path_probabilities":super::identity::rows(&law.probabilities)})).collect::<Vec<_>>()});
+    let gap = proposer::q_ratio_u64(1, 1_000_000_000).map_err(|e| e.to_string())?;
+    let release = at_input(r, input, 12, &gap);
+    Ok(Intervention {
+        terminal,
+        paths,
+        release,
+    })
+}
+
 /// Only an issued, authenticated assessment can enter this public constructor.
 /// A protocol with no response commitment cannot be retrofitted after the fact.
 pub fn value(
@@ -144,7 +183,26 @@ pub fn value(
     gap_per_second: &Q,
 ) -> Result<Valuation, String> {
     let assessment = response.assessment();
+    let view = assessment.view();
+    let at = view.current_utc().ok_or("no issue clock")?;
+    let blobs = assessment.desk().blob_store();
+    let corpus = Corpus::from_view_with_loader(view, |id| blobs.get_verified(id))?;
+    let input = compile_view(view, &corpus, &at);
+    at_input(response, &input, log_terms, gap_per_second)
+}
+
+fn at_input(
+    response: &Responses<'_>,
+    input: &EconomicInput,
+    log_terms: u64,
+    gap_per_second: &Q,
+) -> Result<Valuation, String> {
+    let assessment = response.assessment();
     let issue = assessment.issue();
+    let view = assessment.view();
+    if input.cut != issue.manifest.cut || view.cut_u64() != input.cut {
+        return Err("release cut differs from issue".into());
+    }
     if response
         .actions()
         .iter()
@@ -153,14 +211,9 @@ pub fn value(
     {
         return Err("censored release cannot supply a recovery clock".into());
     }
-    let view = assessment.view();
-    let at = view.current_utc().ok_or("no issue clock")?;
-    let blobs = assessment.desk().blob_store();
-    let corpus = Corpus::from_view_with_loader(view, |id| blobs.get_verified(id))?;
-    let input = compile_view(view, &corpus, &at);
     let mut result = compile(
         view,
-        &input,
+        input,
         &issue.manifest.domain,
         response.actions(),
         response.laws(),

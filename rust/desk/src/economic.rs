@@ -503,6 +503,9 @@ pub struct EconomicDecision {
     pub selected_declarations: Vec<String>,
     pub portfolio: Option<CertifiedPortfolio>,
     pub policy: Option<CertifiedPolicySolution>,
+    /// Only present for a separately committed execution experiment. Not
+    /// copied into the canonical exact decision or its custody permission.
+    pub intervention: Option<Arc<release::Intervention>>,
     pub pool_shadow_prices: Vec<(u64, Q)>,
     pub resource_used: Vec<(u64, Q)>,
     pub funding: Vec<(u64, Q)>,
@@ -2255,6 +2258,7 @@ fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> Econ
         selected_declarations: Vec::new(),
         portfolio: None,
         policy: None,
+        intervention: None,
         pool_shadow_prices: Vec::new(),
         resource_used: Vec::new(),
         funding: Vec::new(),
@@ -2719,7 +2723,7 @@ impl EconomicDecision {
             Some(scope) => scope.clone(),
             None => json!("full probability simplex on the declared native support; no calibrated restrictions or time-normalized rate is inferred"),
         };
-        json!({"schema":1,"cut":self.cut,
+        let mut fields = json!({"schema":1,"cut":self.cut,
             "input_identity_ref":self.input_identity.get("input_identity_ref"),
             "native_currency":self.input_identity.get("native_currency"),
             "native_domain":self.input_identity.get("native_domain"),
@@ -2753,7 +2757,11 @@ impl EconomicDecision {
             "shared_resource_use":self.resource_used.iter().map(|(id,q)|json!({"resource_id":id,"quantity":qs(q)})).collect::<Vec<_>>(),
             "pool_shadow_prices":self.pool_shadow_prices.iter().map(|(id,q)|json!({"pool_id":id,"price":qs(q),"unit":"log wealth per native cash unit"})).collect::<Vec<_>>(),
             "funding_path":self.funding.iter().map(|(id,q)|json!({"pool_id":id,"upfront_gross_reserve":qs(q),"release":"requires source declaration or conserved posting closure"})).collect::<Vec<_>>(),
-            "obligations":null})
+            "obligations":null});
+        if let Some(policy) = &self.intervention {
+            fields["intervention"] = policy.receipt();
+        }
+        fields
     }
 
     /// Stream the same ordered-map JSON as `to_json`, retaining the full deliverable without
