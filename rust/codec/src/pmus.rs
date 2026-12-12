@@ -17,8 +17,8 @@ use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
 use view::{
-    AccountFact, Event, LifecycleKind, OrderIntent, PositionFact, PostingInputs, RfqAction,
-    RfqDetails, SettlementClaimInput, StatedValue,
+    AccountFact, Event, LifecycleKind, OrderFeeInputs, OrderIntent, PositionFact, PostingInputs,
+    RfqAction, RfqDetails, SettlementClaimInput, StatedValue, TermRole,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
@@ -322,6 +322,125 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             posting: maker_fee_inputs,
                         },
                     });
+                } else {
+                    let native_order = ex.get("order").ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "missing execution order")
+                    })?;
+                    for (field, expected) in [("intent", intent), ("marketSlug", slug)] {
+                        if native_order
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|actual| actual != expected)
+                        {
+                            return Err(DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                format!("conflicting execution order {field}"),
+                            ));
+                        }
+                    }
+                    for (field, actual, expected) in [
+                        ("lastShares", ex.get("lastShares"), &qty),
+                        (
+                            "lastPx.value",
+                            ex.get("lastPx").and_then(|p| p.get("value")),
+                            &price,
+                        ),
+                        (
+                            "commissionSpreadPx.value",
+                            ex.get("commissionSpreadPx").and_then(|p| p.get("value")),
+                            &price,
+                        ),
+                    ] {
+                        if let Some(actual) = actual.filter(|value| !value.is_null()) {
+                            if parse_q_value(ORIGIN, channel, field, actual)? != *expected {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    format!("conflicting native execution {field}"),
+                                ));
+                            }
+                        }
+                    }
+                    let cumulative_quantity = native_order
+                        .get("cumQuantity")
+                        .filter(|value| !value.is_null())
+                        .map(|value| parse_q_value(ORIGIN, channel, "cumQuantity", value))
+                        .transpose()?;
+                    let fee_currency = ex
+                        .get("commissionNotionalCollected")
+                        .and_then(|value| value.get("currency"))
+                        .and_then(Value::as_str);
+                    let total_currency = native_order
+                        .get("commissionNotionalTotalCollected")
+                        .and_then(|value| value.get("currency"))
+                        .and_then(Value::as_str);
+                    if [fee_currency, total_currency]
+                        .into_iter()
+                        .flatten()
+                        .any(|currency| currency != "USD")
+                    {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            "execution commission currency conflicts with cash coordinate",
+                        ));
+                    }
+                    let mut cumulative_fee = native_order
+                        .get("commissionNotionalTotalCollected")
+                        .and_then(|value| value.get("value"))
+                        .filter(|value| !value.is_null())
+                        .map(|value| {
+                            parse_q_value(
+                                ORIGIN,
+                                channel,
+                                "commissionNotionalTotalCollected.value",
+                                value,
+                            )
+                        })
+                        .transpose()?;
+                    if fee_currency.is_none() || total_currency.is_none() {
+                        cumulative_fee = None;
+                    }
+                    let mut context = Vec::new();
+                    if let Some(indicator) = native_order
+                        .get("manualOrderIndicator")
+                        .and_then(Value::as_str)
+                    {
+                        // The native enum distinguishes manual and system-generated orders.
+                        // It does not identify the API/app entry channel required by fee scope.
+                        context.push(("manual_order_indicator".to_owned(), indicator.to_owned()));
+                    }
+                    if let Some(legs) = tr.get("comboLegDetails").and_then(Value::as_array) {
+                        context.push((
+                            "product_kind".to_owned(),
+                            if legs.is_empty() { "straight" } else { "combo" }.to_owned(),
+                        ));
+                    }
+                    events.push(Event::AccountEvidence {
+                        origin: ORIGIN.to_owned(),
+                        account: account.to_owned(),
+                        asset: usd_asset(),
+                        fact: AccountFact::OrderFeeInputs(Box::new(OrderFeeInputs {
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                account,
+                                "execution",
+                                ex_id,
+                            ]),
+                            record_id: ex_id.to_owned(),
+                            posting_id: format!("trade_f:{ex_id}"),
+                            order_id: order_id.to_owned(),
+                            listing: listing(slug),
+                            role: TermRole::Taker,
+                            context,
+                            quantity: qty.clone(),
+                            yes_price: price.clone(),
+                            cumulative_quantity,
+                            cumulative_fee,
+                            effective_at: effective_at.clone(),
+                        })),
+                    });
                 }
                 events.push(Event::PositionEvidence {
                     origin: ORIGIN.to_owned(),
@@ -405,25 +524,23 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     ORIGIN,
                     channel,
                     "marketSides.long.price",
-                    long_side
-                        .get("price")
-                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing long side price"))?,
+                    long_side.get("price").ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "missing long side price")
+                    })?,
                 )?;
                 let no_px = parse_q_value(
                     ORIGIN,
                     channel,
                     "marketSides.short.price",
-                    short_side
-                        .get("price")
-                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing short side price"))?,
+                    short_side.get("price").ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "missing short side price")
+                    })?,
                 )?;
                 let resolution_side = pr
                     .get("side")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        DecodeError::new(ORIGIN, channel, "resolution missing side")
-                    })?;
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "resolution missing side"))?;
                 match resolution_side {
                     "POSITION_RESOLUTION_SIDE_LONG" => {
                         if yes_px != Q::one() || !no_px.is_zero() {
@@ -717,7 +834,10 @@ fn json_id_string(val: Option<&Value>) -> Option<String> {
     match val {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(Value::Number(n)) => n.as_u64().map(|u| u.to_string()),
-        None | Some(Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_)) => None,
+        None
+        | Some(
+            Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_),
+        ) => None,
     }
 }
 
@@ -1113,11 +1233,7 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
                     .filter(|s| !s.is_empty()),
             );
             if ids_ok && market_ids_ok && ident_ok {
-                if let (
-                    (Some(long_desc), Some(short_desc)),
-                    Some(lp_raw),
-                    Some(sp_raw),
-                ) = (
+                if let ((Some(long_desc), Some(short_desc)), Some(lp_raw), Some(sp_raw)) = (
                     descs,
                     ls.get("price").filter(|v| !v.is_null()),
                     ss.get("price").filter(|v| !v.is_null()),
@@ -1908,7 +2024,8 @@ mod tests {
     }
 
     #[test]
-    fn push_pmus_market_preserves_asset_price_terms_separates_settlement_and_refuses_positional_inversion() {
+    fn push_pmus_market_preserves_asset_price_terms_separates_settlement_and_refuses_positional_inversion(
+    ) {
         // Control 1 (`macondo` #100/#103 real inversion shape): outcomes=["No","Yes"],
         // outcomePrices=["1","0"], while named marketSides has long=true Yes price="1"!
         let inverted_resolved = br#"{"markets":[{
@@ -1936,16 +2053,26 @@ mod tests {
             }
         }]}"#;
         let evs = decode("rest/markets", "", 1, inverted_resolved).expect("decode resolved");
-        assert_eq!(evs.len(), 2, "must emit ListingDeclared + orthogonal Determination");
+        assert_eq!(
+            evs.len(),
+            2,
+            "must emit ListingDeclared + orthogonal Determination"
+        );
         let Event::ListingDeclared { params, .. } = &evs[0] else {
             panic!("expected ListingDeclared first");
         };
+        assert!(params.iter().any(|p| p.quantity.id().code() == b"strike"
+            && p.value
+                == ParamValue::Scalar {
+                    value: Q::from_u64(77_400)
+                }));
         assert!(params
             .iter()
-            .any(|p| p.quantity.id().code() == b"strike" && p.value == ParamValue::Scalar { value: Q::from_u64(77_400) }));
-        assert!(params
-            .iter()
-            .any(|p| p.quantity.id().code() == b"price_decimals" && p.value == ParamValue::Scalar { value: Q::from_u64(2) }));
+            .any(|p| p.quantity.id().code() == b"price_decimals"
+                && p.value
+                    == ParamValue::Scalar {
+                        value: Q::from_u64(2)
+                    }));
         assert!(params
             .iter()
             .any(|p| p.quantity.id().code() == b"window_start"));
@@ -1972,7 +2099,10 @@ mod tests {
         else {
             panic!("expected Determination second");
         };
-        assert!(*value == Q::one(), "named long=true Yes=1 must NOT invert to 0");
+        assert!(
+            *value == Q::one(),
+            "named long=true Yes=1 must NOT invert to 0"
+        );
         assert_eq!(label, "Yes");
         assert!(!preliminary);
         let sv = stated_underlying

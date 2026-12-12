@@ -13,9 +13,10 @@
 
 use alloc::vec::Vec;
 
-use crate::amount::{Inputs, ScalarExpr};
+use crate::amount::{Inputs, Rounding, ScalarExpr};
 use crate::certificate::{RejectReason, Verdict, WitnessKind, WitnessLoc};
-use crate::num::{Cmp, Q};
+use crate::fees::{eval_cumulative_cap_order_fees, FillTerm};
+use crate::num::{Cmp, PosQ, Q};
 use crate::opt::Opt;
 use crate::schema::Side;
 
@@ -65,6 +66,30 @@ pub struct PostingTerm {
 pub struct TermPosting {
     pub occurrence_id: u64,
     pub term_id: u64,
+    pub amount: Q,
+}
+
+/// The published quadratic fee and cumulative order cap. This is the literal per-fill rule:
+/// each rounded fill fee may be reduced to respect the rounded cumulative exact fee. Empirical
+/// price-level accumulation is not a second way to establish this published posting law.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CumulativeFeeTerm {
+    pub id: u64,
+    pub rate: Q,
+    pub rounding: Rounding,
+    pub quantum: PosQ,
+    pub full_payout: Q,
+}
+
+/// One native execution and signed keeper fee posting in an order's execution prefix. Native
+/// cumulative quantities order the prefix; equal timestamps and history-page order do not.
+/// Cumulative commission is an independently stated keeper total, never the expected fee.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrderFeeOccurrence {
+    pub id: u64,
+    pub fill: FillTerm,
+    pub cumulative_quantity: Q,
+    pub cumulative_fee: Q,
     pub amount: Q,
 }
 
@@ -487,6 +512,134 @@ pub fn check_posting_term(
         Verdict::Refuted {
             kind: WitnessKind::PostingTermMismatch,
             loc: WitnessLoc::Index { index: 0 },
+            violation: residual.abs(),
+        }
+    }
+}
+
+fn eq_q(a: &Q, b: &Q) -> bool {
+    match a.compare(b) {
+        Cmp::Equal => true,
+        Cmp::Less | Cmp::Greater => false,
+    }
+}
+
+fn order_fee_occurrence_is_new(prefix: &[OrderFeeOccurrence], index: usize) -> bool {
+    let mut i = 0;
+    while i < index {
+        if prefix[i].id == prefix[index].id {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_order_fee_prefix(prefix: &[OrderFeeOccurrence]) -> Verdict<Vec<FillTerm>> {
+    let mut quantity = Q::zero();
+    let mut commission = Q::zero();
+    let mut fills = Vec::new();
+    let mut i = 0;
+    while i < prefix.len() {
+        if !order_fee_occurrence_is_new(prefix, i) {
+            return Verdict::Rejected {
+                reason: RejectReason::DuplicatePosting,
+            };
+        }
+        let occurrence = &prefix[i];
+        if !occurrence.fill.qty.is_positive() {
+            return Verdict::Rejected {
+                reason: RejectReason::NegativeQuantity,
+            };
+        }
+        quantity = quantity.add(&occurrence.fill.qty);
+        if !eq_q(&quantity, &occurrence.cumulative_quantity) {
+            return Verdict::Rejected {
+                reason: RejectReason::IncompleteHistory,
+            };
+        }
+        commission = commission.sub(&occurrence.amount);
+        let residual = occurrence.cumulative_fee.sub(&commission);
+        if !residual.is_zero() {
+            return Verdict::Refuted {
+                kind: WitnessKind::CashResidual,
+                loc: WitnessLoc::Index { index: i },
+                violation: residual.abs(),
+            };
+        }
+        fills.push(occurrence.fill.clone());
+        i += 1;
+    }
+    Verdict::Established { checked: fills }
+}
+
+/// Check the last fee posting in a complete native execution prefix against its published
+/// cumulative fee law. Every prefix quantity must equal the sum of its positive fills, and
+/// every native cumulative commission must equal the independently recorded signed charges.
+/// Missing earlier fills cannot be concealed by supplying only a later execution.
+///
+/// Fee evaluation delegates to the existing exact evaluator with its literal per-fill mode.
+/// Earlier fee-law applications are checked separately: an arithmetic match for this posting
+/// does not establish the other postings or the account's history coverage.
+pub fn check_cumulative_fee_posting(
+    posting: &TermPosting,
+    prefix: &[OrderFeeOccurrence],
+    term: &CumulativeFeeTerm,
+) -> Verdict<Q> {
+    if posting.term_id != term.id || prefix.is_empty() {
+        return Verdict::Rejected {
+            reason: RejectReason::PostingTermMissing,
+        };
+    }
+    let last = prefix.len() - 1;
+    if posting.occurrence_id != prefix[last].id || !eq_q(&posting.amount, &prefix[last].amount) {
+        return Verdict::Rejected {
+            reason: RejectReason::AccountConflict,
+        };
+    }
+    let fills = match check_order_fee_prefix(prefix) {
+        Verdict::Established { checked } => checked,
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            }
+        }
+    };
+    let fees = match eval_cumulative_cap_order_fees(
+        &term.rate,
+        term.rounding,
+        &term.quantum,
+        false,
+        &fills,
+        &term.full_payout,
+    ) {
+        Opt::Some { value } => value,
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::InvalidFeeSchedule,
+            }
+        }
+    };
+    if fees.len() != prefix.len() {
+        return Verdict::Rejected {
+            reason: RejectReason::DimensionMismatch,
+        };
+    }
+    let evaluated = fees[last].neg();
+    let residual = posting.amount.sub(&evaluated);
+    if residual.is_zero() {
+        Verdict::Established { checked: evaluated }
+    } else {
+        Verdict::Refuted {
+            kind: WitnessKind::PostingTermMismatch,
+            loc: WitnessLoc::Index { index: last },
             violation: residual.abs(),
         }
     }

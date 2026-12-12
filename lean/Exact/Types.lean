@@ -798,7 +798,7 @@ inductive certificate.CertLpWitness where
   certificate.CertLpWitness
 
 /-- [exact::conservation::Coordinate]
-    Source: 'exact/src/conservation.rs', lines 24:0-27:1
+    Source: 'exact/src/conservation.rs', lines 25:0-28:1
     Visibility: public -/
 @[discriminant isize]
 inductive conservation.Coordinate where
@@ -806,14 +806,14 @@ inductive conservation.Coordinate where
 | Position : conservation.Coordinate
 
 /-- [exact::conservation::CoverageRequirement]
-    Source: 'exact/src/conservation.rs', lines 32:0-35:1
+    Source: 'exact/src/conservation.rs', lines 33:0-36:1
     Visibility: public -/
 structure conservation.CoverageRequirement where
   stream : Std.U64
   through : Std.U64
 
 /-- [exact::conservation::HistoryCoverage]
-    Source: 'exact/src/conservation.rs', lines 41:0-45:1
+    Source: 'exact/src/conservation.rs', lines 42:0-46:1
     Visibility: public -/
 structure conservation.HistoryCoverage where
   stream : Std.U64
@@ -821,14 +821,14 @@ structure conservation.HistoryCoverage where
   through : Std.U64
 
 /-- [exact::conservation::Occurrence]
-    Source: 'exact/src/conservation.rs', lines 49:0-52:1
+    Source: 'exact/src/conservation.rs', lines 50:0-53:1
     Visibility: public -/
 structure conservation.Occurrence where
   id : Std.U64
   inputs : alloc.vec.Vec num.Q
 
 /-- [exact::conservation::PostingTerm]
-    Source: 'exact/src/conservation.rs', lines 57:0-61:1
+    Source: 'exact/src/conservation.rs', lines 58:0-62:1
     Visibility: public -/
 structure conservation.PostingTerm where
   id : Std.U64
@@ -836,28 +836,56 @@ structure conservation.PostingTerm where
   expression : amount.ScalarExpr Std.Usize
 
 /-- [exact::conservation::TermPosting]
-    Source: 'exact/src/conservation.rs', lines 65:0-69:1
+    Source: 'exact/src/conservation.rs', lines 66:0-70:1
     Visibility: public -/
 structure conservation.TermPosting where
   occurrence_id : Std.U64
   term_id : Std.U64
   amount : num.Q
 
+/-- [exact::conservation::CumulativeFeeTerm]
+    Source: 'exact/src/conservation.rs', lines 76:0-82:1
+    Visibility: public -/
+structure conservation.CumulativeFeeTerm where
+  id : Std.U64
+  rate : num.Q
+  rounding : amount.Rounding
+  quantum : num.PosQ
+  full_payout : num.Q
+
+/-- [exact::fees::FillTerm]
+    Source: 'exact/src/fees.rs', lines 14:0-18:1
+    Visibility: public -/
+structure fees.FillTerm where
+  qty : num.Q
+  yes_price : num.Q
+  outlay_price : num.Q
+
+/-- [exact::conservation::OrderFeeOccurrence]
+    Source: 'exact/src/conservation.rs', lines 88:0-94:1
+    Visibility: public -/
+structure conservation.OrderFeeOccurrence where
+  id : Std.U64
+  fill : fees.FillTerm
+  cumulative_quantity : num.Q
+  cumulative_fee : num.Q
+  amount : num.Q
+
 /-- [exact::conservation::PostingKey]
-    Source: 'exact/src/conservation.rs', lines 73:0-76:1
+    Source: 'exact/src/conservation.rs', lines 98:0-101:1
     Visibility: public -/
 structure conservation.PostingKey where
   occurrence_id : Std.U64
   term_id : Std.U64
 
 /-- [exact::conservation::PositionChange]
-    Source: 'exact/src/conservation.rs', lines 111:0-113:1
+    Source: 'exact/src/conservation.rs', lines 136:0-138:1
     Visibility: public -/
 structure conservation.PositionChange where
   quantity : num.Q
 
 /-- [exact::conservation::ClaimPosition]
-    Source: 'exact/src/conservation.rs', lines 122:0-125:1
+    Source: 'exact/src/conservation.rs', lines 147:0-150:1
     Visibility: public -/
 structure conservation.ClaimPosition where
   quantity : num.Q
@@ -871,8 +899,15 @@ inductive schema.Side where
 | Buy : schema.Side
 | Sell : schema.Side
 
+/-- [exact::fees::PriceLevelAccum]
+    Source: 'exact/src/fees.rs', lines 431:0-435:1 -/
+structure fees.PriceLevelAccum where
+  price : num.Q
+  cum_raw : num.Q
+  prev_rounded : num.Q
+
 /-- [exact::conservation::QuotedOccurrence]
-    Source: 'exact/src/conservation.rs', lines 564:0-568:1 -/
+    Source: 'exact/src/conservation.rs', lines 717:0-721:1 -/
 structure conservation.QuotedOccurrence where
   occurrence : conservation.Occurrence
   price_input : Std.Usize
@@ -922,21 +957,6 @@ structure decimal.Exponent where
   extent : decimal.Extent
   count : Std.Usize
   «end» : Std.Usize
-
-/-- [exact::fees::FillTerm]
-    Source: 'exact/src/fees.rs', lines 14:0-18:1
-    Visibility: public -/
-structure fees.FillTerm where
-  qty : num.Q
-  yes_price : num.Q
-  outlay_price : num.Q
-
-/-- [exact::fees::PriceLevelAccum]
-    Source: 'exact/src/fees.rs', lines 431:0-435:1 -/
-structure fees.PriceLevelAccum where
-  price : num.Q
-  cum_raw : num.Q
-  prev_rounded : num.Q
 
 /-- [exact::fees::CashCheck]
     Source: 'exact/src/fees.rs', lines 628:0-642:1

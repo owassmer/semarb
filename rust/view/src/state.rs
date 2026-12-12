@@ -32,7 +32,7 @@ use crate::event::{
     OrderIntent, PositionFact, ReconciliationWindow, RfqAction, RfqDetails, SettlementClaimInput,
     Stamp, StatedValue,
 };
-use crate::source::{OccurrenceSource, PostingInputs};
+use crate::source::{OccurrenceSource, OrderFeeInputs, PostingInputs};
 use crate::terms::{
     build_term_context, endpoint_rule_matches, instantiate_fee_schedule, is_term_active_at,
     scope_specificity, utc_from_wall_ns, CapitalEnvironmentSpec, CashHistorySpec, ContractSpecRule,
@@ -607,6 +607,7 @@ pub struct AccountLedger {
     pub evidence_cut: u64,
     pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
     pub settlement_claims: BTreeMap<String, SettlementClaimRecord>,
+    pub order_fee_inputs: BTreeMap<String, OrderFeeInputs>,
 }
 
 impl AccountLedger {
@@ -645,6 +646,7 @@ impl AccountLedger {
             evidence_cut: 0,
             published_posting_terms: BTreeMap::new(),
             settlement_claims: BTreeMap::new(),
+            order_fee_inputs: BTreeMap::new(),
         }
     }
 
@@ -681,8 +683,10 @@ impl AccountLedger {
             if let Some(explicit) = claim.stated_cash_amount.clone() {
                 match self.postings.get(&claim.posting_id) {
                     Some(existing) if existing.amount != explicit => {
-                        self.conflicts
-                            .push(format!("conflicting settlement posting {}", claim.posting_id));
+                        self.conflicts.push(format!(
+                            "conflicting settlement posting {}",
+                            claim.posting_id
+                        ));
                     }
                     Some(_) => {
                         claim.applied_cash = Some(explicit.clone());
@@ -718,9 +722,7 @@ impl AccountLedger {
             // No keeper-stated cash field on wire (e.g. PMUS PositionResolution): establish the
             // discharged claim strictly from recorded four-way fill intents (`yes_claim - no_claim
             // == before_quantity` with `after_quantity == 0`).
-            if claim.after_quantity.is_zero()
-                && yes_claim.sub(&no_claim) == claim.before_quantity
-            {
+            if claim.after_quantity.is_zero() && yes_claim.sub(&no_claim) == claim.before_quantity {
                 let cash = yes_claim
                     .mul(&claim.yes_payout)
                     .add(&no_claim.mul(&claim.no_payout));
@@ -1307,6 +1309,10 @@ pub struct View {
     account_positions: BTreeMap<(String, String), AccountPositions>,
     open_rfqs: BTreeMap<(String, String), RfqRecord>,
     source_lineages: BTreeMap<Key, SourceLineage>,
+    /// Public inline bodies are pinned to the records that actually contained those bytes.
+    /// Listing record chains also contain unrelated metadata and inherited terms, so they
+    /// cannot establish a particular body's observation time.
+    inline_source_receipts: BTreeMap<(Key, [u8; 32]), BTreeSet<u64>>,
     /// Private account-scoped documentary evidence (`Event::AccountSourceServed`), completely
     /// isolated from public governing `source_lineages`, `reading::Corpus`, and `rust/latent`.
     account_evidence_lineages: BTreeMap<Key, SourceLineage>,
@@ -1520,6 +1526,7 @@ impl View {
                 params,
                 legs,
             } => {
+                self.record_inline_source_receipts(cut, params);
                 let key = scoped_key(listing.id());
                 match self.listings.get_mut(&key) {
                     Some(existing) => {
@@ -1558,6 +1565,7 @@ impl View {
                 }
             }
             Event::AgreementTerms { agreement, params } => {
+                self.record_inline_source_receipts(cut, params);
                 let key = scoped_key(agreement.id());
                 let entry = self.agreements.entry(key).or_default();
                 let changed = params.iter().any(|p| {
@@ -2328,13 +2336,14 @@ impl View {
                                 let okey = (origin.clone(), account.clone(), order_id.clone());
                                 let order_is_terminal =
                                     ledger.orders.get(order_id).is_some_and(|o| o.terminal);
-                                let cid = self.order_id_to_client.get(&okey).cloned().or_else(|| {
-                                    ledger
-                                        .orders
-                                        .get(order_id)
-                                        .map(|o| o.client_order_id.clone())
-                                        .filter(|c| !c.is_empty())
-                                });
+                                let cid =
+                                    self.order_id_to_client.get(&okey).cloned().or_else(|| {
+                                        ledger
+                                            .orders
+                                            .get(order_id)
+                                            .map(|o| o.client_order_id.clone())
+                                            .filter(|c| !c.is_empty())
+                                    });
                                 if let Some(client_id) = cid {
                                     let rkey = (origin.clone(), account.clone(), client_id);
                                     if let Some(res) = self.open_reserves.get_mut(&rkey) {
@@ -3244,6 +3253,12 @@ impl View {
                 }
             }
             AccountFact::PostingInputs { posting } => {
+                if ledger.order_fee_inputs.contains_key(&posting.posting_id) {
+                    ledger.conflicts.push(format!(
+                        "conflicting fee application {}",
+                        posting.posting_id
+                    ));
+                }
                 match ledger.posting_inputs.get(&posting.posting_id) {
                     Some(existing) if existing != posting => ledger.conflicts.push(format!(
                         "conflicting recorded inputs {}",
@@ -3254,6 +3269,24 @@ impl View {
                         ledger
                             .posting_inputs
                             .insert(posting.posting_id.clone(), posting.clone());
+                    }
+                }
+            }
+            AccountFact::OrderFeeInputs(inputs) => {
+                if ledger.posting_inputs.contains_key(&inputs.posting_id) {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting fee application {}", inputs.posting_id));
+                }
+                match ledger.order_fee_inputs.get(&inputs.posting_id) {
+                    Some(existing) if existing != inputs.as_ref() => ledger.conflicts.push(
+                        format!("conflicting order fee inputs {}", inputs.posting_id),
+                    ),
+                    Some(_) => {}
+                    None => {
+                        ledger
+                            .order_fee_inputs
+                            .insert(inputs.posting_id.clone(), inputs.as_ref().clone());
                     }
                 }
             }
@@ -4001,7 +4034,7 @@ impl View {
             if declared.len() != closure.posting_ids.len() {
                 continue;
             }
-            let linked: BTreeSet<_> = ledger
+            let mut linked: BTreeSet<_> = ledger
                 .posting_terms
                 .iter()
                 .filter_map(|(id, evidence)| {
@@ -4012,6 +4045,13 @@ impl View {
                     }
                 })
                 .collect();
+            linked.extend(
+                ledger
+                    .order_fee_inputs
+                    .values()
+                    .filter(|inputs| inputs.order_id == rkey.2)
+                    .map(|inputs| inputs.posting_id.clone()),
+            );
             if declared != linked {
                 continue;
             }
@@ -4100,7 +4140,7 @@ impl View {
                     reason: RejectReason::IncompleteHistory,
                 };
             }
-            let applications: Vec<_> = ledger
+            let mut applications: Vec<_> = ledger
                 .posting_terms
                 .values()
                 .map(|evidence| PostingKey {
@@ -4108,6 +4148,15 @@ impl View {
                     term_id: evidence.term_id,
                 })
                 .collect();
+            for id in ledger.order_fee_inputs.keys() {
+                match self.order_fee_application(origin, account, &ledger.asset, id) {
+                    Ok(application) => applications.push(PostingKey {
+                        occurrence_id: application.posting.occurrence_id,
+                        term_id: application.posting.term_id,
+                    }),
+                    Err(reason) => return Verdict::Rejected { reason },
+                }
+            }
             match check_posting_uniqueness(&applications) {
                 Verdict::Established { .. } => {}
                 Verdict::Rejected { reason } => return Verdict::Rejected { reason },
@@ -4149,6 +4198,17 @@ impl View {
     }
 
     fn check_recorded_posting(&self, ledger: &AccountLedger, id: &str, amount: &Q) -> Verdict<Q> {
+        if ledger.order_fee_inputs.contains_key(id) {
+            return match self.order_fee_application(
+                &ledger.origin,
+                &ledger.account,
+                &ledger.asset,
+                id,
+            ) {
+                Ok(application) => application.check(),
+                Err(reason) => Verdict::Rejected { reason },
+            };
+        }
         let Some(evidence) = ledger.posting_terms.get(id) else {
             return Verdict::Rejected {
                 reason: RejectReason::PostingTermMissing,
@@ -4194,6 +4254,33 @@ impl View {
             occurrence,
             term,
         )
+    }
+
+    /// Inspect a particular actual cash posting independently of unrelated account coverage
+    /// gaps. This uses the same source and arithmetic checks as full account admission.
+    pub fn check_cash_posting(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+        posting_id: &str,
+    ) -> Verdict<Q> {
+        let Some(ledger) = self.account(origin, account, asset) else {
+            return Verdict::Rejected {
+                reason: RejectReason::PostingTermMissing,
+            };
+        };
+        if !ledger.conflicts.is_empty() {
+            return Verdict::Rejected {
+                reason: RejectReason::AccountConflict,
+            };
+        }
+        let Some(posting) = ledger.postings.get(posting_id) else {
+            return Verdict::Rejected {
+                reason: RejectReason::PostingTermMissing,
+            };
+        };
+        self.check_recorded_posting(ledger, posting_id, &posting.amount)
     }
 
     pub fn account(&self, origin: &str, account: &str, asset: &Asset) -> Option<&AccountLedger> {
@@ -4288,6 +4375,13 @@ impl View {
                     .values()
                     .map(|(_, source)| source.clone()),
             );
+            for id in ledger.order_fee_inputs.keys() {
+                if let Ok(application) =
+                    self.order_fee_application(origin, account, &ledger.asset, id)
+                {
+                    versions.extend(application.sources);
+                }
+            }
             cash.push(crate::source::CashEvidence {
                 asset: ledger.asset.clone(),
                 attestation_cut: ledger.attested_cut,
@@ -4341,6 +4435,30 @@ impl View {
         }
     }
 
+    fn record_inline_source_receipts(&mut self, cut: u64, params: &[Param]) {
+        for param in params {
+            if let ParamValue::Inline { source, text } = &param.value {
+                let digest = crate::source::sha256_digest(text.bytes());
+                let bytes: [u8; 32] = digest.bytes().try_into().expect("SHA-256 width");
+                self.inline_source_receipts
+                    .entry((scoped_key(source.id()), bytes))
+                    .or_default()
+                    .insert(cut);
+            }
+        }
+    }
+
+    pub fn has_inline_source_receipt(
+        &self,
+        source: &Source,
+        digest: &[u8; 32],
+        observed_cut: u64,
+    ) -> bool {
+        self.inline_source_receipts
+            .get(&(scoped_key(source.id()), *digest))
+            .is_some_and(|receipts| receipts.contains(&observed_cut))
+    }
+
     pub fn source_lineage(&self, source: &Source) -> Option<&SourceLineage> {
         self.source_lineages.get(&scoped_key(source.id()))
     }
@@ -4350,8 +4468,7 @@ impl View {
     }
 
     pub fn account_evidence_lineage(&self, source: &Source) -> Option<&SourceLineage> {
-        self.account_evidence_lineages
-            .get(&scoped_key(source.id()))
+        self.account_evidence_lineages.get(&scoped_key(source.id()))
     }
 
     pub fn account_evidence_lineages(&self) -> &BTreeMap<Key, SourceLineage> {
@@ -4617,7 +4734,11 @@ impl View {
         account: &str,
         scope: &Agreement,
     ) -> Option<&[Param]> {
-        let key = (origin.to_owned(), account.to_owned(), scoped_key(scope.id()));
+        let key = (
+            origin.to_owned(),
+            account.to_owned(),
+            scoped_key(scope.id()),
+        );
         self.account_terms.get(&key).map(|e| e.params.as_slice())
     }
 
@@ -7424,7 +7545,8 @@ mod tests {
     }
 
     #[test]
-    fn account_source_served_isolates_private_frames_from_governing_lineages_and_serves_conservation() {
+    fn account_source_served_isolates_private_frames_from_governing_lineages_and_serves_conservation(
+    ) {
         let mut view = View::new();
         let private_src = Source::of(Scoped::of(
             b"venue-frame",

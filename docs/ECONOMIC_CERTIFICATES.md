@@ -19,6 +19,7 @@ remain in [ACCEPTANCE.md](ACCEPTANCE.md).
 |---|---|---|
 | Account history and attestation | `conservation::{check_inception_coverage, check_attestation_binding, check_posting_uniqueness, check_conservation}` | `Realization.ConservationAdmission.{check_inception_coverage_spec, check_attestation_binding_spec, check_posting_uniqueness_spec, check_conservation_spec, check_conservation_zero_residual}` |
 | Causal posting amounts and continuation funding | `conservation::{check_posting_term, check_cash_path, check_continuation_transition, releasable_after_reconciliation}` | `Realization.Conservation.{check_posting_term_spec, check_cash_path_spec, check_continuation_transition_spec, releasable_after_reconciliation_spec}` |
+| Source-applied cumulative order fees | `conservation::check_cumulative_fee_posting` | `OrderFeeConservation.{check_cumulative_fee_posting_spec, check_cumulative_fee_posting_established}` |
 | Exact logarithm | `logarithm::log_interval` | `Realization.Logarithm.{log_interval_spec, log_interval_sound, log_interval_positive}` |
 | LP feasibility | `certificate::{check_lp_primal, check_lp_dual}` | `Realization.LinearKernel.{check_lp_primal_spec, check_lp_dual_spec}` |
 | Static nonlinear growth | `growth_certificate::check_growth` | `Realization.GrowthCertificate.check_growth_sound` |
@@ -153,6 +154,33 @@ head. A digest without its body does not establish retained governing evidence. 
 agreement proves byte identity; the compiler still establishes which published term
 applies to the occurrence.
 
+Historical cumulative order fees carry their complete native execution prefix.
+`check_cumulative_fee_posting` requires unique occurrences, positive fills, exact native
+cumulative quantities and commissions, and the target occurrence and term identity.
+It evaluates the published rule through the existing cumulative fee evaluator and
+compares the target signed charge with the last computed fee. Earlier actual charges
+are checked separately; matching the target does not establish whole-order agreement.
+The extracted-checker refinement also proves computed-fee nonnegativity, quantization
+and the cumulative cap, with an input-derived bound on the returned numeric limbs.
+
+`View::order_fee_application` reconstructs that application from native records and
+retained governing sources. `check_amount()` compares the arithmetic under the stated
+conditions; `check()` additionally requires their applicability, and account funding
+uses `check()`. A system-generated order flag does not by itself establish entry
+through an API when the published schedule distinguishes entry channels.
+
+Prospective order valuation uses that same published cumulative-cap fold. Empirical
+per-price accumulation metadata does not replace the rule. The retained two-fill
+control contains two five-contract fills at 0.61: the published formula charges 0.08
+per fill, while the native receipt charges 0.08 then 0.09. That one-cent difference
+remains an arithmetic refutation conditional on the historical order's entry channel.
+
+Settlement discharge likewise binds the actual payment application to the native
+claim rights, governing term and chronology. Signed cash, including a zero-cash
+closure, remains distinct from the quantity of the claim being discharged. Opposing
+claim rights cannot be collapsed to a scalar position before their cash entitlements
+are established.
+
 For a continuation with reserve before the transition \(R\), signed debit \(d\), and
 remaining reserve \(R'\), the kernel requires
 
@@ -214,6 +242,115 @@ tiers, integer lots, nonconvex execution choices, and unbounded payoff domains n
 representation and their corresponding support/fee certificates. Supplying an affine
 benchmark charge does not establish a venue's fee schedule. Static support coverage is a
 compiler obligation, not a Boolean flag accepted by the checker.
+
+### Issued joint laws at the economic cut
+
+The production entry point accepts an optional assessment and always returns the
+independent exact-only result in the same field:
+
+```rust
+pub fn decide_view(
+    view: &View,
+    corpus: &Corpus,
+    assessment: Option<&decide::ShadowAssessment>,
+    config: &DecideConfig,
+) -> DecisionSummary;
+
+// DecisionSummary
+pub economic: Option<EconomicDecision>;
+pub shadow: Option<Result<EconomicDecision, String>>;
+```
+
+`decide::ShadowAssessment::from_journal` reconstructs the issued law and its prior
+calibration sequence through `Journal::at_economic_cut_with_reading`. The assessment
+retains its checked desk privately. The caller uses `assessment.view()` at its recorded
+time; a different view or time produces a shadow error while the exact-only branch still
+runs. The issued manifest digest, tape identity, exclusive evidence cut, issue sequence,
+protocol and surviving hypothesis identities remain attached to the result.
+
+The independently checked native coordinates bind each claim, currency, payout range and
+public source version. Public inline clauses are pinned to the actual declaring record,
+not to the listing's aggregate record list. Private balances, positions, fee tiers and
+loss authorizations do not construct this predictive domain. Finite forecast rows are
+integration coordinates for the conditional law; they do not declare the complete hard
+support. Interior payouts retain their exact amounts.
+
+For calibration, `exact::certificate::check_grow_step` checks a nonnegative predictable
+factor against every vertex of the declared conditional law. An issue stakes a fraction
+\(1-f\) of the *available* evidence, not of prior unsettled stakes. Only a completed
+grade before the exclusive cut releases the return. Both shadow receipts identify each
+survivor's available `wealth`, outstanding principal `pending_stake` and count of
+completed positive stakes `settled_stakes`. None is spendable trading capital.
+
+Under the conditional null, available evidence plus the conditional value of outstanding
+returns is a nonnegative supermartingale: at commitment the expected return is at most
+the stake, and settlement transfers that return into available evidence. Available
+evidence alone is a lower bound, so its crossing of \(1/\alpha\) is also subject to
+Ville's anytime bound. The journal verifies prospective issuance, the complete recorded
+prefix, observation order and the exact multipliers.
+The population premise remains that the declared family contains the data-generating
+conditional law; replay and arithmetic do not supply that premise.
+
+The economic lowerer consumes the union of surviving **joint** laws. For one static
+expectation, minimizing over that union is equivalent to minimizing over its convex hull.
+Each surviving lifted domain receives a separate nonnegative mixture weight, and its
+entire joint projection is retained. There is no reconstruction from marginal
+probabilities. This convexification is confined to the static expectation and is not
+used as a persistent transition model.
+
+The original native funding, fee, depth, reserve and payout-support constraints remain
+in the sparse portfolio problem. Its original worst-wealth row has probability zero
+under every conditional law but still must have strictly positive wealth. For the
+current bounded affine claim representation, the endpoint inequalities cover the entire
+native payout interval. Covered factor payoffs on each additional probability row are
+recomputed through `exact::conservation::{claim_value, funded_binary_claim}`; uncovered
+factors retain their original support bound.
+
+`proposer::sparse_portfolio::propose_joint_portfolio` searches with exact tangent cuts and
+returns an independently checked bracket. A master-dual mixture retains both its joint
+law and its law-weighted tangent slopes. The positive reference
+\(\bar p_i / \sum_j \alpha_j p_{ji}/r_{ji}\) preserves that mixed gradient; finite
+logarithm intervals and the resulting full-domain upper bound are checked again.
+Rational search-point projection changes the
+points evaluated, never the constraints or the certificate domain. Native lot rounding,
+side netting, fee evaluation and book sweeping then produce the executable candidate.
+`recertify_joint_portfolio` checks that candidate again through
+`exact::sparse::check_sparse_growth`, retaining the adverse-law mixture used for the
+upper bound. Pool funding and shared depth are checked separately through the same
+native mechanisms used by the exact-only branch. The reported post-grid gap includes
+the loss from those execution transformations.
+
+Each native currency receives the same joint law, marginalized by its actual cash
+payoffs. Shared capacity used by an earlier currency remains reserved in later
+subproblems. Their brackets remain conditional native-currency brackets; summing them
+does not establish whole-bankroll growth in a common numeraire.
+
+The read-only CLI evaluates an actual issued record at its original economic cut:
+
+```sh
+desk decide TAPE --shadow-issue SEQ --shadow-output assessed.json
+```
+
+The paired artifact contains the unchanged canonical exact result and the separately
+identified shadow result or error. `--persist-economic` retains the existing exact-only
+record schema. A paired artifact is not an exact decision record. The shadow commits
+the shared compiled source identity and retains its own complete numerical problem,
+avoiding a second copy of the account and source graph.
+
+The assessment supplies a settlement law. Continuing-policy valuation additionally
+needs source-bound action-conditional execution, funding and release paths, elapsed
+times, information states and their persistent joint laws. These remain the inputs to
+`PolicyModel`; a terminal payout distribution cannot supply them by implication.
+
+The producer-to-consumer correspondence is
+\((\text{information state},\text{complete native act},\text{structural outcome})\)
+to its settlement row, cash paths, elapsed time and successor state. A persistent
+calibration hypothesis permits its conditional convex weights to change between
+issuances; it does not identify one fixed transition kernel for every future action.
+The policy must select between complete baskets according to its common action
+probabilities. Executing the union of all positive-probability action names has a
+different cash path. The production compiler currently emits no such transition
+model, and the source-binding admission requirement remains in force.
 
 ## Time-normalized policies
 
@@ -280,10 +417,11 @@ recovery-time, and governing-support evidence is the next integration boundary.
 
 ## Verification and acceptance status
 
-The machine-readable verification receipt and independent review are kept in
+The earlier certificate-study receipt and independent review are kept in
 `reports/economic_certificate_verification.json` and `reports/economic_certificate_review.md`.
 They distinguish mathematical controls, retained exchange replays, complete gate results,
-and unavailable private evidence. They are the source for current test counts and timings.
+and unavailable private evidence at their recorded revisions. The timings below describe
+that study, not the later joint-law search or the complete production decision path.
 
 The exact static control has a returned gap below \(3\times10^{-12}\). The measured release
 run checked each scope 1,000 times:

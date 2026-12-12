@@ -41,6 +41,8 @@ use view::{scoped_key, Listing, OrderFeeFoldSpec, ResolvedVenueTerms, View};
 mod identity;
 #[path = "economic_positions.rs"]
 mod positions;
+#[path = "economic_shadow.rs"]
+pub mod shadow;
 
 type NameKey = (Vec<u8>, Vec<u8>);
 
@@ -263,6 +265,12 @@ fn conservation_obligation_json(
             posting_kind,
         } => {
             json!({"kind":"applicable_posting_term","posting_id":posting_id,"posting_kind":posting_kind})
+        }
+        Required::OrderFeePrefix {
+            posting_id,
+            order_id,
+        } => {
+            json!({"kind":"order_fee_prefix","posting_id":posting_id,"order_id":order_id})
         }
         Required::RetainedDocument { source } => {
             json!({"kind":"retained_document","source":name(source.source.id()),"digest":source.digest.bytes()})
@@ -1715,6 +1723,70 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
     })
 }
 
+/// Apply the published order fee fold to a native execution sequence. Empirical
+/// accumulation metadata remains available for diagnostics; it does not rewrite that law.
+fn evaluate_order_fees(terms: &ResolvedVenueTerms, fills: &[FillTerm]) -> Result<Vec<Q>, String> {
+    let fees = if matches!(terms.taker_fee, FeeSchedule::Zero) {
+        vec![Q::zero(); fills.len()]
+    } else {
+        match &terms.order_fold {
+            OrderFeeFoldSpec::CumulativeCap {
+                rounding,
+                quantum,
+                empirical_buy_per_price_level: _,
+            } => opt(
+                eval_cumulative_cap_order_fees(
+                    &terms.taker_rate,
+                    *rounding,
+                    quantum,
+                    false,
+                    fills,
+                    &terms.full_payout,
+                ),
+                "source order fee fold failed",
+            )?,
+            OrderFeeFoldSpec::FeeAccumulator => {
+                let (rounding, quantum) = terms
+                    .taker_trade_rounding
+                    .as_ref()
+                    .ok_or("trade rounding source missing")?;
+                opt(
+                    eval_accumulator_order_fees(
+                        &terms.taker_rate,
+                        *rounding,
+                        quantum,
+                        &terms.balance_grid,
+                        fills,
+                        &terms.full_payout,
+                    ),
+                    "source order accumulator failed",
+                )?
+            }
+            OrderFeeFoldSpec::PerFill => {
+                if let FeeSchedule::FlatTicket { fee } = &terms.taker_fee {
+                    vec![fee.clone()]
+                } else {
+                    fills
+                        .iter()
+                        .map(|f| {
+                            opt(
+                                fill_fee(
+                                    &terms.taker_fee,
+                                    &f.qty,
+                                    &f.yes_price,
+                                    &terms.full_payout,
+                                ),
+                                "source fill fee failed",
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            }
+        }
+    };
+    Ok(fees)
+}
+
 fn evaluate_order(order: &NativeOrder, quantity: &Q) -> Result<Option<SelectedOrder>, String> {
     if quantity.is_zero() {
         return Ok(None);
@@ -1753,65 +1825,7 @@ fn evaluate_order(order: &NativeOrder, quantity: &Q) -> Result<Option<SelectedOr
         Side::Buy => exact::amount::Rounding::Up.apply(&order.terms.price_tick, &limit),
         Side::Sell => exact::amount::Rounding::Down.apply(&order.terms.price_tick, &limit),
     };
-    let fees = if matches!(order.terms.taker_fee, FeeSchedule::Zero) {
-        vec![Q::zero(); fills.len()]
-    } else {
-        match &order.terms.order_fold {
-            OrderFeeFoldSpec::CumulativeCap {
-                rounding,
-                quantum,
-                empirical_buy_per_price_level,
-            } => opt(
-                eval_cumulative_cap_order_fees(
-                    &order.terms.taker_rate,
-                    *rounding,
-                    quantum,
-                    matches!(order.side, Side::Buy) && *empirical_buy_per_price_level,
-                    &fills,
-                    &order.terms.full_payout,
-                ),
-                "source order fee fold failed",
-            )?,
-            OrderFeeFoldSpec::FeeAccumulator => {
-                let (rounding, quantum) = order
-                    .terms
-                    .taker_trade_rounding
-                    .as_ref()
-                    .ok_or("trade rounding source missing")?;
-                opt(
-                    eval_accumulator_order_fees(
-                        &order.terms.taker_rate,
-                        *rounding,
-                        quantum,
-                        &order.terms.balance_grid,
-                        &fills,
-                        &order.terms.full_payout,
-                    ),
-                    "source order accumulator failed",
-                )?
-            }
-            OrderFeeFoldSpec::PerFill => {
-                if let FeeSchedule::FlatTicket { fee } = &order.terms.taker_fee {
-                    vec![fee.clone()]
-                } else {
-                    fills
-                        .iter()
-                        .map(|f| {
-                            opt(
-                                fill_fee(
-                                    &order.terms.taker_fee,
-                                    &f.qty,
-                                    &f.yes_price,
-                                    &order.terms.full_payout,
-                                ),
-                                "source fill fee failed",
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-            }
-        }
-    };
+    let fees = evaluate_order_fees(&order.terms, &fills)?;
     let gross_fee = sum(fees);
     let rebate = if let Some(rebate) = &order.terms.taker_rebate {
         opt(
@@ -1979,15 +1993,25 @@ fn verify_used_liquidity(
 }
 
 pub fn decide_input(input: &EconomicInput) -> EconomicDecision {
+    decide_input_conditioned(input, None)
+}
+
+fn decide_input_conditioned(
+    input: &EconomicInput,
+    law: Option<&shadow::JointValuation<'_>>,
+) -> EconomicDecision {
     let assets: BTreeMap<_, _> = input
         .pools
         .iter()
         .map(|p| (scoped_key(p.asset.id()), p.asset.clone()))
         .collect();
     if assets.len() <= 1 {
-        return decide_currency_input(input);
+        return decide_currency_input(input, law, law.is_none());
     }
-    let mut decision = initial_decision(input);
+    let mut decision = initial_decision(input, law.is_none());
+    if law.is_some() {
+        shadow::identify(&mut decision);
+    }
     decision.admission_reasons.push("whole-bankroll growth requires source-bound conversion and capital-release paths across native currencies".to_owned());
     obligation(
         &mut decision.obligations,
@@ -2065,7 +2089,7 @@ pub fn decide_input(input: &EconomicInput) -> EconomicDecision {
             authorized_loss_asset: input.authorized_loss_asset.clone(),
             reservation_coverage_complete: input.reservation_coverage_complete,
         };
-        let result = decide_currency_input(&native);
+        let result = decide_currency_input(&native, law, true);
         for order in &result.selected {
             proposed.extend(order.route_uses.iter().cloned());
         }
@@ -2102,6 +2126,9 @@ pub fn decide_input(input: &EconomicInput) -> EconomicDecision {
                 "native_domain":complete.get("native_domain"),
                 "input_identity_ref":format!("/input_identity/native_currency_problems/{index}")
             });
+            if let Some(scope) = complete.get("credal_scope") {
+                result.input_identity["credal_scope"] = scope.clone();
+            }
             if let Some(problem) = complete.get("growth_problem") {
                 result.input_identity["growth_problem"] = json!({
                     "matrix_rows":problem["matrix_rows"],
@@ -2135,7 +2162,13 @@ pub fn decide_input(input: &EconomicInput) -> EconomicDecision {
 pub fn decide_input_owned(mut input: EconomicInput) -> EconomicDecision {
     let profile = EconomicProfile::new();
     profile.mark("decision_owned_begin");
-    let source = std::mem::replace(&mut input.identity, json!({}));
+    // The large source graph is moved, but unresolved signed holding bases still affect
+    // the meaning of the numerical bracket while it is being constructed.
+    let holding_identity = match input.identity.get("unresolved_holding_bases") {
+        Some(bases) => json!({"unresolved_holding_bases":bases}),
+        None => json!({}),
+    };
+    let source = std::mem::replace(&mut input.identity, holding_identity);
     let mut obligations = std::mem::take(&mut input.obligations);
     let mut decision = decide_input(&input);
     obligations.append(&mut decision.obligations);
@@ -2168,7 +2201,7 @@ pub fn decide_input_owned(mut input: EconomicInput) -> EconomicDecision {
     decision
 }
 
-fn initial_decision(input: &EconomicInput) -> EconomicDecision {
+fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> EconomicDecision {
     let holding_basis_conditional = input.identity["unresolved_holding_bases"]
         .as_array()
         .is_some_and(|records| !records.is_empty())
@@ -2181,7 +2214,11 @@ fn initial_decision(input: &EconomicInput) -> EconomicDecision {
         });
     let mut decision = EconomicDecision {
         cut: input.cut,
-        input_identity: input.identity.clone(),
+        input_identity: if retain_source_identity {
+            input.identity.clone()
+        } else {
+            json!({})
+        },
         selected: Vec::new(),
         selected_declarations: Vec::new(),
         portfolio: None,
@@ -2233,13 +2270,61 @@ fn initial_decision(input: &EconomicInput) -> EconomicDecision {
     decision
 }
 
-fn decide_currency_input(input: &EconomicInput) -> EconomicDecision {
+fn decide_currency_input(
+    input: &EconomicInput,
+    law: Option<&shadow::JointValuation<'_>>,
+    retain_source_identity: bool,
+) -> EconomicDecision {
     let profile = EconomicProfile::new();
     profile.mark("currency_decision_begin");
-    let mut decision = initial_decision(input);
+    let mut decision = initial_decision(input, retain_source_identity);
+    if law.is_some() {
+        shadow::identify(&mut decision);
+    }
     let result = (|| -> Result<(), String> {
         verify_used_liquidity(input, &[])?;
-        let problem = compile_problem(input)?;
+        let mut problem = compile_problem(input)?;
+        let proposal = solve_static_portfolio(&problem.growth, problem.native_columns)
+            .map_err(|e| e.to_string())?;
+        let joint = if let Some(law) = law {
+            shadow::condition_problem(input, &mut problem, law)?;
+            // Accuracy is stated in native settlement units and retained in the checked
+            // bracket; it does not remove a world, order, route or portfolio coordinate.
+            let cash_quantum = match input
+                .orders
+                .iter()
+                .map(|o| o.terms.balance_grid.to_q())
+                .reduce(|a, b| a.min(&b))
+            {
+                Some(value) => value,
+                None => Q::one(),
+            };
+            let accuracy = cash_quantum.over(exact::num::Sign::Pos, &problem.growth.bankroll);
+            Some(
+                proposer::sparse_portfolio::propose_joint_portfolio(
+                    &problem.growth,
+                    problem.native_columns,
+                    &proposal.primal,
+                    1,
+                    &accuracy,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        if let Some(joint) = &joint {
+            decision.input_identity["joint_search"] = json!({
+                "iterations":joint.iterations,"pivots":joint.pivots,
+                "log_terms":joint.certificate.witness.log_terms,
+                "status":match joint.status {
+                    proposer::sparse_portfolio::JointSearchStatus::GapSatisfied => "checked_gap_satisfied",
+                    proposer::sparse_portfolio::JointSearchStatus::RepeatedUpperCut => "repeated_upper_cut_with_checked_bracket",
+                },
+                "relaxation_lower":qs(&joint.certificate.checked.lower),
+                "relaxation_upper":qs(&joint.certificate.checked.upper)
+            });
+        }
         profile.mark(&format!(
             "sparse_problem_rows_{}_columns_{}_nnz_{}",
             problem.growth.portfolio_a.rows,
@@ -2263,15 +2348,17 @@ fn decide_currency_input(input: &EconomicInput) -> EconomicDecision {
             "continuation":identity::vector(&problem.growth.continuation),
             "credal":{"a":identity::rows(&problem.growth.credal.a),"b":identity::vector(&problem.growth.credal.b),"projection":identity::rows(&problem.growth.credal.projection)},
             "rows":problem.row_labels});
-        let proposal = solve_static_portfolio(&problem.growth, problem.native_columns)
-            .map_err(|e| e.to_string())?;
         profile.mark(&format!(
             "sparse_simplex_checked_pivots_{}",
             proposal.pivots
         ));
+        let proposed = match &joint {
+            Some(joint) => &joint.primal,
+            None => &proposal.primal,
+        };
         let mut quantities = Vec::new();
         for (order, columns) in input.orders.iter().zip(&problem.order_columns) {
-            let total = sum(columns.levels.iter().map(|&c| proposal.primal[c].clone()));
+            let total = sum(columns.levels.iter().map(|&c| proposed[c].clone()));
             quantities.push(if input.reservation_coverage_complete {
                 on_grid(&total, &order.terms.least_fill)
             } else {
@@ -2312,7 +2399,7 @@ fn decide_currency_input(input: &EconomicInput) -> EconomicDecision {
         let mut declared: Vec<bool> = problem
             .declaration_columns
             .iter()
-            .map(|&c| input.reservation_coverage_complete && !q_lt(&proposal.primal[c], &Q::one()))
+            .map(|&c| input.reservation_coverage_complete && !q_lt(&proposed[c], &Q::one()))
             .collect();
         // Exact fee rounding and canonical sweeps can tighten the relaxation. Remove a native
         // grid unit from an offending row until the candidate is feasible; there is no scope,
@@ -2364,8 +2451,17 @@ fn decide_currency_input(input: &EconomicInput) -> EconomicDecision {
             ))?;
             break (candidate, selected);
         };
-        let certificate = certify_static_portfolio(&problem.growth, &candidate, &proposal, 12)
-            .map_err(|e| e.to_string())?;
+        let certificate = match &joint {
+            Some(joint) => proposer::sparse_portfolio::recertify_joint_portfolio(
+                &problem.growth,
+                &candidate,
+                &joint.certificate,
+                problem.native_columns,
+                joint.certificate.witness.log_terms,
+            ),
+            None => certify_static_portfolio(&problem.growth, &candidate, &proposal, 12),
+        }
+        .map_err(|e| e.to_string())?;
         let mut proposed: Vec<RouteUse> =
             selected.iter().flat_map(|o| o.route_uses.clone()).collect();
         let mut entries: Vec<CertPoolEntry> = selected
@@ -2587,6 +2683,10 @@ impl EconomicDecision {
     }
 
     fn outcome_fields(&self) -> Value {
+        let credal_scope = match self.input_identity.get("credal_scope") {
+            Some(scope) => scope.clone(),
+            None => json!("full probability simplex on the declared native support; no calibrated restrictions or time-normalized rate is inferred"),
+        };
         json!({"schema":1,"cut":self.cut,
             "input_identity_ref":self.input_identity.get("input_identity_ref"),
             "native_currency":self.input_identity.get("native_currency"),
@@ -2594,7 +2694,7 @@ impl EconomicDecision {
             "problem_dimensions":self.input_identity.get("growth_problem").map(|p|json!({"rows":p["matrix_rows"],"columns":p["matrix_columns"],"nonzeros":p["nonzeros"]})),
             "native_currency_results":null,
             "objective":"static completed-portfolio log wealth on full declared payout support; native continuous relaxation upper",
-            "credal_scope":"full probability simplex on the declared native support; no calibrated restrictions or time-normalized rate is inferred",
+            "credal_scope":credal_scope,
             "execution_condition":"complete quoted fills; any-fill solvency checked separately; unconditional growth requires bound policy model",
             "admitted":self.admitted,"admission_reasons":self.admission_reasons,"failure":self.failure,
             "partial_fill_floor":self.partial_fill_floor.as_ref().map(qs),
@@ -2847,6 +2947,18 @@ mod tests {
             .any(|need| need.required
                 == "source-bound signed-position payoff and collateral cash basis"));
 
+        let borrowed = decide_input(&input);
+        let owned = decide_input_owned(input.clone());
+        assert_eq!(
+            owned.input_identity["native_domain"]["holding_basis_conditional"],
+            true
+        );
+        assert_eq!(
+            crate::persistence::canonical_payload(&borrowed).expect("borrowed decision"),
+            crate::persistence::canonical_payload(&owned).expect("owned decision"),
+            "moving the source graph cannot erase its holding-basis qualification"
+        );
+
         let mut netted = constant_capacity_input(Q::zero());
         netted.factors.push(PayoffFactor {
             id: "same-claim".to_owned(),
@@ -2860,7 +2972,8 @@ mod tests {
             authority: vec![json!({"unresolved_holding_basis":bases})],
         });
         assert_eq!(
-            initial_decision(&netted).input_identity["native_domain"]["holding_basis_conditional"],
+            initial_decision(&netted, true).input_identity["native_domain"]
+                ["holding_basis_conditional"],
             true
         );
     }

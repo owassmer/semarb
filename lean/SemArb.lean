@@ -23,6 +23,7 @@ import SemArb.Realization.Latent
 import SemArb.Realization.Numbers
 import SemArb.Realization.Funding
 import SemArb.Realization.ConservationAdmission
+import SemArb.OrderFeeConservation
 import SemArb.Realization.GrowthAdmission
 import SemArb.Realization.PolicyCertificate
 import SemArb.Realization.LiquidityAdmission

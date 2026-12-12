@@ -74,6 +74,23 @@ pub fn retain_native_sources(
                 origin,
                 account,
                 asset,
+                fact: AccountFact::OrderFeeInputs(inputs),
+            } => {
+                evidence.push(Event::AccountEvidence {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource {
+                        occurrence_id: inputs.occurrence_id,
+                        source: source.clone(),
+                        record_id: inputs.record_id.clone(),
+                    },
+                });
+            }
+            Event::AccountEvidence {
+                origin,
+                account,
+                asset,
                 fact: AccountFact::SettlementClaim(claim),
             } => {
                 evidence.push(Event::AccountEvidence {
