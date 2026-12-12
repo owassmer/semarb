@@ -654,7 +654,7 @@ fn decimal_ceil_formatting_and_tape_backed_self_cross_refusal_work() {
             payload: br#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXCROSS-1","yes_dollars_fp":[["0.60","10"]],"no_dollars_fp":[["0.60","10"]]}}"#.to_vec(),
         })
         .expect("snap");
-    writer.close("done").expect("close");
+    writer.flush().expect("flush live session tape");
 
     let mut desk = Desk::open_view_only(&dir).expect("open desk");
     desk.catch_up().expect("catch_up");
@@ -674,5 +674,14 @@ fn decimal_ceil_formatting_and_tape_backed_self_cross_refusal_work() {
         .economic
         .as_ref()
         .is_some_and(|d| !d.admitted && d.selected.is_empty()));
+
+    // Sealing the capture session (`Record::Stopped`) MUST retire live session books cleanly.
+    writer.close("done").expect("close");
+    desk.catch_up().expect("catch_up stopped");
+    assert_eq!(desk.stopped_reason(), Some("done"));
+    assert!(
+        desk.view().books().is_empty(),
+        "Record::Stopped must retire live session books"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

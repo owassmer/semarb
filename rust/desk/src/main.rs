@@ -33,7 +33,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -121,6 +121,7 @@ fn run() -> Result<(), String> {
     let mut max_scopes: Option<usize> = None;
     let mut max_records: Option<u64> = None;
     let mut max_rolling: Option<u64> = None;
+    let mut min_wall_ns: Option<u64> = None;
     let mut segments_arg: Option<usize> = None;
     let mut level_arg: i32 = tape::segment::ZSTD_LEVEL_COMPACT;
     let mut economic_output: Option<String> = None;
@@ -195,6 +196,15 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("invalid --max-rolling {raw:?}: {err}"))?;
                 max_rolling = Some(parsed);
             }
+            "--min-wall-ns" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--min-wall-ns requires an integer argument".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|err| format!("invalid --min-wall-ns {raw:?}: {err}"))?;
+                min_wall_ns = Some(parsed);
+            }
             "--segments" => {
                 let raw = args
                     .next()
@@ -226,7 +236,8 @@ fn run() -> Result<(), String> {
 
     if cmd == "export-public" {
         let dst = out_dir.ok_or_else(|| "export-public requires --out PATH".to_owned())?;
-        let sum = desk::export_public_tape(tape_dir, &dst, segments_arg, max_records)?;
+        let sum =
+            desk::export_public_tape(tape_dir, &dst, segments_arg, max_records, min_wall_ns)?;
         println!(
             "source_tape_id={} exported_records={} skipped_records={} first_orig_seq={} last_orig_seq={} out={}",
             sum.source_tape_id,

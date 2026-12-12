@@ -266,8 +266,11 @@ impl Desk {
                 self.counts.economic_decisions += 1;
                 None
             }
-            Record::Began { .. }
-            | Record::OrderIntent { .. }
+            Record::Began { .. } => {
+                self.stopped_reason = None;
+                None
+            }
+            Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
             | Record::Word { .. } => None,
@@ -361,11 +364,12 @@ impl Desk {
     /// explicitly NOT a full-market or full-conservation decision, as it omits public catalogs,
     /// books, raw `AccountSourceServed` bodies, and public determinations).
     ///
-    /// Keeps 100% of non-frame records, all `Direction::Out` frames, all authenticated frames
-    /// (`!account.is_empty()`), all `ibkr` / `flex/statement` / `tws/v228` frames (even when
-    /// `account` is blank), all `terms` (`venue/terms`, `venue/document`), and all `capture`
-    /// runtime frames, skipping only explicitly enumerated unauthenticated public market/catalog
-    /// frames before JSON decode and retaining strictly keeper/account/custody/term events.
+    /// Keeps 100% of non-frame records, all `Direction::Out` frames, all private/account/custody
+    /// frames (regardless of socket `account` tag), all `ibkr` (`flex/statement`, `tws/v228`),
+    /// all `venue/terms` / `governing-document`, and all `capture` runtime frames, skipping ONLY
+    /// positively content-verified public market-data/catalog frames (even when carried on an
+    /// authenticated WS socket whose envelope `account` holds the socket key ID) before JSON
+    /// decode and retaining strictly keeper/account/custody/term events.
     /// Returns `(total_records, skipped_public_frames)`.
     pub fn catch_up_keeper_only(&mut self) -> Result<(u64, u64), DeskError> {
         let mut total = 0u64;
@@ -376,11 +380,10 @@ impl Desk {
                 Record::Frame {
                     origin,
                     channel,
-                    account,
                     direction: Direction::In,
                     payload,
                     ..
-                } if account.is_empty() => is_skippable_public_catalog_frame(origin, channel, payload),
+                } => is_skippable_public_catalog_frame(origin, channel, payload),
                 Record::Frame { .. }
                 | Record::Began { .. }
                 | Record::Stopped { .. }
@@ -475,10 +478,12 @@ pub struct PublicExportSummary {
     pub last_orig_seq: Option<u64>,
 }
 
-/// Explicit positive allowlist of unauthenticated public market-data/catalog frames that carry
-/// zero keeper/account/term/custody evidence (used to skip JSON decode in `--keeper-only`).
-/// Never skips `ibkr` (`flex/statement`, `tws/v228`), `terms` (`venue/terms`, `venue/document`),
-/// `capture`, or any authenticated or unrecognized channel.
+/// Explicit positive allowlist of public broadcast market-data/catalog frames that carry zero
+/// keeper/account/term/custody/quote-to-user evidence (used both to skip public catalog decode in
+/// `--keeper-only` and as the content gate for `export-public` before scrubbing socket `account`).
+/// Never admits `ibkr` (`flex/statement`, `tws/v228`), `venue/terms`, `governing-document`,
+/// `capture`, `ws/private`, `ws/user`, private REST endpoints, or any private/quote-to-user
+/// Kalshi SBE/JSON message.
 fn is_skippable_public_catalog_frame(origin: &str, channel: &str, payload: &[u8]) -> bool {
     if channel == "venue/terms" || origin == "governing-document" {
         return false;
@@ -494,6 +499,9 @@ fn is_skippable_public_catalog_frame(origin: &str, channel: &str, payload: &[u8]
     }
     if origin == "kalshi-margin" && channel == "ws/margin" {
         return is_public_kalshi_margin_ws_payload(payload);
+    }
+    if origin == "coinbase" && matches!(channel, "ws/l2" | "ws/ticker" | "ws/market_trades") {
+        return !has_bytes(payload, b"\"channel\":\"user\"");
     }
     matches!(
         (origin, channel),
@@ -519,11 +527,12 @@ fn is_skippable_public_catalog_frame(origin: &str, channel: &str, payload: &[u8]
                 | "rest/margin_trades"
         ) | (
             "polymarket-us",
-            "ws/markets" | "rest/events_open" | "rest/events_closed" | "rest/markets" | "rest/incentives"
-        ) | (
-            "coinbase",
-            "ws/l2" | "ws/ticker" | "ws/market_trades" | "rest/products"
-        )
+            "ws/markets"
+                | "rest/events_open"
+                | "rest/events_closed"
+                | "rest/markets"
+                | "rest/incentives"
+        ) | ("coinbase", "rest/products")
     ) || (origin == "kalshi"
         && channel.split_once('/').is_some_and(|(a, rest)| {
             a == "rest" && rest.split_once('/').is_some_and(|(b, _)| b == "weather")
@@ -537,8 +546,9 @@ fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Positive content check for Kalshi `ws/v2` frames (both SBE v1 binary and JSON): admits ONLY
-/// public market-data, RFQ-creation/deletion/quote-broadcast, lifecycle, and benchmark payloads;
-/// refuses every private fill, order, position, execution, or unrecognized frame.
+/// public broadcast market-data, RFQ-creation/deletion, lifecycle, and benchmark payloads;
+/// strictly refuses every private fill, order, position, owner-orderbook, quote-to-user,
+/// execution, or unrecognized frame.
 fn is_public_kalshi_ws_payload(payload: &[u8]) -> bool {
     if payload.is_empty() {
         return false;
@@ -549,20 +559,33 @@ fn is_public_kalshi_ws_payload(payload: &[u8]) -> bool {
             return false;
         }
         let template_id = u16::from_le_bytes([payload[2], payload[3]]);
-        // Public SBE templates only (strictly excluding 3 OwnerOrderbookDelta, 6 Fill,
-        // 7 MarketPosition, 19 QuoteAccepted, 20 QuoteExecuted, 25/26/27 UserOrder/BatchExecuted).
+        let schema_id = u16::from_le_bytes([payload[4], payload[5]]);
+        let version = u16::from_le_bytes([payload[6], payload[7]]);
+        if schema_id != 1 || version != 1 {
+            return false;
+        }
+        // Strictly public broadcast Kalshi Predictions SBE v1 templates ONLY (matching
+        // `rust/codec/src/kalshi_sbe.rs`). Refuses 3 OwnerOrderbookDelta, 6 Fill, 7 UserOrder,
+        // 8 MarketPosition, 9 OrderGroupUpdates, 18 QuoteCreated (subaccount/quote-to-user),
+        // 19 QuoteAccepted, 20 QuoteExecuted, 23 BatchQuoteCreated (subaccount),
+        // 24 RfqBatchBestQuotes (subaccount), 25 BatchQuoteAccepted, 26 RfqBatchExecuted,
+        // 27 BatchQuoteExecuted, and all unrecognized templates.
         return matches!(
             template_id,
-            1 | 2 | 4 | 5 | 8 | 9 | 10 | 11 | 16 | 17 | 18 | 21 | 22 | 23 | 24
+            1 | 2 | 4 | 5 | 16 | 17 | 21 | 22 | 32 | 33 | 34
         );
     }
-    // JSON `ws/v2`: strictly require a known public message type and zero private markers.
+    // JSON `ws/v2`: strictly require a known public broadcast message type and zero private or
+    // quote-to-user markers.
     for priv_marker in [
         b"\"type\":\"fill\"".as_slice(),
         b"\"type\":\"market_position\"".as_slice(),
         b"\"type\":\"user_order\"".as_slice(),
+        b"\"type\":\"quote_created\"".as_slice(),
         b"\"type\":\"quote_accepted\"".as_slice(),
         b"\"type\":\"quote_executed\"".as_slice(),
+        b"\"type\":\"batch_quote_created\"".as_slice(),
+        b"\"type\":\"rfq_batch_best_quotes\"".as_slice(),
         b"\"type\":\"batch_quote_accepted\"".as_slice(),
         b"\"type\":\"batch_quote_executed\"".as_slice(),
         b"\"type\":\"rfq_batch_executed\"".as_slice(),
@@ -587,38 +610,52 @@ fn is_public_kalshi_ws_payload(payload: &[u8]) -> bool {
         b"\"type\":\"pyth_value\"".as_slice(),
         b"\"type\":\"rfq_created\"".as_slice(),
         b"\"type\":\"rfq_deleted\"".as_slice(),
-        b"\"type\":\"quote_created\"".as_slice(),
         b"\"type\":\"rfq_batch_created\"".as_slice(),
         b"\"type\":\"rfq_batch_deleted\"".as_slice(),
-        b"\"type\":\"rfq_batch_best_quotes\"".as_slice(),
-        b"\"type\":\"batch_quote_created\"".as_slice(),
     ]
     .iter()
     .any(|pat| has_bytes(payload, pat))
 }
 
-/// Positive content check for `kalshi-margin` `ws/margin` frames: strictly public SBE templates
+/// Positive content check for `kalshi-margin` `ws/margin` frames: strictly public SBE v1 templates
 /// (`1` snapshot, `2` delta, `4` trade, `5` ticker).
 fn is_public_kalshi_margin_ws_payload(payload: &[u8]) -> bool {
     if payload.len() < 8 || payload[0] == b'{' {
         return false;
     }
     let template_id = u16::from_le_bytes([payload[2], payload[3]]);
-    matches!(template_id, 1 | 2 | 4 | 5)
+    let schema_id = u16::from_le_bytes([payload[4], payload[5]]);
+    let version = u16::from_le_bytes([payload[6], payload[7]]);
+    schema_id == 1 && version == 1 && matches!(template_id, 1 | 2 | 4 | 5)
+}
+
+fn is_venue_term_or_doc_frame(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::Frame {
+            origin,
+            channel,
+            direction: Direction::In,
+            kind,
+            ..
+        } if (*kind == 200 && channel == "venue/terms") || origin == "governing-document"
+    )
 }
 
 /// Strict POSITIVE-ALLOWLIST eligibility check for `export_public_tape` (fail-closed: never
 /// default-public!).
 ///
 /// Refuses every non-`Frame` record (`Word`, `OrderIntent`, `OrderOutcome`, `Forecast`,
-/// `EconomicDecision`), every frame with a non-empty `account`, every `ibkr` (`flex/statement`,
-/// `tws/v228`), every `ws/private` / `ws/user` / authenticated REST channel, every private SBE
-/// or JSON payload, and every unrecognized channel.
+/// `EconomicDecision`), every `Direction::Out` frame, every `ibkr` (`flex/statement`, `tws/v228`),
+/// every `ws/private` / `ws/user` / authenticated REST account channel, every private or
+/// quote-to-user SBE/JSON payload, and every unrecognized channel. Authenticated-socket public
+/// broadcast frames (e.g., `kalshi ws/v2` SBE `Trade`/`OrderbookDelta`/`RfqCreated` tagged with
+/// the socket key ID) are admitted strictly by positive content allowlist and have `account`
+/// scrubbed to `""` before writing to the exported tape.
 pub fn is_strictly_public_frame(record: &Record) -> bool {
     let Record::Frame {
         origin,
         channel,
-        account,
         direction,
         kind,
         payload,
@@ -627,7 +664,7 @@ pub fn is_strictly_public_frame(record: &Record) -> bool {
     else {
         return false;
     };
-    if !account.is_empty() || *direction != Direction::In {
+    if *direction != Direction::In {
         return false;
     }
     if (*kind == 200 && channel == "venue/terms") || origin == "governing-document" {
@@ -637,17 +674,21 @@ pub fn is_strictly_public_frame(record: &Record) -> bool {
 }
 
 /// Project strictly public frames from `src_dir` into a brand-new, contiguous, `TapeWriter`-sealed
-/// public observation tape at `dst_dir` starting from a fresh `Record::Began` (`Seq(0)`), writing
-/// exact original-sequence lineage into `dst_dir/source_seq_map.jsonl`.
+/// public observation tape at `dst_dir` starting from a fresh `Record::Began` (`Seq(0)`), scrubbing
+/// any socket key ID from `Record::Frame.account` (`""`) and writing exact original-sequence
+/// lineage into `dst_dir/source_seq_map.jsonl`.
 ///
 /// When `last_segments` is `Some(n)`, reads venue terms from `ledger_00000000.zst` plus the newest
 /// `n` closed `ledger_*.zst` and `seg_*.zst` files (never touching open live tails when `> 1`
 /// segment exists) so live 35+ GB host tapes export in seconds with zero private exposure.
+/// When `min_wall_ns` is `Some(cut_ns)`, every non-term frame exported strictly satisfies
+/// `env.stamp.wall_ns > cut_ns` (preserving `venue/terms` and `governing-document` seed frames).
 pub fn export_public_tape(
     src_dir: &Path,
     dst_dir: &Path,
     last_segments: Option<usize>,
     max_records: Option<u64>,
+    min_wall_ns: Option<u64>,
 ) -> Result<PublicExportSummary, String> {
     use std::io::Write;
     use tape::retention::StorageClass;
@@ -662,13 +703,11 @@ pub fn export_public_tape(
         list_ledger_segments(src_dir).map_err(|e| format!("list ledger segments: {e}"))?;
     let rollings = list_segments(src_dir).map_err(|e| format!("list rolling segments: {e}"))?;
 
-    let mut chosen: Vec<(PathBuf, StorageClass, bool)> = Vec::new();
+    let mut seed_terms_path: Option<PathBuf> = None;
+    let mut perm_paths: Vec<PathBuf> = Vec::new();
+    let mut roll_paths: Vec<PathBuf> = Vec::new();
     match last_segments {
         Some(n) => {
-            // Always seed venue terms from the first ledger segment (`terms/venue/*` only).
-            if let Some((_, first_ledger)) = ledgers.first() {
-                chosen.push((first_ledger.clone(), StorageClass::Permanent, true));
-            }
             let closed_ledgers = if ledgers.len() > 1 {
                 &ledgers[..ledgers.len() - 1]
             } else {
@@ -679,8 +718,13 @@ pub fn export_public_tape(
             } else {
                 0
             };
+            if let Some((_, first_ledger)) = ledgers.first() {
+                if closed_ledgers[l_start..].iter().all(|(_, p)| p != first_ledger) {
+                    seed_terms_path = Some(first_ledger.clone());
+                }
+            }
             for (_, p) in &closed_ledgers[l_start..] {
-                chosen.push((p.clone(), StorageClass::Permanent, false));
+                perm_paths.push(p.clone());
             }
             let closed_rollings = if rollings.len() > 1 {
                 &rollings[..rollings.len() - 1]
@@ -693,50 +737,90 @@ pub fn export_public_tape(
                 0
             };
             for (_, p) in &closed_rollings[r_start..] {
-                chosen.push((p.clone(), StorageClass::Rolling, false));
+                roll_paths.push(p.clone());
             }
         }
         None => {
             for (_, p) in &ledgers {
-                chosen.push((p.clone(), StorageClass::Permanent, false));
+                perm_paths.push(p.clone());
             }
             for (_, p) in &rollings {
-                chosen.push((p.clone(), StorageClass::Rolling, false));
+                roll_paths.push(p.clone());
             }
         }
     }
 
-    let mut by_orig_seq: BTreeMap<u64, (tape::record::Envelope, StorageClass)> = BTreeMap::new();
-    let mut skipped_records = 0u64;
-    for (path, class, terms_only) in chosen {
-        let mut sr = SegmentReader::open(&path)
-            .map_err(|e| format!("open segment {}: {e}", path.display()))?;
-        while let Some(env) = sr
-            .next_envelope()
-            .map_err(|e| format!("read segment {}: {e}", path.display()))?
-        {
-            if !is_strictly_public_frame(&env.record) {
-                if !terms_only {
-                    skipped_records += 1;
-                }
-                continue;
+    struct ChainReader {
+        paths: std::vec::IntoIter<PathBuf>,
+        current: Option<(PathBuf, SegmentReader)>,
+        class: StorageClass,
+        terms_only: bool,
+        min_wall_ns: Option<u64>,
+        skipped: u64,
+    }
+
+    impl ChainReader {
+        fn new(
+            paths: Vec<PathBuf>,
+            class: StorageClass,
+            terms_only: bool,
+            min_wall_ns: Option<u64>,
+        ) -> Self {
+            Self {
+                paths: paths.into_iter(),
+                current: None,
+                class,
+                terms_only,
+                min_wall_ns,
+                skipped: 0,
             }
-            if terms_only {
-                let is_term = matches!(
-                    &env.record,
-                    Record::Frame {
-                        origin,
-                        channel,
-                        kind,
-                        ..
-                    } if (*kind == 200 && channel == "venue/terms")
-                        || origin == "governing-document"
-                );
-                if !is_term {
-                    continue;
+        }
+
+        fn next_public(&mut self) -> Result<Option<(tape::record::Envelope, StorageClass)>, String> {
+            loop {
+                if self.current.is_none() {
+                    let Some(path) = self.paths.next() else {
+                        return Ok(None);
+                    };
+                    let sr = SegmentReader::open(&path)
+                        .map_err(|e| format!("open segment {}: {e}", path.display()))?;
+                    self.current = Some((path, sr));
+                }
+                let (path, sr) = self.current.as_mut().expect("opened");
+                match sr
+                    .next_envelope()
+                    .map_err(|e| format!("read segment {}: {e}", path.display()))?
+                {
+                    None => {
+                        self.current = None;
+                    }
+                    Some(mut env) => {
+                        if !is_strictly_public_frame(&env.record) {
+                            if !self.terms_only {
+                                self.skipped += 1;
+                            }
+                            continue;
+                        }
+                        let is_term = is_venue_term_or_doc_frame(&env.record);
+                        if self.terms_only && !is_term {
+                            continue;
+                        }
+                        if !is_term {
+                            if let Some(cut_ns) = self.min_wall_ns {
+                                if env.stamp.wall_ns <= cut_ns {
+                                    self.skipped += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        // Strictly scrub any authenticated socket key ID before writing public export.
+                        if let Record::Frame { account, .. } = &mut env.record {
+                            account.clear();
+                        }
+                        return Ok(Some((env, self.class)));
+                    }
                 }
             }
-            by_orig_seq.entry(env.seq.0).or_insert((env, class));
         }
     }
 
@@ -756,15 +840,25 @@ pub fn export_public_tape(
 
     let mut batch: Vec<(tape::clock::Stamp, Record, StorageClass)> = Vec::with_capacity(2048);
     let mut exported_records = 0u64;
+    let mut next_projected_seq = began.seq.0 + 1;
     let mut first_orig_seq: Option<u64> = None;
     let mut last_orig_seq: Option<u64> = None;
+    let mut last_emitted_orig_seq: Option<u64> = None;
 
-    for (next_projected_seq, (orig_seq, (env, class))) in (began.seq.0 + 1..).zip(by_orig_seq) {
+    let mut emit = |env: tape::record::Envelope,
+                    class: StorageClass,
+                    batch: &mut Vec<(tape::clock::Stamp, Record, StorageClass)>|
+     -> Result<bool, String> {
         if let Some(limit) = max_records {
             if exported_records >= limit {
-                break;
+                return Ok(false);
             }
         }
+        let orig_seq = env.seq.0;
+        if last_emitted_orig_seq == Some(orig_seq) {
+            return Ok(true);
+        }
+        last_emitted_orig_seq = Some(orig_seq);
         if first_orig_seq.is_none() {
             first_orig_seq = Some(orig_seq);
         }
@@ -796,13 +890,56 @@ pub fn export_public_tape(
         });
         writeln!(map_out, "{line}").map_err(|e| format!("write source_seq_map: {e}"))?;
         batch.push((env.stamp, env.record, class));
+        next_projected_seq += 1;
         exported_records += 1;
         if batch.len() >= 2048 {
             writer
-                .append_batch_stamped(std::mem::take(&mut batch))
+                .append_batch_stamped(std::mem::take(batch))
                 .map_err(|e| format!("append_batch_stamped: {e}"))?;
         }
+        Ok(true)
+    };
+
+    // 1. Stream seed venue terms from `ledger_00000000.zst` when `last_segments` excludes it.
+    let mut hit_limit = false;
+    if let Some(seed_path) = seed_terms_path {
+        let mut seed_rd = ChainReader::new(vec![seed_path], StorageClass::Permanent, true, None);
+        while let Some((env, class)) = seed_rd.next_public()? {
+            if !emit(env, class, &mut batch)? {
+                hit_limit = true;
+                break;
+            }
+        }
     }
+
+    // 2. O(1)-RAM streaming 2-way merge across permanent `ledger_*` and rolling `seg_*` chains.
+    let mut perm_rd = ChainReader::new(perm_paths, StorageClass::Permanent, false, min_wall_ns);
+    let mut roll_rd = ChainReader::new(roll_paths, StorageClass::Rolling, false, min_wall_ns);
+    if !hit_limit {
+        let mut perm_head = perm_rd.next_public()?;
+        let mut roll_head = roll_rd.next_public()?;
+        loop {
+            let take_perm = match (&perm_head, &roll_head) {
+                (Some((pe, _)), Some((re, _))) => pe.seq.0 <= re.seq.0,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let (env, class) = if take_perm {
+                let item = perm_head.take().expect("checked Some");
+                perm_head = perm_rd.next_public()?;
+                item
+            } else {
+                let item = roll_head.take().expect("checked Some");
+                roll_head = roll_rd.next_public()?;
+                item
+            };
+            if !emit(env, class, &mut batch)? {
+                break;
+            }
+        }
+    }
+    let skipped_records = perm_rd.skipped + roll_rd.skipped;
     if !batch.is_empty() {
         writer
             .append_batch_stamped(batch)
@@ -849,12 +986,14 @@ mod keeper_projection_tests {
                 payload: br#"{"balance":1234,"portfolio_value":0}"#.to_vec(),
             })
             .expect("balance");
+        // Authenticated-socket public `multivariate_market_lifecycle` (tagged with socket key ID):
+        // MUST be skipped by `--keeper-only` while preserving authenticated account frames!
         writer
             .append(Record::Frame {
                 stream_id: 2,
                 origin: "kalshi".to_owned(),
                 channel: "ws/v2".to_owned(),
-                account: String::new(),
+                account: "key-id-on-auth-socket".to_owned(),
                 direction: Direction::In,
                 kind: 1,
                 payload: concat!(
@@ -931,18 +1070,88 @@ mod keeper_projection_tests {
                 payload: kalshi_terms_bytes,
             })
             .expect("venue terms");
-        // Public frame: must export cleanly.
+        // Public frame arriving on an authenticated WS socket (`account` = key ID): MUST export
+        // cleanly with `account` scrubbed to `""`!
         writer
-            .append(Record::Frame {
-                stream_id: 1,
-                origin: "kalshi".to_owned(),
-                channel: "ws/v2".to_owned(),
-                account: String::new(),
-                direction: Direction::In,
-                kind: 1,
-                payload: br#"{"type":"trade","sid":1,"seq":1,"msg":{"market_ticker":"KXTEST-PUB","yes_price_dollars":"0.55","count_fp":"10.00","taker_side":"yes","trade_id":"tr-1","ts":1797060000},"sending_ts_ms":1797060000100}"#.to_vec(),
-            })
+            .append_batch_stamped(vec![(
+                tape::clock::Stamp {
+                    wall_ns: 2_000_000_000,
+                    monotonic_ns: 20,
+                },
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: "kalshi-socket-key-id".to_owned(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: br#"{"type":"trade","sid":1,"seq":1,"msg":{"market_ticker":"KXTEST-PUB","yes_price_dollars":"0.55","count_fp":"10.00","taker_side":"yes","trade_id":"tr-1","ts":1797060000},"sending_ts_ms":1797060000100}"#.to_vec(),
+                },
+                tape::retention::StorageClass::Rolling,
+            )])
             .expect("pub trade");
+        // Pre-cutoff public frame (`wall_ns == 1_000_000_000`): MUST be filtered when
+        // `min_wall_ns = Some(1_500_000_000)`!
+        writer
+            .append_batch_stamped(vec![(
+                tape::clock::Stamp {
+                    wall_ns: 1_000_000_000,
+                    monotonic_ns: 10,
+                },
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: "kalshi-socket-key-id".to_owned(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: br#"{"type":"trade","sid":1,"seq":0,"msg":{"market_ticker":"KXTEST-OLD","yes_price_dollars":"0.50","count_fp":"5.00","taker_side":"yes","trade_id":"tr-old","ts":1797050000},"sending_ts_ms":1797050000100}"#.to_vec(),
+                },
+                tape::retention::StorageClass::Rolling,
+            )])
+            .expect("old pub trade");
+        // Adversarial private / quote-to-user SBE templates (3 OwnerOrderbookDelta, 6 Fill,
+        // 7 UserOrder, 8 MarketPosition, 9 OrderGroupUpdates, 18 QuoteCreated, 19 QuoteAccepted,
+        // 23 BatchQuoteCreated, 24 RfqBatchBestQuotes) + JSON quote_created: ALL MUST BE REFUSED!
+        for priv_tid in [3u16, 6, 7, 8, 9, 18, 19, 20, 23, 24, 25, 26, 27] {
+            let [lo, hi] = priv_tid.to_le_bytes();
+            writer
+                .append_batch_stamped(vec![(
+                    tape::clock::Stamp {
+                        wall_ns: 2_000_000_100,
+                        monotonic_ns: 25,
+                    },
+                    Record::Frame {
+                        stream_id: 6,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: "kalshi-socket-key-id".to_owned(),
+                        direction: Direction::In,
+                        kind: 2,
+                        payload: vec![68, 0, lo, hi, 1, 0, 1, 0],
+                    },
+                    tape::retention::StorageClass::Rolling,
+                )])
+                .expect("kalshi priv sbe");
+        }
+        writer
+            .append_batch_stamped(vec![(
+                tape::clock::Stamp {
+                    wall_ns: 2_000_000_200,
+                    monotonic_ns: 26,
+                },
+                Record::Frame {
+                    stream_id: 6,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: "kalshi-socket-key-id".to_owned(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: br#"{"type":"quote_created","msg":{"quote_id":"q1"}}"#.to_vec(),
+                },
+                tape::retention::StorageClass::Rolling,
+            )])
+            .expect("kalshi quote_created json");
         // Private authenticated balance frame: MUST be excluded.
         writer
             .append(Record::Frame {
@@ -956,8 +1165,7 @@ mod keeper_projection_tests {
             })
             .expect("priv bal");
         // Adversarial blank-account private keeper channels (`flex/statement`, `tws/v228`,
-        // `ws/private`, Kalshi JSON `"type":"fill"`, Kalshi SBE template 6 Fill): MUST ALL be
-        // refused by positive allowlist!
+        // `ws/private`, Kalshi JSON `"type":"fill"`): MUST ALL be refused by positive allowlist!
         writer
             .append(Record::Frame {
                 stream_id: 3,
@@ -993,17 +1201,6 @@ mod keeper_projection_tests {
             .expect("kalshi priv fill json");
         writer
             .append(Record::Frame {
-                stream_id: 6,
-                origin: "kalshi".to_owned(),
-                channel: "ws/v2".to_owned(),
-                account: String::new(),
-                direction: Direction::In,
-                kind: 2,
-                payload: vec![68, 0, 6, 0, 1, 0, 1, 0], // SBE templateId=6 (Fill)
-            })
-            .expect("kalshi priv fill sbe");
-        writer
-            .append(Record::Frame {
                 stream_id: 7,
                 origin: "polymarket-us".to_owned(),
                 channel: "ws/private".to_owned(),
@@ -1027,15 +1224,27 @@ mod keeper_projection_tests {
         writer.flush().expect("flush");
         drop(writer);
 
-        let sum = export_public_tape(&src, &dst, None, None).expect("export public");
-        assert_eq!(sum.exported_records, 2);
-        assert_eq!(sum.skipped_records, 7);
+        let sum = export_public_tape(&src, &dst, None, None, Some(1_500_000_000))
+            .expect("export public");
+        assert_eq!(sum.exported_records, 2, "only venue/terms + post-cutoff public trade");
+        assert_eq!(sum.skipped_records, 21, "old trade + 13 priv SBE + quote_created + 6 priv/custody");
         let map_txt =
             std::fs::read_to_string(dst.join("source_seq_map.jsonl")).expect("read seq map");
         assert_eq!(map_txt.lines().count(), 2);
         assert!(has_bytes(map_txt.as_bytes(), b"\"orig_seq\":0"));
         assert!(has_bytes(map_txt.as_bytes(), b"\"seq\":1"));
         assert!(has_bytes(map_txt.as_bytes(), b"\"channel\":\"venue/terms\""));
+
+        // Verify every exported Frame has scrubbed `account == ""`!
+        let mut raw_rd = TapeReader::open(&dst).expect("open raw exported");
+        while let Some(env) = raw_rd.read_next().expect("read exported") {
+            if let Record::Frame { account, .. } = &env.record {
+                assert!(
+                    account.is_empty(),
+                    "exported public frame must have scrubbed empty account, got {account:?}"
+                );
+            }
+        }
 
         let mut check = Desk::open_view_only(&dst).expect("open exported");
         check.catch_up().expect("replay exported");
@@ -1044,7 +1253,82 @@ mod keeper_projection_tests {
         assert!(check.view().accounts().is_empty());
         assert!(check.view().word().is_none());
 
+        // Exhaustive Kalshi SBE v1 template allowlist check across template IDs 0..=40 (with
+        // non-empty socket `account` tag) + schema/version guard.
+        for tid in 0u16..=40 {
+            let [lo, hi] = tid.to_le_bytes();
+            let rec = Record::Frame {
+                stream_id: 9,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: "kalshi-socket-key-id".to_owned(),
+                direction: Direction::In,
+                kind: 2,
+                payload: vec![68, 0, lo, hi, 1, 0, 1, 0],
+            };
+            let expected = matches!(tid, 1 | 2 | 4 | 5 | 16 | 17 | 21 | 22 | 32 | 33 | 34);
+            assert_eq!(
+                is_strictly_public_frame(&rec),
+                expected,
+                "Kalshi SBE v1 templateId={tid} public classification mismatch"
+            );
+        }
+        let bad_schema = Record::Frame {
+            stream_id: 9,
+            origin: "kalshi".to_owned(),
+            channel: "ws/v2".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 2,
+            payload: vec![68, 0, 4, 0, 2, 0, 1, 0], // schemaId=2 (unknown)
+        };
+        assert!(!is_strictly_public_frame(&bad_schema));
+
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn began_after_stopped_clears_stopped_reason() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("semarb-began-clear-{nanos}"));
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("create tape");
+        writer
+            .append(Record::Began {
+                run_id: 1,
+                monotonic_clock: "test".to_owned(),
+                binary_sha256: [0u8; 32],
+            })
+            .expect("began1");
+        writer
+            .append(Record::Stopped {
+                reason: "sigterm".to_owned(),
+            })
+            .expect("stopped1");
+        writer
+            .append(Record::Began {
+                run_id: 2,
+                monotonic_clock: "test".to_owned(),
+                binary_sha256: [1u8; 32],
+            })
+            .expect("began2");
+        writer.flush().expect("flush");
+        drop(writer);
+
+        let mut desk = Desk::open_view_only(&dir).expect("open");
+        assert!(desk.step_one().expect("step0").is_some());
+        assert_eq!(desk.stopped_reason(), None);
+        assert!(desk.step_one().expect("step1").is_some());
+        assert_eq!(desk.stopped_reason(), Some("sigterm"));
+        assert!(desk.step_one().expect("step2").is_some());
+        assert_eq!(
+            desk.stopped_reason(),
+            None,
+            "subsequent Record::Began must clear prior stopped_reason"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

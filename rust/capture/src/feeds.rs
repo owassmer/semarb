@@ -4298,13 +4298,22 @@ pub fn run_ibkr_flex_worker(
                     if let Ok(xml1) = std::str::from_utf8(&body1) {
                         if extract_xml_tag_text(xml1, "Status") == Some("Success") {
                             if let Some(ref_code) = extract_xml_tag_text(xml1, "ReferenceCode") {
+                                // IBKR Flex Web Service v3 SendRequest can return legacy `gdcdyn`
+                                // in `<Url>` (which fails DNS with NXDOMAIN). Per IBKR Flex v3
+                                // docs, always retrieve directly from `ndcdyn.interactivebrokers.com`.
                                 let (get_host, get_base) = match extract_xml_tag_text(xml1, "Url")
                                     .and_then(|u| u.split_once("://"))
                                     .filter(|(scheme, _)| *scheme == "https")
                                     .and_then(|(_, rest)| rest.split_once('/'))
                                 {
-                                    Some((h, p)) => (h.to_owned(), format!("/{p}")),
-                                    None => (
+                                    Some((h, p))
+                                        if h.eq_ignore_ascii_case(
+                                            "ndcdyn.interactivebrokers.com",
+                                        ) =>
+                                    {
+                                        (h.to_owned(), format!("/{p}"))
+                                    }
+                                    _ => (
                                         "ndcdyn.interactivebrokers.com".to_owned(),
                                         "/AccountManagement/FlexWebService/GetStatement".to_owned(),
                                     ),

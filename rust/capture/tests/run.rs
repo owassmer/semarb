@@ -704,7 +704,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         })
         .expect("seed market terms");
         seed_drill_book(&w, "KXDRILL");
-        w.close("seed").expect("seed close");
+        w.flush().expect("seed flush");
     }
 
     // Generate self-signed TLS cert for `localhost` and a real Ed25519 signing key.
@@ -1655,7 +1655,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
             })
             .expect("seed market");
         seed_drill_book(&writer, "KXKA");
-        writer.close("seed").expect("close seed");
+        writer.flush().expect("flush seed");
     }
 
     let CertifiedKey { cert, signing_key } =
