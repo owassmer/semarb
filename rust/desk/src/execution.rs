@@ -72,6 +72,23 @@ impl Selection {
         if view.cut_u64() != self.key.cut || !self.admitted || deadline == 0 {
             return Err("execution lacks a source-admitted decision".into());
         }
+        if let Some(a) = &self.approval {
+            if a.manifest.prefix != prefix || a.manifest.deadline_monotonic_ns != deadline {
+                return Err("changed committed prefix or lease".into());
+            }
+            let raw = a.certificate["wires"]
+                .as_array()
+                .ok_or("missing checked roster")?;
+            let wires = raw
+                .iter()
+                .map(|v| serde_json::to_vec(v).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let id = basket_id(&self.key, prefix, &self.orders, &wires)?;
+            if id != a.manifest.basket_id(&self.key)? {
+                return Err("policy roster differs from verified execution".into());
+            }
+            return Ok(BasketWires { id, wires });
+        }
         let mut wires = Vec::new();
         for (leg, order) in self.orders.iter().enumerate() {
             let listing = view
@@ -99,12 +116,34 @@ pub(crate) struct Recorded<'a> {
     selection: &'a Selection,
 }
 impl Recorded<'_> {
-    pub(crate) fn bind(&self, b: &Basket<'_>, wires: &mut [Vec<u8>]) -> Result<(), String> {
+    /// An old model-relative approval cannot outlive a dependency change.
+    /// This checks the read-only reconstructed roster, never a caller flag.
+    pub(crate) fn check_current(&self, view: &View, leg: usize) -> Result<(), String> {
+        let a = self
+            .selection
+            .approval
+            .as_ref()
+            .ok_or("missing replayed policy authority")?;
+        intake::admission::verify(view, &self.selection.key, &a.manifest, &a.certificate, leg)
+    }
+
+    /// The boolean denotes a matching independent economic approval, not
+    /// merely that the serialization succeeded. Bare identity drills never
+    /// get a growth credential.
+    pub(crate) fn bind(&self, b: &Basket<'_>, wires: &mut [Vec<u8>]) -> Result<bool, String> {
         if !self.selection.admitted || self.selection.orders != b.orders {
             return Err("basket differs from recorded selection".into());
         }
         let key = &self.selection.key;
         let basket = basket_id(key, b.id_prefix, b.orders, wires)?;
+        if let Some(a) = &self.selection.approval {
+            if a.manifest.basket_id(key)? != basket
+                || b.id_prefix != a.manifest.prefix
+                || b.deadline_monotonic_ns != a.manifest.deadline_monotonic_ns
+            {
+                return Err("reservation differs from verified policy".into());
+            }
+        }
         for (leg, wire) in wires.iter_mut().enumerate() {
             let mut v: Value = serde_json::from_slice(wire).map_err(|e| e.to_string())?;
             v["economic_decision"] = json!(Link {
@@ -117,7 +156,7 @@ impl Recorded<'_> {
             v["evidence_seqs"] = json!([key.seq]);
             *wire = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(self.selection.approval.is_some())
     }
 }
 
@@ -154,7 +193,7 @@ impl Batch {
         if link.decision != selection.key
             || !selection.admitted
             || link.schema != 1
-            || link.decision.cut != link.decision.seq
+            || link.decision.cut > link.decision.seq
             || link.decision.seq >= env.seq.0
             || order.origin != *origin
             || order.account != *account
@@ -202,7 +241,10 @@ pub(crate) fn check_basket_identity(view: &View, orders: Vec<SelectedOrder>) {
     };
     let w = s.reconstruct(view, b.id_prefix, 1000).unwrap();
     let mut outbound = w.wires.clone();
-    Recorded { selection: &s }.bind(&b, &mut outbound).unwrap();
+    assert!(
+        !Recorded { selection: &s }.bind(&b, &mut outbound).unwrap(),
+        "conditional identity is not a paid authority"
+    );
     let mut batch = Batch {
         id: w.id,
         wires: w.wires,
@@ -374,6 +416,10 @@ impl DecisionAudit {
                 if self.current != Some(id) {
                     return Err("superseded decision citation".into());
                 }
+                // Reconstruct exactly the pre-WAL prefix. Delayed receipts do
+                // not require market-wide silence. Changes to used resources,
+                // including already spent siblings, are bound to this leg.
+                Recorded { selection }.check_current(self.cursor.at(seq)?, link.leg)?;
                 if let std::collections::btree_map::Entry::Vacant(entry) = self.batches.entry(id) {
                     let expected = selection.reconstruct(
                         self.cursor.at(selection.key.cut)?,
@@ -401,18 +447,19 @@ impl DecisionAudit {
         Ok(())
     }
 
-    fn prepare(
-        &mut self,
+    fn prepare<'a>(
+        &'a mut self,
+        current: &View,
         seq: u64,
         prefix: &str,
         deadline: u64,
-    ) -> Result<Reservations<'_>, String> {
+    ) -> Result<Reservations<'a>, String> {
         let selection = self.decisions.get(&seq).ok_or("no recorded decision")?;
         if !selection.admitted
-            || self.next != seq.checked_add(1).ok_or("sequence overflow")?
-            || selection.key.cut != seq
+            || self.current != Some(seq)
+            || self.next != current.cut_u64()
             || self.batches.contains_key(&seq)
-            || !self.prepared.insert(seq)
+            || self.prepared.contains(&seq)
         {
             return Err("decision not admitted, already used, or superseded".into());
         }
@@ -421,10 +468,10 @@ impl DecisionAudit {
             id_prefix: prefix,
             deadline_monotonic_ns: deadline,
         };
-        Reservations::recorded(
-            self.cursor.at(selection.key.cut)?,
-            &b,
-            &Recorded { selection },
-        )
+        let recorded = Recorded { selection };
+        recorded.check_current(current, 0)?;
+        let plans = Reservations::recorded(self.cursor.at(selection.key.cut)?, &b, &recorded)?;
+        self.prepared.insert(seq);
+        Ok(plans)
     }
 }

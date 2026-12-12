@@ -619,7 +619,7 @@ impl ExecutionJournal {
         if self.failed {
             return Err("execution cursor invalidated".into());
         }
-        self.audit.prepare(seq, prefix, deadline)
+        self.audit.prepare(self.desk.view(), seq, prefix, deadline)
     }
 
     /// Group by actual decision receipt, retaining unsubmitted sibling legs.

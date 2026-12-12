@@ -228,11 +228,9 @@ impl<'v> Reservations<'v> {
         let mut keys = Vec::new();
         let mut free = Vec::new();
         let mut plans = Vec::new();
-        // No mutable EconomicDecision or caller-supplied law can mint a wire capability.
-        // Reconstruct once, and only on a cut carrying operator authority.
-        let decision = recorded
-            .and_then(|_| view.word())
-            .map(|_| super::decide_input(input));
+        // Recorded can be made only by DecisionAudit after cold byte replay,
+        // policy and arm checks, and a live dependency check. Re-solving the
+        // static menu here would erase the action law and choose another plan.
         let mut width = 0;
         for (basket, b) in baskets.iter().enumerate() {
             if b.orders.is_empty() || b.id_prefix.is_empty() || b.deadline_monotonic_ns == 0 {
@@ -365,9 +363,10 @@ impl<'v> Reservations<'v> {
                 debits.push((key, amount.clone()));
                 draw.push((slot, amount));
             }
-            if let Some(recorded) = recorded {
-                recorded.bind(b, &mut wires)?;
-            }
+            let growth = match recorded {
+                Some(proof) => proof.bind(b, &mut wires)? && view.word().is_some(),
+                None => false,
+            };
             width = width.max(draw.len());
             let receipt = Receipt {
                 cut: input.cut,
@@ -375,17 +374,6 @@ impl<'v> Reservations<'v> {
                 order_sha256: wires.iter().map(|bytes| sha256_bytes(bytes)).collect(),
                 debits,
             };
-            let growth = decision.as_ref().is_some_and(|d| {
-                d.admitted
-                    && d.failure.is_none()
-                    && d.admission_reasons.is_empty()
-                    && d.selected_declarations.is_empty()
-                    && d.selected == b.orders
-                    && d.portfolio.is_some()
-                    && d.policy
-                        .as_ref()
-                        .is_some_and(|p| p.checked.lower_rate.is_positive())
-            });
             plans.push(Plan {
                 receipt,
                 wires,
