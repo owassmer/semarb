@@ -505,6 +505,10 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
             }
         });
         let occurrence_id = crate::accounting::identity(&[origin, account, "fill", trade_id]);
+        positions.push(Event::AccountEvidence{
+            origin:origin.clone(),account:account.clone(),asset:asset.clone(),
+            fact:view::AccountFact::ExecutionPosting{order_id:order_id.clone(),trade_id:trade_id.clone(),posting_id:format!("fill_f:{trade_id}")},
+        });
         positions.push(Event::AccountEvidence {
             origin: origin.clone(),
             account: account.clone(),

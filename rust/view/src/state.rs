@@ -608,6 +608,8 @@ pub struct AccountLedger {
     pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
     pub settlement_claims: BTreeMap<String, SettlementClaimRecord>,
     pub order_fee_inputs: BTreeMap<String, OrderFeeInputs>,
+    /// Posting ID -> (keeper order ID, execution ID), scoped to this ledger.
+    pub execution_postings:BTreeMap<String,(String,String)>,
 }
 
 impl AccountLedger {
@@ -647,6 +649,7 @@ impl AccountLedger {
             published_posting_terms: BTreeMap::new(),
             settlement_claims: BTreeMap::new(),
             order_fee_inputs: BTreeMap::new(),
+            execution_postings:BTreeMap::new(),
         }
     }
 
@@ -1322,6 +1325,8 @@ pub struct View {
     /// Map `(origin, account, exchange_order_id) -> client_order_id` populated from order statuses
     /// so late exchange fills and cancel-relief checks resolve their custody reserve deterministically.
     order_id_to_client: BTreeMap<(String, String, String), String>,
+    // (origin, account, API client, native address) -> permanent order identities.
+    order_addresses: BTreeMap<(String,String,String,String), BTreeSet<String>>,
     /// Conservative sentinel retaining `(asset, worst_loss)` for orders released on an observed
     /// terminal zero-fill status; if a late exchange `Fill` arrives afterward (e.g. Kalshi
     /// terminal-before-fills ordering), its `worst_loss` is immediately promoted to
@@ -2298,7 +2303,10 @@ impl View {
                     });
                     match ledger.fills.get(trade_id) {
                         Some(existing) => {
-                            if existing.qty != *qty
+                            if existing.order_id != *order_id
+                                || existing.listing != *listing
+                                || existing.side != *side
+                                || existing.qty != *qty
                                 || existing.price != *price
                                 || existing.fee != *fee
                                 || existing.intent != *intent
@@ -3276,6 +3284,19 @@ impl View {
                             .posting_inputs
                             .insert(posting.posting_id.clone(), posting.clone());
                     }
+                }
+            }
+            AccountFact::OrderAddress{order_id,api_client,address}=>{
+                self.order_addresses.entry((origin.to_owned(),account.to_owned(),api_client.clone(),address.clone())).or_default().insert(order_id.clone());
+            }
+            AccountFact::ExecutionPosting{order_id,trade_id,posting_id}=>{
+                let link=(order_id.clone(),trade_id.clone());
+                if order_id.is_empty() || trade_id.is_empty() || posting_id.is_empty()
+                    || ledger.execution_postings.get(posting_id).is_some_and(|original|original!=&link)
+                    || ledger.fills.get(trade_id).is_some_and(|f|f.order_id!=*order_id) {
+                    ledger.conflicts.push(format!("conflicting execution posting {posting_id}"));
+                } else {
+                    ledger.execution_postings.insert(posting_id.clone(),link);
                 }
             }
             AccountFact::OrderFeeInputs(inputs) => {
@@ -4540,6 +4561,19 @@ impl View {
         None
     }
 
+    /// Do not cancel using an address of a different API client, a prior session,
+    /// or an address shared by two permanent orders.
+    pub fn cancellation_address(&self,origin:&str,account:&str,client:&str,target:&str)->Option<&str>{
+        let mut addresses=self.order_addresses.iter().filter_map(|((o,a,c,address),ids)|{
+            if o!=origin || a!=account || c!=client || ids.len()!=1 {return None;}
+            let id=ids.first()?;
+            let reference=self.order_id_to_client.get(&(o.clone(),a.clone(),id.clone()));
+            (id==target || reference.is_some_and(|v|v==target)).then_some(address.as_str())
+        });
+        let result=addresses.next()?;
+        addresses.next().is_none().then_some(result)
+    }
+
     pub fn has_client_order_id(&self, origin: &str, account: &str, client_order_id: &str) -> bool {
         let rkey = (
             origin.to_owned(),
@@ -4892,6 +4926,7 @@ impl View {
         self.full_books.clear();
         self.top_quotes.clear();
         self.open_rfqs.clear();
+        self.order_addresses.clear();
         removed
     }
 

@@ -216,6 +216,15 @@ pub enum AccountFact {
     },
     /// Execution-prefix inputs for a fee whose published law depends on prior order fills.
     OrderFeeInputs(Box<crate::source::OrderFeeInputs>),
+    /// A native posting names a fill and order. This is an identity edge,
+    /// never an assertion that the fee schedule or amount is correct.
+    ExecutionPosting {
+        order_id:String,
+        trade_id:String,
+        posting_id:String,
+    },
+    /// A session-local cancellation address is not a permanent keeper identity.
+    OrderAddress { order_id:String, api_client:String, address:String },
     /// Binds occurrence values to the retained native wire record, not merely its receipt time.
     OccurrenceSource {
         occurrence_id: u64,

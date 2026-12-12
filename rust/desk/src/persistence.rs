@@ -449,16 +449,16 @@ pub(crate) fn comparison_file(
     File::open(dir).and_then(|f| f.sync_all()).map_err(io)
 }
 
-fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<R, String> {
+fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<(R, EconomicDecision), String> {
     let decision = recompute(view)?;
     let mut comparison = PayloadComparison::new(recorded);
     write_canonical_payload(&decision, &mut comparison)?;
-    comparison.finish()
+    Ok((comparison.finish()?, decision))
 }
 
 /// Compare a legacy inline claim with a newly reconstructed production result.
 pub fn compare_record(record: &Record, view: &View) -> Result<(), String> {
-    compare_record_inner(record, view, None)
+    compare_record_inner(record, view, None).map(drop)
 }
 
 /// Verify archived bytes and compare every canonical output byte with the production result.
@@ -467,14 +467,14 @@ pub fn compare_record_with_blob_store(
     view: &View,
     store: &BlobStore,
 ) -> Result<(), String> {
-    compare_record_inner(record, view, Some(store))
+    compare_record_inner(record, view, Some(store)).map(drop)
 }
 
 fn compare_record_inner(
     record: &Record,
     view: &View,
     store: Option<&BlobStore>,
-) -> Result<(), String> {
+) -> Result<EconomicDecision, String> {
     let Record::EconomicDecision {
         cut,
         schema,
@@ -491,7 +491,9 @@ fn compare_record_inner(
         ));
     }
     match *schema {
-        ECONOMIC_INLINE_SCHEMA => compare_payload(view, payload.as_slice()).map(|_| ()),
+        ECONOMIC_INLINE_SCHEMA => {
+            compare_payload(view, payload.as_slice()).map(|(_, decision)| decision)
+        }
         ECONOMIC_BLOB_SCHEMA => {
             let reference = EconomicBlobRef::decode(payload).map_err(|e| e.to_string())?;
             let store = store.ok_or("economic payload archive is not attached")?;
@@ -509,8 +511,10 @@ fn compare_record_inner(
             let reader = store
                 .reader(reference.sha256, reference.bytes)
                 .map_err(unavailable)?;
-            let compared = compare_payload(view, BufReader::with_capacity(64 * 1024, reader))?;
-            compared.into_inner().finish().map_err(unavailable)
+            let (compared, decision) =
+                compare_payload(view, BufReader::with_capacity(64 * 1024, reader))?;
+            compared.into_inner().finish().map_err(unavailable)?;
+            Ok(decision)
         }
         unknown => Err(format!("unsupported economic schema {unknown}")),
     }
@@ -532,7 +536,7 @@ impl ReplayReport {
     }
 }
 
-fn open_desk(
+pub(crate) fn open_desk(
     tape_dir: &Path,
     archive: Option<&Path>,
     blob_dir: Option<&Path>,
@@ -546,6 +550,68 @@ fn open_desk(
         desk.set_blob_dir(path.to_path_buf());
     }
     Ok(desk)
+}
+
+/// Per-tape, independent evidence cursor. Never use the live tail in place of
+/// the decision's own exclusive prefix, even for delayed decision receipts.
+pub(crate) struct DecisionCursor {
+    tape: std::path::PathBuf,
+    archive: Option<std::path::PathBuf>,
+    blobs: Option<std::path::PathBuf>,
+    desk: Option<Desk>,
+}
+
+impl DecisionCursor {
+    pub(crate) fn new(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Self {
+        Self {
+            tape: tape.to_owned(),
+            archive: archive.map(Path::to_owned),
+            blobs: blobs.map(Path::to_owned),
+            desk: None,
+        }
+    }
+
+    pub(crate) fn at(&mut self, cut: u64) -> Result<&View, String> {
+        if self.desk.as_ref().is_none_or(|d| d.counts().records > cut) {
+            self.desk = Some(open_desk(
+                &self.tape,
+                self.archive.as_deref(),
+                self.blobs.as_deref(),
+            )?);
+        }
+        let desk = self.desk.as_mut().ok_or("missing decision cursor")?;
+        for expected in desk.counts().records..cut {
+            let seq = desk
+                .step_one()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("evidence ends before decision cut {cut}"))?;
+            if seq != expected {
+                return Err(format!("replay evidence is missing at {expected}; next retained record is {seq}; provide the verified archive"));
+            }
+        }
+        if desk.counts().decode_errors != 0 {
+            return Err(format!(
+                "evidence prefix has {} decode errors",
+                desk.counts().decode_errors
+            ));
+        }
+        if desk.view().cut_u64() != cut {
+            return Err("invalid economic evidence prefix".into());
+        }
+        Ok(desk.view())
+    }
+
+    pub(crate) fn replay(
+        &mut self,
+        record: &Record,
+        cut: u64,
+        seq: u64,
+    ) -> Result<EconomicDecision, String> {
+        self.at(cut)?;
+        let d = self.desk.as_ref().ok_or("missing decision cursor")?;
+        compare_record_inner(record, d.view(), Some(&d.blob_store()))
+            .map_err(|e| format!("decision {seq}: {e}"))
+    }
 }
 
 /// Verify every decision from original records. The scan and reconstruction have independent
@@ -568,45 +634,11 @@ pub fn verify_tape_with_blob_dir(
         None => TapeReader::open(tape_dir),
     }
     .map_err(|e| e.to_string())?;
-    let mut desk = open_desk(tape_dir, archive, blob_dir)?;
-    // Only sequences actually read establish prefix continuity. Neither the compiler nor this
-    // reader imports local declarations or source documents outside the recorded prefix.
-    let mut replayed_cut = 0;
-    let mut report = ReplayReport::default();
+    let mut audit = crate::execution::DecisionAudit::new(tape_dir, archive, blob_dir);
     while let Some(envelope) = records.read_next().map_err(|e| e.to_string())? {
-        let Record::EconomicDecision { cut, .. } = &envelope.record else {
-            continue;
-        };
-        report.decisions += 1;
-        if replayed_cut > cut.0 {
-            desk = open_desk(tape_dir, archive, blob_dir)?;
-            replayed_cut = 0;
-        }
-        while replayed_cut < cut.0 {
-            let expected = replayed_cut;
-            let seq = desk
-                .step_one()
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("evidence ends before decision cut {}", cut.0))?;
-            if seq != expected {
-                return Err(format!(
-                    "replay evidence is missing at {expected}; next retained record is {seq}; provide the verified archive"
-                ));
-            }
-            replayed_cut = seq.checked_add(1).ok_or("replay sequence overflow")?;
-        }
-        if desk.counts().decode_errors != 0 {
-            return Err(format!(
-                "evidence prefix has {} decode errors",
-                desk.counts().decode_errors
-            ));
-        }
-        compare_record_with_blob_store(&envelope.record, desk.view(), &desk.blob_store())
-            .map_err(|e| format!("decision {}: {e}", envelope.seq.0))?;
-        report.matched += 1;
-        report.last_evidence_cut = Some(cut.0);
-        report.last_decision_seq = Some(envelope.seq.0);
+        audit.observe(&envelope)?;
     }
+    let report = audit.report;
     Ok(report)
 }
 

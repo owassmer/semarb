@@ -14,7 +14,7 @@ use intake::order_wire::{
 };
 use tape::blob::sha256_bytes;
 
-use super::{checked, compile_view, evaluate_order, EconomicInput, NativePool, SelectedOrder};
+use super::{checked, compile_view, evaluate_order, EconomicInput, SelectedOrder};
 use exact::certificate::Verdict;
 use exact::num::Q;
 use reading::corpus::Corpus;
@@ -95,9 +95,9 @@ fn capacity(cap: &Q, used: &Q) -> Result<Q, String> {
 /// Cold check. Use the original native sweep, including all price levels and
 /// the keeper's worst partition debit. Hash the serialized submission, not a
 /// partial description of what the proposer meant to encode.
-fn bind_wire(
+pub(crate) fn bind_wire(
     view: &View,
-    pool: &NativePool,
+    asset: &exact::name::Asset,
     order: &SelectedOrder,
     id: String,
     deadline: u64,
@@ -134,7 +134,7 @@ fn bind_wire(
         || wire.side != order.side
         || wire.intent != intent.intent
         || !matches!(wire.qty,OrderQtyWire::ContractsAtLimit {qty,limit_price,max_fill_price:None} if qty==order.quantity && limit_price==order.limit_price)
-        || envelope["asset"].as_str().map(str::as_bytes) != Some(pool.asset.id().code())
+        || envelope["asset"].as_str().map(str::as_bytes) != Some(asset.id().code())
         || envelope["origin"] != order.origin
         || envelope["client_order_id"] != intent.client_order_id
         || envelope["deadline_monotonic_ns"].as_u64() != Some(deadline)
@@ -152,7 +152,17 @@ impl<'v> Reservations<'v> {
     pub fn compile(view: &'v View, baskets: &[Basket<'_>]) -> Result<Self, String> {
         let at = view.current_utc().ok_or("missing economic clock")?;
         let input = compile_view(view, &Corpus::from_view(view), &at);
-        Self::bind(view, &input, baskets)
+        Self::bind(view, &input, baskets, None)
+    }
+
+    pub(crate) fn recorded(
+        view: &'v View,
+        basket: &Basket<'_>,
+        recorded: &crate::execution::Recorded<'_>,
+    ) -> Result<Self, String> {
+        let at = view.current_utc().ok_or("missing economic clock")?;
+        let input = compile_view(view, &Corpus::from_view(view), &at);
+        Self::bind(view, &input, std::slice::from_ref(basket), Some(recorded))
     }
 
     #[cfg(test)]
@@ -161,10 +171,15 @@ impl<'v> Reservations<'v> {
         input: &EconomicInput,
         baskets: &[Basket<'_>],
     ) -> Result<Self, String> {
-        Self::bind(view, input, baskets)
+        Self::bind(view, input, baskets, None)
     }
 
-    fn bind(view: &'v View, input: &EconomicInput, baskets: &[Basket<'_>]) -> Result<Self, String> {
+    fn bind(
+        view: &'v View,
+        input: &EconomicInput,
+        baskets: &[Basket<'_>],
+        recorded: Option<&crate::execution::Recorded<'_>>,
+    ) -> Result<Self, String> {
         if baskets.is_empty() || input.cut != view.cut_u64() || !input.reservation_coverage_complete
         {
             return Err("missing joint reservation scope or coverage".into());
@@ -205,7 +220,9 @@ impl<'v> Reservations<'v> {
         let mut plans = Vec::new();
         // No mutable EconomicDecision or caller-supplied law can mint a wire capability.
         // Reconstruct once, and only on a cut carrying operator authority.
-        let decision = view.word().map(|_| super::decide_input(input));
+        let decision = recorded
+            .and_then(|_| view.word())
+            .map(|_| super::decide_input(input));
         let mut width = 0;
         for (basket, b) in baskets.iter().enumerate() {
             if b.orders.is_empty() || b.id_prefix.is_empty() || b.deadline_monotonic_ns == 0 {
@@ -237,7 +254,13 @@ impl<'v> Reservations<'v> {
                 if !clients.insert(id.clone()) {
                     return Err("reused basket order identity".into());
                 }
-                wires.push(bind_wire(view, pool, order, id, b.deadline_monotonic_ns)?);
+                wires.push(bind_wire(
+                    view,
+                    &pool.asset,
+                    order,
+                    id,
+                    b.deadline_monotonic_ns,
+                )?);
                 claims
                     .entry(Limit::Cash(pool.id))
                     .or_default()
@@ -331,6 +354,9 @@ impl<'v> Reservations<'v> {
                 };
                 debits.push((key, amount.clone()));
                 draw.push((slot, amount));
+            }
+            if let Some(recorded) = recorded {
+                recorded.bind(b, &mut wires)?;
             }
             width = width.max(draw.len());
             let receipt = Receipt {

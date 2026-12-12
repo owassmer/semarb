@@ -9,6 +9,7 @@
 
 pub mod decide;
 pub mod economic;
+pub mod execution;
 pub mod persistence;
 pub mod settlement;
 pub mod shadow;

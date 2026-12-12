@@ -487,6 +487,7 @@ struct TwsOrderSession {
     _guard: crate::HandleGuard,
     account: String,
     next_order_id: i32,
+    client_id:u32,
 }
 
 impl TwsOrderSession {
@@ -590,6 +591,7 @@ impl TwsOrderSession {
             _guard: guard,
             account,
             next_order_id: next_id,
+            client_id,
         })
     }
 
@@ -1410,17 +1412,11 @@ fn handle_order(
                 .get("cancel_client_order_id")
                 .and_then(Value::as_str)
                 .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target));
-            let mut parsed: Option<i32> = None;
-            if let Some(tok) = raw_id {
-                if let Ok(n) = tok.parse::<i32>() {
-                    parsed = Some(n);
-                } else if let Some(eid) = fold.view().exchange_order_id_for(origin, account, tok) {
-                    if let Ok(n) = eid.parse::<i32>() {
-                        parsed = Some(n);
-                    }
-                }
-            }
-            let Some(oid) = parsed else {
+            let address = raw_id.and_then(|target| {
+                let client = tws_sessions.get(&resolved_host)?.client_id;
+                fold.view().cancellation_address(origin, account, &client.to_string(), target)
+            });
+            let Some(Ok(oid)) = address.map(str::parse::<i32>) else {
                 refuse_pre_send(
                     pending,
                     writer,
@@ -1498,6 +1494,19 @@ fn handle_order(
                 return;
             }
         }
+    }
+    if is_cancel {
+        if let Some(client)=req.get("cancel_client_order_id").and_then(Value::as_str) {
+            intent_meta["cancel_client_order_id"]=json!(client);
+        }
+        // The addressed venue order and the cancellation's own client ID
+        // occupy distinct namespaces. Retain all batch members, never just #0.
+        let mut targets=Vec::new();
+        if let Some(target_id)=extract_endpoint_id_param(&ep_cfg,method,target){targets.push(target_id);}
+        if let Some(ids)=req.get("body").and_then(|b|b.get("order_ids")).and_then(Value::as_array){
+            targets.extend(ids.iter().filter_map(Value::as_str));
+        }
+        if !targets.is_empty(){intent_meta["cancel_order_ids"]=json!(targets);}
     }
     if let Some(decision) = req.get("economic_decision") {
         intent_meta["economic_decision"] = decision.clone();

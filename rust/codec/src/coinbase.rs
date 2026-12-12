@@ -418,6 +418,8 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         // `keeperQuoteFeeOnce`: Coinbase v2 transactions omit quote-sized fill commissions, so
         // post `-commission` strictly when `size_in_quote == true` in the product's quote asset.
         if size_in_quote && !fee.is_zero() {
+            events.push(Event::AccountEvidence{origin:ORIGIN.to_owned(),account:fill_account.clone(),asset:quote_asset.clone(),
+                fact:view::AccountFact::ExecutionPosting{order_id:order_id.to_owned(),trade_id:trade_id.to_owned(),posting_id:format!("cb_fee:{trade_id}")}});
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: fill_account.clone(),

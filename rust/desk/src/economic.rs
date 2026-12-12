@@ -549,7 +549,7 @@ fn rule_sources(view: &View, terms: &ResolvedVenueTerms) -> Vec<Value> {
         })).collect()
 }
 
-fn quote_asset(listing: &Listing) -> Option<Asset> {
+pub(crate) fn quote_asset(listing: &Listing) -> Option<Asset> {
     if let Some(ParamValue::Asset { asset }) = listing_param(listing, b"quote_currency") {
         return Some(asset.clone());
     }

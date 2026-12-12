@@ -2678,6 +2678,16 @@ fn decode_balance_tag(
     }
 }
 
+/// TWS uses orderId=0 on completed/manual orders, including multiple different
+/// contracts in a single response. Only permId identifies these across clients.
+fn keeper_order_id(channel:&str, permanent:Option<i64>,api:Option<i32>,client:Option<i32>)->Result<String,DecodeError>{
+    if let Some(id)=permanent.filter(|&id|id>0){return Ok(format!("perm:{id}"));}
+    match (api,client) {
+        (Some(id),Some(c)) if id!=0 => Ok(format!("api:{c}:{id}")),
+        _=>Err(DecodeError::new(ORIGIN,channel,"order lacks permanent or client-scoped identity")),
+    }
+}
+
 /// Decode one IBKR TWS v228 protobuf frame or Flex Web Service XML statement into canonical
 /// [`view::Event`]s.
 pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
@@ -2801,10 +2811,8 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 }
                 return Ok(evs);
             }
-            let oid = order_id
-                .or(order.order_id)
-                .map(|id| id.to_string())
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OpenOrder missing orderId"))?;
+            let api_id=order_id.or(order.order_id);
+            let oid=keeper_order_id(channel,order.perm_id,api_id,order.client_id)?;
             let acct = match order.account {
                 Some(a) if !a.is_empty() => a,
                 _ => account.to_owned(),
@@ -2847,11 +2855,12 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 Some(c) if !c.is_empty() => asset(c),
                 _ => usd_asset(),
             };
-            let initial_filled = if matches!(status.as_str(), "PreSubmitted" | "Submitted") {
-                Some(Q::zero())
-            } else {
-                None
-            };
+            if !terminal {
+                if let (Some(api_client),Some(id))=(order.client_id,api_id.filter(|id| *id!=0)) {
+                    evs.push(Event::AccountEvidence{origin:ORIGIN.to_owned(),account:acct.clone(),asset:ccy.clone(),
+                        fact:view::AccountFact::OrderAddress{order_id:oid.clone(),api_client:api_client.to_string(),address:id.to_string()}});
+                }
+            }
             evs.push(Event::OrderState {
                 origin: ORIGIN.to_owned(),
                 account: acct,
@@ -2863,7 +2872,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 intent: OrderIntent::from_two_way_side(side),
                 limit,
                 qty,
-                filled: initial_filled,
+                filled: None,
                 terminal,
                 status,
             });
@@ -2875,11 +2884,9 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             filled,
             remaining,
             avg_fill_price,
-            ..
+            perm_id,
         } => {
-            let oid = order_id
-                .map(|id| id.to_string())
-                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OrderStatus missing orderId"))?;
+            let oid = keeper_order_id(channel,perm_id,order_id,None)?;
             let status_s = status
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "OrderStatus missing status"))?;
             let filled_q = match filled.as_deref() {
@@ -2942,9 +2949,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
             let exec_id = exec.exec_id.ok_or_else(|| {
                 DecodeError::new(ORIGIN, channel, "ExecutionDetails missing execId")
             })?;
-            let order_id = exec.order_id.map(|id| id.to_string()).ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "ExecutionDetails missing orderId")
-            })?;
+            let order_id=keeper_order_id(channel,exec.perm_id,exec.order_id,exec.client_id)?;
             let acct = match exec.account {
                 Some(a) if !a.is_empty() => a,
                 _ => account.to_owned(),
