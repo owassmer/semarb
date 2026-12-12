@@ -155,6 +155,15 @@ impl<'v> Reservations<'v> {
         Self::bind(view, &input, baskets)
     }
 
+    #[cfg(test)]
+    pub(super) fn trial(
+        view: &'v View,
+        input: &EconomicInput,
+        baskets: &[Basket<'_>],
+    ) -> Result<Self, String> {
+        Self::bind(view, input, baskets)
+    }
+
     fn bind(view: &'v View, input: &EconomicInput, baskets: &[Basket<'_>]) -> Result<Self, String> {
         if baskets.is_empty() || input.cut != view.cut_u64() || !input.reservation_coverage_complete
         {
@@ -408,6 +417,11 @@ impl<'v> Reservations<'v> {
         }
         reserved[index] = true;
         Ok(plan)
+    }
+
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> Vec<Q> {
+        self.state.lock().expect("reservation state").free.clone()
     }
 
     /// A conditional debit of displayed depth and attested cash, never wire bytes.

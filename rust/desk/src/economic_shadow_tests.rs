@@ -183,10 +183,15 @@ fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
         book.reserve_shadow(0, 11),
         Err(Refusal::AlreadyReserved)
     ));
+    let before = book.remaining();
     assert!(matches!(
         book.reserve_shadow(1, 12),
         Err(Refusal::Short(Limit::Route(_)))
     ));
+    assert!(
+        book.remaining() == before,
+        "route refusal must not burn staged cash"
+    );
     assert!(Reservations::compile(fold.view(), &[basket("left"), basket("left")]).is_err());
     let mut changed = offers.clone();
     changed[0].worst_debit = Q::zero();
@@ -231,6 +236,31 @@ fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
         let two = race(1);
         assert_ne!(one.join().unwrap(), two);
     });
+    if std::env::var_os("SEMARB_ECONOMIC_PROFILE").is_some() {
+        use std::time::Instant;
+        let mut success = Vec::new();
+        let mut refused = Vec::new();
+        for _ in 0..10000 {
+            // Independent trials of the same observed cut, not recycled cash.
+            let trial =
+                Reservations::trial(fold.view(), &input, &[basket("a"), basket("b")]).unwrap();
+            let start = Instant::now();
+            let receipt = trial.reserve_shadow(0, 20).unwrap();
+            success.push(start.elapsed().as_nanos());
+            assert_eq!(receipt.debits.len(), 5);
+            let start = Instant::now();
+            let result = trial.reserve_shadow(1, 21);
+            refused.push(start.elapsed().as_nanos());
+            assert!(matches!(result, Err(Refusal::Short(Limit::Route(_)))));
+        }
+        for (lane, mut times) in [("admit", success), ("refuse", refused)] {
+            times.sort_unstable();
+            eprintln!(
+                "reservation {lane} wall ns n=10000 p50={} p99={} p99.9={} max={}",
+                times[4999], times[9899], times[9989], times[9999]
+            );
+        }
+    }
 }
 
 /// Real PMUS book, schedule, and keeper cash. The fill/settlement coupling and
