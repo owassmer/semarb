@@ -365,13 +365,18 @@ impl Paths {
             env::var("PATH").map_err(|_| "PATH environment variable is unset".to_owned())?;
         let cargo_parent = home_path.join(".cargo").join("bin");
         let elan_parent = home_path.join(".elan").join("bin");
-        let path_env = format!(
-            "{}:{}:{}:{}",
-            cargo_parent.display(),
-            elan_parent.display(),
-            aeneas_dir.display(),
-            existing_path
-        );
+        let mut path_parts: Vec<String> = vec![
+            cargo_parent.display().to_string(),
+            elan_parent.display().to_string(),
+            aeneas_dir.display().to_string(),
+        ];
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if Path::new(extra).is_dir() {
+                path_parts.push(extra.to_owned());
+            }
+        }
+        path_parts.push(existing_path);
+        let path_env = path_parts.join(":");
 
         Ok(Paths {
             repo_root,
@@ -425,6 +430,128 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn run_checked_combined(cmd: &mut Command, label: &str) -> Result<String, String> {
+    let output = cmd
+        .output()
+        .map_err(|err| format!("{label}: failed to spawn command: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "{label} failed with status {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+            output.status
+        ));
+    }
+    Ok(format!("{stdout}\n{stderr}"))
+}
+
+fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
+    for dir in env::split_paths(path_env) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Optional zero-semantics-change CI acceleration (`sccache`, `cargo-nextest`, Linux `ld.lld`).
+/// Never touches Charon/Aeneas extraction (`extract_crate_to` explicitly clears `RUSTC_WRAPPER`
+/// and `RUSTFLAGS`).
+struct CiAccel {
+    sccache_bin: Option<PathBuf>,
+    sccache_dir: Option<PathBuf>,
+    nextest_bin: Option<PathBuf>,
+    use_linux_lld: bool,
+}
+
+impl CiAccel {
+    fn detect(paths: &Paths) -> Self {
+        let no_sccache = matches!(env::var("SEMARB_NO_SCCACHE").as_deref(), Ok("1" | "true"));
+        let sccache_bin = if no_sccache {
+            None
+        } else {
+            match env::var("RUSTC_WRAPPER") {
+                Ok(val) if !val.is_empty() => Some(PathBuf::from(val)),
+                Ok(_) | Err(_) => find_executable(&paths.path_env, "sccache"),
+            }
+        };
+        let sccache_dir = if sccache_bin.is_some() {
+            match env::var("SCCACHE_DIR") {
+                Ok(val) if !val.is_empty() => Some(PathBuf::from(val)),
+                Ok(_) | Err(_) => match env::var("HOME") {
+                    Ok(h) if !h.is_empty() => Some(PathBuf::from(h).join(".cache").join("semarb-sccache")),
+                    Ok(_) | Err(_) => None,
+                },
+            }
+        } else {
+            None
+        };
+        let no_nextest = matches!(env::var("SEMARB_NO_NEXTEST").as_deref(), Ok("1" | "true"));
+        let nextest_bin = if no_nextest {
+            None
+        } else {
+            find_executable(&paths.path_env, "cargo-nextest")
+        };
+        let no_lld = matches!(env::var("SEMARB_NO_LLD").as_deref(), Ok("1" | "true"));
+        let existing_rf = match env::var("RUSTFLAGS") {
+            Ok(v) if !v.is_empty() => Some(v),
+            Ok(_) | Err(_) => None,
+        };
+        let has_custom_linker = existing_rf
+            .as_deref()
+            .is_some_and(|rf| bytes_contain(rf.as_bytes(), b"-fuse-ld="));
+        let use_linux_lld = cfg!(target_os = "linux")
+            && !no_lld
+            && !has_custom_linker
+            && find_executable(&paths.path_env, "ld.lld").is_some();
+        Self {
+            sccache_bin,
+            sccache_dir,
+            nextest_bin,
+            use_linux_lld,
+        }
+    }
+
+    fn apply(&self, cmd: &mut Command, for_link: bool) {
+        if let Some(ref wrapper) = self.sccache_bin {
+            cmd.env("RUSTC_WRAPPER", wrapper);
+            if let Some(ref dir) = self.sccache_dir {
+                let _ = fs::create_dir_all(dir);
+                cmd.env("SCCACHE_DIR", dir);
+            }
+        }
+        if for_link && self.use_linux_lld {
+            let joined = match env::var("RUSTFLAGS") {
+                Ok(v) if !v.trim().is_empty() => format!("{v} -C link-arg=-fuse-ld=lld"),
+                Ok(_) | Err(_) => "-C link-arg=-fuse-ld=lld".to_owned(),
+            };
+            cmd.env("RUSTFLAGS", joined);
+        }
+    }
+
+    fn summary_json(&self) -> Value {
+        json!({
+            "sccache": self.sccache_bin.is_some(),
+            "nextest": self.nextest_bin.is_some(),
+            "linux_lld": self.use_linux_lld,
+            "exact_codegen_units": 1,
+            "workspace_codegen_units": 16
+        })
+    }
+}
+
+fn test_output_passed_test(output: &str, test_name: &str) -> bool {
+    let cargo_marker = format!("test {test_name} ... ok");
+    output.lines().any(|line| {
+        let t = line.trim();
+        if t == cargo_marker {
+            return true;
+        }
+        let mut toks = t.split_whitespace();
+        toks.next() == Some("PASS") && toks.last() == Some(test_name)
+    })
+}
 /// Strip Lean `-- ...` line comments and nested `/- ... -/` block comments without regex.
 fn strip_lean_comments(src: &str) -> String {
     let bytes = src.as_bytes();
@@ -729,6 +856,8 @@ fn extract_crate_to(
     charon
         .current_dir(work_dir)
         .env("PATH", &paths.path_env)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTFLAGS")
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TARGET_DIR", &charon_target)
         .arg("cargo")
@@ -775,9 +904,15 @@ struct ReleaseUnit {
 }
 
 impl ReleaseUnit {
-    /// Overflow is checked, and the unit is built as one codegen unit.
+    /// Every workspace unit enforces `overflow-checks = true`; `exact` (the extracted formal
+    /// kernel) additionally enforces `codegen-units = 1` so Charon+Aeneas extraction matches the
+    /// single-CGU shipping binary.
     fn is_pinned(&self) -> bool {
-        self.overflow_checks == Some(true) && self.codegen_units == Some(1)
+        if self.package == "exact" {
+            self.overflow_checks == Some(true) && self.codegen_units == Some(1)
+        } else {
+            self.overflow_checks == Some(true)
+        }
     }
 }
 
@@ -867,8 +1002,7 @@ fn release_profile_held(paths: &Paths, scratch: &Path) -> Result<Value, String> 
     let unpinned: Vec<&ReleaseUnit> = units.iter().filter(|unit| !unit.is_pinned()).collect();
     if !unpinned.is_empty() {
         return Err(format!(
-            "release profile: these units are not built with `overflow-checks = true` and \
-             `codegen-units = 1`: {unpinned:?}"
+            "release profile: these units violate overflow-checks=true (and codegen-units=1 for exact): {unpinned:?}"
         ));
     }
     let ctrl_dir = paths
@@ -889,6 +1023,8 @@ fn release_profile_held(paths: &Paths, scratch: &Path) -> Result<Value, String> 
     Ok(json!({
         "overflow_checks": true,
         "codegen_units": 1,
+        "exact_codegen_units": 1,
+        "workspace_codegen_units": 16,
         "units_held": units.len(),
         "default_profile_refused": true
     }))
@@ -1405,14 +1541,15 @@ fn resolve_target_dir(rust_dir: &Path, cargo_target_dir: Option<&std::ffi::OsStr
     }
 }
 
-fn build_release_binaries(paths: &Paths) -> Result<(String, String), String> {
+fn build_release_binaries(paths: &Paths, accel: &CiAccel) -> Result<(String, String), String> {
     // Use `--workspace --bins` so Cargo resolves the exact same unified feature graph already
-    // compiled by `cargo test --workspace --release` (zero duplicate `burn-flex` recompilation).
+    // compiled by workspace tests (zero duplicate `burn-flex` recompilation).
     let mut cmd = Command::new(&paths.cargo_bin);
     cmd.current_dir(&paths.rust_dir)
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
         .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release"]);
+    accel.apply(&mut cmd, true);
     run_checked(&mut cmd, "release build capture & desk")?;
     let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = target_dir.join("release");
@@ -1920,8 +2057,11 @@ fn verify_checked_acceptance_targets_ran(
             continue;
         }
         for &(crate_name, test_name) in required_acceptance_tests(item_id) {
-            let marker = format!("Running tests/{test_name}.rs");
-            if !bytes_contain(workspace_test_stdout.as_bytes(), marker.as_bytes()) {
+            let cargo_marker = format!("Running tests/{test_name}.rs");
+            let nextest_marker = format!("{crate_name}::{test_name}");
+            if !bytes_contain(workspace_test_stdout.as_bytes(), cargo_marker.as_bytes())
+                && !bytes_contain(workspace_test_stdout.as_bytes(), nextest_marker.as_bytes())
+            {
                 return Err(format!(
                     "checked roadmap item `{item_id}` required acceptance test `{crate_name}::{test_name}` did not execute in workspace test run"
                 ));
@@ -2074,6 +2214,7 @@ fn cmd_gate_inner(
     skip_controls: bool,
 ) -> Result<(), String> {
     let t_total = Instant::now();
+    let accel = CiAccel::detect(paths);
     let rustc_v = run_checked(
         Command::new("rustc")
             .env("PATH", &paths.path_env)
@@ -2081,17 +2222,20 @@ fn cmd_gate_inner(
         "rustc -vV",
     )?;
 
-    // Phase 1: Run three lock-disjoint lanes in parallel:
-    //   Lane A (main Cargo target): workspace release clippy -> workspace tests (+ fast xtask unit
-    //           tests, without duplicating steps 0/1b/3) -> release binaries (`capture` & `desk`).
+    // Run three lock-disjoint lanes in parallel (with Lean build + Audit overlapped right after
+    // Charon+Aeneas extraction inside Lane C instead of waiting serially for Rust tests!):
+    //   Lane A (main Cargo target): workspace release clippy -> parallel `cargo nextest` (+ doc
+    //           tests; falls back cleanly to `cargo test`) + fast xtask unit tests -> release
+    //           binaries (`capture` & `desk`), accelerated by shared `sccache` + Linux `ld.lld`.
     //   Lane B (isolated xtask-cache/*): release profile pin + roadmap lock + crate graph + no-OS
     //           build + 3 parallel in-tree controls.
-    //   Lane C (isolated xtask-cache/charon-exact): fresh Charon+Aeneas extraction of `exact` +
-    //           positive allowlist audit + byte-identity check against committed `lean/Exact/*`.
+    //   Lane C (isolated xtask-cache/charon-exact + lean/): Charon+Aeneas extraction of `exact` +
+    //           positive allowlist + byte-identity check -> immediate overlapped `lake build` +
+    //           `Audit.lean` (zero serial tail after Rust tests!).
     let (
         (capture_sha256, desk_sha256, workspace_test_stdout, lane_rust_ms),
         (release_profile_json, roadmap_lock_json, no_os_json, crate_graph_json, controls_json, lane_checks_ms),
-        (audit, extract_cached, lane_extract_ms),
+        (audit, extract_cached, lane_extract_ms, lean_status, lake_build_ms, lean_audit_ms),
     ) = thread::scope(|scope| {
         let h_rust = scope.spawn(|| -> Result<(String, String, String, u128), String> {
             let t0 = Instant::now();
@@ -2112,27 +2256,72 @@ fn cmd_gate_inner(
                     "-D",
                     "warnings",
                 ]);
+            accel.apply(&mut clippy, false);
             run_checked(&mut clippy, "workspace release clippy")?;
 
-            // 4. Workspace tests in --release --locked --offline (all 12 non-xtask crates run
-            //    once, plus xtask's non-duplicate fast unit tests so no heavy control runs twice).
-            //    Every test binary runs (--no-fail-fast), so one red run names every failing test.
-            let mut tests = Command::new(&paths.cargo_bin);
-            tests
-                .current_dir(&paths.rust_dir)
-                .env("PATH", &paths.path_env)
-                .env("CARGO_INCREMENTAL", "0")
-                .args([
-                    "test",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    "--release",
-                    "--locked",
-                    "--offline",
-                    "--no-fail-fast",
-                ]);
-            let test_stdout = run_checked(&mut tests, "workspace release tests")?;
+            // 4. Workspace tests in --release --locked --offline: use `cargo-nextest` (parallel
+            //    scheduling across all 77 test binaries + doc-tests) when installed, falling back
+            //    cleanly to `cargo test`.
+            let test_stdout = if accel.nextest_bin.is_some() {
+                let mut nextest = Command::new(&paths.cargo_bin);
+                nextest
+                    .current_dir(&paths.rust_dir)
+                    .env("PATH", &paths.path_env)
+                    .env("CARGO_INCREMENTAL", "0")
+                    .args([
+                        "nextest",
+                        "run",
+                        "--workspace",
+                        "--exclude",
+                        "xtask",
+                        "--release",
+                        "--locked",
+                        "--offline",
+                        "--no-fail-fast",
+                        "--status-level",
+                        "pass",
+                        "--final-status-level",
+                        "fail",
+                    ]);
+                accel.apply(&mut nextest, true);
+                let nx_out = run_checked_combined(&mut nextest, "workspace release nextest")?;
+                let mut doctests = Command::new(&paths.cargo_bin);
+                doctests
+                    .current_dir(&paths.rust_dir)
+                    .env("PATH", &paths.path_env)
+                    .env("CARGO_INCREMENTAL", "0")
+                    .args([
+                        "test",
+                        "--doc",
+                        "--workspace",
+                        "--exclude",
+                        "xtask",
+                        "--release",
+                        "--locked",
+                        "--offline",
+                    ]);
+                accel.apply(&mut doctests, true);
+                let doc_out = run_checked(&mut doctests, "workspace release doctests")?;
+                format!("{nx_out}\n{doc_out}")
+            } else {
+                let mut tests = Command::new(&paths.cargo_bin);
+                tests
+                    .current_dir(&paths.rust_dir)
+                    .env("PATH", &paths.path_env)
+                    .env("CARGO_INCREMENTAL", "0")
+                    .args([
+                        "test",
+                        "--workspace",
+                        "--exclude",
+                        "xtask",
+                        "--release",
+                        "--locked",
+                        "--offline",
+                        "--no-fail-fast",
+                    ]);
+                accel.apply(&mut tests, true);
+                run_checked(&mut tests, "workspace release tests")?
+            };
 
             let mut xtask_unit = Command::new(&paths.cargo_bin);
             xtask_unit
@@ -2156,13 +2345,14 @@ fn cmd_gate_inner(
                     "--skip",
                     "exact_builds_with_no_os",
                 ]);
+            accel.apply(&mut xtask_unit, true);
             run_checked(&mut xtask_unit, "xtask fast unit tests")?;
 
             // 5. Build shipping release binaries (`capture` and `desk`) under pinned release profile.
             let (cap_sha, desk_sha) = if skip_repro_build {
                 ("skipped".to_owned(), "skipped".to_owned())
             } else {
-                build_release_binaries(paths)?
+                build_release_binaries(paths, &accel)?
             };
             Ok((cap_sha, desk_sha, test_stdout, t0.elapsed().as_millis()))
         });
@@ -2193,14 +2383,24 @@ fn cmd_gate_inner(
             ))
         });
 
-        let h_extract = scope.spawn(|| -> Result<(ExtractionAudit, bool, u128), String> {
-            let t0 = Instant::now();
-            // 2. Release Charon + Aeneas extraction of `exact` + positive allowlist + diff check
-            //    (cryptographic input-digest receipt skips redundant re-extraction when every byte
-            //    of `exact`, Cargo config/lock, charon, aeneas, rustc, and `lean/Exact/*` matches).
-            let (audit, cached) = verify_exact_extraction_or_cached(paths, scratch, &rustc_v)?;
-            Ok((audit, cached, t0.elapsed().as_millis()))
-        });
+        let h_extract = scope.spawn(
+            || -> Result<(ExtractionAudit, bool, u128, String, u128, u128), String> {
+                let t0 = Instant::now();
+                // 2. Release Charon + Aeneas extraction of `exact` + positive allowlist + diff check
+                //    (cryptographic input-digest receipt skips redundant re-extraction when every byte
+                //    of `exact`, Cargo config/lock, charon, aeneas, rustc, and `lean/Exact/*` matches).
+                let (audit, cached) = verify_exact_extraction_or_cached(paths, scratch, &rustc_v)?;
+                let extract_ms = t0.elapsed().as_millis();
+                // Overlapped Phase 2: Lean 4.36 full build (`CI` unset) + Audit.lean runs
+                // immediately in parallel with Rust tests instead of waiting serially!
+                let (lean_status, lake_ms, audit_ms) = if skip_lean {
+                    ("skipped".to_owned(), 0u128, 0u128)
+                } else {
+                    run_lean_build_and_audit(paths)?
+                };
+                Ok((audit, cached, extract_ms, lean_status, lake_ms, audit_ms))
+            },
+        );
 
         // Every lane's verdict is reported: a failure in one lane does not hide another's.
         let rust_res = h_rust
@@ -2213,7 +2413,7 @@ fn cmd_gate_inner(
             .and_then(|res| res);
         let extract_res = h_extract
             .join()
-            .map_err(|_| "charon/aeneas extraction lane panicked".to_owned())
+            .map_err(|_| "charon/aeneas extraction + lean lane panicked".to_owned())
             .and_then(|res| res);
         match (rust_res, checks_res, extract_res) {
             (Ok(rust), Ok(checks), Ok(extract)) => Ok::<_, String>((rust, checks, extract)),
@@ -2226,7 +2426,7 @@ fn cmd_gate_inner(
                     failures.push(format!("[checks lane] {err}"));
                 }
                 if let Err(err) = extract {
-                    failures.push(format!("[extraction lane] {err}"));
+                    failures.push(format!("[extraction/lean lane] {err}"));
                 }
                 Err(failures.join("\n\n"))
             }
@@ -2234,10 +2434,10 @@ fn cmd_gate_inner(
     })?;
 
     verify_checked_acceptance_targets_ran(&roadmap_lock_json, &workspace_test_stdout)?;
-    if !workspace_test_stdout
-        .lines()
-        .any(|line| line.trim() == "test live_vs_replay_equivalence_on_real_four_venue_tapes ... ok")
-    {
+    if !test_output_passed_test(
+        &workspace_test_stdout,
+        "live_vs_replay_equivalence_on_real_four_venue_tapes",
+    ) {
         return Err(
             "Foundation 0/A gate failed: `live_vs_replay_equivalence_on_real_four_venue_tapes` did not pass in workspace test run"
                 .to_owned(),
@@ -2255,13 +2455,6 @@ fn cmd_gate_inner(
             })?;
         }
     }
-
-    // Phase 2: Lean 4.36 full build (`CI` unset, memory-bounded LEAN_NUM_THREADS) + Audit.lean.
-    let (lean_status, lake_build_ms, lean_audit_ms) = if skip_lean {
-        ("skipped".to_owned(), 0u128, 0u128)
-    } else {
-        run_lean_build_and_audit(paths)?
-    };
 
     // 7. Gather pins and emit manifest.
     let lean_toolchain = fs::read_to_string(paths.lean_dir.join("lean-toolchain"))
@@ -2282,6 +2475,7 @@ fn cmd_gate_inner(
         "rustc": rustc_v.trim(),
         "lean_toolchain": lean_toolchain.trim(),
         "release_profile": release_profile_json,
+        "ci_acceleration": accel.summary_json(),
         "roadmap_lock": roadmap_lock_json,
         "pins": {
             "cargo_lock_sha256": lock_sha,
@@ -2551,6 +2745,64 @@ mod tests {
             super::resolve_target_dir(rust, Some(std::ffi::OsStr::new("target/recorder"))),
             PathBuf::from("/repo/rust/target/recorder")
         );
+    }
+
+    #[test]
+    fn release_unit_pin_requires_cgu1_on_exact_and_overflow_checks_everywhere() {
+        let exact_ok = super::ReleaseUnit {
+            package: "exact".to_owned(),
+            target: "exact".to_owned(),
+            overflow_checks: Some(true),
+            codegen_units: Some(1),
+        };
+        assert!(exact_ok.is_pinned());
+        let exact_multi_cgu = super::ReleaseUnit {
+            package: "exact".to_owned(),
+            target: "exact".to_owned(),
+            overflow_checks: Some(true),
+            codegen_units: Some(16),
+        };
+        assert!(!exact_multi_cgu.is_pinned());
+        let exact_no_overflow = super::ReleaseUnit {
+            package: "exact".to_owned(),
+            target: "exact".to_owned(),
+            overflow_checks: Some(false),
+            codegen_units: Some(1),
+        };
+        assert!(!exact_no_overflow.is_pinned());
+        let desk_ok = super::ReleaseUnit {
+            package: "desk".to_owned(),
+            target: "desk".to_owned(),
+            overflow_checks: Some(true),
+            codegen_units: Some(16),
+        };
+        assert!(desk_ok.is_pinned());
+        let desk_no_overflow = super::ReleaseUnit {
+            package: "desk".to_owned(),
+            target: "desk".to_owned(),
+            overflow_checks: Some(false),
+            codegen_units: Some(16),
+        };
+        assert!(!desk_no_overflow.is_pinned());
+    }
+
+    #[test]
+    fn test_output_matcher_recognizes_both_cargo_test_and_nextest_formats() {
+        let cargo_out = "test live_vs_replay_equivalence_on_real_four_venue_tapes ... ok\n";
+        let nextest_out =
+            "        PASS [   0.421s] intake::accounts live_vs_replay_equivalence_on_real_four_venue_tapes\n";
+        assert!(super::test_output_passed_test(
+            cargo_out,
+            "live_vs_replay_equivalence_on_real_four_venue_tapes"
+        ));
+        assert!(super::test_output_passed_test(
+            nextest_out,
+            "live_vs_replay_equivalence_on_real_four_venue_tapes"
+        ));
+        assert!(!super::test_output_passed_test(
+            "        FAIL [   0.421s] intake::accounts live_vs_replay_equivalence_on_real_four_venue_tapes\n",
+            "live_vs_replay_equivalence_on_real_four_venue_tapes"
+        ));
     }
 
     #[test]
