@@ -136,8 +136,135 @@ struct Batch {
     sent: BTreeMap<usize, ReserveKey>,
 }
 
+impl Batch {
+    /// Match the economic content of the WAL, not the JSON object order or
+    /// optional custody-only liquidity evidence appended to that record.
+    fn consume(
+        &mut self,
+        selection: &Selection,
+        link: &Link,
+        env: &Envelope,
+        meta: &Value,
+    ) -> Result<ReserveKey, String> {
+        let Record::OrderIntent {
+            client_order_id,
+            origin,
+            account,
+            asset,
+            worst_debit,
+            worst_loss,
+            deadline_monotonic_ns,
+            ..
+        } = &env.record
+        else {
+            return Err("expected durable intent".into());
+        };
+        let order = selection.orders.get(link.leg).ok_or("leg outside basket")?;
+        if link.decision != selection.key
+            || !selection.admitted
+            || link.schema != 1
+            || link.decision.cut != link.decision.seq
+            || link.decision.seq >= env.seq.0
+            || order.origin != *origin
+            || order.account != *account
+            || format!("{}-{}", link.prefix, link.leg) != *client_order_id
+            || link.leg != self.sent.len()
+            || env.stamp.monotonic_ns >= *deadline_monotonic_ns
+        {
+            return Err("stale, reordered or foreign order identity".into());
+        }
+        let proposed = json!({"client_order_id":client_order_id,"origin":origin,"asset":asset,"worst_debit":worst_debit,"worst_loss":worst_loss,"deadline_monotonic_ns":deadline_monotonic_ns,
+            "method":meta["method"],"target":meta["target"],"body":meta["body"]});
+        if self.id != link.basket
+            || self.wires.get(link.leg)
+                != Some(&serde_json::to_vec(&proposed).map_err(|e| e.to_string())?)
+        {
+            return Err("basket replay differs from durable wire terms".into());
+        }
+        let key = (origin.clone(), account.clone(), client_order_id.clone());
+        self.sent.insert(link.leg, key.clone());
+        Ok(key)
+    }
+}
+
+/// Exercise the real encoder, link and reconstruction on a recorded book.
+/// This control conditions on the *selection*; it does not assert economic
+/// admission or provide a way to mint the capability in a release binary.
+#[cfg(test)]
+pub(crate) fn check_basket_identity(view: &View, orders: Vec<SelectedOrder>) {
+    let seq = view.cut_u64();
+    let s = Selection {
+        key: DecisionKey {
+            seq,
+            cut: seq,
+            tape: [21; 32],
+            sha256: [22; 32],
+        },
+        orders,
+        admitted: true,
+    };
+    let b = Basket {
+        orders: &s.orders,
+        id_prefix: "control",
+        deadline_monotonic_ns: 1000,
+    };
+    let w = s.reconstruct(view, b.id_prefix, 1000).unwrap();
+    let mut outbound = w.wires.clone();
+    Recorded { selection: &s }.bind(&b, &mut outbound).unwrap();
+    let mut batch = Batch {
+        id: w.id,
+        wires: w.wires,
+        sent: BTreeMap::new(),
+    };
+    let attempt = |i: usize, change: &str, batch: &mut Batch| {
+        let mut m: Value = serde_json::from_slice(&outbound[i]).unwrap();
+        let mut link: Link = serde_json::from_value(m["economic_decision"].clone()).unwrap();
+        match change {
+            "body" => m["body"]["quantity"] = json!("123.45"),
+            "stale" => link.decision.cut -= 1,
+            "leg" => link.leg += 1,
+            "basket" => link.basket[0] ^= 1,
+            _ => {}
+        }
+        let payload = serde_json::to_vec(&m).unwrap();
+        let field = |key: &str| m[key].as_str().unwrap().to_string();
+        let env = Envelope {
+            seq: tape::record::Seq(seq + 1 + u64::try_from(i).unwrap()),
+            stamp: tape::clock::Stamp {
+                monotonic_ns: if change == "expired" { 1000 } else { 999 },
+                wall_ns: 0,
+            },
+            record: Record::OrderIntent {
+                origin: field("origin"),
+                client_order_id: field("client_order_id"),
+                account: if change == "account" {
+                    "other".into()
+                } else {
+                    s.orders[i].account.clone()
+                },
+                asset: field("asset"),
+                worst_debit: field("worst_debit"),
+                worst_loss: field("worst_loss"),
+                deadline_monotonic_ns: 1000,
+                payload,
+            },
+        };
+        batch.consume(&s, &link, &env, &m)
+    };
+    assert!(attempt(1, "reverse", &mut batch).is_err());
+    for attack in ["stale", "body", "basket", "leg", "account", "expired"] {
+        assert!(attempt(0, attack, &mut batch).is_err());
+    }
+    assert!(batch.sent.is_empty());
+    for i in 0..s.orders.len() {
+        assert!(attempt(i, "original", &mut batch).is_ok());
+        assert!(attempt(i, "replay", &mut batch).is_err());
+    }
+}
+
 pub(crate) struct DecisionAudit {
     cursor: DecisionCursor,
+    current: Option<u64>,
     pub(crate) report: ReplayReport,
     next: u64,
     tape: Option<[u8; 32]>,
@@ -152,6 +279,7 @@ impl DecisionAudit {
     pub(crate) fn new(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Self {
         Self {
             cursor: DecisionCursor::new(tape, archive, blobs),
+            current: None,
             report: ReplayReport::default(),
             next: 0,
             tape: None,
@@ -214,6 +342,7 @@ impl DecisionAudit {
                         admitted,
                     },
                 );
+                self.current = Some(seq);
                 self.report.decisions += 1;
                 self.report.matched += 1;
                 self.report.last_evidence_cut = Some(cut.0);
@@ -223,11 +352,9 @@ impl DecisionAudit {
                 client_order_id,
                 origin,
                 account,
-                asset,
-                worst_debit,
-                worst_loss,
                 deadline_monotonic_ns,
                 payload,
+                ..
             } => {
                 let client = (origin.clone(), account.clone(), client_order_id.clone());
                 if client_order_id.is_empty() || !self.clients.insert(client.clone()) {
@@ -250,19 +377,8 @@ impl DecisionAudit {
                     .decisions
                     .get(&id)
                     .ok_or("order cites no preceding durable decision")?;
-                if link.schema != 1
-                    || selection.key != link.decision
-                    || !selection.admitted
-                    || id >= seq
-                {
-                    return Err("foreign or unapproved decision citation".into());
-                }
-                let order = selection.orders.get(link.leg).ok_or("leg outside basket")?;
-                if order.origin != *origin
-                    || order.account != *account
-                    || format!("{}-{}", link.prefix, link.leg) != *client_order_id
-                {
-                    return Err("foreign order identity".into());
+                if self.current != Some(id) {
+                    return Err("superseded decision citation".into());
                 }
                 if let std::collections::btree_map::Entry::Vacant(entry) = self.batches.entry(id) {
                     let expected = selection.reconstruct(
@@ -280,23 +396,13 @@ impl DecisionAudit {
                     .batches
                     .get_mut(&id)
                     .ok_or("missing reconstructed basket")?;
-                let proposed = json!({"client_order_id":client_order_id,"origin":origin,"asset":asset,"worst_debit":worst_debit,"worst_loss":worst_loss,"deadline_monotonic_ns":deadline_monotonic_ns,
-                    "method":meta["method"],"target":meta["target"],"body":meta["body"]});
-                if batch.id != link.basket
-                    || batch.wires[link.leg]
-                        != serde_json::to_vec(&proposed).map_err(|e| e.to_string())?
-                    || batch.sent.insert(link.leg, client.clone()).is_some()
-                {
-                    return Err("basket replay differs from durable wire terms".into());
-                }
+                let client = batch.consume(selection, &link, env, &meta)?;
                 self.leg_by_client.insert(client, (id, link.leg));
             }
-            Record::Began { .. }
-            | Record::Stopped { .. }
-            | Record::Frame { .. }
-            | Record::Forecast { .. }
-            | Record::OrderOutcome { .. }
-            | Record::Word { .. } => {}
+            Record::Began { .. } | Record::Stopped { .. } | Record::Word { .. } => {
+                self.current = None
+            }
+            Record::Frame { .. } | Record::Forecast { .. } | Record::OrderOutcome { .. } => {}
         }
         Ok(())
     }

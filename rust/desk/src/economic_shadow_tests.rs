@@ -154,6 +154,13 @@ fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
     let order = evaluate_order(native, &Q::one()).unwrap().unwrap();
     assert_eq!(qs(&order.limit_price), "11/50");
     assert_eq!(order.route_uses.len(), 2);
+    crate::execution::check_basket_identity(
+        fold.view(),
+        vec![
+            order.clone(),
+            evaluate_order(native, &Q::from_u64(2)).unwrap().unwrap(),
+        ],
+    );
     let offers = [order.clone()];
     let basket = |id_prefix| Basket {
         orders: &offers,
