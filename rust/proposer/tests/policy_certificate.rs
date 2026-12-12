@@ -264,12 +264,40 @@ fn native_release_separates_clock_uncertainty_from_compounding() {
     assert!(solution.upper.sub(&q(14, 100)).is_negative());
     assert!(solution.action_probability[0].sub(&q(1, 2)).is_negative());
     assert!(solution.action_probability[2].is_zero());
+    use proposer::growth::{solve_recovery, verify_recovery};
+    let mut mask = vec![
+        vec![false, false, true],
+        vec![false, false, true],
+        vec![true],
+    ];
+    let mut r = solve_recovery(&model, &mask, 6, &gap).unwrap();
+    assert!(r.lower == solution.lower && r.upper == solution.upper);
+    assert_eq!(r.bounded_actions, vec![0, 1]);
+    verify_recovery(&model, &mask, &r, &gap).unwrap();
+    r.lower = Q::one();
+    assert!(verify_recovery(&model, &mask, &r, &gap).is_err());
+    mask[0][0] = true;
+    let r = solve_recovery(&model, &mask, 6, &gap).unwrap();
+    assert!(r.lower.is_zero() && r.upper.is_zero());
+    assert_eq!(r.bounded_actions, vec![1]);
+    mask[1][1] = true;
+    assert!(verify_recovery(&model, &mask, &r, &gap).is_err());
+    let r = solve_recovery(&model, &mask, 6, &gap).unwrap();
+    assert!(r.bounded.is_none() && r.lower.is_zero() && r.upper.is_zero());
+    assert!(r.pure[0].1.is_negative());
     solution.upper_weights.swap(0, 1);
     assert!(verify_release(&model, &solution, &gap).is_err());
     solution.upper_weights.swap(0, 1);
     solution.action_probability = vec![Q::one(), Q::zero(), Q::zero()];
     assert!(verify_release(&model, &solution, &gap).is_err());
     model.actions[1].outcomes[2] = outcome(0, Q::one(), vec![q(2, 1).neg(), q(2, 1)]);
+    assert!(matches!(
+        solve_recovery(&model, &mask, 6, &gap),
+        Err(ProposerError::Refuted {
+            kind: WitnessKind::PoolShortfall,
+            ..
+        })
+    ));
     assert!(matches!(
         solve_release(&model, 6, &gap),
         Err(ProposerError::Refuted {

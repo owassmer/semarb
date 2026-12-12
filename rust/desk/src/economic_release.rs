@@ -20,7 +20,7 @@ use exact::policy_certificate::{
 };
 use exact::schema::Side;
 use intake::forecast::NativeDomain;
-use proposer::growth::{solve_release, ReleaseSolution};
+use proposer::growth::{solve_recovery, verify_recovery, RecoverySolution, ReleaseSolution};
 use reading::corpus::Corpus;
 use serde_json::{json, Value};
 use view::{scoped_key, OrderFeeFoldSpec, ResolvedVenueTerms, View};
@@ -35,16 +35,23 @@ use crate::settlement::response::{Basket, Fill, Law, Leg, Responses};
 /// segregated balances. No proceeds are reused between mutually exclusive paths.
 pub struct Valuation {
     pub policy: DeclaredPolicy,
-    pub solution: ReleaseSolution,
+    pub solution: RecoverySolution,
+    /// Original action indices. A censor that leaves the final fill count
+    /// open is not a known reward with merely an unknown delivery time.
+    pub action_indices: Vec<usize>,
+    pub open_executions: Vec<usize>,
 }
 
 impl Valuation {
     pub fn receipt(&self) -> Value {
         let s = &self.solution;
-        json!({"scope":"conditional gross-fee native cash through one forecast release; no wire authority or recurrent-rate assertion",
+        let witness = |w: &ReleaseSolution| json!({"lower":qs(&w.lower),"upper":qs(&w.upper),"x":w.action_probability.iter().map(qs).collect::<Vec<_>>(),"dual":w.upper_weights.iter().map(qs).collect::<Vec<_>>()});
+        json!({"scope":"fixed terminal cash conditional on final executions and unchanged charges through release; one period only; elapsed on censored rows is a lower endpoint, not a release; open executions outside both bounds",
+            "actions":self.action_indices,"open_executions":self.open_executions,"right_censored":s.right_censored,
+            "endpoint_witness":witness(&s.endpoints),"bounded_columns":s.bounded_actions,"bounded_witness":s.bounded.as_ref().map(witness),
+            "pure_rate_brackets":s.pure.iter().map(|(l,u)|json!([qs(l),qs(u)])).collect::<Vec<_>>(),
             "model":policy_model_json(&self.policy),"lower_per_second":qs(&s.lower),"upper_per_second":qs(&s.upper),
-            "action_probability":s.action_probability.iter().map(qs).collect::<Vec<_>>(),
-            "upper_law_weights":s.upper_weights.iter().map(qs).collect::<Vec<_>>()})
+            "action_probability":s.action_probability.iter().map(qs).collect::<Vec<_>>()})
     }
 }
 
@@ -163,8 +170,12 @@ pub(super) fn intervention(
     let paths = json!({
         "actions":r.actions().iter().map(|a|json!({"tag":a.tag,
             "legs":a.legs.iter().map(|l|json!({"origin":l.origin,"listing":l.listing,"side":super::side_string(l.side),"limit":qs(&l.limit),"quantity":qs(&l.quantity),"condition":l.condition,"book_cut":l.book_seq})).collect::<Vec<_>>(),
-            "outcomes":a.outcomes.iter().map(|o|json!({"row":o.settlement_row,"successor":o.successor,"elapsed_ns":o.elapsed_ns,"released":o.released,"trajectory":o.trajectory,
-                "fills":o.fills.iter().map(|leg|leg.iter().map(|f|json!({"role":format!("{:?}",f.role),"quantity":qs(&f.quantity),"price":qs(&f.price),"elapsed_ns":f.elapsed_ns})).collect::<Vec<_>>()).collect::<Vec<_>>()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "outcomes":a.outcomes.iter().map(|o| {
+                let mut path = json!({"row":o.settlement_row,"successor":o.successor,"elapsed_ns":o.elapsed_ns,"released":o.released,
+                    "fills":o.fills.iter().map(|leg|leg.iter().map(|f|json!({"role":format!("{:?}",f.role),"quantity":qs(&f.quantity),"price":qs(&f.price),"elapsed_ns":f.elapsed_ns})).collect::<Vec<_>>()).collect::<Vec<_>>()});
+                if let Some(steps) = &o.trajectory { path["trajectory"] = json!(steps); }
+                path
+            }).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "laws":r.laws().iter().map(|law|json!({"id":law.id,"vertex":law.vertex,"action_path_probabilities":super::identity::rows(&law.probabilities)})).collect::<Vec<_>>()});
     let gap = proposer::q_ratio_u64(1, 1_000_000_000).map_err(|e| e.to_string())?;
     let release = at_input(r, input, 12, &gap);
@@ -203,11 +214,12 @@ fn at_input(
     if input.cut != issue.manifest.cut || view.cut_u64() != input.cut {
         return Err("release cut differs from issue".into());
     }
-    if response
-        .actions()
-        .iter()
-        .flat_map(|b| &b.outcomes)
-        .any(|p| !p.released)
+    if input.pools.is_empty()
+        && response
+            .actions()
+            .iter()
+            .flat_map(|b| &b.outcomes)
+            .all(|p| !p.released)
     {
         return Err("censored release cannot supply a recovery clock".into());
     }
@@ -499,6 +511,46 @@ fn bind<'a>(
     Ok(result)
 }
 
+/// A missing terminal count is *not* a zero-fill outcome. Only a complete
+/// path (or an affirmative closure of the order after its last execution)
+/// allows the payment to be held fixed while varying the recovery clock.
+fn final_executions(action: &Basket, path: &crate::settlement::response::Path) -> bool {
+    use crate::settlement::response::Transition;
+    if action.legs.len() != path.fills.len() {
+        return false;
+    }
+    if path.trajectory.is_none() && path.released {
+        return true;
+    }
+    action
+        .legs
+        .iter()
+        .zip(&path.fills)
+        .enumerate()
+        .all(|(i, (leg, fills))| {
+            if exact::conservation::sum_postings(
+                &fills.iter().map(|f| f.quantity.clone()).collect::<Vec<_>>(),
+            ) == leg.quantity
+            {
+                return true;
+            }
+            let Some(steps) = &path.trajectory else {
+                return false;
+            };
+            let mut open = false;
+            for step in steps.iter().filter(|s| s.leg == i) {
+                match step.event {
+                    Transition::Submit => open = true,
+                    Transition::Canceled | Transition::Expired | Transition::Rejected => {
+                        open = false
+                    }
+                    Transition::Acknowledged | Transition::CancelRequested | Transition::CancelAcknowledged | Transition::Execution { .. } | Transition::Depth { .. } => {}
+                }
+            }
+            !open
+        })
+}
+
 /// Native balances are not homothetic templates. This finite control values
 /// the actual opening cash denominator with existing held claims paid on each
 /// path (including hold). It never marks inventory at touch as spendable cash.
@@ -570,12 +622,33 @@ pub(super) fn compile(
     }
     let mut rows = Vec::new();
     let mut evidence = Vec::new();
+    let mut mask = Vec::new();
+    let mut action_indices = Vec::new();
+    let mut open_executions = Vec::new();
+    if laws.is_empty()
+        || laws.iter().any(|l| {
+            l.probabilities.len() != actions.len()
+                || l.probabilities.iter().zip(actions).any(|(p, a)| {
+                    p.len() != a.outcomes.len() || !exact::growth_certificate::probability_law(p)
+                })
+        })
+    {
+        return Err("incomplete joint action probabilities".into());
+    }
     for (i, action) in actions.iter().enumerate() {
         let bindings = bind(action, &pools, input, &claims)?;
+        let mut unresolved = false;
+        let from = states.len();
         let mut outcomes = Vec::new();
         for path in &action.outcomes {
-            if !path.released || path.elapsed_ns == 0 {
-                return Err("censored release cannot supply a recovery clock".into());
+            if path.elapsed_ns == 0 {
+                return Err("nonpositive time endpoint".into());
+            }
+            if !final_executions(action, path) {
+                if path.released {
+                    return Err("release with live unfilled quantity".into());
+                }
+                unresolved = true;
             }
             let payout = payouts
                 .get(path.settlement_row)
@@ -621,13 +694,28 @@ pub(super) fn compile(
                 pool_paths,
             });
         }
+        // All observed cash prefixes, including zero-law-mass ones, passed
+        // funding above. An open order's future executions have no fixed gain.
+        if unresolved {
+            states.truncate(from);
+            open_executions.push(i);
+            continue;
+        }
+        action_indices.push(i);
+        mask.push(
+            action
+                .outcomes
+                .iter()
+                .map(|p| !p.released)
+                .collect::<Vec<_>>(),
+        );
         rows.push(PolicyAction {
             from_state: 0,
             decision_id: ordinal(i)?,
             outcomes,
         });
         evidence.push(json!({"tag":action.tag,"legs":bindings.iter().map(|b|json!({"pool":pools[b.pool].id,"claim":b.claim,"cap":qs(&b.cap),"condition":b.leg.condition,"book_cut":b.leg.book_seq,"terms":b.terms.term_ids_used})).collect::<Vec<_>>(),
-            "outcomes":action.outcomes.iter().map(|p|json!({"row":p.settlement_row,"successor":p.successor,"release_ns":p.elapsed_ns})).collect::<Vec<_>>() }));
+            "outcomes":action.outcomes.iter().map(|p|json!({"row":p.settlement_row,"successor":p.successor,"release_ns":p.released.then_some(p.elapsed_ns),"elapsed_lower_ns":p.elapsed_ns})).collect::<Vec<_>>() }));
     }
     evidence.push(json!({"native_asset":name(pools[0].asset.id()),"cash_pools":pools.iter().map(|p|p.id).collect::<Vec<_>>(),"outside_native_scope":input.pools.len()-pools.len(),"laws":laws.iter().map(|l|json!([l.id,l.vertex])).collect::<Vec<_>>() }));
     let kernels = laws
@@ -636,7 +724,10 @@ pub(super) fn compile(
         .map(|(i, law)| {
             Ok(PolicyLaw {
                 law_id: ordinal(i)?,
-                probabilities: law.probabilities.clone(),
+                probabilities: action_indices
+                    .iter()
+                    .map(|&a| law.probabilities[a].clone())
+                    .collect(),
             })
         })
         .collect::<Result<_, String>>()?;
@@ -646,14 +737,26 @@ pub(super) fn compile(
         actions: rows,
         laws: kernels,
     };
-    let solution = solve_release(&model, terms, gap).map_err(|e| e.to_string())?;
+    if action_indices.is_empty() {
+        return Err("no fixed execution cash path".into());
+    }
+    let solution = solve_recovery(&model, &mask, terms, gap).map_err(|e| e.to_string())?;
+    verify_recovery(&model, &mask, &solution, gap).map_err(|e| e.to_string())?;
     let policy = DeclaredPolicy {
         model,
         evidence,
         maximum_gap: gap.clone(),
         log_terms: terms,
-        action_ids: actions.iter().map(|a| a.tag.clone()).collect(),
+        action_ids: action_indices
+            .iter()
+            .map(|&a| actions[a].tag.clone())
+            .collect(),
         initial_state: 0,
     };
-    Ok(Valuation { policy, solution })
+    Ok(Valuation {
+        policy,
+        solution,
+        action_indices,
+        open_executions,
+    })
 }

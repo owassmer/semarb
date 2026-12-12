@@ -266,7 +266,7 @@ fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
 /// Real PMUS book, schedule, and keeper cash. The fill/settlement coupling and
 /// clock are deliberately changed between controls, not observed executions.
 #[test]
-fn retained_pmus_release_values_joint_toxicity_and_rejects_censoring() {
+fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     use crate::economic::release::compile;
     use crate::settlement::response::{Basket, Fill, Law, Leg, Path};
     let (fold, input, domain) = recorded_market();
@@ -343,7 +343,20 @@ fn retained_pmus_release_values_joint_toxicity_and_rejects_censoring() {
     assert!(selected.solution.lower.is_zero() && selected.solution.upper.is_zero());
     // A zero-mass path is still a physical path. No converting the horizon to release.
     menu[1].outcomes[2].released = false;
-    assert!(compare(&menu, toxic()).is_err());
+    let open = compare(&menu, toxic()).unwrap();
+    assert_eq!(open.open_executions, vec![1]);
+    assert_eq!(open.action_indices, vec![0]);
+    assert!(open.solution.lower.is_zero());
+    menu[1].outcomes[2].fills[0][0].quantity = Q::from_u64(2);
+    let known = compare(&menu, toxic()).unwrap();
+    assert_eq!(known.solution.bounded_actions, vec![0, 1]);
+    let unknown_time = compare(&menu, law(vec![number_q("1/4"); 4])).unwrap();
+    assert_eq!(unknown_time.solution.bounded_actions, vec![0]);
+    assert!(
+        unknown_time.solution.endpoints.lower.is_positive()
+            && unknown_time.solution.upper.is_zero()
+    );
+    menu[1].outcomes[2].fills[0][0].quantity = Q::one();
     // Even without a release date, the gross terminal loss under toxic fills
     // is identified: half of paths lose the 22-cent purchase, half never fill.
     let mut censored = menu;

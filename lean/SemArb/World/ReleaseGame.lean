@@ -77,6 +77,38 @@ theorem bracket (gain lo hi time : H → A → ℝ) (L U : ℝ)
     exact mul_le_mul_of_nonneg_left (mul_le_mul_of_nonneg_left
       (sub_le_sub_right (henclose h a).2 _) (hw.nonneg h)) (hy.nonneg a)
 
+/-- The adverse completion of a fixed gain and a right-censored duration.
+A statement about the infimum, not a claim the worst clock is attained. -/
+theorem time_ray (g t L : ℝ) (ht : 0 < t) :
+    (∀ d : ℝ, t ≤ d → L ≤ g / d) ↔ L ≤ min 0 (g / t) := by
+  constructor
+  · intro h
+    refine le_min ?_ (h t le_rfl)
+    by_contra! pos
+    let d := max t ((g + 1) / L)
+    have hd : t ≤ d := le_max_left _ _
+    have h1 := (le_div_iff₀ (ht.trans_le hd)).mp (h d hd)
+    have h2 := (div_le_iff₀ pos).mp (show (g + 1) / L ≤ d from le_max_right _ _)
+    nlinarith
+  · intro h d hd
+    apply (le_div_iff₀ (ht.trans_le hd)).mpr
+    obtain ⟨h0, hg⟩ := le_min_iff.mp h
+    exact (mul_le_mul_of_nonpos_left hd h0).trans ((le_div_iff₀ ht).mp hg)
+
+/-- Union of the two policy classes: the endpoint game on the bounded face,
+or the full endpoint game clipped at zero. A feasible bounded policy is
+also feasible in the second problem. No mass is conditioned away. -/
+theorem recovery_feasible {P : Type*} (finite : P → Prop) (value : P → ℝ) (L : ℝ) :
+    (∃ p, L ≤ value p ∧ (finite p ∨ L ≤ 0)) ↔
+      (∃ p, finite p ∧ L ≤ value p) ∨ (L ≤ 0 ∧ ∃ p, L ≤ value p) := by
+  constructor
+  · rintro ⟨p, h, hf | hz⟩
+    · exact Or.inl ⟨p, hf, h⟩
+    · exact Or.inr ⟨hz, p, h⟩
+  · rintro (⟨p, hf, h⟩ | ⟨hz, p, h⟩)
+    · exact ⟨p, h, Or.inl hf⟩
+    · exact ⟨p, h, Or.inr hz⟩
+
 /-- At actual native balances a one-off increase is not a recurrent rate.
 For example, a closed cycle at exactly the same wealth has zero total log gain. -/
 theorem closed_native_cycle (a b : ℝ) (ha : 0 < a) (hb : 0 < b) :

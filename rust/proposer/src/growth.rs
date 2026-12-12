@@ -441,7 +441,10 @@ fn moments_as_actions(
 
 mod release;
 mod robust;
-pub use release::{solve_release, verify_release, ReleaseSolution};
+pub use release::{
+    solve_recovery, solve_release, verify_recovery, verify_release, RecoverySolution,
+    ReleaseSolution,
+};
 
 /// Produce an executable exact policy certificate from occurrence-bound economic outcomes.
 /// Candidate search uses the existing semi-Markov LP, then a shared policy is evaluated under

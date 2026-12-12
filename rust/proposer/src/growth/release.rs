@@ -13,6 +13,7 @@ use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, Standa
 /// For any common randomized choice x, its robust rate is at most upper.
 /// The returned x earns at least lower. The upper mixture is a separating
 /// hyperplane over the individual law constraints, not a new trajectory law.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReleaseSolution {
     pub action_probability: Vec<Q>,
     pub upper_weights: Vec<Q>,
@@ -112,6 +113,14 @@ pub fn solve_release(
         ));
     }
     let moments = verdict_to_result(derive_policy_moments(model, log_terms))?;
+    solve_moments(&moments, log_terms, rate_gap)
+}
+
+fn solve_moments(
+    moments: &[Vec<PolicyActionMoments>],
+    log_terms: u64,
+    rate_gap: &Q,
+) -> Result<ReleaseSolution, ProposerError> {
     let width = maximum(
         moments
             .iter()
@@ -138,7 +147,7 @@ pub fn solve_release(
     let mut best: Option<ReleaseSolution> = None;
     loop {
         let trial = q_div(&lo.add(&hi), &Q::from_u64(2))?;
-        let (x, weights) = game(&moments, &trial)?;
+        let (x, weights) = game(moments, &trial)?;
         let lower = minimum(moments.iter().map(|row| rate(&x, row.iter(), false)))?;
         let upper =
             maximum((0..x.len()).map(|a| rate(&weights, moments.iter().map(|row| &row[a]), true)))?;
@@ -175,9 +184,9 @@ pub fn solve_release(
         // infeasible midpoint need exist. Obtain its dual at the endpoint.
         let b = best.as_mut().ok_or(ProposerError::EmptyWorldSet)?;
         if !q_gt(&hi.sub(&lo).add(&width), rate_gap) && q_gt(&b.upper.sub(&b.lower), rate_gap) {
-            let (_, w) = game(&moments, &hi)?;
+            let (_, w) = game(moments, &hi)?;
             let u = maximum(
-                (0..model.actions.len()).map(|a| rate(&w, moments.iter().map(|row| &row[a]), true)),
+                (0..moments[0].len()).map(|a| rate(&w, moments.iter().map(|row| &row[a]), true)),
             )?;
             if q_lt(&u, &b.upper) {
                 b.upper = u;
@@ -186,7 +195,7 @@ pub fn solve_release(
         }
         if !q_gt(&b.upper.sub(&b.lower), rate_gap) {
             let sol = best.ok_or(ProposerError::EmptyWorldSet)?;
-            verify_rates(&moments, &sol, rate_gap)?;
+            verify_rates(moments, &sol, rate_gap)?;
             return Ok(sol);
         }
     }
@@ -260,4 +269,176 @@ pub fn verify_release(
     }
     let moments = verdict_to_result(derive_policy_moments(model, solution.log_terms))?;
     verify_rates(&moments, solution, gap)
+}
+
+/// Sharp worst-time bracket when final cash is fixed and a marked duration
+/// ranges independently from the recorded lower endpoint to arbitrarily late.
+/// These witnesses are for two different LPs. Neither is a fictitious finite
+/// recovery forecast. Every structural path was checked before restriction.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoverySolution {
+    pub action_probability: Vec<Q>,
+    pub lower: Q,
+    pub upper: Q,
+    pub endpoints: ReleaseSolution,
+    pub bounded_actions: Vec<usize>,
+    pub bounded: Option<ReleaseSolution>,
+    pub right_censored: Vec<Vec<bool>>,
+    /// Robust rates of committing to each whole action, not marginal legs.
+    pub pure: Vec<(Q, Q)>,
+}
+
+fn bounded_actions(model: &PolicyModel, mask: &[Vec<bool>]) -> Result<Vec<usize>, ProposerError> {
+    if mask.len() != model.actions.len()
+        || mask
+            .iter()
+            .zip(&model.actions)
+            .any(|(m, a)| m.len() != a.outcomes.len())
+    {
+        return Err(ProposerError::InvalidInput(
+            "recovery clock dimensions".into(),
+        ));
+    }
+    Ok(mask
+        .iter()
+        .enumerate()
+        .filter_map(|(a, row)| {
+            let unbounded = model.laws.iter().any(|law| {
+                row.iter()
+                    .zip(&law.probabilities[a])
+                    .any(|(c, p)| *c && p.is_positive())
+            });
+            (!unbounded).then_some(a)
+        })
+        .collect())
+}
+
+fn restrict(rows: &[Vec<PolicyActionMoments>], ids: &[usize]) -> Vec<Vec<PolicyActionMoments>> {
+    rows.iter()
+        .map(|row| ids.iter().map(|&a| row[a].clone()).collect())
+        .collect()
+}
+
+fn combine(
+    rows: &[Vec<PolicyActionMoments>],
+    right_censored: Vec<Vec<bool>>,
+    endpoints: ReleaseSolution,
+    bounded_actions: Vec<usize>,
+    bounded: Option<ReleaseSolution>,
+) -> Result<RecoverySolution, ProposerError> {
+    // For any strategy using a marked path with positive mass, a single
+    // admissible law can stretch its expected time without bound. Negative
+    // gain is worst at the shortest time. Thus V=max(V_B,min(0,V_all)).
+    let mut lower = endpoints.lower.min(&Q::zero());
+    let mut upper = endpoints.upper.min(&Q::zero());
+    let mut x = endpoints.action_probability.clone();
+    if let Some(b) = &bounded {
+        upper = upper.max(&b.upper);
+        if !q_lt(&b.lower, &lower) {
+            x.fill(Q::zero());
+            for (&i, p) in bounded_actions.iter().zip(&b.action_probability) {
+                x[i] = p.clone();
+            }
+            lower = b.lower.clone();
+        }
+    }
+    let mut pure = Vec::new();
+    for a in 0..x.len() {
+        let cap = |v: Q| {
+            if bounded_actions.binary_search(&a).is_ok() {
+                v
+            } else {
+                v.min(&Q::zero())
+            }
+        };
+        pure.push((
+            cap(minimum(
+                rows.iter().map(|r| q_div(&r[a].gain_lower, &r[a].duration)),
+            )?),
+            cap(minimum(
+                rows.iter().map(|r| q_div(&r[a].gain_upper, &r[a].duration)),
+            )?),
+        ));
+    }
+    Ok(RecoverySolution {
+        action_probability: x,
+        lower,
+        upper,
+        endpoints,
+        bounded_actions,
+        bounded,
+        right_censored,
+        pure,
+    })
+}
+
+pub fn solve_recovery(
+    model: &PolicyModel,
+    mask: &[Vec<bool>],
+    terms: u64,
+    gap: &Q,
+) -> Result<RecoverySolution, ProposerError> {
+    if !gap.is_positive()
+        || model.coordinates != PolicyCoordinates::NativeBalances
+        || model.actions.iter().any(|a| a.from_state != 0)
+    {
+        return Err(ProposerError::InvalidInput(
+            "invalid native recovery game".into(),
+        ));
+    }
+    let rows = verdict_to_result(derive_policy_moments(model, terms))?;
+    let ids = bounded_actions(model, mask)?;
+    let endpoints = solve_moments(&rows, terms, gap)?;
+    let bounded = if ids.is_empty() {
+        None
+    } else if ids.len() == model.actions.len() {
+        Some(endpoints.clone())
+    } else {
+        Some(solve_moments(&restrict(&rows, &ids), terms, gap)?)
+    };
+    combine(&rows, mask.to_vec(), endpoints, ids, bounded)
+}
+
+/// Recompute cash, time exposure and support from the supplied evidence.
+/// No reoptimization or reliance on a solver success flag.
+pub fn verify_recovery(
+    model: &PolicyModel,
+    mask: &[Vec<bool>],
+    s: &RecoverySolution,
+    gap: &Q,
+) -> Result<(), ProposerError> {
+    if model.coordinates != PolicyCoordinates::NativeBalances
+        || model.actions.iter().any(|a| a.from_state != 0)
+    {
+        return Err(ProposerError::InvalidInput(
+            "different recovery domain".into(),
+        ));
+    }
+    let rows = verdict_to_result(derive_policy_moments(model, s.endpoints.log_terms))?;
+    let ids = bounded_actions(model, mask)?;
+    verify_rates(&rows, &s.endpoints, gap)?;
+    match &s.bounded {
+        Some(b) if !ids.is_empty() && b.log_terms == s.endpoints.log_terms => {
+            verify_rates(&restrict(&rows, &ids), b, gap)?
+        }
+        None if ids.is_empty() => (),
+        _ => {
+            return Err(ProposerError::VerificationFailed(
+                "invalid bounded action witness".into(),
+            ))
+        }
+    }
+    if &combine(
+        &rows,
+        mask.to_vec(),
+        s.endpoints.clone(),
+        ids,
+        s.bounded.clone(),
+    )? != s
+    {
+        return Err(ProposerError::VerificationFailed(
+            "invalid completion bracket".into(),
+        ));
+    }
+    Ok(())
 }
