@@ -11,8 +11,13 @@ import SemArb.World.LiquidityRepresentation
 import SemArb.World.BarrierEnvelope
 import SemArb.World.ContinuingPolicyDual
 import SemArb.World.MixedRankProduct
+import SemArb.World.SettlementCells
+import SemArb.World.PairSemiring
 import SemArb.CapacityComboVoI
 import SemArb.CombinatorialDealership
+import SemArb.CpsWealth
+import SemArb.ThresholdCombo
+import SemArb.FactorCertificates
 import S1.CorpusClosure
 import S1.CanonicalRealization
 import Lean.Util.CollectAxioms
@@ -41,7 +46,9 @@ open Lean in
     "SemArb.World.Conservation", "SemArb.World.GrowthCertificate",
     "SemArb.World.PolicyCertificate", "SemArb.World.PolicyFinite",
     "SemArb.World.LiquidityRepresentation", "SemArb.World.BarrierEnvelope",
-    "SemArb.World.ContinuingPolicyDual", "SemArb.World.MixedRankProduct"]
+    "SemArb.World.ContinuingPolicyDual", "SemArb.World.MixedRankProduct",
+    "SemArb.World.SettlementCells", "SemArb.World.PairSemiring",
+    "SemArb.CpsWealth", "SemArb.ThresholdCombo", "SemArb.FactorCertificates"]
   let mut audited : List String := []
   let mut theorems := 0
   let mut definitions := 0

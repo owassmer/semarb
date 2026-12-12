@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod amount;
 pub mod certificate;
+pub mod circuit;
 pub mod conservation;
 pub mod cumulative;
 pub mod decimal;

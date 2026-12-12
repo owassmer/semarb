@@ -243,6 +243,24 @@ representation and their corresponding support/fee certificates. Supplying an af
 benchmark charge does not establish a venue's fee schedule. Static support coverage is a
 compiler obligation, not a Boolean flag accepted by the checker.
 
+### Normalized settlement circuits
+
+`exact::circuit::check` consumes observations, their units, the sort of every slot,
+shallow `ScalarExpr<usize>` instructions and ordered guarded outputs. Only unit-scale
+ratios enter the normalized interface. Predicates take 0 or 1, scalar observations
+and active awards lie in [0,1], and intermediate counts and differences need not.
+Every operand must name a prior slot, including the unused arms of a choice.
+Missing observations propagate through dependent steps, but a zero divisor selects
+only its declared alternative. A successful absent output means its guard was false;
+an unobserved active output or guard instead rejects the request. The caller must
+request the eligibility and clause guards independently of the payment slots.
+
+`SemArb.Realization.Circuit.check_spec` proves that, for a validated program with
+in-bounds references and sufficient machine capacity, each successful projection
+agrees in order and value with every rational completion of the observed inputs
+and the graph equations. This neither chooses a legal interpretation nor licenses
+an issuer, a complementary payment, release time, funding or execution.
+
 ### Issued joint laws at the economic cut
 
 The production entry point accepts an optional assessment and always returns the
@@ -336,6 +354,24 @@ identified shadow result or error. `--persist-economic` retains the existing exa
 record schema. A paired artifact is not an exact decision record. The shadow commits
 the shared compiled source identity and retains its own complete numerical problem,
 avoiding a second copy of the account and source graph.
+
+Continuous read-only observation and cold verification use a separate directory:
+
+~~~sh
+desk shadow TAPE --shadow-output DIRECTORY
+desk verify-shadow TAPE --shadow-output DIRECTORY
+~~~
+
+The ordinary tail decision remains exact-only. For each distinct joint forecast
+receipt, the observer advances an independent journal through that physical issue
+and reopens the authenticated desk at the earlier exclusive evidence cut. It writes
+one synced file per tape identity and physical issue sequence. A calibration refusal
+(e.g. no prior settled stake) is recorded separately from a paired valuation. A
+retransmission creates no additional pair. A restart compares existing bytes rather
+than replacing them. Verification requires every expected file, compares every byte
+including the end of the file, and refuses a run with zero successful pairs. These
+are replayable conditional studies, not production approvals. They require the
+original journal prefix and immutable model and source blobs to remain readable.
 
 The assessment supplies a settlement law. Continuing-policy valuation additionally
 needs source-bound action-conditional execution, funding and release paths, elapsed

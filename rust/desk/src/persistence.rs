@@ -168,7 +168,8 @@ fn include_record(out: &mut BTreeSet<u64>, record: &Mag, cut: u64) -> Result<(),
 pub fn evidence_dependencies(view: &View) -> Result<Vec<Seq>, String> {
     let cut = view.cut_u64();
     let mut records = BTreeSet::new();
-    for listing in view.listings() {
+    // Include inherited parent evidence too, but keep only its sequence numbers.
+    for listing in view.resolved_listings() {
         for record in &listing.records {
             include_record(&mut records, record, cut)?;
         }
@@ -390,6 +391,62 @@ impl<R: Read> Write for PayloadComparison<R> {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// A paired study lives outside the authoritative tape. Publish only a complete synced
+/// file, never replace an existing claim, and independently reproduce every byte on replay.
+pub(crate) fn comparison_file(
+    path: &Path,
+    verify: bool,
+    write: impl Fn(&mut dyn Write) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{BufWriter, ErrorKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let io = |e: std::io::Error| format!("assessment {}: {e}", path.display());
+    let compare = |file| {
+        let mut cmp = PayloadComparison::new(BufReader::new(file));
+        write(&mut cmp)?;
+        cmp.finish().map(|_| ())
+    };
+    match File::open(path) {
+        Ok(file) => return compare(file),
+        Err(e) if !verify && e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let dir = path.parent().ok_or("assessment file has no directory")?;
+    fs::create_dir_all(dir).map_err(io)?;
+    let (tmp, file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".assessment-{}-{id}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(e)),
+        }
+    };
+    let publish = (|| {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        writer.flush().map_err(io)?;
+        writer.get_ref().sync_all().map_err(io)?;
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                compare(File::open(path).map_err(io)?)
+            }
+            Err(e) => Err(io(e)),
+        }
+    })();
+    let removed = fs::remove_file(tmp);
+    publish?;
+    removed.map_err(io)?;
+    File::open(dir).and_then(|f| f.sync_all()).map_err(io)
 }
 
 fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<R, String> {

@@ -12705,6 +12705,783 @@ def certificate.check_lp_solution
       certificate.check_lp_unbounded a b c s s1
   | certificate.Check.Err reason => ok (certificate.Verdict.Rejected reason)
 
+/-- [exact::circuit::{impl core::clone::Clone for exact::circuit::Sort}::clone]:
+    Source: 'exact/src/circuit.rs', lines 19:9-19:14
+    Visibility: public -/
+def circuit.Sort.Insts.CoreCloneClone.clone
+  (self : circuit.Sort) : Result circuit.Sort := do
+  ok self
+
+/-- Trait implementation: [exact::circuit::{impl core::clone::Clone for exact::circuit::Sort}]
+    Source: 'exact/src/circuit.rs', lines 19:9-19:14 -/
+@[reducible]
+def circuit.Sort.Insts.CoreCloneClone : core.clone.Clone circuit.Sort := {
+  clone := circuit.Sort.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::circuit::{impl core::marker::Copy for exact::circuit::Sort}]
+    Source: 'exact/src/circuit.rs', lines 19:16-19:20 -/
+@[reducible]
+def circuit.Sort.Insts.CoreMarkerCopy : core.marker.Copy circuit.Sort := {
+  cloneInst := circuit.Sort.Insts.CoreCloneClone
+}
+
+/-- [exact::circuit::{impl core::cmp::PartialEq<exact::circuit::Sort> for exact::circuit::Sort}::eq]:
+    Source: 'exact/src/circuit.rs', lines 19:22-19:31
+    Visibility: public -/
+def circuit.Sort.Insts.CoreCmpPartialEqSort.eq
+  (self : circuit.Sort) (other : circuit.Sort) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::circuit::{impl core::cmp::PartialEq<exact::circuit::Sort> for exact::circuit::Sort}]
+    Source: 'exact/src/circuit.rs', lines 19:22-19:31 -/
+@[reducible]
+def circuit.Sort.Insts.CoreCmpPartialEqSort : core.cmp.PartialEq circuit.Sort
+  circuit.Sort := {
+  eq := circuit.Sort.Insts.CoreCmpPartialEqSort.eq
+}
+
+/-- Trait implementation: [exact::circuit::{impl core::marker::StructuralPartialEq for exact::circuit::Sort}]
+    Source: 'exact/src/circuit.rs', lines 19:22-19:31 -/
+@[reducible]
+def circuit.Sort.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq circuit.Sort := {
+}
+
+/-- Trait implementation: [exact::circuit::{impl core::cmp::Eq for exact::circuit::Sort}]
+    Source: 'exact/src/circuit.rs', lines 19:33-19:35 -/
+@[reducible]
+impl_def circuit.Sort.Insts.CoreCmpEq : core.cmp.Eq circuit.Sort := {
+  partialEqInst := circuit.Sort.Insts.CoreCmpPartialEqSort
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    circuit.Sort.Insts.CoreCmpEq
+}
+
+/-- [exact::unit::{exact::unit::UnitSpec}::scale]:
+    Source: 'exact/src/unit.rs', lines 84:4-86:5
+    Visibility: public -/
+def unit.UnitSpec.impl.scale (self : unit.UnitSpec) : Result num.PosQ := do
+  ok self.scale
+
+/-- [exact::unit::{exact::unit::UnitSpec}::denominator]:
+    Source: 'exact/src/unit.rs', lines 80:4-82:5
+    Visibility: public -/
+def unit.UnitSpec.impl.denominator
+  (self : unit.UnitSpec) : Result unit.Denominator := do
+  ok self.denominator
+
+/-- [exact::unit::{exact::unit::UnitSpec}::numerator]:
+    Source: 'exact/src/unit.rs', lines 76:4-78:5
+    Visibility: public -/
+def unit.UnitSpec.impl.numerator
+  (self : unit.UnitSpec) : Result unit.Dimension := do
+  ok self.numerator
+
+/-- [exact::num::{exact::num::PosQ}::denom]:
+    Source: 'exact/src/num.rs', lines 791:4-793:5
+    Visibility: public -/
+def num.PosQ.impl.denom (self : num.PosQ) : Result num.PosMag := do
+  ok self.denom
+
+/-- [exact::num::{exact::num::PosQ}::numer]:
+    Source: 'exact/src/num.rs', lines 787:4-789:5
+    Visibility: public -/
+def num.PosQ.impl.numer (self : num.PosQ) : Result num.PosMag := do
+  ok self.numer
+
+/-- [exact::num::{exact::num::Mag}::is_one]:
+    Source: 'exact/src/num.rs', lines 216:4-221:5
+    Visibility: public -/
+def num.Mag.is_one (self : num.Mag) : Result Bool := do
+  match self with
+  | num.Mag.Small value => ok (value = 1#u64)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::num::{exact::num::PosMag}::is_one]:
+    Source: 'exact/src/num.rs', lines 551:4-553:5
+    Visibility: public -/
+def num.PosMag.is_one (self : num.PosMag) : Result Bool := do
+  num.Mag.is_one self.mag
+
+/-- [exact::circuit::normalized]:
+    Source: 'exact/src/circuit.rs', lines 35:0-40:1 -/
+def circuit.normalized (spec : unit.UnitSpec) : Result Bool := do
+  let d ← unit.UnitSpec.impl.numerator spec
+  let b ←
+    match d with
+    | unit.Dimension.Asset _ => ok false
+    | unit.Dimension.Nanoseconds => ok false
+    | unit.Dimension.Ratio => ok true
+    | unit.Dimension.Probability => ok false
+    | unit.Dimension.Count => ok false
+  if b
+  then
+    let d1 ← unit.UnitSpec.impl.denominator spec
+    let b1 ←
+      match d1 with
+      | unit.Denominator.One => ok true
+      | unit.Denominator.Of _ => ok false
+    if b1
+    then
+      let pq ← unit.UnitSpec.impl.scale spec
+      let pm ← num.PosQ.impl.numer pq
+      let b2 ← num.PosMag.is_one pm
+      if b2
+      then let pm1 ← num.PosQ.impl.denom pq
+           num.PosMag.is_one pm1
+      else ok false
+    else ok false
+  else ok false
+
+/-- [exact::circuit::in_domain]:
+    Source: 'exact/src/circuit.rs', lines 42:0-51:1 -/
+def circuit.in_domain (value : num.Q) (sort : circuit.Sort) : Result Bool := do
+  let q ← num.Q.one
+  let c ← num.Q.compare value q
+  match c with
+  | num.Cmp.Less =>
+    match sort with
+    | circuit.Sort.Flag => num.Q.is_zero value
+    | circuit.Sort.Scalar => let b ← num.Q.is_negative value
+                             ok (¬ b)
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::circuit::operand]:
+    Source: 'exact/src/circuit.rs', lines 54:0-67:1 -/
+def circuit.operand
+  (expr : amount.ScalarExpr Std.Usize) (sorts : Slice circuit.Sort)
+  («end» : Std.Usize) (sort : circuit.Sort) :
+  Result Bool
+  := do
+  match expr with
+  | amount.ScalarExpr.Const _ => ok false
+  | amount.ScalarExpr.Input «name» =>
+    if «name» < «end»
+    then
+      let s ← Slice.index_usize sorts «name»
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq s sort
+    else ok false
+  | amount.ScalarExpr.Add _ _ => ok false
+  | amount.ScalarExpr.Mul _ _ => ok false
+  | amount.ScalarExpr.Neg _ => ok false
+  | amount.ScalarExpr.DivOr _ _ _ => ok false
+  | amount.ScalarExpr.Least _ _ => ok false
+  | amount.ScalarExpr.Greatest _ _ => ok false
+  | amount.ScalarExpr.IfLe _ _ _ _ => ok false
+  | amount.ScalarExpr.Round _ _ _ => ok false
+
+/-- [exact::circuit::comparable]:
+    Source: 'exact/src/circuit.rs', lines 69:0-75:1 -/
+def circuit.comparable
+  (a : amount.ScalarExpr Std.Usize) (b : amount.ScalarExpr Std.Usize)
+  (sorts : Slice circuit.Sort) («end» : Std.Usize) :
+  Result Bool
+  := do
+  let b1 ← circuit.operand a sorts «end» circuit.Sort.Scalar
+  if b1
+  then circuit.operand b sorts «end» circuit.Sort.Scalar
+  else
+    let b2 ← circuit.operand a sorts «end» circuit.Sort.Flag
+    if b2
+    then circuit.operand b sorts «end» circuit.Sort.Flag
+    else ok false
+
+/-- [exact::circuit::well_sorted]:
+    Source: 'exact/src/circuit.rs', lines 77:0-108:1 -/
+def circuit.well_sorted
+  (expr : amount.ScalarExpr Std.Usize) (sorts : Slice circuit.Sort)
+  («end» : Std.Usize) :
+  Result Bool
+  := do
+  let sort ← Slice.index_usize sorts «end»
+  match expr with
+  | amount.ScalarExpr.Const value =>
+    let b ←
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq sort circuit.Sort.Scalar
+    if b
+    then ok true
+    else circuit.in_domain value sort
+  | amount.ScalarExpr.Input _ => circuit.operand expr sorts «end» sort
+  | amount.ScalarExpr.Add a b =>
+    let b1 ←
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq sort circuit.Sort.Scalar
+    if b1
+    then
+      let b2 ← circuit.operand a sorts «end» sort
+      if b2
+      then circuit.operand b sorts «end» sort
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Mul a b =>
+    let b1 ←
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq sort circuit.Sort.Scalar
+    if b1
+    then
+      let b2 ← circuit.operand a sorts «end» sort
+      if b2
+      then circuit.operand b sorts «end» sort
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Neg a =>
+    let b ←
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq sort circuit.Sort.Scalar
+    if b
+    then circuit.operand a sorts «end» sort
+    else ok false
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let b1 ←
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq sort circuit.Sort.Scalar
+    if b1
+    then
+      let b2 ← circuit.operand a sorts «end» sort
+      if b2
+      then
+        let b3 ← circuit.operand b sorts «end» sort
+        if b3
+        then circuit.operand otherwise sorts «end» sort
+        else ok false
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Least a b =>
+    let b1 ← circuit.operand a sorts «end» sort
+    if b1
+    then circuit.operand b sorts «end» sort
+    else ok false
+  | amount.ScalarExpr.Greatest a b =>
+    let b1 ← circuit.operand a sorts «end» sort
+    if b1
+    then circuit.operand b sorts «end» sort
+    else ok false
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let b1 ← circuit.comparable a b sorts «end»
+    if b1
+    then
+      let b2 ← circuit.operand when_le sorts «end» sort
+      if b2
+      then circuit.operand otherwise sorts «end» sort
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Round _ _ a =>
+    let b ←
+      circuit.Sort.Insts.CoreCmpPartialEqSort.eq sort circuit.Sort.Scalar
+    if b
+    then circuit.operand a sorts «end» sort
+    else ok false
+
+/-- [exact::circuit::valid_output]:
+    Source: 'exact/src/circuit.rs', lines 110:0-119:1 -/
+def circuit.valid_output
+  (out : circuit.Output) (sorts : Slice circuit.Sort) : Result Bool := do
+  let i := Slice.len sorts
+  if out.slot < i
+  then
+    let s ← Slice.index_usize sorts out.slot
+    let b ← circuit.Sort.Insts.CoreCmpPartialEqSort.eq s out.sort
+    if b
+    then
+      match out.guard with
+      | opt.Opt.None => ok true
+      | opt.Opt.Some value =>
+        let i1 := Slice.len sorts
+        if value < i1
+        then
+          let s1 ← Slice.index_usize sorts value
+          circuit.Sort.Insts.CoreCmpPartialEqSort.eq s1 circuit.Sort.Flag
+        else ok false
+    else ok false
+  else ok false
+
+/-- [exact::circuit::normalized_units]: loop body 0:
+    Source: 'exact/src/circuit.rs', lines 123:4-130:1 -/
+@[rust_loop_body]
+def circuit.normalized_units_loop.body
+  (units : Slice unit.UnitSpec) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len units
+  if i < i1
+  then
+    let us ← Slice.index_usize units i
+    let b ← circuit.normalized us
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::circuit::normalized_units]: loop 0:
+    Source: 'exact/src/circuit.rs', lines 123:4-130:1 -/
+@[rust_loop]
+def circuit.normalized_units_loop
+  (units : Slice unit.UnitSpec) (i : Std.Usize) : Result Bool := do
+  loop
+    (fun i1 => circuit.normalized_units_loop.body units i1)
+    i
+
+/-- [exact::circuit::normalized_units]:
+    Source: 'exact/src/circuit.rs', lines 121:0-130:1 -/
+@[reducible]
+def circuit.normalized_units (units : Slice unit.UnitSpec) : Result Bool := do
+  circuit.normalized_units_loop units 0#usize
+
+/-- [exact::circuit::valid_steps]: loop body 0:
+    Source: 'exact/src/circuit.rs', lines 134:4-141:1 -/
+@[rust_loop_body]
+def circuit.valid_steps_loop.body
+  (start : Std.Usize) (sorts : Slice circuit.Sort)
+  (steps : Slice (amount.ScalarExpr Std.Usize)) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len steps
+  if i < i1
+  then
+    let se ← Slice.index_usize steps i
+    let i2 ← start + i
+    let b ← circuit.well_sorted se sorts i2
+    if b
+    then let i3 ← i + 1#usize
+         ok (cont i3)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::circuit::valid_steps]: loop 0:
+    Source: 'exact/src/circuit.rs', lines 134:4-141:1 -/
+@[rust_loop]
+def circuit.valid_steps_loop
+  (start : Std.Usize) (sorts : Slice circuit.Sort)
+  (steps : Slice (amount.ScalarExpr Std.Usize)) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => circuit.valid_steps_loop.body start sorts steps i1)
+    i
+
+/-- [exact::circuit::valid_steps]:
+    Source: 'exact/src/circuit.rs', lines 132:0-141:1 -/
+@[reducible]
+def circuit.valid_steps
+  (start : Std.Usize) (sorts : Slice circuit.Sort)
+  (steps : Slice (amount.ScalarExpr Std.Usize)) :
+  Result Bool
+  := do
+  circuit.valid_steps_loop start sorts steps 0#usize
+
+/-- [exact::circuit::valid_outputs]: loop body 0:
+    Source: 'exact/src/circuit.rs', lines 145:4-152:1 -/
+@[rust_loop_body]
+def circuit.valid_outputs_loop.body
+  (outputs : Slice circuit.Output) (sorts : Slice circuit.Sort) (i : Std.Usize)
+  :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len outputs
+  if i < i1
+  then
+    let o ← Slice.index_usize outputs i
+    let b ← circuit.valid_output o sorts
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::circuit::valid_outputs]: loop 0:
+    Source: 'exact/src/circuit.rs', lines 145:4-152:1 -/
+@[rust_loop]
+def circuit.valid_outputs_loop
+  (outputs : Slice circuit.Output) (sorts : Slice circuit.Sort) (i : Std.Usize)
+  :
+  Result Bool
+  := do
+  loop
+    (fun i1 => circuit.valid_outputs_loop.body outputs sorts i1)
+    i
+
+/-- [exact::circuit::valid_outputs]:
+    Source: 'exact/src/circuit.rs', lines 143:0-152:1 -/
+@[reducible]
+def circuit.valid_outputs
+  (outputs : Slice circuit.Output) (sorts : Slice circuit.Sort) :
+  Result Bool
+  := do
+  circuit.valid_outputs_loop outputs sorts 0#usize
+
+/-- [exact::circuit::validate]:
+    Source: 'exact/src/circuit.rs', lines 156:0-188:1
+    Visibility: public -/
+def circuit.validate
+  (units : Slice unit.UnitSpec) (sorts : Slice circuit.Sort)
+  (steps : Slice (amount.ScalarExpr Std.Usize))
+  (outputs : Slice circuit.Output) :
+  Result (certificate.Verdict Unit)
+  := do
+  let b ← core.slice.Slice.is_empty outputs
+  if b
+  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyInput)
+  else
+    let i := Slice.len units
+    let i1 := Slice.len sorts
+    if i > i1
+    then
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.DimensionMismatch)
+    else
+      let i2 := Slice.len sorts
+      let i3 := Slice.len units
+      let i4 ← i2 - i3
+      let i5 := Slice.len steps
+      if i4 != i5
+      then
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.DimensionMismatch)
+      else
+        let b1 ← circuit.normalized_units units
+        if b1
+        then
+          let i6 := Slice.len units
+          let b2 ← circuit.valid_steps i6 sorts steps
+          if b2
+          then
+            let b3 ← circuit.valid_outputs outputs sorts
+            if b3
+            then ok (certificate.Verdict.Established ())
+            else
+              ok (certificate.Verdict.Rejected
+                certificate.RejectReason.InvalidProjection)
+          else
+            ok (certificate.Verdict.Rejected
+              certificate.RejectReason.InvalidBasis)
+        else
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.DimensionMismatch)
+
+/-- [exact::circuit::read]:
+    Source: 'exact/src/circuit.rs', lines 190:0-203:1 -/
+def circuit.read
+  (frame : Slice (opt.Opt num.Q)) (expr : amount.ScalarExpr Std.Usize) :
+  Result (opt.Opt num.Q)
+  := do
+  match expr with
+  | amount.ScalarExpr.Const _ => ok opt.Opt.None
+  | amount.ScalarExpr.Input «name» =>
+    let o ← Slice.index_usize frame «name»
+    opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone o
+  | amount.ScalarExpr.Add _ _ => ok opt.Opt.None
+  | amount.ScalarExpr.Mul _ _ => ok opt.Opt.None
+  | amount.ScalarExpr.Neg _ => ok opt.Opt.None
+  | amount.ScalarExpr.DivOr _ _ _ => ok opt.Opt.None
+  | amount.ScalarExpr.Least _ _ => ok opt.Opt.None
+  | amount.ScalarExpr.Greatest _ _ => ok opt.Opt.None
+  | amount.ScalarExpr.IfLe _ _ _ _ => ok opt.Opt.None
+  | amount.ScalarExpr.Round _ _ _ => ok opt.Opt.None
+
+/-- [exact::circuit::combine]:
+    Source: 'exact/src/circuit.rs', lines 205:0-215:1 -/
+def circuit.combine
+  (frame : Slice (opt.Opt num.Q)) (op : amount.LegCombine)
+  (a : amount.ScalarExpr Std.Usize) (b : amount.ScalarExpr Std.Usize) :
+  Result (opt.Opt num.Q)
+  := do
+  let o ← circuit.read frame a
+  match o with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some x =>
+    let o1 ← circuit.read frame b
+    match o1 with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some y =>
+      let q ← amount.LegCombine.step op x y
+      ok (opt.Opt.Some q)
+
+/-- [exact::circuit::evaluate_step]:
+    Source: 'exact/src/circuit.rs', lines 219:0-267:1 -/
+def circuit.evaluate_step
+  (frame : Slice (opt.Opt num.Q)) (expr : amount.ScalarExpr Std.Usize) :
+  Result (opt.Opt num.Q)
+  := do
+  match expr with
+  | amount.ScalarExpr.Const value =>
+    let q ← num.Q.Insts.CoreCloneClone.clone value
+    ok (opt.Opt.Some q)
+  | amount.ScalarExpr.Input _ => circuit.read frame expr
+  | amount.ScalarExpr.Add a b =>
+    circuit.combine frame amount.LegCombine.Sum a b
+  | amount.ScalarExpr.Mul a b =>
+    circuit.combine frame amount.LegCombine.Product a b
+  | amount.ScalarExpr.Neg a =>
+    let o ← circuit.read frame a
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value => let q ← num.Q.neg value
+                            ok (opt.Opt.Some q)
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let o ← circuit.read frame b
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some q =>
+      match q with
+      | num.Q.Zero => circuit.read frame otherwise
+      | num.Q.Of sign size =>
+        let o1 ← circuit.read frame a
+        match o1 with
+        | opt.Opt.None => ok opt.Opt.None
+        | opt.Opt.Some value =>
+          let q1 ← num.Q.over value sign size
+          ok (opt.Opt.Some q1)
+  | amount.ScalarExpr.Least a b =>
+    circuit.combine frame amount.LegCombine.Least a b
+  | amount.ScalarExpr.Greatest a b =>
+    circuit.combine frame amount.LegCombine.Greatest a b
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let o ← circuit.read frame a
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some x =>
+      let o1 ← circuit.read frame b
+      match o1 with
+      | opt.Opt.None => ok opt.Opt.None
+      | opt.Opt.Some y =>
+        let c ← num.Q.compare x y
+        match c with
+        | num.Cmp.Less => circuit.read frame when_le
+        | num.Cmp.Equal => circuit.read frame when_le
+        | num.Cmp.Greater => circuit.read frame otherwise
+  | amount.ScalarExpr.Round mode quantum a =>
+    let o ← circuit.read frame a
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value =>
+      let q ← amount.Rounding.apply mode quantum value
+      ok (opt.Opt.Some q)
+
+/-- [exact::circuit::project]:
+    Source: 'exact/src/circuit.rs', lines 269:0-301:1 -/
+def circuit.project
+  (frame : Slice (opt.Opt num.Q)) (out : circuit.Output) :
+  Result (certificate.Verdict (opt.Opt num.Q))
+  := do
+  match out.guard with
+  | opt.Opt.None =>
+    let o ← Slice.index_usize frame out.slot
+    match o with
+    | opt.Opt.None =>
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.ConditioningUncovered)
+    | opt.Opt.Some value =>
+      let b ← circuit.in_domain value out.sort
+      if b
+      then
+        let q ← num.Q.Insts.CoreCloneClone.clone value
+        ok (certificate.Verdict.Established (opt.Opt.Some q))
+      else
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.PayoffRangeViolated)
+  | opt.Opt.Some guard =>
+    let o ← Slice.index_usize frame guard
+    match o with
+    | opt.Opt.None =>
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.ConditioningUncovered)
+    | opt.Opt.Some value =>
+      let b ← num.Q.is_zero value
+      if b
+      then ok (certificate.Verdict.Established opt.Opt.None)
+      else
+        let o1 ← Slice.index_usize frame out.slot
+        match o1 with
+        | opt.Opt.None =>
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.ConditioningUncovered)
+        | opt.Opt.Some value1 =>
+          let b1 ← circuit.in_domain value1 out.sort
+          if b1
+          then
+            let q ← num.Q.Insts.CoreCloneClone.clone value1
+            ok (certificate.Verdict.Established (opt.Opt.Some q))
+          else
+            ok (certificate.Verdict.Rejected
+              certificate.RejectReason.PayoffRangeViolated)
+
+/-- [exact::circuit::bind]: loop body 0:
+    Source: 'exact/src/circuit.rs', lines 306:4-316:1 -/
+@[rust_loop_body]
+def circuit.bind_loop.body
+  (inputs : Slice (opt.Opt num.Q)) (sorts : Slice circuit.Sort)
+  (frame : alloc.vec.Vec (opt.Opt num.Q)) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (opt.Opt num.Q)) × Std.Usize) (opt.Opt
+    (alloc.vec.Vec (opt.Opt num.Q))))
+  := do
+  let i1 := Slice.len inputs
+  if i < i1
+  then
+    let o ← Slice.index_usize inputs i
+    match o with
+    | opt.Opt.None =>
+      let o1 ←
+        opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone o
+      let frame1 ← alloc.vec.Vec.push frame o1
+      let i2 ← i + 1#usize
+      ok (cont (frame1, i2))
+    | opt.Opt.Some value =>
+      let s ← Slice.index_usize sorts i
+      let b ← circuit.in_domain value s
+      if b
+      then
+        let o1 ←
+          opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone o
+        let frame1 ← alloc.vec.Vec.push frame o1
+        let i2 ← i + 1#usize
+        ok (cont (frame1, i2))
+      else ok (done opt.Opt.None)
+  else ok (done (opt.Opt.Some frame))
+
+/-- [exact::circuit::bind]: loop 0:
+    Source: 'exact/src/circuit.rs', lines 306:4-316:1 -/
+@[rust_loop]
+def circuit.bind_loop
+  (inputs : Slice (opt.Opt num.Q)) (sorts : Slice circuit.Sort)
+  (frame : alloc.vec.Vec (opt.Opt num.Q)) (i : Std.Usize) :
+  Result (opt.Opt (alloc.vec.Vec (opt.Opt num.Q)))
+  := do
+  loop
+    (fun (frame1, i1) => circuit.bind_loop.body inputs sorts frame1 i1)
+    (frame, i)
+
+/-- [exact::circuit::bind]:
+    Source: 'exact/src/circuit.rs', lines 303:0-316:1 -/
+@[reducible]
+def circuit.bind
+  (inputs : Slice (opt.Opt num.Q)) (sorts : Slice circuit.Sort) :
+  Result (opt.Opt (alloc.vec.Vec (opt.Opt num.Q)))
+  := do
+  circuit.bind_loop inputs sorts (alloc.vec.Vec.new (opt.Opt num.Q)) 0#usize
+
+/-- [exact::circuit::evaluate]: loop body 0:
+    Source: 'exact/src/circuit.rs', lines 320:4-324:5 -/
+@[rust_loop_body]
+def circuit.evaluate_loop.body
+  (steps : Slice (amount.ScalarExpr Std.Usize))
+  (frame : alloc.vec.Vec (opt.Opt num.Q)) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (opt.Opt num.Q)) × Std.Usize)
+    (alloc.vec.Vec (opt.Opt num.Q)))
+  := do
+  let i1 := Slice.len steps
+  if i < i1
+  then
+    let s := alloc.vec.Vec.deref frame
+    let se ← Slice.index_usize steps i
+    let value ← circuit.evaluate_step s se
+    let frame1 ← alloc.vec.Vec.push frame value
+    let i2 ← i + 1#usize
+    ok (cont (frame1, i2))
+  else ok (done frame)
+
+/-- [exact::circuit::evaluate]: loop 0:
+    Source: 'exact/src/circuit.rs', lines 320:4-324:5 -/
+@[rust_loop]
+def circuit.evaluate_loop
+  (frame : alloc.vec.Vec (opt.Opt num.Q))
+  (steps : Slice (amount.ScalarExpr Std.Usize)) (i : Std.Usize) :
+  Result (alloc.vec.Vec (opt.Opt num.Q))
+  := do
+  loop
+    (fun (frame1, i1) => circuit.evaluate_loop.body steps frame1 i1)
+    (frame, i)
+
+/-- [exact::circuit::evaluate]:
+    Source: 'exact/src/circuit.rs', lines 318:0-326:1 -/
+@[reducible]
+def circuit.evaluate
+  (frame : alloc.vec.Vec (opt.Opt num.Q))
+  (steps : Slice (amount.ScalarExpr Std.Usize)) :
+  Result (alloc.vec.Vec (opt.Opt num.Q))
+  := do
+  circuit.evaluate_loop frame steps 0#usize
+
+/-- [exact::circuit::project_all]: loop body 0:
+    Source: 'exact/src/circuit.rs', lines 371:4-390:1 -/
+@[rust_loop_body]
+def circuit.project_all_loop.body
+  (frame : Slice (opt.Opt num.Q)) (outputs : Slice circuit.Output)
+  (result : alloc.vec.Vec (opt.Opt num.Q)) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (opt.Opt num.Q)) × Std.Usize)
+    (certificate.Verdict (alloc.vec.Vec (opt.Opt num.Q))))
+  := do
+  let i := Slice.len outputs
+  if k < i
+  then
+    let o ← Slice.index_usize outputs k
+    let v ← circuit.project frame o
+    match v with
+    | certificate.Verdict.Established checked =>
+      let result1 ← alloc.vec.Vec.push result checked
+      let k1 ← k + 1#usize
+      ok (cont (result1, k1))
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (done (certificate.Verdict.Refuted kind loc violation))
+    | certificate.Verdict.Rejected reason =>
+      ok (done (certificate.Verdict.Rejected reason))
+  else ok (done (certificate.Verdict.Established result))
+
+/-- [exact::circuit::project_all]: loop 0:
+    Source: 'exact/src/circuit.rs', lines 371:4-390:1 -/
+@[rust_loop]
+def circuit.project_all_loop
+  (frame : Slice (opt.Opt num.Q)) (outputs : Slice circuit.Output)
+  (result : alloc.vec.Vec (opt.Opt num.Q)) (k : Std.Usize) :
+  Result (certificate.Verdict (alloc.vec.Vec (opt.Opt num.Q)))
+  := do
+  loop
+    (fun (result1, k1) => circuit.project_all_loop.body frame outputs result1
+      k1)
+    (result, k)
+
+/-- [exact::circuit::project_all]:
+    Source: 'exact/src/circuit.rs', lines 368:0-390:1 -/
+@[reducible]
+def circuit.project_all
+  (frame : Slice (opt.Opt num.Q)) (outputs : Slice circuit.Output) :
+  Result (certificate.Verdict (alloc.vec.Vec (opt.Opt num.Q)))
+  := do
+  circuit.project_all_loop frame outputs (alloc.vec.Vec.new (opt.Opt num.Q))
+    0#usize
+
+/-- [exact::circuit::check]:
+    Source: 'exact/src/circuit.rs', lines 330:0-366:1
+    Visibility: public -/
+def circuit.check
+  (inputs : Slice (opt.Opt num.Q)) (units : Slice unit.UnitSpec)
+  (sorts : Slice circuit.Sort) (steps : Slice (amount.ScalarExpr Std.Usize))
+  (outputs : Slice circuit.Output) :
+  Result (certificate.Verdict (alloc.vec.Vec (opt.Opt num.Q)))
+  := do
+  let i := Slice.len inputs
+  let i1 := Slice.len units
+  if i != i1
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.DimensionMismatch)
+  else
+    let v ← circuit.validate units sorts steps outputs
+    match v with
+    | certificate.Verdict.Established _ =>
+      let o ← circuit.bind inputs sorts
+      match o with
+      | opt.Opt.None =>
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.PayoffRangeViolated)
+      | opt.Opt.Some value =>
+        let frame ← circuit.evaluate value steps
+        let s := alloc.vec.Vec.deref frame
+        circuit.project_all s outputs
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
+
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::Coordinate}::clone]:
     Source: 'exact/src/conservation.rs', lines 24:9-24:14
     Visibility: public -/
@@ -20136,32 +20913,6 @@ def instant.UtcInstant.ends_at_or_before
   let i1 ← instant.UtcInstant.end high
   instant.at_or_before i i1
 
-/-- [exact::num::{exact::num::PosQ}::denom]:
-    Source: 'exact/src/num.rs', lines 791:4-793:5
-    Visibility: public -/
-def num.PosQ.impl.denom (self : num.PosQ) : Result num.PosMag := do
-  ok self.denom
-
-/-- [exact::num::{exact::num::PosQ}::numer]:
-    Source: 'exact/src/num.rs', lines 787:4-789:5
-    Visibility: public -/
-def num.PosQ.impl.numer (self : num.PosQ) : Result num.PosMag := do
-  ok self.numer
-
-/-- [exact::num::{exact::num::Mag}::is_one]:
-    Source: 'exact/src/num.rs', lines 216:4-221:5
-    Visibility: public -/
-def num.Mag.is_one (self : num.Mag) : Result Bool := do
-  match self with
-  | num.Mag.Small value => ok (value = 1#u64)
-  | num.Mag.Wide _ => ok false
-
-/-- [exact::num::{exact::num::PosMag}::is_one]:
-    Source: 'exact/src/num.rs', lines 551:4-553:5
-    Visibility: public -/
-def num.PosMag.is_one (self : num.PosMag) : Result Bool := do
-  num.Mag.is_one self.mag
-
 /-- [exact::instant::whole_nanoseconds]:
     Source: 'exact/src/instant.rs', lines 128:0-142:1 -/
 def instant.whole_nanoseconds (seconds : num.Q) : Result (Option num.Int) := do
@@ -21947,16 +22698,16 @@ def name.Source.impl.id (self : name.Source) : Result name.Scoped := do
 def name.State.impl.id (self : name.State) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Step}::id]:
-    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
-    Visibility: public -/
-def name.Step.impl.id (self : name.Step) : Result name.Scoped := do
-  ok self.id
-
 /-- [exact::name::{exact::name::Occurrence}::id]:
     Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Occurrence.impl.id (self : name.Occurrence) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Step}::id]:
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
+    Visibility: public -/
+def name.Step.impl.id (self : name.Step) : Result name.Scoped := do
   ok self.id
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Agreement}::clone]:
@@ -36225,26 +36976,6 @@ def unit.UnitSpec.of
   Result unit.UnitSpec
   := do
   ok { numerator, denominator, scale }
-
-/-- [exact::unit::{exact::unit::UnitSpec}::numerator]:
-    Source: 'exact/src/unit.rs', lines 76:4-78:5
-    Visibility: public -/
-def unit.UnitSpec.impl.numerator
-  (self : unit.UnitSpec) : Result unit.Dimension := do
-  ok self.numerator
-
-/-- [exact::unit::{exact::unit::UnitSpec}::denominator]:
-    Source: 'exact/src/unit.rs', lines 80:4-82:5
-    Visibility: public -/
-def unit.UnitSpec.impl.denominator
-  (self : unit.UnitSpec) : Result unit.Denominator := do
-  ok self.denominator
-
-/-- [exact::unit::{exact::unit::UnitSpec}::scale]:
-    Source: 'exact/src/unit.rs', lines 84:4-86:5
-    Visibility: public -/
-def unit.UnitSpec.impl.scale (self : unit.UnitSpec) : Result num.PosQ := do
-  ok self.scale
 
 /-- [exact::unit::{exact::unit::UnitSpec}::quantity]:
     Source: 'exact/src/unit.rs', lines 89:4-91:5

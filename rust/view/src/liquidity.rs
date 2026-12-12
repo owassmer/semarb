@@ -252,19 +252,21 @@ pub struct LiquidityInventory {
     eligible_books: BTreeMap<(String, Key), Agreement>,
 }
 
-#[derive(Clone)]
-struct PendingResource {
-    observation: BookObservation,
-    capacity: Q,
+// A price level borrows its quantity from the immutable cut. Every level on one book
+// shares its observation. The insertion index links a route to one pending resource;
+// published IDs are assigned only after conflict removal, in canonical key order.
+struct PendingResource<'a> {
+    index: usize,
+    observation: Arc<BookObservation>,
+    capacity: &'a Q,
     records: Arc<[Mag]>,
 }
 
-#[derive(Clone)]
-struct PendingRoute {
-    resource: NativeRouteKey,
-    capacity: Q,
-    observation: BookObservation,
-    native_observation: Option<BookObservation>,
+struct PendingRoute<'a> {
+    resource: usize,
+    capacity: &'a Q,
+    observation: Arc<BookObservation>,
+    native_observation: Option<Arc<BookObservation>>,
     mirror: Option<Arc<SharedBookMirrorBinding>>,
     records: Arc<[Mag]>,
 }
@@ -327,10 +329,13 @@ fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> boo
 impl LiquidityInventory {
     pub fn at(view: &View, at: &UtcInstant) -> Self {
         let mut inventory = Self::default();
-        let listings: BTreeMap<Key, Listing> = view
-            .listings()
-            .into_iter()
-            .map(|listing| (scoped_key(listing.agreement.id()), listing))
+        // A mirror can create a route even when no native book was received. Without a
+        // declared mirror rule every possible route must have its own full book.
+        let mirror_origins: BTreeSet<&str> = view
+            .venue_terms()
+            .values()
+            .filter(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
+            .map(|term| term.origin.as_str())
             .collect();
         let mut origins: BTreeSet<String> = view
             .books()
@@ -345,28 +350,41 @@ impl LiquidityInventory {
         let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
         let mut conflicting_resources = BTreeSet::new();
         let mut conflicting_routes = BTreeSet::new();
-        for (origin, listing_key) in view.books().keys() {
-            if !listings.contains_key(listing_key) {
-                if let Some(book) = view.books().get(&(origin.clone(), listing_key.clone())) {
-                    inventory.obligations.push(LiquidityObligation {
-                        origin: origin.clone(),
-                        listing: book.listing.clone(),
-                        kind: LiquidityObligationKind::ListingMissing,
-                        records: book.records.clone(),
-                    });
-                }
+        for ((origin, key), book) in view.books() {
+            if !view.has_listing_key(key) {
+                inventory.obligations.push(LiquidityObligation {
+                    origin: origin.clone(),
+                    listing: book.listing.clone(),
+                    kind: LiquidityObligationKind::ListingMissing,
+                    records: book.records.clone(),
+                });
             }
         }
         for origin in origins {
             if view.is_in_maintenance(&origin) {
                 continue;
             }
-            for listing in listings.values() {
-                if retired(view, &origin, listing, at) {
+            let has_mirrors = mirror_origins.contains(origin.as_str());
+            let candidates: Box<dyn Iterator<Item = Listing> + '_> = if has_mirrors {
+                Box::new(view.resolved_listings())
+            } else {
+                Box::new(
+                    view.books()
+                        .values()
+                        .filter(|book| book.origin == origin)
+                        .filter_map(|book| view.listing(&book.listing)),
+                )
+            };
+            for listing in candidates {
+                if retired(view, &origin, &listing, at) {
                     continue;
                 }
-                let mirror = match view.shared_book_mirror_binding(&origin, &listing.agreement, at)
-                {
+                let binding = if has_mirrors {
+                    view.shared_book_mirror_binding(&origin, &listing.agreement, at)
+                } else {
+                    Ok(None)
+                };
+                let mirror = match binding {
                     Ok(binding) => binding.map(Arc::new),
                     Err(error) => {
                         inventory.obligations.push(LiquidityObligation {
@@ -396,7 +414,14 @@ impl LiquidityInventory {
                     }
                     continue;
                 };
-                let Some(canonical) = listings.get(&scoped_key(canonical_listing.id())) else {
+                let canonical_alias;
+                let canonical = if mirror.is_some() {
+                    canonical_alias = view.listing(canonical_listing);
+                    canonical_alias.as_ref()
+                } else {
+                    Some(&listing)
+                };
+                let Some(canonical) = canonical else {
                     inventory.obligations.push(LiquidityObligation {
                         origin: origin.clone(),
                         listing: canonical_listing.clone(),
@@ -412,9 +437,14 @@ impl LiquidityInventory {
                     (origin.clone(), scoped_key(listing.agreement.id())),
                     listing.agreement.clone(),
                 );
-                let observation = BookObservation::of(authority);
+                let observation = Arc::new(BookObservation::of(authority));
+                let native_observation = if mirror.is_none() {
+                    Some(observation.clone())
+                } else {
+                    native_book.map(|book| Arc::new(BookObservation::of(book)))
+                };
                 let authority_records = canonical_records
-                    .entry(observation.clone())
+                    .entry(observation.as_ref().clone())
                     .or_insert_with(|| Arc::from(listing_records(canonical, authority)))
                     .clone();
                 let records: Arc<[Mag]> = if mirror.is_none() {
@@ -456,8 +486,9 @@ impl LiquidityInventory {
                             side: native_side,
                             price: native_price,
                         };
-                        if let Some(existing) = resources.get(&canonical_key) {
-                            if existing.observation != observation || existing.capacity != level.qty
+                        let resource = if let Some(existing) = resources.get(&canonical_key) {
+                            if existing.observation != observation
+                                || existing.capacity != &level.qty
                             {
                                 conflicting_resources.insert(canonical_key.clone());
                                 inventory.obligations.push(LiquidityObligation {
@@ -469,21 +500,25 @@ impl LiquidityInventory {
                                     records: records.as_ref().to_vec(),
                                 });
                             }
+                            existing.index
                         } else {
+                            let index = resources.len();
                             resources.insert(
-                                canonical_key.clone(),
+                                canonical_key,
                                 PendingResource {
+                                    index,
                                     observation: observation.clone(),
-                                    capacity: level.qty.clone(),
+                                    capacity: &level.qty,
                                     records: authority_records.clone(),
                                 },
                             );
-                        }
+                            index
+                        };
                         let pending = PendingRoute {
-                            resource: canonical_key,
-                            capacity: level.qty.clone(),
+                            resource,
+                            capacity: &level.qty,
                             observation: observation.clone(),
-                            native_observation: native_book.map(BookObservation::of),
+                            native_observation: native_observation.clone(),
                             mirror: mirror.clone(),
                             records: records.clone(),
                         };
@@ -509,14 +544,18 @@ impl LiquidityInventory {
                 }
             }
         }
-        resources.retain(|key, _| !conflicting_resources.contains(key));
-        routes.retain(|key, route| {
-            !conflicting_routes.contains(key) && resources.contains_key(&route.resource)
-        });
-        let mut ids = BTreeMap::new();
+        drop(canonical_records);
+        let mut indices = vec![None; resources.len()];
+        let count = resources.len() - conflicting_resources.len();
+        inventory.resources.reserve_exact(count);
+        inventory.resource_bindings.reserve_exact(count);
         let mut source_ids: BTreeMap<(String, Key, u64, u64), u64> = BTreeMap::new();
         let mut observation_ids: BTreeMap<BookObservation, u64> = BTreeMap::new();
         for (key, pending) in resources {
+            if conflicting_resources.contains(&key) {
+                continue;
+            }
+            indices[pending.index] = Some(inventory.resources.len());
             let id =
                 u64::try_from(inventory.resources.len()).expect("resource inventory fits u64") + 1;
             let source_key = (
@@ -528,13 +567,13 @@ impl LiquidityInventory {
             let next_source =
                 u64::try_from(source_ids.len()).expect("source inventory fits u64") + 1;
             let source = *source_ids.entry(source_key).or_insert(next_source);
-            let observation = match observation_ids.get(&pending.observation) {
+            let observation = match observation_ids.get(pending.observation.as_ref()) {
                 Some(id) => *id,
                 None => {
                     let id = u64::try_from(observation_ids.len())
                         .expect("observation inventory fits u64")
                         + 1;
-                    observation_ids.insert(pending.observation.clone(), id);
+                    observation_ids.insert(pending.observation.as_ref().clone(), id);
                     id
                 }
             };
@@ -542,35 +581,46 @@ impl LiquidityInventory {
                 id,
                 source,
                 observation,
-                capacity: pending.capacity,
+                capacity: pending.capacity.clone(),
             });
             inventory.resource_bindings.push(ResourceBinding {
                 id,
-                key: resource_key(&key),
-                observation: pending.observation,
+                key: SharedResourceKey {
+                    origin: key.origin,
+                    canonical_listing: key.listing,
+                    canonical_side: key.side,
+                    canonical_price: key.price,
+                },
+                observation: pending.observation.as_ref().clone(),
                 records: pending.records,
             });
-            ids.insert(key, id);
         }
+        drop(source_ids);
+        drop(observation_ids);
+        routes.retain(|key, route| {
+            !conflicting_routes.contains(key) && indices[route.resource].is_some()
+        });
+        inventory.routes.reserve_exact(routes.len());
+        inventory.route_bindings.reserve_exact(routes.len());
         for (key, pending) in routes {
             let id = u64::try_from(inventory.routes.len()).expect("route inventory fits u64") + 1;
-            let resource_id = ids[&pending.resource];
-            let resource =
-                &inventory.resources[usize::try_from(resource_id - 1).expect("resource index")];
+            let index = indices[pending.resource].expect("retained resource");
+            let resource = &inventory.resources[index];
+            let resource_id = resource.id;
             inventory.routes.push(RouteCapacity {
                 id,
                 resource_id,
                 source: resource.source,
                 observation: resource.observation,
                 units: Q::one(),
-                capacity: pending.capacity,
+                capacity: pending.capacity.clone(),
             });
             inventory.route_bindings.push(RouteBinding {
                 id,
                 key,
-                resource_key: resource_key(&pending.resource),
-                authoritative: pending.observation,
-                native_observation: pending.native_observation,
+                resource_key: inventory.resource_bindings[index].key.clone(),
+                authoritative: pending.observation.as_ref().clone(),
+                native_observation: pending.native_observation.as_deref().cloned(),
                 mirror: pending.mirror,
                 records: pending.records,
             });

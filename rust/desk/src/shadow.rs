@@ -3,7 +3,11 @@
 //! There is no live order endpoint, synthetic opening balance or simulated fill here.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::decide::{decide_view, DecideConfig, ShadowAssessment};
+use crate::settlement::journal::Journal;
+use reading::corpus::Corpus;
 
 use exact::fees::CashCheck;
 use exact::funding::Funded;
@@ -83,6 +87,8 @@ impl<'a> Cash<'a> {
 /// of the keeper evidence, and preparation of the durable economic record.
 pub struct ShadowCut<'a> {
     desk: &'a Desk,
+    tape: &'a Path,
+    forecasts: &'a [(u64, [u8; 32])],
     decision: EconomicDecision,
 }
 
@@ -130,6 +136,8 @@ pub struct ShadowReplay {
     desk: Desk,
     failed: bool,
     last_source_records: u64,
+    tape: PathBuf,
+    forecasts: Vec<(u64, [u8; 32])>,
 }
 
 impl ShadowReplay {
@@ -146,6 +154,8 @@ impl ShadowReplay {
             desk,
             failed: false,
             last_source_records: 0,
+            tape: tape.to_owned(),
+            forecasts: Vec::new(),
         })
     }
 
@@ -161,7 +171,8 @@ impl ShadowReplay {
         }
         let expected = self.next_sequence();
         self.failed = true;
-        let seq = self.desk.step_one().map_err(|e| e.to_string())?;
+        let receipt = self.desk.step_with_events().map_err(|e| e.to_string())?;
+        let seq = receipt.as_ref().map(|r| r.cut);
         if let Some(actual) = seq {
             if actual != expected {
                 return Err(format!("expected sequence {expected}, received {actual}"));
@@ -169,6 +180,9 @@ impl ShadowReplay {
             if self.desk.counts().decode_errors != 0 {
                 return Err(format!("decode failed at sequence {actual}"));
             }
+        }
+        if let Some((digest, _)) = receipt.and_then(|r| r.forecast_receipt) {
+            self.forecasts.push((expected, digest));
         }
         self.failed = false;
         Ok(seq)
@@ -206,6 +220,8 @@ impl ShadowReplay {
         self.last_source_records = count;
         Ok(Some(ShadowCut {
             desk: &self.desk,
+            tape: &self.tape,
+            forecasts: &self.forecasts,
             decision,
         }))
     }
@@ -217,6 +233,8 @@ impl ShadowReplay {
     pub fn evaluate(&self) -> Result<ShadowCut<'_>, String> {
         Ok(ShadowCut {
             desk: &self.desk,
+            tape: &self.tape,
+            forecasts: &self.forecasts,
             decision: self.recompute()?,
         })
     }
@@ -227,5 +245,142 @@ impl ShadowReplay {
             self.checked_view()?,
             &self.desk.blob_store(),
         )
+    }
+}
+
+/// Reconstruct one issue, never at a later journal tail. Replay checks the model and its
+/// public bindings; this is a conditional study, not a license for a model population.
+pub fn assessment_at(journal: &Journal, index: usize) -> Result<ShadowAssessment, String> {
+    let issue = &journal
+        .entries()
+        .get(index)
+        .ok_or("no distinct physical issue")?
+        .issue;
+    ShadowAssessment::from_journal(
+        journal,
+        journal.tape_identity(),
+        issue.manifest.cut,
+        issue.seq,
+        &issue.manifest.domain,
+        issue.manifest.reading.as_ref(),
+    )
+}
+
+/// Independent consumer of forecast receipts on a shadow cut. No journal is built in an
+/// exact-only poll. Each physical receipt is checked before any later outcome is consumed.
+#[derive(Default)]
+pub struct IssuedComparisons {
+    journal: Option<Journal>,
+    source: Option<(PathBuf, PathBuf, PathBuf, bool)>,
+    processed: usize,
+    last_cut: u64,
+    invalid: bool,
+}
+
+#[derive(Default)]
+pub struct ComparisonCount {
+    pub paired: usize,
+    pub refused: usize,
+    pub duplicates: usize,
+}
+
+impl IssuedComparisons {
+    /// Write once, compare on restart. In verify mode even a missing file is an error.
+    /// Failures invalidate this cursor, not the independent exact decision on `cut`.
+    pub fn through(
+        &mut self,
+        cut: &ShadowCut<'_>,
+        directory: &Path,
+        verify: bool,
+    ) -> Result<ComparisonCount, String> {
+        if self.invalid
+            || self.processed > cut.forecasts.len()
+            || self.last_cut > cut.view().cut_u64()
+        {
+            return Err("invalid or backwards issue cursor".into());
+        }
+        self.invalid = true;
+        let source = (
+            cut.tape.to_owned(),
+            cut.blob_store().root().to_owned(),
+            directory.to_owned(),
+            verify,
+        );
+        if self.source.as_ref().is_some_and(|s| s != &source) {
+            return Err("different assessment source, destination or verification mode".into());
+        }
+        let mut count = ComparisonCount::default();
+        for &(seq, digest) in &cut.forecasts[self.processed..] {
+            if seq >= cut.view().cut_u64() {
+                return Err("forecast receipt outside shadow cut".into());
+            }
+            if self.journal.is_none() {
+                self.journal = Some(Journal::audit(&source.0, Some(source.1.clone()))?);
+                self.source = Some(source.clone());
+            }
+            let journal = self.journal.as_mut().expect("opened receipt journal");
+            let index = journal.entries().len();
+            let duplicates = journal.duplicates();
+            while journal.desk().view().cut_u64() <= seq {
+                journal.step()?.ok_or("incomplete forecast prefix")?;
+            }
+            match journal.entries().get(index) {
+                Some(entry) if entry.issue.seq == seq && entry.issue.manifest_sha256 == digest => {
+                    let issue = &entry.issue;
+                    let path = directory.join(format!(
+                        "{}-{seq}.json",
+                        tape::blob::digest_hex(&issue.tape)
+                    ));
+                    match assessment_at(journal, index) {
+                        Ok(assessment) => {
+                            let blobs = assessment.desk().blob_store();
+                            let corpus = Corpus::from_view_with_loader(assessment.view(), |d| {
+                                blobs.get_verified(d)
+                            })?;
+                            let summary = decide_view(
+                                assessment.view(),
+                                &corpus,
+                                Some(&assessment),
+                                &DecideConfig::default(),
+                            );
+                            persistence::comparison_file(&path, verify, |mut w| {
+                                persistence::write_assessed_payload(&assessment, &summary, &mut w)
+                            })?;
+                            if matches!(summary.shadow, Some(Ok(_))) {
+                                count.paired += 1;
+                            } else {
+                                count.refused += 1;
+                            }
+                        }
+                        Err(reason) => {
+                            // For example, the first issuance has no settled calibration stake.
+                            // Never retrospectively promote it using labels visible at the tail.
+                            let refusal = serde_json::json!({
+                                "schema":1,"kind":"assessment_refused","tape":issue.tape,
+                                "issue_seq":seq,"issued_law_sha256":digest,
+                                "evidence_cut":issue.manifest.cut,"reason":reason
+                            });
+                            persistence::comparison_file(&path, verify, |w| {
+                                serde_json::to_writer(w, &refusal).map_err(|e| e.to_string())
+                            })?;
+                            count.refused += 1;
+                        }
+                    }
+                }
+                None if journal.duplicates() > duplicates
+                    && journal
+                        .entries()
+                        .iter()
+                        .any(|e| e.issue.manifest_sha256 == digest) =>
+                {
+                    count.duplicates += 1;
+                }
+                _ => return Err(format!("different physical forecast at sequence {seq}")),
+            }
+            self.processed += 1;
+        }
+        self.last_cut = cut.view().cut_u64();
+        self.invalid = false;
+        Ok(count)
     }
 }
