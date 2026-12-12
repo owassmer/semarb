@@ -797,6 +797,49 @@ inductive certificate.CertLpWitness where
   alloc.vec.Vec num.Q →
   certificate.CertLpWitness
 
+/-- [exact::circuit::Sort]
+    Source: 'exact/src/circuit.rs', lines 20:0-23:1
+    Visibility: public -/
+@[discriminant isize]
+inductive circuit.Sort where
+| Flag : circuit.Sort
+| Scalar : circuit.Sort
+
+/-- [exact::circuit::Output]
+    Source: 'exact/src/circuit.rs', lines 27:0-31:1
+    Visibility: public -/
+structure circuit.Output where
+  guard : opt.Opt Std.Usize
+  slot : Std.Usize
+  sort : circuit.Sort
+
+/-- [exact::unit::Dimension]
+    Source: 'exact/src/unit.rs', lines 44:0-50:1
+    Visibility: public -/
+@[discriminant isize]
+inductive unit.Dimension where
+| Asset : name.Asset → unit.Dimension
+| Nanoseconds : unit.Dimension
+| Ratio : unit.Dimension
+| Probability : unit.Dimension
+| Count : unit.Dimension
+
+/-- [exact::unit::Denominator]
+    Source: 'exact/src/unit.rs', lines 54:0-57:1
+    Visibility: public -/
+@[discriminant isize]
+inductive unit.Denominator where
+| One : unit.Denominator
+| Of : unit.Dimension → unit.Denominator
+
+/-- [exact::unit::UnitSpec]
+    Source: 'exact/src/unit.rs', lines 61:0-65:1
+    Visibility: public -/
+structure unit.UnitSpec where
+  numerator : unit.Dimension
+  denominator : unit.Denominator
+  scale : num.PosQ
+
 /-- [exact::conservation::Coordinate]
     Source: 'exact/src/conservation.rs', lines 25:0-28:1
     Visibility: public -/
@@ -2018,33 +2061,6 @@ structure sparse.CheckedSparseLp where
   primal_objective : num.Q
   dual_objective : num.Q
   gap : num.Q
-
-/-- [exact::unit::Dimension]
-    Source: 'exact/src/unit.rs', lines 44:0-50:1
-    Visibility: public -/
-@[discriminant isize]
-inductive unit.Dimension where
-| Asset : name.Asset → unit.Dimension
-| Nanoseconds : unit.Dimension
-| Ratio : unit.Dimension
-| Probability : unit.Dimension
-| Count : unit.Dimension
-
-/-- [exact::unit::Denominator]
-    Source: 'exact/src/unit.rs', lines 54:0-57:1
-    Visibility: public -/
-@[discriminant isize]
-inductive unit.Denominator where
-| One : unit.Denominator
-| Of : unit.Dimension → unit.Denominator
-
-/-- [exact::unit::UnitSpec]
-    Source: 'exact/src/unit.rs', lines 61:0-65:1
-    Visibility: public -/
-structure unit.UnitSpec where
-  numerator : unit.Dimension
-  denominator : unit.Denominator
-  scale : num.PosQ
 
 /-- [exact::unit::Sized]
     Source: 'exact/src/unit.rs', lines 143:0-146:1 -/

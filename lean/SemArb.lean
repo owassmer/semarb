@@ -26,6 +26,7 @@ import SemArb.World.PairSemiring
 import SemArb.Realization.Desk
 import SemArb.Realization.Latent
 import SemArb.Realization.Numbers
+import SemArb.Realization.Circuit
 import SemArb.Realization.Funding
 import SemArb.Realization.ConservationAdmission
 import SemArb.OrderFeeConservation
