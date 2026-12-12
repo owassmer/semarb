@@ -31,7 +31,21 @@ fn main() -> Result<(), String> {
                 "lift":vector(&c.lift),"dual":vector(&c.dual)}),
             Err(e) => json!({"refused":e}),
         };
-        println!("{}", json!({"issue":issue.seq,"cut":issue.manifest.cut,
+        let response=match desk::settlement::response::issued(assessment) {
+            Ok(r)=>{
+                let terminal=desk::economic::release::terminal_sensitivity(&r)?;
+                // The requested absolute gap and log order are numerical controls,
+                // not evidence about release, activity, or forecast coverage.
+                let gap=proposer::q_ratio_u64(1,1_000_000_000).map_err(|e|e.to_string())?;
+                let forecast=match desk::economic::release::value(&r,12,&gap) {
+                    Ok(valuation)=>valuation.receipt(),
+                    Err(e)=>json!({"refused":e}),
+                };
+                json!({"pre_fee_execution_hypothesis":terminal,"one_release":forecast})
+            },
+            Err(e)=>json!({"refused":e}),
+        };
+        println!("{}", json!({"issue":issue.seq,"cut":issue.manifest.cut,"response":response,
             "tape":digest_hex(&issue.tape),"manifest":digest_hex(&issue.manifest_sha256),
             "survivors":assessment.survivors().iter().map(|s|digest_hex(&s.id)).collect::<Vec<_>>(),
             "flat_static_crossing_before_costs":result}));

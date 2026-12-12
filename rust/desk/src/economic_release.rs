@@ -48,6 +48,82 @@ impl Valuation {
     }
 }
 
+/// Terminal payoff sensitivity is identifiable even when every clock is
+/// right-censored. This projection is explicitly BEFORE charges and NOT a
+/// realized balance, a release time or an authorization to use an empirical law.
+pub fn terminal_sensitivity(response: &Responses<'_>) -> Result<Value, String> {
+    let assessment = response.assessment();
+    let view = assessment.view();
+    let domain = &assessment.issue().manifest.domain;
+    let claims = domain
+        .claims()
+        .enumerate()
+        .map(|(i, id)| {
+            let listing = view.listing(&id).ok_or("missing public response claim")?;
+            let (asset, full) = super::shadow::public_payout(view, &listing)?;
+            Ok((scoped_key(id.id()), (i, asset, full)))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let outcomes = domain.payouts()?;
+    let mut report = Vec::new();
+    for (i, action) in response.actions().iter().enumerate() {
+        let mut flows = BTreeMap::<view::Key, Vec<Q>>::new();
+        let mut censored = Vec::new();
+        let mut filled = Vec::new();
+        for (j, path) in action.outcomes.iter().enumerate() {
+            censored.push(if path.released { Q::zero() } else { Q::one() });
+            filled.push(if path.fills.iter().any(|x| !x.is_empty()) {
+                Q::one()
+            } else {
+                Q::zero()
+            });
+            let row = outcomes
+                .get(path.settlement_row)
+                .ok_or("missing joint payout row")?;
+            if path.fills.len() != action.legs.len() {
+                return Err("incomplete execution path".into());
+            }
+            for (leg, fills) in action.legs.iter().zip(&path.fills) {
+                let (column, asset, full) =
+                    claims.get(&leg.listing).ok_or("foreign response claim")?;
+                let profit = flows
+                    .entry(scoped_key(asset.id()))
+                    .or_insert_with(|| vec![Q::zero(); action.outcomes.len()]);
+                for fill in fills {
+                    let claim = checked(funded_binary_claim(leg.side, &fill.quantity, full))?;
+                    let outlay = opt(
+                        binary_unit_outlay(leg.side, &fill.price, full),
+                        "unbounded response fill",
+                    )?;
+                    profit[j] = profit[j]
+                        .add(&claim_value(&claim, &row[*column]))
+                        .sub(&fill.quantity.mul(&outlay));
+                }
+            }
+        }
+        let mut laws = Vec::new();
+        for law in response.laws() {
+            let p = law.probabilities.get(i).ok_or("missing intervention law")?;
+            if !exact::growth_certificate::probability_law(p) {
+                return Err("invalid action mass".into());
+            }
+            let expected = |v: &[Q]| {
+                proposer::qmath::q_dot(p, v)
+                    .map(|q| qs(&q))
+                    .map_err(|e| e.to_string())
+            };
+            let mut amounts = Vec::new();
+            for (asset, flow) in &flows {
+                amounts.push(json!({"asset":asset,"gross":expected(flow)?}));
+            }
+            laws.push(json!({"id":law.id,"vertex":law.vertex,"fill_probability":expected(&filled)?,
+                "censored_probability":expected(&censored)?,"expected_terminal_pnl_before_charges":amounts}));
+        }
+        report.push(json!({"basket":action.tag,"paths":action.outcomes.len(),"laws":laws}));
+    }
+    Ok(Value::Array(report))
+}
+
 /// Only an issued, authenticated assessment can enter this public constructor.
 /// A protocol with no response commitment cannot be retrofitted after the fact.
 pub fn value(

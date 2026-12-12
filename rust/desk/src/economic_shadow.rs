@@ -23,7 +23,7 @@ use view::VenueTermRule;
 /// Read the public contract's unit and bounded payout independently of our accounts,
 /// books, holdings, fee tier, or authorization. A contract-class rule is selected only
 /// by its declared public scope and recorded effective time.
-fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {
+pub(super) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {
     let asset = quote_asset(listing).ok_or("public native settlement currency is missing")?;
     let mut full = None;
     let mut binary = listing.params.iter().any(|p| {
