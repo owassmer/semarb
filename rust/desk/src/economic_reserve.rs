@@ -102,7 +102,6 @@ pub(crate) fn bind_wire(
     id: String,
     deadline: u64,
 ) -> Result<Vec<u8>, String> {
-    let at = view.current_utc().ok_or("missing decision time")?;
     let code = std::str::from_utf8(order.listing.id().code())
         .map_err(|_| "invalid native listing code")?;
     if view.has_client_order_id(&order.origin, &order.account, &id) {
@@ -122,24 +121,35 @@ pub(crate) fn bind_wire(
         post_only: false,
         deadline_monotonic_ns: deadline,
     };
-    let raw = encode_order_submission(view, &intent, &at)?;
+    checked_wire(view, asset, &intent)
+}
+
+/// The same native encoder round trip is required for contingent programs
+/// and static sweeps. Never compare only a limit or a displayed side.
+pub(super) fn checked_wire(
+    view: &View,
+    asset: &exact::name::Asset,
+    intent: &OutboundOrderIntent,
+) -> Result<Vec<u8>, String> {
+    let at = view.current_utc().ok_or("missing decision time")?;
+    let raw = encode_order_submission(view, intent, &at)?;
     let envelope: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    let wire = decode_order_wire(&order.origin, &envelope["body"], view)?;
+    let wire = decode_order_wire(&intent.origin, &envelope["body"], view)?;
     let amount = |field: &str| {
         envelope[field]
             .as_str()
             .and_then(|n| exact::decimal::read(n.as_bytes(), Exponents::None))
     };
-    if wire.listing_code != code
-        || wire.side != order.side
+    if wire.listing_code != intent.listing_code
+        || wire.side != intent.side()
         || wire.intent != intent.intent
-        || !matches!(wire.qty,OrderQtyWire::ContractsAtLimit {qty,limit_price,max_fill_price:None} if qty==order.quantity && limit_price==order.limit_price)
+        || !matches!(wire.qty,OrderQtyWire::ContractsAtLimit {qty,limit_price,max_fill_price:None} if qty==intent.qty && limit_price==intent.limit_price)
         || envelope["asset"].as_str().map(str::as_bytes) != Some(asset.id().code())
-        || envelope["origin"] != order.origin
+        || envelope["origin"] != intent.origin
         || envelope["client_order_id"] != intent.client_order_id
-        || envelope["deadline_monotonic_ns"].as_u64() != Some(deadline)
-        || amount("worst_debit").as_ref() != Some(&order.worst_debit)
-        || amount("worst_loss").as_ref() != Some(&order.worst_debit)
+        || envelope["deadline_monotonic_ns"].as_u64() != Some(intent.deadline_monotonic_ns)
+        || amount("worst_debit").as_ref() != Some(&intent.worst_debit)
+        || amount("worst_loss").as_ref() != Some(&intent.worst_loss)
     {
         return Err("wire and native economic exposure disagree".into());
     }

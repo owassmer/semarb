@@ -9,6 +9,8 @@ use exact::conservation::{closed_shortfall, remaining_commitment};
 pub struct ClaimCash {
     pub orders: BTreeMap<String, BTreeSet<String>>,
     pub trades: BTreeSet<String>,
+    pub without_principal: BTreeSet<String>,
+    pub without_matching_commission: BTreeSet<String>,
     pub discharges: BTreeSet<String>,
     pub postings: BTreeMap<String, Q>,
 }
@@ -117,14 +119,18 @@ impl AccountLedger {
                 return Err("order posting without an execution edge");
             }
         }
-        groups.retain(|_, row| {
-            row.trades.iter().all(|t| {
-                principal.contains(t)
-                    && commissions.get(t).is_some_and(|amounts| {
-                        Some(sum_postings(amounts).neg()) == self.reported_commission(t)
-                    })
-            })
-        });
+        for row in groups.values_mut() {
+            for t in &row.trades {
+                if !principal.contains(t) {
+                    row.without_principal.insert(t.clone());
+                }
+                if !commissions.get(t).is_some_and(|amounts| {
+                    Some(sum_postings(amounts).neg()) == self.reported_commission(t)
+                }) {
+                    row.without_matching_commission.insert(t.clone());
+                }
+            }
+        }
         Ok(groups)
     }
 }
@@ -273,6 +279,9 @@ impl View {
         cut: u64,
         order_ids: &BTreeSet<String>,
     ) -> Option<CapitalRelease> {
+        if !cash.without_principal.is_empty() || !cash.without_matching_commission.is_empty() {
+            return None;
+        }
         let origin = &ledger.origin;
         let account = &ledger.account;
         let available = ledger.available_cut?;

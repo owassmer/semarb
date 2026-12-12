@@ -106,6 +106,11 @@ fn native_execution_occurrences_precede_order_states_and_are_not_decisions() {
     let mut allocated = BTreeSet::new();
     let mut trades = BTreeSet::new();
     for claim in groups {
+        assert!(claim["without_principal"].as_array().unwrap().is_empty());
+        assert!(claim["without_matching_commission"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         for id in claim["trades"].as_array().unwrap() {
             assert!(trades.insert(id.as_str().unwrap()));
         }

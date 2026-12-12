@@ -37,11 +37,13 @@ pub struct Program {
     pub action: usize,
     pub strategy: Option<Strategy>,
     pub instructions: Vec<Instruction>,
+    pub resources: Vec<(u64, Q)>,
 }
 
 pub struct Instruction {
     pub pool_id: u64,
     pub native_id: String,
+    pub book_seq: Option<u64>,
     pub account: String,
     pub origin: String,
     pub listing: view::Key,
@@ -56,7 +58,8 @@ pub struct Instruction {
 impl Program {
     pub fn receipt(&self) -> Value {
         json!({"action":self.action,"epochs":self.strategy.as_ref().map(Strategy::receipt),
-            "instructions":self.instructions.iter().map(|i|json!({"native":i.native_id,"pool":i.pool_id,"origin":i.origin,"account":i.account,"listing":i.listing,"buy":i.buy,"reduce_only":i.reduce_only,"limit":qs(&i.limit),"quantity":qs(&i.quantity),"condition":i.condition,"maximum_debit":qs(&i.maximum_debit)})).collect::<Vec<_>>()})
+            "resources":self.resources.iter().map(|(id,q)|json!([id,qs(q)])).collect::<Vec<_>>(),
+            "instructions":self.instructions.iter().map(|i|json!({"native":i.native_id,"book_seq":i.book_seq,"pool":i.pool_id,"origin":i.origin,"account":i.account,"listing":i.listing,"buy":i.buy,"reduce_only":i.reduce_only,"limit":qs(&i.limit),"quantity":qs(&i.quantity),"condition":i.condition,"maximum_debit":qs(&i.maximum_debit)})).collect::<Vec<_>>()})
     }
 }
 
@@ -72,6 +75,8 @@ pub struct Valuation {
     pub excluded_allocations: Vec<Value>,
     programs: Vec<Program>,
     hold: usize,
+    cut: u64,
+    source: [u8; 32],
 }
 
 impl Valuation {
@@ -100,6 +105,81 @@ impl Valuation {
             }
         }
         Err("policy distribution lost mass".into())
+    }
+    /// Check a private program against the same physical cut as its source.
+    /// Returns digests only. No executable instruction can escape a trial.
+    /// Time/queue treatment is committed before the fill, never fitted later.
+    pub fn wire_commitments(
+        &self,
+        view: &View,
+        draw: &Q,
+        prefix: &str,
+        deadline: u64,
+    ) -> Result<Vec<[u8; 32]>, String> {
+        use intake::order_wire::{OutboundOrderIntent, TimeInForce};
+        use view::OrderIntent;
+        if self.cut != view.cut_u64() || prefix.is_empty() || deadline == 0 {
+            return Err("stale or unbound policy".into());
+        }
+        let at = view.current_utc().ok_or("missing economic clock")?;
+        let input = compile_view(view, &Corpus::from_view(view), &at);
+        if self.source != crate::persistence::input_identity_digest(&input.identity)? {
+            return Err("foreign policy evidence".into());
+        }
+        let program = self.choose(draw)?;
+        let mut digests = Vec::new();
+        for (i, p) in program.instructions.iter().enumerate() {
+            let native = input
+                .orders
+                .iter()
+                .find(|o| {
+                    o.id == p.native_id
+                        && o.pool_id == p.pool_id
+                        && o.origin == p.origin
+                        && o.account == p.account
+                        && scoped_key(o.listing.id()) == p.listing
+                })
+                .ok_or("missing native order allocation")?;
+            let pool = input
+                .pools
+                .iter()
+                .find(|pool| pool.id == p.pool_id)
+                .ok_or("missing native cash pool")?;
+            let time_in_force = match p.condition.as_str() {
+                "limit_ioc" => TimeInForce::ImmediateOrCancel,
+                "limit_gtc" => TimeInForce::GoodTillCanceled,
+                _ => return Err("unsupported native instruction condition".into()),
+            };
+            let intent = match (p.buy, p.reduce_only) {
+                (true, false) => OrderIntent::BuyLong,
+                (false, false) => OrderIntent::BuyShort,
+                (true, true) => OrderIntent::SellShort,
+                (false, true) => OrderIntent::SellLong,
+            };
+            let client_order_id = format!("{prefix}-{i}");
+            if view.has_client_order_id(&p.origin, &p.account, &client_order_id) {
+                return Err("reused policy client identity".into());
+            }
+            let order = OutboundOrderIntent {
+                origin: p.origin.clone(),
+                account: p.account.clone(),
+                client_order_id,
+                listing_code: std::str::from_utf8(native.listing.id().code())
+                    .map_err(|e| e.to_string())?
+                    .to_owned(),
+                intent,
+                qty: p.quantity.clone(),
+                limit_price: p.limit.clone(),
+                worst_debit: p.maximum_debit.clone(),
+                worst_loss: p.maximum_debit.clone(),
+                time_in_force,
+                post_only: false,
+                deadline_monotonic_ns: deadline,
+            };
+            let bytes = super::reserve::checked_wire(view, &pool.asset, &order)?;
+            digests.push(tape::blob::sha256_bytes(&bytes));
+        }
+        Ok(digests)
     }
     pub fn receipt(&self) -> Value {
         let s = &self.solution;
@@ -824,6 +904,53 @@ pub(super) fn compile(
                     continue;
                 }
             };
+            // Immediate contra depth is one common physical resource across
+            // mirrored routes. Future contingent activations need fresh depth
+            // at dispatch; never count a speculative replenishment as present.
+            let mut uses = Vec::new();
+            for (leg, b) in bindings.iter().enumerate() {
+                if let Some(strategy) = &strategy {
+                    if !strategy
+                        .cursor()
+                        .commands()
+                        .is_some_and(|((t, _), commands)| {
+                            t == 0
+                                && commands.iter().any(|(l, c)| {
+                                    *l == leg
+                                        && matches!(
+                                            c,
+                                            crate::settlement::response::Transition::Submit
+                                        )
+                                })
+                        })
+                    {
+                        continue;
+                    }
+                }
+                let mut left = b.leg.quantity.clone();
+                for level in &b.order.levels {
+                    let improvement = match b.leg.side {
+                        Side::Buy => b.leg.limit.sub(&level.price),
+                        Side::Sell => level.price.sub(&b.leg.limit),
+                    };
+                    if improvement.is_negative() || left.is_zero() {
+                        break;
+                    }
+                    let q = left.min(&level.capacity);
+                    left = checked(remaining_commitment(&left, &q))?;
+                    uses.push(exact::liquidity::RouteUse {
+                        route_id: level.route_id,
+                        quantity: q,
+                    });
+                }
+            }
+            let resources = match super::verify_used_liquidity(input, &uses) {
+                Ok(r) => r,
+                Err(reason) => {
+                    excluded_allocations.push(json!({"action":i,"native":allocation.iter().map(|o|&o.id).collect::<Vec<_>>(),"reason":reason}));
+                    continue;
+                }
+            };
             let mut unresolved = false;
             let from = states.len();
             let mut outcomes = Vec::new();
@@ -903,12 +1030,14 @@ pub(super) fn compile(
             }
             programs.push(Program {
                 action: i,
+                resources,
                 strategy,
                 instructions: bindings
                     .iter()
                     .map(|b| Instruction {
                         pool_id: b.order.pool_id,
                         native_id: b.order.id.clone(),
+                        book_seq: b.leg.book_seq,
                         origin: b.order.origin.clone(),
                         account: b.order.account.clone(),
                         listing: b.leg.listing.clone(),
@@ -982,5 +1111,7 @@ pub(super) fn compile(
         excluded_allocations,
         programs,
         hold: hold.ok_or("missing portfolio hold comparator")?,
+        cut: input.cut,
+        source: crate::persistence::input_identity_digest(&input.identity)?,
     })
 }

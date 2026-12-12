@@ -760,7 +760,7 @@ impl ExecutionJournal {
             let settlements:Vec<_>=ledger.settlement_claims.values().map(|s|json!({"claim":scoped_key(s.listing.id()),"record":s.record_id,"posting":s.posting_id,"occurrence":s.occurrence_id,"seq":s.received_cut,"cash":s.applied_cash.as_ref().map(ratio)})).collect();
             let cycles = match ledger.claim_cash() {
                 Ok(groups) => {
-                    json!({"groups":groups.iter().map(|(name,g)|json!({"claim":name,"postings":g.postings.keys().collect::<Vec<_>>(),"trades":g.trades,"discharges":g.discharges,"net":ratio(&g.net())})).collect::<Vec<_>>()})
+                    json!({"groups":groups.iter().map(|(name,g)|json!({"claim":name,"postings":g.postings.keys().collect::<Vec<_>>(),"trades":g.trades,"without_principal":g.without_principal,"without_matching_commission":g.without_matching_commission,"discharges":g.discharges,"net":ratio(&g.net())})).collect::<Vec<_>>()})
                 }
                 Err(reason) => json!({"refused":reason}),
             };

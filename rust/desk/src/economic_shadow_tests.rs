@@ -343,6 +343,17 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert_eq!(choice.instructions.len(), 1);
     assert_eq!(choice.instructions[0].native_id, native.id);
     assert!(choice.instructions[0].maximum_debit.is_positive());
+    assert!(!choice.resources.is_empty());
+    let commitments = independent
+        .wire_commitments(fold.view(), &half, "native-choice", 1000)
+        .unwrap();
+    assert_eq!(commitments.len(), 1);
+    assert_ne!(
+        commitments,
+        independent
+            .wire_commitments(fold.view(), &half, "other-choice", 1000)
+            .unwrap()
+    );
     assert!(independent.choose(&Q::one()).is_err());
     // Same public action, two private allocations. The first is fully
     // encumbered: a reject here must not throw away the funded competitor.
@@ -388,6 +399,10 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert!(selected.solution.action_probability == [Q::one(), Q::zero()]);
     assert!(selected.solution.lower.is_zero() && selected.solution.upper.is_zero());
     assert!(selected.choose(&half).unwrap().instructions.is_empty());
+    assert!(selected
+        .wire_commitments(fold.view(), &half, "toxic", 1000)
+        .unwrap()
+        .is_empty());
     // A zero-mass path is still a physical path. No converting the horizon to release.
     menu[1].outcomes[2].released = false;
     let open = compare(&menu, toxic()).unwrap();

@@ -511,12 +511,34 @@ remaining gap; this is not a global convergence claim for the search.
 A finite set of actual balances cannot generate a positive recurrent log rate by
 returning to the same wealth. For one decision, `economic::release` instead binds
 ordered paths to the issue's cash pools, original book and fee terms, retaining
-held claims and hold as a real alternative. It requires a common native unit,
-unambiguous account allocation, a release clock on every path and a defined
-order-level fee fold. Gross fees are debited before settlement credits. The
-compiler refuses unsupported mixed-role accumulators, censored paths and
-uncovered holdings. A conditional rate on one native cash denominator is not a
+held claims and hold as a real alternative. The compiler prices separate keeper
+allocations under the same joint law. Against each pool it reserves every
+leg's worst debit before using any proceeds. An explicit disposal must fit
+original inventory on both payoff endpoints. It credits sale proceeds and
+retires those units, rather than paying their terminal value again. Reservations
+can be conservative. A conditional rate for one native cash unit is not a
 whole-bankroll rate across other currencies or approval of the issuer's support.
+Unsupported account allocations, including mixed-role executions for which no
+common accumulator is defined, must not be treated as zero-fee routes.
+
+A path may end with unknown receipt time or with unknown final executions.
+These are different games. For fixed terminal gains, unchanged future costs
+and independent right-censoring rays, elapsed is a **lower endpoint** on the
+marked paths. Let A be the endpoint game's value, B the value on the face
+using no positive-mass censored path under any law. The worst-completion
+value is max(B, min(0, A)), omitting B for the empty face. Any positive
+weight on such a path permits some law's duration to grow arbitrarily, so a
+positive floor is impossible for that mixture. Negative returns are worst at
+the shortest time. See World.ReleaseGame.time_ray and recovery_feasible.
+The solver checks both LP witnesses and retains every structural cash path,
+including zero-mass ones. An unresolved fill count is not a fixed payoff;
+such an action remains in the receipt, outside both bounds.
+
+Programs choose a whole basket against hold, not the union of actions with
+nonzero probability. The command cursor branches only on earlier observations
+(including actual execution amount, price and liquidity role). An unrecognized
+history requires repricing. A wire commitment is a round-trip-checked digest,
+not a license to transmit or an attestation of fill or release.
 
 For action probabilities x and each law h, divide the expected log gain by the
 expected elapsed time **after** mixing both with x. The release solver bisects
@@ -529,6 +551,30 @@ the mixture need not itself be an admissible law. `World.ReleaseGame.bracket`
 proves that implication assuming the bound rows, moment enclosures and positive
 durations. The proof does not establish the correspondence of the issued model
 to real queues, legal settlement rules, release times, or executable routing.
+
+### Recorded capital cycles
+
+`desk execution TAPE` independently replays decisions at their own evidence
+cuts. A linked WAL binds a decision, ordered basket, deadline, private keeper
+allocation and encoded instructions. A transport receipt additionally binds
+the run and intent sequence. It measures local write/response intervals,
+not venue arrival. Missing acknowledgements are not negative executions.
+Clock watermarks are prefix maxima within a run, never across restarts.
+
+The private ledger closes a settled group only with matching native orders,
+terminal counts, the original limits, one application per posting, covered
+position discharge and spendable cash. A group sharing a net payment books it
+once. Positive cash does not enlarge a loss cap: the group replaces its own
+provisional charges with max(0, −sum(signed cash)). A corrected count reopens
+the reserve without erasing the first release. A later balance by itself
+neither extends historical coverage nor resets that clock. This mechanism
+cannot assign an unlinked historical lot to a new strategy. It does not
+certify future fee adjustments, unobserved holds or an unrelated account.
+
+Only the public action and observation projection enters the empirical
+continuation measure. It includes incomplete baskets and right-censored
+intervals; repeated snapshots cannot duplicate an intervention. Empirical
+identification bounds do not by themselves calibrate the next policy.
 
 ## Verification and acceptance status
 
