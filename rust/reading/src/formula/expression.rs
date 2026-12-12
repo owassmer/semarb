@@ -314,7 +314,6 @@ impl Forest<'_> {
     ) -> Result<(Statement, Vec<PassageText>), String> {
         let mut values = BTreeMap::<usize, Statement>::new();
         let mut evidence = Vec::new();
-        let mut definition = None;
         let mut work = vec![(root, false)];
         while let Some((i, reduce)) = work.pop() {
             if values.contains_key(&i) {
@@ -353,13 +352,6 @@ impl Forest<'_> {
                     }
                     Derivation::Relative(k) => {
                         let r = &self.relative[*k];
-                        if r.literal.is_none()
-                            && definition.replace(&r.site).is_some_and(|s| s != &r.site)
-                        {
-                            return Err(
-                                "separate relative-change definitions need separate axes".into()
-                            );
-                        }
                         evidence.push(
                             self.source
                                 .cite(self.page, r.site.clone())

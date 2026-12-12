@@ -16,6 +16,7 @@ pub struct Review {
     pub observation: Day,
     pub payment: Day,
     pub callable: bool,
+    pub parameters: Bindings,
     pub evidence: PassageText,
 }
 #[derive(Clone, Default)]
@@ -67,12 +68,55 @@ impl Row<'_> {
         Ok(days)
     }
 }
-fn date_table(rows: &[Row<'_>], chart: &Forest<'_>, layout: &mut Layout) -> Result<(), String> {
+fn single_day(rows: &[Row<'_>], role: &str, c: &Calendar) -> Result<Day, String> {
+    let mut dates = BTreeSet::new();
+    for row in rows.iter().filter(|r| r.first(role)) {
+        dates.extend(row.days(c)?);
+    }
+    if dates.len() != 1 {
+        return Err(format!("no unique {role}"));
+    }
+    dates.pop_first().ok_or_else(|| "empty date".into())
+}
+fn date_table(
+    all: &[Row<'_>],
+    index: usize,
+    chart: &Forest<'_>,
+    layout: &mut Layout,
+) -> Result<(), String> {
+    let rows = &all[index + 1..];
     let c = Calendar::english();
     let marks = layout.roles.contains("observe") && layout.roles.contains("settle");
-    let before = layout.roles.contains("until-final");
-    if marks && before || !marks && !before && layout.roles.contains("redemption") {
+    let before = layout.roles.contains("except-final");
+    let dated = all[index].has("call-column");
+    let mechanisms = [marks, before, dated].into_iter().filter(|x| *x).count();
+    if mechanisms > 1 || mechanisms == 0 && layout.roles.contains("redemption") {
         return Err("unresolved call-date convention".into());
+    }
+    let mut lower = None;
+    for row in all.iter().filter(|r| r.has("except-final")) {
+        if row.has("inclusive") && row.has("ordinal-end") {
+            let ds = row.days(&c)?;
+            let [first] = ds.as_slice() else {
+                return Err("ambiguous first call date".into());
+            };
+            let word = row
+                .after("inclusive")
+                .next()
+                .and_then(|s| s.split_whitespace().next())
+                .ok_or("no ordinal")?;
+            if lower.replace((*first, word)).is_some() {
+                return Err("multiple first call dates".into());
+            }
+            layout.evidence.push(
+                chart
+                    .source
+                    .cite(chart.page, row.start..row.end)
+                    .map_err(|e| e.to_string())?,
+            );
+        } else if !row.has("until-final") {
+            return Err("unconsumed call schedule qualification".into());
+        }
     }
     let mut complete = false;
     for row in rows {
@@ -83,27 +127,57 @@ fn date_table(rows: &[Row<'_>], chart: &Forest<'_>, layout: &mut Layout) -> Resu
         {
             continue;
         }
-        let [observation, payment] = days.as_slice() else {
-            return Err(format!("incomplete date row at {}", row.start));
+        let mut parameters = Bindings::new();
+        let skip = dated && row.first("inapplicable") && layout.roles.contains("payment-only");
+        let (observation, payment) = match days.as_slice() {
+            [a, b] if !skip => (*a, *b),
+            [due]
+                if skip
+                    && row.roles["inapplicable"].len() == 2
+                    && *due == single_day(all, "redemption-date", &c)? =>
+            {
+                (single_day(all, "valuation", &c)?, *due)
+            }
+            _ => return Err(format!("incomplete date row at {}", row.start)),
         };
-        let last = row.has("last");
+        if dated && !skip {
+            let field = row
+                .raw
+                .rsplit_once('|')
+                .ok_or("missing dated column")?
+                .1
+                .trim();
+            let (value, "") = field
+                .split_once('%')
+                .ok_or("non-percentage call threshold")?
+            else {
+                return Err("ambiguous threshold unit".into());
+            };
+            let ratio = quantity(value)
+                .ok_or("non-numeric threshold")?
+                .mul(&quantity("0.01").expect("percent"));
+            parameters.insert("call-level".into(), ratio);
+        }
+        let last = row.has("last") || skip;
         let obs = row.raw.split('|').any(|cell| cell.trim() == "*");
         let pay = row.raw.split('|').any(|cell| cell.trim() == "**");
         if obs != pay
             || (obs && !marks)
-            || last != row.has("due")
+            || last != (row.has("due") || skip)
             || observation > payment
             || layout
                 .dates
                 .last()
-                .is_some_and(|d| d.observation >= *observation)
+                .is_some_and(|d| d.observation >= observation)
         {
             return Err(format!("inconsistent schedule at {}", row.start));
         }
         layout.dates.push(Review {
-            observation: *observation,
-            payment: *payment,
-            callable: obs || before && !last,
+            observation,
+            payment,
+            parameters,
+            callable: obs
+                || (before || dated) && !last && lower.is_none_or(|(from, _)| observation >= from),
             evidence: chart
                 .source
                 .cite(chart.page, row.start..row.end)
@@ -112,6 +186,17 @@ fn date_table(rows: &[Row<'_>], chart: &Forest<'_>, layout: &mut Layout) -> Resu
         if last {
             complete = true;
             break;
+        }
+    }
+    if let Some((day, word)) = lower {
+        let idx = layout
+            .dates
+            .iter()
+            .position(|r| r.observation == day && r.callable)
+            .ok_or("first call absent from schedule")?;
+        let n = super::ordinal::english(word).ok_or("unbound call ordinal")?;
+        if idx + 1 != n {
+            return Err("ordinal and calendar date disagree".into());
         }
     }
     if !complete {
@@ -250,7 +335,7 @@ impl Forest<'_> {
                 if !layout.dates.is_empty() {
                     return Err("separate calendars need explicit scopes".into());
                 }
-                date_table(&rows[i + 1..], self, &mut layout)?;
+                date_table(&rows, i, self, &mut layout)?;
             }
         }
         for (k, v) in &layout.levels {

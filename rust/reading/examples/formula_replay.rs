@@ -105,6 +105,28 @@ fn read_terms(grammar: &Grammar, name: &str, illustrate: bool) -> Result<Value> 
             }
         }
     }
+    // The payout can read one basket coordinate even when the document
+    // also defines a return for each constituent. Select the sole named
+    // measurement actually used by the obligation, never an arbitrary
+    // unbound parameter. A genuinely joint chart needs explicit slices.
+    let mut axes = std::collections::BTreeSet::new();
+    if let Ok(rows) = &linked {
+        for input in rows.iter().flat_map(|p| p.expression.inputs()) {
+            if input == "return"
+                || serde_json::from_str::<(usize, Vec<String>, Vec<String>, Vec<String>)>(input)
+                    .is_ok()
+            {
+                axes.insert(input.to_owned());
+            }
+        }
+    }
+    if axes.len() > 1 {
+        errors.push(json!(["multiple measurement axes", axes]));
+    }
+    let free = match axes.first() {
+        Some(k) => k.as_str(),
+        None => "return",
+    };
     let mut scenarios = vec![];
     let partition = match linked {
         Ok(rows)
@@ -117,21 +139,21 @@ fn read_terms(grammar: &Grammar, name: &str, illustrate: bool) -> Result<Value> 
                     "trigger-event".into(),
                     if event { Q::one() } else { Q::zero() },
                 );
-                match schedule.audit("return", &required) {
+                match schedule.audit(free, &required) {
                     Ok(ws) => scenarios.push(json!([event, profile(&ws, &mut errors)])),
                     Err(e) => errors.push(json!(["conditional", e])),
                 }
             }
             json!({"conditioned":"trigger-event"})
         }
-        Ok(_) => match schedule.audit("return", &required) {
+        Ok(_) => match schedule.audit(free, &required) {
             Ok(ws) => profile(&ws, &mut errors),
             Err(e) => json!({"error":e}),
         },
         Err(e) => json!({"error":e}),
     };
     Ok(
-        json!({"layer":name,"sha256":digest,"grammar":hex(&grammar.version()),"matches":hits,"assumptions":assumptions,"partition":partition,"reviews":terms.layout.dates.len(),"covered":terms.layout.covered.len(),"names":terms.layout.names,"roles":terms.layout.roles,"scenarios":scenarios,"errors":errors}),
+        json!({"layer":name,"sha256":digest,"grammar":hex(&grammar.version()),"matches":hits,"axes":axes,"assumptions":assumptions,"partition":partition,"reviews":terms.layout.dates.len(),"covered":terms.layout.covered.len(),"names":terms.layout.names,"roles":terms.layout.roles,"scenarios":scenarios,"errors":errors}),
     )
 }
 fn main() -> Result<()> {

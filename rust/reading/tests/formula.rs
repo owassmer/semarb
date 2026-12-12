@@ -11,12 +11,65 @@ use reading::{
     source_text::SourceText,
 };
 use std::{collections::BTreeMap, sync::Arc};
+#[path = "formula/dates.rs"]
+mod dates;
 
 const EXTREMA: &str = include_str!("fixtures/formula/extrema.txt");
 const MONITOR: &str = include_str!("fixtures/formula/monitor.txt");
 const DIGITAL: &str = include_str!("fixtures/formula/digital.txt");
 const DELIVERY: &str = include_str!("fixtures/formula/delivery.txt");
 const MONTHLY: &str = include_str!("fixtures/formula/monthly.txt");
+#[test]
+fn two_local_bases_are_not_one_return_and_two_mentions_are_not_two_choices() {
+    // Intervention on the disclosed quotient and guard/amount patterns in
+    // the issuer controls. The two measurements have different bases.
+    let input="Blue Change: (Blue Final - Blue Initial) / Blue Initial\nAmber Change: (Amber Final - Amber Initial) / Amber Initial\nIf the Blue Change is greater than zero: $1,000 + ($1,000 × Amber Change)\n";
+    let terms = read(input);
+    terms.check().expect("joint clauses");
+    let g = terms.maturity(key(), &Bindings::new()).expect("joint");
+    let ports = g.ports();
+    assert_eq!(ports.len(), 2);
+    let mut h = Bindings::new();
+    for name in ports {
+        let tag: serde_json::Value = serde_json::from_str(name).expect("named definition");
+        h.insert(
+            name.to_owned(),
+            if tag[1][0] == "blue" {
+                q("0.1")
+            } else {
+                q("-0.2")
+            },
+        );
+    }
+    assert!(g.evaluate(&h).expect("positive blue")[&key()] == q("800"));
+    let conflict = input
+        .replace("Amber Change:", "Blue Change:")
+        .replace("× Amber Change", "× Blue Change");
+    let doc = Document::field(
+        b"layer",
+        b"paired definitions",
+        Arc::from(conflict.as_bytes()),
+    )
+    .expect("text");
+    let source = SourceText::read(&doc).expect("source");
+    let grammar = Grammar::published().expect("training");
+    let forest = grammar.read(&source, 1).expect("forest");
+    let roots = forest.maximal("award");
+    assert_eq!(roots.len(), 1);
+    assert!(forest.lower(roots[0], &BTreeMap::new()).is_err());
+    let mut results = std::collections::BTreeSet::new();
+    let mut count = 0;
+    forest
+        .readings(&roots, |ps| {
+            count += 1;
+            let keys = ps[0].expression.inputs();
+            assert_eq!(keys.len(), 1);
+            results.insert(keys.first().expect("key").to_string());
+            Ok(())
+        })
+        .expect("coupled parses");
+    assert_eq!((count, results.len()), (2, 2));
+}
 fn units() -> Units {
     Units {
         cash: (b"asset".to_vec(), b"USD".to_vec()),

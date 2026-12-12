@@ -14,10 +14,12 @@ use std::{
 
 pub mod alternatives;
 pub mod cells;
+mod choices;
 mod expression;
 mod graph;
 pub mod history;
 mod layout;
+mod ordinal;
 mod terms;
 pub use layout::{Layout, Review};
 pub use terms::{Site, Terms};
@@ -229,12 +231,14 @@ impl Grammar {
         for code in [
             include_str!("formula.rs"),
             include_str!("formula/expression.rs"),
+            include_str!("formula/choices.rs"),
             include_str!("formula/relative.rs"),
             include_str!("formula/cells.rs"),
             include_str!("formula/graph.rs"),
             include_str!("formula/separate.rs"),
             include_str!("formula/terms.rs"),
             include_str!("formula/layout.rs"),
+            include_str!("formula/ordinal.rs"),
             include_str!("formula/history.rs"),
             include_str!("formula/alternatives.rs"),
             include_str!("formula/schedule.rs"),
@@ -262,7 +266,7 @@ impl Grammar {
             .into_iter()
             .filter(|t| &raw[t.span.clone()] != "\u{200b}")
             .collect::<Vec<_>>();
-        let mut aliases = relative::changes(raw, &ts, self);
+        let mut aliases = relative::changes(raw, &ts, self, page);
         let mut out = Forest {
             grammar: self,
             page,
@@ -307,6 +311,41 @@ impl Grammar {
                 let here = &self.trie[p.state];
                 for &id in &here.complete {
                     let name = &self.productions[id].output;
+                    // A local declaration supplies the referent of a learned
+                    // variable, not a second independent measurement.
+                    if p.args.is_empty()
+                        && out
+                            .index
+                            .get(&Key {
+                                start,
+                                stop: p.at,
+                                kind: name.clone(),
+                            })
+                            .is_some_and(|&i| {
+                                out.entries[i].alternatives.iter().any(|d| {
+                                    let Derivation::Relative(k) = d else {
+                                        return false;
+                                    };
+                                    let rel = &out.relative[*k];
+                                    rel.axis.is_some()
+                                        && self.productions[id]
+                                            .action
+                                            .iter()
+                                            .map(String::as_str)
+                                            .eq(rel.code.iter().map(|s| {
+                                                if s.split_once(':')
+                                                    .is_some_and(|(op, _)| op == "input")
+                                                {
+                                                    "input:return"
+                                                } else {
+                                                    s.as_str()
+                                                }
+                                            }))
+                                })
+                            })
+                    {
+                        continue;
+                    }
                     let (node, fresh) = out.insert(
                         Key {
                             start,

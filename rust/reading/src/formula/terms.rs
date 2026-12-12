@@ -44,9 +44,9 @@ impl Grammar {
         for page in 1..=source.page_count() {
             let chart = self.read(source, page)?;
             let raw = source.page(page).ok_or("missing page")?;
-            let mut axes = std::collections::BTreeSet::new();
             for kind in [
                 "heading",
+                "assertion",
                 "definition",
                 "lower_bound",
                 "ratio",
@@ -91,19 +91,6 @@ impl Grammar {
                             continue;
                         }
                     };
-                    if role {
-                        for r in &chart.relative {
-                            if r.literal.is_none()
-                                && evidence.contains(
-                                    &source
-                                        .cite(page, r.site.clone())
-                                        .map_err(|e| e.to_string())?,
-                                )
-                            {
-                                axes.insert((r.site.start, r.site.end));
-                            }
-                        }
-                    }
                     let p = Provision {
                         expression,
                         evidence,
@@ -150,11 +137,6 @@ impl Grammar {
                 }
                 Ok(_) => (),
                 Err(e) => terms.errors.push(e),
-            }
-            if axes.len() > 1 {
-                terms.errors.push(format!(
-                    "distinct measurement declarations on p{page} need separate coordinates"
-                ));
             }
         }
         Ok(terms)
@@ -224,7 +206,17 @@ impl Terms {
         if !self.errors.is_empty() {
             return Err(self.errors.join("; "));
         }
-        self.bindings(&Bindings::new())?;
+        let d = self.definitions(&Bindings::new())?;
+        for p in self.sites.iter().filter(|s| s.kind == "assertion") {
+            if p.provision
+                .expression
+                .resolve(&d)?
+                .evaluate(&Bindings::new())?
+                != Some(exact::num::Q::one())
+            {
+                return Err("inconsistent stated identity".into());
+            }
+        }
         let uses_event = self
             .redemption
             .link()?

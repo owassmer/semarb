@@ -4,7 +4,7 @@
 //! Both occurrences of the divisor have to match as whole token sequences.
 //! A flattened fraction is an interpretation hypothesis, never a grant of
 //! authority. Keep the declaration plus all mentions as separate evidence.
-use super::{symbol, Grammar, Production, Symbol};
+use super::{symbol, Grammar, Symbol};
 use crate::align::Token;
 use exact::num::Q;
 use std::collections::BTreeMap;
@@ -16,17 +16,20 @@ pub(super) struct Relative {
     pub label: Range<usize>,
     pub code: Vec<String>,
     pub literal: Option<Q>,
+    pub axis: Option<String>,
 }
 
 pub(super) fn changes(
     raw: &str,
     ts: &[Token],
     grammar: &Grammar,
+    page: usize,
 ) -> BTreeMap<usize, Vec<(usize, String, Relative)>> {
     let mut found = BTreeMap::<usize, Vec<_>>::new();
     // An indicative percentage is a level only if its base co-refers
     // to the denominator in a local relative-change declaration.
     let mut bases = std::collections::BTreeSet::new();
+    let mut axes = std::collections::BTreeSet::new();
     let mut needed = BTreeMap::new();
     let word = |i: usize| &raw[ts[i].span.clone()];
     let mut lines = Vec::<Range<usize>>::new();
@@ -124,6 +127,7 @@ pub(super) fn changes(
                                         label: label.clone(),
                                         code,
                                         literal: Some(x.clone()),
+                                        axis: None,
                                     },
                                 ));
                             }
@@ -217,6 +221,17 @@ pub(super) fn changes(
         bases.insert(names(minus + 1..until));
         let site = ts[lhs.start].span.start..ts[stop - 1].span.end;
         let label = ts[lhs.start].span.start..ts[lhs.end - 1].span.end;
+        // The identity includes both operands. A shared spelling with a
+        // different base is an ambiguity, not an equation.
+        let surface = |span: Range<usize>| span.map(|i| word(i).to_lowercase()).collect::<Vec<_>>();
+        let axis = serde_json::json!([
+            page,
+            surface(lhs.clone()),
+            surface(first..minus),
+            surface(minus + 1..until)
+        ])
+        .to_string();
+        axes.insert(axis.clone());
         for (scope, kind, action) in [
             (lhs, "rate", "input:return"),
             (first..minus, "level", "one input:return add"),
@@ -227,14 +242,6 @@ pub(super) fn changes(
                 .split_whitespace()
                 .map(String::from)
                 .collect::<Vec<_>>();
-            let rule = Production {
-                output: kind.into(),
-                parts: pattern.clone(),
-                action: code.clone(),
-            };
-            if grammar.productions.binary_search(&rule).is_ok() {
-                continue;
-            }
             for &i in &occurrences[&pattern[0]] {
                 let end = i + pattern.len();
                 if end > ts.len() || names(i..end) != pattern {
@@ -248,12 +255,26 @@ pub(super) fn changes(
                         label: label.clone(),
                         code: code.clone(),
                         literal: None,
+                        axis: Some(axis.clone()),
                     },
                 ));
             }
         }
     }
     for aliases in found.values_mut() {
+        // A single quotient can use the scalar diagnostic port. Once a
+        // second appears, each declaration owns a distinct coordinate.
+        if axes.len() > 1 {
+            for (_, _, r) in aliases.iter_mut() {
+                if let Some(axis) = &r.axis {
+                    for op in &mut r.code {
+                        if op == "input:return" {
+                            *op = format!("input:{axis}");
+                        }
+                    }
+                }
+            }
+        }
         aliases.retain(|(_, _, r)| needed.get(&r.site.start).is_none_or(|k| bases.contains(k)));
     }
     found

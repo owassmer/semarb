@@ -118,6 +118,7 @@ fn feasible(inequalities: &[Half]) -> Option<Bindings> {
                 }
             }
         }
+        let univariate = degrees.len() == 1;
         let Some((name, _)) = degrees.into_iter().min_by_key(|(_, (a, b))| a * b) else {
             break;
         };
@@ -135,12 +136,52 @@ fn feasible(inequalities: &[Half]) -> Option<Bindings> {
                 keep.push(row);
             }
         }
+        // The last coordinate is a single interval. Compare its two
+        // tight bounds at lift time instead of forming every pair. At all
+        // earlier pivots retain only the tightest parallel half-space;
+        // positive scaling preserves direction and open/closed status.
+        if univariate {
+            stack.push((name, lower, upper));
+            break;
+        }
+        let mut normals = std::collections::BTreeMap::new();
         for l in &lower {
             for h in &upper {
-                let form = l.form.clone().plus(h.form.clone().neg());
+                let mut form = l.form.clone().plus(h.form.clone().neg());
                 let strict = l.strict || h.strict;
-                if let Some(row) = keep.iter_mut().find(|r| r.form == form) {
-                    row.strict |= strict;
+                let Some(Q::Of { size, .. }) = form.slopes.values().next() else {
+                    if form.offset.is_positive() || strict && form.offset.is_zero() {
+                        return None;
+                    }
+                    continue;
+                };
+                let scale = size.reciprocal().to_q();
+                form = form.scaled(&scale);
+                let signature = form
+                    .slopes
+                    .iter()
+                    .map(|(k, q)| {
+                        let Q::Of { size, .. } = q else {
+                            unreachable!()
+                        };
+                        let limbs = |z: &exact::num::Mag| {
+                            (0..z.limb_len()).map(|i| z.limb_at(i)).collect::<Vec<_>>()
+                        };
+                        (
+                            k.clone(),
+                            q.is_negative(),
+                            limbs(size.numer().as_mag()),
+                            limbs(size.denom().as_mag()),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let i = *normals.entry(signature).or_insert(keep.len());
+                if let Some(row) = keep.get_mut(i) {
+                    match row.form.offset.compare(&form.offset) {
+                        Cmp::Equal => row.strict |= strict,
+                        Cmp::Less => *row = Half { form, strict },
+                        Cmp::Greater => (),
+                    }
                 } else {
                     keep.push(Half { form, strict });
                 }

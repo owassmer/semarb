@@ -1,0 +1,92 @@
+Registration Statement No. 333-275898
+Filed Pursuant to Rule 424(b)(2)
+Pricing Supplement
+Pricing Supplement dated October 14, 2026 to the Prospectus dated December 20, 2023, the Prospectus Supplement dated December 20, 2023 and the Product Supplement No. 1B dated July 22, 2025
+$4,022,000 Auto-Callable Contingent Coupon Barrier Notes Linked to the Common Stock of Ford Motor Company, Due November 18, 2027
+Royal Bank of Canada
+Royal Bank of Canada is offering Auto-Callable Contingent Coupon Barrier Notes (the “Notes”) linked to the performance of the common stock of Ford Motor Company (the “Underlier”).
+· | Contingent Coupons — If the Notes have not been automatically called, investors will receive a Contingent Coupon on a monthly Coupon Payment Date at a rate of 13.20% per annum if the closing value of the Underlier is greater than or equal to the Coupon Threshold (69% of the Initial Underlier Value) on the immediately preceding Coupon Observation Date. You may not receive any Contingent Coupons during the term of the Notes.
+· | Call Feature — If, on any monthly Call Observation Date beginning approximately six months following the Trade Date, the closing value of the Underlier is greater than or equal to the Initial Underlier Value, the Notes will be automatically called for 100% of their principal amount plus the Contingent Coupon otherwise due. No further payments will be made on the Notes.
+· | Contingent Return of Principal at Maturity — If the Notes are not automatically called and the Final Underlier Value is greater than or equal to the Barrier Value (69% of the Initial Underlier Value), at maturity, investors will receive the principal amount of their Notes plus the Contingent Coupon otherwise due. If the Notes are not automatically called and the Final Underlier Value is less than the Barrier Value, at maturity, investors will receive shares of the Underlier that will likely be worth significantly less than the principal amount of their Notes and could be worth nothing.
+· | Any payments on the Notes are subject to our credit risk.
+· | The Notes will not be listed on any securities exchange.
+CUSIP: 78018FAE2
+Investing in the Notes involves a number of risks. See “Selected Risk Considerations” beginning on page P-7 of this pricing supplement and “Risk Factors” in the accompanying prospectus, prospectus supplement and product supplement.
+None of the Securities and Exchange Commission (the “SEC”), any state securities commission or any other regulatory body has approved or disapproved of the Notes or passed upon the adequacy or accuracy of this pricing supplement. Any representation to the contrary is a criminal offense. The Notes will not constitute deposits insured by the Canada Deposit Insurance Corporation, the U.S. Federal Deposit Insurance Corporation or any other Canadian or U.S. governmental agency or instrumentality. The Notes are not bail-inable notes and are not subject to conversion into our common shares under subsection 39.2(2.3) of the Canada Deposit Insurance Corporation Act.
+Per Note
+Total
+Price to public(1) | 100.00% | $4,022,000
+Underwriting discounts and commissions(1)
+1.50%
+$60,330
+Proceeds to Royal Bank of Canada | 98.50% | $3,961,670
+(1) We or one of our affiliates may pay varying selling concessions of up to $15.00 per $1,000 principal amount of Notes in connection with the distribution of the Notes to other registered broker-dealers. Certain dealers who purchase the Notes for sale to certain fee-based advisory accounts may forgo some or all of their underwriting discount or selling concessions. The public offering price for investors purchasing the Notes in these accounts may be between $985.00 and $1,000.00 per $1,000 principal amount of Notes. In addition, we or one of our affiliates may pay a broker-dealer that is not affiliated with us a referral fee of up to $6.50 per $1,000 principal amount of Notes. See “Supplemental Plan of Distribution (Conflicts of Interest)” below.
+The initial estimated value of the Notes determined by us as of the Trade Date, which we refer to as the initial estimated value, is $972.87 per $1,000 principal amount of Notes and is less than the public offering price of the Notes. The market value of the Notes at any time will reflect many factors, cannot be predicted with accuracy and may be less than this amount. We describe the determination of the initial estimated value in more detail below.
+RBC Capital Markets, LLC
+Auto-Callable Contingent Coupon Barrier Notes Linked to the Common Stock of Ford Motor Company
+KEY TERMS
+The information in this “Key Terms” section is qualified by any more detailed information set forth in this pricing supplement and in the accompanying prospectus, prospectus supplement and product supplement.
+Issuer: | Royal Bank of Canada
+Underwriter: | RBC Capital Markets, LLC (“RBCCM”)
+Minimum Investment: | $1,000 and minimum denominations of $1,000 in excess thereof
+Underlier: | The common stock of Ford Motor Company
+Bloomberg Ticker | Initial Underlier Value(1) | Coupon Threshold and Barrier Value(2) | Physical Delivery Amount(3)
+F UN | $12.05 | $8.31 | 82.9876
+(1) The closing value of the Underlier on the Trade Date
+(2) 69% of the Initial Underlier Value (rounded to two decimal places)
+(3) A number of shares of the Underlier equal to $1,000 divided by the Initial Underlier Value (rounded to four decimal places)
+Trade Date: | October 14, 2026
+Issue Date: | October 19, 2026
+Valuation Date:* | November 15, 2027
+Maturity Date:* | November 18, 2027
+Payment of Contingent Coupons:
+If the Notes have not been automatically called, investors will receive a Contingent Coupon on a Coupon Payment Date if the closing value of the Underlier is greater than or equal to the Coupon Threshold on the immediately preceding Coupon Observation Date.
+No Contingent Coupon will be payable on a Coupon Payment Date if the closing value of the Underlier is less than the Coupon Threshold on the immediately preceding Coupon Observation Date. Accordingly, you may not receive a Contingent Coupon on one or more Coupon Payment Dates during the term of the Notes.
+Contingent Coupon: | If payable, $11.00 per $1,000 principal amount of Notes (corresponding to a rate of 1.10% per month or 13.20% per annum)
+Call Feature:
+If, on any Call Observation Date, the closing value of the Underlier is greater than or equal to the Initial Underlier Value, the Notes will be automatically called. Under these circumstances, investors will receive on the Call Settlement Date per $1,000 principal amount of Notes an amount equal to $1,000 plus the Contingent Coupon otherwise due. No further payments will be made on the Notes.
+P-2 | RBC Capital Markets, LLC
+Auto-Callable Contingent Coupon Barrier Notes Linked to the Common Stock of Ford Motor Company
+Payment at Maturity:
+If the Notes are not automatically called, investors will receive on the Maturity Date per $1,000 principal amount of Notes, in addition to any Contingent Coupon otherwise due:
+· If the Final Underlier Value is greater than or equal to the Barrier Value: $1,000
+· If the Final Underlier Value is less than the Barrier Value, a number of shares of the Underlier equal to the Physical Delivery Amount. Fractional shares will be paid in cash with a value equal to the number of fractional shares times the Final Underlier Value.
+If the Notes are not automatically called and the Final Underlier Value is less than the Barrier Value, you will receive shares of the Underlier that will likely be worth significantly less than the principal amount of your Notes and could be worth nothing at maturity. All payments on the Notes are subject to our credit risk.
+Final Underlier Value: | The closing value of the Underlier on the Valuation Date
+Coupon Observation Dates:* | Monthly, as set forth in the table below
+Coupon Payment Dates:* | Monthly, as set forth in the table below
+Call Observation Dates:* | Monthly, beginning approximately six months following the Trade Date, on each Coupon Observation Date (other than the final Coupon Observation Date) from and including the sixth Coupon Observation Date, which is April 14, 2027
+Call Settlement Date:* | If the Notes are automatically called on any Call Observation Date, the Coupon Payment Date immediately following that Call Observation Date
+Calculation Agent: | RBCCM
+Coupon Observation Dates* | Coupon Payment Dates*
+November 16, 2026 | November 19, 2026
+December 14, 2026 | December 17, 2026
+January 14, 2027 | January 20, 2027
+February 16, 2027 | February 19, 2027
+March 15, 2027 | March 18, 2027
+April 14, 2027 | April 19, 2027
+May 14, 2027 | May 19, 2027
+June 14, 2027 | June 17, 2027
+July 14, 2027 | July 19, 2027
+August 16, 2027 | August 19, 2027
+September 14, 2027 | September 17, 2027
+October 14, 2027 | October 19, 2027
+November 15, 2027 (the Valuation Date) | November 18, 2027 (the Maturity Date)
+* Subject to postponement. See “General Terms of the Notes—Postponement of a Determination Date” and “General Terms of the Notes—Postponement of a Payment Date” in the accompanying product supplement.
+P-3 | RBC Capital Markets, LLC
+Auto-Callable Contingent Coupon Barrier Notes Linked to the Common Stock of Ford Motor Company
+ADDITIONAL TERMS OF YOUR NOTES
+You should read this pricing supplement together with the prospectus dated December 20, 2023, as supplemented by the prospectus supplement dated December 20, 2023, relating to our Senior Global Medium-Term Notes, Series J, of which the Notes are a part, and the product supplement no. 1B dated July 22, 2025. This pricing supplement, together with these documents, contains the terms of the Notes and supersedes all other prior or contemporaneous oral statements as well as any other written materials, including preliminary or indicative pricing terms, correspondence, trade ideas, structures for implementation, sample structures, fact sheets, brochures or other educational materials of ours.
+We have not authorized anyone to provide any information or to make any representations other than those contained or incorporated by reference in this pricing supplement and the documents listed below. We take no responsibility for, and can provide no assurance as to the reliability of, any other information that others may give you. These documents are an offer to sell only the Notes offered hereby, but only under circumstances and in jurisdictions where it is lawful to do so. The information contained in each such document is current only as of its date.
+If the information in this pricing supplement differs from the information contained in the documents listed below, you should rely on the information in this pricing supplement.
+You should carefully consider, among other things, the matters set forth in “Selected Risk Considerations” in this pricing supplement and “Risk Factors” in the documents listed below, as the Notes involve risks not associated with conventional debt securities. We urge you to consult your investment, legal, tax, accounting and other advisers before you invest in the Notes.
+You may access these documents on the SEC website at www.sec.gov as follows (or if such address has changed, by reviewing our filings for the relevant date on the SEC website):
+· | Prospectus dated December 20, 2023:
+https://www.sec.gov/Archives/edgar/data/1000275/000119312523299520/d645671d424b3.htm
+· | Prospectus Supplement dated December 20, 2023:
+https://www.sec.gov/Archives/edgar/data/1000275/000119312523299523/d638227d424b3.htm
+· | Product Supplement No. 1B dated July 22, 2025:
+https://www.sec.gov/Archives/edgar/data/1000275/000095010325009131/dp231901_424b2-opsn1b.htm
+Our Central Index Key, or CIK, on the SEC website is 1000275. As used in this pricing supplement, “Royal Bank of Canada,” the “Bank,” “we,” “our” and “us” mean only Royal Bank of Canada.
+P-4 | RBC Capital Markets, LLC
+Auto-Callable Contingent Coupon Barrier Notes Linked to the Common Stock of Ford Motor Company

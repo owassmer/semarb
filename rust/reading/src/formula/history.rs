@@ -196,6 +196,13 @@ impl Terms {
             for name in &l.names {
                 let mut d = current.clone();
                 self.bind_levels(name, &mut d)?;
+                for (k, q) in &r.parameters {
+                    if d.insert(k.clone(), constant(q.clone()))
+                        .is_some_and(|v| v != constant(q.clone()))
+                    {
+                        return Err(format!("competing dated definition of {k}"));
+                    }
+                }
                 d.insert("return".into(), input(coordinate(r.observation, name)));
                 let (guard, q) = award(&coupon, &d)?;
                 if income.replace(q.clone()).is_some_and(|v| v != q) {

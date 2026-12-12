@@ -25,7 +25,7 @@ pub struct Key {
     pub observation: Clock,
     pub due: Clock,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Flow {
     pub key: Key,
     pub when: ValueExpr,
@@ -55,13 +55,13 @@ impl Flow {
 /// Every required consequence needs a positive basis, independently of the
 /// set of clauses the reader happened to find. Alternatives can settle in
 /// different assets; parallel obligations use distinct requirement names.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Requirement {
     pub obligation: String,
     pub when: ValueExpr,
     pub evidence: Vec<PassageText>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Graph {
     pub requirements: Vec<Requirement>,
     pub flows: Vec<Flow>,
@@ -152,7 +152,7 @@ impl Graph {
         }
         ports
     }
-    fn check_shape(&self) -> Result<(), String> {
+    pub(crate) fn check_shape(&self) -> Result<(), String> {
         if self.requirements.is_empty() {
             return Err("no obligation inventory".into());
         }

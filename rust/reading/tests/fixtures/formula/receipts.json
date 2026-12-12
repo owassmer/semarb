@@ -28,5 +28,17 @@
     "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926101198/tm2622024d21_424b2.htm",
     "raw": "83532d8d1c265cb633582a82f82e014ff6270f6f951be4633e5c9d42c3ec554c",
     "terms": "f13a9ad33f33542d9a7751290bbefb9d2c31e0871dcd8f39c80f10aaf30b51ea"
+  },
+  "rounded": {
+    "id": "142",
+    "url": "https://www.sec.gov/Archives/edgar/data/1000275/000095010326015705/dp255105_424b2-us4564f.htm",
+    "raw": "a7cd8c6d291a9a69b2284d0c657887d97abb749ebac808a667ce6adb72465376",
+    "terms": "83eb2fd5f34cae33c882d5f4bc4136e9d8af6b17ab048c638ef338d8d32cdc09"
+  },
+  "dated": {
+    "id": "163",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926110265/tm2624548d19_424b2.htm",
+    "raw": "15ed719bb45a6054de88859892bd06bec318ac0567631cc5ace0fb0dc2dc5767",
+    "terms": "9580570c487355674a1109bdc5dafcbe68be6d2f140397317664b97adc4f0afb"
   }
 }
