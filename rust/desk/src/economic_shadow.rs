@@ -8,6 +8,10 @@
 //! only, the inner expectation over a union equals that over its convex hull. Persistent
 //! hypothesis IDs are retained separately; this convexification is never a transition law.
 
+#[path = "economic_crossing.rs"]
+mod separation;
+pub use separation::{crossing, Crossing};
+
 use super::*;
 use crate::decide::ShadowAssessment;
 use crate::settlement::calibration::Survivor;

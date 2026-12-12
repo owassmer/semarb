@@ -318,6 +318,18 @@ impl IssuedComparisons {
         directory: &Path,
         verify: bool,
     ) -> Result<ComparisonCount, String> {
+        self.through_with(cut, directory, verify, |_| Ok(()))
+    }
+
+    /// Lend each successfully reproduced pair to a read-only consumer at its
+    /// exclusive evidence cut. No later quote or grade enters the borrowed view.
+    pub fn through_with(
+        &mut self,
+        cut: &ShadowCut<'_>,
+        directory: &Path,
+        verify: bool,
+        mut visit: impl FnMut(&ShadowAssessment) -> Result<(), String>,
+    ) -> Result<ComparisonCount, String> {
         if self.invalid || self.last_cut > cut.view().cut_u64() {
             return Err("invalid or backwards issue cursor".into());
         }
@@ -370,6 +382,7 @@ impl IssuedComparisons {
                                     )
                                 })?;
                                 if matches!(summary.shadow, Some(Ok(_))) {
+                                    visit(assessment)?;
                                     count.paired += 1;
                                 } else {
                                     count.refused += 1;
