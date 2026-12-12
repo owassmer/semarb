@@ -11,6 +11,8 @@ import SemArb.World.LiquidityRepresentation
 import SemArb.World.BarrierEnvelope
 import SemArb.World.ContinuingPolicyDual
 import SemArb.World.ReleaseGame
+import SemArb.World.QuoteControl
+import SemArb.World.SurfaceReplication
 import SemArb.World.MixedRankProduct
 import SemArb.World.SettlementCells
 import SemArb.World.PairSemiring
@@ -49,6 +51,7 @@ open Lean in
     "SemArb.World.LiquidityRepresentation", "SemArb.World.BarrierEnvelope",
     "SemArb.World.ContinuingPolicyDual", "SemArb.World.ReleaseGame", "SemArb.World.MixedRankProduct",
     "SemArb.World.SettlementCells", "SemArb.World.PairSemiring",
+    "SemArb.World.QuoteControl", "SemArb.World.SurfaceReplication",
     "SemArb.CpsWealth", "SemArb.ThresholdCombo", "SemArb.FactorCertificates"]
   let mut audited : List String := []
   let mut theorems := 0
