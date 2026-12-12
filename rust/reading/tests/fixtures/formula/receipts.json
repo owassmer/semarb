@@ -1,0 +1,32 @@
+{
+  "delivery": {
+    "id": "19",
+    "url": "https://www.sec.gov/Archives/edgar/data/1000275/000095010326012462/dp251862_424b2-citieln80ge.htm",
+    "raw": "e7b6f79d1319738139d85ee64bcec65d5d781723fd818572e3927e87323a45e6",
+    "terms": "c30f9834550a62420a71761cda2a6992a481f6c1ee1bdfedb2d4e4e39123a379"
+  },
+  "monitor": {
+    "id": "35",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926103744/tm2622024d31_424b2.htm",
+    "raw": "efc48d68e9cf817368f9fd65886c07af753fe74eaeca5cd32f7107ac07e29951",
+    "terms": "9860b7a4f5a6e70bb5f73e13738cb21e8e3f209574ea7215a3a29746ae7c4283"
+  },
+  "digital": {
+    "id": "74",
+    "url": "https://www.sec.gov/Archives/edgar/data/19617/000191870426033481/form424b2.htm",
+    "raw": "b1281ffaf65e1b1d7300c93fb9e60717f8e1ab26badd6761ccdb9a23ade047c9",
+    "terms": "4235f46c3e61e66c4d4fd411103f5e246dad2ce0039de37b451042737da75d39"
+  },
+  "extrema": {
+    "id": "87",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926101214/tm2622024d20_424b2.htm",
+    "raw": "ec33bce3032b6e449b4b0528ed90f0ee4e87d6cc0ccebc72de49cf7e8b63554a",
+    "terms": "61ad93c0fa98fe34a203152069328d1d7e4e13c2a5d2ca3e77be82a4a98f4348"
+  },
+  "monthly": {
+    "id": "89",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926101198/tm2622024d21_424b2.htm",
+    "raw": "83532d8d1c265cb633582a82f82e014ff6270f6f951be4633e5c9d42c3ec554c",
+    "terms": "f13a9ad33f33542d9a7751290bbefb9d2c31e0871dcd8f39c80f10aaf30b51ea"
+  }
+}

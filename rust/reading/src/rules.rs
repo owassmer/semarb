@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use exact::amount::ScalarExpr;
-use exact::decimal::{self, Exponents};
+mod order;
 use exact::name::Source;
 use exact::num::{Cmp, Mag, Q};
 use exact::payout::{
@@ -13,6 +13,7 @@ use exact::payout::{
 };
 use exact::schema::{Citation, Code, ParamValue, Passage, SourceVersion};
 use exact::text::Text;
+use order::clause;
 use view::View;
 
 use crate::clause::Order;
@@ -57,6 +58,21 @@ impl Comparison {
         }
     }
 
+    pub(crate) fn select<I>(
+        self,
+        settled: ScalarExpr<I>,
+        strike: ScalarExpr<I>,
+        holds: ScalarExpr<I>,
+        fails: ScalarExpr<I>,
+    ) -> ScalarExpr<I> {
+        let (left, right, order) = match self {
+            Self::Greater => (strike, settled, Order::Less),
+            Self::AtLeast => (strike, settled, Order::AtMost),
+            Self::Less => (settled, strike, Order::Less),
+            Self::AtMost => (settled, strike, Order::AtMost),
+        };
+        order.select(left, right, holds, fails)
+    }
     fn form(self) -> FormWritten {
         let side = |yes: bool| {
             let settled = ScalarExpr::Input {
@@ -69,14 +85,8 @@ impl Comparison {
                 name: PayInput::Param { at: 1 },
             };
             let zero = ScalarExpr::Const { value: Q::zero() };
-            let (left, right, order) = match self {
-                Self::Greater => (strike, settled, Order::Less),
-                Self::AtLeast => (strike, settled, Order::AtMost),
-                Self::Less => (settled, strike, Order::Less),
-                Self::AtMost => (settled, strike, Order::AtMost),
-            };
             let (holds, fails) = if yes { (whole, zero) } else { (zero, whole) };
-            order.select(left, right, holds, fails)
+            self.select(settled, strike, holds, fails)
         };
         let name = match self {
             Self::Greater => b"greater".as_slice(),
@@ -97,6 +107,7 @@ impl Comparison {
 pub struct Threshold {
     pub predicate: Passage,
     pub operand: Passage,
+    pub consequence: Passage,
     pub comparison: Comparison,
     pub strike: Q,
     pub whole: Q,
@@ -105,7 +116,7 @@ pub struct Threshold {
 /// Text binding the left operand and the subject's qualification. Same spelling brings two
 /// expressions into one inquiry. Whether the governing bases give them the same value is open.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Coordinate {
+pub(crate) struct Coordinate {
     subject: String,
     before_number: String,
     after_number: String,
@@ -121,106 +132,13 @@ struct Clause<'a> {
     operand: Range<usize>,
 }
 
-const COMPARISONS: &[(&str, Comparison)] = &[
-    (" greater than or equal to ", Comparison::AtLeast),
-    (" less than or equal to ", Comparison::AtMost),
-    (" at or above ", Comparison::AtLeast),
-    (" at or below ", Comparison::AtMost),
-    (" no less than ", Comparison::AtLeast),
-    (" no more than ", Comparison::AtMost),
-    (" at least ", Comparison::AtLeast),
-    (" at most ", Comparison::AtMost),
-    (" more than ", Comparison::Greater),
-    (" greater than ", Comparison::Greater),
-    (" less than ", Comparison::Less),
-    (" above ", Comparison::Greater),
-    (" below ", Comparison::Less),
-    (" exceeds ", Comparison::Greater),
-];
-
-fn strip_head<'a>(text: &'a str, head: &str) -> Option<&'a str> {
-    let bytes = text.as_bytes();
-    let hb = head.as_bytes();
-    if bytes.len() >= hb.len() && &bytes[..hb.len()] == hb {
-        text.get(hb.len()..)
-    } else {
-        None
+impl Coordinate {
+    pub(crate) fn port(&self) -> String {
+        serde_json::json!([self.subject, self.before_number, self.after_number]).to_string()
     }
 }
 
-fn strip_tail<'a>(text: &'a str, tail: &str) -> Option<&'a str> {
-    let bytes = text.as_bytes();
-    let tb = tail.as_bytes();
-    if bytes.len() >= tb.len() && &bytes[bytes.len() - tb.len()..] == tb {
-        text.get(..bytes.len() - tb.len())
-    } else {
-        None
-    }
-}
-
-fn locate_subslice(haystack: &str, needle: &str) -> Option<usize> {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() {
-        return Some(0);
-    }
-    if nb.len() > hb.len() {
-        return None;
-    }
-    hb.windows(nb.len()).position(|w| w == nb)
-}
-
-fn clause(text: &str) -> Option<Clause<'_>> {
-    const IF: &str = "If ";
-    let after_if = strip_head(text, IF)?;
-    let condition = strip_tail(after_if, ", then the market resolves to Yes.")?;
-    let (at, words, comparison) = COMPARISONS
-        .iter()
-        .filter_map(|(words, comparison)| {
-            Some((locate_subslice(condition, words)?, *words, *comparison))
-        })
-        .min_by_key(|(at, _, _)| *at)?;
-    let subject = condition.get(..at)?.trim_end();
-    let after_comparison = at + words.len();
-    let body = condition.get(after_comparison..)?;
-    let (before_number, written) = match strip_head(body, "$") {
-        Some(number) => ("$", number),
-        None => ("", body),
-    };
-    let length = written
-        .bytes()
-        .take_while(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+'))
-        .count();
-    let written_number = written.get(..length)?;
-    let after_number = written.get(length..)?;
-    let continuation = match strip_head(after_number, "%") {
-        Some(rest) => rest,
-        None => after_number,
-    };
-    let starts_delimiter = matches!(continuation.as_bytes().first(), Some(b' ' | b'('));
-    if subject.is_empty()
-        || (!starts_delimiter && !continuation.is_empty())
-        || COMPARISONS
-            .iter()
-            .any(|(words, _)| locate_subslice(after_number, words).is_some())
-        || locate_subslice(continuation, ", and ").is_some()
-        || locate_subslice(continuation, ", or ").is_some()
-    {
-        return None;
-    }
-    let operand_start = IF.len() + after_comparison + before_number.len();
-    Some(Clause {
-        subject,
-        before_number,
-        after_number,
-        comparison,
-        strike: decimal::read(written_number.as_bytes(), Exponents::None)?,
-        predicate: IF.len()..IF.len() + condition.len(),
-        operand: operand_start..operand_start + length,
-    })
-}
-
-fn term<'a>(book: &'a Rulebook<'_>, field: &[u8]) -> Option<&'a ParamValue> {
+pub(crate) fn term<'a>(book: &'a Rulebook<'_>, field: &[u8]) -> Option<&'a ParamValue> {
     book.listing
         .params
         .iter()
@@ -239,7 +157,10 @@ fn quantity<'a>(book: &'a Rulebook<'_>, field: &[u8], registry: &[u8]) -> Option
     (id.registry() == registry).then(|| id.code())
 }
 
-fn threshold(book: &Rulebook<'_>, scope: &Closure<'_>) -> Option<(Coordinate, Threshold)> {
+pub(crate) fn threshold(
+    book: &Rulebook<'_>,
+    scope: &Closure<'_>,
+) -> Option<(Coordinate, Threshold)> {
     if book.listing.agreement.id().registry() != b"kalshi market"
         || quantity(book, b"market type", b"kalshi market type")? != b"binary"
         || quantity(book, b"settlement bounds", b"kalshi settlement bounds")? != b"default"
@@ -276,6 +197,9 @@ fn threshold(book: &Rulebook<'_>, scope: &Closure<'_>) -> Option<(Coordinate, Th
         before_number: parsed.before_number.to_owned(),
         after_number: parsed.after_number.to_owned(),
     };
+    let Ok(consequence) = doc.passage(parsed.predicate.end..doc_text.len()) else {
+        return None;
+    };
     let Ok(predicate) = doc.passage(parsed.predicate) else {
         return None;
     };
@@ -285,6 +209,7 @@ fn threshold(book: &Rulebook<'_>, scope: &Closure<'_>) -> Option<(Coordinate, Th
     let threshold = Threshold {
         predicate,
         operand,
+        consequence,
         comparison,
         strike: strike.clone(),
         whole: whole.clone(),

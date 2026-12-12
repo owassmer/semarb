@@ -1,4 +1,4 @@
-//! Historical baseline for the legacy comparison reader, not the native clause compiler.
+//! Historical diagnostic for the ordinary scalar projection of the order grammar.
 //! The settlement instrument over recorded Kalshi market pages: every page decoded by `codec`,
 //! folded into a `View`, every fix held against the reader's program in the exact kernel
 //! (`reading::validation`).
@@ -297,7 +297,7 @@ fn main() -> Result<(), String> {
         .flush()
         .map_err(|e| e.to_string())?;
     let summary = json!({
-        "reader": "legacy_comparison",
+        "reader": "aligned_order_projection",
         "population": "per_page_observations",
         "files": files.len(),
         "pages_read": all.pages,

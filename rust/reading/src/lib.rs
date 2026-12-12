@@ -35,6 +35,8 @@ pub mod encoder;
 #[cfg(feature = "encoder")]
 pub mod extraction;
 pub mod factor;
+pub mod formula;
+pub mod governing;
 #[cfg(feature = "encoder")]
 pub mod induction;
 #[cfg(feature = "encoder")]
