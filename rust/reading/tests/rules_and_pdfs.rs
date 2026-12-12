@@ -45,7 +45,22 @@ fn archived_kalshi_pdf_extracts_sections_clauses_and_valid_citations() {
     let doc = Document::of(SourceVersion { source, digest }, Arc::from(bytes)).expect("doc");
 
     let text = SourceText::read(&doc).expect("read archived PDF");
-    assert!(text.page_count() >= 1);
+    let document_pages = pdf_extract::Document::load_mem(doc.bytes())
+        .expect("page directory")
+        .get_pages();
+    assert_eq!(text.page_count(), document_pages.len());
+    for (index, page_number) in document_pages.keys().enumerate() {
+        let number = index + 1;
+        let page = text.page(number).expect("page text");
+        let layout = text.layout(number).expect("page geometry");
+        assert_eq!(layout.number, *page_number);
+        for glyph in &layout.glyphs {
+            let range = glyph.bytes.clone();
+            let cite = text.cite(number, range.clone()).expect("glyph address");
+            assert_eq!(text.text_at(&cite).expect("glyph text"), &page[range]);
+            assert!(glyph.transform.iter().all(|value| value.is_finite()));
+        }
+    }
     let page1 = text.page(1).expect("page 1");
     assert!(!page1.is_empty());
     let sections = text.sections().expect("sections");
@@ -56,7 +71,10 @@ fn archived_kalshi_pdf_extracts_sections_clauses_and_valid_citations() {
         assert!(!heading.is_empty());
         verified_headings += 1;
     }
-    assert!(verified_headings >= 1, "expected parsed sections from archived PDF");
+    assert!(
+        verified_headings >= 1,
+        "expected parsed sections from archived PDF"
+    );
     let end = page1.len().min(32);
     // Align to UTF-8 char boundary
     let mut cut = end;
@@ -65,6 +83,66 @@ fn archived_kalshi_pdf_extracts_sections_clauses_and_valid_citations() {
     }
     let cited = text.cite(1, 0..cut).expect("cite span on page 1");
     assert_eq!(text.text_at(&cited).expect("text_at"), &page1[..cut]);
+    let geometry = text.layout(1).expect("first page layout");
+    let glyph = geometry
+        .glyphs
+        .iter()
+        .find(|glyph| !glyph.bytes.is_empty() && glyph.bytes.start > 0)
+        .expect("a positioned glyph");
+    let enclosed = text
+        .cite(1, glyph.bytes.start..page1.len())
+        .expect("page suffix");
+    let relative = 0..glyph.bytes.len();
+    let nested = text
+        .subpassage(&enclosed, relative.clone())
+        .expect("glyph within suffix");
+    assert!(
+        nested
+            == text
+                .cite(1, glyph.bytes.clone())
+                .expect("direct glyph cite")
+    );
+    assert_eq!(
+        text.relative_range(&enclosed, &nested)
+            .expect("relative glyph range"),
+        relative
+    );
+    let prefix = text
+        .cite(1, 0..glyph.bytes.start)
+        .expect("disjoint page prefix");
+    assert!(text.relative_range(&enclosed, &prefix).is_err());
+}
+
+#[test]
+fn invalid_later_page_does_not_publish_the_successful_prefix() {
+    let mut pdf = pdf_extract::Document::load(archived_pdf_path()).expect("archived CPI rules");
+    let pages = pdf.get_pages();
+    assert!(
+        pages.len() > 1,
+        "the real archive provides a valid prefix for the control"
+    );
+    let (_, &last) = pages.last_key_value().expect("last page");
+    pdf.get_object_mut(last)
+        .expect("page object")
+        .as_dict_mut()
+        .expect("page dictionary")
+        .set(
+            "MediaBox",
+            pdf_extract::Object::Array(vec![pdf_extract::Object::Integer(0)]),
+        );
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes)
+        .expect("archive with malformed later page");
+    let digest = Digest::from_bytes(&Sha256::digest(&bytes)).expect("digest");
+    let source = Source::of(Scoped::of(
+        b"fixture",
+        b"archived CPI terms with broken last page",
+    ));
+    let doc = Document::of(SourceVersion { source, digest }, Arc::from(bytes)).expect("document");
+    assert!(matches!(
+        SourceText::read(&doc),
+        Err(reading::source_text::Fault::Pdf(_))
+    ));
 }
 
 #[test]
@@ -268,7 +346,11 @@ fn kalshi_market_event_series_pdf_chain_and_governs_push_closure_hold() {
     assert_eq!(compiled.declarations, 2);
     assert_eq!(compiled.shared_values.len(), 1);
     assert_eq!(
-        compiled.shared_values[0].cash.as_ref().expect("cash cells").len(),
+        compiled.shared_values[0]
+            .cash
+            .as_ref()
+            .expect("cash cells")
+            .len(),
         5
     );
 }

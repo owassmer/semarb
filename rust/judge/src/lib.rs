@@ -6,7 +6,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use reading::prefill::{Order, PairAnswer, PairQuestion, Reply, NAME};
+use reading::prefill::{
+    ComparisonQuestion, Order, PairAnswer, PairQuestion, Reply, COMPARISON, NAME,
+};
 use serde_json::{json, Value};
 
 const BASETEN: &str = "https://inference.baseten.co/v1/systemone";
@@ -91,8 +93,8 @@ impl Endpoint {
         })
     }
 
-    fn ask(&self, question: &PairQuestion, order: Order) -> Fallible<Reply> {
-        let wire = question.request(order).to_string();
+    fn ask(&self, request: &Value, digest: [u8; 32], name: &str) -> Fallible<Reply> {
+        let wire = request.to_string();
         let mut response = self
             .agent
             .post(BASETEN)
@@ -114,17 +116,15 @@ impl Endpoint {
         let body: Value = serde_json::from_reader(response.body_mut().as_reader())?;
         // The memo holds typed probabilities and the model that computed them. Billing,
         // request tracing and the endpoint's chosen label do not change this answer.
-        let answer = &body["answers"][NAME];
-        let reply = Reply {
-            request: question.digest(order),
+        let answer = &body["answers"][name];
+        Ok(Reply {
+            request: digest,
             version,
             body: json!({
                 "model": body["model"],
-                "answers": { (NAME): {"type": answer["type"], "probabilities": answer["probabilities"]} }
+                "answers": { (name): {"type": answer["type"], "probabilities": answer["probabilities"]} }
             }),
-        };
-        question.read(order, &reply)?;
-        Ok(reply)
+        })
     }
 }
 
@@ -133,7 +133,8 @@ fn ordered(question: &PairQuestion, memo: &Memo, order: Order) -> Fallible<Reply
         question.read(order, &reply)?;
         return Ok(reply);
     }
-    let reply = Endpoint::baseten()?.ask(question, order)?;
+    let reply = Endpoint::baseten()?.ask(question.request(order), question.digest(order), NAME)?;
+    question.read(order, &reply)?;
     memo.file(&reply)?;
     Ok(reply)
 }
@@ -148,4 +149,33 @@ pub fn answer(question: &PairQuestion, directory: &Path) -> Fallible<PairAnswer>
     let ab = ordered(question, &memo, Order::AThenB)?;
     let ba = ordered(question, &memo, Order::BThenA)?;
     Ok(question.answer(&ab, &ba)?)
+}
+
+/// Run the offline teacher on a residual comparison emitted by the compiler. No free-form
+/// question or model-selected label crosses this boundary.
+pub fn comparison<T: Copy>(
+    question: &ComparisonQuestion<T>,
+    directory: &Path,
+) -> Fallible<Vec<(T, f64)>> {
+    Ok(question.read(&comparison_reply(question, directory)?)?)
+}
+
+/// Keep the request-bound response alongside its entire typed partition so callers
+/// can project it through several programs without re-asking or selecting an atom.
+pub fn comparison_reply<T: Copy>(
+    question: &ComparisonQuestion<T>,
+    directory: &Path,
+) -> Fallible<Reply> {
+    fs::create_dir_all(directory)?;
+    let memo = Memo {
+        directory: directory.to_owned(),
+    };
+    if let Some(reply) = memo.read(question.digest())? {
+        question.read(&reply)?;
+        return Ok(reply);
+    }
+    let reply = Endpoint::baseten()?.ask(question.request(), question.digest(), COMPARISON)?;
+    question.read(&reply)?;
+    memo.file(&reply)?;
+    Ok(reply)
 }

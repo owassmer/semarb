@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import random
-import runpy
 import sys
 from pathlib import Path
 
@@ -44,12 +43,11 @@ def main() -> int:
                               for key in weights.keys() if key.startswith(prefix)})
     processor = SchemaTransformer(tokenizer=AutoTokenizer.from_pretrained(str(checkpoint)),
                                   token_pooling=config["token_pooling"])
-    # The encoder manifest serializes JSON object keys in sorted order. The model receives the
-    # fixture's original ordered label schema, which the encoder harness declares.
-    schema = runpy.run_path(str(Path(__file__).with_name("encoder.py")))["SCHEMA"]
     tensors = {}
     with safe_open(reference, framework="pt") as encoded, torch.no_grad():
         manifest = json.loads(encoded.metadata()["manifest"])
+        # The fixture's labels, in the prompt order its manifest records.
+        schema = {"entities": {label: [] for label in manifest["labels"]}}
         for k, chunk in enumerate(manifest["draw"]):
             start, stop = chunk["words"]
             path = sources / chunk["file"]

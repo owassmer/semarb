@@ -1,0 +1,21 @@
+[
+ "value",
+ "comparator",
+ "unit",
+ "date",
+ "time",
+ "duration",
+ "period",
+ "entity",
+ "party",
+ "event",
+ "source",
+ "condition",
+ "aggregate",
+ "quantifier",
+ "defined term",
+ "reference",
+ "heading",
+ "list",
+ "table"
+]

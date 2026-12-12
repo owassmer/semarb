@@ -1,6 +1,10 @@
 //! The token and passage coordinates of GLiNER2.5's entity input. The checkpoint's tokenizer
 //! gives subword ids. GLiNER's published processor supplies the word boundary rules, the entity
 //! schema, and the first-subword map. Word ranges address the caller's original UTF-8 bytes.
+//!
+//! The labels a span is scored against are data: GLiNER reads each label's text in its prompt, so
+//! the reader's label set is a file (`rust/reading/spans.json`), named by its digest in the
+//! reader's version, and any label it states is scored with the same head.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -14,47 +18,59 @@ use tokenizers::Tokenizer;
 
 use crate::encoder::MAX_LEN;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpanKind {
-    Value,
-    Comparator,
-    Unit,
-    Date,
-    DefinedTerm,
-    Reference,
-    Heading,
-    List,
+/// The ordered span labels a reader version asks for, and the digest of the file that states them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Labels {
+    names: Vec<String>,
+    digest: [u8; 32],
 }
 
-impl SpanKind {
-    pub const ALL: [Self; 8] = [
-        Self::Value,
-        Self::Comparator,
-        Self::Unit,
-        Self::Date,
-        Self::DefinedTerm,
-        Self::Reference,
-        Self::Heading,
-        Self::List,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Value => "value",
-            Self::Comparator => "comparator",
-            Self::Unit => "unit",
-            Self::Date => "date",
-            Self::DefinedTerm => "defined term",
-            Self::Reference => "reference",
-            Self::Heading => "heading",
-            Self::List => "list",
-        }
+impl Labels {
+    /// Read a label file: a JSON array of distinct, non-empty label texts, in prompt order.
+    pub fn read(path: &Path) -> Result<Labels, Error> {
+        let bytes = std::fs::read(path).map_err(Error::Read)?;
+        let names: Vec<String> =
+            serde_json::from_slice(&bytes).map_err(|e| Error::Labels(e.to_string()))?;
+        Labels::of(names, Sha256::digest(&bytes).into())
     }
+
+    /// Labels as another record states them (a reference fixture's manifest), with that record's
+    /// digest.
+    pub fn of(names: Vec<String>, digest: [u8; 32]) -> Result<Labels, Error> {
+        if names.is_empty() {
+            return Err(Error::Labels("the label set states no label".to_owned()));
+        }
+        for (at, name) in names.iter().enumerate() {
+            if name.trim().is_empty() {
+                return Err(Error::Labels(format!("label {at} has no text")));
+            }
+            if names[..at].contains(name) {
+                return Err(Error::Labels(format!("label {name:?} is stated twice")));
+            }
+        }
+        Ok(Labels { names, digest })
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+}
+
+/// One label of a prepared input, and the token its prompt state is read at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub name: String,
+    pub token: usize,
 }
 
 #[derive(Debug)]
 pub enum Error {
     Read(std::io::Error),
+    Labels(String),
     Tokenizer(tokenizers::Error),
     Shaping,
     Length { tokens: usize },
@@ -64,6 +80,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(error) => error.fmt(f),
+            Self::Labels(reason) => f.write_str(reason),
             Self::Tokenizer(error) => error.fmt(f),
             Self::Shaping => f.write_str("the checkpoint tokenizer has padding or truncation"),
             Self::Length { tokens } => {
@@ -89,7 +106,7 @@ pub struct Prepared {
     pub ids: Vec<u32>,
     pub words: Vec<Word>,
     pub parent: usize,
-    pub labels: Vec<(SpanKind, usize)>,
+    pub labels: Vec<Label>,
 }
 
 pub struct Processor {
@@ -125,18 +142,68 @@ impl Processor {
 
     /// Prepare one complete text chunk. Capacity is the model's token context. A caller with
     /// more text subdivides the input, retaining the original byte addresses of each chunk.
-    pub fn entities(&self, original: &str, kinds: &[SpanKind]) -> Result<Prepared, Error> {
+    pub fn entities(&self, original: &str, labels: &Labels) -> Result<Prepared, Error> {
+        self.prepare(
+            original,
+            "entities",
+            "[E]",
+            labels.names().iter().map(String::as_str),
+        )
+    }
+
+    /// Prepare the directional relation schema used by the published relation scorer.
+    pub(crate) fn relation(&self, original: &str, relation: &str) -> Result<Prepared, Error> {
+        if relation.trim().is_empty() {
+            return Err(Error::Labels("a relation has no name".to_owned()));
+        }
+        self.prepare(original, relation, "[R]", ["head", "tail"])
+    }
+
+    /// Prepare a single positively stated question and its named alternatives. The ordered
+    /// prompt is a deterministic serialization of the set, never its caller's iteration order.
+    pub(crate) fn classification<'a>(
+        &self,
+        original: &str,
+        question: &str,
+        options: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Prepared, Error> {
+        let mut options: Vec<_> = options.into_iter().collect();
+        options.sort_unstable();
+        if question.trim().is_empty()
+            || options.len() < 2
+            || options.iter().any(|s| s.trim().is_empty())
+        {
+            return Err(Error::Labels(
+                "a question needs text and at least two named options".to_owned(),
+            ));
+        }
+        if options.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(Error::Labels("an option is stated twice".to_owned()));
+        }
+        self.prepare(original, question, "[L]", options)
+    }
+
+    fn prepare<'a>(
+        &self,
+        original: &str,
+        parent_text: &str,
+        marker: &str,
+        labels: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Prepared, Error> {
         let mut ids = Vec::new();
         self.add(&mut ids, "(")?;
         let parent = ids.len();
-        for value in ["[P]", "entities", "("] {
+        for value in ["[P]", parent_text, "("] {
             self.add(&mut ids, value)?;
         }
-        let mut labels = Vec::with_capacity(kinds.len());
-        for kind in kinds {
-            labels.push((*kind, ids.len()));
-            self.add(&mut ids, "[E]")?;
-            self.add(&mut ids, kind.label())?;
+        let mut prompt = Vec::new();
+        for name in labels {
+            prompt.push(Label {
+                name: name.to_owned(),
+                token: ids.len(),
+            });
+            self.add(&mut ids, marker)?;
+            self.add(&mut ids, name)?;
         }
         for value in [")", ")", "[SEP_TEXT]"] {
             self.add(&mut ids, value)?;
@@ -174,7 +241,7 @@ impl Processor {
             ids,
             words,
             parent,
-            labels,
+            labels: prompt,
         })
     }
 }

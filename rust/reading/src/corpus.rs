@@ -45,6 +45,13 @@ pub struct Document {
 }
 
 impl Document {
+    /// Pin an extracted field by its publisher-scoped source name and exact bytes.
+    pub fn field(registry: &[u8], code: &[u8], bytes: Arc<[u8]>) -> Result<Self, DocumentError> {
+        let source = Source::of(exact::name::Scoped::of(registry, code));
+        let digest =
+            Digest::from_bytes(&Sha256::digest(bytes.as_ref())).ok_or(DocumentError::Digest)?;
+        Self::of(SourceVersion { source, digest }, bytes)
+    }
     pub fn of(version: SourceVersion, bytes: Arc<[u8]>) -> Result<Document, DocumentError> {
         if Sha256::digest(bytes.as_ref()).as_slice() != version.digest.bytes() {
             return Err(DocumentError::Digest);
@@ -152,9 +159,53 @@ pub struct Reference {
     pub kind: ReferenceKind,
 }
 
+enum References {
+    Filed(Vec<Reference>),
+    PriorGovernance(BTreeSet<Name>),
+}
+
+impl References {
+    fn governs(&self, target: &Name) -> bool {
+        match self {
+            Self::Filed(references) => references
+                .iter()
+                .any(|r| r.kind == ReferenceKind::Governs && r.target == target.0),
+            Self::PriorGovernance(targets) => targets.contains(target),
+        }
+    }
+
+    fn targets(&self) -> BTreeSet<Name> {
+        match self {
+            Self::Filed(references) => references
+                .iter()
+                .filter(|r| r.kind == ReferenceKind::Governs)
+                .map(|r| Name(r.target.clone()))
+                .collect(),
+            Self::PriorGovernance(targets) => targets.clone(),
+        }
+    }
+
+    fn edges(&self, source: &Name) -> BTreeSet<(Name, Name)> {
+        match self {
+            Self::Filed(references) => references.iter().map(edge).collect(),
+            Self::PriorGovernance(targets) => targets
+                .iter()
+                .map(|target| (target.clone(), source.clone()))
+                .collect(),
+        }
+    }
+
+    fn filed(&self) -> Option<&[Reference]> {
+        match self {
+            Self::Filed(references) => Some(references),
+            Self::PriorGovernance(_) => None,
+        }
+    }
+}
+
 struct Filed {
     document: Document,
-    references: Option<Vec<Reference>>,
+    references: References,
 }
 
 #[derive(Default)]
@@ -163,11 +214,6 @@ pub struct Corpus {
     /// Dependence follows pulls and the reverse of pushes. Both relations retain their passage.
     reads: Index,
     readers: Index,
-    /// Persistent record of `(target -> governing_sources)` push-governance edges so a newly
-    /// received unfiled body, an awaited server update, or a `Served::Disputed` status on an
-    /// amendment never silently detaches the amendment from the target's closure. Only an explicit
-    /// `file(doc, new_refs)` that omits `Governs(target)` or `withdraw` removes a push edge.
-    governs_targets: BTreeMap<Name, BTreeSet<Name>>,
 }
 
 /// The least scope that contains its roots and is closed under reads and governance.
@@ -341,10 +387,6 @@ fn edge(reference: &Reference) -> (Name, Name) {
     }
 }
 
-fn edges<'a>(references: impl Iterator<Item = &'a Reference>) -> BTreeSet<(Name, Name)> {
-    references.map(edge).collect()
-}
-
 fn add(index: &mut Index, from: &Name, to: &Name) {
     *index
         .entry(from.clone())
@@ -474,7 +516,7 @@ impl Corpus {
         let source = Name(document.version.source.clone());
         if self.files.get(&source).is_some_and(|file| {
             file.document.version == document.version
-                && file.references.as_ref() == Some(&references)
+                && file.references.filed() == Some(references.as_slice())
         }) {
             return Ok(Vec::new());
         }
@@ -487,56 +529,21 @@ impl Corpus {
         document: Document,
         references: Option<Vec<Reference>>,
     ) -> Vec<Source> {
-        let old_refs: Vec<Reference> = self
-            .files
-            .get(&source)
-            .into_iter()
-            .flat_map(|file| file.references.iter().flatten().cloned())
-            .collect();
-        let mut old_edges = edges(old_refs.iter());
-        for (target, governors) in &self.governs_targets {
-            if governors.contains(&source) {
-                old_edges.insert((target.clone(), source.clone()));
-            }
-        }
-
-        // When `receive` supplies a new unfiled body (`references.is_none()`), retain previously
-        // known `Governs` push edges until `file(doc, Some(new_refs))` positively establishes the
-        // new version's references, so targets surface the revised amendment in `scope.unread`.
-        let new_edges: BTreeSet<(Name, Name)> = match &references {
-            Some(refs) => {
-                // Remove ALL prior Governs records authored by `source` (including ones retained
-                // across an earlier unfiled `receive`), then insert the newly filed ones.
-                let mut empty_targets = Vec::new();
-                for (target, governors) in &mut self.governs_targets {
-                    governors.remove(&source);
-                    if governors.is_empty() {
-                        empty_targets.push(target.clone());
-                    }
-                }
-                for target in empty_targets {
-                    self.governs_targets.remove(&target);
-                }
-                for r in refs {
-                    if r.kind == ReferenceKind::Governs {
-                        self.governs_targets
-                            .entry(Name(r.target.clone()))
-                            .or_default()
-                            .insert(source.clone());
-                    }
-                }
-                edges(refs.iter())
-            }
-            None => {
-                let mut retained = BTreeSet::new();
-                for (target, governors) in &self.governs_targets {
-                    if governors.contains(&source) {
-                        retained.insert((target.clone(), source.clone()));
-                    }
-                }
-                retained
-            }
+        let prior = self.files.get(&source);
+        let old_edges = match prior {
+            Some(file) => file.references.edges(&source),
+            None => BTreeSet::new(),
         };
+        // A received body does not itself establish the removal of an incumbent push edge.
+        // Keep precisely this source's prior governance until it is filed or withdrawn.
+        let references = match references {
+            Some(refs) => References::Filed(refs),
+            None => References::PriorGovernance(match prior {
+                Some(file) => file.references.targets(),
+                None => BTreeSet::new(),
+            }),
+        };
+        let new_edges = references.edges(&source);
 
         let mut affected = reached([source.clone()], &self.readers);
         for (from, to) in old_edges.difference(&new_edges) {
@@ -566,22 +573,9 @@ impl Corpus {
             if &entry.get().document.version == version {
                 let affected = reached([source.clone()], &self.readers);
                 let removed = entry.remove();
-                for (from, to) in edges(removed.references.iter().flatten()) {
+                for (from, to) in removed.references.edges(&source) {
                     remove(&mut self.reads, &from, &to);
                     remove(&mut self.readers, &to, &from);
-                }
-                let mut empty_targets = Vec::new();
-                for (target, governors) in &mut self.governs_targets {
-                    if governors.remove(&source) {
-                        remove(&mut self.reads, target, &source);
-                        remove(&mut self.readers, &source, target);
-                    }
-                    if governors.is_empty() {
-                        empty_targets.push(target.clone());
-                    }
-                }
-                for t in empty_targets {
-                    self.governs_targets.remove(&t);
                 }
                 return affected.into_iter().map(|name| name.0).collect();
             }
@@ -662,7 +656,7 @@ impl Corpus {
         self.files
             .get(&Name(document.version.source.clone()))
             .filter(|file| file.document.version == document.version)
-            .and_then(|file| file.references.as_deref())
+            .and_then(|file| file.references.filed())
     }
 
     fn supports(
@@ -691,9 +685,9 @@ impl Corpus {
         inline: &BTreeMap<Name, &Document>,
     ) -> bool {
         if !self
-            .governs_targets
-            .get(target)
-            .is_some_and(|set| set.contains(governor))
+            .files
+            .get(governor)
+            .is_some_and(|file| file.references.governs(target))
         {
             return false;
         }

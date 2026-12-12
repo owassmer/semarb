@@ -80,6 +80,12 @@ pub enum EncoderError {
     },
     /// A sequence is longer than the checkpoint states, or empty.
     Length { length: usize },
+    /// Every row of an unpadded batch must have the same token count.
+    BatchLength {
+        row: usize,
+        expected: usize,
+        actual: usize,
+    },
     /// A relative distance past every sequence the encoder reads.
     Distance { distance: u32 },
     /// A token id is outside the vocabulary.
@@ -105,6 +111,16 @@ impl fmt::Display for EncoderError {
                 f,
                 "a sequence of {length} tokens: the encoder reads 1 to {MAX_LEN}"
             ),
+            EncoderError::BatchLength {
+                row,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "batch row {row} has {actual} tokens; expected {expected}"
+                )
+            }
             EncoderError::Distance { distance } => {
                 write!(
                     f,
@@ -252,9 +268,8 @@ fn gelu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
 }
 
 /// What every layer reads besides its input: the normalized relative position embeddings and
-/// the two gather tables, `[1, 1, n, n]`, which every head reads. A sequence is encoded alone,
-/// every token attending to every token, so the reference's attention mask holds everywhere and
-/// masks nothing.
+/// the two gather tables, `[b, 1, n, n]`, which every head reads. Rows attend only within their
+/// own sequence and all tokens are real, so no padding mask is needed.
 struct Context {
     relative: Tensor<2>,
     c2p: Tensor<4, Int>,
@@ -586,32 +601,57 @@ impl Encoder {
             .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))
     }
 
+    /// Encode an unpadded batch of equal-length sequences, returning the hidden states in
+    /// `[sequence, token, hidden]` order. An empty batch gives no states.
+    pub fn encode_batch(&self, sequences: &[&[u32]]) -> Result<Vec<f32>, EncoderError> {
+        let Some(first) = sequences.first() else {
+            return Ok(Vec::new());
+        };
+        self.batch_states(sequences, first.len())?
+            .try_into_vec_as::<f32>()
+            .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))
+    }
+
     pub(crate) fn states(&self, sequence: &[u32]) -> Result<Tensor<2>, EncoderError> {
         let n = sequence.len();
+        Ok(self.batch_states(&[sequence], n)?.reshape([n, HIDDEN]))
+    }
+
+    pub(crate) fn batch_states(
+        &self,
+        sequences: &[&[u32]],
+        n: usize,
+    ) -> Result<Tensor<3>, EncoderError> {
         if n == 0 || n > MAX_LEN {
             return Err(EncoderError::Length { length: n });
         }
-        let mut ids = Vec::with_capacity(n);
-        for id in sequence {
-            let known = match usize::try_from(*id) {
-                Ok(at) => at < self.vocabulary,
-                Err(_) => false,
-            };
-            if !known {
-                return Err(EncoderError::Token {
-                    id: *id,
-                    vocabulary: self.vocabulary,
+        let b = sequences.len();
+        let mut ids = Vec::with_capacity(b * n);
+        for (row, sequence) in sequences.iter().enumerate() {
+            if sequence.len() != n {
+                return Err(EncoderError::BatchLength {
+                    row,
+                    expected: n,
+                    actual: sequence.len(),
                 });
             }
-            ids.push(i64::from(*id));
+            for &id in *sequence {
+                if !matches!(usize::try_from(id), Ok(at) if at < self.vocabulary) {
+                    return Err(EncoderError::Token {
+                        id,
+                        vocabulary: self.vocabulary,
+                    });
+                }
+                ids.push(i64::from(id));
+            }
         }
-        let ids: Tensor<1, Int> = Tensor::from_data(TensorData::new(ids, [n]), &self.device);
+        let ids: Tensor<1, Int> = Tensor::from_data(TensorData::new(ids, [b * n]), &self.device);
         let embedded = self
             .model
             .word_embeddings
             .val()
             .select(0, ids)
-            .reshape([1, n, HIDDEN]);
+            .reshape([b, n, HIDDEN]);
         // Every token is real, so the mask multiplies by one: it is applied, as the reference
         // applies it, and changes nothing.
         let mut h = self.model.embedding_norm.forward(embedded);
@@ -619,6 +659,7 @@ impl Encoder {
         let gather = |table: Vec<i64>| -> Tensor<4, Int> {
             Tensor::<2, Int>::from_data(TensorData::new(table, [n, n]), &self.device)
                 .reshape([1, 1, n, n])
+                .repeat_dim(0, b)
         };
         let context = Context {
             relative: self
@@ -631,7 +672,7 @@ impl Encoder {
         for layer in &self.model.layers {
             h = layer.forward(h, &context);
         }
-        Ok(h.reshape([n, HIDDEN]))
+        Ok(h)
     }
 }
 

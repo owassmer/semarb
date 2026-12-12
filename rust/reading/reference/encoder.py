@@ -40,8 +40,9 @@ from transformers.models.deberta_v2.modeling_deberta_v2 import make_log_bucket_p
 
 from gliner2.auto import AutoExtractor
 
-# The span types System One marks (docs/SYSTEM_ONE.md section 3, step 2), as entity labels.
-LABELS = ("value", "comparator", "unit", "date", "defined term", "reference", "heading", "list")
+# The span labels System One marks (docs/SYSTEM_ONE.md section 3, step 2), in prompt order, read
+# from the reader's label file; the manifest records them in that order.
+LABELS = tuple(json.loads((Path(__file__).resolve().parent.parent / "spans.json").read_text()))
 SCHEMA = {"entities": {label: [] for label in LABELS}}
 MAX_LEN = 4096
 SMALLEST_FILE = 64
@@ -126,6 +127,7 @@ def main() -> int:
     versions = {name: importlib.metadata.version(name)
                 for name in ("gliner2", "torch", "transformers", "tokenizers", "safetensors")}
     manifest = {"seed": seed, "samples": samples, "window": list(WINDOW), "max_len": MAX_LEN,
+                "labels": list(LABELS),
                 "schema": SCHEMA, "weights_sha256": sha256(checkpoint / "model.safetensors"),
                 "versions": versions, "draw": drawn, "redrawn": redrawn}
     save_file(tensors, str(out), metadata={"manifest": json.dumps(manifest, sort_keys=True)})

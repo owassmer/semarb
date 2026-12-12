@@ -5,10 +5,12 @@
 use std::fmt;
 use std::ops::Range;
 
+use exact::num::Mag;
 use exact::schema::{Digest, Passage};
 use sha2::{Digest as _, Sha256};
 
 use crate::corpus::{Document, DocumentError};
+use crate::pdf::{self, Layout};
 
 #[derive(Debug)]
 pub enum Fault {
@@ -65,6 +67,7 @@ enum Layers<'a> {
 struct Page {
     text: String,
     digest: Digest,
+    layout: Layout,
 }
 
 pub struct SourceText<'a> {
@@ -92,12 +95,13 @@ impl<'a> SourceText<'a> {
         let bytes = original.bytes();
         let layers = match bytes.get(..5) {
             Some(b"%PDF-") => Layers::Pdf(
-                pdf_extract::extract_text_from_mem_by_pages(bytes)
+                pdf::pages(bytes)
                     .map_err(Fault::Pdf)?
                     .into_iter()
-                    .map(|text| Page {
-                        digest: text_digest(&text),
-                        text,
+                    .map(|page| Page {
+                        digest: text_digest(&page.text),
+                        text: page.text,
+                        layout: page.layout,
                     })
                     .collect(),
             ),
@@ -128,6 +132,14 @@ impl<'a> SourceText<'a> {
         }
     }
 
+    /// The layout of a paged medium, addressed by the same page number as its text layer.
+    pub fn layout(&self, number: usize) -> Option<&Layout> {
+        match &self.layers {
+            Layers::Verbatim(_) => None,
+            Layers::Pdf(pages) => pages.get(number.checked_sub(1)?).map(|page| &page.layout),
+        }
+    }
+
     pub fn cite(&self, page: usize, bytes: Range<usize>) -> Result<PassageText, DocumentError> {
         let text = self.page(page).ok_or(DocumentError::Span)?;
         text.get(bytes.clone()).ok_or(DocumentError::Span)?;
@@ -140,6 +152,54 @@ impl<'a> SourceText<'a> {
                 bytes,
             }),
         }
+    }
+
+    /// Address a byte range relative to an already addressed passage, without losing its
+    /// artifact version or (for rendered pages) the identity of its text layer.
+    pub fn subpassage(
+        &self,
+        cited: &PassageText,
+        bytes: Range<usize>,
+    ) -> Result<PassageText, Fault> {
+        let text = self.text_at(cited)?;
+        text.get(bytes.clone())
+            .ok_or(Fault::Span(DocumentError::Span))?;
+        let (page, outer) = checked_address(cited)?;
+        let start = outer
+            .start
+            .checked_add(bytes.start)
+            .ok_or(Fault::Span(DocumentError::Span))?;
+        let stop = outer
+            .start
+            .checked_add(bytes.end)
+            .ok_or(Fault::Span(DocumentError::Span))?;
+        match cited {
+            PassageText::Verbatim(_) => self
+                .original
+                .passage(start..stop)
+                .map(PassageText::Verbatim)
+                .map_err(Fault::Span),
+            PassageText::Pdf { .. } => self.cite(page, start..stop).map_err(Fault::Span),
+        }
+    }
+
+    /// Locate an operand in its enclosing passage by address, not by finding its spelling.
+    pub fn relative_range(
+        &self,
+        enclosing: &PassageText,
+        operand: &PassageText,
+    ) -> Result<Range<usize>, Fault> {
+        self.text_at(enclosing)?;
+        self.text_at(operand)?;
+        if std::mem::discriminant(enclosing) != std::mem::discriminant(operand) {
+            return Err(Fault::Span(DocumentError::Version));
+        }
+        let (page, outer) = checked_address(enclosing)?;
+        let (operand_page, inner) = checked_address(operand)?;
+        if page != operand_page || inner.start < outer.start || inner.end > outer.end {
+            return Err(Fault::Span(DocumentError::Span));
+        }
+        Ok(inner.start - outer.start..inner.end - outer.start)
     }
 
     pub fn text_at(&self, cited: &PassageText) -> Result<&str, Fault> {
@@ -249,6 +309,22 @@ impl<'a> SourceText<'a> {
     }
 }
 
+fn checked_address(passage: &PassageText) -> Result<(usize, Range<usize>), Fault> {
+    let machine = |at: &Mag| match at {
+        Mag::Small { value } => {
+            usize::try_from(*value).map_err(|_| Fault::Span(DocumentError::Span))
+        }
+        Mag::Wide { .. } => Err(Fault::Span(DocumentError::Span)),
+    };
+    match passage {
+        PassageText::Verbatim(passage) => Ok((
+            1,
+            machine(passage.span.start())?..machine(passage.span.stop())?,
+        )),
+        PassageText::Pdf { page, bytes, .. } => Ok((*page, bytes.clone())),
+    }
+}
+
 fn is_heading(label: &str) -> bool {
     let Some(first) = label.chars().next() else {
         return false;
@@ -283,7 +359,9 @@ fn clauses(body: &str) -> Vec<(Range<usize>, Range<usize>)> {
                     for (idx, &b) in cbytes.iter().enumerate() {
                         if b == b'.' {
                             let after = &consequence[idx + 1..];
-                            if after.is_empty() || after.chars().next().is_some_and(char::is_whitespace) {
+                            if after.is_empty()
+                                || after.chars().next().is_some_and(char::is_whitespace)
+                            {
                                 stop = idx + 1;
                                 break;
                             }

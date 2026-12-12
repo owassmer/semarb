@@ -164,6 +164,29 @@ struct Pooled {
     film_out: Linear,
 }
 
+struct Context {
+    words: usize,
+    queries: usize,
+    start_logits: Tensor<2>,
+    end_logits: Tensor<2>,
+    centre: Tensor<2>,
+    inside_prefix: Tensor<2>,
+    prior_start: Tensor<2>,
+    prior_end: Tensor<2>,
+    start: Tensor<2>,
+    end: Tensor<2>,
+    content_prefix: Tensor<2>,
+    query: Tensor<2>,
+    gamma: Tensor<3>,
+    beta: Tensor<3>,
+}
+
+fn projected(states: Tensor<2>, query: Tensor<2>) -> Tensor<2> {
+    states
+        .matmul(query.transpose())
+        .div_scalar(float_count(WIDTH).sqrt())
+}
+
 /// The same trained continuous scores for every requested span. All query logits are returned
 /// in the order of `Prepared::labels`, in rows ordered by the supplied spans.
 pub struct Head {
@@ -281,6 +304,67 @@ impl Head {
         self.score(encoder.states(&prepared.ids)?, prepared, spans)
     }
 
+    /// Stream every word interval with source bytes, in (start, end) order. The block size
+    /// controls only device allocation; no span is removed or rescored against a different
+    /// context. The encoder and the boundary projections run once for the whole passage.
+    pub fn read_all<E: From<Error>>(
+        &self,
+        encoder: &Encoder,
+        prepared: &Prepared,
+        block: std::num::NonZeroUsize,
+        mut receive: impl FnMut(&[Range<usize>], &[f32]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if prepared.words.is_empty() || prepared.labels.is_empty() {
+            return Ok(());
+        }
+        let context = self.context(
+            encoder.states(&prepared.ids).map_err(Error::Encoder)?,
+            prepared,
+        )?;
+        let mut spans = Vec::new();
+        for start in 0..context.words {
+            for end in start + 1..=context.words {
+                if prepared.words[start].bytes.is_empty()
+                    || prepared.words[end - 1].bytes.is_empty()
+                {
+                    continue;
+                }
+                spans.push(start..end);
+                if spans.len() == block.get() {
+                    receive(&spans, &self.score_block(&context, &spans)?)?;
+                    spans.clear();
+                }
+            }
+        }
+        if !spans.is_empty() {
+            receive(&spans, &self.score_block(&context, &spans)?)?;
+        }
+        Ok(())
+    }
+
+    /// Read an unpadded batch of equal-token-count inputs. Each row carries its own requested
+    /// word ranges and labels. The encoder shares a forward pass; each span head reads only
+    /// its row's token states, without a host readback between the two heads.
+    pub fn read_batch(
+        &self,
+        encoder: &Encoder,
+        rows: &[(&Prepared, &[Range<usize>])],
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let Some((first, _)) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let n = first.ids.len();
+        let sequences: Vec<_> = rows.iter().map(|(input, _)| input.ids.as_slice()).collect();
+        let states = encoder.batch_states(&sequences, n)?;
+        rows.iter()
+            .enumerate()
+            .map(|(row, (input, spans))| {
+                let hidden = states.clone().narrow(0, row, 1).reshape([n, HIDDEN]);
+                self.score(hidden, input, spans)
+            })
+            .collect()
+    }
+
     /// The same head on previously encoded states, used to verify numerical parity independently
     /// of the encoder.
     pub fn read_encoded(
@@ -329,10 +413,19 @@ impl Head {
         if spans.is_empty() || queries == 0 {
             return Ok(Vec::new());
         }
+        if spans
+            .iter()
+            .any(|span| span.start >= span.end || span.end > n)
+        {
+            return Err(Error::Input);
+        }
+        self.score_block(&self.context(hidden, prepared)?, spans)
+    }
+
+    fn context(&self, hidden: Tensor<2>, prepared: &Prepared) -> Result<Context, Error> {
+        let n = prepared.words.len();
+        let queries = prepared.labels.len();
         if n > prepared.ids.len()
-            || spans
-                .iter()
-                .any(|span| span.start >= span.end || span.end > n)
             || prepared
                 .words
                 .iter()
@@ -340,7 +433,7 @@ impl Head {
             || prepared
                 .labels
                 .iter()
-                .any(|(_, at)| *at >= prepared.ids.len())
+                .any(|label| label.token >= prepared.ids.len())
         {
             return Err(Error::Input);
         }
@@ -349,29 +442,16 @@ impl Head {
             .select(0, self.index(prepared.words.iter().map(|word| word.token)));
         let prompts = hidden.select(
             0,
-            self.index(prepared.labels.iter().map(|(_, token)| *token)),
+            self.index(prepared.labels.iter().map(|label| label.token)),
         );
         let boundary = self.encoder.apply(&words, &self.device);
-        let start = self.index(spans.iter().map(|span| span.start));
-        let end = self.index(spans.iter().map(|span| span.end));
-        let scale = float_count(WIDTH).sqrt();
-        let projected = |states: Tensor<2>, query: Tensor<2>| {
-            states.matmul(query.transpose()).div_scalar(scale)
-        };
-
         let marginal = &self.marginals;
         let start_logits = projected(
-            marginal
-                .start
-                .forward2(boundary.clone())
-                .select(0, start.clone()),
+            marginal.start.forward2(boundary.clone()),
             marginal.start_query.forward2(prompts.clone()),
         );
         let end_logits = projected(
-            marginal
-                .end
-                .forward2(boundary.clone())
-                .select(0, end.clone()),
+            marginal.end.forward2(boundary.clone()),
             marginal.end_query.forward2(prompts.clone()),
         );
         let inside = projected(
@@ -380,69 +460,94 @@ impl Head {
         );
         let centre = inside.clone().mean_dim(0);
         let inside_prefix = self.prefix(inside.sub(centre.clone()));
-
-        let begin = boundary.clone().select(0, start.clone());
-        let finish = boundary.select(0, end.clone());
         let pool = &self.pooled;
-        let prior = pool
-            .prior_start
-            .forward2(begin.clone())
-            .mul(pool.prior_end.forward2(finish.clone()))
-            .sum_dim(1)
-            .div_scalar(scale);
-        let count = spans.len();
-        let lengths: Vec<_> = spans
-            .iter()
-            .map(|span| float_count(span.end - span.start))
-            .collect();
-        let length = Tensor::from_data(TensorData::new(lengths.clone(), [count, 1]), &self.device);
-        let words_in_chunk = float_count(n);
-        let features: Vec<_> = lengths
-            .into_iter()
-            .flat_map(|len| [len.ln_1p(), len / words_in_chunk, len.sqrt().recip()])
-            .collect();
-        let features = Tensor::from_data(TensorData::new(features, [count, 3]), &self.device);
-        let content_prefix = self.prefix(pool.content.forward2(words));
-        let content = content_prefix
-            .clone()
-            .select(0, end.clone())
-            .sub(content_prefix.select(0, start.clone()))
-            .div(length.clone());
-        let content = pool
-            .content_project
-            .forward2(pool.content_norm.with_epsilon(content, EPSILON));
-        let candidate = pool
-            .start
-            .forward2(begin)
-            .add(pool.end.forward2(finish))
-            .add(pool.length.forward2(features))
-            .add(pool.prior.forward2(prior))
-            .add(content);
-        let candidate = pool.candidate_norm.with_epsilon(candidate, EPSILON);
         let query = pool.query.forward2(prompts);
-        let score = projected(candidate.clone(), query.clone());
-        let film = pool.film.forward2(query);
+        let film = pool.film.forward2(query.clone());
         let gamma = film
             .clone()
             .narrow(1, 0, WIDTH)
             .add_scalar(1.0)
             .reshape([1, queries, WIDTH]);
         let beta = film.narrow(1, WIDTH, WIDTH).reshape([1, queries, WIDTH]);
-        let conditioned = candidate.reshape([count, 1, WIDTH]).mul(gamma).add(beta);
+        Ok(Context {
+            words: n,
+            queries,
+            start_logits,
+            end_logits,
+            centre,
+            inside_prefix,
+            prior_start: pool.prior_start.forward2(boundary.clone()),
+            prior_end: pool.prior_end.forward2(boundary.clone()),
+            start: pool.start.forward2(boundary.clone()),
+            end: pool.end.forward2(boundary),
+            content_prefix: self.prefix(pool.content.forward2(words)),
+            query,
+            gamma,
+            beta,
+        })
+    }
+
+    fn score_block(&self, context: &Context, spans: &[Range<usize>]) -> Result<Vec<f32>, Error> {
+        let start = self.index(spans.iter().map(|span| span.start));
+        let end = self.index(spans.iter().map(|span| span.end));
+        let pool = &self.pooled;
+        let prior = context
+            .prior_start
+            .clone()
+            .select(0, start.clone())
+            .mul(context.prior_end.clone().select(0, end.clone()))
+            .sum_dim(1)
+            .div_scalar(float_count(WIDTH).sqrt());
+        let count = spans.len();
+        let lengths: Vec<_> = spans
+            .iter()
+            .map(|span| float_count(span.end - span.start))
+            .collect();
+        let length = Tensor::from_data(TensorData::new(lengths.clone(), [count, 1]), &self.device);
+        let words_in_chunk = float_count(context.words);
+        let features: Vec<_> = lengths
+            .into_iter()
+            .flat_map(|len| [len.ln_1p(), len / words_in_chunk, len.sqrt().recip()])
+            .collect();
+        let features = Tensor::from_data(TensorData::new(features, [count, 3]), &self.device);
+        let content = context
+            .content_prefix
+            .clone()
+            .select(0, end.clone())
+            .sub(context.content_prefix.clone().select(0, start.clone()))
+            .div(length.clone());
+        let content = pool
+            .content_project
+            .forward2(pool.content_norm.with_epsilon(content, EPSILON));
+        let candidate = context
+            .start
+            .clone()
+            .select(0, start.clone())
+            .add(context.end.clone().select(0, end.clone()))
+            .add(pool.length.forward2(features))
+            .add(pool.prior.forward2(prior))
+            .add(content);
+        let candidate = pool.candidate_norm.with_epsilon(candidate, EPSILON);
+        let score = projected(candidate.clone(), context.query.clone());
+        let conditioned = candidate
+            .reshape([count, 1, WIDTH])
+            .mul(context.gamma.clone())
+            .add(context.beta.clone());
         let film_score = pool
             .film_out
             .forward3(gelu(pool.film_hidden.forward3(conditioned)))
-            .reshape([count, queries]);
-        let interval = inside_prefix
+            .reshape([count, context.queries]);
+        let interval = context
+            .inside_prefix
             .clone()
-            .select(0, end)
-            .sub(inside_prefix.select(0, start))
-            .add(length.clone().mul(centre))
+            .select(0, end.clone())
+            .sub(context.inside_prefix.clone().select(0, start.clone()))
+            .add(length.clone().mul(context.centre.clone()))
             .div(length.sqrt());
         score
             .add(film_score)
-            .add(start_logits)
-            .add(end_logits)
+            .add(context.start_logits.clone().select(0, start))
+            .add(context.end_logits.clone().select(0, end))
             .add(interval)
             .try_into_vec_as::<f32>()
             .map_err(|e| Error::Encoder(EncoderError::ReadBack(format!("{e:?}"))))

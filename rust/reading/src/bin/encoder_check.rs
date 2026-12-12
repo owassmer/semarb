@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use burn::prelude::*;
 use reading::boundary::Head;
 use reading::encoder::{bucket, Encoder, HIDDEN, MAX_LEN};
-use reading::processor::{Prepared, Processor, SpanKind};
+use reading::processor::{Labels, Prepared, Processor};
 use reading::safetensors::{hex, Tensors};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -35,6 +35,7 @@ enum Check<'a> {
     Encoder,
     Tokens,
     Spans(&'a Path),
+    Batch,
 }
 
 struct Chunk {
@@ -111,6 +112,7 @@ fn compare_spans(
     let head = Head::load(checkpoint, Device::flex()).map_err(|e| e.to_string())?;
     let mut worst = 0.0f32;
     let mut total = 0;
+    let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
     for (k, input) in inputs.iter().enumerate() {
         let (hidden, hidden_shape) = encoded
             .f32_any(&format!("hidden.{k}"))
@@ -144,20 +146,102 @@ fn compare_spans(
         if expected.len() != actual.len() {
             return Err(format!("chunk {k} gives a different number of logits"));
         }
-        for (ours, theirs) in actual.into_iter().zip(expected) {
-            let error = (ours - theirs).abs();
-            if !error.is_finite() {
-                return Err(format!("chunk {k} has a non-finite difference"));
-            }
-            worst = worst.max(error);
-            total += 1;
-        }
+        worst = worst.max(logit_error(&actual, &expected)?);
+        total += expected.len();
+        groups
+            .entry(input.ids.len())
+            .or_default()
+            .push((input, positions, expected));
     }
     println!(
         "{} archived chunks, {total} span logits, largest absolute difference {worst:.3e}",
         inputs.len()
     );
-    Ok(total != 0 && f64::from(worst) <= MAX_ABSOLUTE)
+    let encoder = Encoder::load(checkpoint, Device::flex()).map_err(|e| e.to_string())?;
+    if manifest["weights_sha256"].as_str() != Some(hex(encoder.digest()).as_str()) {
+        return Err("the reference used different encoder weights".to_owned());
+    }
+    let mut batch_rows = 0;
+    let mut batch_worst = 0.0f32;
+    for group in groups.values().filter(|group| group.len() > 1) {
+        let rows: Vec<_> = group
+            .iter()
+            .map(|(input, positions, _)| (*input, positions.as_slice()))
+            .collect();
+        let batched = head
+            .read_batch(&encoder, &rows)
+            .map_err(|e| e.to_string())?;
+        if batched.len() != group.len() {
+            return Err("the batched span head returned the wrong number of rows".to_owned());
+        }
+        for (actual, (_, _, expected)) in batched.iter().zip(group) {
+            batch_worst = batch_worst.max(logit_error(actual, expected)?);
+            batch_rows += 1;
+        }
+    }
+    println!("{batch_rows} batched span-head rows, largest absolute difference {batch_worst:.3e}");
+    Ok(total != 0 && f64::from(worst.max(batch_worst)) <= MAX_ABSOLUTE)
+}
+
+fn logit_error(actual: &[f32], expected: &[f32]) -> Result<f32, String> {
+    if actual.len() != expected.len() {
+        return Err("the span head returned the wrong number of logits".to_owned());
+    }
+    let mut worst = 0.0f32;
+    for (actual, expected) in actual.iter().zip(expected) {
+        let error = (actual - expected).abs();
+        if !error.is_finite() {
+            return Err("the span head produced a non-finite difference".to_owned());
+        }
+        worst = worst.max(error);
+    }
+    Ok(worst)
+}
+
+fn compare_batch(encoder: &Encoder, file: &Tensors, inputs: &[Prepared]) -> Result<bool, String> {
+    let mut by_length = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (index, input) in inputs.iter().enumerate() {
+        by_length.entry(input.ids.len()).or_default().push(index);
+    }
+    let mut rows = 0;
+    let mut worst = 0.0f64;
+    let mut cosine = 1.0f64;
+    for (length, indices) in by_length.into_iter().filter(|(_, rows)| rows.len() > 1) {
+        let batch: Vec<_> = indices
+            .iter()
+            .map(|&index| inputs[index].ids.as_slice())
+            .collect();
+        let actual = encoder.encode_batch(&batch).map_err(|e| e.to_string())?;
+        let reversed: Vec<_> = batch.iter().copied().rev().collect();
+        let reversed = encoder.encode_batch(&reversed).map_err(|e| e.to_string())?;
+        let stride = length * HIDDEN;
+        if actual.len() != stride * batch.len() || reversed.len() != actual.len() {
+            return Err("batch returned the wrong number of states".to_owned());
+        }
+        for (row, index) in indices.into_iter().enumerate() {
+            let (expected, _) = file
+                .f32_any(&format!("hidden.{index}"))
+                .map_err(|e| e.to_string())?;
+            let forward = &actual[row * stride..(row + 1) * stride];
+            let opposite = batch.len() - row - 1;
+            let backward = &reversed[opposite * stride..(opposite + 1) * stride];
+            if forward
+                .iter()
+                .zip(backward)
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                return Err(format!(
+                    "changing batch order changed the states of chunk {index}"
+                ));
+            }
+            let measured = compare(forward, &expected);
+            worst = worst.max(measured.absolute);
+            cosine = cosine.min(measured.cosine);
+            rows += 1;
+        }
+    }
+    println!("{rows} batched archive chunks: largest absolute difference {worst:.3e}, least cosine {cosine:.9}; batch order bit-identical");
+    Ok(rows > 0 && worst <= MAX_ABSOLUTE && cosine >= MIN_COSINE)
 }
 
 fn run(
@@ -178,6 +262,24 @@ fn run(
     let draws = manifest["draw"]
         .as_array()
         .ok_or("the manifest gives no draws")?;
+    // The reference states the labels it prompted with, in prompt order.
+    let stated = manifest["labels"]
+        .as_array()
+        .ok_or("the manifest states no ordered labels")?;
+    let names = stated
+        .iter()
+        .map(|label| {
+            label
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("a label is not text")
+        })
+        .collect::<Result<Vec<String>, &str>>()?;
+    let labels = Labels::of(
+        names,
+        Sha256::digest(manifest["labels"].to_string().as_bytes()).into(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut sequences = Vec::with_capacity(draws.len());
     for (k, draw) in draws.iter().enumerate() {
         let (ids, _) = file.i64(&format!("ids.{k}")).map_err(|e| e.to_string())?;
@@ -186,7 +288,7 @@ fn run(
             .map(|id| u32::try_from(id).map_err(|e| e.to_string()))
             .collect::<Result<Vec<u32>, String>>()?;
         let input = processor
-            .entities(&drawn_text(sources, draw)?, &SpanKind::ALL)
+            .entities(&drawn_text(sources, draw)?, &labels)
             .map_err(|e| e.to_string())?;
         if input.ids != ids {
             let first = ids.iter().zip(&input.ids).position(|(a, b)| a != b);
@@ -206,12 +308,20 @@ fn run(
     match check {
         Check::Tokens => return Ok(!sequences.is_empty()),
         Check::Spans(path) => return compare_spans(checkpoint, &file, path, &manifest, &sequences),
-        Check::Encoder => {}
+        Check::Encoder | Check::Batch => {}
     }
-    let encoder = Encoder::load(checkpoint, Device::flex()).map_err(|e| e.to_string())?;
+    let device = if matches!(check, Check::Batch) {
+        Device::default()
+    } else {
+        Device::flex()
+    };
+    let encoder = Encoder::load(checkpoint, device).map_err(|e| e.to_string())?;
     println!("weights sha256 {}", hex(encoder.digest()));
     if manifest["weights_sha256"].as_str() != Some(hex(encoder.digest()).as_str()) {
         return Err("the reference used different weights".to_owned());
+    }
+    if matches!(check, Check::Batch) {
+        return compare_batch(&encoder, &file, &sequences);
     }
     let mut passed = true;
 
@@ -277,6 +387,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (checkpoint, reference, sources, check) = match args.as_slice() {
         [checkpoint, reference, sources] => (checkpoint, reference, sources, Check::Encoder),
+        [checkpoint, reference, sources, flag] if flag == "--batch" => {
+            (checkpoint, reference, sources, Check::Batch)
+        }
         [checkpoint, reference, sources, flag] if flag == "--tokens-only" => {
             (checkpoint, reference, sources, Check::Tokens)
         }
@@ -287,7 +400,7 @@ fn main() -> ExitCode {
             Check::Spans(Path::new(span_file)),
         ),
         _ => {
-            eprintln!("usage: encoder_check CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR [--tokens-only | --spans FILE]");
+            eprintln!("usage: encoder_check CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR [--tokens-only | --spans FILE | --batch]");
             return ExitCode::FAILURE;
         }
     };

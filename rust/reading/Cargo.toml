@@ -31,9 +31,52 @@ codec = { path = "../codec" }
 [features]
 default = ["encoder"]
 encoder = ["dep:burn", "dep:icu_properties", "dep:tokenizers"]
+# The encoder on this machine's GPU through Metal. `Device::default()` then answers Metal, and
+# `BURN_DEVICE` names any runtime compiled in.
+metal = ["encoder", "burn/metal"]
 
 [[bin]]
 name = "encoder_check"
+required-features = ["encoder"]
+
+[[example]]
+name = "spans_kalshi"
+required-features = ["encoder"]
+
+[[example]]
+name = "judgment_check"
+required-features = ["encoder"]
+
+[[example]]
+name = "attachment_check"
+required-features = ["encoder"]
+
+[[example]]
+name = "clause_check"
+required-features = ["encoder"]
+
+[[example]]
+name = "clause_replay"
+required-features = ["encoder"]
+
+[[example]]
+name = "window_check"
+required-features = ["encoder"]
+
+[[example]]
+name = "archive_replay"
+required-features = ["encoder"]
+
+[[example]]
+name = "subject_check"
+required-features = ["encoder"]
+
+[[example]]
+name = "table_replay"
+required-features = ["encoder"]
+
+[[example]]
+name = "transfer"
 required-features = ["encoder"]
 
 [lints]

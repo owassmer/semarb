@@ -15,10 +15,12 @@ use exact::schema::{Citation, Code, ParamValue, Passage, SourceVersion};
 use exact::text::Text;
 use view::View;
 
+use crate::clause::Order;
 use crate::corpus::{Closure, Corpus, Rulebook, SourceEvidence};
 use crate::relation::{self, Support};
 use crate::settlement::ListingEvidence;
 use crate::source_text::Section;
+use crate::validation::ListingProgram;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
@@ -67,23 +69,14 @@ impl Comparison {
                 name: PayInput::Param { at: 1 },
             };
             let zero = ScalarExpr::Const { value: Q::zero() };
-            let (a, b, yes_when_le) = match self {
-                Self::Greater => (settled, strike, false),
-                Self::AtLeast => (strike, settled, true),
-                Self::Less => (strike, settled, false),
-                Self::AtMost => (settled, strike, true),
+            let (left, right, order) = match self {
+                Self::Greater => (strike, settled, Order::Less),
+                Self::AtLeast => (strike, settled, Order::AtMost),
+                Self::Less => (settled, strike, Order::Less),
+                Self::AtMost => (settled, strike, Order::AtMost),
             };
-            let (when_le, otherwise) = if yes == yes_when_le {
-                (whole, zero)
-            } else {
-                (zero, whole)
-            };
-            ScalarExpr::IfLe {
-                a: Box::new(a),
-                b: Box::new(b),
-                when_le: Box::new(when_le),
-                otherwise: Box::new(otherwise),
-            }
+            let (holds, fails) = if yes { (whole, zero) } else { (zero, whole) };
+            order.select(left, right, holds, fails)
         };
         let name = match self {
             Self::Greater => b"greater".as_slice(),
@@ -361,8 +354,8 @@ fn citation(passage: &Passage) -> Citation {
     }
 }
 
-fn shared_cash(listings: &[ListingRule]) -> Option<Vec<Cell>> {
-    let product = ProductWritten {
+fn binary_product(passages: Vec<Citation>) -> ProductWritten {
+    ProductWritten {
         product: Code {
             registry: Text::from_bytes(b"kalshi market type"),
             code: Text::from_bytes(b"binary"),
@@ -386,11 +379,34 @@ fn shared_cash(listings: &[ListingRule]) -> Option<Vec<Cell>> {
         .into_iter()
         .map(Comparison::form)
         .collect(),
-        passages: listings
+        passages,
+    }
+}
+
+/// The program this reader gives one listing, for the settlement instrument.
+pub fn listing_program(book: &Rulebook<'_>, scope: &Closure<'_>) -> Option<ListingProgram> {
+    let (_, threshold) = threshold(book, scope)?;
+    Some(ListingProgram {
+        product: binary_product(vec![citation(&threshold.predicate)]),
+        form: threshold.comparison.form_index(),
+        said: vec![
+            Said::Number {
+                value: threshold.strike,
+            },
+            Said::Number {
+                value: threshold.whole,
+            },
+        ],
+    })
+}
+
+fn shared_cash(listings: &[ListingRule]) -> Option<Vec<Cell>> {
+    let product = binary_product(
+        listings
             .iter()
             .map(|rule| citation(&rule.threshold.predicate))
             .collect(),
-    };
+    );
     let positions: Vec<_> = listings
         .iter()
         .flat_map(|rule| {

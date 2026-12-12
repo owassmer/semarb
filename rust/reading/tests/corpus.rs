@@ -9,7 +9,9 @@ use exact::payout::{
     BasisWritten, Fixes, FormWritten, Held, Owed, Paid, PayInput, Position, ProductWritten,
     QuantityRef, Release, Said, When,
 };
-use exact::schema::{ByteSpan, Citation, Code, Digest, FixBasis, ParamValue, Passage, SourceVersion};
+use exact::schema::{
+    ByteSpan, Citation, Code, Digest, FixBasis, ParamValue, Passage, SourceVersion,
+};
 use exact::text::Text;
 use reading::corpus::{Corpus, Document, DocumentError, Reference, ReferenceKind, Rulebook};
 use reading::prefill::{Binding, Context, Deployment, Fault, Order, PairQuestion, Reply, NAME};
@@ -342,10 +344,7 @@ fn recorded_market_text_carries_the_conditional_question_and_its_versions() {
             .as_str()
             .expect("fixture inline text field")
             .as_bytes();
-        let matches = sources
-            .iter()
-            .filter(|doc| doc.bytes() == expected)
-            .count();
+        let matches = sources.iter().filter(|doc| doc.bytes() == expected).count();
         assert_eq!(
             matches, 1,
             "expected exactly one inline document matching fixture field {field:?}"
@@ -536,8 +535,16 @@ fn a_read_and_a_governing_reference_each_support_their_common_dependence() {
     let mut corpus = Corpus::default();
     corpus.file(terms, vec![dependency]).expect("the terms");
     corpus
-        .file(rule, vec![governance.clone()])
+        .file(rule.clone(), vec![governance.clone()])
         .expect("the rule");
+    corpus.withdraw(rule.version());
+    assert!(
+        corpus.close(std::slice::from_ref(&root)).owed == vec![referenced.clone()],
+        "withdrawing the rule's push does not erase the terms' separate pull"
+    );
+    corpus
+        .file(rule, vec![governance.clone()])
+        .expect("restore the rule");
     let revision = document(referenced.clone(), b"This rule stands on its own now.");
     assert!(matches!(
         corpus.file(revision.clone(), vec![governance]),

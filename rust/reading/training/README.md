@@ -1,0 +1,69 @@
+# Clause induction and replay
+
+`induction::Parser` takes an immutable cited passage, a GLiNER2.5 checkpoint, the ordered `spans.json` prompt and a trained clause head. It consumes no ticker, venue strike field, price, result or settlement timestamp. It scores all labeled spans and directed argument edges (including the start and end of each dependent mention), using one encoder pass for a passage. `with_roster` also takes the issuer’s set of names, never numeric measurements or results. The chart stores raw logits. `program::CompiledClause` retains that chart beside the type-correct hypotheses and diagnostics. Those hypotheses are experimental, not a probability law or a source of capital constraints.
+
+The graph annotations are manual supervision on retained texts. Each line records the source SHA-256, a zero-based row and field or a nested locator (including a PDF text-layer digest where applicable), exact text, `[role, start, end)` nodes (Unicode character offsets), and `[parent_node, argument_role, child_node]` edges. A node's first word is its attachment anchor. Run `audit.py` against the archive to check provenance and event overlap. `train.jsonl` and `multi-train.jsonl` supply supervision. The model also learns the text between adjacent graph constituents from those same training examples. The transfer split groups by document, nested event, or separately published product section. CME entered v8 entirely out of training; after inspecting failures I moved ECCPI and ECFD to training. The remaining CME events are same-document regression controls. The first 10 examples were moved to `development.jsonl` after inspecting errors. `test.jsonl` is disjoint by text and source page from both, and by Kalshi event; some constructions repeat between partitions. Results from repeated model iterations on it are regression measurements, not independent evidence of transfer to unseen constructions.
+
+Run from `rust/`. `ARCHIVE` is the root containing `kalshi_settled/` and `pmus_closed/`. `CHECKPOINT` is the local `fastino/gliner2.5-base-v1` snapshot. The training environment needs the published `gliner2`, PyTorch and `safetensors`; `drive.py` runs offline. For the Rust checks, pass `--features metal` and set `BURN_DEVICE=metal` only on a Metal-capable host. Use `BURN_DEVICE=flex` for CPU parity.
+
+```sh
+python reading/training/audit.py "$ARCHIVE" "$ARCHIVE/kalshi_settled/p000031.json.gz" "$ARCHIVE/kalshi_settled/p004467.json.gz"
+python reading/reference/drive.py train-clause "$REFERENCE_PYTHON" "$CHECKPOINT" "$OUT"
+cargo run --locked --release -p reading --example clause_check -- "$CHECKPOINT" "$OUT"
+cargo run --locked --release -p reading --example clause_replay -- "$CHECKPOINT" "$OUT" "$OUT/replay.jsonl" "$ARCHIVE/kalshi_settled/p000031.json.gz" "$ARCHIVE/kalshi_settled/p004467.json.gz"
+python reading/training/windows.py "$ARCHIVE/pmus_closed" "$BREAKS_CSV" "$RECEIPTS" "$OUT/windows.jsonl"
+ARCHIVE="$ARCHIVE" RECEIPTS="$RECEIPTS" python reading/training/test_windows.py
+cargo run --locked --release -p reading --example window_check -- "$CHECKPOINT" "$OUT" "$OUT/windows.jsonl"
+```
+
+`clause_check` holds the native token IDs, logits and complete typed graphs to the separately produced tensors. It also reverses the batch and compares batch and singleton results. `clause_replay` records each candidate graph and every refusal for the supplied Kalshi pages. It distinguishes an unverified scalar probe, a single dated statistic, and a comparison of distinct timestamped publications. In the latter case, it records competing target disclosures separately, even where activation is unchanged. A stated local clock that contradicts the published instant is a binding failure, never silently reinterpreted. It never infers the converse, counts a false guard as a paid NO, or supplies an earlier fixing from the listing's closing data. `window_check` uses the two published endpoints as the values of their respective source-addressed measurements, not as invented arrays of historical ticks. It compares the activated label against the named side and a SHA-256-pinned response from the issuer's settlement endpoint, and fails on disagreement. The mapping for this challenge is from [the issuer's UP_DOWN schema](https://docs.polymarket.us/api-reference/market/overview); a missing opening target inferred from other publications is not a direct target observation. The separate positional inversion control uses market 1406666. The challenge set consists of known disagreements, not a representative performance estimate. Both replay tools preserve failure evidence and return a nonzero exit status on incomplete checks.
+
+A clause-local graph is not a full settlement relation. Source identity, external definitions, amendments, discretion, cross-claim dependencies and calibrated effect laws require their own evidence. None of these diagnostics is a live reader or a D4 promotion gate.
+
+## Cross-issuer replay
+
+Run these commands from rust/ with a fresh output directory. Use the same head throughout. The audit requires pdftotext and the pinned text layer of the [CME specifications](https://www.cmegroup.com/content/dam/cmegroup/markets/prediction-markets/files/event-contract-specifications.pdf) with its source URL manifest under data/reading/evidence. The observation builder uses the DuckDB CLI and the event-contract warehouse export of GLBX.MDP3 definition and statistics records.
+
+```sh
+python reading/training/tables.py "$ARCHIVE/cdna" "$OUT/table-pages.jsonl"
+cargo run --release --locked -p reading --example table_replay -- "$CHECKPOINT" "$OUT" reading/training/multi-train.jsonl "$OUT/table-pages.jsonl" "$OUT/tables.jsonl"
+python reading/training/transfer.py "$ARCHIVE" "$LAYERS" "$CME_PARQUET" "$OUT/panel"
+cargo run --release --locked -p reading --example transfer -- "$CHECKPOINT" "$OUT" "$OUT/panel/declarations.jsonl" "$OUT/panel/observations.jsonl" "$OUT/panel/verdicts.jsonl"
+```
+
+Table replay learns symbolic notation from the trained parser's source-linked propositions, transports their exact ordering cells and records a verdict for every row or physical line. A published side amount must be positive with the opposing amount zero to identify direction. Mixed outcomes, zero/zero and nonnumeric measurements are separate diagnostics. The transfer panel binds declaration parameters independently of measurements. It records nominal predicate tests at the supplied fix (and both affirmative and negative resolutions when stated). The panel retains the source projection's missing pairs, price flags and unbound combinations. Its score is a retrospective nominal-direction check. Controls for rules with review, corrections and differing contracted units require their own dated governing evidence. An incomplete replay exits nonzero.
+
+## Named measurements and joint support
+
+The measurement frame exposes the operator and its cited arguments: series, window, clock, unit, subject, scope, and source where present. A participant difference consumes two scoped quantities. The arithmetic is an exact subtraction, not the absolute value supplied on a spread. The subject control joins the published roster to a separate scoreboard, independently of who won. The unit, event and period are assumptions of the supplied observation set. Scoreboards taken after an event are retrospective evidence, not observations available at issuance. OneFootball requires a supplied alias crosswalk and is a corroborating source, not an issuer-listed settlement authority.
+
+```sh
+python reading/training/subjects.py "$SCOREBOARD" "$UNIT" "$OUT/subjects.jsonl" "$EVENT"
+python reading/training/boxscore.py "$BOX_MD" "$EVENT_2" "$ALIASES" "$OUT/secondary.jsonl"
+cargo run --locked --release -p reading --example subject_check -- "$CHECKPOINT" "$OUT" "$OUT/subjects.jsonl"
+```
+
+The diagnostic seed graph uses a learned null. Conditional on the seed mentions, the attachment forest ignores the sign of the argument logits and represents every type-compatible assignment. Enumeration checks rooting, cycles and local arguments. The offline client serializes only the residual joint choice. Named factors share a choice across repeated uses, preserving conditional distributions rather than multiplying model scores. The support check is not an LP feasibility or calibration certificate. For a pinned public example:
+
+```sh
+cargo run --locked --release -p judge --features induction --example joint_teacher -- \
+  "$CHECKPOINT" "$OUT" reading/tests/fixtures/doge_teacher.jsonl \
+  decision-models/baseten-groundhog-latest decision-models/baseten-groundhog-26b-latest \
+  qz50x1e reading/tests/fixtures/teacher
+```
+
+Use `dry` in place of the last argument to inspect requests. An empty memo directory means the teacher client calls the endpoint with BASETEN_API_KEY. The recorded answer concerns operand orientation only. The two published strikes in the bundle are bound **after** the answer. Changing the operative text, evidence or model version invalidates the memo.
+
+## Archive replay and feedback
+
+`INVENTORY` holds the reconciled page and repeat-page manifests. The runner consumes the full frozen list including repeated observations, not one preferred record per identity. It rechecks every page digest and count. Revisions are reconciled separately across repeated IDs. Each residual is recoverable from its stream, page digest and zero-based row in a half-open interval. A terminal summary is required; never use a partial prefix as a population.
+
+```sh
+python reading/training/universe.py "$INVENTORY" "$ARCHIVE/pmus_closed" "$OUT/pages.jsonl"
+python reading/training/revisions.py "$INVENTORY" "$OUT/revisions.jsonl"
+cargo run --locked --release -p reading --example archive_replay -- \
+  "$CHECKPOINT" "$OUT" reading/training/train.jsonl "$OUT/pages.jsonl" "$OUT/archive"
+python reading/training/feedback.py "$OUT/pages.jsonl" "$OUT/archive" "$OUT/feedback"
+```
+
+The archive pass measures **graph reuse**. Only the texts of the seed examples reach the parser. Substitution transports all compatible graphs to fresh source coordinates and recompiles literals. It never runs a new neural pass on each unmatched row. It exits nonzero on residuals. The timing measures successful transport, not the complete packet-to-repricing path. The feedback process checks disjoint row coverage, emits competing assignments and refutations (not independent labels for each edge), and checks calendar conflicts against the IANA zone database. The separating cases are selected on disagreement; their counts are not estimates of a general error probability.
