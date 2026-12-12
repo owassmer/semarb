@@ -1,4 +1,4 @@
-//! The latent state: per-subject filters, flow membership, publisher quantity index, latest
+//! The latent state: per-subject filters, publisher quantity index, latest
 //! report snapshots for counterfactual branching, and the exact $2^{-12}$ grid universe sum.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +18,6 @@ pub struct SubjectState {
     pub(crate) contribution: Vec<i16>,
     pub(crate) last_wall_ns: Option<Mag>,
     pub(crate) records: u64,
-    pub(crate) owed: u64,
 }
 
 impl SubjectState {
@@ -29,7 +28,6 @@ impl SubjectState {
             contribution: vec![0; U],
             last_wall_ns: None,
             records: 0,
-            owed: 0,
         }
     }
 
@@ -48,10 +46,6 @@ impl SubjectState {
     pub fn records(&self) -> u64 {
         self.records
     }
-
-    pub fn owed(&self) -> u64 {
-        self.owed
-    }
 }
 
 /// A publisher's latest `Event::Report` retained for counterfactual `Branch` evaluation.
@@ -62,11 +56,15 @@ pub(crate) struct ReportSnapshot {
 
 /// The desk's learned state across all subjects.
 pub struct LatentState {
+    pub(crate) encoder: Option<[u8; 32]>,
+    // Allocated only on the offline training cursor, never on the live decision state.
+    pub(crate) training: Option<BTreeMap<Vec<u8>, Vec<crate::encode::Encoded>>>,
     pub(crate) subjects: BTreeMap<Vec<u8>, SubjectState>,
-    pub(crate) flows: BTreeMap<String, BTreeSet<Vec<u8>>>,
     pub(crate) reporters: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
     pub(crate) reports: BTreeMap<Vec<u8>, ReportSnapshot>,
     pub(crate) universe: Vec<i64>,
+    /// Number of filters contributing to the universe mean, excluding interventions.
+    pub(crate) world_len: usize,
     pub(crate) cut: Option<Mag>,
     pub(crate) now: Option<Mag>,
 }
@@ -80,13 +78,23 @@ impl Default for LatentState {
 impl LatentState {
     pub fn new() -> LatentState {
         LatentState {
+            encoder: None,
+            training: None,
             subjects: BTreeMap::new(),
-            flows: BTreeMap::new(),
             reporters: BTreeMap::new(),
             reports: BTreeMap::new(),
             universe: vec![0; U],
+            world_len: 0,
             cut: None,
             now: None,
+        }
+    }
+
+    /// Record the exact public recurrent inputs while re-folding a training prefix.
+    pub fn training_replay() -> LatentState {
+        Self {
+            training: Some(BTreeMap::new()),
+            ..Self::new()
         }
     }
 
@@ -115,10 +123,34 @@ impl LatentState {
         );
     }
 
-    /// Every publisher subject reporting a quantity named in `terms`.
-    pub(crate) fn related(&self, terms: &[Param]) -> Vec<Vec<u8>> {
+    /// Resolve declared relationships against the current public subject bank.
+    pub(crate) fn related(
+        &self,
+        terms: &[Param],
+        source: Option<&exact::name::Source>,
+        own: &Subject,
+    ) -> Vec<Vec<u8>> {
         let mut out: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if let Some(source) = source {
+            let key = Subject::Source(source.clone()).key();
+            if self.subjects.contains_key(&key) {
+                out.insert(key);
+            }
+        }
         for param in terms {
+            if let ParamValue::Inline { source, .. } | ParamValue::Source { source } = &param.value
+            {
+                let key = Subject::Source(source.clone()).key();
+                if self.subjects.contains_key(&key) {
+                    out.insert(key);
+                }
+            }
+            if let ParamValue::Agreement { agreement } = &param.value {
+                let key = Subject::Agreement(agreement.clone()).key();
+                if self.subjects.contains_key(&key) && key != own.key() {
+                    out.insert(key);
+                }
+            }
             if let ParamValue::Quantity { quantity } = &param.value {
                 if let Some(subjects) = self.reporters.get(&quantity_key(quantity)) {
                     out.extend(subjects.iter().cloned());
@@ -142,6 +174,11 @@ impl LatentState {
 
     pub fn is_empty(&self) -> bool {
         self.subjects.is_empty()
+    }
+
+    /// Number of exogenous subjects visible to an unconditional forecast.
+    pub fn world_len(&self) -> usize {
+        self.world_len
     }
 
     pub fn universe(&self) -> &[i64] {
@@ -169,11 +206,6 @@ impl LatentState {
                     + s.contribution.capacity() * std::mem::size_of::<i16>()
             })
             .sum();
-        let flows: usize = self
-            .flows
-            .iter()
-            .map(|(k, members)| k.capacity() + members.iter().map(Vec::capacity).sum::<usize>())
-            .sum();
         let reporters: usize = self
             .reporters
             .iter()
@@ -184,10 +216,6 @@ impl LatentState {
             .keys()
             .map(|k| k.capacity() + std::mem::size_of::<ReportSnapshot>())
             .sum();
-        subjects
-            + flows
-            + reporters
-            + reports
-            + self.universe.capacity() * std::mem::size_of::<i64>()
+        subjects + reporters + reports + self.universe.capacity() * std::mem::size_of::<i64>()
     }
 }

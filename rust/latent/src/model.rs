@@ -7,21 +7,18 @@
 //! what that digest is of, followed by the cut they were fitted through, so the weights a desk
 //! saves are the weights its readings name.
 //!
-//! Two sums are exact, and the rest follows from that. A set's members and the universe's
-//! subjects are put on a grid of 2^-12 before they are summed; a sum of grid values that stays
-//! below 2^12 in size is exact in an `f32`, whatever the order of its terms, so a set is the same
-//! bits whichever way its members came. The gradient passes through the grid as though it were
-//! not there.
+//! Set members and subject contributions are rounded to the 2^-12 grid and reduced in
+//! signed 64-bit grid units. Only the final sum is converted to model precision.
 
 use burn::module::{Module, Param};
 use burn::prelude::*;
-use burn::tensor::{Int, TensorData};
+use burn::tensor::{IndexingUpdateOp, Int, IntDType, TensorData};
 use exact::num::Mag;
 use sha2::{Digest as _, Sha256};
 
 use crate::encode::{KINDS, MEMBER, SETS, WIDTH};
-use crate::number::{float_of_usize, NUMBER};
-use crate::read::{CASES, PAYOUT_ROW};
+use crate::number::{float_of_usize, index_of, NUMBER};
+use crate::read::PAYOUT_ROW;
 
 /// The width of an encoded record.
 pub(crate) const X: usize = 64;
@@ -42,10 +39,13 @@ pub(crate) const GRID_STEPS: u64 = 4096;
 /// and none a fact about the world; or bytes that are not weights of this model.
 #[derive(Debug)]
 pub enum LatentError {
+    InvalidEvidence(String),
     /// A tensor could not be read back from its device.
     ReadBack(String),
     /// A record's row would hold more coordinates than it has: a defect of the encoder.
-    Encoding { kind: usize },
+    Encoding {
+        kind: usize,
+    },
     /// A value outside the range its type holds: a defect of the model.
     Range(&'static str),
     /// Bytes that are not the weights of this model, and why.
@@ -55,6 +55,9 @@ pub enum LatentError {
 impl std::fmt::Display for LatentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LatentError::InvalidEvidence(flow) => {
+                write!(f, "cannot step on undecoded evidence: {flow}")
+            }
             LatentError::ReadBack(why) => write!(f, "a tensor was not read back: {why}"),
             LatentError::Encoding { kind } => {
                 write!(
@@ -71,7 +74,9 @@ impl std::fmt::Display for LatentError {
 impl std::error::Error for LatentError {}
 
 /// How many tensors the weights are.
-const TENSORS: usize = 30;
+const TENSORS: usize = 33;
+/// The recurrent and contribution tensors, up to (but not including) the payout head.
+const ENCODER_TENSORS: usize = 16;
 
 /// How many inputs the read's first layer takes, which sets the size each of its weights starts
 /// at: the question's row, the sums of the terms and of the related subjects, the listing's state
@@ -79,7 +84,7 @@ const TENSORS: usize = 30;
 const FIRST: usize = PAYOUT_ROW + 2 * S + D + NUMBER * U;
 
 /// The shapes of the weights, in the order they are declared and digested: the step's sixteen,
-/// then the read's fourteen.
+/// then the shared claim and native-row read.
 const SHAPES: [&[usize]; TENSORS] = [
     // The step.
     &[KINDS, WIDTH, X],
@@ -111,8 +116,11 @@ const SHAPES: [&[usize]; TENSORS] = [
     &[1, R],
     &[R, R],
     &[1, R],
-    &[R, CASES],
-    &[1, CASES],
+    &[R, S],
+    &[1, S],
+    &[NUMBER, S],
+    &[S, S],
+    &[S, 1],
 ];
 
 /// How many inputs each weight reads, which sets the size it starts at; a bias and the state
@@ -148,6 +156,9 @@ const FAN_IN: [usize; TENSORS] = [
     0,
     R,
     0,
+    NUMBER,
+    S,
+    S,
 ];
 
 /// Where the state before a subject's first record is among the weights.
@@ -209,8 +220,12 @@ impl HostWeights {
 
     /// The weights' shapes and bits, in the order they are declared: what their digest is of.
     pub(crate) fn preimage(&self) -> Vec<u8> {
+        self.prefix(TENSORS)
+    }
+
+    fn prefix(&self, count: usize) -> Vec<u8> {
         let mut out = HEADER.to_vec();
-        for (shape, values) in SHAPES.iter().zip(&self.values) {
+        for (shape, values) in SHAPES.iter().zip(&self.values).take(count) {
             out.extend_from_slice(&shape.len().to_le_bytes());
             for d in shape.iter() {
                 out.extend_from_slice(&d.to_le_bytes());
@@ -330,6 +345,9 @@ pub(crate) struct Weights {
     second_b: Param<Tensor<2>>,
     payout_w: Param<Tensor<2>>,
     payout_b: Param<Tensor<2>>,
+    payoff_w: Param<Tensor<2>>,
+    joint_w: Param<Tensor<2>>,
+    energy_w: Param<Tensor<2>>,
 }
 
 fn param2(values: &[f32], shape: &[usize], device: &Device) -> Param<Tensor<2>> {
@@ -357,12 +375,47 @@ pub(crate) fn on_grid(x: Tensor<2>) -> Tensor<2> {
     at.add(x.clone().sub(x.detach()))
 }
 
-/// The exact sum, for each row of a batch, of the members of one kind of set: each member read
-/// with the set's weights, put on the grid, and added into its row's place. `assignment` has a
-/// one where a member belongs to a row.
-fn summed(members: Tensor<2>, w: Tensor<2>, b: Tensor<2>, assignment: Tensor<2>) -> Tensor<2> {
-    let read = members.matmul(w).add(b).tanh();
-    assignment.matmul(on_grid(read))
+/// Sparse incidence: one owner index per member, never a batch × members matrix.
+/// Reduce bounded tanh outputs exactly in integer grid units. Even for a set with
+/// more than 4096 members cancellation must be independent of the input order.
+/// For training, the zero-valued second sum scatters the derivative to every
+/// member of the group (including repeated indices), not just the last member.
+pub(crate) fn grouped(read: Tensor<2>, owners: &[usize], rows: usize) -> Tensor<2> {
+    let n = owners.len();
+    let device = read.device();
+    let ids = owners.iter().copied().map(index_of).collect::<Vec<_>>();
+    let ids = Tensor::<1, Int>::from_data(TensorData::new(ids, [n]), &device);
+    let values = read.narrow(0, 0, n);
+    let zeros = Tensor::<2, Int>::zeros([rows, S], &device).cast(IntDType::I64);
+    let grid = values
+        .clone()
+        .detach()
+        .mul_scalar(GRID)
+        .round()
+        .int()
+        .cast(IntDType::I64);
+    let result = zeros
+        .select_assign(0, ids.clone(), grid, IndexingUpdateOp::Add)
+        .float()
+        .div_scalar(GRID);
+    // is_require_grad() means retain this tensor's own gradient. Intermediate
+    // nodes need not retain it in order to propagate it to their parents.
+    if values.is_tracked() {
+        let gradient = values.clone().sub(values.detach());
+        result.select_assign(0, ids, gradient, IndexingUpdateOp::Add)
+    } else {
+        result
+    }
+}
+
+fn summed(
+    members: Tensor<2>,
+    w: Tensor<2>,
+    b: Tensor<2>,
+    owners: &[usize],
+    rows: usize,
+) -> Tensor<2> {
+    grouped(members.matmul(w).add(b).tanh(), owners, rows)
 }
 
 /// What a payout read's law is computed from, for each row of a batch.
@@ -413,6 +466,9 @@ impl Weights {
             second_b: param2(&v[27], SHAPES[27], device),
             payout_w: param2(&v[28], SHAPES[28], device),
             payout_b: param2(&v[29], SHAPES[29], device),
+            payoff_w: param2(&v[30], SHAPES[30], device),
+            joint_w: param2(&v[31], SHAPES[31], device),
+            energy_w: param2(&v[32], SHAPES[32], device),
         }
     }
 
@@ -450,18 +506,20 @@ impl Weights {
             read_back(self.second_b.val())?,
             read_back(self.payout_w.val())?,
             read_back(self.payout_b.val())?,
+            read_back(self.payoff_w.val())?,
+            read_back(self.joint_w.val())?,
+            read_back(self.energy_w.val())?,
         ];
         Ok(HostWeights { values })
     }
 
     /// The sums of a batch of records' sets: each member read with its set's weights, put on the
-    /// grid, and added exactly into its record's place for its set. `assignment` has a one where
-    /// a member belongs to a record's set, and zeros elsewhere.
+    /// grid, and added exactly into its record's place for its set.
     pub(crate) fn sets(
         &self,
         members: Tensor<2>,
         member_sets: Tensor<1, Int>,
-        assignment: Tensor<2>,
+        owners: &[usize],
         batch: usize,
     ) -> Tensor<2> {
         let n = members.dims()[0];
@@ -473,7 +531,7 @@ impl Weights {
             .reshape([n, S])
             .add(b)
             .tanh();
-        assignment.matmul(on_grid(read)).reshape([batch, SETS * S])
+        grouped(read, owners, batch * SETS).reshape([batch, SETS * S])
     }
 
     /// Each record's encoding: its row read with its kind's weights, with its sets' sums.
@@ -492,6 +550,10 @@ impl Weights {
             .add(b)
             .add(sets.matmul(self.sets_w.val()))
             .tanh()
+    }
+
+    pub(crate) fn initial_state(&self) -> Tensor<2> {
+        self.initial.val()
     }
 
     /// One step of each subject's filter: the state `h` takes the encoded record `x`.
@@ -523,27 +585,28 @@ impl Weights {
     }
 
     /// The sum, for each read, of its listing's terms, each parameter a member.
-    pub(crate) fn terms(&self, members: Tensor<2>, assignment: Tensor<2>) -> Tensor<2> {
+    pub(crate) fn terms(&self, members: Tensor<2>, owners: &[usize], rows: usize) -> Tensor<2> {
         summed(
             members,
             self.terms_member_w.val(),
             self.terms_member_b.val(),
-            assignment,
+            owners,
+            rows,
         )
     }
 
     /// The sum, for each read, of the states of the reports of what its listing's terms name.
-    pub(crate) fn related(&self, states: Tensor<2>, assignment: Tensor<2>) -> Tensor<2> {
+    pub(crate) fn related(&self, states: Tensor<2>, owners: &[usize], rows: usize) -> Tensor<2> {
         summed(
             states,
             self.related_member_w.val(),
             self.related_member_b.val(),
-            assignment,
+            owners,
+            rows,
         )
     }
 
-    /// The law of each payout read, as scores, one for each basis and what is paid
-    /// (`[rows, CASES]`); the law is their softmax.
+    /// Shared claim representation; the number of outcomes is not a tensor width.
     pub(crate) fn payout(&self, input: PayoutInput) -> Tensor<2> {
         let first = input
             .question
@@ -560,14 +623,51 @@ impl Weights {
             .tanh();
         second.matmul(self.payout_w.val()).add(self.payout_b.val())
     }
+
+    /// Each native row binds a payout to its claim before permutation-invariant
+    /// pooling. The nonlinear interaction is inside the energy, before normalizing
+    /// over joint outcomes. This is not a product of marginal probabilities.
+    pub(crate) fn energies(
+        &self,
+        claims: Tensor<2>,
+        payoffs: &[f32],
+        columns: &[i64],
+        owners: &[usize],
+        rows: usize,
+    ) -> Tensor<2> {
+        let device = claims.device();
+        let ids = Tensor::<1, Int>::from_data(
+            TensorData::new(columns.to_vec(), [columns.len()]),
+            &device,
+        );
+        let values = Tensor::<2>::from_data(
+            TensorData::new(payoffs.to_vec(), [columns.len(), NUMBER]),
+            &device,
+        );
+        let amounts = values.matmul(self.payoff_w.val());
+        let state = claims.select(0, ids);
+        let pairs = state
+            .clone()
+            .mul(amounts.clone())
+            .add(amounts)
+            .add(state)
+            .tanh();
+        let pooled = grouped(pairs, owners, rows);
+        pooled
+            .matmul(self.joint_w.val())
+            .tanh()
+            .matmul(self.energy_w.val())
+    }
 }
 
 /// The desk's learned state's weights, on the device they run on.
+#[derive(Clone)]
 pub struct Latent {
     pub(crate) weights: Weights,
     pub(crate) device: Device,
     pub(crate) initial: Vec<f32>,
     digest: [u8; 32],
+    pub(crate) encoder_digest: [u8; 32],
     fitted_through: Option<Mag>,
 }
 
@@ -588,8 +688,13 @@ impl Latent {
             device,
             initial: host.values[INITIAL].clone(),
             digest: host.digest(),
+            encoder_digest: Sha256::digest(host.prefix(ENCODER_TENSORS)).into(),
             fitted_through,
         }
+    }
+
+    pub fn encoder_digest(&self) -> &[u8; 32] {
+        &self.encoder_digest
     }
 
     /// The weights' identity: the SHA-256 of their shapes and bits.
@@ -698,6 +803,34 @@ mod tests {
             .zip(b)
             .filter(|(p, q)| p.to_bits() != q.to_bits())
             .count()
+    }
+
+    #[test]
+    fn sparse_sets_keep_repeated_owners_exact_in_both_directions() {
+        use super::{grouped, GRID, S};
+        let device = Device::flex().autodiff();
+        // A float scatter loses the last grid step when the positive terms arrive first.
+        let mut values = vec![1.0; 5000 * S];
+        values.extend(std::iter::repeat_n(1.0 / GRID, S));
+        values.extend(std::iter::repeat_n(-1.0, 5000 * S));
+        values.extend(std::iter::repeat_n(0.5, S));
+        let mut owners = vec![0; 10001];
+        owners.push(2);
+        for _ in 0..2 {
+            let x = first_rows(&values, owners.len(), S, &device).require_grad();
+            let y = grouped(x.clone(), &owners, 3);
+            let mut expected = vec![1.0 / GRID; S];
+            expected.extend(vec![0.0; S]);
+            expected.extend(vec![0.5; S]);
+            assert_eq!(read_back(y.clone()).unwrap(), expected);
+            let g = y.narrow(0, 0, 1).sum().backward();
+            let dx = read_back(x.grad(&g).expect("scatter gradient")).unwrap();
+            for (&owner, row) in owners.iter().zip(dx.as_chunks::<S>().0) {
+                assert!(row.iter().all(|&v| v == if owner == 0 { 1.0 } else { 0.0 }));
+            }
+            values.reverse();
+            owners.reverse();
+        }
     }
 
     /// Padded rows agree with batched rows bit for bit. Some devices choose a different

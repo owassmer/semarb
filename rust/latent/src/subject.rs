@@ -2,15 +2,15 @@
 //!
 //! Every domain event moves only the subject(s) it concerns (`move_changes_exactly_own_part`):
 //! - Listings and parent agreements (`Subject::Agreement`)
-//! - Venue custody accounts keyed orthogonally by `(origin, account, asset)` (`Subject::Account`)
+//! - The desk’s interventions, keyed by listing and isolated from exogenous reads
 //! - Governing text sources (`Subject::Source`)
 //! - External reported quantities (`Subject::Reported`)
-//! - The desk itself (`Subject::Desk`), plus any account & listing named by a desk order act.
+//! - Clock and operational conditions (`Subject::Desk`). Private custody never names a subject.
 //!
 //! Storage keys carry canonical length-prefixed bytes for `BTreeMap` indexing alone; no value the
 //! model computes depends on key order or name bytes.
 
-use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
+use exact::name::{Agreement, Party, Quantity, Scoped, Source};
 use view::Event;
 
 pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
@@ -23,11 +23,8 @@ pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Subject {
     Agreement(Agreement),
-    Account {
-        origin: String,
-        account: String,
-        asset: Asset,
-    },
+    /// Observed order and fill features for action-conditioned reads only.
+    Intervention(Agreement),
     Source(Source),
     Reported {
         party: Party,
@@ -53,84 +50,39 @@ impl Subject {
             Event::VenueTermDeclared(_)
             | Event::AccountTerms { .. }
             | Event::AccountLifecycle { .. }
+            | Event::AccountSourceServed { .. }
             | Event::AccountEvidence { .. }
             | Event::PositionEvidence { .. }
-            | Event::AccountSourceServed { .. }
-            | Event::PositionAttested { .. } => Vec::new(),
-            Event::StreamTick { party, quantity, .. } | Event::OfficialRelease {
+            | Event::PositionAttested { .. }
+            | Event::BalanceAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::HistoryWindow { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => Vec::new(),
+            Event::StreamTick {
+                party, quantity, ..
+            }
+            | Event::OfficialRelease {
                 party, quantity, ..
             } => vec![Subject::Reported {
                 party: party.clone(),
                 quantity: quantity.clone(),
             }],
             Event::LifecycleSignal { target, .. } => vec![Subject::Agreement(target.clone())],
-            Event::ClockReading { .. } => vec![Subject::Desk],
-            Event::BalanceAttested {
-                origin,
-                account,
-                asset,
-                ..
+            Event::ClockReading { .. } | Event::Maintenance { .. } => vec![Subject::Desk],
+            Event::Fill { listing, .. } | Event::OrderState { listing, .. } => {
+                vec![Subject::Intervention(listing.clone())]
             }
-            | Event::CashPosting {
-                origin,
-                account,
-                asset,
-                ..
-            }
-            | Event::HistoryWindow {
-                origin,
-                account,
-                asset,
-                ..
-            } => vec![Subject::Account {
-                origin: origin.clone(),
-                account: account.clone(),
-                asset: asset.clone(),
-            }],
-            Event::Fill {
-                origin,
-                account,
-                asset,
-                listing,
-                ..
-            }
-            | Event::OrderState {
-                origin,
-                account,
-                asset,
-                listing,
-                ..
-            } => vec![
-                Subject::Account {
-                    origin: origin.clone(),
-                    account: account.clone(),
-                    asset: asset.clone(),
-                },
-                Subject::Agreement(listing.clone()),
-            ],
             Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
                 vec![Subject::Source(source.clone())]
             }
-            Event::Maintenance { .. } | Event::WordStated { .. } | Event::OrderDispatched { .. } => {
-                vec![Subject::Desk]
-            }
-            Event::OrderSubmitted {
-                origin,
-                account,
-                asset,
-                ..
-            } => vec![
-                Subject::Desk,
-                Subject::Account {
-                    origin: origin.clone(),
-                    account: account.clone(),
-                    asset: asset.clone(),
-                },
-            ],
-            Event::ForecastIssued { listing, .. } => {
-                vec![Subject::Desk, Subject::Agreement(listing.clone())]
-            }
         }
+    }
+
+    pub(crate) fn is_world(&self) -> bool {
+        !matches!(self, Subject::Intervention(_))
     }
 
     /// Storage key (length-prefixed tag + components). Never passed to model weights.
@@ -141,15 +93,9 @@ impl Subject {
                 out.push(0);
                 put_scoped(&mut out, agreement.id());
             }
-            Subject::Account {
-                origin,
-                account,
-                asset,
-            } => {
+            Subject::Intervention(listing) => {
                 out.push(1);
-                put_bytes(&mut out, origin.as_bytes());
-                put_bytes(&mut out, account.as_bytes());
-                put_scoped(&mut out, asset.id());
+                put_scoped(&mut out, listing.id());
             }
             Subject::Source(source) => {
                 out.push(2);
@@ -168,12 +114,7 @@ impl Subject {
     pub(crate) fn name_bytes(&self) -> usize {
         let of = |s: &Scoped| s.registry().len() + s.code().len();
         match self {
-            Subject::Agreement(agreement) => of(agreement.id()),
-            Subject::Account {
-                origin,
-                account,
-                asset,
-            } => origin.len() + account.len() + of(asset.id()),
+            Subject::Agreement(agreement) | Subject::Intervention(agreement) => of(agreement.id()),
             Subject::Source(source) => of(source.id()),
             Subject::Reported { party, quantity } => of(party.id()) + of(quantity.id()),
             Subject::Desk => 0,
@@ -194,6 +135,7 @@ pub(crate) fn put_scoped(out: &mut Vec<u8>, scoped: &Scoped) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exact::name::Asset;
     use exact::num::Q;
 
     #[test]
@@ -201,17 +143,29 @@ mod tests {
         let listing = Agreement::of(Scoped::of(b"control", b"position"));
         for asset in [None, Some(Asset::of(Scoped::of(b"asset", b"USD")))] {
             let event = Event::PositionAttested {
-                origin: "control".to_owned(), account: "account".to_owned(), asset,
-                listing: listing.clone(), qty: Q::from_u64(5), cost_basis: Some(Q::one()),
-                realized_pnl: Some(Q::one()), unrealized_pnl: Some(Q::one().neg()),
+                origin: "control".to_owned(),
+                account: "account".to_owned(),
+                asset,
+                listing: listing.clone(),
+                qty: Q::from_u64(5),
+                cost_basis: Some(Q::one()),
+                realized_pnl: Some(Q::one()),
+                unrealized_pnl: Some(Q::one().neg()),
             };
             assert!(Subject::of_event(&event).is_empty());
             assert!(event.is_permanent());
         }
         let public = Event::TradePrint {
-            origin: "control".to_owned(), listing, side: None,
-            price: Q::one(), qty: Q::one(), trade_id: "trade".to_owned(),
+            origin: "control".to_owned(),
+            listing,
+            side: None,
+            price: Q::one(),
+            qty: Q::one(),
+            trade_id: "trade".to_owned(),
         };
-        assert!(matches!(Subject::of_event(&public).as_slice(), [Subject::Agreement(_)]));
+        assert!(matches!(
+            Subject::of_event(&public).as_slice(),
+            [Subject::Agreement(_)]
+        ));
     }
 }

@@ -12,14 +12,8 @@
 //! cut; and the reports a branch moved. That is what the kernel's calibration law needs to score
 //! it, and what permitted information is checked against.
 //!
-//! **The first question: what a listing's fix pays.** A listing's claim pays a part of a whole,
-//! fixed by the holder of the power to fix it: nothing, the whole, or a part strictly between,
-//! which is kept as the open interval it is and never as a point. The answer is the joint law of
-//! the fix's basis (nominal, fallback, or by review) and what it pays, in exact rationals that
-//! sum to exactly one. The question names the whole, as the listing's terms state it (a dollar a
-//! contract on Polymarket US and Kalshi), until the kernel's terms say what a claim pays; a fix
-//! of a value below nothing or above the whole is not of this question. What the fix pays in
-//! cash is the terms' function of it, which is the kernel's to compute.
+//! The head scores compiler-supplied joint rows. The binary payout query below is
+//! its one-claim, two-outcome specialization for explicitly binary inspections.
 //!
 //! The read fuses the listing's own state; the parameters its terms state, exactly, each a member
 //! of one set and each instant measured from the read's now; every publisher's report of each
@@ -38,12 +32,10 @@
 //! same law alone and in any batch.
 
 use burn::prelude::*;
-use burn::tensor::activation::softmax;
 use burn::tensor::TensorData;
 
 use exact::name::{Agreement, Quantity};
 use exact::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
-use exact::schema::FixBasis;
 use view::{Event, View};
 
 use crate::encode::{self, Encoded, MEMBER};
@@ -54,16 +46,7 @@ use crate::step::on_grid_row;
 use crate::subject::Subject;
 
 /// How many coordinates a payout question's row has.
-pub(crate) const PAYOUT_ROW: usize = 13;
-
-/// The bases a fix can have.
-const BASES: usize = 3;
-
-/// What a fix can pay of the whole: nothing, a part, or the whole.
-pub(crate) const PAIDS: usize = 3;
-
-/// How many cases a payout law is over: each basis with each of what is paid.
-pub(crate) const CASES: usize = BASES * PAIDS;
+pub(crate) const PAYOUT_ROW: usize = 12;
 
 /// What a listing's fix pays of the whole.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,19 +57,7 @@ pub enum Paid {
     Whole,
 }
 
-const EVERY_PAID: [Paid; PAIDS] = [Paid::Nothing, Paid::Part, Paid::Whole];
-
-const EVERY_BASIS: [FixBasis; BASES] = [FixBasis::Nominal, FixBasis::Fallback, FixBasis::Review];
-
 impl Paid {
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Paid::Nothing => 0,
-            Paid::Part => 1,
-            Paid::Whole => 2,
-        }
-    }
-
     /// What a fix of this amount pays of this whole: nothing, a part strictly between, or the
     /// whole. None where the amount is below nothing or above the whole, which no claim that pays
     /// a part of a whole fixes.
@@ -105,52 +76,24 @@ impl Paid {
     }
 }
 
-pub(crate) fn basis_index(basis: FixBasis) -> usize {
-    match basis {
-        FixBasis::Nominal => 0,
-        FixBasis::Fallback => 1,
-        FixBasis::Review => 2,
-    }
-}
-
-/// The law of what a listing's fix pays: for each basis a fix can have, and each of nothing, a
-/// part and the whole, its probability, exact, all summing to exactly one.
+/// Binary inspection. Interior payouts require the native-domain query.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PayoutLaw {
     law: Vec<Q>,
 }
-
 impl PayoutLaw {
-    /// The probability that the fix has this basis and pays this of the whole.
-    pub fn p(&self, basis: FixBasis, paid: Paid) -> &Q {
-        &self.law[basis_index(basis) * PAIDS + paid.index()]
+    pub fn probabilities(&self) -> &[Q] {
+        &self.law
     }
-
-    /// The probability that the fix pays this of the whole, on any basis.
-    pub fn paid(&self, paid: Paid) -> Q {
-        let mut total = Q::zero();
-        for basis in EVERY_BASIS {
-            total = total.add(self.p(basis, paid));
+    pub fn paid(&self, grade: Paid) -> Q {
+        match grade {
+            Paid::Nothing => self.law[0].clone(),
+            Paid::Whole => self.law[1].clone(),
+            Paid::Part => Q::zero(),
         }
-        total
     }
-
-    /// The probability that the fix has this basis, whatever it pays.
-    pub fn basis(&self, basis: FixBasis) -> Q {
-        let mut total = Q::zero();
-        for paid in EVERY_PAID {
-            total = total.add(self.p(basis, paid));
-        }
-        total
-    }
-
-    /// The sharp bounds on what the fix is expected to pay, as a part of the whole. A part may be
-    /// any part strictly between, so the least is the probability of the whole, and the most is
-    /// that and the probability of a part; nothing is picked between.
     pub fn expected_bounds(&self) -> (Q, Q) {
-        let whole = self.paid(Paid::Whole);
-        let most = whole.add(&self.paid(Paid::Part));
-        (whole, most)
+        (self.law[1].clone(), self.law[1].clone())
     }
 }
 
@@ -204,6 +147,12 @@ pub struct Reading<Asked, Answer> {
 pub struct IssuedPayout {
     pub reading: Reading<Payout, PayoutLaw>,
     pub(crate) prepared: Prepared,
+    // Record the actual issuance, independently of the publicly readable forecast. A later
+    // head may use the original feature input but cannot relabel its source model or cut.
+    pub(crate) encoder_digest: [u8; 32],
+    pub(crate) issuer_digest: [u8; 32],
+    pub(crate) issued_cut: Mag,
+    pub(crate) issued_question: Payout,
 }
 
 /// Why a read gave no reading.
@@ -349,7 +298,7 @@ fn reports(subject: &Subject, quantity: &Quantity) -> bool {
             party: _,
             quantity: reported,
         } => reported == quantity,
-        Subject::Agreement(_) | Subject::Account { .. } | Subject::Source(_) | Subject::Desk => {
+        Subject::Agreement(_) | Subject::Intervention(_) | Subject::Source(_) | Subject::Desk => {
             false
         }
     }
@@ -369,8 +318,6 @@ fn moved_report(
         }
         Event::ListingDeclared { .. }
         | Event::AgreementTerms { .. }
-        | Event::AccountTerms { .. }
-        | Event::AccountLifecycle { .. }
         | Event::VenueTermDeclared(_)
         | Event::BookSnapshot { .. }
         | Event::BookUpdates { .. }
@@ -383,12 +330,15 @@ fn moved_report(
         | Event::BalanceAttested { .. }
         | Event::PositionAttested { .. }
         | Event::CashPosting { .. }
-        | Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
+        | Event::AccountTerms { .. }
+        | Event::AccountLifecycle { .. }
+        | Event::AccountSourceServed { .. }
+        | Event::AccountEvidence { .. }
+        | Event::PositionEvidence { .. }
         | Event::HistoryWindow { .. }
         | Event::Fill { .. }
         | Event::OrderState { .. }
         | Event::SourceServed { .. }
-        | Event::AccountSourceServed { .. }
         | Event::SourceUnavailable { .. }
         | Event::Maintenance { .. }
         | Event::WordStated { .. }
@@ -397,11 +347,9 @@ fn moved_report(
         | Event::ForecastIssued { .. } => return Ok(None),
     }
     let dt = since(now, &Mag::from_u64(report.stamp.wall_ns));
-    encode::event(&moved_ev, subject, report.stamp, Some(&dt))
-        .map(Some)
-        .map_err(|o| LatentError::Encoding {
-            kind: o.kind.index(),
-        })
+    encode::event(&moved_ev, subject, report.stamp, Some(&dt)).map_err(|o| LatentError::Encoding {
+        kind: o.kind.index(),
+    })
 }
 
 /// The universe as a read takes it: each coordinate the mean of the subjects' contributions, as
@@ -468,7 +416,11 @@ fn exact_of(value: f32) -> Result<Q, LatentError> {
 
 /// Floats that are a law up to their rounding, as the exact law they are: each over the exact
 /// sum of all.
-fn normalized(values: &[f32]) -> Result<Vec<Q>, LatentError> {
+pub(crate) fn likelihoods(logits: Tensor<2>) -> Result<Vec<f32>, LatentError> {
+    read_back(logits.clone().sub(logits.max_dim(1)).exp())
+}
+
+pub(crate) fn normalized(values: &[f32]) -> Result<Vec<Q>, LatentError> {
     let exact: Vec<Q> = values
         .iter()
         .map(|v| exact_of(*v))
@@ -492,7 +444,7 @@ fn normalized(values: &[f32]) -> Result<Vec<Q>, LatentError> {
 }
 
 impl Latent {
-    fn permitted_cut(&self, state: &LatentState, view: &View) -> Result<Mag, Refused> {
+    pub(crate) fn permitted_cut(&self, state: &LatentState, view: &View) -> Result<Mag, Refused> {
         let cut = at_view(state, view)?;
         if let Some(fitted) = self.fitted_through() {
             if fitted.compare(&cut) == Cmp::Greater {
@@ -501,6 +453,12 @@ impl Latent {
                     view: cut,
                 });
             }
+        }
+        if state
+            .encoder
+            .is_some_and(|digest| digest != self.encoder_digest)
+        {
+            return Err(LatentError::Range("state belongs to another encoder").into());
         }
         Ok(cut)
     }
@@ -534,18 +492,20 @@ impl Latent {
             .map(|question| self.prepare_payout(state, view, question))
             .collect::<Result<Vec<Prepared>, LatentError>>()?;
         let rows: Vec<_> = prepared.iter().collect();
-        let laws = read_back(softmax(
-            Self::payout_logits(&self.weights, &self.device, &self.initial, &rows),
-            1,
+        let laws = likelihoods(Self::payout_logits(
+            &self.weights,
+            &self.device,
+            &self.initial,
+            &rows,
         ))?;
-        let subjects =
-            u64::try_from(state.len()).map_err(|_| LatentError::Range("a count of subjects"))?;
+        let subjects = u64::try_from(state.world_len())
+            .map_err(|_| LatentError::Range("a count of subjects"))?;
         let mut readings = Vec::with_capacity(questions.len());
         for (i, (question, prepared)) in questions.iter().zip(prepared).enumerate() {
             readings.push(self.payout_read(
                 question,
                 &prepared,
-                &laws[i * CASES..(i + 1) * CASES],
+                &laws[2 * i..2 * i + 2],
                 &cut,
                 subjects,
             )?);
@@ -561,14 +521,23 @@ impl Latent {
     ) -> Result<IssuedPayout, Refused> {
         let cut = self.permitted_cut(state, view)?;
         let prepared = self.prepare_payout(state, view, question)?;
-        let law = read_back(softmax(
-            Self::payout_logits(&self.weights, &self.device, &self.initial, &[&prepared]),
-            1,
+        let law = likelihoods(Self::payout_logits(
+            &self.weights,
+            &self.device,
+            &self.initial,
+            &[&prepared],
         ))?;
-        let subjects =
-            u64::try_from(state.len()).map_err(|_| LatentError::Range("a count of subjects"))?;
-        let reading = self.payout_read(question, &prepared, &law[..CASES], &cut, subjects)?;
-        Ok(IssuedPayout { reading, prepared })
+        let subjects = u64::try_from(state.world_len())
+            .map_err(|_| LatentError::Range("a count of subjects"))?;
+        let reading = self.payout_read(question, &prepared, &law[..2], &cut, subjects)?;
+        Ok(IssuedPayout {
+            reading,
+            prepared,
+            encoder_digest: self.encoder_digest,
+            issuer_digest: *self.digest(),
+            issued_cut: cut,
+            issued_question: question.clone(),
+        })
     }
 
     fn payout_read(
@@ -597,7 +566,7 @@ impl Latent {
     }
 
     /// A payout question as the model takes it.
-    fn prepare_payout(
+    pub(crate) fn prepare_payout(
         &self,
         state: &LatentState,
         view: &View,
@@ -619,11 +588,15 @@ impl Latent {
         };
 
         // The reports of what the terms name, each forked and moved where the branch moves it.
-        let (parameters, term_records) = match view.listing(&question.listing) {
-            Some(stated) => (stated.params, stated.records),
-            None => (Vec::new(), Vec::new()),
+        let (parameters, term_records, source) = match view.listing(&question.listing) {
+            Some(stated) => (
+                stated.params,
+                stated.records,
+                Some(stated.constituting_source),
+            ),
+            None => (Vec::new(), Vec::new(), None),
         };
-        let related_keys = state.related(&parameters);
+        let related_keys = state.related(&parameters, source.as_ref(), &subject);
         let mut fused = vec![subject.clone()];
         let mut related: Vec<Vec<f32>> = Vec::with_capacity(related_keys.len());
         let mut moves: Vec<(usize, Encoded)> = Vec::new();
@@ -688,9 +661,8 @@ impl Latent {
         match kept {
             Some(kept) => {
                 row.push(count(&Mag::from_u64(kept.records)));
-                row.push(count(&Mag::from_u64(kept.owed)));
             }
-            None => row.zeros(2),
+            None => row.zeros(1),
         }
         let last = kept.and_then(|kept| kept.last_wall_ns.as_ref());
         match (&now, last) {
@@ -701,7 +673,7 @@ impl Latent {
             (Some(_), None) | (None, Some(_)) | (None, None) => row.zeros(1 + NUMBER),
         }
         row.push(count_of(related_keys.len()));
-        row.push(count_of(state.len()));
+        row.push(count_of(state.world_len()));
         row.push(count_of(terms.len()));
         row.extend(&rational(&question.whole.to_q()));
 
@@ -710,7 +682,7 @@ impl Latent {
             listing,
             terms,
             related,
-            universe: universe_of(&universe, state.len())?,
+            universe: universe_of(&universe, state.world_len())?,
             fused,
             branched,
             term_records,
@@ -728,8 +700,7 @@ impl Latent {
         mut members: Vec<f32>,
         owners: &[usize],
         width: usize,
-        reads: usize,
-    ) -> Option<(Tensor<2>, Tensor<2>)> {
+    ) -> Option<Tensor<2>> {
         if owners.is_empty() {
             return None;
         }
@@ -738,13 +709,9 @@ impl Latent {
             members.extend(std::iter::repeat_n(0.0, width));
             count = 2;
         }
-        let mut assignment = vec![0.0f32; reads * count];
-        for (j, owner) in owners.iter().enumerate() {
-            assignment[owner * count + j] = 1.0;
-        }
-        Some((
-            Tensor::from_data(TensorData::new(members, [count, width]), device),
-            Tensor::from_data(TensorData::new(assignment, [reads, count]), device),
+        Some(Tensor::from_data(
+            TensorData::new(members, [count, width]),
+            device,
         ))
     }
 
@@ -754,6 +721,43 @@ impl Latent {
         device: &Device,
         initial: &[f32],
         prepared: &[&Prepared],
+    ) -> Tensor<2> {
+        Self::binary_logits(weights, device, initial, prepared, None)
+    }
+
+    pub(crate) fn binary_logits(
+        weights: &Weights,
+        device: &Device,
+        initial: &[f32],
+        prepared: &[&Prepared],
+        recurrent: Option<&crate::training::Recurrent>,
+    ) -> Tensor<2> {
+        let claims = Self::logits(weights, device, initial, prepared, recurrent);
+        let n = prepared.len();
+        let mut values = Vec::new();
+        let mut columns = Vec::new();
+        for (i, p) in prepared.iter().enumerate() {
+            values.extend_from_slice(&rational(&Q::zero()));
+            values.extend_from_slice(&p.question[PAYOUT_ROW - NUMBER..]);
+            columns.extend([crate::number::index_of(i); 2]);
+        }
+        weights
+            .energies(
+                claims,
+                &values,
+                &columns,
+                &(0..2 * n).collect::<Vec<_>>(),
+                2 * n,
+            )
+            .reshape([n, 2])
+    }
+
+    pub(crate) fn logits(
+        weights: &Weights,
+        device: &Device,
+        initial: &[f32],
+        prepared: &[&Prepared],
+        recurrent: Option<&crate::training::Recurrent>,
     ) -> Tensor<2> {
         let n = prepared.len();
         let rows = n.max(2);
@@ -785,20 +789,46 @@ impl Latent {
         }
         universe.extend(std::iter::repeat_n(0.0, padding * NUMBER * U));
 
-        let terms = match Self::set_input(device, terms, &terms_owners, MEMBER, rows) {
+        let terms = match Self::set_input(device, terms, &terms_owners, MEMBER) {
             None => Tensor::<2>::zeros([rows, S], device),
-            Some((members, assignment)) => weights.terms(members, assignment),
+            Some(members) => weights.terms(members, &terms_owners, rows),
         };
-        let related = match Self::set_input(device, related, &related_owners, D, rows) {
+        let mut listing = Tensor::from_data(TensorData::new(listing, [rows, D]), device);
+        let mut universe = Tensor::from_data(TensorData::new(universe, [rows, NUMBER * U]), device);
+        let mut reporters = Self::set_input(device, related, &related_owners, D);
+        if let Some(graph) = recurrent {
+            // Preserve live forward bits, differentiating through every contributing
+            // state, including repeated references to a shared source or underlying.
+            let attach =
+                |actual: Tensor<2>, path: Tensor<2>| actual.add(path.clone().sub(path.detach()));
+            let mut subjects = Vec::new();
+            let mut linked = Vec::new();
+            for p in prepared {
+                subjects.push(graph.filter(&p.fused[0]));
+                for related in &p.fused[1..] {
+                    linked.push(graph.filter(related));
+                }
+            }
+            if subjects.len() == 1 {
+                subjects.push(weights.initial_state());
+            }
+            listing = attach(listing, Tensor::cat(subjects, 0));
+            universe = universe.add(graph.universe());
+            if linked.len() == 1 {
+                linked.push(weights.initial_state());
+            }
+            reporters = reporters.map(|actual| attach(actual, Tensor::cat(linked, 0)));
+        }
+        let related = match reporters {
             None => Tensor::<2>::zeros([rows, S], device),
-            Some((states, assignment)) => weights.related(states, assignment),
+            Some(states) => weights.related(states, &related_owners, rows),
         };
         let input = PayoutInput {
             question: Tensor::from_data(TensorData::new(question, [rows, PAYOUT_ROW]), device),
             terms,
             related,
-            listing: Tensor::from_data(TensorData::new(listing, [rows, D]), device),
-            universe: Tensor::from_data(TensorData::new(universe, [rows, NUMBER * U]), device),
+            listing,
+            universe,
         };
         weights.payout(input)
     }

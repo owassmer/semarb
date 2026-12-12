@@ -1,7 +1,7 @@
 //! The latent space: the desk's own learned state.
 //!
-//! Holds every subject the desk observes (a listing/agreement, an account, a source, a publisher's
-//! reported quantity, or the desk itself) as a filter its own events advance, and the universe as
+//! Filters public subjects and per-listing desk interventions separately. Custody and authorization
+//! remain in the canonical view. Payout reads aggregate only exogenous subjects, with the universe as
 //! an exact integer sum on a $2^{-12}$ grid. One model defined once in Burn: what steps live on
 //! Flex is the exact definition that trains with autodiff.
 //!
@@ -16,18 +16,23 @@
 //!   only (never by raw bytes).
 //! - **Cut-guarded exact rational reads:** every payout read checks `state.cut == view.cut` and
 //!   `weights.fitted_through <= view.cut`, outputs exact rationals summing to `1`, supports
-//!   counterfactual `Branch` moves without mutating state, and trains via `fit_payouts`.
+//!   counterfactual `Branch` moves without mutating state, and trains on native joint
+//!   payout vectors through `fit_native`.
 
 mod encode;
 mod fit;
+mod joint;
 mod model;
 mod number;
+pub mod projection;
 mod read;
 mod state;
 mod step;
 mod subject;
+mod training;
 
 pub use fit::{Fit, PayoutLesson};
+pub use joint::{JointDomain, JointLaw, JointLesson};
 pub use model::{Latent, LatentError};
 pub use read::{Branch, Evidence, IssuedPayout, Paid, Payout, PayoutLaw, Reading, Refused};
 pub use state::{LatentState, SubjectState};

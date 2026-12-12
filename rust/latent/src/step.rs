@@ -1,4 +1,4 @@
-//! Stepping the latent state on canonical [`view::Event`]s and owed frames.
+//! Stepping the latent state on canonical [`view::Event`]s.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +17,6 @@ use crate::subject::Subject;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What {
     Events,
-    Owed,
     Pass,
 }
 
@@ -26,7 +25,6 @@ pub struct Stepped {
     pub what: What,
     pub moved: Vec<Subject>,
     pub taken: usize,
-    pub widened: usize,
 }
 
 struct Row {
@@ -34,8 +32,6 @@ struct Row {
     subject: Subject,
     encoded: Encoded,
     wall: Option<Mag>,
-    flow: Option<String>,
-    owed: bool,
 }
 
 pub(crate) struct Computed {
@@ -50,16 +46,21 @@ impl Latent {
         state: &mut LatentState,
         view: &View,
         stamp: Stamp,
-        flow: Option<&str>,
+        _flow: Option<&str>,
         events: &[Event],
     ) -> Result<Stepped, LatentError> {
+        if state
+            .encoder
+            .is_some_and(|digest| digest != self.encoder_digest)
+        {
+            return Err(LatentError::Range("state belongs to another encoder"));
+        }
         if events.is_empty() {
             state.cut = Some(view.cut());
             return Ok(Stepped {
                 what: What::Pass,
                 moved: Vec::new(),
                 taken: 0,
-                widened: 0,
             });
         }
         let wall = Mag::from_u64(stamp.wall_ns);
@@ -68,11 +69,26 @@ impl Latent {
         let mut last_round: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         let mut pending_reports: Vec<(exact::name::Quantity, Vec<u8>, usize)> = Vec::new();
 
+        let mut advances_world = false;
         for (ev_idx, ev) in events.iter().enumerate() {
+            // A forecast is an output, not fresh evidence. Preserve the shape check before
+            // any recurrent update without conditioning a new forecast on the previous one.
+            if let Event::ForecastIssued { probabilities, .. } = ev {
+                if probabilities.is_empty()
+                    || probabilities.iter().any(exact::num::Q::is_negative)
+                    || probabilities
+                        .iter()
+                        .fold(exact::num::Q::zero(), |sum, p| sum.add(p))
+                        != exact::num::Q::one()
+                {
+                    return Err(LatentError::Range("invalid forecast distribution"));
+                }
+            }
             for subject in Subject::of_event(ev) {
+                advances_world |= subject.is_world();
                 let key = subject.key();
-                if let Event::StreamTick { quantity, .. } | Event::OfficialRelease { quantity, .. } =
-                    ev
+                if let Event::StreamTick { quantity, .. }
+                | Event::OfficialRelease { quantity, .. } = ev
                 {
                     pending_reports.push((quantity.clone(), key.clone(), ev_idx));
                 }
@@ -89,15 +105,13 @@ impl Latent {
                 last_round.insert(key, round);
             }
         }
+
         if items.is_empty() {
-            // Private/non-predictive events with zero predictive subjects must NEVER mutate
-            // `state.now`, `state.subjects`, or `state.universe` (strict causal isolation).
-            state.cut = Some(view.cut());
+            state.pass(view);
             return Ok(Stepped {
                 what: What::Pass,
                 moved: Vec::new(),
                 taken: 0,
-                widened: 0,
             });
         }
 
@@ -117,19 +131,19 @@ impl Latent {
                         .and_then(|kept| kept.last_wall_ns.as_ref())
                 });
                 let since_ns = previous.map(|p| since(&wall, p));
-                let encoded = encode::event(ev, subject, stamp, since_ns.as_ref()).map_err(|o| {
-                    LatentError::Encoding {
+                let encoded = encode::event(ev, subject, stamp, since_ns.as_ref())
+                    .map_err(|o| LatentError::Encoding {
                         kind: o.kind.index(),
-                    }
-                })?;
+                    })?
+                    .ok_or(LatentError::Range(
+                        "private event routed to a learned subject",
+                    ))?;
                 simulated_last_wall.insert(key.clone(), wall.clone());
                 batch.push(Row {
                     key: key.clone(),
                     subject: subject.clone(),
                     encoded,
                     wall: Some(wall.clone()),
-                    flow: flow.map(str::to_owned),
-                    owed: false,
                 });
             }
             encoded_rounds.push(batch);
@@ -139,110 +153,53 @@ impl Latent {
         for batch in encoded_rounds {
             self.run(state, batch, &mut moved)?;
         }
+        state.encoder = Some(self.encoder_digest);
         // Commit report snapshots strictly AFTER all rounds succeed (atomic step invariant).
         for (quantity, key, ev_idx) in pending_reports {
             state.note_report(&quantity, &key, &events[ev_idx], stamp);
         }
-        state.now = Some(wall);
+        // Private receipts must not move the time features of a public read. Tape parity
+        // still advances on every record, including records with no predictive observations.
+        if advances_world {
+            state.now = Some(wall);
+        }
         state.cut = Some(view.cut());
         Ok(Stepped {
-            what: What::Events,
+            what: if moved.is_empty() {
+                What::Pass
+            } else {
+                What::Events
+            },
             moved: moved.into_values().collect(),
             taken: events.len(),
-            widened: 0,
         })
     }
 
-    /// Widen uncertainty across every subject previously observed on `flow` after an unparseable
-    /// or unexpected frame.
+    /// A decoding failure is a broken evidence prefix, not a market event. The
+    /// caller must repair the decoder and replay; no filter or cut is advanced.
     pub fn step_owed(
         &self,
-        state: &mut LatentState,
-        view: &View,
+        _state: &mut LatentState,
+        _view: &View,
         flow: &str,
     ) -> Result<Stepped, LatentError> {
-        let keys: Vec<Vec<u8>> = match state.flows.get(flow) {
-            Some(members) => members.iter().cloned().collect(),
-            None => Vec::new(),
-        };
-        let mut batch: Vec<Row> = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let kept = state
-                .subjects
-                .get(key)
-                .ok_or(LatentError::Range("a flow member that is no subject"))?;
-            let encoded = encode::owed(&kept.subject).map_err(|o| LatentError::Encoding {
-                kind: o.kind.index(),
-            })?;
-            batch.push(Row {
-                key: key.clone(),
-                subject: kept.subject.clone(),
-                encoded,
-                wall: None,
-                flow: None,
-                owed: true,
-            });
-        }
-        let mut moved: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
-        if !batch.is_empty() {
-            self.run(state, batch, &mut moved)?;
-        }
-        state.cut = Some(view.cut());
-        Ok(Stepped {
-            what: What::Owed,
-            moved: moved.into_values().collect(),
-            taken: 0,
-            widened: keys.len(),
-        })
+        Err(LatentError::InvalidEvidence(flow.to_owned()))
     }
 
     /// Evaluate a batch of `(encoded, prior_state)` pairs on Flex, padding lone rows to 2 rows so
     /// incremental and batched replay agree to the bit.
     pub(crate) fn compute(&self, rows: &[(&Encoded, &[f32])]) -> Result<Computed, LatentError> {
-        let n = rows.len();
-        let padded = n.max(2);
-        let device = &self.device;
-        let mut kinds: Vec<i64> = Vec::with_capacity(padded);
-        let mut coordinates: Vec<f32> = Vec::with_capacity(padded * WIDTH);
-        let mut states: Vec<f32> = Vec::with_capacity(padded * D);
-        let mut members: Vec<f32> = Vec::new();
-        let mut member_sets: Vec<i64> = Vec::new();
-        let mut owners: Vec<usize> = Vec::new();
-        for (i, (encoded, prior)) in rows.iter().enumerate() {
-            kinds.push(index_of(encoded.kind.index()));
-            coordinates.extend_from_slice(&encoded.row);
+        let inputs: Vec<_> = rows.iter().map(|(e, _)| *e).collect();
+        let x = Self::encode_batch(&self.weights, &self.device, &inputs);
+        let padded = rows.len().max(2);
+        let mut states = Vec::with_capacity(padded * D);
+        for (_, prior) in rows {
             states.extend_from_slice(prior);
-            for member in &encoded.members {
-                members.extend_from_slice(&member.at);
-                member_sets.push(index_of(member.set.index()));
-                owners.push(i * SETS + member.set.index());
-            }
         }
-        let padding = padded - n;
-        kinds.extend(std::iter::repeat_n(0, padding));
-        coordinates.extend(std::iter::repeat_n(0.0, padding * WIDTH));
-        for _ in 0..padding {
+        for _ in rows.len()..padded {
             states.extend_from_slice(&self.initial);
         }
-        let sets = if owners.is_empty() {
-            Tensor::<2>::zeros([padded, SETS * S], device)
-        } else {
-            let count = owners.len();
-            let mut assignment = vec![0.0f32; padded * SETS * count];
-            for (j, owner) in owners.iter().enumerate() {
-                assignment[owner * count + j] = 1.0;
-            }
-            self.weights.sets(
-                Tensor::from_data(TensorData::new(members, [count, MEMBER]), device),
-                Tensor::<1, Int>::from_data(TensorData::new(member_sets, [count]), device),
-                Tensor::from_data(TensorData::new(assignment, [padded * SETS, count]), device),
-                padded,
-            )
-        };
-        let kinds = Tensor::<1, Int>::from_data(TensorData::new(kinds, [padded]), device);
-        let rows_in = Tensor::from_data(TensorData::new(coordinates, [padded, WIDTH]), device);
-        let x = self.weights.encode(kinds, rows_in, sets);
-        let h = Tensor::<2>::from_data(TensorData::new(states, [padded, D]), device);
+        let h = Tensor::<2>::from_data(TensorData::new(states, [padded, D]), &self.device);
         let next = self.weights.cell(h, x);
         let contributions = read_back_ints(
             self.weights
@@ -256,6 +213,46 @@ impl Latent {
             next,
             contributions,
         })
+    }
+
+    pub(crate) fn encode_batch(
+        weights: &crate::model::Weights,
+        device: &Device,
+        inputs: &[&Encoded],
+    ) -> Tensor<2> {
+        let n = inputs.len();
+        let padded = n.max(2);
+        let mut kinds: Vec<i64> = Vec::with_capacity(padded);
+        let mut coordinates: Vec<f32> = Vec::with_capacity(padded * WIDTH);
+        let mut members: Vec<f32> = Vec::new();
+        let mut member_sets: Vec<i64> = Vec::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for (i, encoded) in inputs.iter().enumerate() {
+            kinds.push(index_of(encoded.kind.index()));
+            coordinates.extend_from_slice(&encoded.row);
+            for member in &encoded.members {
+                members.extend_from_slice(&member.at);
+                member_sets.push(index_of(member.set.index()));
+                owners.push(i * SETS + member.set.index());
+            }
+        }
+        let padding = padded - n;
+        kinds.extend(std::iter::repeat_n(0, padding));
+        coordinates.extend(std::iter::repeat_n(0.0, padding * WIDTH));
+        let sets = if owners.is_empty() {
+            Tensor::<2>::zeros([padded, SETS * S], device)
+        } else {
+            let count = owners.len();
+            weights.sets(
+                Tensor::from_data(TensorData::new(members, [count, MEMBER]), device),
+                Tensor::<1, Int>::from_data(TensorData::new(member_sets, [count]), device),
+                &owners,
+                padded,
+            )
+        };
+        let kinds = Tensor::<1, Int>::from_data(TensorData::new(kinds, [padded]), device);
+        let rows_in = Tensor::from_data(TensorData::new(coordinates, [padded, WIDTH]), device);
+        weights.encode(kinds, rows_in, sets)
     }
 
     fn run(
@@ -278,26 +275,29 @@ impl Latent {
             self.compute(&rows)?
         };
         for (i, row) in batch.into_iter().enumerate() {
-            let contribution = on_grid_row(&computed.contributions, i)?;
-            let kept = state
-                .subjects
-                .entry(row.key.clone())
-                .or_insert_with(|| SubjectState::new(row.subject.clone(), &self.initial));
-            for (j, (new, old)) in contribution.iter().zip(&kept.contribution).enumerate() {
-                state.universe[j] += i64::from(*new) - i64::from(*old);
+            let world = row.subject.is_world();
+            let kept = state.subjects.entry(row.key.clone()).or_insert_with(|| {
+                if world {
+                    state.world_len += 1;
+                }
+                SubjectState::new(row.subject.clone(), &self.initial)
+            });
+            if world {
+                let contribution = on_grid_row(&computed.contributions, i)?;
+                for (j, (new, old)) in contribution.iter().zip(&kept.contribution).enumerate() {
+                    state.universe[j] += i64::from(*new) - i64::from(*old);
+                }
+                kept.contribution = contribution;
             }
-            kept.contribution = contribution;
             kept.state = computed.next[i * D..(i + 1) * D].to_vec();
-            if row.owed {
-                kept.owed += 1;
-            } else {
-                kept.records += 1;
-            }
+            kept.records += 1;
             if let Some(wall) = row.wall {
                 kept.last_wall_ns = Some(wall);
             }
-            if let Some(flow) = row.flow {
-                state.flows.entry(flow).or_default().insert(row.key.clone());
+            if world {
+                if let Some(trace) = &mut state.training {
+                    trace.entry(row.key.clone()).or_default().push(row.encoded);
+                }
             }
             moved.insert(row.key, row.subject);
         }

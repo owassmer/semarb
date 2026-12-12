@@ -1,6 +1,6 @@
 //! Exact, equivariant feature encoding of canonical [`view::Event`]s and [`exact::schema::Param`]s.
 //!
-//! Every `view::Event` variant has its own `Kind` (zero wildcards). Numbers enter from exact
+//! Encode only public observations and desk interventions. Numbers enter from exact
 //! rationals, unit-valued numbers normalize by unit scale (`UnitSpec::quantity`), instants enter
 //! with an explicit presence flag alongside both interval ends relative to `now` (never colliding
 //! missing time with a `0.0` relative offset), sets (bids, asks, params, legs) enter as unordered
@@ -12,17 +12,17 @@ use exact::name::{Agreement, Quantity};
 use exact::num::{Int, Mag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, FixBasis, Leg, Param, ParamValue, Side};
 use exact::unit::{Denominator, Dimension, UnitSpec};
-use view::{DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp};
+use view::{Event, LevelOp, LevelUpdate, Stamp};
 
-use crate::number::{count_of, integer, offset, positive, rational, since, NUMBER};
+use crate::number::{count_of, integer, offset, positive, rational, NUMBER};
 use crate::subject::Subject;
 
-/// Number of distinct encoded record kinds (19 `view::Event` variants + `Owed`).
-pub(crate) const KINDS: usize = 21;
+/// Number of encoded kinds; custody never occupies a trainable row.
+pub(crate) const KINDS: usize = Kind::Clock.index() + 1;
 /// Width of each record feature row.
 pub(crate) const WIDTH: usize = 64;
-/// Number of exact-sum set channels (`Bids`, `Asks`, `Params`, `Legs`).
-pub(crate) const SETS: usize = 4;
+/// Public set channels, including position-bearing content blocks.
+pub(crate) const SETS: usize = 5;
 /// Width of each set member row:
 /// `term`: 9 kind indicators + 3 scalar + 1 has_instant_offset + 6 instant + 1 flag + 1 extra = 21.
 /// `level_update`: 3 price + 3 qty + 2 op indicators = 8 (<= 21).
@@ -38,45 +38,37 @@ pub(crate) enum Kind {
     Determination,
     SettlementFinalized,
     Report,
-    BalanceAttested,
-    CashPosting,
-    HistoryWindow,
     Fill,
     OrderState,
     SourceServed,
     Maintenance,
-    WordStated,
-    OrderSubmitted,
-    OrderDispatched,
-    ForecastIssued,
-    Owed,
-    AccountEvidence,
+    Unavailable,
+    Release,
+    Lifecycle,
+    Request,
+    Clock,
 }
 
 impl Kind {
-    pub(crate) fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
-            Kind::ListingDeclared => 0,
-            Kind::AgreementTerms => 1,
-            Kind::BookSnapshot => 2,
-            Kind::BookUpdates => 3,
-            Kind::TradePrint => 4,
-            Kind::Determination => 5,
-            Kind::SettlementFinalized => 6,
-            Kind::Report => 7,
-            Kind::BalanceAttested => 8,
-            Kind::CashPosting => 9,
-            Kind::HistoryWindow => 10,
-            Kind::Fill => 11,
-            Kind::OrderState => 12,
-            Kind::SourceServed => 13,
-            Kind::Maintenance => 14,
-            Kind::WordStated => 15,
-            Kind::OrderSubmitted => 16,
-            Kind::OrderDispatched => 17,
-            Kind::ForecastIssued => 18,
-            Kind::Owed => 19,
-            Kind::AccountEvidence => 20,
+            Self::ListingDeclared => 0,
+            Self::AgreementTerms => 1,
+            Self::BookSnapshot => 2,
+            Self::BookUpdates => 3,
+            Self::TradePrint => 4,
+            Self::Determination => 5,
+            Self::SettlementFinalized => 6,
+            Self::Report => 7,
+            Self::Fill => 8,
+            Self::OrderState => 9,
+            Self::SourceServed => 10,
+            Self::Maintenance => 11,
+            Self::Unavailable => 12,
+            Self::Release => 13,
+            Self::Lifecycle => 14,
+            Self::Request => 15,
+            Self::Clock => 16,
         }
     }
 }
@@ -87,6 +79,7 @@ pub(crate) enum Set {
     Asks,
     Params,
     Legs,
+    Content,
 }
 
 impl Set {
@@ -96,6 +89,7 @@ impl Set {
             Set::Asks => 1,
             Set::Params => 2,
             Set::Legs => 3,
+            Set::Content => 4,
         }
     }
 }
@@ -118,7 +112,7 @@ pub(crate) struct EncodingOverflow {
 fn subject_role(subject: &Subject) -> [f32; 5] {
     match subject {
         Subject::Agreement(_) => [1.0, 0.0, 0.0, 0.0, 0.0],
-        Subject::Account { .. } => [0.0, 1.0, 0.0, 0.0, 0.0],
+        Subject::Intervention(_) => [0.0, 1.0, 0.0, 0.0, 0.0],
         Subject::Source(_) => [0.0, 0.0, 1.0, 0.0, 0.0],
         Subject::Reported { .. } => [0.0, 0.0, 0.0, 1.0, 0.0],
         Subject::Desk => [0.0, 0.0, 0.0, 0.0, 1.0],
@@ -200,16 +194,17 @@ fn leg_row(leg: &Leg) -> Vec<f32> {
 fn param_is_subject_agreement(subject: &Subject, agreement: &Agreement) -> bool {
     match subject {
         Subject::Agreement(own) => own == agreement,
-        Subject::Account { .. } | Subject::Source(_) | Subject::Reported { .. } | Subject::Desk => {
-            false
-        }
+        Subject::Intervention(_)
+        | Subject::Source(_)
+        | Subject::Reported { .. }
+        | Subject::Desk => false,
     }
 }
 
 fn param_is_subject_quantity(subject: &Subject, quantity: &Quantity) -> bool {
     match subject {
         Subject::Reported { quantity: own, .. } => own == quantity,
-        Subject::Agreement(_) | Subject::Account { .. } | Subject::Source(_) | Subject::Desk => {
+        Subject::Agreement(_) | Subject::Intervention(_) | Subject::Source(_) | Subject::Desk => {
             false
         }
     }
@@ -336,6 +331,13 @@ impl Builder {
         }
     }
 
+    fn intent(&mut self, intent: view::OrderIntent) {
+        use view::OrderIntent::{BuyLong, BuyShort, SellLong, SellShort};
+        for direction in [BuyLong, SellLong, BuyShort, SellShort] {
+            self.flag(intent == direction);
+        }
+    }
+
     fn q(&mut self, value: &Q) {
         self.extend(&rational(value));
     }
@@ -396,6 +398,51 @@ impl Builder {
         self.members.push(Member { set, at });
     }
 
+    /// Every byte participates, including repeated blocks and trailing NULs. Absolute
+    /// block coordinates preserve word order without relying on catalog identifiers.
+    fn content(&mut self, bytes: &[u8]) {
+        for (i, chunk) in bytes.chunks(8).enumerate() {
+            let mut at = [0.0; MEMBER];
+            for (slot, b) in at.iter_mut().zip(i.to_le_bytes()) {
+                *slot = f32::from(b) / 255.0;
+            }
+            for (slot, &b) in at[8..16].iter_mut().zip(chunk) {
+                *slot = (f32::from(b) - 127.5) / 127.5;
+            }
+            at[16] = count_of(chunk.len());
+            at[17] = count_of(bytes.len());
+            self.members.push(Member {
+                set: Set::Content,
+                at,
+            });
+        }
+    }
+
+    fn parameter(
+        &mut self,
+        p: &Param,
+        subject: &Subject,
+        wall: &Mag,
+    ) -> Result<(), EncodingOverflow> {
+        self.member(Set::Params, &term(p, subject, Some(wall))?);
+        match &p.value {
+            ParamValue::Inline { text, .. } => self.content(text.bytes()),
+            ParamValue::Legs { items } => {
+                for leg in items {
+                    self.member(Set::Legs, &leg_row(leg));
+                }
+            }
+            ParamValue::Agreement { .. }
+            | ParamValue::Scalar { .. }
+            | ParamValue::Flag { .. }
+            | ParamValue::Instant { .. }
+            | ParamValue::Quantity { .. }
+            | ParamValue::Source { .. }
+            | ParamValue::Asset { .. } => {}
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<Encoded, EncodingOverflow> {
         if self.overflowed {
             Err(EncodingOverflow { kind: self.kind })
@@ -415,7 +462,7 @@ pub(crate) fn event(
     subject: &Subject,
     stamp: Stamp,
     since_ns: Option<&Int>,
-) -> Result<Encoded, EncodingOverflow> {
+) -> Result<Option<Encoded>, EncodingOverflow> {
     let wall = Mag::from_u64(stamp.wall_ns);
     match ev {
         Event::ListingDeclared { params, legs, .. } => {
@@ -423,8 +470,7 @@ pub(crate) fn event(
             b.push(count_of(params.len()));
             b.push(count_of(legs.len()));
             for p in params {
-                let row = term(p, subject, Some(&wall))?;
-                b.member(Set::Params, &row);
+                b.parameter(p, subject, &wall)?;
             }
             for leg in legs {
                 b.member(Set::Legs, &leg_row(leg));
@@ -435,15 +481,11 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.push(count_of(params.len()));
             for p in params {
-                let row = term(p, subject, Some(&wall))?;
-                b.member(Set::Params, &row);
+                b.parameter(p, subject, &wall)?;
             }
             b.finish()
         }
-        Event::VenueTermDeclared(_)
-        | Event::AccountTerms { .. }
-        | Event::AccountLifecycle { .. }
-        | Event::AccountSourceServed { .. } => {
+        Event::VenueTermDeclared(_) => {
             let b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.finish()
         }
@@ -510,9 +552,17 @@ pub(crate) fn event(
             b.finish()
         }
         Event::RfqSignal {
-            side, qty, price, ..
+            side,
+            qty,
+            price,
+            action,
+            ..
         } => {
-            let mut b = Builder::new(Kind::TradePrint, subject, since_ns);
+            use view::RfqAction::*;
+            let mut b = Builder::new(Kind::Request, subject, since_ns);
+            for a in [Created, Deleted, QuoteCreated, QuoteAccepted, QuoteExecuted] {
+                b.flag(action == &a);
+            }
             match side {
                 Some(s) => b.extend(&side_bits(*s)),
                 None => b.extend(&[0.0, 0.0]),
@@ -543,14 +593,25 @@ pub(crate) fn event(
             unit,
             valid_at,
             ..
+        } => {
+            let mut b = Builder::new(Kind::Report, subject, since_ns);
+            b.valued(value, unit);
+            b.opt_instant(valid_at.as_ref(), &wall);
+            b.finish()
         }
-        | Event::OfficialRelease {
+        Event::OfficialRelease {
             value,
             unit,
             valid_at,
+            period,
+            revision_seq,
+            published_at,
             ..
         } => {
-            let mut b = Builder::new(Kind::Report, subject, since_ns);
+            let mut b = Builder::new(Kind::Release, subject, since_ns);
+            b.content(period.as_bytes());
+            b.q(&Q::from_u64(u64::from(*revision_seq)));
+            b.opt_instant(published_at.as_ref(), &wall);
             b.valued(value, unit);
             b.opt_instant(valid_at.as_ref(), &wall);
             b.finish()
@@ -558,13 +619,19 @@ pub(crate) fn event(
         Event::LifecycleSignal {
             kind, effective_at, ..
         } => {
-            let mut b = Builder::new(Kind::Maintenance, subject, since_ns);
-            b.flag(matches!(
-                kind,
-                view::LifecycleKind::Halted
-                    | view::LifecycleKind::Closed
-                    | view::LifecycleKind::Finalized
-            ));
+            use view::LifecycleKind::*;
+            let mut b = Builder::new(Kind::Lifecycle, subject, since_ns);
+            for k in [
+                Created,
+                Activated,
+                Halted,
+                Resumed,
+                Closed,
+                Finalized,
+                CorporateAction,
+            ] {
+                b.flag(kind == &k);
+            }
             b.opt_instant(effective_at.as_ref(), &wall);
             b.finish()
         }
@@ -573,8 +640,9 @@ pub(crate) fn event(
             uncertainty_ns,
             ..
         } => {
-            let mut b = Builder::new(Kind::Report, subject, since_ns);
+            let mut b = Builder::new(Kind::Clock, subject, since_ns);
             b.opt_instant(Some(server_utc), &wall);
+            b.flag(uncertainty_ns.is_some());
             b.push(match uncertainty_ns {
                 Some(ns) => match usize::try_from(*ns) {
                     Ok(u) => count_of(u),
@@ -584,83 +652,30 @@ pub(crate) fn event(
             });
             b.finish()
         }
-        Event::BalanceAttested {
-            total_cash,
-            available,
-            hold,
-            net_liquidation,
-            ..
-        } => {
-            let mut b = Builder::new(Kind::BalanceAttested, subject, since_ns);
-            b.opt_q(total_cash.as_ref());
-            b.opt_q(available.as_ref());
-            b.opt_q(hold.as_ref());
-            b.opt_q(net_liquidation.as_ref());
-            b.finish()
-        }
-        Event::CashPosting {
-            amount,
-            effective_at,
-            ..
-        } => {
-            let mut b = Builder::new(Kind::CashPosting, subject, since_ns);
-            b.q(amount);
-            b.opt_instant(effective_at.as_ref(), &wall);
-            b.finish()
-        }
-        Event::AccountEvidence { .. }
+        Event::BalanceAttested { .. }
+        | Event::CashPosting { .. }
+        | Event::AccountTerms { .. }
+        | Event::AccountLifecycle { .. }
+        | Event::AccountSourceServed { .. }
+        | Event::AccountEvidence { .. }
         | Event::PositionEvidence { .. }
-        | Event::PositionAttested { .. } => {
-            // Authoritative accounting evidence stays in the exact account fold and has no
-            // predictive subject (Subject::of_event returns an empty set for this variant).
-            let b = Builder::new(Kind::AccountEvidence, subject, since_ns);
-            b.finish()
-        }
-        Event::HistoryWindow {
-            required_streams,
-            window,
-            ..
-        } => {
-            let mut b = Builder::new(Kind::HistoryWindow, subject, since_ns);
-            b.push(count_of(required_streams.len()));
-            match window {
-                ReconciliationWindow::Unestablished | ReconciliationWindow::CompleteTraversal => {
-                    b.extend(&[1.0, 0.0, 0.0]);
-                    b.opt_q(None);
-                    b.opt_instant(None, &wall);
-                }
-                ReconciliationWindow::CompleteFromGenesis => {
-                    b.extend(&[0.0, 1.0, 0.0]);
-                    b.opt_q(Some(&Q::zero()));
-                    b.opt_instant(None, &wall);
-                }
-                ReconciliationWindow::FromWitnessedOpening {
-                    opening,
-                    effective_from,
-                } => {
-                    b.extend(&[0.0, 0.0, 1.0]);
-                    b.opt_q(Some(opening));
-                    b.opt_instant(effective_from.as_ref(), &wall);
-                }
-            }
-            b.finish()
-        }
+        | Event::PositionAttested { .. }
+        | Event::HistoryWindow { .. }
+        | Event::WordStated { .. }
+        | Event::OrderSubmitted { .. }
+        | Event::OrderDispatched { .. }
+        | Event::ForecastIssued { .. } => return Ok(None),
         Event::Fill {
-            side,
-            price,
-            qty,
-            fee,
-            ..
+            intent, price, qty, ..
         } => {
             let mut b = Builder::new(Kind::Fill, subject, since_ns);
-            b.extend(&side_bits(*side));
+            b.intent(*intent);
             b.q(price);
             b.q(qty);
-            b.q(fee);
             b.finish()
         }
         Event::OrderState {
-            side,
+            intent,
             limit,
             qty,
             filled,
@@ -668,15 +683,38 @@ pub(crate) fn event(
             ..
         } => {
             let mut b = Builder::new(Kind::OrderState, subject, since_ns);
-            b.extend(&side_bits(*side));
+            b.intent(*intent);
             b.q(limit);
             b.q(qty);
             b.opt_q(filled.as_ref());
             b.flag(*terminal);
             b.finish()
         }
-        Event::SourceServed { .. } | Event::SourceUnavailable { .. } => {
-            let b = Builder::new(Kind::SourceServed, subject, since_ns);
+        Event::SourceServed {
+            body,
+            published_at,
+            effective_at,
+            supersedes,
+            ..
+        } => {
+            let mut b = Builder::new(Kind::SourceServed, subject, since_ns);
+            b.opt_instant(published_at.as_ref(), &wall);
+            b.opt_instant(effective_at.as_ref(), &wall);
+            b.flag(supersedes.is_some());
+            b.flag(body.is_some());
+            if let Some(bytes) = body {
+                b.content(bytes);
+            }
+            b.finish()
+        }
+        Event::SourceUnavailable {
+            status_code,
+            observed_utc,
+            ..
+        } => {
+            let mut b = Builder::new(Kind::Unavailable, subject, since_ns);
+            b.q(&Q::from_u64(u64::from(*status_code)));
+            b.opt_instant(observed_utc.as_ref(), &wall);
             b.finish()
         }
         Event::Maintenance { active, .. } => {
@@ -684,59 +722,6 @@ pub(crate) fn event(
             b.flag(*active);
             b.finish()
         }
-        Event::WordStated {
-            bound_loss, acting, ..
-        } => {
-            let mut b = Builder::new(Kind::WordStated, subject, since_ns);
-            b.q(bound_loss);
-            b.push(count_of(acting.len()));
-            b.finish()
-        }
-        Event::OrderSubmitted {
-            worst_debit,
-            worst_loss,
-            ..
-        } => {
-            let mut b = Builder::new(Kind::OrderSubmitted, subject, since_ns);
-            b.q(worst_debit);
-            b.q(worst_loss);
-            b.finish()
-        }
-        Event::OrderDispatched { outcome, .. } => {
-            let mut b = Builder::new(Kind::OrderDispatched, subject, since_ns);
-            match outcome {
-                DispatchOutcome::PreSendRefused => b.extend(&[1.0, 0.0, 0.0, 0.0]),
-                DispatchOutcome::Accepted => b.extend(&[0.0, 1.0, 0.0, 0.0]),
-                DispatchOutcome::VenueRejected => b.extend(&[0.0, 0.0, 1.0, 0.0]),
-                DispatchOutcome::WireUncertain => b.extend(&[0.0, 0.0, 0.0, 1.0]),
-            }
-            b.finish()
-        }
-        Event::ForecastIssued {
-            cut,
-            model_training_cut,
-            probabilities,
-            ..
-        } => {
-            if probabilities.len() > 9 {
-                return Err(EncodingOverflow {
-                    kind: Kind::ForecastIssued,
-                });
-            }
-            let mut b = Builder::new(Kind::ForecastIssued, subject, since_ns);
-            let lag = since(&Mag::from_u64(*cut), &Mag::from_u64(*model_training_cut));
-            b.extend(&integer(&lag));
-            b.push(count_of(probabilities.len()));
-            for p in probabilities {
-                b.q(p);
-            }
-            b.finish()
-        }
     }
-}
-
-/// Encode an unparseable/owed frame event widening uncertainty on `subject`.
-pub(crate) fn owed(subject: &Subject) -> Result<Encoded, EncodingOverflow> {
-    let b = Builder::new(Kind::Owed, subject, None);
-    b.finish()
+    .map(Some)
 }

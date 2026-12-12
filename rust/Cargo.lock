@@ -3730,6 +3730,7 @@ dependencies = [
  "codec",
  "evidence",
  "exact",
+ "serde",
  "serde_json",
  "tape",
  "view",

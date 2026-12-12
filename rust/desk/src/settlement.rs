@@ -5,7 +5,8 @@
 //!   declared `close time` (preventing post-close lookahead).
 //! - Each forecast records the model weights' `model_training_cut` (`<= issued_cut <
 //!   observed_cut`) so models trained on future outcomes can never score retroactively.
-//! - `fit()` marks consumed lessons idempotently so repeated calls never double-train.
+//! - `fit()` installs the fitted head and consumes its lessons together. Outstanding forecasts
+//!   retain their original law, cut and features, even if another listing resolves first.
 
 use exact::name::Agreement;
 use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
@@ -14,6 +15,12 @@ use latent::{Fit, IssuedPayout, LatentError, Paid, Payout, PayoutLesson, Refused
 use view::ScheduledTradingClose;
 
 use crate::{Desk, DeskError};
+
+pub mod calibration;
+pub mod journal;
+mod market;
+pub mod reader;
+pub mod score;
 
 /// A prospectively issued payout forecast and its subsequently observed settlement, if any.
 pub struct Issued {
@@ -133,6 +140,7 @@ impl Prospective {
                 if item.resolution.is_none() {
                     if let Some(fix) = self.desk.view().payout_fix(&item.listing) {
                         if !fix.preliminary
+                            && !fix.disputed
                             && matches!(item.issued_cut.compare(&cut), Cmp::Less)
                             && matches!(item.model_training_cut.compare(&cut), Cmp::Less)
                         {
@@ -199,6 +207,10 @@ impl Prospective {
             })
             .collect();
         let fit = latent.fit_payouts(&lessons, &through, rate)?;
+        // fit_payouts checks encoder identity. The recurrent state therefore remains valid;
+        // no state replay is needed to publish this head. No lesson is consumed on failure.
+        let (current, _) = self.desk.latent.as_mut().expect("latent checked above");
+        *current = fit.model.clone();
         for idx in eligible_indices {
             self.issued[idx].consumed = true;
         }

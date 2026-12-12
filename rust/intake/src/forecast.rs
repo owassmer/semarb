@@ -1,0 +1,449 @@
+//! Prospective evidence shared by the read-only receiver and deterministic replay.
+//! The manifest is itself durable *before* the recorder timestamps its receipt. Its cut
+//! is exclusive; it must never be used as a substitute for the receipt's physical seq.
+use exact::decimal::{read, Exponents};
+use exact::name::{Agreement, Scoped};
+use exact::num::{Int, Mag, Sign, Q};
+use serde::{Deserialize, Serialize};
+use tape::blob::BlobStore;
+use tape::record::{Envelope, Record, Seq};
+use view::{scoped_key, Event, LifecycleKind, View};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SourceVersion {
+    pub registry: Vec<u8>,
+    pub code: Vec<u8>,
+    pub sha256: [u8; 32],
+    pub seq: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Reading {
+    pub reader_sha256: [u8; 32],
+    /// Hash of the complete immutable decision, including reports and conditionals.
+    pub decision_id: [u8; 32],
+    pub decision_bytes: u64,
+    /// Each hash names a complete assignment, never a draw per claim.
+    pub row_assignments: Vec<Vec<[u8; 32]>>,
+}
+
+/// A submission is a locator, not a second in-band copy of the outcome domain.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub kind: String,
+    pub schema: u16,
+    pub sha256: [u8; 32],
+    pub bytes: u64,
+}
+
+/// One public native factor, with an explicit ordered payout vector per native
+/// outcome. Its source identities must come from public governing evidence only.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFactor {
+    pub id: String,
+    pub asset: view::Key,
+    pub claims: Vec<view::Key>,
+    pub outcomes: Vec<Vec<String>>,
+    pub authority: Vec<SourceVersion>,
+}
+
+/// One coordinate per factor in each joint row, not independent per-factor draws.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDomain {
+    pub factors: Vec<NativeFactor>,
+    pub rows: Vec<Vec<usize>>,
+}
+
+impl NativeDomain {
+    pub fn claims(&self) -> impl Iterator<Item = Agreement> + '_ {
+        self.factors
+            .iter()
+            .flat_map(|f| &f.claims)
+            .map(|(r, c)| Agreement::of(Scoped::of(r, c)))
+    }
+
+    pub fn payouts(&self) -> Result<Vec<Vec<Q>>, String> {
+        use std::collections::BTreeSet;
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        if self.factors.is_empty() || self.rows.is_empty() {
+            return Err("empty native domain".into());
+        }
+        for f in &self.factors {
+            if f.id.is_empty()
+                || !ids.insert(&f.id)
+                || f.claims.is_empty()
+                || f.outcomes.is_empty()
+                || f.asset.0.is_empty()
+                || f.asset.1.is_empty()
+                || f.claims
+                    .iter()
+                    .any(|k| k.0.is_empty() || k.1.is_empty() || !names.insert(k))
+                || f.outcomes.iter().any(|row| row.len() != f.claims.len())
+            {
+                return Err("invalid native factor".into());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut covered = BTreeSet::new();
+        let mut results = Vec::new();
+        for row in &self.rows {
+            if row.len() != self.factors.len() || !seen.insert(row) {
+                return Err("duplicate or misaligned joint outcome".into());
+            }
+            let mut joint = Vec::new();
+            for (i, (f, &j)) in self.factors.iter().zip(row).enumerate() {
+                covered.insert((i, j));
+                for q in f.outcomes.get(j).ok_or("foreign native outcome")? {
+                    joint.push(number(q)?);
+                }
+            }
+            results.push(joint);
+        }
+        if self
+            .factors
+            .iter()
+            .enumerate()
+            .any(|(i, f)| (0..f.outcomes.len()).any(|j| !covered.contains(&(i, j))))
+        {
+            return Err("missing native outcome".into());
+        }
+        Ok(results)
+    }
+}
+
+/// Conditional null: at each issuance the joint law lies in the convex hull of
+/// these vertices. The e-factor and its floor are committed before observation.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Hypothesis {
+    pub id: [u8; 32],
+    pub vertices: Vec<Vec<String>>,
+    pub e: Vec<String>,
+    pub floor: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct TestFamily {
+    pub protocol: [u8; 32],
+    pub risk: String,
+    pub previous: Option<[u8; 32]>,
+    pub hypotheses: Vec<Hypothesis>,
+}
+
+/// One measured historical coordinate and its current public quote. The role is
+/// assigned by the data producer, never inferred by parsing a listing name.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    pub role: String,
+    pub claim: view::Key,
+    pub origin: String,
+}
+
+/// Immutable external training panel. Time is the evidence publication bound, not
+/// a training cut invented on the current tape. The blob carries the ordered roles,
+/// the exact sample vectors and the identity of each observation.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub schema: u16,
+    pub roles: Vec<String>,
+    pub source_sha256: [u8; 32],
+    pub samples: Vec<(String, Vec<String>)>,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct MarketPrior {
+    pub sha256: [u8; 32],
+    pub bytes: u64,
+    pub available_ns: u64,
+    pub anchors: Vec<Anchor>,
+    pub sweeps: usize,
+}
+
+/// Independently scoreable forecasts at identical book cuts, in native row order.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct MarketProjection {
+    pub prior: MarketPrior,
+    pub book_seqs: Vec<u64>,
+    pub marginals: Vec<String>,
+    pub max_entropy: Vec<String>,
+    pub pairwise: Vec<String>,
+    pub empirical: Vec<String>,
+}
+
+/// The primary law and every prospective bet share the identical native row order.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub kind: String,
+    pub schema: u16,
+    pub cut: u64,
+    pub model_training_cut: u64,
+    pub weights_sha256: [u8; 32],
+    pub model_sha256: [u8; 32],
+    pub model_bytes: u64,
+    pub domain: NativeDomain,
+    pub calibration: Option<TestFamily>,
+    pub close_wall_ns: u64,
+    pub probabilities: Vec<String>,
+    pub evidence_seqs: Vec<u64>,
+    pub sources: Vec<SourceVersion>,
+    pub reading: Option<Reading>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market: Option<MarketProjection>,
+}
+
+/// Plain decimals and exact integer ratios. In particular the denominator need not
+/// divide a power of ten. No binary floating-point conversion on either path.
+pub fn number(raw: &str) -> Result<Q, String> {
+    let decimal =
+        |s: &str| read(s.as_bytes(), Exponents::None).ok_or_else(|| "invalid numeral".to_owned());
+    match raw.split_once('/') {
+        None => decimal(raw),
+        Some((n, d)) => {
+            let digits = match n.split_once('-') {
+                Some(("", digits)) => digits,
+                _ => n,
+            };
+            if !digits.bytes().chain(d.bytes()).all(|b| b.is_ascii_digit()) {
+                return Err("non-integer ratio".into());
+            }
+            let Q::Of {
+                sign: Sign::Pos,
+                size,
+            } = decimal(d)?
+            else {
+                return Err("nonpositive denominator".into());
+            };
+            Ok(decimal(n)?.over(Sign::Pos, &size))
+        }
+    }
+}
+
+pub fn close(view: &View, listing: &Agreement) -> Result<u64, String> {
+    let value = match view.scheduled_trading_close(listing) {
+        view::ScheduledTradingClose::Declared(value) => value,
+        view::ScheduledTradingClose::Conflicting(_) => return Err("conflicting closes".into()),
+        view::ScheduledTradingClose::Absent => return Err("no declared close".into()),
+    };
+    let Int::Of {
+        sign: Sign::Pos,
+        mag,
+    } = value.ticks_ns()
+    else {
+        return Err("nonpositive close".into());
+    };
+    let Mag::Small { value: ns } = mag.as_mag() else {
+        return Err("close outside receipt clock".into());
+    };
+    Ok(*ns)
+}
+
+impl Manifest {
+    pub fn validate(&self, seq: Seq, wall_ns: u64) -> Result<Vec<Q>, String> {
+        if self.kind != "forecast" || self.schema != 1 {
+            return Err("invalid forecast schema".into());
+        }
+        if self.cut == 0 || self.model_training_cut > self.cut || self.cut > seq.0 {
+            return Err("acausal forecast cut".into());
+        }
+        if self.model_bytes == 0 || self.domain.payouts()?.len() != self.probabilities.len() {
+            return Err("invalid law dimension or artifact".into());
+        }
+        if wall_ns >= self.close_wall_ns {
+            return Err("forecast at or after close".into());
+        }
+        if self.evidence_seqs.is_empty()
+            || self.evidence_seqs.windows(2).any(|p| p[0] >= p[1])
+            || self.evidence_seqs.iter().any(|&s| s >= self.cut)
+            || self
+                .sources
+                .iter()
+                .any(|s| self.evidence_seqs.binary_search(&s.seq).is_err())
+        {
+            return Err("invalid evidence dependencies".into());
+        }
+        if let Some(m) = &self.market {
+            if m.prior.bytes == 0
+                || m.prior.available_ns == 0
+                || m.prior.available_ns >= wall_ns
+                || m.prior.sweeps == 0
+                || m.prior.anchors.is_empty()
+                || m.book_seqs.len() != m.prior.anchors.len()
+                || m.marginals.len() != m.book_seqs.len()
+                || m.book_seqs
+                    .iter()
+                    .any(|s| self.evidence_seqs.binary_search(s).is_err())
+            {
+                return Err("invalid conditioning evidence".into());
+            }
+            for alternative in [&m.max_entropy, &m.pairwise, &m.empirical] {
+                let mut total = Q::zero();
+                for raw in alternative {
+                    let p = number(raw)?;
+                    if p.is_negative() {
+                        return Err("negative comparator mass".into());
+                    }
+                    total = total.add(&p);
+                }
+                if alternative.len() != self.probabilities.len() || total != Q::one() {
+                    return Err("invalid comparator".into());
+                }
+            }
+        }
+        if let Some(reader) = &self.reading {
+            if reader.decision_bytes == 0
+                || reader.row_assignments.len() != self.domain.rows.len()
+                || reader
+                    .row_assignments
+                    .iter()
+                    .any(|ids| ids.is_empty() || ids.windows(2).any(|pair| pair[0] >= pair[1]))
+            {
+                return Err("missing, duplicated or unordered joint assignments".into());
+            }
+        }
+        let law = self
+            .probabilities
+            .iter()
+            .map(|v| number(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        if law.iter().any(Q::is_negative)
+            || law.iter().fold(Q::zero(), |sum, p| sum.add(p)) != Q::one()
+        {
+            return Err("invalid probability mass".into());
+        }
+        Ok(law)
+    }
+
+    pub fn record(&self, reference: ([u8; 32], u64)) -> Record {
+        Record::Forecast {
+            cut: Seq(self.cut),
+            model_training_cut: Seq(self.model_training_cut),
+            // The authoritative names and law are in the digest-bound joint manifest.
+            listing_registry: String::new(),
+            listing_code: String::new(),
+            probabilities: Vec::new(),
+            weights_sha256: self.weights_sha256,
+            manifest_blob: Some(reference),
+        }
+    }
+
+    pub fn load(store: &BlobStore, reference: ([u8; 32], u64)) -> Result<Self, String> {
+        let bytes = store
+            .get_verified(&reference.0)
+            .map_err(|e| e.to_string())?;
+        if u64::try_from(bytes.len()).map_err(|_| "length overflow")? != reference.1 {
+            return Err("wrong manifest length".into());
+        }
+        let m: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if serde_json::to_vec(&m).map_err(|e| e.to_string())? != bytes {
+            return Err("noncanonical manifest".into());
+        }
+        store
+            .verify_blob(&m.model_sha256, Some(m.model_bytes))
+            .map_err(|e| e.to_string())?;
+        if let Some(fit) = &m.market {
+            store
+                .verify_blob(&fit.prior.sha256, Some(fit.prior.bytes))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(reader) = &m.reading {
+            store
+                .verify_blob(&reader.decision_id, Some(reader.decision_bytes))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(m)
+    }
+
+    /// Check the *physical* receipt against the pre-append world, including intervening
+    /// close revisions, even preliminary determinations, and explicit early closes.
+    pub fn at_receipt(&self, view: &View, seq: Seq, wall_ns: u64) -> Result<Vec<Q>, String> {
+        let mut earliest = u64::MAX;
+        for listing in self.domain.claims() {
+            if view.payout_fix(&listing).is_some()
+                || view
+                    .lifecycle_signals()
+                    .get(&scoped_key(listing.id()))
+                    .is_some_and(|events| {
+                        events.iter().any(|e| {
+                            matches!(e.kind, LifecycleKind::Closed | LifecycleKind::Finalized)
+                        })
+                    })
+            {
+                return Err("forecast follows close or determination".into());
+            }
+            earliest = earliest.min(close(view, &listing)?);
+        }
+        if earliest != self.close_wall_ns {
+            return Err("declared close changed".into());
+        }
+        let observed = wall_ns.max(view.last_stamp().ok_or("missing prior receipt")?.wall_ns);
+        self.validate(seq, observed)
+    }
+}
+
+pub(crate) fn event(
+    env: &Envelope,
+    view: &View,
+    store: Option<&BlobStore>,
+) -> Result<Option<Event>, String> {
+    let Record::Forecast {
+        cut,
+        model_training_cut,
+        listing_registry,
+        listing_code,
+        probabilities,
+        manifest_blob,
+        ..
+    } = &env.record
+    else {
+        return Err("not a forecast".into());
+    };
+    let law = match *manifest_blob {
+        Some(reference) => {
+            let m = Manifest::load(store.ok_or("missing forecast archive")?, reference)?;
+            if m.record(reference) != env.record {
+                return Err("forecast differs from manifest".into());
+            }
+            m.at_receipt(view, env.seq, env.stamp.wall_ns)?;
+            return Ok(None);
+        }
+        // Historical records have no reproducible issuer; never admitted to the scorecard.
+        None => probabilities
+            .iter()
+            .map(|s| number(s))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(Some(Event::ForecastIssued {
+        cut: cut.0,
+        model_training_cut: model_training_cut.0,
+        listing: Agreement::of(Scoped::of(
+            listing_registry.as_bytes(),
+            listing_code.as_bytes(),
+        )),
+        probabilities: law,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rational_wire_is_exact() {
+        let third = number("1/3").unwrap();
+        assert!(third.add(&third).add(&third) == Q::one());
+        assert!(number("0.1").unwrap() == number("1/10").unwrap());
+        for bad in ["1/0", "1/2/3", "1/", "/3", "0.5/2", "1e900", "1/-2"] {
+            assert!(number(bad).is_err(), "{bad}");
+        }
+    }
+}

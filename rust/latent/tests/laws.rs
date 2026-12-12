@@ -2,13 +2,13 @@
 //! 1. Subject locality & commutativity (disjoint subjects commute to the exact bit).
 //! 2. Batched vs incremental equivalence (lone step == batched replay to the exact bit).
 //! 3. 5-level book permutation + `ListingDeclared.params` permutation + negative control.
-//! 4. Orthogonal multi-currency `Subject::Account` isolation (USD vs USDC never collide).
+//! 4. Custody keeps currencies and missing balances distinct; neither enters predictive state.
 //! 5. Name-renaming equivariance & unit-scale invariance ($0.50 == 50c).
 //! 6. Unsaid-is-not-zero (`filled: None` != `filled: Some(0)`, `hold: None` != `hold: Some(0)`)
 //!    and distinct missing-time vs `0.0` relative-offset encoding.
 //! 7. `Latent::to_bytes` / `from_bytes` round-trip + corruption/truncation/NaN rejection.
-//! 8. Owed-frame widening, `pass` no-op, `universe == sum(contribution)`, constant-memory
-//!    `heap_bytes`, atomic `step()` on `EncodingOverflow`.
+//! 8. Invalid evidence rejection, `pass` no-op, `universe == sum(contribution)`, constant-memory
+//!    `heap_bytes`, atomic `step()` on invalid forecast shape.
 //! 9. Batched vs lone `Latent::payouts` parity, counterfactual `Branch` bit-exact equivalence to
 //!    actually stepping the moved report, cut guards, and `fit_payouts` positive + negative
 //!    controls.
@@ -188,7 +188,10 @@ fn disjoint_subjects_commute_and_batched_matches_incremental_to_the_bit() {
 fn five_level_book_and_param_permutations_are_invariant_with_negative_controls() {
     let model = Latent::new(11);
     let l1 = Agreement::of(Scoped::of(b"venue", b"NAME_ONE"));
-    let l2 = Agreement::of(Scoped::of(b"other_venue", b"COMPLETELY_DIFFERENT_LONG_CODE"));
+    let l2 = Agreement::of(Scoped::of(
+        b"other_venue",
+        b"COMPLETELY_DIFFERENT_LONG_CODE",
+    ));
 
     let levels = vec![
         BookLevel {
@@ -383,7 +386,7 @@ fn five_level_book_and_param_permutations_are_invariant_with_negative_controls()
 }
 
 #[test]
-fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_collide_with_zero() {
+fn private_balances_stay_in_view_and_missing_public_time_differs_from_zero() {
     let model = Latent::new(23);
     let ev_usd = Event::BalanceAttested {
         origin: "coinbase".to_owned(),
@@ -404,7 +407,7 @@ fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_coll
         net_liquidation: None,
     };
 
-    // Wire order [USD, USDC] vs [USDC, USD] MUST produce bit-identical state for BOTH assets!
+    // Both wire orders preserve custody facts in the view and neither creates predictive state.
     let mut v1 = View::new();
     let mut s1 = LatentState::new();
     step_both(
@@ -428,27 +431,18 @@ fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_coll
         &[ev_usdc, ev_usd],
     );
 
-    let sub_usd = Subject::Account {
-        origin: "coinbase".to_owned(),
-        account: "retail".to_owned(),
-        asset: usd(),
-    };
-    let sub_usdc = Subject::Account {
-        origin: "coinbase".to_owned(),
-        account: "retail".to_owned(),
-        asset: usdc(),
-    };
-    assert_eq!(
-        s1.subject(&sub_usd).expect("usd").state(),
-        s2.subject(&sub_usd).expect("usd").state()
-    );
-    assert_eq!(
-        s1.subject(&sub_usdc).expect("usdc").state(),
-        s2.subject(&sub_usdc).expect("usdc").state()
-    );
+    for v in [&v1, &v2] {
+        let dollars = v.account("coinbase", "retail", &usd()).expect("usd");
+        let tokens = v.account("coinbase", "retail", &usdc()).expect("usdc");
+        assert!(dollars.attested_available == Some(q(16, 100)));
+        assert!(tokens.attested_available == Some(q(482, 100)));
+        assert!(dollars.attested_hold == Some(Q::zero()));
+    }
+    assert!(s1.is_empty() && s2.is_empty());
+    assert!(s1.cut() == Some(&v1.cut()) && s2.cut() == Some(&v2.cut()));
+    assert!(s1.now().is_none() && s2.now().is_none());
     assert_eq!(s1.universe(), s2.universe());
 
-    // Unsaid is NOT zero: hold=None != hold=Some(0)
     let mut vh_none = View::new();
     let mut sh_none = LatentState::new();
     step_both(
@@ -468,10 +462,13 @@ fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_coll
             net_liquidation: None,
         }],
     );
-    assert_ne!(
-        s1.subject(&sub_usd).expect("hold=0").state(),
-        sh_none.subject(&sub_usd).expect("hold=None").state()
-    );
+    assert!(vh_none
+        .account("coinbase", "retail", &usd())
+        .expect("usd")
+        .attested_hold
+        .is_none());
+    assert!(sh_none.is_empty());
+    assert_eq!(s1.universe(), sh_none.universe());
 
     // Distinct missing-time vs 0.0 relative offset on Report.valid_at
     let p = Party::of(Scoped::of(b"party", b"cfb"));
@@ -527,7 +524,7 @@ fn multi_currency_accounts_are_orthogonal_and_unsaid_and_missing_time_never_coll
 }
 
 #[test]
-fn weights_serialization_roundtrips_and_rejects_corruption_and_step_is_atomic_on_overflow() {
+fn weights_serialization_roundtrips_and_rejects_corruption_and_step_is_atomic_on_invalid_input() {
     let model = Latent::new(31);
     let bytes = model.to_bytes().expect("to_bytes");
     let loaded = Latent::from_bytes(&bytes).expect("from_bytes");
@@ -547,7 +544,7 @@ fn weights_serialization_roundtrips_and_rejects_corruption_and_step_is_atomic_on
         assert!(Latent::from_bytes(&nan_bytes).is_err());
     }
 
-    // Atomic step: ForecastIssued with >9 probabilities returns EncodingOverflow and leaves state
+    // Atomic step: ForecastIssued with invalid total mass rejects the batch and leaves state
     // completely untouched (including `state.cut()` and `state.len()`).
     let mut view = View::new();
     let mut state = LatentState::new();
@@ -556,17 +553,103 @@ fn weights_serialization_roundtrips_and_rejects_corruption_and_step_is_atomic_on
         cut: 0,
         model_training_cut: 0,
         listing: l,
-        probabilities: vec![q(1, 10); 10],
+        probabilities: vec![q(1, 10); 11],
     };
     view.apply(0, stamp(100), &ev);
-    let res = model.step(&mut state, &view, stamp(100), Some("desk"), &[ev]);
-    assert!(matches!(res, Err(LatentError::Encoding { .. })));
+    let prior = Event::Maintenance {
+        origin: "control".into(),
+        active: true,
+    };
+    let res = model.step(&mut state, &view, stamp(100), Some("desk"), &[prior, ev]);
+    assert!(matches!(
+        res,
+        Err(LatentError::Range("invalid forecast distribution"))
+    ));
     assert!(state.is_empty());
     assert!(state.cut().is_none());
 }
 
 #[test]
-fn owed_frame_widens_strictly_subjects_on_that_flow_and_pass_is_noop_with_bounded_memory() {
+fn action_size_moves_only_the_intervention_even_on_a_mixed_receipt() {
+    let model = Latent::new(17);
+    let listing = Agreement::of(Scoped::of(b"market", b"listing"));
+    let public = Event::TradePrint {
+        origin: "exchange".into(),
+        listing: listing.clone(),
+        side: Some(Side::Buy),
+        price: q(1, 5),
+        qty: Q::one(),
+        trade_id: "public".into(),
+    };
+    let action = |size| Event::Fill {
+        origin: "exchange".into(),
+        listing: listing.clone(),
+        account: "private".into(),
+        asset: usd(),
+        order_id: "order".into(),
+        trade_id: "fill".into(),
+        side: Side::Buy,
+        intent: view::OrderIntent::BuyLong,
+        price: q(1, 5),
+        qty: Q::from_u64(size),
+        fee: Q::one(),
+    };
+    let question = Payout {
+        listing: listing.clone(),
+        whole: PosQ::one(),
+        branch: None,
+    };
+    let run = |events: &[Event]| {
+        let mut view = View::new();
+        let mut state = LatentState::new();
+        step_both(
+            &model,
+            &mut view,
+            &mut state,
+            0,
+            stamp(100),
+            "exchange",
+            events,
+        );
+        let read = model.payout(&state, &view, &question).expect("payout");
+        assert_eq!(read.evidence.universe, 1);
+        (state, read.answer)
+    };
+    let (base, law) = run(std::slice::from_ref(&public));
+    let (small, a) = run(&[public.clone(), action(1)]);
+    let (large, b) = run(&[action(10), public.clone()]);
+    let mut opposite = action(1);
+    if let Event::Fill { intent, .. } = &mut opposite {
+        *intent = view::OrderIntent::SellShort;
+    }
+    let (short, c) = run(&[opposite, public]);
+    let key = Subject::Intervention(listing.clone());
+    assert!(law == c);
+    assert_ne!(
+        small.subject(&key).unwrap().state(),
+        short.subject(&key).unwrap().state()
+    );
+    assert!(law == a && a == b);
+    let intervention = Subject::Intervention(listing.clone());
+    assert!(base.subject(&intervention).is_none());
+    assert_ne!(
+        small.subject(&intervention).expect("small").state(),
+        large.subject(&intervention).expect("large").state()
+    );
+    let market = Subject::Agreement(listing);
+    for state in [&small, &large] {
+        assert_eq!(state.world_len(), 1);
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.universe(), base.universe());
+        assert_eq!(
+            state.subject(&market).expect("listing").state(),
+            base.subject(&market).expect("listing").state()
+        );
+    }
+}
+
+#[test]
+fn a_decode_error_is_not_an_observation_and_pass_is_noop_with_bounded_memory() {
     let model = Latent::new(19);
     let on_flow = Agreement::of(Scoped::of(b"kalshi", b"ON_FLOW"));
     let other_flow = Agreement::of(Scoped::of(b"kalshi", b"OTHER_FLOW"));
@@ -637,24 +720,9 @@ fn owed_frame_widens_strictly_subjects_on_that_flow_and_pass_is_noop_with_bounde
     assert_eq!(state.universe(), univ_before.as_slice());
 
     view.advance(41, stamp(600));
-    let stepped = model
-        .step_owed(&mut state, &view, "flow-a")
-        .expect("step owed");
-    assert_eq!(stepped.widened, 1);
-    assert_eq!(
-        state
-            .subject(&Subject::Agreement(on_flow))
-            .expect("on")
-            .owed(),
-        1
-    );
-    assert_eq!(
-        state
-            .subject(&Subject::Agreement(other_flow.clone()))
-            .expect("other")
-            .owed(),
-        0
-    );
+    assert!(model.step_owed(&mut state, &view, "flow-a").is_err());
+    assert!(state.cut() != Some(&view.cut()));
+    assert_eq!(state.universe(), univ_before.as_slice());
     assert_eq!(
         state
             .subject(&Subject::Agreement(other_flow))
@@ -871,7 +939,10 @@ fn private_account_source_served_is_causally_isolated_from_predictive_state() {
 
     // Apply a private AccountSourceServed frame carrying secret account/balance bytes.
     let private_doc = view::RetainedSourceDocument::from_bytes(
-        Source::of(Scoped::of(b"venue-frame", b"kalshi/secret-acct/rest/balance/1234")),
+        Source::of(Scoped::of(
+            b"venue-frame",
+            b"kalshi/secret-acct/rest/balance/1234",
+        )),
         br#"{"balance":999999,"account":"secret"}"#.to_vec(),
     );
     let priv_ev = private_doc.into_account_event("kalshi", "secret-acct");
@@ -902,8 +973,12 @@ fn private_account_source_served_is_causally_isolated_from_predictive_state() {
         whole: PosQ::one(),
         branch: None,
     };
-    let base_out = model.payout(&base_state, &base_view, &question).expect("base payout");
-    let priv_out = model.payout(&priv_state, &priv_view, &question).expect("priv payout");
+    let base_out = model
+        .payout(&base_state, &base_view, &question)
+        .expect("base payout");
+    let priv_out = model
+        .payout(&priv_state, &priv_view, &question)
+        .expect("priv payout");
     assert!(
         base_out.answer == priv_out.answer,
         "private AccountSourceServed MUST leave predictive payout law bit-for-bit identical"

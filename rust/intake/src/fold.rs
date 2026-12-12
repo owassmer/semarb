@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codec::{terms, DecodeError, SessionDecoder, FRAME_KIND_HISTORY_COMPLETE};
-use exact::name::{Agreement, Asset, Scoped};
-use exact::num::Q;
+use exact::name::{Asset, Scoped};
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
@@ -50,6 +49,9 @@ pub struct Fold {
     decoder: SessionDecoder,
     history: crate::history::HistoryCompiler,
     blob_store: Option<BlobStore>,
+    forecast_receipt: Option<([u8; 32], u64)>,
+    receipt_clock: Option<Stamp>,
+    changed_fixes: Vec<view::Key>,
 }
 
 impl Default for Fold {
@@ -149,6 +151,9 @@ impl Fold {
             decoder: SessionDecoder::new(),
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
+            forecast_receipt: None,
+            receipt_clock: None,
+            changed_fixes: Vec::new(),
         }
     }
 
@@ -171,6 +176,16 @@ impl Fold {
 
     pub fn view_mut(&mut self) -> &mut View {
         &mut self.view
+    }
+
+    /// Only the current envelope can be an issuance receipt. A bare historical
+    /// Forecast without its manifest never qualifies for prospective scoring.
+    pub fn forecast_receipt(&self) -> Option<(([u8; 32], u64), Stamp)> {
+        self.forecast_receipt.zip(self.receipt_clock)
+    }
+
+    pub fn changed_fixes(&self) -> &[view::Key] {
+        &self.changed_fixes
     }
 
     pub fn count(&self) -> &Count {
@@ -229,11 +244,14 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
+        self.forecast_receipt = None;
         let cut = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
             monotonic_ns: env.stamp.monotonic_ns,
         };
+        self.receipt_clock = Some(stamp);
+        self.changed_fixes.clear();
         self.count.records += 1;
         let mut events = Vec::new();
         let mut decode_error = None;
@@ -310,6 +328,7 @@ impl Fold {
                                                     | Event::AgreementTerms { .. }
                                                     | Event::AccountTerms { .. }
                                                     | Event::AccountLifecycle { .. }
+                                                    | Event::AccountSourceServed { .. }
                                                     | Event::VenueTermDeclared(_)
                                                     | Event::BookSnapshot { .. }
                                                     | Event::BookUpdates { .. }
@@ -326,7 +345,6 @@ impl Fold {
                                                     | Event::HistoryWindow { .. }
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }
-                                                    | Event::AccountSourceServed { .. }
                                                     | Event::PositionEvidence { .. }
                                                     | Event::SourceUnavailable { .. }
                                                     | Event::Maintenance { .. }
@@ -419,8 +437,7 @@ impl Fold {
                                     }
                                 }
                                 if compile_accounting {
-                                    let compiled =
-                                        codec::accounting::compile_pending(&self.view);
+                                    let compiled = codec::accounting::compile_pending(&self.view);
                                     stats.events +=
                                         u64::try_from(compiled.len()).expect("len fits u64");
                                     for event in &compiled {
@@ -613,41 +630,14 @@ impl Fold {
                 }
                 events.push(ev);
             }
-            Record::Forecast {
-                cut: issued_cut,
-                model_training_cut,
-                listing_registry,
-                listing_code,
-                probabilities,
-                ..
-            } => {
+            Record::Forecast { manifest_blob, .. } => {
                 self.count.forecasts += 1;
-                let mut parsed: Result<Vec<Q>, DecodeError> =
-                    Ok(Vec::with_capacity(probabilities.len()));
-                for raw_p in probabilities {
-                    match codec::num::parse_q_str("desk", "forecast", "probability", raw_p) {
-                        Ok(q) => {
-                            if let Ok(vec) = &mut parsed {
-                                vec.push(q);
-                            }
-                        }
-                        Err(err) => {
-                            parsed = Err(err);
-                            break;
-                        }
+                match crate::forecast::event(env, &self.view, self.blob_store.as_ref()) {
+                    Ok(None) => {
+                        self.forecast_receipt = *manifest_blob;
+                        self.view.advance(cut, stamp);
                     }
-                }
-                match parsed {
-                    Ok(probs) => {
-                        let ev = Event::ForecastIssued {
-                            cut: issued_cut.0,
-                            model_training_cut: model_training_cut.0,
-                            listing: Agreement::of(Scoped::of(
-                                listing_registry.as_bytes(),
-                                listing_code.as_bytes(),
-                            )),
-                            probabilities: probs,
-                        };
+                    Ok(Some(ev)) => {
                         if keep(&ev) {
                             self.view.apply(cut, stamp, &ev);
                         } else {
@@ -657,7 +647,7 @@ impl Fold {
                     }
                     Err(err) => {
                         self.view.advance(cut, stamp);
-                        decode_error = Some(err);
+                        decode_error = Some(DecodeError::new("desk", "forecast", err));
                     }
                 }
             }
@@ -683,6 +673,13 @@ impl Fold {
             }
         }
 
+        for ev in &events {
+            if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } =
+                ev
+            {
+                self.changed_fixes.push(view::scoped_key(listing.id()));
+            }
+        }
         FoldOutcome {
             cut,
             stamp,
@@ -739,6 +736,7 @@ mod tests {
             Event::AgreementTerms { .. }
             | Event::AccountTerms { .. }
             | Event::AccountLifecycle { .. }
+            | Event::AccountSourceServed { .. }
             | Event::VenueTermDeclared(_)
             | Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }
@@ -755,7 +753,6 @@ mod tests {
             | Event::HistoryWindow { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }
-            | Event::AccountSourceServed { .. }
             | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
             | Event::WordStated { .. }

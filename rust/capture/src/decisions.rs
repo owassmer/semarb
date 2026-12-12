@@ -1,4 +1,4 @@
-//! Permanent read-only economic decision records, isolated from order admission.
+//! Permanent read-only economic decision and forecast records, isolated from order admission.
 //!
 //! This endpoint records derived output and its retained evidence. It never treats the output as
 //! market truth, validates no capital claim, and has no credentials or order-dispatch capability.
@@ -191,6 +191,49 @@ fn verify_archived_cut(
 }
 
 fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
+    // Dispatch by kind, then parse the original bytes with the schema's duplicate-field
+    // checks. Neither a forecast nor a decision is an order submission.
+    #[derive(Deserialize)]
+    struct Header {
+        kind: String,
+    }
+    if serde_json::from_slice::<Header>(bytes)
+        .map_err(|e| format!("invalid_json: {e}"))?
+        .kind
+        == "forecast"
+    {
+        let request: intake::forecast::Submission =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid_forecast: {e}"))?;
+        if request.schema != 1 {
+            return Err("invalid_forecast_schema".into());
+        }
+        let reference = (request.sha256, request.bytes);
+        let store = writer.blob_store();
+        let forecast = intake::forecast::Manifest::load(&store, reference)?;
+        forecast.validate(writer.next_seq(), tape::clock::now().wall_ns)?;
+        store
+            .sync_verified(&forecast.model_sha256, forecast.model_bytes)
+            .map_err(|e| format!("forecast_model: {e}"))?;
+        if let Some(fit) = &forecast.market {
+            store
+                .sync_verified(&fit.prior.sha256, fit.prior.bytes)
+                .map_err(|e| format!("forecast_panel: {e}"))?;
+        }
+        if let Some(reader) = &forecast.reading {
+            store
+                .sync_verified(&reader.decision_id, reader.decision_bytes)
+                .map_err(|e| format!("forecast_reading: {e}"))?;
+        }
+        // All immutable artifacts are durable before the recorder timestamps the WAL.
+        store
+            .sync_verified(&request.sha256, request.bytes)
+            .map_err(|e| format!("forecast_manifest: {e}"))?;
+        let env = writer
+            .append_durable_with_prefix(forecast.record(reference), Seq(0))
+            .map_err(|e| format!("forecast_wal: {e}"))?;
+        forecast.validate(env.seq, env.stamp.wall_ns)?;
+        return Ok(env.seq);
+    }
     let (record, evidence) = decode_request(bytes, writer.next_seq())?;
     if let Record::EconomicDecision {
         cut,
