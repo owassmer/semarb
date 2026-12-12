@@ -41,6 +41,8 @@ use view::{scoped_key, Listing, OrderFeeFoldSpec, ResolvedVenueTerms, View};
 mod identity;
 #[path = "economic_positions.rs"]
 mod positions;
+#[path = "economic_reserve.rs"]
+pub mod reserve;
 #[path = "economic_shadow.rs"]
 pub mod shadow;
 
@@ -473,7 +475,7 @@ pub struct EconomicInput {
     pub reservation_coverage_complete: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SelectedOrder {
     pub id: String,
     pub origin: String,

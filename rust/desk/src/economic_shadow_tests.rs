@@ -142,6 +142,97 @@ fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
     (fold, input, funded)
 }
 
+#[test]
+fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
+    use crate::economic::reserve::{Basket, Limit, Refusal, Reservations};
+    let (fold, input, _) = recorded_market();
+    let native = input
+        .orders
+        .iter()
+        .find(|o| matches!(o.side, Side::Buy))
+        .unwrap();
+    let order = evaluate_order(native, &Q::one()).unwrap().unwrap();
+    assert_eq!(qs(&order.limit_price), "11/50");
+    assert_eq!(order.route_uses.len(), 2);
+    let offers = [order.clone()];
+    let basket = |id_prefix| Basket {
+        orders: &offers,
+        id_prefix,
+        deadline_monotonic_ns: 1000,
+    };
+    let book = Reservations::compile(fold.view(), &[basket("left"), basket("right")]).unwrap();
+    // The attested dollar figure is not inception proof or a loss word.
+    assert!(matches!(
+        crate::decide::build_economic_order_submissions(&book, 0),
+        Err(Refusal::MissingAuthority)
+    ));
+    assert!(matches!(
+        book.reserve_shadow(0, 1000),
+        Err(Refusal::Deadline)
+    ));
+    let receipt = book
+        .reserve_shadow(0, 10)
+        .expect("complete conditional basket");
+    assert_eq!(receipt.order_sha256.len(), 1);
+    assert!(receipt
+        .debits
+        .iter()
+        .any(|(key, q)| *key == Limit::Cash(native.pool_id) && *q == order.worst_debit));
+    assert_eq!(receipt.debits.len(), 5);
+    assert!(matches!(
+        book.reserve_shadow(0, 11),
+        Err(Refusal::AlreadyReserved)
+    ));
+    assert!(matches!(
+        book.reserve_shadow(1, 12),
+        Err(Refusal::Short(Limit::Route(_)))
+    ));
+    assert!(Reservations::compile(fold.view(), &[basket("left"), basket("left")]).is_err());
+    let mut changed = offers.clone();
+    changed[0].worst_debit = Q::zero();
+    assert!(Reservations::compile(
+        fold.view(),
+        &[Basket {
+            orders: &changed,
+            ..basket("bad-debit")
+        }]
+    )
+    .is_err());
+    changed = offers.clone();
+    changed[0].route_uses.pop();
+    assert!(Reservations::compile(
+        fold.view(),
+        &[Basket {
+            orders: &changed,
+            ..basket("hidden-use")
+        }]
+    )
+    .is_err());
+    changed = offers.clone();
+    changed[0].provenance.epoch += 1;
+    assert!(Reservations::compile(
+        fold.view(),
+        &[Basket {
+            orders: &changed,
+            ..basket("stale")
+        }]
+    )
+    .is_err());
+    // Both users see the same one-tenth contract offered at .20. Only one
+    // can consume that route, even if the deeper .22 level remains large.
+    let concurrent = Reservations::compile(fold.view(), &[basket("a"), basket("b")]).unwrap();
+    let go = std::sync::Barrier::new(2);
+    let race = |i| {
+        go.wait();
+        concurrent.reserve_shadow(i, 20).is_ok()
+    };
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| race(0));
+        let two = race(1);
+        assert_ne!(one.join().unwrap(), two);
+    });
+}
+
 fn diagnostic_survivor(id: u8, probabilities: &[Q]) -> Survivor {
     Survivor {
         id: [id; 32],
