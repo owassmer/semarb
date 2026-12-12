@@ -681,6 +681,30 @@ struct OrderInbox {
     connecting: Vec<(Instant, String, PendingSubmission)>,
 }
 
+/// One incremental listener implementation for both independent lanes.
+/// Incomplete forecast payloads cannot block another client, including
+/// the decision writer on which actual order dispatch depends.
+pub(crate) fn serve_records(
+    listener: Submissions,
+    stop: &StopSignal,
+    mut process: impl FnMut(PendingSubmission),
+) -> io::Result<()> {
+    let (poll, wake) = WakeablePoll::new()?;
+    let _stop = stop.register_wake(wake);
+    let mut inbox = OrderInbox {
+        limit: usize::try_from(crate::raise_nofile_limit() / 3).map_err(io::Error::other)?,
+        ..OrderInbox::default()
+    };
+    while !stop.is_stopped() {
+        if let Some(request) = inbox.complete.pop_front() {
+            process(request);
+        } else {
+            inbox.wait(&listener, &poll)?;
+        }
+    }
+    Ok(())
+}
+
 impl OrderInbox {
     fn payload_bytes(&self) -> usize {
         self.complete

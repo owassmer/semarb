@@ -830,6 +830,7 @@ impl Drop for Inner {
 /// Thread-safe append-only dual-store writer for a tape directory.
 #[derive(Clone)]
 pub struct TapeWriter {
+    live: Option<Arc<crate::live::Hub>>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -988,7 +989,24 @@ impl TapeWriter {
             guard.compactor_tx = Some(tx);
             guard.compactor_handle = Some(jh);
         }
-        Ok(Self { inner })
+        Ok(Self { inner,live:None })
+    }
+
+    /// A single sequencer owns both the asynchronous archive and the live IPC stream.
+    pub fn open_live(dir:&Path,config:TapeConfig)->io::Result<Self>{
+        let mut writer=Self::open(dir,config)?;
+        let hub=crate::live::Hub::start(dir,writer.clone())?;
+        writer.live=Some(Arc::new(hub));
+        Ok(writer)
+    }
+    pub fn ingest(&self,stamp:crate::clock::Stamp,record:Record,class:StorageClass)->io::Result<()>{
+        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class)
+    }
+    pub fn live_failed(&self)->bool{self.live.as_ref().is_some_and(|live|live.failed())}
+    fn ordered(&self)->io::Result<Option<std::sync::MutexGuard<'_,crate::live::Front>>>{
+        let front=self.live.as_ref().map(|live|live.lock());
+        if let Some(f)=&front {f.drain()?;}
+        Ok(front)
     }
 
     /// Content-addressed blob store for immutable governing documents attached to this writer.
@@ -1004,6 +1022,7 @@ impl TapeWriter {
     /// atomically repairing any torn tail on disk, and rotating to clean fresh segments so a
     /// sequence number can never be duplicated on disk.
     pub fn recover(&self) -> io::Result<Seq> {
+        if self.live.is_some(){return Err(io::Error::other("live recovery requires a new sequencer epoch"));}
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
         Self::recover_locked(&mut guard)
     }
@@ -1089,6 +1108,13 @@ impl TapeWriter {
     ) -> io::Result<usize> {
         if batch.is_empty() {
             return Ok(0);
+        }
+        if let Some(live)=&self.live {
+            if batch.iter().any(|(_,r,_)|!matches!(r,Record::Frame{..})){return Err(io::Error::other("live control must use ordered append"));}
+            let n=batch.len();
+            for (stamp,row,class) in batch { live.ingest(stamp,row,class)?; }
+            live.visible()?;
+            return Ok(n);
         }
         for (_, record, class) in &batch {
             if *class == StorageClass::Rolling && !matches!(record, Record::Frame { .. }) {
@@ -1297,6 +1323,7 @@ impl TapeWriter {
                 "decision pin missing or repeated",
             ));
         }
+        let mut front=self.ordered()?;
         let guard = self.inner.lock().expect("tape mutex poisoned");
         guard.ensure_writable()?;
         if guard.epoch.latest != Some(expected)
@@ -1308,7 +1335,9 @@ impl TapeWriter {
         {
             return Ok(None);
         }
-        Self::append_locked(guard, record, StorageClass::Permanent, true, deps, None).map(Some)
+        let env=Self::append_locked(guard, record, StorageClass::Permanent, true, deps, None)?;
+        if let Some(f)=&mut front {f.committed(&env)?;}
+        Ok(Some(env))
     }
 
     fn append_inner(
@@ -1319,8 +1348,11 @@ impl TapeWriter {
         evidence_seqs: &[Seq],
         prefix_start: Option<Seq>,
     ) -> io::Result<Envelope> {
+        let mut front=self.ordered()?;
         let guard = self.inner.lock().expect("tape mutex poisoned");
-        Self::append_locked(guard, record, class, durable, evidence_seqs, prefix_start)
+        let env=Self::append_locked(guard, record, class, durable, evidence_seqs, prefix_start)?;
+        if let Some(f)=&mut front {f.committed(&env)?;}
+        Ok(env)
     }
 
     fn append_locked(
@@ -1741,6 +1773,7 @@ impl TapeWriter {
 
     /// Flush buffered zstd blocks on both open stores so external readers see the latest append.
     pub fn flush(&self) -> io::Result<()> {
+        let _front=self.ordered()?;
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
         if let Some(writer) = guard.ledger_writer.as_mut() {
             writer.flush()?;
@@ -1755,6 +1788,7 @@ impl TapeWriter {
     /// A reader still has to verify continuity through this cut. Visibility does
     /// not imply durability or coverage of records removed by retention.
     pub fn published_cut(&self) -> io::Result<Seq> {
+        if let Some(live)=&self.live{return live.visible();}
         let guard = self.inner.lock().expect("tape mutex poisoned");
         guard.ensure_writable()?;
         Ok(guard.next_seq)
@@ -1793,6 +1827,7 @@ impl TapeWriter {
     /// Append a permanent durable `Stopped` record, seal both active zstd segments cleanly, wait
     /// for any single in-flight background compaction to finish safely, and release the tape lock.
     pub fn close(&self, reason: impl Into<String>) -> io::Result<Seq> {
+        let mut front=self.ordered()?;
         let (tx, jh) = {
             let mut guard = self.inner.lock().expect("tape mutex poisoned");
             if guard.closed {
@@ -1851,6 +1886,7 @@ impl TapeWriter {
         }
         guard.closed = true;
         guard.subscribers.clear();
+        if let Some(f)=&mut front { f.committed(&env)?; f.finish(); }
         guard.lock = None;
         Ok(env.seq)
     }
@@ -2977,6 +3013,30 @@ mod tests {
             payload: format!("{{\"tag\":\"{tag}\",\"pad\":\"{}\"}}", "x".repeat(bytes))
                 .into_bytes(),
         }
+    }
+
+    #[test]
+    fn live_delivery_while_archive_mutex_is_held() -> io::Result<()> {
+        let dir=fresh_dir("no-hol");
+        let writer=TapeWriter::open_live(&dir,TapeConfig::unbounded())?;
+        let mut live=crate::live::Client::connect(&dir)?;
+        let held=writer.inner.lock().expect("archive");
+        let stamp=now();
+        let frame=rolling_frame("blocked",32);
+        writer.ingest(stamp,frame.clone(),StorageClass::Rolling)?;
+        let start=std::time::Instant::now();
+        let env=loop {
+            if let Some(env)=live.try_recv()? {break env;}
+            assert!(start.elapsed()<std::time::Duration::from_secs(2));
+            std::thread::yield_now();
+        };
+        assert_eq!(env,Envelope{seq:Seq(0),stamp,record:frame});
+        assert_eq!(held.next_seq,Seq(0));
+        drop(held);
+        assert_eq!(writer.published_cut()?,Seq(1));
+        writer.close("done")?;
+        assert_eq!(TapeReader::open(&dir)?.read_next()?,Some(env));
+        fs::remove_dir_all(dir)
     }
 
     #[test]

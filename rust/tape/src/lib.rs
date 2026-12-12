@@ -13,6 +13,7 @@
 
 pub mod blob;
 pub mod clock;
+pub mod live;
 pub mod columnar;
 pub mod record;
 pub mod retention;

@@ -20,6 +20,7 @@ use tape::record::{
 use view::{ReserveKey, View};
 
 mod journal;
+pub mod live;
 pub(crate) use journal::Feedback;
 pub mod worker;
 pub use journal::{

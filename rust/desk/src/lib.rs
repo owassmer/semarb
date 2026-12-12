@@ -212,6 +212,24 @@ impl Desk {
             return Ok(None);
         };
         observe(&env)?;
+        self.apply_envelope(&env).map(Some)
+    }
+
+    /// Apply exactly the sequencer's next receipt. Never go back to a disk
+    /// follower at a different cursor after switching to the live lane.
+    pub fn step_live(&mut self, env:&tape::record::Envelope)->Result<intake::FoldOutcome,DeskError>{
+        self.step_live_observed(env, |_| Ok(()))
+    }
+
+    pub fn step_live_observed(&mut self, env:&tape::record::Envelope, observe:impl FnOnce(&tape::record::Envelope)->Result<(),DeskError>)->Result<intake::FoldOutcome,DeskError>{
+        if env.seq.0 != self.fold.view().cut_u64() || env.seq.0!=self.counts.records {
+            return Err(DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData,"discontinuous live receipt")));
+        }
+        observe(env)?;
+        self.apply_envelope(env)
+    }
+
+    fn apply_envelope(&mut self,env:&tape::record::Envelope)->Result<intake::FoldOutcome,DeskError>{
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
             monotonic_ns: env.stamp.monotonic_ns,
@@ -287,7 +305,7 @@ impl Desk {
             | Record::Word { .. } => None,
         };
 
-        let out = self.fold.take(&env);
+        let out = self.fold.take(env);
         self.counts.records += 1;
         self.counts.events += u64::try_from(out.events.len()).expect("len fits u64");
 
@@ -349,7 +367,7 @@ impl Desk {
         } else if let Some((_, state)) = &mut self.latent {
             state.pass(self.fold.view());
         }
-        Ok(Some(out))
+        Ok(out)
     }
 
     /// Consume every record currently available on the tape, returning the count processed.

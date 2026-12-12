@@ -1,0 +1,351 @@
+//! Single ordered ingress. Subscribers and the archive share the same immutable
+//! envelopes. Only the archive can acknowledge a durability or visibility fence.
+use crate::{
+    clock::Stamp,
+    record::{decode_body, encode_envelope, Envelope, Record, Seq, MAX_ENVELOPE_BYTES},
+    retention::StorageClass,
+    store::TapeWriter,
+};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex, MutexGuard, Weak,
+    },
+    thread,
+    time::Duration,
+};
+
+const MAGIC: &[u8; 8] = b"SEMLIVE1";
+fn broken() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "live prefix revoked; reconnect and rebuild",
+    )
+}
+
+/// A local read-only consumer. The bootstrap cut is exclusive. All later
+/// deliveries must be contiguous, even those irrelevant to a given policy.
+pub struct Client {
+    stream: UnixStream,
+    next: u64,
+    bytes: Vec<u8>,
+    used: usize,
+    failed: bool,
+}
+impl Client {
+    pub fn connect(tape: &Path) -> io::Result<Self> {
+        let mut stream = UnixStream::connect(tape.join("live"))?;
+        let mut header = [0; 16];
+        stream.read_exact(&mut header)?;
+        if &header[..8] != MAGIC {
+            return Err(broken());
+        }
+        let next = u64::from_le_bytes(header[8..].try_into().expect("cut"));
+        Ok(Self {
+            stream,
+            next,
+            bytes: vec![0; 4],
+            used: 0,
+            failed: false,
+        })
+    }
+    pub fn cut(&self) -> u64 {
+        self.next
+    }
+    pub fn recv(&mut self) -> io::Result<Envelope> {
+        self.read(false)?.ok_or_else(broken)
+    }
+    pub fn try_recv(&mut self) -> io::Result<Option<Envelope>> {
+        self.read(true)
+    }
+    fn read(&mut self, nonblocking: bool) -> io::Result<Option<Envelope>> {
+        if self.failed {
+            return Err(broken());
+        }
+        self.failed = true;
+        self.stream.set_nonblocking(nonblocking)?;
+        loop {
+            match self.stream.read(&mut self.bytes[self.used..]) {
+                Ok(0) => return Err(broken()),
+                Ok(n) => self.used += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if nonblocking && e.kind() == io::ErrorKind::WouldBlock => {
+                    self.failed = false;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+            if self.used != self.bytes.len() {
+                continue;
+            }
+            if self.used == 4 {
+                let len = usize::try_from(u32::from_le_bytes(
+                    self.bytes[..4].try_into().expect("record length"),
+                ))
+                .map_err(|_| broken())?;
+                if len == 0 || len > MAX_ENVELOPE_BYTES {
+                    return Err(broken());
+                }
+                self.bytes.resize(4 + len, 0);
+                continue;
+            }
+            let env = decode_body(&self.bytes[4..])?;
+            if env.seq.0 != self.next {
+                return Err(broken());
+            }
+            self.next = self.next.checked_add(1).ok_or_else(broken)?;
+            self.bytes.truncate(4);
+            self.used = 0;
+            self.failed = false;
+            return Ok(Some(env));
+        }
+    }
+}
+
+type Receipt = Arc<Envelope>;
+enum Job {
+    Data(Receipt, StorageClass),
+    Fence(SyncSender<Seq>),
+}
+struct Subscriber {
+    tx: SyncSender<Receipt>,
+    cancel: UnixStream,
+}
+pub(crate) struct Front {
+    next: Seq,
+    archive: SyncSender<Job>,
+    subscribers: Vec<Subscriber>,
+    failed: Arc<AtomicBool>,
+    closed: bool,
+}
+impl Front {
+    fn check(&self) -> io::Result<()> {
+        if self.closed || self.failed.load(Ordering::Acquire) {
+            Err(broken())
+        } else {
+            Ok(())
+        }
+    }
+    fn fanout(&mut self, env: Receipt) {
+        self.subscribers.retain(|s| {
+            if s.tx.try_send(Arc::clone(&env)).is_ok() {
+                true
+            } else {
+                // Never wait on an individual desk and never let it resume past a hole.
+                let _ = s.cancel.shutdown(std::net::Shutdown::Both);
+                false
+            }
+        });
+        self.next = env.seq.next();
+    }
+    fn barrier(&self) -> io::Result<Receiver<Seq>> {
+        self.check()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.archive.send(Job::Fence(tx)).map_err(|_| broken())?;
+        Ok(rx)
+    }
+    pub(crate) fn drain(&self) -> io::Result<()> {
+        if self.barrier()?.recv().map_err(|_| broken())? != self.next {
+            return Err(broken());
+        }
+        Ok(())
+    }
+    pub(crate) fn committed(&mut self, env: &Envelope) -> io::Result<()> {
+        if env.seq != self.next {
+            self.revoke();
+            return Err(broken());
+        }
+        self.fanout(Arc::new(env.clone()));
+        Ok(())
+    }
+    pub(crate) fn revoke(&mut self) {
+        self.failed.store(true, Ordering::Release);
+        for s in self.subscribers.drain(..) {
+            let _ = s.cancel.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    pub(crate) fn finish(&mut self) {
+        self.closed = true;
+        self.subscribers.clear();
+    }
+}
+
+pub(crate) struct Hub {
+    front: Arc<Mutex<Front>>,
+    path: PathBuf,
+}
+impl Hub {
+    pub(crate) fn failed(&self) -> bool {
+        self.lock().failed.load(Ordering::Acquire)
+    }
+    pub(crate) fn start(dir: &Path, disk: TapeWriter) -> io::Result<Self> {
+        let path = dir.join("live");
+        let staging = dir.join(".lv");
+        if staging.exists() {
+            fs::remove_file(&staging)?;
+        }
+        let listener = UnixListener::bind(&staging)?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let (archive, rx) = mpsc::sync_channel(262144);
+        let failed = Arc::new(AtomicBool::new(false));
+        let front = Arc::new(Mutex::new(Front {
+            next: disk.next_seq(),
+            archive,
+            subscribers: vec![],
+            failed: Arc::clone(&failed),
+            closed: false,
+        }));
+        let state = Arc::downgrade(&front);
+        thread::Builder::new()
+            .name("live-archive".into())
+            .spawn(move || {
+                if let Err(e) = archive_loop(&disk, rx) {
+                    failed.store(true, Ordering::Release);
+                    eprintln!("live archive failed: {e}");
+                    if let Some(s) = state.upgrade() {
+                        s.lock().expect("sequencer").revoke();
+                    }
+                }
+            })?;
+        let state = Arc::downgrade(&front);
+        thread::Builder::new()
+            .name("live-attach".into())
+            .spawn(move || accept(listener, state))?;
+        fs::rename(staging, &path)?;
+        Ok(Self { front, path })
+    }
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Front> {
+        self.front.lock().expect("sequencer")
+    }
+    pub(crate) fn ingest(
+        &self,
+        stamp: Stamp,
+        record: Record,
+        class: StorageClass,
+    ) -> io::Result<()> {
+        if !matches!(record, Record::Frame { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only feed frames may enter live ingress",
+            ));
+        }
+        let mut f = self.lock();
+        f.check()?;
+        let env = Arc::new(Envelope {
+            seq: f.next,
+            stamp,
+            record,
+        });
+        if f.archive
+            .try_send(Job::Data(Arc::clone(&env), class))
+            .is_err()
+        {
+            f.revoke();
+            return Err(broken());
+        }
+        f.fanout(env);
+        Ok(())
+    }
+    pub(crate) fn visible(&self) -> io::Result<Seq> {
+        let reply = self.lock().barrier()?;
+        reply.recv().map_err(|_| broken())
+    }
+}
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>) -> io::Result<()> {
+    while let Ok(first) = rx.recv() {
+        let mut expected = disk.next_seq();
+        let mut batch = Vec::new();
+        let mut fence = None;
+        for job in std::iter::once(first).chain(rx.try_iter()).take(2048) {
+            match job {
+                Job::Data(env, class) => {
+                    if env.seq != expected {
+                        return Err(broken());
+                    }
+                    expected = expected.next();
+                    let row = Arc::unwrap_or_clone(env);
+                    batch.push((row.stamp, row.record, class));
+                }
+                Job::Fence(tx) => {
+                    fence = Some(tx);
+                    break;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            disk.append_batch_stamped(batch)?;
+        }
+        if let Some(tx) = fence {
+            let cut = disk.published_cut()?;
+            if cut != expected {
+                return Err(broken());
+            }
+            let _ = tx.send(cut);
+        }
+    }
+    Ok(())
+}
+
+fn accept(listener: UnixListener, state: Weak<Mutex<Front>>) {
+    while let Some(front) = state.upgrade() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let Ok(cancel) = stream.try_clone() else {
+                    continue;
+                };
+                let (tx, rx) = mpsc::sync_channel(131072);
+                let (cut, reply) = {
+                    let mut f = front.lock().expect("sequencer");
+                    let Ok(reply) = f.barrier() else { return };
+                    f.subscribers.push(Subscriber { tx, cancel });
+                    (f.next, reply)
+                };
+                if let Err(e) =
+                    thread::Builder::new()
+                        .name("live-publish".into())
+                        .spawn(move || {
+                            let publish = move || -> io::Result<()> {
+                                stream.set_nonblocking(false)?;
+                                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                                if reply.recv().map_err(|_| broken())? != cut {
+                                    return Err(broken());
+                                }
+                                stream.write_all(MAGIC)?;
+                                stream.write_all(&cut.0.to_le_bytes())?;
+                                for env in rx {
+                                    stream.write_all(&encode_envelope(&env)?)?;
+                                }
+                                Ok(())
+                            };
+                            if let Err(e) = publish() {
+                                eprintln!("live subscriber disconnected: {e}");
+                            }
+                        })
+                {
+                    eprintln!("cannot start live publisher: {e}");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                drop(front);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}

@@ -8,6 +8,7 @@
 //! desk reconcile TAPE
 //! desk rulebooks TAPE
 //! desk streams TAPE
+//! desk decide TAPE --live [--persist-economic [--dispatch]]
 //! desk decide TAPE [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH]
 //! desk decide TAPE --shadow-issue SEQ [--shadow-output PATH]
 //! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
@@ -35,7 +36,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--live] [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -139,6 +140,7 @@ fn run() -> Result<(), String> {
     let mut shadow_output: Option<String> = None;
     let mut persist_economic = false;
     let mut dispatch = false;
+    let mut live = false;
     let mut policy_output = None;
     let mut keeper_only = false;
     let mut from_last_began = false;
@@ -149,6 +151,7 @@ fn run() -> Result<(), String> {
         match flag.as_str() {
             "--persist-economic" => persist_economic = true,
             "--dispatch" => dispatch = true,
+            "--live" => live = true,
             "--policy-output" => {
                 policy_output = Some(args.next().ok_or("missing policy output path")?)
             }
@@ -267,6 +270,31 @@ fn run() -> Result<(), String> {
         );
     }
 
+    if live {
+        if cmd != "decide"
+            || max_records.is_some()
+            || max_rolling.is_some()
+            || max_scopes.is_some()
+            || shadow_issue.is_some()
+            || min_wall_ns.is_some()
+            || keeper_only
+            || from_last_began
+            || economic_output.is_some()
+            || policy_output.is_some()
+            || shadow_output.is_some()
+            || out_dir.is_some()
+            || segments_arg.is_some()
+        {
+            return Err("--live requires a full current decision stream".into());
+        }
+        return desk::execution::live::serve(
+            tape_dir,
+            archive.as_deref().map(Path::new),
+            blob_dir.as_deref(),
+            persist_economic,
+            dispatch,
+        );
+    }
     if cmd == "verify-admission" {
         if max_records.is_some()
             || max_rolling.is_some()
@@ -721,6 +749,34 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
+            // Commit and submit a funded program before any whole-universe
+            // diagnostic re-solve, file output or potentially blocked stdout.
+            if dispatch {
+                let (choice, rows) = selection.ok_or("dispatch without current policy")?;
+                let result = desk::execution::live::commit(
+                    &mut journal,
+                    tape_dir,
+                    choice.as_ref(),
+                    true,
+                    true,
+                )?;
+                if let Some(path) = &policy_output {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_writer(&file, &rows).map_err(|e| e.to_string())?;
+                }
+                if let Some(d) = choice {
+                    if let Some(path) = &economic_output {
+                        d.write_json(&mut std::fs::File::create(path).map_err(|e| e.to_string())?)?;
+                    }
+                    print_economic(&d)?;
+                }
+                println!("DISPATCH {result}");
+                return Ok(());
+            }
             let selected = match &assessment {
                 Some(a) => a.desk(),
                 None => journal.desk(),
@@ -791,12 +847,6 @@ fn run() -> Result<(), String> {
                         decision,
                     )?;
                     println!("economic_record_seq={}", seq.0);
-                    if dispatch {
-                        if !decision.admitted {
-                            return Err("no admitted action; nothing submitted".into());
-                        }
-                        println!("DISPATCH {}", journal.dispatch(seq.0)?);
-                    }
                 }
             }
             let unpriced: usize = summary.unpriced_by_reason.values().sum();

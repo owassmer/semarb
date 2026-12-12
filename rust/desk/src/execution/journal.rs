@@ -534,6 +534,10 @@ impl DecisionAudit {
 /// The caller may append more receipts and ask again. A corrupt prefix cannot
 /// continue, and a fresh instance fully checks every previous economic receipt.
 pub struct ExecutionJournal {
+    feed: Option<tape::live::Client>,
+    production: Option<Box<crate::persistence::PolicyContext>>,
+    latest_issue: Option<u64>,
+    archive: Option<std::path::PathBuf>,
     tape_dir: std::path::PathBuf,
     desk: Desk,
     audit: DecisionAudit,
@@ -544,6 +548,10 @@ pub struct ExecutionJournal {
 impl ExecutionJournal {
     pub fn open(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<Self, String> {
         Ok(Self {
+            feed: None,
+            production: None,
+            latest_issue: None,
+            archive: archive.map(Path::to_owned),
             tape_dir: tape.to_owned(),
             desk: crate::persistence::open_desk(tape, archive, blobs)?,
             audit: DecisionAudit::new(tape, archive, blobs),
@@ -583,9 +591,18 @@ impl ExecutionJournal {
         if self.failed {
             return Err("invalid execution cursor".into());
         }
-        self.audit
-            .cursor
-            .select(self.audit.next, &self.index.feedback)
+        if let Some(context) = &mut self.production {
+            context.select(
+                &self.desk,
+                &self.tape_dir,
+                self.archive.as_deref(),
+                &self.index.feedback,
+            )
+        } else {
+            self.audit
+                .cursor
+                .select(self.audit.next, &self.index.feedback)
+        }
     }
 
     /// Only a published, exclusive watermark, never a decision or a waiver.
@@ -632,111 +649,203 @@ impl ExecutionJournal {
         Ok(json!({"decision":key,"execution":a.manifest,"certificate":a.certificate}))
     }
 
+    /// Register before reading the exclusive prefix. Once attached we never
+    /// touch the cold reader again on this cursor, even on disconnect.
+    pub fn live(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<Self, String> {
+        let feed = tape::live::Client::connect(tape).map_err(|e| e.to_string())?;
+        let mut journal = Self::open(tape, archive, blobs)?;
+        journal.production = Some(Box::default());
+        while journal.audit.next < feed.cut() {
+            journal
+                .step()?
+                .ok_or("published prefix ended before live barrier")?;
+        }
+        journal.feed = Some(feed);
+        journal.latest_issue = None;
+        Ok(journal)
+    }
+    pub fn next_issue(&mut self) -> Result<u64, String> {
+        if self.failed || self.feed.is_none() {
+            return Err("not a current live cursor".into());
+        }
+        loop {
+            if let Some(seq) = self.latest_issue.take() {
+                return Ok(seq);
+            }
+            self.receive(true)?.ok_or("live feed ended")?;
+        }
+    }
     pub fn step(&mut self) -> Result<Option<u64>, String> {
+        self.receive(false)
+    }
+    pub(super) fn receive(&mut self, wait: bool) -> Result<Option<u64>, String> {
         if self.failed {
             return Err("execution cursor invalidated".into());
         }
         self.failed = true;
-        let result = self.step_checked();
+        let result = self.step_checked(wait);
         self.failed = result.is_err();
         result
     }
 
-    fn step_checked(&mut self) -> Result<Option<u64>, String> {
-        let out = self
-            .desk
-            .step_observed(|e| {
-                self.audit.observe(e,&self.index.feedback).map_err(|why| {
+    fn step_checked(&mut self, wait: bool) -> Result<Option<u64>, String> {
+        let mut ended = false;
+        let observe = |e: &tape::record::Envelope| -> Result<(), DeskError> {
+            if let Some(context) = &mut self.production {
+                ended = context.before(e)?;
+            }
+            self.audit.observe(e, &self.index.feedback).map_err(|why| {
+                DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+            })?;
+            if let Record::Began { run_id, .. } = &e.record {
+                self.index.run = Some(e.seq.0);
+                self.index.run_id = Some(*run_id);
+                self.index.last = None;
+            }
+            if matches!(e.record, Record::Began { .. } | Record::Stopped { .. }) {
+                self.index
+                    .feedback
+                    .interrupt(&mut self.index.pending_trials, self.audit.next)
+                    .map_err(|why| DeskError::Tape(std::io::Error::other(why)))?;
+            }
+            let mut prefix_monotonic_ns = e.stamp.monotonic_ns;
+            if let Some(last) = self.index.last {
+                prefix_monotonic_ns = prefix_monotonic_ns.max(last.prefix_monotonic_ns);
+            }
+            let t = ReceiptTime {
+                seq: e.seq.0,
+                run: self.index.run,
+                wall_ns: e.stamp.wall_ns,
+                monotonic_ns: e.stamp.monotonic_ns,
+                prefix_monotonic_ns,
+            };
+            self.index.last = Some(t);
+            if let Some(approval) = self
+                .audit
+                .decisions
+                .get(&e.seq.0)
+                .and_then(|s| s.approval.as_ref())
+            {
+                let end = approval
+                    .start_ns
+                    .checked_add(approval.horizon_ns)
+                    .ok_or_else(|| {
+                        DeskError::Tape(std::io::Error::other("trial horizon overflow"))
+                    })?;
+                self.index.pending_trials.insert((end, e.seq.0));
+                self.index.feedback.floors.insert(
+                    e.seq.0,
+                    (
+                        self.audit.decisions[&e.seq.0].key.cut,
+                        approval.mass.clone(),
+                    ),
+                );
+                self.index.feedback.trials.insert(
+                    e.seq.0,
+                    ReleaseTrial {
+                        decision_seq: e.seq.0,
+                        arm: approval.arm.id(),
+                        treatment: approval.treatment,
+                        horizon_ns: approval.horizon_ns,
+                        success: false,
+                        observed_at: u64::MAX,
+                    },
+                );
+                self.index.stamps.insert(t.seq, t);
+            }
+            if matches!(&e.record,Record::Frame{origin,channel,..} if origin=="capture" && channel==intake::transport::CHANNEL)
+            {
+                self.index.transport(e, t).map_err(|why| {
                     DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
                 })?;
-                if let Record::Began {run_id,..} = &e.record {
-                    self.index.run = Some(e.seq.0);
-                    self.index.run_id=Some(*run_id);
-                    self.index.last = None;
-
-                }
-                if matches!(e.record,Record::Began{..}|Record::Stopped{..}){
-                    self.index.feedback.interrupt(&mut self.index.pending_trials,self.audit.next).map_err(|why|DeskError::Tape(std::io::Error::other(why)))?;
-                }
-                let mut prefix_monotonic_ns = e.stamp.monotonic_ns;
-                if let Some(last) = self.index.last {
-                    prefix_monotonic_ns = prefix_monotonic_ns.max(last.prefix_monotonic_ns);
-                }
-                let t = ReceiptTime {
-                    seq: e.seq.0,
-                    run: self.index.run,
-                    wall_ns: e.stamp.wall_ns,
-                    monotonic_ns: e.stamp.monotonic_ns,
-                    prefix_monotonic_ns,
-                };
-                self.index.last = Some(t);
-                if let Some(approval)=self.audit.decisions.get(&e.seq.0).and_then(|s|s.approval.as_ref()) {
-                    let end=approval.start_ns.checked_add(approval.horizon_ns).ok_or_else(|| DeskError::Tape(std::io::Error::other("trial horizon overflow")))?;
-                    self.index.pending_trials.insert((end,e.seq.0));
-                    self.index.feedback.floors.insert(e.seq.0,(self.audit.decisions[&e.seq.0].key.cut,approval.mass.clone()));
-                    self.index.feedback.trials.insert(e.seq.0,ReleaseTrial{decision_seq:e.seq.0,arm:approval.arm.id(),treatment:approval.treatment,horizon_ns:approval.horizon_ns,success:false,observed_at:u64::MAX});
-                    self.index.stamps.insert(t.seq,t);
-                }
-                if matches!(&e.record,Record::Frame{origin,channel,..} if origin=="capture" && channel==intake::transport::CHANNEL){
-                    self.index.transport(e,t).map_err(|why|DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData,why)))?;
-                }
-                if let Record::OrderIntent {
-                    deadline_monotonic_ns,
-                    origin,
-                    account,
-                    client_order_id,
-                    payload,
-                    ..
-                } = &e.record
+            }
+            if let Record::OrderIntent {
+                deadline_monotonic_ns,
+                origin,
+                account,
+                client_order_id,
+                payload,
+                ..
+            } = &e.record
+            {
+                let client = (origin.clone(), account.clone(), client_order_id.clone());
+                let link = self.index.clients.entry(client).or_default();
+                link.deadline = Some(*deadline_monotonic_ns);
+                if link.submit.replace(t).is_some()
+                    || link.order.is_some()
+                    || !link.dispatch.is_empty()
                 {
-                    let client = (origin.clone(), account.clone(), client_order_id.clone());
-                    let link = self.index.clients.entry(client).or_default();
-                    link.deadline=Some(*deadline_monotonic_ns);
-                    if link.submit.replace(t).is_some() || link.order.is_some() || !link.dispatch.is_empty() {
-                        return Err(DeskError::Tape(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "duplicate intent",
-                        )));
-                    }
-                    link.wal = Some(sha256_bytes(&encode_envelope(e).map_err(DeskError::Tape)?));
-                    if !payload.is_empty() {
-                        let meta: Value = serde_json::from_slice(payload)
+                    return Err(DeskError::Tape(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "duplicate intent",
+                    )));
+                }
+                link.wal = Some(sha256_bytes(&encode_envelope(e).map_err(DeskError::Tape)?));
+                if !payload.is_empty() {
+                    let meta: Value =
+                        serde_json::from_slice(payload).map_err(|e| DeskError::Tape(e.into()))?;
+                    if let Some(targets) = meta.get("cancel_order_ids") {
+                        link.cancel_targets = serde_json::from_value(targets.clone())
                             .map_err(|e| DeskError::Tape(e.into()))?;
-                        if let Some(targets) = meta.get("cancel_order_ids") {
-                            link.cancel_targets = serde_json::from_value(targets.clone())
-                                .map_err(|e| DeskError::Tape(e.into()))?;
-                            if link.cancel_targets.iter().any(String::is_empty) {
-                                return Err(DeskError::Tape(std::io::Error::new(
+                        if link.cancel_targets.iter().any(String::is_empty) {
+                            return Err(DeskError::Tape(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "empty native cancellation target",
+                            )));
+                        }
+                    }
+                    if let Some(id) = meta.get("cancel_client_order_id") {
+                        let id = id
+                            .as_str()
+                            .filter(|id| !id.is_empty() && *id != client_order_id)
+                            .ok_or_else(|| {
+                                DeskError::Tape(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
-                                    "empty native cancellation target",
-                                )));
-                            }
-                        }
-                        if let Some(id) = meta.get("cancel_client_order_id") {
-                            let id = id
-                                .as_str()
-                                .filter(|id| !id.is_empty() && *id != client_order_id)
-                                .ok_or_else(|| {
-                                    DeskError::Tape(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidData,
-                                        "invalid cancel edge",
-                                    ))
-                                })?;
-                            self.index
-                                .clients
-                                .entry((origin.clone(), account.clone(), id.to_owned()))
-                                .or_default()
-                                .cancels
-                                .push(t);
-                        }
+                                    "invalid cancel edge",
+                                ))
+                            })?;
+                        self.index
+                            .clients
+                            .entry((origin.clone(), account.clone(), id.to_owned()))
+                            .or_default()
+                            .cancels
+                            .push(t);
                     }
                 }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-        let Some(out) = out else {
-            return Ok(None);
+            }
+            Ok(())
         };
+        let out = if let Some(feed) = &mut self.feed {
+            let env = if wait {
+                feed.recv().map_err(|e| e.to_string())?
+            } else {
+                let Some(e) = feed.try_recv().map_err(|e| e.to_string())? else {
+                    return Ok(None);
+                };
+                e
+            };
+            self.desk
+                .step_live_observed(&env, observe)
+                .map_err(|e| e.to_string())?
+        } else {
+            let Some(out) = self
+                .desk
+                .step_observed(observe)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            out
+        };
+        if let Some(context) = &mut self.production {
+            context.after(&self.desk, &out, ended)?;
+            if ended {
+                self.latest_issue = None;
+            }
+            if out.forecast_receipt.is_some() {
+                self.latest_issue = Some(out.cut);
+            }
+        }
         if out.decode_error.is_some() {
             return Err(format!("invalid execution evidence at {}", out.cut));
         }
@@ -903,7 +1012,9 @@ impl ExecutionJournal {
     /// Wait for each durable intent before offering its successor, not for the
     /// venue's answer. Never retry an uncertain leg or return unspent credits.
     pub fn dispatch(&mut self, seq: u64) -> Result<Value, String> {
-        self.catch_up()?;
+        while self.audit.next <= seq {
+            self.receive(true)?.ok_or("missing durable decision")?;
+        }
         let (prefix, deadline) = {
             let m = &self
                 .audit
@@ -963,7 +1074,16 @@ impl ExecutionJournal {
                     std::thread::yield_now();
                 }
             }
-            replies.push(reply);
+            if self.feed.is_none() {
+                replies.push(reply);
+            }
+            // Live answers arrive on the same sequenced stream as the WAL.
+            // Do not wait a second time on a venue-bound IPC response.
+        }
+        if self.feed.is_some() {
+            return Ok(
+                json!({"decision_seq":seq,"durable_intents":wires.len(),"observed_through":self.audit.next}),
+            );
         }
         // Every leg already has a WAL. Consume every reply even on rejection.
         let mut reports = Vec::new();

@@ -562,7 +562,7 @@ pub(crate) fn open_desk(
 /// Physical context kept next to the canonical fold. A bare View cannot invent
 /// original issuance, the host run, a word, or an independent verifier.
 #[derive(Default)]
-struct PolicyContext {
+pub(crate) struct PolicyContext {
     panel: crate::settlement::response::transport::Panel,
     cursor: crate::settlement::journal::EconomicCursor,
     prefix: crate::settlement::journal::Prefix,
@@ -576,56 +576,61 @@ struct PolicyContext {
 }
 
 impl PolicyContext {
-    fn step(&mut self, desk: &mut Desk) -> Result<Option<u64>, String> {
+    pub(crate) fn before(
+        &mut self,
+        env: &tape::record::Envelope,
+    ) -> Result<bool, crate::DeskError> {
         let mut ended = false;
-        let out = desk
-            .step_observed(|env| {
-                self.prefix.push(env)?;
-                match &env.record {
-                    Record::Began { run_id, .. } => {
-                        ended = true;
-                        self.run = Some((env.seq.0, *run_id));
-                        self.word = None;
-                        self.verifier = None;
-                        self.clock = None;
-                    }
-                    Record::Word { .. } => {
-                        self.word = Some(env.seq.0);
-                        self.verifier = None;
-                    }
-                    Record::Stopped { .. } => {
-                        ended = true;
-                        self.run = None;
-                        self.word = None;
-                        self.verifier = None;
-                    }
-                    Record::Frame {
-                        origin, channel, ..
-                    } if origin == "capture" && channel == intake::execution::VERIFIER_CHANNEL => {
-                        let pin = intake::execution::Verifier::decode(env)
-                            .map_err(|e| crate::DeskError::Tape(std::io::Error::other(e)))?;
-                        if self.verifier.replace((env.seq.0, pin)).is_some() {
-                            return Err(crate::DeskError::Tape(std::io::Error::other(
-                                "repeated verifier",
-                            )));
-                        }
-                    }
-                    Record::Forecast { .. }
-                    | Record::Frame { .. }
-                    | Record::OrderIntent { .. }
-                    | Record::OrderOutcome { .. }
-                    | Record::EconomicDecision { .. } => {}
+        self.prefix.push(env)?;
+        match &env.record {
+            Record::Began { run_id, .. } => {
+                ended = true;
+                self.run = Some((env.seq.0, *run_id));
+                self.word = None;
+                self.verifier = None;
+                self.clock = None;
+            }
+            Record::Word { .. } => {
+                self.word = Some(env.seq.0);
+                self.verifier = None;
+            }
+            Record::Stopped { .. } => {
+                ended = true;
+                self.run = None;
+                self.word = None;
+                self.verifier = None;
+            }
+            Record::Frame {
+                origin, channel, ..
+            } if origin == "capture" && channel == intake::execution::VERIFIER_CHANNEL => {
+                let pin = intake::execution::Verifier::decode(env)
+                    .map_err(|e| crate::DeskError::Tape(std::io::Error::other(e)))?;
+                if self.verifier.replace((env.seq.0, pin)).is_some() {
+                    return Err(crate::DeskError::Tape(std::io::Error::other(
+                        "repeated verifier",
+                    )));
                 }
-                let mut now = env.stamp;
-                if let Some(prev) = self.clock {
-                    now.wall_ns = now.wall_ns.max(prev.wall_ns);
-                    now.monotonic_ns = now.monotonic_ns.max(prev.monotonic_ns);
-                }
-                self.clock = Some(now);
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-        let Some(out) = out else { return Ok(None) };
+            }
+            Record::Forecast { .. }
+            | Record::Frame { .. }
+            | Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::EconomicDecision { .. } => {}
+        }
+        let mut now = env.stamp;
+        if let Some(prev) = self.clock {
+            now.wall_ns = now.wall_ns.max(prev.wall_ns);
+            now.monotonic_ns = now.monotonic_ns.max(prev.monotonic_ns);
+        }
+        self.clock = Some(now);
+        Ok(ended)
+    }
+    pub(crate) fn after(
+        &mut self,
+        desk: &Desk,
+        out: &intake::FoldOutcome,
+        ended: bool,
+    ) -> Result<(), String> {
         if out.cut != self.next || out.decode_error.is_some() {
             return Err(format!("incomplete physical evidence at {}", self.next));
         }
@@ -642,6 +647,20 @@ impl PolicyContext {
             clock.wall_ns,
             out.forecast_receipt,
         )?;
+        Ok(())
+    }
+    fn step(&mut self, desk: &mut Desk) -> Result<Option<u64>, String> {
+        let mut ended = false;
+        let Some(out) = desk
+            .step_observed(|env| {
+                ended = self.before(env)?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        self.after(desk, &out, ended)?;
         Ok(Some(out.cut))
     }
 
@@ -663,7 +682,7 @@ impl PolicyContext {
             })
     }
 
-    fn select(
+    pub(crate) fn select(
         &mut self,
         desk: &Desk,
         tape: &Path,

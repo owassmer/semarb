@@ -30,7 +30,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -246,87 +245,40 @@ fn current_exe_sha256() -> [u8; 32] {
     }
 }
 
-/// Bounded non-blocking-hot-path asynchronous tape sink decoupling socket readers from zstd
-/// compression, disk I/O, segment rotation, archival, and `fsync` (`B3` / Foundation `0/A`).
-///
-/// Feed threads enqueue stamped receipts into a bounded channel. The writer drains
-/// queued frames without waiting to fill a batch, then publishes them through
-/// [`TapeWriter::append_batch_stamped`]. On clean stop, all feed workers join before the sender
-/// drops, guaranteeing 100% flush of buffered records with zero drops.
+/// Publish directly into the one sequence shared by the hot stream and
+/// archive. No disk-worker dequeue or compression precedes live publication.
 pub struct AsyncTapeSink {
-    tx: SyncSender<(clock::Stamp, u64, Record, StorageClass)>,
+    writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
+    stop: StopSignal,
 }
-
-const ASYNC_TAPE_CAPACITY: usize = 262_144;
-const ASYNC_TAPE_MAX_BATCH: usize = 2048;
-
 impl AsyncTapeSink {
-    pub fn spawn(
-        writer: Arc<TapeWriter>,
-        latency: Arc<latency::LatencyRegistry>,
-        stop: StopSignal,
-    ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
-        let (tx, rx) =
-            mpsc::sync_channel::<(clock::Stamp, u64, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
-        let writer_latency = Arc::clone(&latency);
-        let jh = thread::Builder::new()
-            .name("tape-writer".to_owned())
-            .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    let mut batch = Vec::new();
-                    for (stamp, enq_mono, rec, class) in std::iter::once(first)
-                        .chain(rx.try_iter())
-                        .take(ASYNC_TAPE_MAX_BATCH)
-                    {
-                        if let Record::Frame {
-                            origin,
-                            direction: Direction::In,
-                            ..
-                        } = &rec
-                        {
-                            if origin != "capture" {
-                                let dequeue = clock::now().monotonic_ns;
-                                if let Some(q_ns) = dequeue.checked_sub(enq_mono) {
-                                    writer_latency.record_ns(origin, "enqueue_to_dequeue", q_ns);
-                                }
-                            }
-                        }
-                        batch.push((stamp, rec, class));
-                    }
-                    let service_start = clock::now().monotonic_ns;
-                    if let Err(err) = writer.append_batch_stamped(batch) {
-                        eprintln!("capture: fatal tape write error: {err}");
-                        stop.trigger("tape_write_error");
-                        break;
-                    }
-                    if let Some(svc_ns) = clock::now().monotonic_ns.checked_sub(service_start) {
-                        writer_latency.record_ns("tape", "writer_service", svc_ns);
-                    }
-                }
-            })
-            .map_err(|err| format!("spawn tape-writer: {err}"))?;
-        Ok((Arc::new(Self { tx, latency }), jh))
-    }
-
-    /// Enqueue a pre-stamped record with an explicit [`StorageClass`] onto `tape-writer`
-    /// (zero classification/JSON parsing on the single serial writer thread so peak `30k+/s`
-    /// bursts stay in the microsecond `writer_service` regime).
-    pub fn enqueue(&self, stamp: clock::Stamp, record: Record, class: StorageClass) -> bool {
-        let enq_mono = clock::now().monotonic_ns;
-        if let Record::Frame {
-            ref origin,
-            direction: Direction::In,
-            ..
-        } = record
-        {
-            if origin != "capture" {
-                if let Some(dt) = enq_mono.checked_sub(stamp.monotonic_ns) {
-                    self.latency.record_ns(origin, "wire_to_enqueue", dt);
-                }
+    pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
+        let sink=Arc::new(Self{writer,latency,stop});
+        let weak=Arc::downgrade(&sink);
+        // Also propagate asynchronous archive failures during a quiet market.
+        let monitor=thread::Builder::new().name("archive-health".into()).spawn(move||{
+            while let Some(active)=weak.upgrade(){
+                if active.stop.is_stopped(){break;}
+                if active.writer.live_failed(){active.stop.trigger("tape_write_error");break;}
+                drop(active);
+                thread::sleep(Duration::from_millis(10));
             }
+        }).map_err(|e|e.to_string())?;
+        Ok((sink,monitor))
+    }
+    pub fn enqueue(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->bool {
+        let series=if let Record::Frame{origin,direction:Direction::In,..}=&record {
+            Some(self.latency.series(origin,"stamp_to_sequence"))
+        } else {None};
+        if let Err(err)=self.writer.ingest(stamp,record,class) {
+            eprintln!("capture: failed to sequence receipt: {err}");
+            self.stop.trigger("tape_write_error");return false;
         }
-        self.tx.send((stamp, enq_mono, record, class)).is_ok()
+        if let Some(series)=series {
+            if let Some(ns)=clock::now().monotonic_ns.checked_sub(stamp.monotonic_ns){series.record_ns(ns);}
+        }
+        true
     }
 }
 
@@ -431,7 +383,7 @@ fn run_with_verifier(
         blob_dir: config.blob_dir.clone(),
     };
     let writer = Arc::new(
-        TapeWriter::open(&config.directory, tape_cfg)
+        TapeWriter::open_live(&config.directory, tape_cfg)
             .map_err(|err| format!("open tape {}: {err}", config.directory.display()))?,
     );
 

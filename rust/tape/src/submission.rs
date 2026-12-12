@@ -80,7 +80,11 @@ impl Submissions {
         // listener; retrying a submission is not a safe readiness protocol.
         // The tape writer holds the exclusive directory lock. Keep staging
         // names shorter than the public names for sockaddr_un path limits.
-        let staging = tape_dir.join(if name == SOCKET_NAME { ".orders" } else { ".records" });
+        let staging = tape_dir.join(if name == SOCKET_NAME {
+            ".orders"
+        } else {
+            ".records"
+        });
         match fs::remove_file(&staging) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -114,23 +118,6 @@ impl Submissions {
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
-        }
-    }
-
-    /// The separate decision recorder accepts without blocking and then reads
-    /// one frame synchronously. Order custody instead polls every partial frame.
-    pub fn try_accept(&self) -> io::Result<Option<PendingSubmission>> {
-        let Some(incoming) = self.try_begin()? else {
-            return Ok(None);
-        };
-        incoming.stream.set_nonblocking(false)?;
-        incoming.stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        match incoming.advance()? {
-            Progress::Complete(request) => Ok(Some(request)),
-            Progress::Partial(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "submission timed out",
-            )),
         }
     }
 }
@@ -216,8 +203,7 @@ impl Incoming {
         if Instant::now() >= self.expires {
             return Err(expired());
         }
-        // Keep the order lane nonblocking for replies too. The synchronous
-        // decision recorder sets its own blocking mode before advancing.
+        // Neither listener may wait on a client that stopped reading.
         Ok(Progress::Complete(PendingSubmission {
             payload: self.payload,
             stream: self.stream,
@@ -384,11 +370,15 @@ mod tests {
         let server = Submissions::bind(&dir).expect("bind");
         let client = Submitter::new(&dir);
         let handle = std::thread::spawn(move || client.send(b"hello-order"));
+        let mut incoming = loop {
+            if let Some(sub) = server.try_begin().expect("accept") { break sub; }
+            std::thread::yield_now();
+        };
         let pending = loop {
-            if let Some(sub) = server.try_accept().expect("accept") {
-                break sub;
+            match incoming.advance().expect("read submission") {
+                Progress::Partial(next) => {incoming=next;std::thread::yield_now();}
+                Progress::Complete(sub) => break sub,
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
         };
         assert_eq!(pending.payload, b"hello-order");
         pending.reply(true, "accepted").expect("reply");

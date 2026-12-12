@@ -8,7 +8,6 @@
 use std::fmt;
 use std::io::{self, BufReader};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -219,6 +218,11 @@ fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
                 .sync_verified(&fit.prior.sha256, fit.prior.bytes)
                 .map_err(|e| format!("forecast_panel: {e}"))?;
         }
+        if let Some(plan) = &forecast.observation {
+            store
+                .sync_verified(&plan.plan_sha256, plan.plan_bytes)
+                .map_err(|e| format!("forecast_plan: {e}"))?;
+        }
         if let Some(reader) = &forecast.reading {
             store
                 .sync_verified(&reader.decision_id, reader.decision_bytes)
@@ -263,12 +267,11 @@ fn persist(pending: PendingSubmission, writer: &TapeWriter) {
 }
 
 pub fn serve(submissions: Submissions, writer: Arc<TapeWriter>, stop: StopSignal) {
-    while !stop.is_stopped() {
-        match submissions.try_accept() {
-            Ok(Some(pending)) => persist(pending, &writer),
-            Ok(None) => stop.sleep_interruptible(Duration::from_millis(5)),
-            Err(_) => stop.sleep_interruptible(Duration::from_millis(10)),
-        }
+    if let Err(err) =
+        crate::orders::serve_records(submissions, &stop, |request| persist(request, &writer))
+    {
+        eprintln!("capture: derived record listener failed: {err}");
+        stop.trigger("decision_listener_failed");
     }
 }
 

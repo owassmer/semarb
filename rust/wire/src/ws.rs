@@ -75,6 +75,7 @@ pub struct WsConnection {
     msg_opcode: Option<u8>,
     assembled: Vec<u8>,
     pending_read_err: Option<io::Error>,
+    read_again: bool,
 }
 
 fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
@@ -307,6 +308,9 @@ impl WsConnection {
             msg_opcode: None,
             assembled: Vec::new(),
             pending_read_err: None,
+            // Upgrade may already have read WS bytes, including plaintext
+            // buffered inside rustls that will not wake the kernel poller.
+            read_again: true,
         })
     }
 
@@ -515,43 +519,47 @@ impl WsConnection {
         restore
     }
 
-    /// Non-blocking burst drain for multiplexed `poll(2)` reactors: reads every TLS-decrypted byte
-    /// currently ready on the socket until `WouldBlock`, parses EVERY complete RFC 6455 message
-    /// into `out` using an `O(1)` read cursor (zero quadratic `memmove`), and auto-answers `Ping`
-    /// frames immediately.
-    /// Drain all currently available bytes from the non-blocking TLS socket and pop EVERY complete
-    /// WebSocket frame into `out` BEFORE reporting EOF or a socket read error.
-    ///
-    /// If complete frames were already buffered when EOF/reset arrives, those frames are returned
-    /// first (`Ok(())`) and the read error is stashed in `pending_read_err` for the next call so
-    /// zero buffered fills/cancels/lifecycle frames are ever discarded on disconnect.
-    pub fn drain_available(&mut self, out: &mut Vec<WsMessage>) -> io::Result<()> {
+    /// Poll other sockets with zero timeout while this connection has
+    /// deferred work. A partial WS frame alone is NOT a reason to busy-spin.
+    pub fn wants_read_turn(&self) -> bool {
+        self.read_again || self.pending_read_err.is_some()
+    }
+
+    /// One nonblocking TLS plaintext read per reactor turn. Stamp at the
+    /// return from Read, before copying, parsing, replying or enqueueing.
+    /// A fragmented message belongs to the turn that completes it. This is
+    /// a userspace observation, not a kernel or exchange timestamp.
+    pub fn read_turn<T>(
+        &mut self,
+        out: &mut Vec<WsMessage>,
+        clock: impl FnOnce() -> T,
+    ) -> io::Result<T> {
         if let Some(err) = self.pending_read_err.take() {
             return Err(err);
         }
-        let mut read_err: Option<io::Error> = None;
         let mut tmp = [0u8; 32 * 1024];
-        loop {
-            match self.tls.read(&mut tmp) {
-                Ok(0) => {
-                    read_err = Some(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "WS socket closed",
-                    ));
-                    break;
-                }
-                Ok(n) => {
-                    self.buf.extend_from_slice(&tmp[..n]);
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    read_err = Some(err);
-                    break;
-                }
+        let result = self.tls.read(&mut tmp);
+        let stamp = clock();
+        self.read_again = false;
+        let error = match result {
+            Ok(0) => Some(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WS socket closed",
+            )),
+            Ok(n) => {
+                self.read_again = true;
+                self.buf.extend_from_slice(&tmp[..n]);
+                None
             }
-        }
-        self.pop_all_buffered(out, read_err)
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                self.read_again = true;
+                None
+            }
+            Err(e) => Some(e),
+        };
+        self.pop_all_buffered(out, error)?;
+        Ok(stamp)
     }
 
     fn pop_all_buffered(
@@ -573,8 +581,12 @@ impl WsConnection {
         } else if offset > 0 {
             self.buf.drain(..offset);
         }
-        pop_res?;
-        if let Some(err) = read_err {
+        // A bad trailing frame must not erase earlier complete messages.
+        let terminal = match pop_res {
+            Ok(()) => read_err,
+            Err(e) => Some(e),
+        };
+        if let Some(err) = terminal {
             if out.len() > before {
                 self.pending_read_err = Some(err);
                 return Ok(());
@@ -924,120 +936,103 @@ mod tests {
         f
     }
 
-    /// Helper exercising the exact `drain_available` read+pop state machine over any `Read`
-    /// stream so EOF and ConnectionReset after buffered frames are verified directly.
-    struct BufferedDrainHarness<R: Read> {
-        reader: R,
-        buf: Vec<u8>,
-        pending_read_err: Option<io::Error>,
-    }
-
-    impl<R: Read> BufferedDrainHarness<R> {
-        fn drain(&mut self, out: &mut Vec<WsMessage>) -> io::Result<()> {
-            if let Some(err) = self.pending_read_err.take() {
-                return Err(err);
+    // Real TCP + TLS, including HTTP upgrade spill, a fragmented frame
+    // across reads, a coalesced burst larger than one turn, and EOF.
+    #[test]
+    fn bounded_turns_preserve_wire_order_and_defer_trailing_errors() {
+        use rustls::{pki_types::PrivateKeyDer, ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let trust = TrustStore::from_der_roots(&[cert.cert.der().to_vec()]).unwrap();
+        let cfg = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(cfg.into()).unwrap(), sock);
+            let mut request = Vec::new();
+            while request.windows(4).next_back() != Some(&b"\r\n\r\n"[..]) {
+                let mut byte = [0];
+                tls.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
             }
-            let mut read_err: Option<io::Error> = None;
-            let mut tmp = [0u8; 64];
-            loop {
-                match self.reader.read(&mut tmp) {
-                    Ok(0) => {
-                        read_err = Some(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "WS socket closed",
-                        ));
-                        break;
+            let text = String::from_utf8(request).unwrap();
+            let key = text
+                .lines()
+                .filter_map(|s| s.split_once(':'))
+                .find_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                        .then(|| value.trim())
+                })
+                .unwrap();
+            let accept = expected_ws_accept(key);
+            let mut bytes = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").into_bytes();
+            bytes.extend_from_slice(&[0x01, 2, b'a', b'b']);
+            tls.write_all(&bytes).unwrap();
+            tls.flush().unwrap();
+            let mut burst = ws_server_frame(0, b"cd");
+            for i in 0..20_000u32 {
+                burst.extend_from_slice(&ws_server_frame(2, &i.to_be_bytes()));
+            }
+            tls.write_all(&burst).unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        });
+        let limit = Duration::from_secs(10);
+        let mut ws =
+            WsConnection::connect("127.0.0.1", port, "/", &[], &trust, limit, Some(limit)).unwrap();
+        ws.set_nonblocking(true).unwrap();
+        assert!(ws.wants_read_turn());
+        let mut all = Vec::new();
+        let mut stamps = 0;
+        let deadline = Instant::now() + limit;
+        loop {
+            assert!(Instant::now() < deadline);
+            let before = all.len();
+            match ws.read_turn(&mut all, || {
+                stamps += 1;
+                stamps
+            }) {
+                Ok(n) => {
+                    assert_eq!(n, stamps);
+                    assert!(all.len() - before <= 1 + 32 * 1024 / 6);
+                    if all.len() > before {
+                        assert!(ws.wants_read_turn());
                     }
-                    Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        read_err = Some(err);
-                        break;
+                    if !ws.wants_read_turn() {
+                        std::thread::yield_now();
                     }
                 }
-            }
-            let before = out.len();
-            let mut offset = 0usize;
-            while offset + 2 <= self.buf.len() {
-                let opcode = self.buf[offset] & 0x0f;
-                let len = usize::from(self.buf[offset + 1] & 0x7f);
-                if self.buf.len() < offset + 2 + len {
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
                     break;
                 }
-                let pay = self.buf[offset + 2..offset + 2 + len].to_vec();
-                offset += 2 + len;
-                out.push(if opcode == 1 {
-                    WsMessage::Text(pay)
-                } else {
-                    WsMessage::Binary(pay)
-                });
-            }
-            self.buf.drain(..offset);
-            if let Some(err) = read_err {
-                if out.len() > before {
-                    self.pending_read_err = Some(err);
-                    return Ok(());
-                }
-                return Err(err);
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn drain_delivers_all_buffered_frames_before_reporting_eof_or_reset() {
-        struct FramesThenErr {
-            data: Vec<u8>,
-            sent: bool,
-            err_kind: Option<io::ErrorKind>,
-        }
-        impl Read for FramesThenErr {
-            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-                if !self.sent {
-                    self.sent = true;
-                    let n = self.data.len().min(out.len());
-                    out[..n].copy_from_slice(&self.data[..n]);
-                    return Ok(n);
-                }
-                match self.err_kind {
-                    None => Ok(0),
-                    Some(k) => Err(io::Error::new(k, "peer reset")),
-                }
             }
         }
-
-        let mut raw = ws_server_frame(1, br#"{"fill":1}"#);
-        raw.extend_from_slice(&ws_server_frame(2, b"\x01\x02\x03"));
-
-        for err_kind in [None, Some(io::ErrorKind::ConnectionReset)] {
-            let mut h = BufferedDrainHarness {
-                reader: FramesThenErr {
-                    data: raw.clone(),
-                    sent: false,
-                    err_kind,
-                },
-                buf: Vec::new(),
-                pending_read_err: None,
+        server.join().unwrap();
+        assert_eq!(all.len(), 20_001);
+        assert_eq!(all[0], WsMessage::Text(b"abcd".to_vec()));
+        for (i, item) in (0..20_000u32).zip(&all[1..]) {
+            assert_eq!(item, &WsMessage::Binary(i.to_be_bytes().to_vec()));
+        }
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::InvalidData] {
+            ws.buf = ws_server_frame(1, b"last");
+            let error = if kind == io::ErrorKind::InvalidData {
+                ws.buf.extend_from_slice(&[0x83, 0]);
+                None
+            } else {
+                Some(io::Error::from(kind))
             };
-            let mut msgs = Vec::new();
-            h.drain(&mut msgs)
-                .expect("buffered frames MUST be returned before EOF/reset");
-            assert_eq!(
-                msgs,
-                vec![
-                    WsMessage::Text(br#"{"fill":1}"#.to_vec()),
-                    WsMessage::Binary(b"\x01\x02\x03".to_vec()),
-                ]
-            );
-            let second = h.drain(&mut msgs).expect_err("second call must surface error");
-            assert_eq!(
-                second.kind(),
-                match err_kind {
-                    Some(k) => k,
-                    None => io::ErrorKind::UnexpectedEof,
-                }
-            );
+            ws.pop_all_buffered(&mut all, error).unwrap();
+            assert_eq!(all.pop(), Some(WsMessage::Text(b"last".to_vec())));
+            assert!(ws.wants_read_turn());
+            assert_eq!(ws.read_turn(&mut all, || ()).unwrap_err().kind(), kind);
         }
     }
 }

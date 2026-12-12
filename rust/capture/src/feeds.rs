@@ -2454,8 +2454,7 @@ fn process_ws_payload(
 /// **ONE OS thread** with **ONE shared `WakeablePoll` pipe (2 pipe FDs total)** instead of `N`
 /// threads and `2N` pipe FDs, using stable contiguous [`WsSlotAssignment::RangeSlot`] ownership,
 /// lock-free `O(1)` per-slot `SymbolBus` sync checks, ack-paced 1-chunk-in-flight subscription
-/// flow control, priority-tiered non-blocking [`RateGovernor`] dial pacing, burst
-/// `drain_available`, and zero-stall [`AsyncTapeSink`] enqueueing.
+/// flow control, dial pacing, and one timestamped TLS read per ready slot per turn.
 #[allow(clippy::too_many_arguments)]
 pub fn run_dynamic_ws_pool(
     origin: String,
@@ -2709,27 +2708,46 @@ pub fn run_dynamic_ws_pool(
                 let _ = poll.wait_wake_only(wait_dur);
                 continue;
             }
-            let wait_dur = if any_pending_dial || any_in_flight_sub {
+            // A successful TLS read may leave plaintext inside rustls.
+            // Revisit even without POLLIN, but give new arrivals a turn too.
+            let pending = |i: usize| {
+                slots[i]
+                    .conn
+                    .as_ref()
+                    .is_some_and(|c| c.ws.wants_read_turn())
+            };
+            let wait_dur = if active_indices.iter().copied().any(pending) {
+                Duration::ZERO
+            } else if any_pending_dial || any_in_flight_sub {
                 Duration::from_millis(50)
             } else {
                 Duration::from_millis(500)
             };
             match poll.wait_many(&fds, wait_dur) {
-                Ok((ready_pos, _)) => ready_pos.into_iter().map(|p| active_indices[p]).collect(),
+                Ok((ready_pos, _)) => {
+                    let mut ready = vec![false; active_indices.len()];
+                    for p in ready_pos {
+                        ready[p] = true;
+                    }
+                    active_indices
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(p, i)| (ready[p] || pending(i)).then_some(i))
+                        .collect()
+                }
                 Err(_) => continue,
             }
         };
 
-        // 5. Burst-drain every ready socket via `drain_available` straight into `AsyncTapeSink`.
+        // 5. A hot socket cannot monopolize the reactor until WouldBlock.
         for idx in ready_slots {
             msg_buf.clear();
             let mut drop_conn = false;
             if let Some(ref mut c) = slots[idx].conn {
-                match c.ws.drain_available(&mut msg_buf) {
-                    Ok(()) => {
+                match c.ws.read_turn(&mut msg_buf, clock::now) {
+                    Ok(batch_stamp) => {
                         if !msg_buf.is_empty() {
                             c.last_activity = Instant::now();
-                            let batch_stamp = clock::now();
                             for msg in msg_buf.drain(..) {
                                 let (kind, payload) = match msg {
                                     WsMessage::Text(bytes) => (1, bytes),
@@ -2951,7 +2969,10 @@ pub fn run_sharded_ws_worker(
             }
 
             let fd = conn.ws.socket_fd();
-            let poll_wait = if conn.in_flight_sub_since.is_some() {
+            let pending = conn.ws.wants_read_turn();
+            let poll_wait = if pending {
+                Duration::ZERO
+            } else if conn.in_flight_sub_since.is_some() {
                 Duration::from_millis(50)
             } else {
                 Duration::from_secs(1)
@@ -2960,14 +2981,13 @@ pub fn run_sharded_ws_worker(
                 Ok((r, _)) => r,
                 Err(_) => break,
             };
-            if !ready.is_empty() {
+            if pending || !ready.is_empty() {
                 msg_buf.clear();
-                match conn.ws.drain_available(&mut msg_buf) {
-                    Ok(()) => {
+                match conn.ws.read_turn(&mut msg_buf, clock::now) {
+                    Ok(batch_stamp) => {
                         let mut closed = false;
                         if !msg_buf.is_empty() {
                             conn.last_activity = Instant::now();
-                            let batch_stamp = clock::now();
                             for msg in msg_buf.drain(..) {
                                 let (kind, payload) = match msg {
                                     WsMessage::Text(bytes) => (1, bytes),
