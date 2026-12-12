@@ -667,6 +667,17 @@ fn parse_money_or_scalar_q(
     Ok(Some(parse_q_value(ORIGIN, channel, field, raw)?))
 }
 
+/// Extract a canonical non-empty identifier from either a JSON string or unsigned integer (as PMUS
+/// serializes parent market `id` as string `"3180461"` and `marketSides[].marketId` as integer
+/// `3180461`). Any missing, empty, boolean, float, negative, array, or object value returns `None`.
+fn json_id_string(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => n.as_u64().map(|u| u.to_string()),
+        None | Some(Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_)) => None,
+    }
+}
+
 fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result<(), DecodeError> {
     let slug = m
         .get("slug")
@@ -892,20 +903,32 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
                 Some(v) => v,
                 None => sp,
             };
+            let sp_ccy = sp
+                .get("currency")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let exponents = exact::decimal::Exponents::UpTo { greatest: 64 };
             match raw_val {
                 Value::String(s) => {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
+                        let text = match sp_ccy {
+                            Some(ccy) => format!("{s} {ccy}"),
+                            None => s.clone(),
+                        };
                         settlement_underlying = Some(StatedValue {
-                            text: s.clone(),
+                            text,
                             value: exact::decimal::read(trimmed.as_bytes(), exponents),
                         });
                     }
                 }
                 Value::Number(n) => {
-                    let text = n.to_string();
-                    let value = exact::decimal::read(text.as_bytes(), exponents);
+                    let raw_text = n.to_string();
+                    let value = exact::decimal::read(raw_text.as_bytes(), exponents);
+                    let text = match sp_ccy {
+                        Some(ccy) => format!("{raw_text} {ccy}"),
+                        None => raw_text,
+                    };
                     settlement_underlying = Some(StatedValue { text, value });
                 }
                 Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {}
@@ -913,30 +936,35 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
         }
     }
     // Named `marketSides` declarative side identities (strictly descriptive labels, never prices).
+    // Reject any array that does not consist of exactly one `long=true` and one `long=false` side
+    // (never silently skipping extra sides or sides missing boolean `long`).
     let mut long_side: Option<&Value> = None;
     let mut short_side: Option<&Value> = None;
-    let mut sides_unique = true;
+    let mut sides_valid = false;
     if let Some(sides) = m.get("marketSides").and_then(Value::as_array) {
+        sides_valid = sides.len() == 2;
         for side in sides {
             match side.get("long").and_then(Value::as_bool) {
                 Some(true) => {
                     if long_side.is_some() {
-                        sides_unique = false;
+                        sides_valid = false;
                     } else {
                         long_side = Some(side);
                     }
                 }
                 Some(false) => {
                     if short_side.is_some() {
-                        sides_unique = false;
+                        sides_valid = false;
                     } else {
                         short_side = Some(side);
                     }
                 }
-                None => {}
+                None => {
+                    sides_valid = false;
+                }
             }
         }
-        if sides_unique {
+        if sides_valid {
             if let Some(desc) = long_side
                 .and_then(|s| s.get("description"))
                 .and_then(Value::as_str)
@@ -989,21 +1017,49 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
 
     // Orthogonal final determination: assert finality ONLY when the issuer explicitly reports
     // `status == "MARKET_STATUS_RESOLVED"` AND `closed == true`, reading payouts strictly from
-    // unique complementary named `marketSides` (`long=true` / `long=false`), NEVER from
-    // positional `outcomes[i]` / `outcomePrices[i]` arrays.
+    // unique complementary named `marketSides` (`long=true` / `long=false`) whose side IDs are
+    // present & distinct, whose `marketId` matches the parent market `id`, whose `identifier`
+    // (when present) matches `slug`, and whose verbatim side `description`s are non-empty (NEVER
+    // synthesizing "Yes"/"No" and NEVER reading positional `outcomes[i]` / `outcomePrices[i]`).
     let issuer_resolved = m.get("status").and_then(Value::as_str) == Some("MARKET_STATUS_RESOLVED")
         && m.get("closed").and_then(Value::as_bool) == Some(true);
-    if issuer_resolved && sides_unique {
-        if let (Some(ls), Some(ss)) = (long_side, short_side) {
-            let ids_ok = match (
-                ls.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                ss.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
-            ) {
+    if issuer_resolved && sides_valid {
+        if let (Some(ls), Some(ss), Some(parent_id)) =
+            (long_side, short_side, json_id_string(m.get("id")))
+        {
+            let ids_ok = match (json_id_string(ls.get("id")), json_id_string(ss.get("id"))) {
                 (Some(lid), Some(sid)) => lid != sid,
-                _ => true,
+                (None, _) | (Some(_), None) => false,
             };
-            if ids_ok {
-                if let (Some(lp_raw), Some(sp_raw)) = (
+            let market_ids_ok = match (
+                json_id_string(ls.get("marketId")),
+                json_id_string(ss.get("marketId")),
+            ) {
+                (Some(lmid), Some(smid)) => lmid == parent_id && smid == parent_id,
+                (None, _) | (Some(_), None) => false,
+            };
+            let ident_ok = [ls, ss].into_iter().all(|s| match s.get("identifier") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(ident)) => ident == slug,
+                Some(Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+                    false
+                }
+            });
+            let descs = (
+                ls.get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                ss.get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+            );
+            if ids_ok && market_ids_ok && ident_ok {
+                if let (
+                    (Some(long_desc), Some(short_desc)),
+                    Some(lp_raw),
+                    Some(sp_raw),
+                ) = (
+                    descs,
                     ls.get("price").filter(|v| !v.is_null()),
                     ss.get("price").filter(|v| !v.is_null()),
                 ) {
@@ -1014,17 +1070,11 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
                         && yes_px.add(&no_px) == Q::one()
                     {
                         let label = if yes_px == Q::one() {
-                            match ls.get("description").and_then(Value::as_str) {
-                                Some(s) if !s.is_empty() => s.to_owned(),
-                                _ => "Yes".to_owned(),
-                            }
+                            long_desc.to_owned()
                         } else if no_px == Q::one() {
-                            match ss.get("description").and_then(Value::as_str) {
-                                Some(s) if !s.is_empty() => s.to_owned(),
-                                _ => "No".to_owned(),
-                            }
+                            short_desc.to_owned()
                         } else {
-                            "resolved".to_owned()
+                            format!("{long_desc} / {short_desc}")
                         };
                         events.push(Event::Determination {
                             listing: listing(slug),
@@ -1790,14 +1840,15 @@ mod tests {
         // Control 1 (`macondo` #100/#103 real inversion shape): outcomes=["No","Yes"],
         // outcomePrices=["1","0"], while named marketSides has long=true Yes price="1"!
         let inverted_resolved = br#"{"markets":[{
+            "id":"3180461",
             "slug":"cpc-btc-above-hr-2026-10-13-0400z-77400",
             "closed":true,
             "status":"MARKET_STATUS_RESOLVED",
             "outcomes":"[\"No\",\"Yes\"]",
             "outcomePrices":"[\"1\",\"0\"]",
             "marketSides":[
-                {"id":"2812810","description":"Yes","price":"1","long":true},
-                {"id":"2812811","description":"No","price":"0","long":false}
+                {"id":"2812810","marketId":3180461,"identifier":"cpc-btc-above-hr-2026-10-13-0400z-77400","description":"Yes","price":"1","long":true},
+                {"id":"2812811","marketId":3180461,"identifier":"cpc-btc-above-hr-2026-10-13-0400z-77400","description":"No","price":"0","long":false}
             ],
             "assetPriceTerms":{
                 "marketType":"ASSET_PRICE_MARKET_TYPE_ABOVE",
@@ -1855,17 +1906,68 @@ mod tests {
         let sv = stated_underlying
             .as_ref()
             .expect("settlementPrice preserved on Determination");
-        assert_eq!(sv.text, "83217.47");
+        assert_eq!(sv.text, "83217.47 USD");
         assert!(sv.value == Some(ratio(8_321_747, 100)));
 
-        // Control 2: closed market WITHOUT MARKET_STATUS_RESOLVED MUST NOT assert finality!
+        // Control 2 (`libertas` #136 XRP d20261207_p0017 row 118 shape): `priceToBeat=null`,
+        // `settlementPrice={"value":"0.77430","currency":"USD"}` -> denomination MUST be preserved
+        // on `Determination.stated_underlying` AND MUST NOT leak into `ListingDeclared`!
+        let xrp_no_opening = br#"{"markets":[{
+            "id":"9100001",
+            "slug":"cpcxrp-xrp-updown-15m-2026-12-07-0015z",
+            "closed":true,
+            "status":"MARKET_STATUS_RESOLVED",
+            "marketSides":[
+                {"id":"91000011","marketId":9100001,"identifier":"cpcxrp-xrp-updown-15m-2026-12-07-0015z","description":"Up","price":"0","long":true},
+                {"id":"91000012","marketId":9100001,"identifier":"cpcxrp-xrp-updown-15m-2026-12-07-0015z","description":"Down","price":"1","long":false}
+            ],
+            "assetPriceTerms":{
+                "marketType":"ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+                "indexSymbol":"XRPUSD_RTI",
+                "horizon":"15m",
+                "priceToBeat":null,
+                "settlementPrice":{"value":"0.77430","currency":"USD"},
+                "priceDecimals":5
+            }
+        }]}"#;
+        let evs_xrp = decode("rest/markets", "", 1, xrp_no_opening).expect("decode xrp");
+        assert_eq!(evs_xrp.len(), 2);
+        let Event::ListingDeclared {
+            params: xrp_params, ..
+        } = &evs_xrp[0]
+        else {
+            panic!("expected ListingDeclared");
+        };
+        assert!(
+            !xrp_params
+                .iter()
+                .any(|p| p.quantity.id().code() == b"asset_price_currency"),
+            "settlementPrice currency MUST NOT leak into declaration params when no opening amount exists"
+        );
+        let Event::Determination {
+            value: xrp_val,
+            label: xrp_lbl,
+            stated_underlying: xrp_sv,
+            ..
+        } = &evs_xrp[1]
+        else {
+            panic!("expected Determination");
+        };
+        assert!(*xrp_val == Q::zero());
+        assert_eq!(xrp_lbl, "Down");
+        let xrp_sv = xrp_sv.as_ref().expect("stated underlying");
+        assert_eq!(xrp_sv.text, "0.77430 USD");
+        assert!(xrp_sv.value == Some(ratio(77_430, 100_000)));
+
+        // Control 3: closed market WITHOUT MARKET_STATUS_RESOLVED MUST NOT assert finality!
         let closed_unresolved = br#"{"markets":[{
+            "id":"500",
             "slug":"cpcxrp-xrp-updown-15m-2026-12-07-0015z",
             "closed":true,
             "status":"MARKET_STATUS_CLOSED",
             "marketSides":[
-                {"id":"1","description":"Up","price":"0.51","long":true},
-                {"id":"2","description":"Down","price":"0.49","long":false}
+                {"id":"1","marketId":500,"description":"Up","price":"0.51","long":true},
+                {"id":"2","marketId":500,"description":"Down","price":"0.49","long":false}
             ],
             "assetPriceTerms":{
                 "marketType":"ASSET_PRICE_MARKET_TYPE_UP_DOWN",
@@ -1883,21 +1985,39 @@ mod tests {
         );
         assert!(matches!(evs2[0], Event::ListingDeclared { .. }));
 
-        // Control 3: resolved market with ONLY positional outcomes/outcomePrices (no named
-        // marketSides) MUST NOT emit a positional Determination!
-        let positional_only = br#"{"markets":[{
-            "slug":"cpc-btc-positional-only",
-            "closed":true,
-            "status":"MARKET_STATUS_RESOLVED",
-            "outcomes":"[\"No\",\"Yes\"]",
-            "outcomePrices":"[\"1\",\"0\"]"
-        }]}"#;
-        let evs3 = decode("rest/markets", "", 1, positional_only).expect("decode positional only");
-        assert_eq!(
-            evs3.len(),
-            1,
-            "positional outcomes/outcomePrices without named marketSides must NEVER emit Determination"
-        );
-        assert!(matches!(evs3[0], Event::ListingDeclared { .. }));
+        // Control 4 (`libertas` #136 adversarial identity defects): foreign marketId, missing side
+        // id, extra side missing `long`, missing side `description`, and positional-only payload
+        // MUST ALL refuse to emit `Event::Determination`!
+        let adversarial_cases: &[(&str, &[u8])] = &[
+            (
+                "foreign_market_id",
+                br#"{"markets":[{"id":"3180461","slug":"s-foreign","closed":true,"status":"MARKET_STATUS_RESOLVED","marketSides":[{"id":"1","marketId":9999999,"description":"Yes","price":"1","long":true},{"id":"2","marketId":3180461,"description":"No","price":"0","long":false}]}]}"#,
+            ),
+            (
+                "missing_side_id",
+                br#"{"markets":[{"id":"3180461","slug":"s-noid","closed":true,"status":"MARKET_STATUS_RESOLVED","marketSides":[{"marketId":3180461,"description":"Yes","price":"1","long":true},{"id":"2","marketId":3180461,"description":"No","price":"0","long":false}]}]}"#,
+            ),
+            (
+                "extra_side_missing_long",
+                br#"{"markets":[{"id":"3180461","slug":"s-extra","closed":true,"status":"MARKET_STATUS_RESOLVED","marketSides":[{"id":"1","marketId":3180461,"description":"Yes","price":"1","long":true},{"id":"2","marketId":3180461,"description":"No","price":"0","long":false},{"id":"3","marketId":3180461,"description":"Void","price":"0"}]}]}"#,
+            ),
+            (
+                "missing_description_no_synthesis",
+                br#"{"markets":[{"id":"3180461","slug":"s-nodesc","closed":true,"status":"MARKET_STATUS_RESOLVED","marketSides":[{"id":"1","marketId":3180461,"description":"","price":"1","long":true},{"id":"2","marketId":3180461,"description":"No","price":"0","long":false}]}]}"#,
+            ),
+            (
+                "positional_only",
+                br#"{"markets":[{"id":"3180461","slug":"s-pos","closed":true,"status":"MARKET_STATUS_RESOLVED","outcomes":"[\"No\",\"Yes\"]","outcomePrices":"[\"1\",\"0\"]"}]}"#,
+            ),
+        ];
+        for (name, payload) in adversarial_cases {
+            let evs_adv = decode("rest/markets", "", 1, payload).expect("decode adv");
+            assert_eq!(
+                evs_adv.len(),
+                1,
+                "adversarial case `{name}` MUST refuse named Determination"
+            );
+            assert!(matches!(evs_adv[0], Event::ListingDeclared { .. }));
+        }
     }
 }
