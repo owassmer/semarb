@@ -1,0 +1,78 @@
+{
+  "kalshi": {
+    "catalog": ["rest/multivariate_events", "rest/events_open", "rest/events_unopened", "rest/events_closed", "rest/events_settled", "rest/markets", "rest/historical_markets", "rest/series", "rest/incentives", "rest/incentive_schedules", "rest/dlp_programs", "rest/mve_collections", "rest/milestones", "rest/structured_targets", "rest/live_data_batch", "rest/live_data_game_stats", "rest/margin_trades", "rest/weather/miami", "rest/weather/dfw", "rest/weather/houston", "rest/weather/phl-delaware-valley", "rest/weather/puget-sound", "rest/weather/sf-bay", "rest/weather/greater-boston", "rest/weather/southeast-michigan", "rest/weather/kansas-city", "rest/weather/minneapolis-st-paul", "rest/weather/nyc", "rest/weather/chicago", "rest/weather/la-coastal"],
+    "channels": {
+      "ws/v2": {
+        "json": {
+          "tag": "type",
+          "values": ["orderbook_snapshot", "orderbook_delta", "ticker", "trade", "market_lifecycle_v2", "multivariate_market_lifecycle", "cover_market_lifecycle", "event_lifecycle", "milestone_updated", "cfbenchmarks_value", "cfbenchmarks_value_5hz", "pyth_value", "rfq_created", "rfq_deleted", "rfq_batch_created", "rfq_batch_deleted"],
+          "bodies": ["msg"],
+          "metadata": ["id", "sid", "seq", "sending_ts_ms"]
+        },
+        "sbe": {
+          "schema": 1,
+          "version": 1,
+          "templates": [1, 2, 4, 5, 16, 17, 21, 22, 32, 33, 34]
+        }
+      }
+    }
+  },
+  "kalshi-margin": {
+    "catalog": ["rest/margin_markets", "rest/margin_risk_parameters", "rest/margin_corporate_actions", "rest/margin_exchange_status", "rest/margin_funding_historical"],
+    "channels": {
+      "ws/margin": {
+        "sbe": {
+          "schema": 2,
+          "version": 1,
+          "templates": [1, 2, 4, 5]
+        }
+      }
+    }
+  },
+  "coinbase": {
+    "catalog": ["rest/products"],
+    "channels": {
+      "ws/advanced": {
+        "json": {
+          "tag": "channel",
+          "values": ["heartbeats", "l2_data", "ticker", "market_trades", "status"],
+          "bodies": ["events"],
+          "metadata": ["sequence_num", "timestamp"],
+          "empty": ["client_id"]
+        }
+      }
+    }
+  },
+  "polymarket-us": {
+    "catalog": ["rest/events_open", "rest/events_closed", "rest/markets", "rest/incentives"],
+    "channels": {
+      "ws/markets": {
+        "json": {
+          "bodies": ["marketData", "marketDataLite", "trade", "heartbeat"],
+          "metadata": ["requestId", "subscriptionType", "sequence"]
+        }
+      }
+    }
+  },
+  "deribit": {
+    "catalog": ["rest/options_btc", "rest/options_eth", "rest/options_usdc", "rest/futures_btc", "rest/futures_eth", "rest/futures_usdc"]
+  },
+  "okx": {
+    "catalog": ["rest/tickers_spot", "rest/tickers_swap", "rest/mark_price_swap"]
+  },
+  "kraken": {
+    "catalog": ["rest/ticker"]
+  },
+  "polymarket-intl": {
+    "catalog": ["rest/markets_active"]
+  },
+  "cloudflare_ntp": {
+    "catalog": ["ntp/v4"]
+  },
+  "ludlow": {
+    "catalog": ["http/governing_root"]
+  },
+  "cftc": {
+    "catalog": ["http/governing_root"]
+  }
+}

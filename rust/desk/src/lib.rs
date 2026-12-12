@@ -11,6 +11,7 @@ pub mod decide;
 pub mod economic;
 pub mod execution;
 pub mod persistence;
+mod publication;
 pub mod settlement;
 pub mod shadow;
 
@@ -376,8 +377,8 @@ impl Desk {
     ///
     /// Keeps 100% of non-frame records, all `Direction::Out` frames, all private/account/custody
     /// frames (regardless of socket `account` tag), all `ibkr` (`flex/statement`, `tws/v228`),
-    /// all `venue/terms` / `governing-document`, and all `capture` runtime frames, skipping ONLY
-    /// positively content-verified public market-data/catalog frames (even when carried on an
+    /// venue terms and capture runtime frames. Skip governing bodies and declared
+    /// public market-data/catalog frames (even when carried on an
     /// authenticated WS socket whose envelope `account` holds the socket key ID) before JSON
     /// decode and retaining strictly keeper/account/custody/term events.
     /// Returns `(total_records, skipped_public_frames)`.
@@ -391,12 +392,13 @@ impl Desk {
                     origin,
                     channel,
                     direction: Direction::In,
+                    kind,
                     payload,
                     ..
                 } => {
                     (origin == "issuer" && channel == "http/governing")
                         || origin == "governing-document"
-                        || is_skippable_public_catalog_frame(origin, channel, payload)
+                        || publication::broadcast(origin, channel, *kind, payload)
                 }
                 Record::Frame { .. }
                 | Record::Began { .. }
@@ -489,170 +491,6 @@ pub struct PublicExportSummary {
     pub last_orig_seq: Option<u64>,
 }
 
-/// Explicit positive allowlist of public broadcast market-data/catalog frames that carry zero
-/// keeper/account/term/custody/quote-to-user evidence (used both to skip public catalog decode in
-/// `--keeper-only` and as the content gate for `export-public` before scrubbing socket `account`).
-/// Never admits `ibkr` (`flex/statement`, `tws/v228`), `venue/terms`, `governing-document`,
-/// `capture`, `ws/private`, `ws/user`, private REST endpoints, or any private/quote-to-user
-/// Kalshi SBE/JSON message.
-fn is_skippable_public_catalog_frame(origin: &str, channel: &str, payload: &[u8]) -> bool {
-    if channel == "venue/terms" || origin == "governing-document" {
-        return false;
-    }
-    if matches!(
-        origin,
-        "deribit" | "okx" | "kraken" | "polymarket-intl" | "cloudflare_ntp" | "ludlow" | "cftc"
-    ) {
-        return true;
-    }
-    if origin == "kalshi" && channel == "ws/v2" {
-        return is_public_kalshi_ws_payload(payload);
-    }
-    if origin == "kalshi-margin" && channel == "ws/margin" {
-        return is_public_kalshi_margin_ws_payload(payload);
-    }
-    if origin == "coinbase"
-        && matches!(
-            channel,
-            "ws/advanced" | "ws/l2" | "ws/ticker" | "ws/market_trades"
-        )
-    {
-        return !has_bytes(payload, b"\"channel\":\"user\"");
-    }
-    matches!(
-        (origin, channel),
-        (
-            "kalshi",
-            "rest/multivariate_events"
-                | "rest/events_open"
-                | "rest/events_unopened"
-                | "rest/events_closed"
-                | "rest/events_settled"
-                | "rest/markets"
-                | "rest/historical_markets"
-                | "rest/series"
-                | "rest/incentives"
-                | "rest/incentive_schedules"
-                | "rest/dlp_programs"
-                | "rest/rfqs"
-                | "rest/mve_collections"
-                | "rest/milestones"
-                | "rest/structured_targets"
-                | "rest/live_data_batch"
-                | "rest/live_data_game_stats"
-                | "rest/margin_trades"
-        ) | (
-            "kalshi-margin",
-            "rest/margin_markets"
-                | "rest/margin_risk_parameters"
-                | "rest/margin_corporate_actions"
-                | "rest/margin_exchange_status"
-                | "rest/margin_funding_historical"
-        ) | (
-            "polymarket-us",
-            "ws/markets"
-                | "rest/events_open"
-                | "rest/events_closed"
-                | "rest/markets"
-                | "rest/incentives"
-        ) | ("coinbase", "rest/products")
-    ) || (origin == "kalshi"
-        && channel.split_once('/').is_some_and(|(a, rest)| {
-            a == "rest" && rest.split_once('/').is_some_and(|(b, _)| b == "weather")
-        }))
-}
-
-fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-/// Positive content check for Kalshi `ws/v2` frames (both SBE v1 binary and JSON): admits ONLY
-/// public broadcast market-data, RFQ-creation/deletion, lifecycle, and benchmark payloads;
-/// strictly refuses every private fill, order, position, owner-orderbook, quote-to-user,
-/// execution, or unrecognized frame.
-fn is_public_kalshi_ws_payload(payload: &[u8]) -> bool {
-    if payload.is_empty() {
-        return false;
-    }
-    if payload[0] != b'{' {
-        // SBE v1 header: blockLength(u16), templateId(u16), schemaId(u16), version(u16).
-        if payload.len() < 8 {
-            return false;
-        }
-        let template_id = u16::from_le_bytes([payload[2], payload[3]]);
-        let schema_id = u16::from_le_bytes([payload[4], payload[5]]);
-        let version = u16::from_le_bytes([payload[6], payload[7]]);
-        if schema_id != 1 || version != 1 {
-            return false;
-        }
-        // Strictly public broadcast Kalshi Predictions SBE v1 templates ONLY (matching
-        // `rust/codec/src/kalshi_sbe.rs`). Refuses 3 OwnerOrderbookDelta, 6 Fill, 7 UserOrder,
-        // 8 MarketPosition, 9 OrderGroupUpdates, 18 QuoteCreated (subaccount/quote-to-user),
-        // 19 QuoteAccepted, 20 QuoteExecuted, 23 BatchQuoteCreated (subaccount),
-        // 24 RfqBatchBestQuotes (subaccount), 25 BatchQuoteAccepted, 26 RfqBatchExecuted,
-        // 27 BatchQuoteExecuted, and all unrecognized templates.
-        return matches!(
-            template_id,
-            1 | 2 | 4 | 5 | 16 | 17 | 21 | 22 | 32 | 33 | 34
-        );
-    }
-    // JSON `ws/v2`: strictly require a known public broadcast message type and zero private or
-    // quote-to-user markers.
-    for priv_marker in [
-        b"\"type\":\"fill\"".as_slice(),
-        b"\"type\":\"market_position\"".as_slice(),
-        b"\"type\":\"user_order\"".as_slice(),
-        b"\"type\":\"quote_created\"".as_slice(),
-        b"\"type\":\"quote_accepted\"".as_slice(),
-        b"\"type\":\"quote_executed\"".as_slice(),
-        b"\"type\":\"batch_quote_created\"".as_slice(),
-        b"\"type\":\"rfq_batch_best_quotes\"".as_slice(),
-        b"\"type\":\"batch_quote_accepted\"".as_slice(),
-        b"\"type\":\"batch_quote_executed\"".as_slice(),
-        b"\"type\":\"rfq_batch_executed\"".as_slice(),
-        b"\"type\":\"order_group_updates\"".as_slice(),
-    ] {
-        if has_bytes(payload, priv_marker) {
-            return false;
-        }
-    }
-    [
-        b"\"type\":\"orderbook_snapshot\"".as_slice(),
-        b"\"type\":\"orderbook_delta\"".as_slice(),
-        b"\"type\":\"ticker\"".as_slice(),
-        b"\"type\":\"trade\"".as_slice(),
-        b"\"type\":\"market_lifecycle_v2\"".as_slice(),
-        b"\"type\":\"multivariate_market_lifecycle\"".as_slice(),
-        b"\"type\":\"cover_market_lifecycle\"".as_slice(),
-        b"\"type\":\"event_lifecycle\"".as_slice(),
-        b"\"type\":\"milestone_updated\"".as_slice(),
-        b"\"type\":\"cfbenchmarks_value\"".as_slice(),
-        b"\"type\":\"cfbenchmarks_value_5hz\"".as_slice(),
-        b"\"type\":\"pyth_value\"".as_slice(),
-        b"\"type\":\"rfq_created\"".as_slice(),
-        b"\"type\":\"rfq_deleted\"".as_slice(),
-        b"\"type\":\"rfq_batch_created\"".as_slice(),
-        b"\"type\":\"rfq_batch_deleted\"".as_slice(),
-    ]
-    .iter()
-    .any(|pat| has_bytes(payload, pat))
-}
-
-/// Positive content check for `kalshi-margin` `ws/margin` frames: strictly public Kalshi Margin
-/// SBE v1 templates (`schemaId = 2`, `version = 1`; `1` snapshot, `2` delta, `4` trade, `5`
-/// ticker — strictly refusing `3` owner delta, `6` fill, `7` user order, `9` order group updates).
-fn is_public_kalshi_margin_ws_payload(payload: &[u8]) -> bool {
-    if payload.len() < 8 || payload[0] == b'{' {
-        return false;
-    }
-    let template_id = u16::from_le_bytes([payload[2], payload[3]]);
-    let schema_id = u16::from_le_bytes([payload[4], payload[5]]);
-    let version = u16::from_le_bytes([payload[6], payload[7]]);
-    schema_id == 2 && version == 1 && matches!(template_id, 1 | 2 | 4 | 5)
-}
-
 fn is_venue_term_or_doc_frame(record: &Record) -> bool {
     matches!(
         record,
@@ -694,7 +532,7 @@ pub fn is_strictly_public_frame(record: &Record) -> bool {
     if (*kind == 200 && channel == "venue/terms") || origin == "governing-document" {
         return true;
     }
-    is_skippable_public_catalog_frame(origin, channel, payload)
+    publication::broadcast(origin, channel, *kind, payload)
 }
 
 /// Project strictly public frames from `src_dir` into a brand-new, contiguous, `TapeWriter`-sealed
@@ -1106,6 +944,10 @@ mod keeper_projection_tests {
     use tape::record::{Direction, Record};
     use tape::store::{TapeConfig, TapeWriter};
 
+    fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
     #[test]
     fn keeper_only_projection_matches_full_reconcile_while_skipping_public_mve_catalog() {
         let nanos = SystemTime::now()
@@ -1207,6 +1049,85 @@ mod keeper_projection_tests {
     }
 
     #[test]
+    fn public_projection_uses_the_wire_envelope_not_nested_or_missing_tags() {
+        let public = |origin: &str, channel: &str, payload: &[u8]| {
+            is_strictly_public_frame(&Record::Frame {
+                stream_id: 1,
+                origin: origin.into(),
+                channel: channel.into(),
+                account: "socket".into(),
+                direction: Direction::In,
+                kind: 1,
+                payload: payload.to_vec(),
+            })
+        };
+        let fixture = |bytes: &[u8]| {
+            let doc: Value = serde_json::from_slice(bytes).expect("recorded evidence");
+            serde_json::to_vec_pretty(&doc["payload"]).expect("formatted payload")
+        };
+        let book = fixture(include_bytes!(
+            "../../../rows/evidence/fixtures/coinbase/ws_l2_update_cde.json"
+        ));
+        let orders = fixture(include_bytes!(
+            "../../../rows/evidence/fixtures/coinbase/account/ws_user_orders.json"
+        ));
+        let balances = fixture(include_bytes!(
+            "../../../rows/evidence/fixtures/coinbase/account/ws_futures_balance_summary.json"
+        ));
+        let broadcast = |payload: &[u8]| public("coinbase", "ws/advanced", payload);
+        assert!(broadcast(&book));
+        assert!(!broadcast(&orders));
+        assert!(!broadcast(&balances));
+        assert!(!public("coinbase", "ws/user", &book));
+        for raw in [
+            r#"{"type":"error","message":"subscription failed"}"#,
+            r#"{"channel":"unknown","events":[{"channel":"ticker"}]}"#,
+            r#"{"channel":"user","channel":"ticker","events":[]}"#,
+            r#"{"channel":"ticker","type":"error","events":[]}"#,
+            r#"{"channel":"ticker","client_id":"private","events":[]}"#,
+            r#"{"channel":"ticker","events":[]} trailing"#,
+        ] {
+            assert!(!broadcast(raw.as_bytes()), "{raw}");
+        }
+        let trade = fixture(include_bytes!(
+            "../../../rows/evidence/fixtures/kalshi/trade_print.json"
+        ));
+        assert!(public("kalshi", "ws/v2", &trade));
+        assert!(!public(
+            "kalshi",
+            "ws/v2",
+            br#"{"type": "user_order","msg":{"type":"trade"}}"#
+        ));
+        assert!(!public(
+            "kalshi",
+            "ws/v2",
+            br#"{"type":"trade","type":"fill","msg":{}}"#
+        ));
+        assert!(!public("deribit", "ws/user", &trade));
+        let print = fixture(include_bytes!(
+            "../../../rows/evidence/fixtures/polymarket-us/trade_public.json"
+        ));
+        assert!(public("polymarket-us", "ws/markets", &print));
+        assert!(!public(
+            "polymarket-us",
+            "ws/markets",
+            br#"{"trade":{},"orderSubscriptionUpdate":{}}"#
+        ));
+        assert!(!public(
+            "polymarket-us",
+            "ws/markets",
+            br#"{"trade":{},"marketData":{}}"#
+        ));
+        assert!(!publication::broadcast(
+            "kalshi",
+            "ws/v2",
+            2,
+            &[68, 0, 4, 0, 1, 0, 1, 0]
+        ));
+        assert!(!publication::broadcast("kalshi", "ws/v2", 2, &trade));
+    }
+
+    #[test]
     fn export_public_tape_excludes_all_private_and_custody_records_and_maps_lineage() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1288,7 +1209,7 @@ mod keeper_projection_tests {
                         account: "kalshi-socket-key-id".to_owned(),
                         direction: Direction::In,
                         kind: 2,
-                        payload: vec![68, 0, lo, hi, 1, 0, 1, 0],
+                        payload: [vec![68, 0, lo, hi, 1, 0, 1, 0], vec![0; 68]].concat(),
                     },
                     tape::retention::StorageClass::Rolling,
                 )])
@@ -1424,7 +1345,7 @@ mod keeper_projection_tests {
                 account: "kalshi-socket-key-id".to_owned(),
                 direction: Direction::In,
                 kind: 2,
-                payload: vec![68, 0, lo, hi, 1, 0, 1, 0],
+                payload: [vec![68, 0, lo, hi, 1, 0, 1, 0], vec![0; 68]].concat(),
             };
             let expected = matches!(tid, 1 | 2 | 4 | 5 | 16 | 17 | 21 | 22 | 32 | 33 | 34);
             assert_eq!(
@@ -1440,7 +1361,7 @@ mod keeper_projection_tests {
             account: String::new(),
             direction: Direction::In,
             kind: 2,
-            payload: vec![68, 0, 4, 0, 2, 0, 1, 0], // schemaId=2 (unknown for predictions)
+            payload: [vec![68, 0, 4, 0, 2, 0, 1, 0], vec![0; 68]].concat(), // schemaId=2 (unknown for predictions)
         };
         assert!(!is_strictly_public_frame(&bad_schema));
 
@@ -1456,7 +1377,7 @@ mod keeper_projection_tests {
                 account: "kalshi-margin-socket-key-id".to_owned(),
                 direction: Direction::In,
                 kind: 2,
-                payload: vec![74, 0, lo, hi, 2, 0, 1, 0],
+                payload: [vec![74, 0, lo, hi, 2, 0, 1, 0], vec![0; 74]].concat(),
             };
             let expected = matches!(tid, 1 | 2 | 4 | 5);
             assert_eq!(
@@ -1472,7 +1393,7 @@ mod keeper_projection_tests {
             account: String::new(),
             direction: Direction::In,
             kind: 2,
-            payload: vec![74, 0, 4, 0, 1, 0, 1, 0], // schemaId=1 (wrong for margin)
+            payload: [vec![74, 0, 4, 0, 1, 0, 1, 0], vec![0; 74]].concat(), // schemaId=1 (wrong for margin)
         };
         assert!(!is_strictly_public_frame(&bad_margin_schema));
 
