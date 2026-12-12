@@ -41,9 +41,11 @@ impl PendingSubmission {
         };
         let len = u32::try_from(trimmed.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "reply too long"))?;
-        self.stream.write_all(&[if accepted { 1u8 } else { 0u8 }])?;
-        self.stream.write_all(&len.to_le_bytes())?;
-        self.stream.write_all(trimmed)?;
+        let mut message = Vec::with_capacity(5 + trimmed.len());
+        message.push(u8::from(accepted));
+        message.extend_from_slice(&len.to_le_bytes());
+        message.extend_from_slice(trimmed);
+        self.stream.write_all(&message)?;
         self.stream.flush()
     }
 }
@@ -148,6 +150,18 @@ impl AsFd for Incoming {
 }
 
 impl Incoming {
+    pub fn payload_bytes(&self) -> usize {
+        self.payload.len()
+    }
+
+    pub fn reject(self, reason: &str) {
+        let _ = PendingSubmission {
+            payload: Vec::new(),
+            stream: self.stream,
+        }
+        .reply(false, reason);
+    }
+
     pub fn expires(&self) -> Instant {
         self.expires
     }
@@ -194,7 +208,8 @@ impl Incoming {
         if Instant::now() >= self.expires {
             return Err(expired());
         }
-        self.stream.set_nonblocking(false)?;
+        // Keep the order lane nonblocking for replies too. The synchronous
+        // decision recorder sets its own blocking mode before advancing.
         Ok(Progress::Complete(PendingSubmission {
             payload: self.payload,
             stream: self.stream,

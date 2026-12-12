@@ -118,6 +118,16 @@ impl WakeablePoll {
         sockets: &[BorrowedFd<'_>],
         timeout: Duration,
     ) -> io::Result<(Vec<usize>, bool)> {
+        self.wait_io(sockets, timeout, |_| false)
+    }
+
+    /// Read readiness plus output readiness for streams with pending TLS output.
+    pub fn wait_io(
+        &self,
+        sockets: &[BorrowedFd<'_>],
+        timeout: Duration,
+        writable: impl Fn(usize) -> bool,
+    ) -> io::Result<(Vec<usize>, bool)> {
         let deadline = Instant::now() + timeout;
         loop {
             let rem = match deadline.checked_duration_since(Instant::now()) {
@@ -129,8 +139,12 @@ impl WakeablePoll {
                 tv_nsec: i64::from(rem.subsec_nanos()),
             };
             let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(sockets.len() + 1);
-            for fd in sockets {
-                fds.push(PollFd::new(fd, PollFlags::IN));
+            for (index, fd) in sockets.iter().enumerate() {
+                let mut flags = PollFlags::IN;
+                if writable(index) {
+                    flags |= PollFlags::OUT;
+                }
+                fds.push(PollFd::new(fd, flags));
             }
             fds.push(PollFd::new(&self.read_end, PollFlags::IN));
             match poll(&mut fds, Some(&ts)) {
@@ -144,7 +158,7 @@ impl WakeablePoll {
                     let mut ready = Vec::new();
                     for (idx, pfd) in fds[..sockets.len()].iter().enumerate() {
                         let rev = pfd.revents();
-                        if rev.contains(PollFlags::IN)
+                        if rev.intersects(PollFlags::IN | PollFlags::OUT)
                             || rev.contains(PollFlags::HUP)
                             || rev.contains(PollFlags::ERR)
                             || rev.contains(PollFlags::NVAL)

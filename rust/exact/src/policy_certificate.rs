@@ -1182,7 +1182,11 @@ fn check_policy_nonnegative(policy: &[Q]) -> Verdict<()> {
     Verdict::Established { checked: () }
 }
 
-fn check_information_policy(model: &PolicyModel, policy: &[Q]) -> Verdict<()> {
+/// Check only the information and probability constraints of a fixed policy.
+/// Call after `derive_policy_moments` on this same model: that call validates
+/// state indices, unique decision tags, structural support and funding.
+/// This function in isolation does not license any economic path.
+pub fn check_information_policy(model: &PolicyModel, policy: &[Q]) -> Verdict<()> {
     if policy.len() != model.actions.len() {
         return rejected(RejectReason::DimensionMismatch);
     }

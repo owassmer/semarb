@@ -75,6 +75,55 @@ impl Manifest {
     }
 }
 
+pub const VERIFIER_CHANNEL: &str = "order/verifier";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Verifier {
+    pub protocol: String,
+    pub binary_sha256: [u8; 32],
+    pub run_id: u64,
+}
+
+impl Verifier {
+    pub fn record(&self) -> Result<tape::record::Record, String> {
+        Ok(tape::record::Record::Frame {
+            stream_id: 0,
+            origin: "capture".into(),
+            channel: VERIFIER_CHANNEL.into(),
+            account: String::new(),
+            direction: tape::record::Direction::In,
+            kind: 1,
+            payload: serde_json::to_vec(self).map_err(|e| e.to_string())?,
+        })
+    }
+    pub fn decode(env: &tape::record::Envelope) -> Result<Self, String> {
+        let tape::record::Record::Frame {
+            stream_id: 0,
+            origin,
+            channel,
+            account,
+            direction: tape::record::Direction::In,
+            kind: 1,
+            payload,
+        } = &env.record
+        else {
+            return Err("invalid verifier frame".into());
+        };
+        let v: Self = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        if origin != "capture"
+            || channel != VERIFIER_CHANNEL
+            || !account.is_empty()
+            || v.protocol != crate::admission::PROTOCOL
+            || v.run_id == 0
+            || v.binary_sha256 == [0; 32]
+        {
+            return Err("invalid verifier protocol or identity".into());
+        }
+        Ok(v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

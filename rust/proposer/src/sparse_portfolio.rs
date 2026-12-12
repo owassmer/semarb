@@ -155,83 +155,146 @@ pub fn solve_with_slack_basis(
     c: &[Q],
     native_columns: usize,
 ) -> Result<SparseSolution, ProposerError> {
-    if matrix.rows != b.len()
-        || matrix.columns != c.len()
-        || matrix.columns != native_columns + matrix.rows
-    {
-        return Err(invalid("sparse slack-basis dimensions disagree"));
-    }
-    if b.iter().any(Q::is_negative) || c[native_columns..].iter().any(|q| !q.is_zero()) {
-        return Err(invalid(
-            "native sparse basis requires nonnegative bounds and zero-cost identity slacks",
-        ));
-    }
-    let mut rows = vec![BTreeMap::new(); matrix.rows];
-    let mut inverse = vec![BTreeSet::new(); matrix.columns];
-    let mut slack_seen = vec![false; matrix.rows];
-    let mut previous = None;
-    for entry in &matrix.coefficients {
-        if entry.row >= matrix.rows
-            || entry.column >= matrix.columns
-            || entry.value.is_zero()
-            || previous.is_some_and(|p| p >= (entry.row, entry.column))
+    let mut tableau = Tableau::new(matrix, b, c, native_columns)?;
+    tableau.primal()?;
+    tableau.solution(matrix, b, c)
+}
+
+/// A sparse dictionary x_B = rhs − rows x_N. The inverse index is updated
+/// on every pivot, including when elimination cancels a coefficient exactly.
+struct Tableau {
+    rows: Vec<BTreeMap<usize, Q>>,
+    inverse: Vec<BTreeSet<usize>>,
+    rhs: Vec<Q>,
+    basic: Vec<usize>,
+    reduced: BTreeMap<usize, Q>,
+    negative: BTreeSet<usize>,
+    pivots: usize,
+}
+
+impl Tableau {
+    fn new(
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+        native_columns: usize,
+    ) -> Result<Self, ProposerError> {
+        if matrix.rows != b.len()
+            || matrix.columns != c.len()
+            || matrix.columns
+                != native_columns
+                    .checked_add(matrix.rows)
+                    .ok_or_else(|| invalid("slack dimensions overflow"))?
         {
+            return Err(invalid("sparse slack-basis dimensions disagree"));
+        }
+        if b.iter().any(Q::is_negative) || c[native_columns..].iter().any(|q| !q.is_zero()) {
             return Err(invalid(
-                "sparse matrix coordinates must be distinct, nonzero and ordered",
+                "native sparse basis requires nonnegative bounds and zero-cost identity slacks",
             ));
         }
-        previous = Some((entry.row, entry.column));
-        if entry.column >= native_columns {
-            if entry.column != native_columns + entry.row || entry.value != Q::one() {
-                return Err(invalid("native slack basis is not identity"));
+        let mut rows = vec![BTreeMap::new(); matrix.rows];
+        let mut inverse = vec![BTreeSet::new(); matrix.columns];
+        let mut slack_seen = vec![false; matrix.rows];
+        let mut previous = None;
+        for entry in &matrix.coefficients {
+            if entry.row >= matrix.rows
+                || entry.column >= matrix.columns
+                || entry.value.is_zero()
+                || previous.is_some_and(|p| p >= (entry.row, entry.column))
+            {
+                return Err(invalid(
+                    "sparse matrix coordinates must be distinct, nonzero and ordered",
+                ));
             }
-            slack_seen[entry.row] = true;
-        } else {
-            replace_coefficient(
-                &mut rows,
-                &mut inverse,
-                entry.row,
-                entry.column,
-                entry.value.clone(),
-            );
-        }
-    }
-    if slack_seen.iter().any(|seen| !seen) {
-        return Err(invalid("native slack column is missing"));
-    }
-    let mut rhs = b.to_vec();
-    let mut basic: Vec<usize> = (native_columns..matrix.columns).collect();
-    let mut reduced: BTreeMap<usize, Q> = c
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| !v.is_zero())
-        .map(|(i, v)| (i, v.clone()))
-        .collect();
-    let mut negative: BTreeSet<usize> = reduced
-        .iter()
-        .filter(|(_, v)| v.is_negative())
-        .map(|(&j, _)| j)
-        .collect();
-    let mut pivots = 0usize;
-    while let Some(entering) = negative.iter().next().copied() {
-        let mut leaving: Option<(usize, Q)> = None;
-        for &i in &inverse[entering] {
-            let coefficient = &rows[i][&entering];
-            if !coefficient.is_positive() {
-                continue;
-            }
-            let ratio = q_div(&rhs[i], coefficient)?;
-            if leaving.as_ref().is_none_or(|(row, current)| {
-                q_lt(&ratio, current) || (ratio == *current && basic[i] < basic[*row])
-            }) {
-                leaving = Some((i, ratio));
+            previous = Some((entry.row, entry.column));
+            if entry.column >= native_columns {
+                if entry.column != native_columns + entry.row || entry.value != Q::one() {
+                    return Err(invalid("native slack basis is not identity"));
+                }
+                slack_seen[entry.row] = true;
+            } else {
+                replace_coefficient(
+                    &mut rows,
+                    &mut inverse,
+                    entry.row,
+                    entry.column,
+                    entry.value.clone(),
+                );
             }
         }
-        let Some((pivot_row, next_rhs)) = leaving else {
-            return Err(invalid(
-                "native sparse relaxation has an improving unbounded ray",
-            ));
-        };
+        if slack_seen.iter().any(|seen| !seen) {
+            return Err(invalid("native slack column is missing"));
+        }
+        let rhs = b.to_vec();
+        let basic: Vec<usize> = (native_columns..matrix.columns).collect();
+        let reduced: BTreeMap<usize, Q> = c
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_zero())
+            .map(|(i, v)| (i, v.clone()))
+            .collect();
+        let negative: BTreeSet<usize> = reduced
+            .iter()
+            .filter(|(_, v)| v.is_negative())
+            .map(|(&j, _)| j)
+            .collect();
+
+        Ok(Self {
+            rows,
+            inverse,
+            rhs,
+            basic,
+            reduced,
+            negative,
+            pivots: 0,
+        })
+    }
+
+    fn primal(&mut self) -> Result<(), ProposerError> {
+        while let Some(entering) = self.negative.iter().next().copied() {
+            let mut leaving: Option<(usize, Q)> = None;
+            for &i in &self.inverse[entering] {
+                let coefficient = &self.rows[i][&entering];
+                if !coefficient.is_positive() {
+                    continue;
+                }
+                let ratio = q_div(&self.rhs[i], coefficient)?;
+                if leaving.as_ref().is_none_or(|(row, current)| {
+                    q_lt(&ratio, current) || (ratio == *current && self.basic[i] < self.basic[*row])
+                }) {
+                    leaving = Some((i, ratio));
+                }
+            }
+            let Some((pivot_row, next_rhs)) = leaving else {
+                return Err(invalid(
+                    "native sparse relaxation has an improving unbounded ray",
+                ));
+            };
+            self.pivot(pivot_row, entering, next_rhs)?;
+        }
+        Ok(())
+    }
+
+    fn pivot(
+        &mut self,
+        pivot_row: usize,
+        entering: usize,
+        next_rhs: Q,
+    ) -> Result<(), ProposerError> {
+        self.pivots = self
+            .pivots
+            .checked_add(1)
+            .ok_or_else(|| invalid("pivot counter exceeded addressable memory"))?;
+        let Self {
+            rows,
+            inverse,
+            basic,
+            rhs,
+            negative,
+            reduced,
+            ..
+        } = self;
         let leaving_column = basic[pivot_row];
         let divisor = rows[pivot_row][&entering].clone();
         let mut pivot = BTreeMap::new();
@@ -257,7 +320,7 @@ pub fn solve_with_slack_basis(
         basic[pivot_row] = entering;
         for i in affected {
             let multiplier = rows[i][&entering].clone();
-            replace_coefficient(&mut rows, &mut inverse, i, entering, Q::zero());
+            replace_coefficient(rows, inverse, i, entering, Q::zero());
             rhs[i] = rhs[i].sub(&multiplier.mul(&next_rhs));
             for (&column, value) in &pivot {
                 // A sparse coordinate absent from the map denotes the additive zero.
@@ -266,8 +329,8 @@ pub fn solve_with_slack_basis(
                     None => Q::zero(),
                 };
                 replace_coefficient(
-                    &mut rows,
-                    &mut inverse,
+                    rows,
+                    inverse,
                     i,
                     column,
                     current.sub(&multiplier.mul(value)),
@@ -275,9 +338,10 @@ pub fn solve_with_slack_basis(
             }
         }
         inverse[entering].clear();
-        let multiplier = reduced
-            .remove(&entering)
-            .ok_or_else(|| invalid("entering objective coordinate disappeared"))?;
+        // A dual pivot may enter a zero reduced-cost column.
+        let Some(multiplier) = reduced.remove(&entering) else {
+            return Ok(());
+        };
         negative.remove(&entering);
         for (&column, value) in &pivot {
             let current = match reduced.get(&column) {
@@ -296,33 +360,127 @@ pub fn solve_with_slack_basis(
                 reduced.insert(column, next);
             }
         }
-        pivots = pivots
-            .checked_add(1)
-            .ok_or_else(|| invalid("pivot counter exceeded addressable memory"))?;
+        Ok(())
     }
-    let mut primal = vec![Q::zero(); matrix.columns];
-    for (row, &column) in basic.iter().enumerate() {
-        primal[column] = rhs[row].clone();
+
+    /// Append one zero-cost slack in the current basis. Its dual multiplier
+    /// starts at zero; only primal feasibility can be lost. Eliminate the old
+    /// basics with their *current* rows, not the original constraint matrix.
+    fn append(&mut self, entries: &[SparseCoefficient], bound: &Q) -> Result<(), ProposerError> {
+        let slack = self.inverse.len();
+        let index = self.rows.len();
+        let mut row = BTreeMap::new();
+        for e in entries {
+            if e.row != index
+                || e.column >= slack
+                || e.value.is_zero()
+                || row.insert(e.column, e.value.clone()).is_some()
+            {
+                return Err(invalid("invalid incoming sparse master row"));
+            }
+        }
+        let mut rhs = bound.clone();
+        for (i, col) in self.basic.iter().enumerate() {
+            let Some(k) = row.remove(col) else {
+                continue;
+            };
+            rhs = rhs.sub(&k.mul(&self.rhs[i]));
+            for (&j, v) in &self.rows[i] {
+                // Absence from a sparse row denotes the additive identity.
+                let old = match row.remove(&j) {
+                    Some(x) => x,
+                    None => Q::zero(),
+                };
+                let next = old.sub(&k.mul(v));
+                if !next.is_zero() {
+                    row.insert(j, next);
+                }
+            }
+        }
+        for j in row.keys() {
+            self.inverse[*j].insert(index);
+        }
+        self.inverse.push(BTreeSet::new());
+        self.basic.push(slack);
+        self.rows.push(row);
+        self.rhs.push(rhs);
+        Ok(())
     }
-    let dual: Vec<Q> = (0..matrix.rows)
-        .map(|row| match reduced.get(&(native_columns + row)) {
-            Some(value) => value.neg(),
-            None => Q::zero(),
+
+    /// Bland's rule on the dual dictionary: smallest negative basic ID,
+    /// then the minimum reduced-cost ratio with smallest column on ties.
+    fn dual(&mut self) -> Result<(), ProposerError> {
+        loop {
+            if !self.negative.is_empty() {
+                return Err(invalid("dual simplex lost dual feasibility"));
+            }
+            let Some(i) = (0..self.basic.len())
+                .filter(|&r| self.rhs[r].is_negative())
+                .min_by_key(|&r| self.basic[r])
+            else {
+                return Ok(());
+            };
+            let mut best: Option<(usize, Q)> = None;
+            for (&j, a) in &self.rows[i] {
+                if !a.is_negative() {
+                    continue;
+                }
+                // Missing dictionary coordinates are algebraic zeros. A zero
+                // ratio is minimal and columns are visited in ascending order.
+                let Some(c) = self.reduced.get(&j) else {
+                    best = Some((j, Q::zero()));
+                    break;
+                };
+                let ratio = q_div(c, &a.neg())?;
+                if best.as_ref().is_none_or(|(_, b)| q_lt(&ratio, b)) {
+                    best = Some((j, ratio));
+                }
+            }
+            let (j, _) =
+                best.ok_or_else(|| invalid("appended cut makes sparse master infeasible"))?;
+            let rhs = q_div(&self.rhs[i], &self.rows[i][&j])?;
+            self.pivot(i, j, rhs)?;
+        }
+    }
+
+    fn solution(
+        &self,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+    ) -> Result<SparseSolution, ProposerError> {
+        let native_columns = matrix.columns - matrix.rows;
+        let Self {
+            basic,
+            rhs,
+            reduced,
+            ..
+        } = self;
+        let pivots = self.pivots;
+        let mut primal = vec![Q::zero(); matrix.columns];
+        for (row, &column) in basic.iter().enumerate() {
+            primal[column] = rhs[row].clone();
+        }
+        let dual: Vec<Q> = (0..matrix.rows)
+            .map(|row| match reduced.get(&(native_columns + row)) {
+                Some(value) => value.neg(),
+                None => Q::zero(),
+            })
+            .collect();
+        let checked = verdict_to_result(check_sparse_lp(matrix, b, c, &primal, &dual))?;
+        if !checked.gap.is_zero() {
+            return Err(ProposerError::VerificationFailed(
+                "sparse simplex returned a nonzero primal-dual gap".to_owned(),
+            ));
+        }
+        let objective = checked.primal_objective;
+        Ok(SparseSolution {
+            primal,
+            dual,
+            objective,
+            pivots,
         })
-        .collect();
-    let checked = verdict_to_result(check_sparse_lp(matrix, b, c, &primal, &dual))?;
-    if !checked.gap.is_zero() {
-        return Err(ProposerError::VerificationFailed(
-            "sparse simplex returned a nonzero primal-dual gap".to_owned(),
-        ));
     }
-    let objective = dot(c, &primal)?;
-    Ok(SparseSolution {
-        primal,
-        dual,
-        objective,
-        pivots,
-    })
 }
 
 /// Full-simplex robust static growth has the optimizer of worst-case native cash wealth.
@@ -645,35 +803,81 @@ fn round_search_cut(
     Ok(())
 }
 
-/// Maximize the minimum of the accumulated upper tangents. A shifted objective coordinate
-/// keeps an identity-slack feasible basis even when growth or a tangent intercept is negative.
-/// The shift never excludes the known feasible incumbent's lower bound.
-fn solve_joint_master(
-    problem: &SparseGrowthProblem,
-    native_columns: usize,
-    cuts: &[JointUpperCut],
-    incumbent_lower: &Q,
-    intercept_quantum: &PosQ,
-) -> Result<JointMaster, ProposerError> {
-    let original_rows = problem.portfolio_a.rows;
-    let master_native = native_columns
-        .checked_add(1)
-        .ok_or_else(|| invalid("master size"))?;
-    let rows = original_rows
-        .checked_add(cuts.len())
-        .ok_or_else(|| invalid("master size"))?;
-    let columns = master_native
-        .checked_add(rows)
-        .ok_or_else(|| invalid("master size"))?;
-    // The coordinate shift is not an economic bound. Round it downward onto the cut grid
-    // so it stays below the incumbent while keeping large log-series denominators out of
-    // every master RHS. All cut intercepts lie on this same grid.
-    let mut baseline = exact::amount::Rounding::Down.apply(intercept_quantum, incumbent_lower);
-    for cut in cuts {
-        if q_lt(&cut.constant, &baseline) {
-            baseline = cut.constant.clone();
+/// Lives only inside one proposal: rows, objective, scales and law are
+/// immutable borrows. The only possible edit is appending a new tangent and
+/// its slack. A new evidence cut or revision always constructs a fresh master.
+struct CutMaster<'a> {
+    problem: &'a SparseGrowthProblem,
+    native: usize,
+    baseline: Q,
+    cuts: Vec<JointUpperCut>,
+    matrix: SparseMatrix,
+    bounds: Vec<Q>,
+    objective: Vec<Q>,
+    tableau: Tableau,
+}
+
+impl<'a> CutMaster<'a> {
+    fn new(
+        problem: &'a SparseGrowthProblem,
+        native_columns: usize,
+        lower: &Q,
+        quantum: &PosQ,
+    ) -> Result<Self, ProposerError> {
+        let master_native = native_columns
+            .checked_add(1)
+            .ok_or_else(|| invalid("master size"))?;
+        let rows = problem.portfolio_a.rows;
+        let columns = master_native
+            .checked_add(rows)
+            .ok_or_else(|| invalid("master size"))?;
+        if problem.portfolio_a.columns != columns - 1 {
+            return Err(invalid("master native dimensions"));
         }
-        if cut.coefficients.len() != problem.portfolio_a.columns
+        let mut coefficients = Vec::new();
+        for coefficient in &problem.portfolio_a.coefficients {
+            coefficients.push(SparseCoefficient {
+                row: coefficient.row,
+                column: if coefficient.column < native_columns {
+                    coefficient.column
+                } else {
+                    coefficient
+                        .column
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("master size"))?
+                },
+                value: coefficient.value.clone(),
+            });
+        }
+
+        let matrix = SparseMatrix {
+            rows,
+            columns,
+            coefficients,
+        };
+        let bounds = problem.portfolio_b.clone();
+        let mut objective = vec![Q::zero(); columns];
+        objective[native_columns] = Q::one().neg();
+        let tableau = Tableau::new(&matrix, &bounds, &objective, master_native)?;
+        Ok(Self {
+            problem,
+            native: native_columns,
+            baseline: exact::amount::Rounding::Down.apply(quantum, lower),
+            cuts: Vec::new(),
+            matrix,
+            bounds,
+            objective,
+            tableau,
+        })
+    }
+
+    /// Shift once, below the first certified lower bound. The incumbent
+    /// remains feasible under every upper tangent. Later *raw* right-hand
+    /// sides can be negative: dual simplex restores feasibility in basis
+    /// coordinates, without altering the objective, law or original rows.
+    fn append(&mut self, cut: JointUpperCut) -> Result<(), ProposerError> {
+        let native_columns = self.native;
+        if cut.coefficients.len() != self.problem.portfolio_a.columns
             || cut.coefficients[native_columns..]
                 .iter()
                 .any(|q| !q.is_zero())
@@ -682,25 +886,16 @@ fn solve_joint_master(
                 "joint tangent assigns a value to a constraint slack",
             ));
         }
-    }
-    let mut coefficients = Vec::new();
-    for coefficient in &problem.portfolio_a.coefficients {
-        coefficients.push(SparseCoefficient {
-            row: coefficient.row,
-            column: if coefficient.column < native_columns {
-                coefficient.column
-            } else {
-                coefficient
-                    .column
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("master size"))?
-            },
-            value: coefficient.value.clone(),
-        });
-    }
-    let mut b = problem.portfolio_b.clone();
-    for (index, cut) in cuts.iter().enumerate() {
-        let row = original_rows + index;
+        if self.cuts.is_empty() && q_lt(&cut.constant, &self.baseline) {
+            self.baseline = cut.constant.clone();
+        }
+        let bound = cut.constant.sub(&self.baseline);
+        let row = self.matrix.rows;
+        let slack = self.matrix.columns;
+        self.matrix.columns = slack.checked_add(1).ok_or_else(|| invalid("master size"))?;
+        self.matrix.rows += 1;
+        let coefficients = &mut self.matrix.coefficients;
+        let start = coefficients.len();
         for (column, value) in cut.coefficients[..native_columns].iter().enumerate() {
             if !value.is_zero() {
                 coefficients.push(SparseCoefficient {
@@ -715,77 +910,88 @@ fn solve_joint_master(
             column: native_columns,
             value: Q::one(),
         });
+
+        self.tableau.append(&coefficients[start..], &bound)?;
         coefficients.push(SparseCoefficient {
             row,
-            column: master_native + row,
+            column: slack,
             value: Q::one(),
         });
-        b.push(cut.constant.sub(&baseline));
+        self.bounds.push(bound);
+        self.objective.push(Q::zero());
+        if self.cuts.is_empty() {
+            self.tableau.primal()?;
+        } else {
+            self.tableau.dual()?;
+        }
+        self.cuts.push(cut);
+        Ok(())
     }
-    let mut objective = vec![Q::zero(); columns];
-    objective[native_columns] = Q::one().neg();
-    let master = solve_with_slack_basis(
-        &SparseMatrix {
-            rows,
-            columns,
-            coefficients,
-        },
-        &b,
-        &objective,
-        master_native,
-    )?;
-    let mut candidate = master.primal[..native_columns].to_vec();
-    candidate.extend_from_slice(&master.primal[master_native..master_native + original_rows]);
-    let raw_weights: Vec<Q> = master.dual[original_rows..].iter().map(Q::neg).collect();
-    let mass = raw_weights.iter().fold(Q::zero(), |sum, q| sum.add(q));
-    if !mass.is_positive() {
-        return Err(invalid("joint master has no adverse-law mixture"));
-    }
-    let weights = raw_weights
-        .iter()
-        .map(|weight| q_div(weight, &mass))
-        .collect::<Result<Vec<_>, _>>()?;
-    let lift = weighted_lift(
-        &cuts.iter().map(|cut| cut.lift.clone()).collect::<Vec<_>>(),
-        &weights,
-    )?;
-    let law = required(matrix_vector(&problem.credal.projection, &lift))?;
-    let scaled_law = required(transpose_vector(
-        &cuts
+
+    fn solve(&mut self) -> Result<JointMaster, ProposerError> {
+        let problem = self.problem;
+        let original_rows = problem.portfolio_a.rows;
+        let native_columns = self.native;
+        let master_native = self.native + 1;
+        let cuts = &self.cuts;
+        let baseline = &self.baseline;
+        let master = self
+            .tableau
+            .solution(&self.matrix, &self.bounds, &self.objective)?;
+        self.tableau.pivots = 0;
+        let mut candidate = master.primal[..native_columns].to_vec();
+        candidate.extend_from_slice(&master.primal[master_native..master_native + original_rows]);
+        let raw_weights: Vec<Q> = master.dual[original_rows..].iter().map(Q::neg).collect();
+        let mass = raw_weights.iter().fold(Q::zero(), |sum, q| sum.add(q));
+        if !mass.is_positive() {
+            return Err(invalid("joint master has no adverse-law mixture"));
+        }
+        let weights = raw_weights
             .iter()
-            .map(|cut| cut.scaled_law.clone())
-            .collect::<Vec<_>>(),
-        &weights,
-        law.len(),
-    ))?;
-    let reference = law
-        .iter()
-        .zip(&scaled_law)
-        .map(|(probability, slope)| {
-            if probability.is_zero() && slope.is_zero() {
-                // A zero-mass outcome contributes no tangent term. One is a positive dual
-                // reference, not a cash state; the candidate still has to survive this row.
-                Ok(Q::one())
-            } else if probability.is_positive() && slope.is_positive() {
-                q_div(probability, slope)
-            } else {
-                Err(invalid(
-                    "joint tangent mixture has inconsistent probability and slope",
-                ))
-            }
+            .map(|weight| q_div(weight, &mass))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lift = weighted_lift(
+            &cuts.iter().map(|cut| cut.lift.clone()).collect::<Vec<_>>(),
+            &weights,
+        )?;
+        let law = required(matrix_vector(&problem.credal.projection, &lift))?;
+        let scaled_law = required(transpose_vector(
+            &cuts
+                .iter()
+                .map(|cut| cut.scaled_law.clone())
+                .collect::<Vec<_>>(),
+            &weights,
+            law.len(),
+        ))?;
+        let reference = law
+            .iter()
+            .zip(&scaled_law)
+            .map(|(probability, slope)| {
+                if probability.is_zero() && slope.is_zero() {
+                    // A zero-mass outcome contributes no tangent term. One is a positive dual
+                    // reference, not a cash state; the candidate still has to survive this row.
+                    Ok(Q::one())
+                } else if probability.is_positive() && slope.is_positive() {
+                    q_div(probability, slope)
+                } else {
+                    Err(invalid(
+                        "joint tangent mixture has inconsistent probability and slope",
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Normalize the source-row master dual by the cut mass. Its bound for the weighted
+        // affine cuts is baseline - objective / mass, including the case where the shifted
+        // improvement coordinate is zero and the cut mass is greater than one.
+        let weighted_upper = baseline.sub(&q_div(&master.objective, &mass)?);
+        Ok(JointMaster {
+            solution: master,
+            candidate,
+            lift,
+            reference,
+            weighted_upper,
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    // Normalize the source-row master dual by the cut mass. Its bound for the weighted
-    // affine cuts is baseline - objective / mass, including the case where the shifted
-    // improvement coordinate is zero and the cut mass is greater than one.
-    let weighted_upper = baseline.sub(&q_div(&master.objective, &mass)?);
-    Ok(JointMaster {
-        solution: master,
-        candidate,
-        lift,
-        reference,
-        weighted_upper,
-    })
+    }
 }
 
 fn portfolio_wealth(
@@ -948,7 +1154,6 @@ pub fn propose_joint_portfolio(
     let mut reference = portfolio_wealth(&base, &exposure, &current)?;
     let mut terms = accurate_log_terms(&reference, terms, maximum_gap)?;
     let mut best = certify_joint_portfolio(problem, &current, &reference, native_columns, terms)?;
-    let mut cuts = Vec::new();
     let mut evaluated = Vec::new();
     // A search target needs only enough rational precision to produce a new feasible point.
     // Start coarse and refine on an actual repeated point; final accuracy belongs to the
@@ -956,6 +1161,12 @@ pub fn propose_joint_portfolio(
     let mut grid = PosMag::one();
     let intercept_quantum = q_pos_from_q(&q_div(maximum_gap, &Q::from_u64(4))?)?;
     let two = PosMag::from_u64(2).expect("two is positive");
+    let mut search = CutMaster::new(
+        problem,
+        native_columns,
+        &best.checked.lower,
+        &intercept_quantum,
+    )?;
     let mut iterations = 0usize;
     let mut pivots = 0usize;
     let status = 'search: loop {
@@ -965,7 +1176,7 @@ pub fn propose_joint_portfolio(
         iterations = iterations
             .checked_add(1)
             .ok_or_else(|| invalid("joint iteration count"))?;
-        profile.iteration(iterations, cuts.len(), terms, &reference);
+        profile.iteration(iterations, search.cuts.len(), terms, &reference);
         terms = accurate_log_terms(&reference, terms, maximum_gap)?;
         let oracle = certify_joint_portfolio(problem, &current, &reference, native_columns, terms)?;
         if q_lt(&best.checked.lower, &oracle.checked.lower) {
@@ -979,23 +1190,20 @@ pub fn propose_joint_portfolio(
         }
         let mut cut = upper_cut(problem, &oracle)?;
         round_search_cut(&mut cut, &intercept_quantum, &profile)?;
-        let repeated = cuts.contains(&cut);
+        let repeated = search.cuts.contains(&cut);
+        let timing = JointProfile::new();
         if !repeated {
-            cuts.push(cut);
+            search.append(cut)?;
         }
+        timing.mark("master_reoptimize");
         // Native portfolios can have the same wealth and tangent while differing in fee,
         // reserve, support or slack coordinates. Remember every evaluated feasible point;
         // otherwise a repeated cut can leave the proposal grid replaying an unrecorded point.
         if !evaluated.contains(&current) {
             evaluated.push(current.clone());
         }
-        let master = solve_joint_master(
-            problem,
-            native_columns,
-            &cuts,
-            &best.checked.lower,
-            &intercept_quantum,
-        )?;
+        let master = search.solve()?;
+        timing.mark("master_checked");
         profile.mark("upper_cut_master");
         pivots = pivots
             .checked_add(master.solution.pivots)
@@ -1241,9 +1449,12 @@ mod joint_tests {
                 cut
             })
             .collect::<Vec<_>>();
-        let master =
-            solve_joint_master(&problem, 2, &cuts, &certificates[0].checked.lower, &quantum)
-                .unwrap();
+        let mut search =
+            CutMaster::new(&problem, 2, &certificates[0].checked.lower, &quantum).unwrap();
+        for cut in &cuts {
+            search.append(cut.clone()).unwrap();
+        }
+        let master = search.solve().unwrap();
         // Symmetric active cuts have equal master weights. Their mixed probability is
         // 1/2 and their mixed p/r is 4/9 on each outcome, giving reference wealth 9/8.
         assert!(master.reference == vec![ratio(9, 8); 2]);
@@ -1271,6 +1482,88 @@ mod joint_tests {
         let independently_checked =
             verdict_to_result(check_sparse_growth(&problem, &compressed.witness)).unwrap();
         assert!(independently_checked == compressed.checked);
+    }
+
+    #[test]
+    fn incremental_dual_matches_every_cold_dense_optimum() {
+        // The later tangent need not be feasible at the old optimum, or
+        // even have a nonnegative shifted intercept. Include exact ties,
+        // zero reduced costs, repeated rows and constrained zero capacity.
+        for capacity in 0..4 {
+            for slope in 0..4 {
+                let mut problem = correlated_control();
+                problem.portfolio_b[0] = Q::from_u64(capacity);
+                let mut search = CutMaster::new(&problem, 2, &Q::zero(), &PosQ::one()).unwrap();
+                let slopes = [
+                    (5, 0, 0),
+                    (4, 0, -1),
+                    (3, -1, 0),
+                    (3, -1, 0),
+                    (2, 1, -slope),
+                    (1, -slope, 2),
+                    (0, 1, 1),
+                ];
+                for (k, (c, x, y)) in slopes.into_iter().enumerate() {
+                    let cut = JointUpperCut {
+                        constant: Q::from_u64(c),
+                        coefficients: vec![
+                            crate::qmath::q_from_i64(x),
+                            crate::qmath::q_from_i64(y),
+                            Q::zero(),
+                        ],
+                        lift: vec![ratio(1, 2); 2],
+                        scaled_law: vec![ratio(1, 2); 2],
+                    };
+                    search.append(cut).unwrap();
+                    let answer = search.solve().unwrap();
+                    let matrix = &search.matrix;
+                    let mut dense = vec![vec![Q::zero(); matrix.columns]; matrix.rows];
+                    for entry in &matrix.coefficients {
+                        dense[entry.row][entry.column] = entry.value.clone();
+                    }
+                    let lp = StandardFormLp::build(
+                        dense,
+                        search.bounds.clone(),
+                        search.objective.clone(),
+                    )
+                    .unwrap();
+                    let LpSolution::Optimal { objective, .. } = solve_standard_form(&lp).unwrap()
+                    else {
+                        panic!("bounded")
+                    };
+                    assert!(
+                        objective == answer.solution.objective,
+                        "capacity={capacity},slope={slope},row={k}"
+                    );
+                    if k == 3 {
+                        assert_eq!(answer.solution.pivots, 0);
+                    }
+                }
+                // A changed row cannot pass by reusing the old certificate.
+                search.bounds[0] = search.bounds[0].add(&Q::one());
+                assert!(search.solve().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_negative_rhs_and_infeasibility() {
+        let problem = correlated_control();
+        let mut search = CutMaster::new(&problem, 2, &Q::one(), &PosQ::one()).unwrap();
+        for (c, m) in [(3, 0), (0, 2), (0, 0)] {
+            let r = search.append(JointUpperCut {
+                constant: Q::from_u64(c),
+                coefficients: vec![Q::from_u64(m), Q::zero(), Q::zero()],
+                lift: vec![Q::one(), Q::zero()],
+                scaled_law: vec![Q::one(), Q::zero()],
+            });
+            if (c, m) == (0, 0) {
+                assert!(r.is_err());
+            } else {
+                r.unwrap();
+                assert!(search.solve().unwrap().weighted_upper == Q::from_u64(c + m));
+            }
+        }
     }
 
     #[test]

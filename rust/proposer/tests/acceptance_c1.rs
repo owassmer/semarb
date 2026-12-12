@@ -10,8 +10,8 @@ use exact::certificate::{
     CertClearingRule, CertConditioningWitness, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };
 use exact::decimal::{read as read_decimal, Exponents};
-use exact::fees::{fill_fee, FeeSchedule};
-use exact::num::{PosMag, PosQ, Sign, Q};
+use exact::fees::FeeSchedule;
+use exact::num::{PosMag, PosQ, Q};
 use exact::opt::Opt;
 use proposer::{
     allocate_across_pools, build_and_verify_funding_witness, certify_dated_calendar_arb,
@@ -689,7 +689,8 @@ impl<'a> JsonParser<'a> {
 
 struct RecordedKalshiBasket {
     event: String,
-    native_asks: usize,
+    listings: Vec<String>,
+    upside: Q,
     unit_cost: Q,
     touch_depth: Q,
 }
@@ -726,7 +727,10 @@ fn parse_recorded_kalshi_cohort(raw: &str) -> Vec<RecordedKalshiBasket> {
         };
         out.push(RecordedKalshiBasket {
             event: event.clone(),
-            native_asks,
+            listings: listings.iter().map(|id| text(id).to_owned()).collect(),
+            upside: parse_ratio_str(text(
+                &map["buy_unit_payout_surplus_before_fee_rounding_usd"],
+            )),
             unit_cost: parse_ratio_str(cost_s),
             touch_depth: parse_ratio_str(depth_s),
         });
@@ -735,13 +739,8 @@ fn parse_recorded_kalshi_cohort(raw: &str) -> Vec<RecordedKalshiBasket> {
 }
 
 #[test]
-fn c1_real_recorded_148_kalshi_baskets_certify_dead_under_at_most_one_governing_terms() {
-    // Real recorded Kalshi native L2 orderbook cohort (2026-12-05 23:38 UTC, ALL 148 complete native
-    // buy baskets across all 986 listings, 2..=41 legs, ZERO skipped baskets!): under true
-    // governing terms `Stated::AtMostOne` (verified verbatim on 148/148 rule bodies admitting
-    // all-NO), EVERY SINGLE ONE of the 148 real baskets must certify `DEAD (L = 0, U = 0)`
-    // through `#![no_std]` `exact::certificate::check_tier1_bracket`!
-    // The cohort is read from the private evidence store, held to its pinned hash.
+fn c1_recorded_148_aggregate_baskets_under_conditional_at_most_one_stress() {
+    // This is an at-most-one stress, not a legal reading of the 148 events.
     let raw = String::from_utf8(evidence::read(
         "20261205T2338Z-kalshi-buy-cohort/native_books.json",
     ))
@@ -749,174 +748,303 @@ fn c1_real_recorded_148_kalshi_baskets_certify_dead_under_at_most_one_governing_
     let rows = parse_recorded_kalshi_cohort(&raw);
     assert_eq!(rows.len(), 148);
 
-    let mut total_legs: usize = 0;
-    for row in &rows {
-        let n = row.native_asks;
-        assert!(n >= 2, "basket {} must have >= 2 legs", row.event);
-        total_legs += n;
-        let n_pos = PosQ::whole(PosMag::from_u64(u64::try_from(n).expect("u64")).expect("n>0"));
-        let per_leg_ask = row.unit_cost.over(Sign::Pos, &n_pos);
-        let books: Vec<InstrumentBook> = (0..n)
-            .map(|_| {
-                InstrumentBook::new(
-                    vec![
-                        BookLevel::new(per_leg_ask.clone(), row.touch_depth.clone(), Q::zero())
-                            .expect("ask"),
-                    ],
-                    Vec::new(),
-                )
-            })
-            .collect();
-        let notionals = vec![Q::one(); n];
-        let worlds = stated_worlds(Stated::AtMostOne, &notionals);
-        let bracket = solve_tier1_bracket(&books, &worlds, &[], None).expect("solve real cohort");
-        verify_tier1_bracket(&books, &worlds, &[], None, &bracket)
-            .expect("kernel verify real cohort");
+    // The pin contains complete basket *aggregates*, not the 986 native
+    // ladders or evidence of exhaustiveness. Evaluate precisely two cases:
+    // guaranteed unit payment, and at most one winner (including none).
+    // Column zero is the all-No assignment, not a synthetic leg price.
+    use proposer::replication::support::Support;
+    let mut positive = 0;
+    let mut conditional = Q::zero();
+    let mut costs = Vec::new();
+    let mut sizes = Vec::new();
+    let mut cliques = Vec::new();
+    let mut all = std::collections::BTreeSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let n = row.listings.len();
         assert!(
-            bracket.is_provably_dead() && !bracket.is_certified_surplus(),
-            "non-exhaustive real Kalshi basket {} ({n} legs) must prove DEAD under AtMostOne",
+            n >= 2 && row.unit_cost.is_positive() && row.touch_depth.is_positive(),
+            "{}",
             row.event
         );
+        for listing in &row.listings {
+            assert!(all.insert(listing));
+        }
+        let profit = Q::one().sub(&row.unit_cost).mul(&row.touch_depth);
+        assert!(profit.max(&Q::zero()) == row.upside);
+        if profit.is_positive() {
+            positive += 1;
+        }
+        conditional = conditional.add(&row.upside);
+        let mut pnl = vec![profit; n + 1];
+        pnl[0] = row.unit_cost.mul(&row.touch_depth).neg();
+        costs.push(pnl);
+        sizes.push(n + 1);
+        cliques.push(FactorClique {
+            vars: vec![i],
+            allowed_tuples: (0..=n).map(|k| vec![k]).collect(),
+        });
+        // Conditional any-unit proof with the aggregate treated as ONE
+        // indivisible basket, never prices for unobserved leg fills.
+        let books = [InstrumentBook::new(
+            vec![
+                BookLevel::new(row.unit_cost.clone(), row.touch_depth.clone(), Q::zero()).unwrap(),
+            ],
+            Vec::new(),
+        )];
+        let worlds = stated_worlds(Stated::AtMostOne, &[Q::one()]);
+        let bracket = solve_tier1_bracket(&books, &worlds, &[], None).unwrap();
+        verify_tier1_bracket(&books, &worlds, &[], None, &bracket).unwrap();
+        assert!(bracket.is_provably_dead() && bracket.gap().is_zero());
     }
-    assert_eq!(total_legs, 986, "must verify all 986 real listings across all 148 baskets");
+    assert_eq!((all.len(), positive), (986, 146));
+    assert!(conditional == qu(749_232_408_969, 25_000_000));
+    let graph = FactorGraph::build(sizes, cliques).unwrap();
+    let witness = Support::compile(&graph, &[], &vec![0; rows.len()]).unwrap();
+    let joint = witness.price(&costs).unwrap();
+    assert!(joint.gap.is_zero() && joint.primal_objective.is_negative());
+}
+
+fn decimal(s: &str) -> Q {
+    read_decimal(s.as_bytes(), Exponents::None).expect("recorded decimal")
+}
+fn text(x: &JsonVal) -> &str {
+    let JsonVal::Str(v) = x else { panic!("text") };
+    v
+}
+fn amount(x: &JsonVal) -> Q {
+    let JsonVal::Str(v) = x else {
+        panic!("expected decimal string")
+    };
+    decimal(v)
+}
+fn object(x: &JsonVal) -> &BTreeMap<String, JsonVal> {
+    let JsonVal::Obj(o) = x else {
+        panic!("expected object")
+    };
+    o
+}
+fn array(x: &JsonVal) -> &[JsonVal] {
+    let JsonVal::Arr(v) = x else {
+        panic!("expected array")
+    };
+    v
+}
+
+fn kalshi_book() -> InstrumentBook {
+    let raw = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"),
+    )
+    .unwrap();
+    let root = JsonParser::new(&raw).parse_val();
+    let JsonVal::Str(mode) = &object(&root)["coordinate_basis"] else {
+        panic!("price mode")
+    };
+    assert_eq!(mode,"Live populated L2 orderbook snapshot with use_yes_price=true (NO levels priced on YES scale)");
+    let msg = object(&object(&object(&root)["payload"])["msg"]);
+    let side = |key: &str| {
+        array(&msg[key])
+            .iter()
+            .map(|v| {
+                let [p, q] = array(v) else {
+                    panic!("price/size pair")
+                };
+                BookLevel::new(amount(p), amount(q), Q::zero()).unwrap()
+            })
+            .collect()
+    };
+    let mut book = InstrumentBook::new(side("no_dollars_fp"), side("yes_dollars_fp"));
+    book.asks
+        .sort_by(|a, b| proposer::qmath::q_cmp(&a.price, &b.price));
+    book.bids
+        .sort_by(|a, b| proposer::qmath::q_cmp(&b.price, &a.price));
+    book
+}
+
+fn pmus_book() -> InstrumentBook {
+    let raw = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"),
+    )
+    .unwrap();
+    let root = JsonParser::new(&raw).parse_val();
+    let msg = object(&object(&object(&root)["payload"])["marketData"]);
+    let side = |key: &str| {
+        array(&msg[key])
+            .iter()
+            .map(|v| {
+                let row = object(v);
+                let px = object(&row["px"]);
+                let JsonVal::Str(currency) = &px["currency"] else {
+                    panic!("currency")
+                };
+                assert_eq!(currency, "USD");
+                BookLevel::new(amount(&px["value"]), amount(&row["qty"]), Q::zero()).unwrap()
+            })
+            .collect()
+    };
+    InstrumentBook::new(side("offers"), side("bids"))
+}
+
+#[test]
+fn yes_mode_must_not_be_complemented_again() {
+    let k = kalshi_book();
+    let false_ask = Q::one().sub(&k.asks.last().unwrap().price);
+    assert!(false_ask == qu(1, 1000));
+    assert!(k.bids[0].price.sub(&false_ask).is_positive());
+    assert!(k.asks[0].price.sub(&k.bids[0].price) == qu(1, 100));
+}
+
+// A controlled depth sweep: one order, one fill per displayed level, gross
+// before any rebate paid in arrears. These are not observed executions. The
+// independent reference amounts use directed decimal rounding per the
+// schedules in rows/sources, not a rounded single-unit fee times quantity.
+fn sweep(book: &InstrumentBook, buy: bool, law: FeeSchedule, qty: &str, expected: &str) {
+    use exact::fees::{
+        eval_accumulator_order_fees, eval_cumulative_cap_order_fees, raw_quadratic_fee, FillTerm,
+    };
+    let levels = if buy { &book.asks } else { &book.bids };
+    let mut fills = Vec::new();
+    let mut terms = Vec::new();
+    let mut total = Q::zero();
+    for (i, l) in levels.iter().enumerate() {
+        assert!(
+            l.qty.is_positive() && l.price.is_positive() && Q::one().sub(&l.price).is_positive()
+        );
+        if i > 0 {
+            assert_eq!(l.price.sub(&levels[i - 1].price).is_positive(), buy);
+        }
+        total = total.add(&l.qty);
+        terms.push(FillTerm {
+            qty: l.qty.clone(),
+            yes_price: l.price.clone(),
+            outlay_price: if buy {
+                l.price.clone()
+            } else {
+                Q::one().sub(&l.price)
+            },
+        });
+        fills.push(CanonicalLegFill {
+            instrument: 0,
+            is_buy: buy,
+            level_index: i,
+            qty: l.qty.clone(),
+        });
+    }
+    assert!(total == decimal(qty));
+    let (fees, rate, slack) = match &law {
+        FeeSchedule::QuadraticAccumulator {
+            rate,
+            trade_quantum,
+            balance_precision,
+        } => (
+            eval_accumulator_order_fees(
+                rate,
+                Rounding::Up,
+                trade_quantum,
+                balance_precision,
+                &terms,
+                &Q::one(),
+            ),
+            rate,
+            trade_quantum
+                .to_q()
+                .mul(&Q::from_u64(u64::try_from(terms.len()).unwrap()))
+                .add(&balance_precision.to_q()),
+        ),
+        FeeSchedule::QuadraticCumulative {
+            rate,
+            rounding,
+            quantum,
+            rebate_rate,
+        } => {
+            assert!(rebate_rate.is_zero());
+            (
+                eval_cumulative_cap_order_fees(rate, *rounding, quantum, false, &terms, &Q::one()),
+                rate,
+                qu(1, 200),
+            )
+        }
+        FeeSchedule::Zero
+        | FeeSchedule::PerContract { .. }
+        | FeeSchedule::Notional { .. }
+        | FeeSchedule::Quadratic { .. }
+        | FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::MinTicketPerContract { .. }
+        | FeeSchedule::MinTicketNotional { .. }
+        | FeeSchedule::TieredNotional { .. }
+        | FeeSchedule::CarryFinancing { .. } => panic!("unrelated fee schedule"),
+    };
+    let Opt::Some { value: fees } = fees else {
+        panic!("fee fold")
+    };
+    assert_eq!(fees.len(), levels.len());
+    assert!(proposer::qmath::q_sum(&fees) == decimal(expected));
+    // Independently check the declared conservative envelope on a nonempty
+    // plan. The kernel bounds are not the keeper's actual rounded charges.
+    let mut bounded = book.clone();
+    let side = if buy {
+        &mut bounded.asks
+    } else {
+        &mut bounded.bids
+    };
+    for level in side {
+        let Opt::Some { value: fee } = raw_quadratic_fee(rate, &Q::one(), &level.price, &Q::one())
+        else {
+            panic!("raw fee")
+        };
+        level.max_fee_per_ct = fee;
+    }
+    bounded.flat_ticket_fee = slack;
+    let verify = |b: &InstrumentBook| {
+        verify_fills_fee_schedules(
+            std::slice::from_ref(b),
+            &fills,
+            &[Q::one()],
+            &[vec![law.clone()]],
+        )
+    };
+    verify(&bounded).unwrap();
+    bounded.flat_ticket_fee = Q::zero();
+    assert!(matches!(
+        verify(&bounded),
+        Err(ProposerError::Refuted {
+            kind: WitnessKind::FeeUnderstated,
+            ..
+        })
+    ));
 }
 
 #[test]
 fn c1_real_recorded_multi_level_l2_books_with_real_quadratic_fees() {
-    // Load real recorded multi-level Kalshi L2 snapshot (`KXBTC15M-26DEC071715-15`, 200+ levels)
-    // and real recorded multi-level PMUS L2 snapshot (`book_open_no_settlement.json`) directly from
-    // disk, compute real venue quadratic fees via `exact::fees::fill_fee`, solve Tier-1 bracket,
-    // and certify both bracket AND fee-schedule conformance inside `#![no_std]` `exact::certificate`!
-    let kalshi_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json");
-    let kalshi_raw = fs::read_to_string(&kalshi_path).expect("read real Kalshi L2 snapshot");
-    let JsonVal::Obj(k_root) = JsonParser::new(&kalshi_raw).parse_val() else {
-        panic!("root obj");
-    };
-    let Some(JsonVal::Obj(k_payload)) = k_root.get("payload") else {
-        panic!("payload");
-    };
-    let Some(JsonVal::Obj(k_msg)) = k_payload.get("msg") else {
-        panic!("msg");
-    };
-    let kalshi_sched = FeeSchedule::Quadratic {
+    let k = kalshi_book();
+    let p = pmus_book();
+    assert_eq!(
+        (k.asks.len(), k.bids.len(), p.asks.len(), p.bids.len()),
+        (157, 122, 14, 31)
+    );
+    assert!(k.asks[0].price == qu(33, 100) && k.bids[0].price == qu(32, 100));
+    assert!(p.asks[0].price == qu(77, 100) && p.bids[0].price == qu(76, 100));
+    // Conditional scope: Kalshi direct membership, quadratic taker M=1;
+    // PMUS API straight taker, no empirical per-price modification.
+    let direct = FeeSchedule::QuadraticAccumulator {
         rate: qu(7, 100),
-        rounding: Rounding::Up,
-        quantum: pos_q(1, 100),
+        trade_quantum: pos_q(1, 1_000_000),
+        balance_precision: pos_q(1, 10_000),
     };
-    let mut k_asks = Vec::new();
-    if let Some(JsonVal::Arr(no_lvls)) = k_msg.get("no_dollars_fp") {
-        // Real Kalshi NO bids at price `p_no` equal YES asks at `1 - p_no`!
-        for item in no_lvls.iter().take(25) {
-            if let JsonVal::Arr(pair) = item {
-                if let (Some(JsonVal::Str(px_s)), Some(JsonVal::Str(qty_s))) =
-                    (pair.first(), pair.get(1))
-                {
-                    let no_px = read_decimal(px_s.as_bytes(), Exponents::None).expect("px");
-                    let yes_ask = Q::one().sub(&no_px);
-                    let qty = read_decimal(qty_s.as_bytes(), Exponents::None).expect("qty");
-                    if yes_ask.is_positive() && qty.is_positive() {
-                        let Opt::Some { value: fee } =
-                            fill_fee(&kalshi_sched, &Q::one(), &yes_ask, &Q::one())
-                        else {
-                            panic!("kalshi fee");
-                        };
-                        k_asks.push(BookLevel::new(yes_ask, qty, fee).expect("ask"));
-                    }
-                }
-            }
-        }
-    }
-    let mut k_bids = Vec::new();
-    if let Some(JsonVal::Arr(yes_lvls)) = k_msg.get("yes_dollars_fp") {
-        for item in yes_lvls.iter().take(25) {
-            if let JsonVal::Arr(pair) = item {
-                if let (Some(JsonVal::Str(px_s)), Some(JsonVal::Str(qty_s))) =
-                    (pair.first(), pair.get(1))
-                {
-                    let yes_bid = read_decimal(px_s.as_bytes(), Exponents::None).expect("px");
-                    let qty = read_decimal(qty_s.as_bytes(), Exponents::None).expect("qty");
-                    if yes_bid.is_positive() && qty.is_positive() {
-                        let Opt::Some { value: fee } =
-                            fill_fee(&kalshi_sched, &Q::one(), &yes_bid, &Q::one())
-                        else {
-                            panic!("kalshi fee");
-                        };
-                        k_bids.push(BookLevel::new(yes_bid, qty, fee).expect("bid"));
-                    }
-                }
-            }
-        }
-    }
-    assert!(k_asks.len() >= 10 && !k_bids.is_empty());
-
-    let pmus_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json");
-    let pmus_raw = fs::read_to_string(&pmus_path).expect("read real PMUS L2 snapshot");
-    let JsonVal::Obj(p_root) = JsonParser::new(&pmus_raw).parse_val() else {
-        panic!("pmus root");
-    };
-    let Some(JsonVal::Obj(p_payload)) = p_root.get("payload") else {
-        panic!("pmus payload");
-    };
-    let Some(JsonVal::Obj(p_md)) = p_payload.get("marketData") else {
-        panic!("pmus md");
-    };
-    let pmus_sched = FeeSchedule::Quadratic {
+    let api = FeeSchedule::QuadraticCumulative {
         rate: qu(695, 10_000),
-        rounding: Rounding::Up,
+        rounding: Rounding::HalfEven,
         quantum: pos_q(1, 100),
+        rebate_rate: Q::zero(),
     };
-    let mut p_bids = Vec::new();
-    if let Some(JsonVal::Arr(bids)) = p_md.get("bids") {
-        for b in bids.iter().take(15) {
-            if let JsonVal::Obj(bo) = b {
-                if let (Some(JsonVal::Obj(pxo)), Some(JsonVal::Str(qs))) =
-                    (bo.get("px"), bo.get("qty"))
-                {
-                    if let Some(JsonVal::Str(ps)) = pxo.get("value") {
-                        let px = read_decimal(ps.as_bytes(), Exponents::None).expect("px");
-                        let qty = read_decimal(qs.as_bytes(), Exponents::None).expect("qty");
-                        let Opt::Some { value: fee } =
-                            fill_fee(&pmus_sched, &Q::one(), &px, &Q::one())
-                        else {
-                            panic!("pmus fee");
-                        };
-                        p_bids.push(BookLevel::new(px, qty, fee).expect("pbid"));
-                    }
-                }
-            }
-        }
-    }
-    let mut p_asks = Vec::new();
-    if let Some(JsonVal::Arr(offers)) = p_md.get("offers") {
-        for o in offers.iter().take(15) {
-            if let JsonVal::Obj(oo) = o {
-                if let (Some(JsonVal::Obj(pxo)), Some(JsonVal::Str(qs))) =
-                    (oo.get("px"), oo.get("qty"))
-                {
-                    if let Some(JsonVal::Str(ps)) = pxo.get("value") {
-                        let px = read_decimal(ps.as_bytes(), Exponents::None).expect("px");
-                        let qty = read_decimal(qs.as_bytes(), Exponents::None).expect("qty");
-                        let Opt::Some { value: fee } =
-                            fill_fee(&pmus_sched, &Q::one(), &px, &Q::one())
-                        else {
-                            panic!("pmus fee");
-                        };
-                        p_asks.push(BookLevel::new(px, qty, fee).expect("pask"));
-                    }
-                }
-            }
-        }
-    }
-    assert!(p_bids.len() >= 10 && !p_asks.is_empty());
-
-    // Solve & kernel-certify BOTH real multi-level books together under binary worlds `{(0,0),(1,0),(0,1),(1,1)}`
-    // AND verify fee-schedule conformance directly inside `#![no_std]` `exact::certificate`!
-    let books = vec![
-        InstrumentBook::new(k_asks, k_bids),
-        InstrumentBook::new(p_asks, p_bids),
-    ];
+    sweep(&k, true, direct.clone(), "8147373.48", "10916.353380");
+    sweep(&k, false, direct, "8154160.52", "7781.569210");
+    sweep(&p, true, api.clone(), "22758.31", "138.61");
+    sweep(&p, false, api, "47719.90", "530.33");
+    // Independent binary claims. Even relaxing the nonnegative fees to
+    // zero on every level leaves no static surplus. Not simultaneous tape.
+    let books = [k, p];
     let worlds = vec![
         vec![Q::zero(), Q::zero()],
         vec![Q::one(), Q::zero()],
@@ -924,14 +1052,7 @@ fn c1_real_recorded_multi_level_l2_books_with_real_quadratic_fees() {
         vec![Q::one(), Q::one()],
     ];
     let budget = Budget::new(q_from_u64(500), vec![Q::one(), Q::one()]);
-    let bracket = solve_tier1_bracket(&books, &worlds, &[], Some(&budget)).expect("solve real L2");
-    verify_tier1_bracket(&books, &worlds, &[], Some(&budget), &bracket)
-        .expect("kernel verify real L2");
-    verify_fills_fee_schedules(
-        &books,
-        &bracket.primal.fills,
-        &[Q::one(), Q::one()],
-        &[vec![kalshi_sched], vec![pmus_sched]],
-    )
-    .expect("kernel verify real quadratic fees");
+    let bracket = solve_tier1_bracket(&books, &worlds, &[], Some(&budget)).unwrap();
+    verify_tier1_bracket(&books, &worlds, &[], Some(&budget), &bracket).unwrap();
+    assert!(bracket.is_provably_dead() && bracket.gap().is_zero());
 }

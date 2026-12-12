@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -202,13 +203,36 @@ impl HttpConnection {
         body: Option<&[u8]>,
         stop: &AtomicBool,
     ) -> (bool, io::Result<Response>) {
-        self.request_tracked_with_deadline(method, target, headers, body, stop, None)
+        let (attempted, sent) = self.send_request(method, target, headers, body, stop, None);
+        let result = sent.and_then(|()| self.read_response(method, stop));
+        if result.is_err() && attempted {
+            self.closed = true;
+        }
+        (attempted, result)
     }
 
-    /// Like [`request_tracked`], enforcing an explicit monotonic `deadline` immediately before the
-    /// first byte of the HTTP request is written to the socket (catching expiration that occurred
-    /// during TCP/TLS handshake before anything reaches the wire).
-    pub fn request_tracked_with_deadline(
+    /// Ownership of this HTTP/1.1 stream stays with the response until it
+    /// completes. No retry is safe after any attempted TLS write, even WouldBlock.
+    pub fn start_order(
+        mut self,
+        method: &str,
+        target: &str,
+        headers: &[Header],
+        body: Option<&[u8]>,
+        stop: &AtomicBool,
+        probe: &mut WriteProbe,
+    ) -> io::Result<PendingResponse> {
+        self.tls.sock.set_nonblocking(true)?;
+        let (_, sent) = self.send_request(method, target, headers, body, stop, Some(probe));
+        sent?;
+        Ok(PendingResponse {
+            conn: self,
+            decoder: ResponseDecoder::new(method),
+            buffered: true,
+        })
+    }
+
+    fn send_request(
         &mut self,
         method: &str,
         target: &str,
@@ -216,7 +240,7 @@ impl HttpConnection {
         body: Option<&[u8]>,
         stop: &AtomicBool,
         probe: Option<&mut WriteProbe>,
-    ) -> (bool, io::Result<Response>) {
+    ) -> (bool, io::Result<()>) {
         if stop.load(Ordering::Acquire) {
             return (
                 false,
@@ -305,55 +329,186 @@ impl HttpConnection {
             return (attempted, Err(err));
         }
 
-        match self.read_response(method, stop) {
-            Ok(resp) => (true, Ok(resp)),
-            Err(err) => {
-                self.closed = true;
-                (true, Err(err))
-            }
-        }
+        (attempted, Ok(()))
     }
 
     fn read_response(&mut self, method: &str, stop: &AtomicBool) -> io::Result<Response> {
-        let (status, http_minor, resp_headers) = loop {
-            let head_end = self.read_until_head_end(stop)?;
-            let mut parsed_headers = [httparse::EMPTY_HEADER; 96];
-            let mut parsed = httparse::Response::new(&mut parsed_headers);
-            let (status_code, minor) = match parsed.parse(&self.buf[..head_end]) {
-                Ok(httparse::Status::Complete(_)) => {
-                    let code = parsed.code.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status")
-                    })?;
-                    let minor = parsed.version.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP version")
-                    })?;
-                    (code, minor)
-                }
-                Ok(httparse::Status::Partial) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "partial HTTP head",
-                    ))
-                }
-                Err(err) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("HTTP head parse: {err}"),
-                    ))
-                }
-            };
-            let mut hdrs = Vec::with_capacity(parsed.headers.len());
-            for h in parsed.headers.iter() {
-                let val = String::from_utf8_lossy(h.value).trim().to_owned();
-                hdrs.push((h.name.to_owned(), val));
+        let mut decoder = ResponseDecoder::new(method);
+        let mut eof = false;
+        loop {
+            if let Some(response) = decoder.consume(&mut self.buf, eof, &mut |_| {})? {
+                self.closed |= decoder.close;
+                return Ok(response);
             }
-            self.buf.drain(..head_end);
-            if (100..200).contains(&status_code) {
-                continue;
-            }
-            break (status_code, minor, hdrs);
-        };
+            eof = self.fill_more(stop)? == 0;
+        }
+    }
 
+    fn fill_more(&mut self, stop: &AtomicBool) -> io::Result<usize> {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        let mut tmp = [0u8; 16 * 1024];
+        let n = self.tls.read(&mut tmp)?;
+        // Never discard already-received bytes when `n > 0`.
+        if n > 0 {
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Exactly one outstanding application request. Reads at most one TLS buffer
+/// per visit; a busy or partially delivered message cannot starve other peers.
+pub struct PendingResponse {
+    conn: HttpConnection,
+    decoder: ResponseDecoder,
+    buffered: bool,
+}
+
+impl AsFd for PendingResponse {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.conn.tls.sock.as_fd()
+    }
+}
+
+impl PendingResponse {
+    /// Payload retained for an incomplete reply (header and TLS scratch each
+    /// have independent protocol bounds, not a full body allocation per slot).
+    pub fn body_bytes(&self) -> usize {
+        match &self.decoder.response {
+            Some(r) => r.body.len(),
+            None => 0,
+        }
+    }
+    pub fn buffered(&self) -> bool {
+        self.buffered
+    }
+    pub fn wants_write(&self) -> bool {
+        self.conn.tls.conn.wants_write()
+    }
+    /// Report final headers exactly once, before a possible wait for the body.
+    pub fn advance(
+        &mut self,
+        stop: &AtomicBool,
+        mut headers: impl FnMut(&Response),
+    ) -> io::Result<Option<Response>> {
+        let eof = match self.conn.fill_more(stop) {
+            Ok(n) => {
+                self.buffered = n != 0;
+                n == 0
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.buffered = false;
+                return Ok(None);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !stop.load(Ordering::Acquire) => {
+                self.buffered = true;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        self.decoder.consume(&mut self.conn.buf, eof, &mut headers)
+    }
+
+    pub fn into_idle(mut self) -> io::Result<Option<HttpConnection>> {
+        if !matches!(self.decoder.phase, Body::Complete)
+            || self.decoder.close
+            || !self.conn.is_reusable()
+        {
+            return Ok(None);
+        }
+        self.conn.tls.sock.set_nonblocking(false)?;
+        self.conn.closed = false;
+        Ok(Some(self.conn))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Body {
+    Head,
+    Length(usize),
+    UntilEof,
+    ChunkSize,
+    Chunk(usize),
+    Separator,
+    Trailers,
+    Complete,
+}
+
+/// Shared parser for streaming market reads and multiplexed order replies. All
+/// progress survives WouldBlock, including a split CRLF, chunk or trailer.
+struct ResponseDecoder {
+    head_only: bool,
+    phase: Body,
+    response: Option<Response>,
+    close: bool,
+    searched: usize,
+    head_bytes: usize,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl ResponseDecoder {
+    fn new(method: &str) -> Self {
+        Self {
+            head_only: method.eq_ignore_ascii_case("HEAD"),
+            phase: Body::Head,
+            response: None,
+            close: false,
+            searched: 0,
+            head_bytes: 0,
+        }
+    }
+    fn head(&mut self, bytes: &[u8], headers: &mut impl FnMut(&Response)) -> io::Result<()> {
+        let mut parsed_headers = [httparse::EMPTY_HEADER; 96];
+        let mut parsed = httparse::Response::new(&mut parsed_headers);
+        let (status_code, minor) = match parsed.parse(bytes) {
+            Ok(httparse::Status::Complete(_)) => {
+                let code = parsed.code.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status")
+                })?;
+                let minor = parsed.version.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing HTTP version")
+                })?;
+                (code, minor)
+            }
+            Ok(httparse::Status::Partial) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "partial HTTP head",
+                ))
+            }
+            Err(err) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("HTTP head parse: {err}"),
+                ))
+            }
+        };
+        let mut hdrs = Vec::with_capacity(parsed.headers.len());
+        for h in parsed.headers.iter() {
+            let val = String::from_utf8_lossy(h.value).trim().to_owned();
+            hdrs.push((h.name.to_owned(), val));
+        }
+
+        if (100..200).contains(&status_code) {
+            if status_code == 101 {
+                return Err(invalid("unsupported HTTP protocol upgrade"));
+            }
+            return Ok(());
+        }
+        let status = status_code;
+        let http_minor = minor;
+        let reply = Response {
+            status,
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        headers(&reply);
+        let resp_headers = &reply.headers;
         let server_close = resp_headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("connection")
                 && v.split(',')
@@ -365,7 +520,7 @@ impl HttpConnection {
                     .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
         });
         if server_close || (http_minor == 0 && !server_keep_alive) {
-            self.closed = true;
+            self.close = true;
         }
 
         let is_chunked = resp_headers.iter().any(|(k, v)| {
@@ -376,7 +531,7 @@ impl HttpConnection {
 
         // Reject conflicting duplicate Content-Length headers (RFC 9112 §6.3).
         let mut content_length: Option<usize> = None;
-        for (k, v) in &resp_headers {
+        for (k, v) in resp_headers {
             if k.eq_ignore_ascii_case("content-length") {
                 let parsed_len = v.trim().parse::<usize>().map_err(|_| {
                     io::Error::new(
@@ -396,174 +551,150 @@ impl HttpConnection {
             }
         }
 
-        let resp_body = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
-            Vec::new()
+        self.phase = if self.head_only || status == 204 || status == 304 {
+            Body::Complete
         } else if is_chunked {
-            self.read_chunked_body(stop)?
+            Body::ChunkSize
         } else if let Some(len) = content_length {
             if len > MAX_HTTP_BODY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP Content-Length exceeds MAX_HTTP_BODY_BYTES",
-                ));
+                return Err(invalid("HTTP response exceeds body bound"));
             }
-            self.read_exact_body(len, stop)?
+            Body::Length(len)
         } else {
-            self.closed = true;
-            self.read_until_eof(stop)?
+            self.close = true;
+            Body::UntilEof
         };
-
-        Ok(Response {
-            status,
-            headers: resp_headers,
-            body: resp_body,
-        })
+        self.response = Some(reply);
+        Ok(())
     }
 
-    fn fill_more(&mut self, stop: &AtomicBool) -> io::Result<usize> {
-        if stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let response = self.response.as_mut().expect("head before body");
+        if bytes.len() > MAX_HTTP_BODY_BYTES - response.body.len() {
+            return Err(invalid("HTTP response exceeds body bound"));
         }
-        let mut tmp = [0u8; 16 * 1024];
-        let n = self.tls.read(&mut tmp)?;
-        // Never discard already-received bytes when `n > 0`.
-        if n > 0 {
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-        Ok(n)
+        response.body.extend_from_slice(bytes);
+        Ok(())
     }
 
-    fn read_until_head_end(&mut self, stop: &AtomicBool) -> io::Result<usize> {
+    fn consume(
+        &mut self,
+        buf: &mut Vec<u8>,
+        eof: bool,
+        headers: &mut impl FnMut(&Response),
+    ) -> io::Result<Option<Response>> {
+        let mut used = 0;
         loop {
-            if let Some(pos) = find_crlf_crlf(&self.buf) {
-                return Ok(pos + 4);
-            }
-            if self.buf.len() > MAX_HTTP_HEAD_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP response head exceeds 256 KiB",
-                ));
-            }
-            if self.fill_more(stop)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF before HTTP head end",
-                ));
-            }
-        }
-    }
-
-    fn read_exact_body(&mut self, len: usize, stop: &AtomicBool) -> io::Result<Vec<u8>> {
-        while self.buf.len() < len {
-            if self.fill_more(stop)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF inside content-length HTTP body",
-                ));
-            }
-        }
-        Ok(self.buf.drain(..len).collect())
-    }
-
-    fn read_until_eof(&mut self, stop: &AtomicBool) -> io::Result<Vec<u8>> {
-        while self.fill_more(stop)? > 0 {
-            if self.buf.len() > MAX_HTTP_BODY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP response body exceeds MAX_HTTP_BODY_BYTES",
-                ));
-            }
-        }
-        Ok(std::mem::take(&mut self.buf))
-    }
-
-    fn read_chunked_body(&mut self, stop: &AtomicBool) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        loop {
-            let line_end = loop {
-                if let Some(pos) = find_crlf(&self.buf) {
-                    break pos;
-                }
-                if self.buf.len() > MAX_CHUNK_LINE_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP chunk-size line exceeds limit",
-                    ));
-                }
-                if self.fill_more(stop)? == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "EOF reading chunk size",
-                    ));
-                }
-            };
-            let line = std::str::from_utf8(&self.buf[..line_end])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 chunk size"))?;
-            let hex_part = match line.split_once(';') {
-                Some((head, _)) => head.trim(),
-                None => line.trim(),
-            };
-            let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("bad chunk size {hex_part:?}"),
-                )
-            })?;
-            self.buf.drain(..line_end + 2);
-            if chunk_len == 0 {
-                loop {
-                    let trailer_end = loop {
-                        if let Some(pos) = find_crlf(&self.buf) {
-                            break pos;
+            let rest = &buf[used..];
+            match self.phase {
+                Body::Head => {
+                    let Some(at) = find_crlf_crlf(&rest[self.searched..]) else {
+                        if rest.len() > MAX_HTTP_HEAD_BYTES - self.head_bytes {
+                            return Err(invalid("HTTP head exceeds limit"));
                         }
-                        if self.buf.len() > MAX_CHUNK_LINE_BYTES {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "HTTP chunk trailer line exceeds limit",
-                            ));
-                        }
-                        if self.fill_more(stop)? == 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "EOF before chunked trailer terminator",
-                            ));
-                        }
+                        self.searched = rest.len() - rest.len().min(3);
+                        break;
                     };
-                    self.buf.drain(..trailer_end + 2);
-                    if trailer_end == 0 {
-                        return Ok(out);
+                    let n = self.searched + at + 4;
+                    if n > MAX_HTTP_HEAD_BYTES - self.head_bytes {
+                        return Err(invalid("HTTP head exceeds limit"));
+                    }
+                    self.head_bytes += n;
+                    self.searched = 0;
+                    self.head(&rest[..n], headers)?;
+                    used += n;
+                }
+                Body::Length(left) | Body::Chunk(left) => {
+                    let n = left.min(rest.len());
+                    self.append(&rest[..n])?;
+                    used += n;
+                    self.phase = match (matches!(self.phase, Body::Length(_)), left - n) {
+                        (true, 0) => Body::Complete,
+                        (true, n) => Body::Length(n),
+                        (false, 0) => Body::Separator,
+                        (false, n) => Body::Chunk(n),
+                    };
+                    if n < left {
+                        break;
                     }
                 }
-            }
-            let new_total = out.len().checked_add(chunk_len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "chunked body size overflow")
-            })?;
-            if new_total > MAX_HTTP_BODY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "chunked HTTP body exceeds MAX_HTTP_BODY_BYTES",
-                ));
-            }
-            let need = chunk_len.checked_add(2).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "chunk length overflow")
-            })?;
-            while self.buf.len() < need {
-                if self.fill_more(stop)? == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "EOF reading chunk payload",
-                    ));
+                Body::UntilEof => {
+                    self.append(rest)?;
+                    used += rest.len();
+                    if !eof {
+                        break;
+                    }
+                    self.phase = Body::Complete;
+                }
+                Body::ChunkSize | Body::Trailers => {
+                    let Some(at) = find_crlf(&rest[self.searched..]) else {
+                        if rest.len() > MAX_CHUNK_LINE_BYTES + 1 {
+                            return Err(invalid("chunk line exceeds limit"));
+                        }
+                        self.searched = rest.len() - rest.len().min(1);
+                        break;
+                    };
+                    let end = self.searched + at;
+                    self.searched = 0;
+                    if end > MAX_CHUNK_LINE_BYTES {
+                        return Err(invalid("chunk line exceeds limit"));
+                    }
+                    used += end + 2;
+                    if matches!(self.phase, Body::Trailers) {
+                        if end == 0 {
+                            self.phase = Body::Complete;
+                        }
+                        continue;
+                    }
+                    let line = std::str::from_utf8(&rest[..end])
+                        .map_err(|_| invalid("non-utf8 chunk size"))?;
+                    let hex = match line.split_once(';') {
+                        Some((part, _)) => part.trim(),
+                        None => line.trim(),
+                    };
+                    if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(invalid("bad chunk size"));
+                    }
+                    let n =
+                        usize::from_str_radix(hex, 16).map_err(|_| invalid("bad chunk size"))?;
+                    if n > MAX_HTTP_BODY_BYTES - self.response.as_ref().expect("header").body.len()
+                    {
+                        return Err(invalid("chunked response exceeds limit"));
+                    }
+                    self.phase = if n == 0 {
+                        Body::Trailers
+                    } else {
+                        Body::Chunk(n)
+                    };
+                }
+                Body::Separator => {
+                    if rest.len() < 2 {
+                        break;
+                    }
+                    if &rest[..2] != b"\r\n" {
+                        return Err(invalid("missing chunk CRLF"));
+                    }
+                    used += 2;
+                    self.phase = Body::ChunkSize;
+                }
+                Body::Complete => {
+                    buf.drain(..used);
+                    return self
+                        .response
+                        .take()
+                        .map(Some)
+                        .ok_or_else(|| invalid("response already consumed"));
                 }
             }
-            if &self.buf[chunk_len..need] != b"\r\n" {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing CRLF after HTTP chunk payload",
-                ));
-            }
-            out.extend_from_slice(&self.buf[..chunk_len]);
-            self.buf.drain(..need);
         }
+        buf.drain(..used);
+        if eof {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response",
+            ));
+        }
+        Ok(None)
     }
 }
 
@@ -578,6 +709,76 @@ fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_response_split_preserves_progress_and_one_final_head() {
+        let messages: &[(&[u8], &[u8])] = &[
+            (b"HTTP/1.1 429 Slow\r\nRetry-After: 3\r\nContent-Length: 4\r\n\r\ntest", b"test"),
+            (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;name=v\r\nte\r\n2\r\nst\r\n0\r\nFoo: ok\r\n\r\n", b"test"),
+            (b"HTTP/1.1 204 Empty\r\n\r\n", b""),
+        ];
+        for &(msg, body) in messages {
+            for stride in 1..=msg.len() {
+                let mut parser = ResponseDecoder::new("POST");
+                let mut out = None;
+                let mut buf = vec![];
+                let mut count = 0;
+                for chunk in msg.chunks(stride) {
+                    buf.extend_from_slice(chunk);
+                    assert!(out.is_none());
+                    out = parser
+                        .consume(&mut buf, false, &mut |head| {
+                            count += 1;
+                            assert!(head.status >= 200);
+                            if head.status == 429 {
+                                assert_eq!(head.header("retry-after"), Some("3"));
+                            }
+                            assert!(head.body.is_empty());
+                        })
+                        .expect("fragment");
+                }
+                assert_eq!(out.expect("complete").body, body);
+                assert!(buf.is_empty());
+                assert_eq!(count, 1);
+            }
+            for end in 0..msg.len() {
+                let mut parser = ResponseDecoder::new("POST");
+                assert!(parser
+                    .consume(&mut msg[..end].to_vec(), true, &mut |_| {})
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_reply_errors_do_not_turn_into_partial_acceptance() {
+        for data in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx--",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4000001\r\n",
+        ] {
+            let mut decoder = ResponseDecoder::new("POST");
+            assert!(decoder
+                .consume(&mut data.as_bytes().to_vec(), false, &mut |_| {})
+                .is_err());
+        }
+        let mut decoder = ResponseDecoder::new("POST");
+        let mut buf = b"HTTP/1.0 200 OK\r\n\r\nbody".to_vec();
+        assert!(decoder
+            .consume(&mut buf, false, &mut |_| {})
+            .expect("until close")
+            .is_none());
+        assert_eq!(
+            decoder
+                .consume(&mut buf, true, &mut |_| panic!("duplicate headers"))
+                .expect("eof")
+                .expect("reply")
+                .body,
+            b"body"
+        );
+        assert!(decoder.close);
+    }
 
     #[test]
     fn find_delimiters_and_crlf_checks_work() {

@@ -1,5 +1,4 @@
-import SemArb.Realization.NumbersQ
-import SemArb.World.LogGrowthBounds
+import SemArb.Realization.LogTicks
 
 /-!
 # Exact logarithm evaluation
@@ -37,29 +36,6 @@ theorem two_spec (hcap : 3 < Usize.max) :
   refine ⟨hvaluewf, ?_, by omega⟩
   rw [hvalue, htv, hv]
   norm_num
-
-theorem divide_positive_spec (numerator denominator : num.Q)
-    (hn : QWF numerator) (hd : QWF denominator) (hpositive : 0 < absQ denominator)
-    (hcap : 2 * (qLimbs numerator + qLimbs denominator) + 2 < Usize.max) :
-    logarithm.divide_positive numerator denominator ⦃ result =>
-      match result with
-      | .None => False
-      | .Some quotient => absQ quotient = absQ numerator / absQ denominator ∧
-          QWF quotient ∧ qLimbs quotient ≤ qLimbs numerator + qLimbs denominator ⦄ := by
-  cases denominator with
-  | Zero => simp [absQ] at hpositive
-  | Of sign size =>
-    cases sign with
-    | Neg =>
-      have hsize := absPosQ_pos size hd
-      simp [absQ, absSignQ] at hpositive
-      linarith
-    | Pos =>
-      unfold logarithm.divide_positive
-      apply WP.spec_bind (q_over_spec numerator .Pos size hn hd (by simpa [qLimbs] using hcap))
-      intro quotient ⟨hv, hwf, hl⟩
-      rw [spec_ok]
-      exact ⟨by simpa [absQ, absSignQ] using hv, hwf, hl⟩
 
 theorem combine_dyadic_spec (exponent : num.Q) (mantissa logTwo : logarithm.LogInterval)
     (B : ℕ) (he : QWF exponent) (hm : IntervalWF mantissa) (ht : IntervalWF logTwo)
@@ -112,226 +88,6 @@ theorem combine_dyadic_sound (input mantissaValue : ℚ) (k : ℤ)
     (absQ logTwo.lower) (absQ logTwo.upper) (absQ mantissa.lower) (absQ mantissa.upper)
     (by simpa [Encloses] using htwo) hmantissa
   simpa only [Encloses, hl, hu, hevalue, add_comm] using h
-
-private def seriesSum (z : ℚ) (n : ℕ) : ℚ :=
-  ∑ i ∈ Finset.range n, z ^ (2 * i + 1) / (2 * i + 1)
-
-private theorem seriesSum_succ (z : ℚ) (n : ℕ) :
-    seriesSum z (n + 1) = seriesSum z n + z ^ (2 * n + 1) / (2 * n + 1) := by
-  simp [seriesSum, Finset.sum_range_succ]
-
-private theorem series_storage_bounds (R N i : ℕ) (hi : i ≤ N) :
-    (2 * i + 1) * R ≤ (N + 3) ^ 2 * (R + 2) ∧
-    i ^ 2 * (R + 2) ≤ (N + 3) ^ 2 * (R + 2) ∧
-    i + 1 ≤ (N + 3) ^ 2 * (R + 2) ∧
-    2 * R ≤ (N + 3) ^ 2 * (R + 2) := by
-  have hlin : 2 * i + 1 ≤ (N + 3) ^ 2 := by nlinarith
-  have hsquare : i ^ 2 ≤ (N + 3) ^ 2 := Nat.pow_le_pow_left (by omega) _
-  have hlarge : 2 ≤ (N + 3) ^ 2 := by nlinarith
-  have hscale : (N + 3) ^ 2 ≤ (N + 3) ^ 2 * (R + 2) := by nlinarith
-  exact ⟨le_trans (Nat.mul_le_mul_right R hlin) (Nat.mul_le_mul_left _ (by omega)),
-    Nat.mul_le_mul_right _ hsquare, by nlinarith,
-    le_trans (Nat.mul_le_mul_right R hlarge) (Nat.mul_le_mul_left _ (by omega))⟩
-
-theorem series_loop_spec (terms : Std.U64) (squared initialSum : num.Q)
-    (power : num.Q) (odd : num.PosMag) (twoMag : num.Mag) (z : ℚ) (R : ℕ)
-    (hsquared : QWF squared) (hsquaredValue : absQ squared = z ^ 2)
-    (hsquaredLimbs : qLimbs squared ≤ 2 * R)
-    (hpower : QWF power) (hpowerValue : absQ power = z) (hpowerLimbs : qLimbs power ≤ R)
-    (hsum : QWF initialSum) (hsumValue : absQ initialSum = 0) (hsumLimbs : qLimbs initialSum = 0)
-    (hodd : PosMagWF odd) (hoddValue : absPosMag odd = 1) (hoddLimbs : limbCount odd.mag = 1)
-    (htwo : absMag twoMag = 2) (htwoLimbs : limbCount twoMag ≤ 1)
-    (hcap : 16 * ((terms.val + 3) ^ 2 * (R + 2)) + 32 < Usize.max) :
-    logarithm.log_series_interval_loop terms squared power initialSum odd twoMag 0#u64 ⦃ result =>
-      QWF result.1 ∧ absQ result.1 = z ^ (2 * terms.val + 1) ∧
-      qLimbs result.1 ≤ (2 * terms.val + 1) * R ∧
-      QWF result.2 ∧ absQ result.2 = seriesSum z terms.val ∧
-      qLimbs result.2 ≤ terms.val ^ 2 * (R + 2) ⦄ := by
-  unfold logarithm.log_series_interval_loop
-  apply loop.spec_decr_nat
-    (measure := fun st : num.Q × num.Q × num.PosMag × Std.U64 => terms.val - st.2.2.2.val)
-    (inv := fun st : num.Q × num.Q × num.PosMag × Std.U64 =>
-      let power := st.1; let sum := st.2.1; let odd := st.2.2.1; let i := st.2.2.2
-      i.val ≤ terms.val ∧
-      QWF power ∧ absQ power = z ^ (2 * i.val + 1) ∧ qLimbs power ≤ (2 * i.val + 1) * R ∧
-      QWF sum ∧ absQ sum = seriesSum z i.val ∧ qLimbs sum ≤ i.val ^ 2 * (R + 2) ∧
-      PosMagWF odd ∧ absPosMag odd = 2 * i.val + 1 ∧ limbCount odd.mag ≤ i.val + 1)
-  · rintro ⟨power, sum, odd, i⟩
-      ⟨hile, hpwf, hpv, hpl, hswf, hsv, hsl, howf, hov, hol⟩
-    dsimp only at *
-    have hb := series_storage_bounds R terms.val i.val hile
-    unfold logarithm.log_series_interval_loop.body
-    by_cases hi : i < terms
-    · rw [ite_eq_left hi, posMag_clone_eq odd]
-      simp only [ok_bind]
-      apply WP.spec_bind (posQ_whole_spec odd howf)
-      intro denominator ⟨hdwf, hdv, hdl⟩
-      have hdlimbs : posQLimbs denominator ≤ i.val + 1 := by omega
-      apply WP.spec_bind (q_over_spec power .Pos denominator hpwf hdwf (by omega))
-      intro term ⟨htv, htwf, htl⟩
-      apply WP.spec_bind (q_add_spec sum term hswf htwf (by omega))
-      intro sum1 ⟨hs1v, hs1wf, hs1l⟩
-      apply WP.spec_bind (q_mul_spec power squared hpwf hsquared (by omega))
-      intro power1 ⟨hp1v, hp1wf, hp1l⟩
-      apply WP.spec_bind (posMag_plus_spec odd twoMag howf (by omega))
-      intro odd1 ⟨ho1v, ho1wf, ho1l⟩
-      apply WP.spec_bind (U64.add_spec (x := i) (y := 1#u64) (by scalar_tac))
-      intro i1 hi1
-      have hi1val : i1.val = i.val + 1 := by simpa using hi1
-      rw [spec_ok]
-      dsimp only
-      constructor
-      · refine ⟨by scalar_tac, hp1wf, ?_, ?_, hs1wf, ?_, ?_, ho1wf, ?_, ?_⟩
-        · rw [hp1v, hpv, hsquaredValue, ← pow_add, hi1val]
-          congr 1
-        · rw [hi1val]
-          nlinarith
-        · rw [hs1v, hsv, htv, hpv, hdv, hov, hi1val, seriesSum_succ]
-          norm_num [absSignQ]
-        · rw [hi1val]
-          nlinarith
-        · rw [ho1v, hov, htwo, hi1val]
-          omega
-        · rw [hi1val]
-          omega
-      · scalar_tac
-    · rw [ite_eq_right hi, spec_ok]
-      have hfinal : i.val = terms.val := by scalar_tac
-      rw [hfinal] at hpv hpl hsv hsl
-      exact ⟨hpwf, hpv, hpl, hswf, hsv, hsl⟩
-  · dsimp only
-    have hzero : (0#u64).val = 0 := rfl
-    rw [hzero]
-    simp only [Nat.zero_le, zero_mul, mul_zero, zero_add, one_mul, pow_one,
-      zero_pow (by decide : (2 : ℕ) ≠ 0), true_and]
-    exact ⟨hpower, hpowerValue, hpowerLimbs, hsum, by simpa [seriesSum] using hsumValue,
-      by omega, hodd, hoddValue, by omega⟩
-
-theorem log_series_interval_spec (input : num.PosQ) (terms : Std.U64) (B : ℕ)
-    (hwf : PosQWF input) (hlimbs : posQLimbs input ≤ B)
-    (hcap : 64 * ((terms.val + 3) ^ 2 * (2 * B + 6)) + 128 < Usize.max) :
-    logarithm.log_series_interval input terms ⦃ result =>
-      match result with
-      | .None => False
-      | .Some interval => IntervalWF interval ∧
-          absQ interval.lower = logLower (absPosQ input) terms.val ∧
-          absQ interval.upper = logUpper (absPosQ input) terms.val ∧
-          qLimbs interval.lower ≤ 4 * ((terms.val + 3) ^ 2 * (2 * B + 6)) + 8 ∧
-          qLimbs interval.upper ≤ 4 * ((terms.val + 3) ^ 2 * (2 * B + 6)) + 8 ⦄ := by
-  let R := 2 * B + 4
-  let T := (terms.val + 3) ^ 2 * (R + 2)
-  have hT : 2 * B + 6 ≤ T := by
-    have h : 1 ≤ (terms.val + 3) ^ 2 := by
-      have hp : (0 : ℕ) < (terms.val + 3) ^ 2 := by positivity
-      omega
-    have := Nat.mul_le_mul_right (2 * B + 6) h
-    simp [T, R]
-  have hcapT : 64 * T + 128 < Usize.max := by simpa [T, R] using hcap
-  let z := (absPosQ input - 1) / (absPosQ input + 1)
-  have hx := absPosQ_pos input hwf
-  have hden : 0 < absPosQ input + 1 := by linarith
-  have hz : |z| < 1 := by
-    rw [abs_lt]
-    constructor
-    · dsimp [z]
-      rw [lt_div_iff₀ hden]
-      linarith
-    · dsimp [z]
-      rw [div_lt_iff₀ hden]
-      linarith
-  have hradiusDen : 0 < 1 - z ^ 2 := by
-    have hz' := abs_lt.mp hz
-    nlinarith
-  unfold logarithm.log_series_interval
-  apply WP.spec_bind (posQ_to_q_spec input hwf)
-  intro x ⟨hxv, hxwf, hxl⟩
-  apply WP.spec_bind q_one_spec
-  intro one ⟨h1v, h1wf, h1l⟩
-  apply WP.spec_bind (q_sub_spec x one hxwf h1wf (by omega))
-  intro numerator ⟨hnv, hnwf, hnl⟩
-  apply WP.spec_bind (q_add_spec x one hxwf h1wf (by omega))
-  intro denominator ⟨hdv, hdwf, hdl⟩
-  apply WP.spec_bind (divide_positive_spec numerator denominator hnwf hdwf
-    (by rw [hdv, hxv, h1v]; exact hden) (by omega))
-  intro ratio hratio
-  cases ratio with
-  | None => exact False.elim hratio
-  | Some value =>
-    rcases hratio with ⟨hv, hvwf, hvl⟩
-    have hvz : absQ value = z := by simpa [hnv, hdv, hxv, h1v, z] using hv
-    have hvlR : qLimbs value ≤ R := by dsimp [R]; omega
-    apply WP.spec_bind (q_mul_spec value value hvwf hvwf (by omega))
-    intro squared ⟨hsv, hswf, hsl⟩
-    have hsvz : absQ squared = z ^ 2 := by rw [hsv, hvz]; ring
-    have hslR : qLimbs squared ≤ 2 * R := by omega
-    apply WP.spec_bind q_zero_spec
-    intro zero ⟨hzv, hzwf, hzl⟩
-    apply WP.spec_bind posMag_one_spec
-    intro odd ⟨hov, howf, hol⟩
-    apply WP.spec_bind (mag_from_u64_spec 2#u64)
-    intro twoMag ⟨htv, htwf, htl⟩
-    apply WP.spec_bind (series_loop_spec terms squared zero value odd twoMag z R
-      hswf hsvz hslR hvwf hvz hvlR hzwf hzv hzl howf hov hol
-      (by simpa using htv) htl (by omega))
-    rintro ⟨power, sum⟩ ⟨hpwf, hpv, hpl, hsumwf, hsumv, hsuml⟩
-    dsimp only at *
-    have hb := series_storage_bounds R terms.val terms.val (le_refl _)
-    have hpT : qLimbs power ≤ T := le_trans hpl hb.1
-    have hsumT : qLimbs sum ≤ T := le_trans hsuml hb.2.1
-    have hsT : qLimbs squared ≤ T := le_trans hslR hb.2.2.2
-    apply WP.spec_bind (q_from_u64_spec 2#u64)
-    intro twoQ ⟨h2v, h2wf, h2l⟩
-    have h2 : absQ twoQ = 2 := by simpa using h2v
-    apply WP.spec_bind (q_mul_spec twoQ sum h2wf hsumwf (by omega))
-    intro center ⟨hcv, hcwf, hcl⟩
-    apply WP.spec_bind (q_abs_spec power hpwf)
-    intro absolutePower ⟨hav, hawf, hal⟩
-    apply WP.spec_bind (q_mul_spec twoQ absolutePower h2wf hawf (by omega))
-    intro radiusNumerator ⟨hrnv, hrnwf, hrnl⟩
-    apply WP.spec_bind (q_sub_spec one squared h1wf hswf (by omega))
-    intro radiusDenominator ⟨hrdv, hrdwf, hrdl⟩
-    apply WP.spec_bind (divide_positive_spec radiusNumerator radiusDenominator hrnwf hrdwf
-      (by rw [hrdv, h1v, hsvz]; exact hradiusDen) (by omega))
-    intro radiusOption hradius
-    cases radiusOption with
-    | None => exact False.elim hradius
-    | Some radius =>
-      rcases hradius with ⟨hrv, hrwf, hrl⟩
-      apply WP.spec_bind (q_sub_spec center radius hcwf hrwf (by omega))
-      intro lower ⟨hlv, hlwf, hll⟩
-      apply WP.spec_bind (q_add_spec center radius hcwf hrwf (by omega))
-      intro upper ⟨huv, huwf, hul⟩
-      have hc : absQ center = logSeriesCenter (absPosQ input) terms.val := by
-        rw [hcv, h2, hsumv]
-        rfl
-      have hr : absQ radius = logSeriesRadius (absPosQ input) terms.val := by
-        rw [hrv, hrnv, h2, hav, hpv, hrdv, h1v, hsvz, abs_pow]
-        rfl
-      rw [spec_ok]
-      refine ⟨⟨hlwf, huwf⟩, ?_, ?_, ?_, ?_⟩
-      · simpa [logLower, hc, hr] using hlv
-      · simpa [logUpper, hc, hr] using huv
-      · change qLimbs lower ≤ 4 * T + 8
-        omega
-      · change qLimbs upper ≤ 4 * T + 8
-        omega
-
-theorem log_series_interval_sound (input : num.PosQ) (terms : Std.U64) (B : ℕ)
-    (hwf : PosQWF input) (hlimbs : posQLimbs input ≤ B)
-    (hcap : 64 * ((terms.val + 3) ^ 2 * (2 * B + 6)) + 128 < Usize.max) :
-    logarithm.log_series_interval input terms ⦃ result =>
-      match result with
-      | .None => False
-      | .Some interval => IntervalWF interval ∧ Encloses (absPosQ input) interval ⦄ := by
-  refine spec_mono (log_series_interval_spec input terms B hwf hlimbs hcap) ?_
-  intro result hresult
-  cases result with
-  | None => exact hresult
-  | Some interval =>
-    rcases hresult with ⟨hwfInterval, hl, hu, _⟩
-    refine ⟨hwfInterval, ?_⟩
-    simpa [Encloses, hl, hu, logLower, logUpper] using
-      logSeries_encloses (absPosQ input) (absPosQ_pos input hwf) terms.val
 
 theorem positive_rational_dyadic_bounds (input : num.PosQ) (B : ℕ)
     (hwf : PosQWF input) (hlimbs : posQLimbs input ≤ B) :
@@ -513,7 +269,7 @@ theorem normalize_dyadic_spec (input : num.PosQ) (B : ℕ)
       posQLimbs result.mantissa ≤ B + 4 * (64 * B) ∧
       qLimbs result.exponent ≤ 4 * (64 * B) ∧
       1 / 2 ≤ absPosQ result.mantissa ∧ absPosQ result.mantissa < 2 ∧
-      ∃ k : ℤ, absQ result.exponent = (k : ℚ) ∧
+      ∃ k : ℤ, |(k : ℚ)| ≤ (64:ℚ)*B ∧ absQ result.exponent = (k : ℚ) ∧
         absPosQ input = (2 : ℚ) ^ k * absPosQ result.mantissa ⦄ := by
   have hbounds := positive_rational_dyadic_bounds input B hwf hlimbs
   unfold logarithm.normalize_dyadic
@@ -550,36 +306,47 @@ theorem normalize_dyadic_spec (input : num.PosQ) (B : ℕ)
     ⦃ result => PosQWF result.mantissa ∧ QWF result.exponent ∧
       posQLimbs result.mantissa ≤ B + 4 * (64 * B) ∧ qLimbs result.exponent ≤ 4 * (64 * B) ∧
       1 / 2 ≤ absPosQ result.mantissa ∧ absPosQ result.mantissa < 2 ∧
-      ∃ k : ℤ, absQ result.exponent = (k : ℚ) ∧
+      ∃ k : ℤ, |(k : ℚ)| ≤ (64:ℚ)*B ∧ absQ result.exponent = (k : ℚ) ∧
         absPosQ input = (2 : ℚ) ^ k * absPosQ result.mantissa ⦄
   rw [spec_ok]
   dsimp only
-  refine ⟨hmwf, hewf, by omega, by omega, hlower, hupper, (k : ℤ) - (j : ℤ), ?_, hid⟩
+  refine ⟨hmwf, hewf, by omega, by omega, hlower, hupper, (k : ℤ) - (j : ℤ), ?_, ?_, hid⟩
+  · rw [abs_le]
+    push_cast
+    have hkb : (k:ℚ) ≤ 64*B := by exact_mod_cast hk
+    have hjb : (j:ℚ) ≤ 64*B := by exact_mod_cast hj
+    constructor <;> linarith [(Nat.cast_nonneg (α := ℚ) k),(Nat.cast_nonneg (α := ℚ) j)]
   simpa using hev
 
-/-- A polynomial limb budget for the actual evaluator. This bound depends only on the encoded
-input size and the requested series order; it contains no hypothesis about a returned interval. -/
-def logStorage (B n : ℕ) : ℕ :=
-  (n + 3) ^ 2 * (2 * (B + 4 * (64 * B) + 2) + 6)
+/-- Linear storage budget for normalization, bounded ticks and dyadic transport. -/
+def logStorage (B n : ℕ) : ℕ := B + 4 * (64 * B) + 2*n + 4
 
-theorem log_interval_spec (input : num.Q) (terms : Std.U64) (B : ℕ)
+private theorem width_transport {e l u a b r c : ℚ}
+    (he : |e| ≤ c) (hm : u - l ≤ r) (ht : b - a ≤ r) (hab : a ≤ b) :
+    u + max (e*a) (e*b) - (l + min (e*a) (e*b)) ≤ (1+c)*r := by
+  have h := mul_le_mul he ht (sub_nonneg.mpr hab) ((abs_nonneg _).trans he)
+  rcases le_total 0 e with hp|hp
+  · rw [abs_of_nonneg hp] at h
+    have := mul_le_mul_of_nonneg_left hab hp
+    rw [max_eq_right this,min_eq_left this]; linarith
+  · rw [abs_of_nonpos hp] at h
+    have := mul_le_mul_of_nonpos_left hab hp
+    rw [max_eq_left this,min_eq_right this]; linarith
+
+theorem log_interval_width_spec (input : num.Q) (terms : Std.U64) (B : ℕ)
     (hwf : QWF input) (hlimbs : qLimbs input ≤ B)
     (hcap : 1024 * logStorage B terms.val + 4096 < Usize.max) :
     logarithm.log_interval input terms ⦃ result =>
       match result with
       | .None => absQ input ≤ 0
       | .Some interval => 0 < absQ input ∧ IntervalWF interval ∧ Encloses (absQ input) interval ∧
+          absQ interval.upper - absQ interval.lower ≤ (1 + 64*(B:ℚ)) * LogTicks.error terms.val ∧
           qLimbs interval.lower ≤ 3 * (4 * logStorage B terms.val + 8) + 1 ∧
           qLimbs interval.upper ≤ 3 * (4 * logStorage B terms.val + 8) + 1 ⦄ := by
   let N := B + 4 * (64 * B) + 2
   let T := logStorage B terms.val
-  have hT : 2 * N + 6 ≤ T := by
-    have h : 1 ≤ (terms.val + 3) ^ 2 := by
-      have hp : (0 : ℕ) < (terms.val + 3) ^ 2 := by positivity
-      omega
-    have := Nat.mul_le_mul_right (2 * N + 6) h
-    simp [T, N, logStorage]
-  have hcapT : 1024 * T + 4096 < Usize.max := hcap
+  have hT : T = N + 2*terms.val + 2 := by dsimp [N,T,logStorage]; omega
+  have hc : 32 * (N + terms.val + 2) < Usize.max := by omega
   unfold logarithm.log_interval
   cases input with
   | Zero => simp [absQ]
@@ -592,55 +359,68 @@ theorem log_interval_spec (input : num.Q) (terms : Std.U64) (B : ℕ)
     | Pos =>
       have hpositive := absPosQ_pos size hwf
       simp only [absQ, absSignQ, one_mul]
-      apply WP.spec_bind (normalize_dyadic_spec size B hwf hlimbs (by dsimp [N] at hT; omega))
-      intro normalized ⟨hmwf, hewf, hml, hel, hlow, hhigh, k, hev, hid⟩
+      apply WP.spec_bind (normalize_dyadic_spec size B hwf hlimbs (by dsimp [N] at hc; omega))
+      intro normalized ⟨hmwf, hewf, hml, hel, hlow, hhigh, k, hk, hev, hid⟩
       have hmN : posQLimbs normalized.mantissa ≤ N := by dsimp [N]; omega
       have heN : qLimbs normalized.exponent ≤ N := by dsimp [N]; omega
-      apply WP.spec_bind (log_series_interval_spec normalized.mantissa terms N hmwf hmN
-        (by change 64 * T + 128 < Usize.max; omega))
+      apply WP.spec_bind (mantissa_spec normalized.mantissa terms N hmwf hmN hlow hhigh hc)
       intro mantissaOption hm
       cases mantissaOption with
       | None => exact False.elim hm
       | Some mantissa =>
-        rcases hm with ⟨hmwfInterval, hmlv, hmuv, hmll, hmul⟩
-        have hmantissa : Encloses (absPosQ normalized.mantissa) mantissa := by
-          simpa [Encloses, hmlv, hmuv, logLower, logUpper] using
-            logSeries_encloses (absPosQ normalized.mantissa) (absPosQ_pos _ hmwf) terms.val
-        have hmllT : qLimbs mantissa.lower ≤ 4 * T + 8 := hmll
-        have hmulT : qLimbs mantissa.upper ≤ 4 * T + 8 := hmul
+        rcases hm with ⟨lw,uw,lo,hi,width,ll,ul⟩
+        have mw : IntervalWF mantissa := ⟨lw,uw⟩
+        have enc : Encloses (absPosQ normalized.mantissa) mantissa := ⟨lo,hi⟩
         apply WP.spec_bind (q_is_zero_spec normalized.exponent hewf)
         intro isZero hzero
         by_cases hz : isZero = true
         · rw [ite_eq_left hz, spec_ok]
           have hcast : (k : ℚ) = 0 := by rw [← hev]; exact hzero.mp hz
-          have hk : k = 0 := by exact_mod_cast hcast
-          have hequal : absPosQ size = absPosQ normalized.mantissa := by simpa [hk] using hid
-          exact ⟨hpositive, hmwfInterval, by simpa [hequal] using hmantissa, by omega, by omega⟩
+          have hk0 : k = 0 := by exact_mod_cast hcast
+          have hequal : absPosQ size = absPosQ normalized.mantissa := by simpa [hk0] using hid
+          refine ⟨hpositive, mw, by simpa [hequal] using enc, ?_, by omega, by omega⟩
+          exact width.trans (le_mul_of_one_le_left (LogTicks.error_pos _).le (by simp))
         · rw [ite_eq_right hz]
           apply WP.spec_bind (two_spec (by omega))
           intro two ⟨htwf, htv, htl⟩
-          apply WP.spec_bind (log_series_interval_spec two terms N htwf (by dsimp [N]; omega)
-            (by change 64 * T + 128 < Usize.max; omega))
+          apply WP.spec_bind (ge_one_spec two terms N htwf (by dsimp [N]; omega)
+            (by rw [htv]; norm_num) (le_of_eq htv) hc)
           intro twoOption ht
           cases twoOption with
           | None => exact False.elim ht
           | Some logTwo =>
-            rcases ht with ⟨htwfInterval, htlv, htuv, htll, htul⟩
-            have htwo : Encloses 2 logTwo := by
-              simpa [Encloses, htlv, htuv, htv, logLower, logUpper] using
-                logSeries_encloses (2 : ℚ) (by norm_num) terms.val
-            have htllT : qLimbs logTwo.lower ≤ 4 * T + 8 := htll
-            have htulT : qLimbs logTwo.upper ≤ 4 * T + 8 := htul
-            apply WP.spec_bind (combine_dyadic_spec normalized.exponent mantissa logTwo (4 * T + 8)
-              hewf hmwfInterval htwfInterval (by omega) hmllT hmulT htllT htulT (by omega))
+            rcases ht with ⟨twl,twu,tl,tu,tw,tll,tul⟩
+            have htwo : Encloses 2 logTwo := by rw [← htv]; exact ⟨tl,tu⟩
+            apply WP.spec_bind (combine_dyadic_spec normalized.exponent mantissa logTwo (4*T+8)
+              hewf mw ⟨twl,twu⟩ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega))
             intro interval ⟨hiwf, hil, hiu, hill, hiul⟩
             rw [spec_ok]
-            refine ⟨hpositive, hiwf, ?_, hill, hiul⟩
-            have h := log_dyadic_range_reduction (absPosQ size) (absPosQ normalized.mantissa) k
-              (absPosQ_pos _ hmwf) hid (absQ logTwo.lower) (absQ logTwo.upper)
-              (absQ mantissa.lower) (absQ mantissa.upper)
-              (by simpa [Encloses] using htwo) hmantissa
-            simpa only [Encloses, hil, hiu, hev, add_comm] using h
+            refine ⟨hpositive, hiwf, ?_, ?_, hill, hiul⟩
+            · have h := log_dyadic_range_reduction (absPosQ size) (absPosQ normalized.mantissa) k
+                (absPosQ_pos _ hmwf) hid (absQ logTwo.lower) (absQ logTwo.upper)
+                (absQ mantissa.lower) (absQ mantissa.upper)
+                (by simpa [Encloses] using htwo) enc
+              simpa only [Encloses, hil, hiu, hev, add_comm] using h
+            · change absQ interval.upper - absQ interval.lower ≤ _
+              rw [hil,hiu,hev]
+              exact width_transport hk width tw (Rat.cast_le.mp (tl.trans tu))
+
+theorem log_interval_spec (input : num.Q) (terms : Std.U64) (B : ℕ)
+    (hwf : QWF input) (hlimbs : qLimbs input ≤ B)
+    (hcap : 1024 * logStorage B terms.val + 4096 < Usize.max) :
+    logarithm.log_interval input terms ⦃ result =>
+      match result with
+      | .None => absQ input ≤ 0
+      | .Some interval => 0 < absQ input ∧ IntervalWF interval ∧ Encloses (absQ input) interval ∧
+          qLimbs interval.lower ≤ 3 * (4 * logStorage B terms.val + 8) + 1 ∧
+          qLimbs interval.upper ≤ 3 * (4 * logStorage B terms.val + 8) + 1 ⦄ := by
+  refine spec_mono (log_interval_width_spec input terms B hwf hlimbs hcap) ?_
+  intro result h
+  cases result with
+  | None => exact h
+  | Some interval =>
+    rcases h with ⟨hp,hw,he,_,hl,hu⟩
+    exact ⟨hp,hw,he,hl,hu⟩
 
 theorem log_interval_sound (input : num.Q) (terms : Std.U64) (B : ℕ)
     (hwf : QWF input) (hlimbs : qLimbs input ≤ B)

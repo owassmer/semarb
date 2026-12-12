@@ -439,6 +439,8 @@ fn moments_as_actions(
     }).collect()
 }
 
+pub mod continuing_recovery;
+pub mod information;
 mod release;
 mod robust;
 pub use release::{

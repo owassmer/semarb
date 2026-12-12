@@ -97,7 +97,7 @@ struct Bucket {
     milli_tokens: u64,
     last_refill: Instant,
     /// Hard cooldown from HTTP 429 / `Retry-After`.
-    blocked_until: Option<Instant>,
+    cooldown: Option<(Instant, Duration)>,
     /// Soft cooldown applied to background traffic when `X-RateLimit-Remaining == 0`.
     soft_pause_until: Option<Instant>,
     consecutive_429s: u32,
@@ -112,7 +112,7 @@ impl Bucket {
             quota,
             milli_tokens: burst * 1_000,
             last_refill: now,
-            blocked_until: None,
+            cooldown: None,
             soft_pause_until: None,
             consecutive_429s: 0,
             waiters_by_priority: [0; 5],
@@ -174,14 +174,54 @@ impl Bucket {
         }
     }
 
+    fn wait_to_send(&mut self, priority: Priority, now: Instant) -> Option<Duration> {
+        self.refill(now);
+
+        let hard_blocked = self.remaining_pause(now).is_some();
+        let soft_paused = if !priority.may_use_emergency_reserve() {
+            match self.soft_pause_until {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    self.soft_pause_until = None;
+                    false
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let preempted = self.higher_priority_waiting(priority);
+        let need = self.min_required_milli(priority);
+        if !hard_blocked && !soft_paused && !preempted && self.milli_tokens >= need {
+            return None;
+        }
+        Some(self.next_ready_wait(priority, now))
+    }
+
+    // A delta-seconds Retry-After is not limited to a minute. Store the
+    // interval without adding arbitrary publisher durations to Instant.
+    fn remaining_pause(&self, now: Instant) -> Option<Duration> {
+        let (start, length) = self.cooldown?;
+        let elapsed = now.checked_duration_since(start)?;
+        length.checked_sub(elapsed).filter(|t| !t.is_zero())
+    }
+
+    fn take(&mut self, priority: Priority, now: Instant) -> Result<(), Duration> {
+        if let Some(wait) = self.wait_to_send(priority, now) {
+            if self.higher_priority_waiting(priority) {
+                self.metrics.preemptions += 1;
+            }
+            return Err(wait);
+        }
+        self.milli_tokens -= 1000;
+        self.metrics.grants_by_priority[priority.index()] += 1;
+        Ok(())
+    }
+
     fn next_ready_wait(&self, priority: Priority, now: Instant) -> Duration {
         let mut wait = Duration::from_millis(5);
-        if let Some(until) = self.blocked_until {
-            if let Some(rem) = until.checked_duration_since(now) {
-                if rem > wait {
-                    wait = rem;
-                }
-            }
+        if let Some(rem) = self.remaining_pause(now) {
+            wait = wait.max(rem);
         }
         if !priority.may_use_emergency_reserve() {
             if let Some(until) = self.soft_pause_until {
@@ -334,45 +374,56 @@ impl RateGovernor {
     /// Returns `None` when the permit was granted immediately, or `Some(wait)` advising how long
     /// before retrying.
     pub fn try_acquire(&self, origin: &str, priority: Priority) -> Option<Duration> {
-        let now = Instant::now();
-        let p_idx = priority.index();
         let mut map = self.state.lock().expect("governor mutex");
+        let now = Instant::now();
         let bucket = map
             .entry(origin.to_owned())
             .or_insert_with(|| Bucket::new(OriginQuota::conservative_unconfigured(), now));
-        bucket.refill(now);
+        if let Err(wait) = bucket.take(priority, now) {
+            return Some(wait);
+        }
+        None
+    }
 
-        let hard_blocked = match bucket.blocked_until {
-            Some(until) if now < until => true,
-            Some(_) => {
-                bucket.blocked_until = None;
-                false
-            }
-            None => false,
-        };
-        let soft_paused = if !priority.may_use_emergency_reserve() {
-            match bucket.soft_pause_until {
-                Some(until) if now < until => true,
-                Some(_) => {
-                    bucket.soft_pause_until = None;
-                    false
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
-        let preempted = bucket.higher_priority_waiting(priority);
-        let need = bucket.min_required_milli(priority);
-        if !hard_blocked && !soft_paused && !preempted && bucket.milli_tokens >= need {
-            bucket.milli_tokens -= 1_000;
-            bucket.metrics.grants_by_priority[p_idx] += 1;
-            return None;
+    /// Non-consuming lookahead before writing an intent. A later grant is
+    /// mandatory: this wait is advice, not a reservation of quota.
+    pub(crate) fn order_wait(
+        &self,
+        origin: &str,
+        priority: Priority,
+    ) -> Result<Option<Duration>, &'static str> {
+        let mut map = self.state.lock().expect("governor mutex");
+        let bucket = map.get_mut(origin).ok_or("missing_order_quota")?;
+        Ok(bucket.wait_to_send(priority, Instant::now()))
+    }
+
+    /// The caller supplies only the nonblocking TLS write and flush. Neither
+    /// connection setup, custody, WAL sync nor a response wait belongs inside
+    /// the lock. Header feedback and a grant→write are linearized against one
+    /// another: a fresh cooldown can never be ignored by an old grant.
+    pub(crate) fn write_order<T>(
+        &self,
+        origin: &str,
+        priority: Priority,
+        deadline: Instant,
+        stop: &StopSignal,
+        send: impl FnOnce() -> T,
+    ) -> Result<T, &'static str> {
+        let mut map = self.state.lock().expect("governor mutex");
+        let bucket = map.get_mut(origin).ok_or("missing_order_quota")?;
+        let now = Instant::now();
+        if stop.is_stopped() {
+            return Err("stopped_in_rate_governor");
         }
-        if preempted {
-            bucket.metrics.preemptions += 1;
+        if now >= deadline {
+            return Err("deadline_expired_in_rate_governor");
         }
-        Some(bucket.next_ready_wait(priority, now))
+        bucket
+            .take(priority, now)
+            .map_err(|_| "order_quota_changed")?;
+        let result = send();
+        drop(map);
+        Ok(result)
     }
 
     /// Acquire one request permit on `origin` at `priority`, respecting strict priority
@@ -405,52 +456,21 @@ impl RateGovernor {
             }
 
             let bucket = map.get_mut(origin).expect("bucket exists");
-            bucket.refill(now);
-
-            let hard_blocked = match bucket.blocked_until {
-                Some(until) if now < until => true,
-                Some(_) => {
-                    bucket.blocked_until = None;
-                    false
-                }
-                None => false,
-            };
-            let soft_paused = if !priority.may_use_emergency_reserve() {
-                match bucket.soft_pause_until {
-                    Some(until) if now < until => true,
-                    Some(_) => {
-                        bucket.soft_pause_until = None;
-                        false
+            let mut sleep_for = match bucket.take(priority, now) {
+                Err(wait) => wait,
+                Ok(()) => {
+                    let raw_wait = started.elapsed().as_nanos();
+                    let waited_ns = if raw_wait > u128::from(u64::MAX) {
+                        u64::MAX
+                    } else {
+                        u64::try_from(raw_wait).expect("bounded by u64::MAX")
+                    };
+                    if waited_ns > bucket.metrics.max_wait_ns_by_priority[p_idx] {
+                        bucket.metrics.max_wait_ns_by_priority[p_idx] = waited_ns;
                     }
-                    None => false,
+                    break Ok(());
                 }
-            } else {
-                false
             };
-
-            let preempted = bucket.higher_priority_waiting(priority);
-            let need = bucket.min_required_milli(priority);
-
-            if !hard_blocked && !soft_paused && !preempted && bucket.milli_tokens >= need {
-                bucket.milli_tokens -= 1_000;
-                bucket.metrics.grants_by_priority[p_idx] += 1;
-                let raw_wait = started.elapsed().as_nanos();
-                let waited_ns = if raw_wait > u128::from(u64::MAX) {
-                    u64::MAX
-                } else {
-                    u64::try_from(raw_wait).expect("bounded by u64::MAX")
-                };
-                if waited_ns > bucket.metrics.max_wait_ns_by_priority[p_idx] {
-                    bucket.metrics.max_wait_ns_by_priority[p_idx] = waited_ns;
-                }
-                break Ok(());
-            }
-
-            if preempted {
-                bucket.metrics.preemptions += 1;
-            }
-
-            let mut sleep_for = bucket.next_ready_wait(priority, now);
             if let Some(dl) = deadline {
                 match dl.checked_duration_since(now) {
                     Some(rem) if rem < sleep_for => sleep_for = rem,
@@ -497,26 +517,30 @@ impl RateGovernor {
         remaining: Option<u64>,
         reset_secs: Option<u64>,
     ) {
-        let now = Instant::now();
         let mut map = self.state.lock().expect("governor mutex");
+        let now = Instant::now();
         let bucket = map
             .entry(origin.to_owned())
             .or_insert_with(|| Bucket::new(OriginQuota::conservative_unconfigured(), now));
 
-        if status == 429 {
-            bucket.metrics.rate_limit_429s += 1;
-            if let Some(next) = bucket.consecutive_429s.checked_add(1) {
-                bucket.consecutive_429s = next;
+        if status == 429 || (status == 503 && retry_after_secs.is_some()) {
+            if status == 429 {
+                bucket.metrics.rate_limit_429s += 1;
+                if let Some(next) = bucket.consecutive_429s.checked_add(1) {
+                    bucket.consecutive_429s = next;
+                }
             }
-            let wait_secs = match retry_after_secs {
-                Some(s) => s.clamp(1, 60),
+            let wait = Duration::from_secs(match retry_after_secs {
+                Some(s) => s,
                 None => (1u64 << bucket.consecutive_429s.min(5)).min(30),
-            };
-            let until = now + Duration::from_secs(wait_secs);
-            bucket.blocked_until = Some(match bucket.blocked_until {
-                Some(prev) => prev.max(until),
-                None => until,
             });
+            bucket.cooldown = Some((
+                now,
+                match bucket.remaining_pause(now) {
+                    Some(prior) => prior.max(wait),
+                    None => wait,
+                },
+            ));
             bucket.milli_tokens = 0;
             self.cvar.notify_all();
             return;
@@ -569,7 +593,14 @@ fn parse_u64_header(raw: &str) -> Option<u64> {
 }
 
 fn parse_retry_after_secs(raw: &str) -> Option<u64> {
-    parse_u64_header(raw)
+    if let Some(seconds) = parse_u64_header(raw) {
+        return Some(seconds);
+    }
+    let when = crate::governing::parse_http_date_unix_ns(raw.trim())?;
+    Some(match when.checked_sub(tape::clock::now().wall_ns) {
+        Some(ns) => ns.div_ceil(1_000_000_000),
+        None => 0,
+    })
 }
 
 #[cfg(test)]
@@ -577,6 +608,43 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn header_between_preview_and_write_preempts_even_an_urgent_grant() {
+        let gov = RateGovernor::new();
+        let stop = StopSignal::new();
+        let end = Instant::now() + Duration::from_secs(3);
+        let priority = Priority::CancelHedge;
+        let send = || gov.write_order("market", priority, end, &stop, || true);
+        assert_eq!(send(), Err("missing_order_quota"));
+        gov.configure_origin(
+            "market",
+            OriginQuota {
+                permits_per_sec: 3,
+                burst: 3,
+                cancel_reserve: 1,
+            },
+        );
+        assert_eq!(send(), Ok(true));
+        assert_eq!(gov.order_wait("market", priority), Ok(None));
+        gov.observe_response(
+            "market",
+            &Response {
+                status: 429,
+                headers: vec![("Retry-After".into(), "180".into())],
+                body: vec![],
+            },
+        );
+        gov.observe_status_and_headers("market", 429, Some(2), None, None);
+        assert_eq!(send(), Err("order_quota_changed"));
+        assert!(gov.state.lock().expect("lock")["market"]
+            .remaining_pause(Instant::now())
+            .is_some_and(|v| v > Duration::from_secs(120)));
+        assert_eq!(gov.metrics("market").grants_by_priority[0], 1);
+        assert!(parse_retry_after_secs("Wed, 09 Dec 2026 12:00:00 GMT").is_some());
+        stop.trigger("stop");
+        assert_eq!(send(), Err("stopped_in_rate_governor"));
+    }
 
     #[test]
     fn cancel_hedge_preempts_backfill_and_uses_reserved_headroom() {

@@ -384,6 +384,19 @@ fn cleanup_on_startup_error(
 /// Run the custodian until `--stop-file`, `--floor`, a write error, or an external `StopSignal`
 /// triggers.
 pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
+    run_with_verifier(config, stop, orders::start_verifier)
+}
+
+fn run_with_verifier(
+    config: CaptureConfig,
+    stop: StopSignal,
+    start: impl FnOnce(
+        &orders::WordSpec,
+        &TapeWriter,
+        u64,
+        Option<&Path>,
+    ) -> Result<orders::authority::Pinned, String>,
+) -> Result<String, String> {
     let _ = raise_nofile_limit();
 
     // Hard custody invariant: a `--word` trading tape MUST retain every segment so cumulative
@@ -605,7 +618,23 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 ))
             }
         };
-        if let Err(err) = orders::record_word(&writer, &word) {
+        let verifier = match start(&word, &writer, run_id, config.archive_dir.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    sink_handle,
+                    &writer,
+                    format!("economic verifier startup: {e}"),
+                ))
+            }
+        };
+        if let Err(err) = orders::record_word(&writer, &word)
+            .and_then(|()| verifier.identity.record())
+            .and_then(|r| writer.append_durable(r).map_err(|e| e.to_string()))
+        {
             return Err(cleanup_on_startup_error(
                 handles,
                 &stop,
@@ -647,7 +676,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
-                orders::serve_order_boundary(
+                orders::serve_pinned(
                     submissions,
                     w,
                     c,
@@ -657,6 +686,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     gov,
                     s,
                     run_id,
+                    Some(verifier),
                 );
             }) {
             Ok(h) => handles.push(h),

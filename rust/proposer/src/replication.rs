@@ -4,6 +4,8 @@
 //! Combinatorial Dealership LP, Order-Polytope Bernstein-Handelman Positivstellensatz cuts,
 //! Online Dual Mirror Descent, and Non-Convex `RandomSet`/`PBox` Choquet short-basket valuation.
 
+pub mod support;
+
 use std::collections::BTreeMap;
 
 use exact::num::{Mag, PosMag, PosQ, Sign, Q};

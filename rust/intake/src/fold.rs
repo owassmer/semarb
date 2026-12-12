@@ -400,14 +400,23 @@ impl Fold {
                 stats.bytes += u64::try_from(payload.len()).expect("len fits u64");
                 match direction {
                     Direction::In | Direction::Out
-                        if origin == "capture" && channel == crate::transport::CHANNEL =>
+                        if origin == "capture"
+                            && matches!(
+                                channel.as_str(),
+                                crate::transport::CHANNEL | crate::execution::VERIFIER_CHANNEL
+                            ) =>
                     {
                         match direction {
                             Direction::In => stats.frames_in += 1,
                             Direction::Out => stats.frames_out += 1,
                         }
                         self.view.advance(cut, stamp);
-                        if let Err(err) = crate::transport::decode(env) {
+                        let valid = if channel == crate::transport::CHANNEL {
+                            crate::transport::decode(env).map(|_| ())
+                        } else {
+                            crate::execution::Verifier::decode(env).map(|_| ())
+                        };
+                        if let Err(err) = valid {
                             stats.errors += 1;
                             decode_error = Some(DecodeError::new(origin, channel, err));
                         }
