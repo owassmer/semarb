@@ -2,7 +2,7 @@
 //! Aligned trees supply the operators. A parent retains the words between
 //! its children and the children's sorts, never their particular spelling,
 //! magnitude or depth. The chart shares subtrees by (extent, nonterminal).
-use crate::align::tokens;
+use crate::align::{tokens, Token};
 use crate::quantity::quantity;
 use crate::source_text::{PassageText, SourceText};
 use serde_json::Value;
@@ -87,6 +87,24 @@ struct Prefix {
     args: Vec<usize>,
 }
 
+// Keep the original byte span of every word. Empty layout columns
+// following a label do not change its binding. Elsewhere keep a column
+// boundary, even when adjacent cells in a row are unpopulated. Tables
+// themselves still read unmodified rows and coordinate positions.
+fn syntax(raw: &str) -> Vec<Token> {
+    let mut prior = "";
+    tokens(raw)
+        .into_iter()
+        .filter(|t| {
+            let w = &raw[t.span.clone()];
+            if w == "\u{200b}" || w == "|" && matches!(prior, ":" | "|") {
+                return false;
+            }
+            prior = w;
+            true
+        })
+        .collect()
+}
 fn symbol(s: &str) -> Symbol {
     Symbol::Word(s.to_lowercase())
 }
@@ -110,7 +128,7 @@ impl Grammar {
                 return Err("changed teaching span".into());
             }
             hashes.insert(Sha256::digest(line.as_bytes()));
-            let words = tokens(text);
+            let words = syntax(text);
             let mut nodes = Vec::<Key>::new();
             for row in data["tree"].as_array().ok_or("no aligned tree")? {
                 let (a, b, kind, action, children): (
@@ -262,10 +280,7 @@ impl Grammar {
         page: usize,
     ) -> Result<Forest<'a>, String> {
         let raw = source.page(page).ok_or("missing source page")?;
-        let ts = tokens(raw)
-            .into_iter()
-            .filter(|t| &raw[t.span.clone()] != "\u{200b}")
-            .collect::<Vec<_>>();
+        let ts = syntax(raw);
         let mut aliases = relative::changes(raw, &ts, self, page);
         let mut out = Forest {
             grammar: self,

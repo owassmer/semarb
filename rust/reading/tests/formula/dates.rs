@@ -90,6 +90,73 @@ fn same_cut_valuation_is_idempotent_and_retracts_the_entire_schedule() {
         .expect("no stale valuation")
         .is_empty());
 }
+const INDICATIVE: &str = include_str!("../fixtures/formula/indicative.txt");
+const PRICED: &str = include_str!("../fixtures/formula/priced.txt");
+const STEP: &str = include_str!("../fixtures/formula/step_coupon.txt");
+
+#[test]
+fn one_security_two_versions_same_total_different_cash_dates() {
+    let initial = read(INDICATIVE);
+    let priced = read(PRICED);
+    let a = initial.history(&units(), None).expect("initial schedule");
+    let b = priced.history(&units(), None).expect("priced schedule");
+    assert_eq!(a.ports(), b.ports());
+    assert_eq!(a.ports().len(), 108);
+    // No history supplied. The graph must itself find a separating path
+    // across 36 observations and three simultaneous underlyings.
+    let diff = a
+        .separate(&b, &[], &Bindings::new())
+        .expect("audit")
+        .expect("non-equivalent");
+    assert!(diff.left != diff.right);
+    // At $220.06 the printed IWM trigger is met, but exactly 80% of
+    // $275.08 is $220.064. A recovery next month catches up the arrears.
+    let mut h = point(&a, "-0.10");
+    let dates = &priced.layout.dates;
+    assert!(h
+        .insert(coordinate(dates[0].observation, "IWM"), q("-5502/27508"))
+        .is_some());
+    let diff = a
+        .separate(&b, &[], &h)
+        .expect("closed path")
+        .expect("timing");
+    assert!(!diff
+        .left
+        .keys()
+        .any(|k| k.due == Clock::Scheduled(dates[0].payment)));
+    amount(&b, &h, dates[0].payment, "9.75");
+    amount(&b, &h, dates[1].payment, "9.75");
+    amount(&a, &h, dates[1].payment, "19.50");
+    let total = |rows: &reading::formula::Awards| rows.values().fold(Q::zero(), |s, x| s.add(x));
+    assert!(total(&diff.left) == total(&diff.right));
+    let variant = read(&PRICED.replace(": | ", ": | | "))
+        .history(&units(), None)
+        .expect("spacer column");
+    assert!(b
+        .separate(&variant, &[], &Bindings::new())
+        .expect("same schedule")
+        .is_none());
+}
+#[test]
+fn a_coupon_observation_can_be_ineligible_for_the_call() {
+    let t = read(STEP);
+    let g = t.history(&units(), None).expect("dated contingent income");
+    let rows = &t.layout.dates;
+    assert_eq!(rows.len(), 24);
+    assert_eq!(rows.iter().filter(|r| r.callable).count(), 23);
+    assert!(!rows[23].callable && rows[23].parameters.is_empty());
+    let mut h = point(&g, "-0.5");
+    for name in &t.layout.names {
+        h.insert(coordinate(rows[23].observation, name), Q::one());
+    }
+    amount(&g, &h, rows[23].payment, "1008.34");
+    assert!(read(&STEP.replace(
+        "August 14, 2028* | | | August 21, 2028**",
+        "August 13, 2028* | | | August 21, 2028**"
+    ))
+    .history(&units(), None)
+    .is_err());
+}
 #[test]
 fn published_layer_addresses_survive_extraction() {
     use sha2::{Digest, Sha256};
@@ -104,6 +171,9 @@ fn published_layer_addresses_survive_extraction() {
         ("monthly", MONTHLY),
         ("rounded", ROUNDED),
         ("dated", DATED),
+        ("priced", PRICED),
+        ("indicative", INDICATIVE),
+        ("step_coupon", STEP),
     ] {
         assert_eq!(
             data[label]["terms"],

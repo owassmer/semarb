@@ -128,11 +128,24 @@ fn date_table(
             continue;
         }
         let mut parameters = Bindings::new();
-        let skip = dated && row.first("inapplicable") && layout.roles.contains("payment-only");
+        let due_only = dated && row.first("inapplicable") && layout.roles.contains("payment-only");
+        let last_observation = dated
+            && row.roles.get("inapplicable").is_some_and(|spans| {
+                spans.iter().any(|r| {
+                    r.end == row.end
+                        && row.raw[..r.start - row.start]
+                            .rsplit_once('|')
+                            .is_some_and(|(_, space)| space.trim().is_empty())
+                })
+            })
+            && days.len() == 2
+            && days[0] == single_day(all, "valuation", &c)?
+            && days[1] == single_day(all, "redemption-date", &c)?;
+        let skip = due_only || last_observation;
         let (observation, payment) = match days.as_slice() {
-            [a, b] if !skip => (*a, *b),
+            [a, b] if !due_only => (*a, *b),
             [due]
-                if skip
+                if due_only
                     && row.roles["inapplicable"].len() == 2
                     && *due == single_day(all, "redemption-date", &c)? =>
             {
@@ -305,7 +318,15 @@ impl Forest<'_> {
                 layout.evidence.push(cite(row)?);
             }
             if row.first("population") {
-                for text in row.after("symbol") {
+                let values = if row.after("population").all(str::is_empty) {
+                    rows.get(i + 1).ok_or("empty reference declaration")?
+                } else {
+                    row
+                };
+                if values.start != row.start {
+                    layout.evidence.push(cite(values)?);
+                }
+                for text in values.after("symbol") {
                     let name = text.split_once(')').ok_or("unclosed reference")?.0.trim();
                     if name.is_empty() || !layout.names.insert(name.to_owned()) {
                         return Err("ambiguous population".into());
@@ -331,7 +352,7 @@ impl Forest<'_> {
                     layout.evidence.push(cite(row)?);
                 }
             }
-            if row.has("calendar") {
+            if row.has("calendar") || row.has("call-column") {
                 if !layout.dates.is_empty() {
                     return Err("separate calendars need explicit scopes".into());
                 }

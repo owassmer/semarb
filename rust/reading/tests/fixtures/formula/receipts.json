@@ -40,5 +40,23 @@
     "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926110265/tm2624548d19_424b2.htm",
     "raw": "15ed719bb45a6054de88859892bd06bec318ac0567631cc5ace0fb0dc2dc5767",
     "terms": "9580570c487355674a1109bdc5dafcbe68be6d2f140397317664b97adc4f0afb"
+  },
+  "indicative": {
+    "id": "204",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926114611/tm2626797d10_424b2.htm",
+    "raw": "51be5f1362a813abcaa249494841cee9b6606d39b8a59f93b03b65e9b5a733fa",
+    "terms": "72ec20da03ccd151716c7389c621ac8fe133001c9b06c3e566b8c0bf37648cb0"
+  },
+  "priced": {
+    "id": "206",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926116500/tm2626797d18_424b2.htm",
+    "raw": "76bca964be18e2d572b515a1edebbbc2c909504959b43fbe048f6eaedce8af2e",
+    "terms": "45c81974e271b09af9fca9395e59e0b357bdd7c45f29b06a4f0ad61b304822c0"
+  },
+  "step_coupon": {
+    "id": "210",
+    "url": "https://www.sec.gov/Archives/edgar/data/1997464/000110465926095668/tm2622024d6_424b2.htm",
+    "raw": "2522b1b8dbd9cba4efbee8d12ed0a5cf4a04fa1c9ba9bada68af920bd446a218",
+    "terms": "5253e2d6fbf947576e7aadfebd23f6d7c5b04f229a410752d4cff0da7268570f"
   }
 }

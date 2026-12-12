@@ -79,6 +79,45 @@ fn conditional_graph_at_the_desk_cut() {
     assert!(*amount == Q::one());
     assert_eq!(key.asset.1, b"USD");
     assert!(graph.evaluate(&Bindings::new()).is_err());
+    // The actual economic compiler carries the graph through the owned
+    // solve without using it as a restriction on the native problem.
+    let view = desk.view();
+    let input =
+        desk::economic::compile_view(view, &corpus, &view.current_utc().expect("timestamp"));
+    let snapshot = std::sync::Arc::clone(&input.public_valuation);
+    let decision = desk::economic::decide_input_owned(input);
+    assert!(std::sync::Arc::ptr_eq(
+        &snapshot,
+        &decision.public_valuation
+    ));
+    let k = view::scoped_key(id.id());
+    assert!(snapshot.inquiry(&k).is_some());
+    assert!(snapshot.filed().get(&k).is_none());
+    let bind = |x: &str| Bindings::from([(name.clone(), quantity(x).expect("price"))]);
+    let reprice = |x: &str| {
+        decision
+            .public_valuation
+            .reprice(decision.cut, [name.as_str()], &bind(x))
+            .expect("projection")
+    };
+    let at_tie = reprice("1854.99");
+    assert!(at_tie.inferred.is_empty());
+    assert!(at_tie.exploratory[&k].effects.is_empty());
+    let active = reprice("1855");
+    assert_eq!(active.exploratory.len(), 1);
+    assert!(active.exploratory[&k].effects == above);
+    assert!(snapshot
+        .reprice(decision.cut + 1, [name.as_str()], &bind("1855"))
+        .is_err());
+    assert!(snapshot
+        .reprice(decision.cut, [name.as_str()], &Bindings::new())
+        .is_err());
+    // Alter only the derived valuation; neither canonical input nor output
+    // bytes, cash support, or admission can depend on it.
+    let mut control = decision.clone();
+    control.public_valuation = std::sync::Arc::default();
+    assert_eq!(control.to_json(), decision.to_json());
+    assert_eq!(control.admitted, decision.admitted);
     drop(desk);
     drop(writer);
     std::fs::remove_dir_all(tmp).expect("remove test tape");

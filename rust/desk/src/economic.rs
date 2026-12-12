@@ -47,6 +47,8 @@ pub mod release;
 pub mod reserve;
 #[path = "economic_shadow.rs"]
 pub mod shadow;
+#[path = "economic_valuation.rs"]
+pub mod valuation;
 
 type NameKey = (Vec<u8>, Vec<u8>);
 
@@ -461,6 +463,8 @@ pub struct DeclaredPolicy {
 #[derive(Clone)]
 pub struct EconomicInput {
     pub cut: u64,
+    /// Public hypotheses, never inputs to exact admission or its identity.
+    pub public_valuation: Arc<valuation::Valuation>,
     pub identity: Value,
     pub pools: Vec<NativePool>,
     pub orders: Vec<NativeOrder>,
@@ -498,6 +502,8 @@ pub struct SelectedOrder {
 #[derive(Clone)]
 pub struct EconomicDecision {
     pub cut: u64,
+    /// Same snapshot as the input, outside the authenticated payload.
+    pub public_valuation: Arc<valuation::Valuation>,
     pub input_identity: Value,
     pub selected: Vec<SelectedOrder>,
     pub selected_declarations: Vec<String>,
@@ -567,6 +573,7 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
     profile.mark("compile_view_begin");
     let mut input = EconomicInput {
         cut: view.cut_u64(),
+        public_valuation: Arc::new(valuation::Valuation::new(view.cut_u64())),
         identity: Value::Null,
         pools: Vec::new(),
         orders: Vec::new(),
@@ -725,8 +732,10 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
                 "position_inventory_cut":conservation.position_inventory_cut,"position_evidence_cut":conservation.position_evidence_cut,
                 "evidence_sources":conservation.sources.iter().map(|(s,cut)|json!({"source":name(s.source.id()),"digest":s.digest.bytes(),"cut":cut})).collect::<Vec<_>>()}) });
     }
+    let public = Arc::get_mut(&mut input.public_valuation).expect("new valuation has one owner");
     for book in Rulebook::listings(view) {
         let closure = book.close(corpus);
+        public.observe(&book, &closure);
         if !closure.owed.is_empty() || !closure.disputed.is_empty() || !closure.unread.is_empty() {
             // Source closure is needed here; constructing the legacy ordinary-case cash-cell
             // Cartesian output would add neither support evidence nor a production constraint.
@@ -2099,6 +2108,7 @@ fn decide_input_conditioned(
         reserved.extend(proposed.iter().cloned());
         let native = EconomicInput {
             cut: input.cut,
+            public_valuation: Arc::clone(&input.public_valuation),
             identity: json!({"native_currency":name(asset.id()),"pool_ids":pool_ids,
                 "orders":orders.iter().map(|o|&o.id).collect::<Vec<_>>(),
                 "factor_ids":factor_map.keys().map(|i|&input.factors[*i].id).collect::<Vec<_>>(),
@@ -2249,6 +2259,7 @@ fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> Econ
         });
     let mut decision = EconomicDecision {
         cut: input.cut,
+        public_valuation: Arc::clone(&input.public_valuation),
         input_identity: if retain_source_identity {
             input.identity.clone()
         } else {
@@ -3023,6 +3034,7 @@ mod tests {
         let asset = Asset::of(exact::name::Scoped::of(b"unit", b"cash"));
         EconomicInput {
             cut: 1,
+            public_valuation: Arc::new(valuation::Valuation::new(1)),
             identity: json!({"source":"constant-constraint algebra control"}),
             pools: vec![NativePool {
                 id: 1,

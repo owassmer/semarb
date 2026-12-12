@@ -229,66 +229,92 @@ impl Public {
                 continue;
             };
             let scope = book.close(corpus);
-            let deps = Dependencies::read(&book, &scope);
-            let reading = match (complete(&book, &scope), compile(&book, &scope)) {
-                (Ok(()), Ok(g)) => inferred(&book, &scope, g),
-                (Err(why), Ok(g)) => {
-                    delta.conditional.insert(k.clone(), g);
-                    Err(why)
-                }
-                (Err(why), Err(detail)) => Err(format!("{why}: {detail}")),
-                (Ok(()), Err(why)) => Err(why),
-            };
-            let same_dependencies = self.dependencies.get(&k) == Some(&deps);
-            if !same_dependencies {
-                self.unlink(&k);
-                for source in &deps.sources {
-                    self.by_source
-                        .entry(source.clone())
-                        .or_default()
-                        .insert(k.clone());
-                }
-                for parent in &deps.parents {
-                    self.by_parent
-                        .entry(parent.clone())
-                        .or_default()
-                        .insert(k.clone());
-                }
-                self.dependencies.insert(k.clone(), deps);
-            }
-            match reading {
-                Ok(new) => {
-                    if same_dependencies
-                        && self.claims.get(&k).is_some_and(|old| {
-                            old.records == new.records
-                                && old.sources == new.sources
-                                && old.graph == new.graph
-                        })
-                    {
-                        continue;
-                    }
-                    if let Some(old) = self.claims.remove(&k) {
-                        for p in old.graph.ports() {
-                            detach(&mut self.by_port, p, &k);
-                        }
-                    }
-                    for p in new.graph.ports() {
-                        self.by_port
-                            .entry(p.to_owned())
-                            .or_default()
-                            .insert(k.clone());
-                    }
-                    self.claims.insert(k.clone(), new);
-                    delta.updated.push(k);
-                }
-                Err(reason) => {
-                    self.retire(&k, &mut delta);
-                    delta.faults.insert(k, reason);
-                }
-            }
+            self.install(k, &book, &scope, compile(&book, &scope), &mut delta);
         }
         self.cut = Some(view.cut_u64());
         Ok(delta)
+    }
+    /// Bootstrap during an existing public declaration traversal. There is
+    /// no second catalog walk. As with refresh, a caller must finish the
+    /// entire prefix before publishing the index.
+    pub fn observe(&mut self, book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Delta, String> {
+        let exact::num::Mag::Small { value: cut } = book.cut else {
+            return Err("invalid evidence cut".into());
+        };
+        if self.cut.is_some_and(|old| cut < old) {
+            return Err("public evidence cut regressed".into());
+        }
+        let mut delta = Delta::default();
+        let k = scoped_key(book.listing.agreement.id());
+        self.install(k, book, scope, conditional(book, scope), &mut delta);
+        self.cut = Some(cut);
+        Ok(delta)
+    }
+    fn install(
+        &mut self,
+        k: Key,
+        book: &Rulebook<'_>,
+        scope: &Closure<'_>,
+        graph: Result<Graph, String>,
+        delta: &mut Delta,
+    ) {
+        let deps = Dependencies::read(book, scope);
+        let reading = match (complete(book, scope), graph) {
+            (Ok(()), Ok(g)) => inferred(book, scope, g),
+            (Err(why), Ok(g)) => {
+                delta.conditional.insert(k.clone(), g);
+                Err(why)
+            }
+            (Err(why), Err(detail)) => Err(format!("{why}: {detail}")),
+            (Ok(()), Err(why)) => Err(why),
+        };
+        let same_dependencies = self.dependencies.get(&k) == Some(&deps);
+        if !same_dependencies {
+            self.unlink(&k);
+            for source in &deps.sources {
+                self.by_source
+                    .entry(source.clone())
+                    .or_default()
+                    .insert(k.clone());
+            }
+            for parent in &deps.parents {
+                self.by_parent
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(k.clone());
+            }
+            self.dependencies.insert(k.clone(), deps);
+        }
+        match reading {
+            Ok(new) => {
+                if same_dependencies
+                    && self.claims.get(&k).is_some_and(|old| {
+                        old.records == new.records
+                            && old.sources == new.sources
+                            && old.graph == new.graph
+                    })
+                {
+                    return;
+                }
+                if let Some(old) = self.claims.remove(&k) {
+                    for p in old.graph.ports() {
+                        detach(&mut self.by_port, p, &k);
+                    }
+                }
+                for p in new.graph.ports() {
+                    self.by_port
+                        .entry(p.to_owned())
+                        .or_default()
+                        .insert(k.clone());
+                }
+                self.claims.insert(k.clone(), new);
+                delta.updated.push(k);
+            }
+            Err(reason) => {
+                self.retire(&k, delta);
+                delta.faults.insert(k, reason);
+            }
+        }
     }
     /// The inputs name the changed measurements. Multi-input graphs require
     /// simultaneous bindings, never readings retained from some earlier cut.

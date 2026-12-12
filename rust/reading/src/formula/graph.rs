@@ -100,6 +100,26 @@ pub(super) fn and(a: ValueExpr, b: ValueExpr) -> ValueExpr {
 pub(super) fn or(a: ValueExpr, b: ValueExpr) -> ValueExpr {
     switch(a, truth(true), b)
 }
+/// In the region where a requirement holds, (requirement ∧ local)
+/// reduces to local. Outside it, this guard is false by construction.
+/// Check the exact switch shape; no converse inferred from a failed parse.
+fn residual<'a>(guard: &'a ValueExpr, requirement: &ValueExpr) -> Option<&'a ValueExpr> {
+    if let E::IfLe {
+        a,
+        b,
+        when_le,
+        otherwise,
+    } = guard
+    {
+        if a.as_ref() == requirement
+            && b.as_ref() == &truth(false)
+            && when_le.as_ref() == &truth(false)
+        {
+            return Some(otherwise);
+        }
+    }
+    None
+}
 fn different(a: &ValueExpr, b: &ValueExpr) -> ValueExpr {
     or(
         le(a.clone(), b.clone(), false),
@@ -234,48 +254,48 @@ impl Graph {
             Ok(Some(Failure { history, violation }))
         };
         for r in &self.requirements {
-            let mut members = self
-                .flows
-                .iter()
-                .filter(|f| f.key.obligation == r.obligation);
-            if members.next().is_some_and(|f| f.when == r.when) && members.next().is_none() {
-                continue;
-            }
+            let one = truth(true);
             let mut covered = truth(false);
-            let mut previous: Vec<&Flow> = vec![];
+            let mut previous: Vec<(&Flow, &ValueExpr)> = vec![];
             for f in self
                 .flows
                 .iter()
                 .filter(|f| f.key.obligation == r.obligation)
             {
-                for g in &previous {
-                    if f.key != g.key || f.amount == g.amount {
-                        continue;
+                // Search for a local contradiction *before* traversing the
+                // common survival history. It may have exponentially many
+                // descriptions of the same fact: no earlier call occurred.
+                let local = if f.when == r.when {
+                    &one
+                } else if let Some(inner) = residual(&f.when, &r.when) {
+                    inner
+                } else {
+                    if let Some(h) =
+                        search(domain, fixed, and(f.when.clone(), not(r.when.clone())))?
+                    {
+                        return failure(h, Violation::Extraneous(r.obligation.clone()));
                     }
-                    let goal = and(
-                        f.when.clone(),
-                        and(g.when.clone(), different(&f.amount, &g.amount)),
-                    );
-                    if let Some(h) = search(domain, fixed, goal)? {
-                        return failure(h, Violation::Conflict(f.key.clone()));
+                    &f.when
+                };
+                for (g, guard) in &previous {
+                    if g.key == f.key && g.amount != f.amount {
+                        let goal = and(
+                            local.clone(),
+                            and(
+                                (*guard).clone(),
+                                and(r.when.clone(), different(&f.amount, &g.amount)),
+                            ),
+                        );
+                        if let Some(h) = search(domain, fixed, goal)? {
+                            return failure(h, Violation::Conflict(f.key.clone()));
+                        }
                     }
                 }
-                previous.push(f);
-                covered = or(f.when.clone(), covered);
+                previous.push((f, local));
+                covered = or(local.clone(), covered);
             }
-            for (goal, v) in [
-                (
-                    and(r.when.clone(), not(covered.clone())),
-                    Violation::Missing(r.obligation.clone()),
-                ),
-                (
-                    and(not(r.when.clone()), covered),
-                    Violation::Extraneous(r.obligation.clone()),
-                ),
-            ] {
-                if let Some(h) = search(domain, fixed, goal)? {
-                    return failure(h, v);
-                }
+            if let Some(h) = search(domain, fixed, and(not(covered), r.when.clone()))? {
+                return failure(h, Violation::Missing(r.obligation.clone()));
             }
         }
         Ok(None)
@@ -296,7 +316,7 @@ impl Graph {
                 );
             }
             if !same {
-                any = or(goal, any);
+                any = or(any, goal);
             }
         }
         any
