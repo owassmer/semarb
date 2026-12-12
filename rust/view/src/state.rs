@@ -5,6 +5,8 @@
 //! funding}`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+mod recovery;
+pub use recovery::{CapitalRelease, ClaimCash};
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
@@ -609,7 +611,7 @@ pub struct AccountLedger {
     pub settlement_claims: BTreeMap<String, SettlementClaimRecord>,
     pub order_fee_inputs: BTreeMap<String, OrderFeeInputs>,
     /// Posting ID -> (keeper order ID, execution ID), scoped to this ledger.
-    pub execution_postings:BTreeMap<String,(String,String)>,
+    pub execution_postings: BTreeMap<String, (String, String)>,
 }
 
 impl AccountLedger {
@@ -649,7 +651,7 @@ impl AccountLedger {
             published_posting_terms: BTreeMap::new(),
             settlement_claims: BTreeMap::new(),
             order_fee_inputs: BTreeMap::new(),
-            execution_postings:BTreeMap::new(),
+            execution_postings: BTreeMap::new(),
         }
     }
 
@@ -1322,11 +1324,12 @@ pub struct View {
     word: Option<WordState>,
     open_reserves: BTreeMap<ReserveKey, Reserve>,
     order_posting_closures: BTreeMap<ReserveKey, OrderPostingClosure>,
+    recoveries: recovery::Recoveries,
     /// Map `(origin, account, exchange_order_id) -> client_order_id` populated from order statuses
     /// so late exchange fills and cancel-relief checks resolve their custody reserve deterministically.
     order_id_to_client: BTreeMap<(String, String, String), String>,
     // (origin, account, API client, native address) -> permanent order identities.
-    order_addresses: BTreeMap<(String,String,String,String), BTreeSet<String>>,
+    order_addresses: BTreeMap<(String, String, String, String), BTreeSet<String>>,
     /// Conservative sentinel retaining `(asset, worst_loss)` for orders released on an observed
     /// terminal zero-fill status; if a late exchange `Fill` arrives afterward (e.g. Kalshi
     /// terminal-before-fills ordering), its `worst_loss` is immediately promoted to
@@ -2114,7 +2117,7 @@ impl View {
                 }
 
                 // A later balance receipt does not prove that the order's fills, fees, and
-                // adjustments are complete. Only OrderPostingClosure can release its reserve.
+                // adjustments are complete. Require positive posting and coverage evidence.
             }
             Event::PositionAttested {
                 origin,
@@ -2214,6 +2217,13 @@ impl View {
                                     Some(q) => q.clone(),
                                     None => Q::zero(),
                                 };
+                                self.recoveries.charges.insert(
+                                    (
+                                        (origin.clone(), account.clone(), akey.clone()),
+                                        posting_id.clone(),
+                                    ),
+                                    amount.neg(),
+                                );
                                 self.realized_losses.insert(akey, prev.add(&amount.neg()));
                             }
                         }
@@ -2530,10 +2540,18 @@ impl View {
                         },
                     );
                     if !resolved_cid.is_empty() {
-                        self.order_id_to_client.insert(
-                            (origin.clone(), account.clone(), order_id.clone()),
-                            resolved_cid.clone(),
-                        );
+                        let native = (origin.clone(), account.clone(), order_id.clone());
+                        if self
+                            .order_id_to_client
+                            .get(&native)
+                            .is_some_and(|old| old != &resolved_cid)
+                        {
+                            ledger
+                                .conflicts
+                                .push(format!("conflicting client for order {order_id}"));
+                        } else {
+                            self.order_id_to_client.insert(native, resolved_cid.clone());
+                        }
                     }
                     if (*terminal || cancellation_known) && !resolved_cid.is_empty() {
                         let rkey = (origin.clone(), account.clone(), resolved_cid);
@@ -2744,11 +2762,12 @@ impl View {
                 }
                 let rkey = (origin.clone(), account.clone(), client_order_id.clone());
                 if !self.open_reserves.contains_key(&rkey)
+                    && self.capital_release(&rkey).is_none()
                     && !self.committed_filled_loss.contains_key(&rkey)
                     && !self.released_zero_fill_reserves.contains_key(&rkey)
                 {
                     self.open_reserves.insert(
-                        rkey,
+                        rkey.clone(),
                         Reserve {
                             client_order_id: client_order_id.clone(),
                             origin: origin.clone(),
@@ -2766,6 +2785,7 @@ impl View {
                             terminal_filled_cut: None,
                         },
                     );
+                    self.track_submission(&rkey, cut);
                 }
             }
             Event::OrderDispatched {
@@ -2871,11 +2891,18 @@ impl View {
         | Event::AccountSourceServed {
             origin, account, ..
         }
+        | Event::Fill {
+            origin, account, ..
+        }
+        | Event::OrderState {
+            origin, account, ..
+        }
         | Event::OrderSubmitted {
             origin, account, ..
         } = event
         {
             self.refresh_account_reserves(origin, account);
+            self.refresh_recovery(origin, account, cut);
         }
         if let Event::SourceServed { .. } = event {
             let accounts: BTreeSet<_> = self
@@ -2885,6 +2912,7 @@ impl View {
                 .collect();
             for (origin, account) in accounts {
                 self.refresh_account_reserves(&origin, &account);
+                self.refresh_recovery(&origin, &account, cut);
             }
         }
     }
@@ -3286,17 +3314,44 @@ impl View {
                     }
                 }
             }
-            AccountFact::OrderAddress{order_id,api_client,address}=>{
-                self.order_addresses.entry((origin.to_owned(),account.to_owned(),api_client.clone(),address.clone())).or_default().insert(order_id.clone());
+            AccountFact::OrderAddress {
+                order_id,
+                api_client,
+                address,
+            } => {
+                self.order_addresses
+                    .entry((
+                        origin.to_owned(),
+                        account.to_owned(),
+                        api_client.clone(),
+                        address.clone(),
+                    ))
+                    .or_default()
+                    .insert(order_id.clone());
             }
-            AccountFact::ExecutionPosting{order_id,trade_id,posting_id}=>{
-                let link=(order_id.clone(),trade_id.clone());
-                if order_id.is_empty() || trade_id.is_empty() || posting_id.is_empty()
-                    || ledger.execution_postings.get(posting_id).is_some_and(|original|original!=&link)
-                    || ledger.fills.get(trade_id).is_some_and(|f|f.order_id!=*order_id) {
-                    ledger.conflicts.push(format!("conflicting execution posting {posting_id}"));
+            AccountFact::ExecutionPosting {
+                order_id,
+                trade_id,
+                posting_id,
+            } => {
+                let link = (order_id.clone(), trade_id.clone());
+                if order_id.is_empty()
+                    || trade_id.is_empty()
+                    || posting_id.is_empty()
+                    || ledger
+                        .execution_postings
+                        .get(posting_id)
+                        .is_some_and(|original| original != &link)
+                    || ledger
+                        .fills
+                        .get(trade_id)
+                        .is_some_and(|f| f.order_id != *order_id)
+                {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting execution posting {posting_id}"));
                 } else {
-                    ledger.execution_postings.insert(posting_id.clone(),link);
+                    ledger.execution_postings.insert(posting_id.clone(), link);
                 }
             }
             AccountFact::OrderFeeInputs(inputs) => {
@@ -4061,11 +4116,14 @@ impl View {
             if declared.len() != closure.posting_ids.len() {
                 continue;
             }
+            let Some(order_id) = self.posting_order(&rkey) else {
+                continue;
+            };
             let mut linked: BTreeSet<_> = ledger
                 .posting_terms
                 .iter()
                 .filter_map(|(id, evidence)| {
-                    if evidence.order_id.as_ref() == Some(&rkey.2) {
+                    if evidence.order_id.as_deref() == Some(order_id) {
                         Some(id.clone())
                     } else {
                         None
@@ -4076,8 +4134,22 @@ impl View {
                 ledger
                     .order_fee_inputs
                     .values()
-                    .filter(|inputs| inputs.order_id == rkey.2)
+                    .filter(|inputs| inputs.order_id == order_id)
                     .map(|inputs| inputs.posting_id.clone()),
+            );
+            linked.extend(
+                ledger
+                    .execution_postings
+                    .iter()
+                    .filter(|(_, (id, _))| id == order_id)
+                    .map(|(id, _)| id.clone()),
+            );
+            linked.extend(
+                ledger
+                    .posting_inputs
+                    .values()
+                    .filter(|p| p.order_id.as_deref() == Some(order_id))
+                    .map(|p| p.posting_id.clone()),
             );
             if declared != linked {
                 continue;
@@ -4547,8 +4619,10 @@ impl View {
     }
 
     /// Closing a posting reserve need not extinguish the filled contract loss.
-    pub fn has_unresolved_fill_exposure(&self,key:&ReserveKey)->bool {
-        self.committed_filled_loss.get(key).is_some_and(|(_,loss)| loss.is_positive())
+    pub fn has_unresolved_fill_exposure(&self, key: &ReserveKey) -> bool {
+        self.committed_filled_loss
+            .get(key)
+            .is_some_and(|(_, loss)| loss.is_positive())
     }
 
     /// Look up the exchange-assigned `order_id` bound to `(origin, account, client_order_id)`.
@@ -4568,14 +4642,27 @@ impl View {
 
     /// Do not cancel using an address of a different API client, a prior session,
     /// or an address shared by two permanent orders.
-    pub fn cancellation_address(&self,origin:&str,account:&str,client:&str,target:&str)->Option<&str>{
-        let mut addresses=self.order_addresses.iter().filter_map(|((o,a,c,address),ids)|{
-            if o!=origin || a!=account || c!=client || ids.len()!=1 {return None;}
-            let id=ids.first()?;
-            let reference=self.order_id_to_client.get(&(o.clone(),a.clone(),id.clone()));
-            (id==target || reference.is_some_and(|v|v==target)).then_some(address.as_str())
-        });
-        let result=addresses.next()?;
+    pub fn cancellation_address(
+        &self,
+        origin: &str,
+        account: &str,
+        client: &str,
+        target: &str,
+    ) -> Option<&str> {
+        let mut addresses = self
+            .order_addresses
+            .iter()
+            .filter_map(|((o, a, c, address), ids)| {
+                if o != origin || a != account || c != client || ids.len() != 1 {
+                    return None;
+                }
+                let id = ids.first()?;
+                let reference = self
+                    .order_id_to_client
+                    .get(&(o.clone(), a.clone(), id.clone()));
+                (id == target || reference.is_some_and(|v| v == target)).then_some(address.as_str())
+            });
+        let result = addresses.next()?;
         addresses.next().is_none().then_some(result)
     }
 
@@ -4586,6 +4673,7 @@ impl View {
             client_order_id.to_owned(),
         );
         self.open_reserves.contains_key(&rkey)
+            || self.capital_release(&rkey).is_some()
             || self.committed_filled_loss.contains_key(&rkey)
             || self.released_zero_fill_reserves.contains_key(&rkey)
     }

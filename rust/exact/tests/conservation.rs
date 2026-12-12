@@ -581,6 +581,14 @@ fn filled_executions_still_require_cash_for_unposted_fees() {
         let cost = value(&t["cost"]["value"]);
         let fee = value(&t[format!("{side}Execution")]["commissionNotionalCollected"]["value"]);
         let principal = cost.sub(&fee);
+        // Counterfactual loss, break-even and profit on each real acquisition.
+        // Principal and commission are counted once, never credited twice.
+        let loss =
+            |payment| exact::conservation::closed_shortfall(&[principal.neg(), fee.neg(), payment]);
+        assert!(loss(Q::zero()) == cost);
+        assert!(loss(principal.clone()) == fee);
+        assert!(loss(cost.clone()).is_zero());
+        assert!(loss(cost.add(&Q::one())).is_zero());
         // A controlled separation of this execution's actual principal and fee postings.
         // Its cost is not asserted to cap other fills or the entire source order.
         assert!(matches!(remaining_commitment(&cost, &Q::zero()),

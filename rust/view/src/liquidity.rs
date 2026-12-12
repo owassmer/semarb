@@ -752,6 +752,19 @@ pub fn reserved_uses(
                         DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected
                     )
             });
+            // A discharged order cannot execute again. A previously consumed
+            // quote cannot be spent again until superseded by the authority.
+            if let Some(release) = view.capital_release(key) {
+                if release.cash.trades.is_empty()
+                    || reservation.uses.iter().all(|u| {
+                        inventory
+                            .route(&u.native)
+                            .is_none_or(|route| route.authoritative.cut > release.at)
+                    })
+                {
+                    continue;
+                }
+            }
             if !acted && refused {
                 continue;
             }

@@ -25,6 +25,8 @@ pub struct ReceiptTime {
     pub run: Option<u64>,
     pub wall_ns: u64,
     pub monotonic_ns: u64,
+    /// Maximum across *all* envelopes in this run through this sequence.
+    pub prefix_monotonic_ns: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -71,6 +73,10 @@ pub struct Observation {
     /// a refusal by the counterparty, or an observed zero-fill trial.
     pub terminal_quantity: Option<String>,
     pub observed_through: u64,
+    pub observed_at: Option<ReceiptTime>,
+    /// Targets only. Never policy inputs, even when estimated at a later cut.
+    pub first_usable: Option<ReceiptTime>,
+    pub usable_retracted: Option<ReceiptTime>,
 }
 
 type Native = (AccountKey, String);
@@ -106,6 +112,7 @@ struct Index {
     trades: BTreeMap<(AccountKey, String), String>,
     stamps: BTreeMap<u64, ReceiptTime>,
     run: Option<u64>,
+    last: Option<ReceiptTime>,
 }
 
 impl Index {
@@ -397,7 +404,20 @@ impl ExecutionJournal {
                 })?;
                 if let Record::Began { .. } = &e.record {
                     self.index.run = Some(e.seq.0);
+                    self.index.last = None;
                 }
+                let mut prefix_monotonic_ns = e.stamp.monotonic_ns;
+                if let Some(last) = self.index.last {
+                    prefix_monotonic_ns = prefix_monotonic_ns.max(last.prefix_monotonic_ns);
+                }
+                let t = ReceiptTime {
+                    seq: e.seq.0,
+                    run: self.index.run,
+                    wall_ns: e.stamp.wall_ns,
+                    monotonic_ns: e.stamp.monotonic_ns,
+                    prefix_monotonic_ns,
+                };
+                self.index.last = Some(t);
                 if let Record::OrderIntent {
                     origin,
                     account,
@@ -406,12 +426,6 @@ impl ExecutionJournal {
                     ..
                 } = &e.record
                 {
-                    let t = ReceiptTime {
-                        seq: e.seq.0,
-                        run: self.index.run,
-                        wall_ns: e.stamp.wall_ns,
-                        monotonic_ns: e.stamp.monotonic_ns,
-                    };
                     let client = (origin.clone(), account.clone(), client_order_id.clone());
                     let link = self.index.clients.entry(client).or_default();
                     if link.submit.replace(t).is_some() {
@@ -462,12 +476,21 @@ impl ExecutionJournal {
         if out.decode_error.is_some() {
             return Err(format!("invalid execution evidence at {}", out.cut));
         }
-        let t = ReceiptTime {
-            seq: out.cut,
-            run: self.index.run,
-            wall_ns: out.stamp.wall_ns,
-            monotonic_ns: out.stamp.monotonic_ns,
-        };
+        let t = self
+            .index
+            .last
+            .filter(|t| t.seq == out.cut)
+            .ok_or("missing physical receipt")?;
+        if !self.desk.view().capital_releases().is_empty()
+            && self
+                .desk
+                .view()
+                .capital_releases()
+                .iter()
+                .any(|r| r.at == t.seq || r.retracted_at == Some(t.seq))
+        {
+            self.index.stamps.insert(t.seq, t);
+        }
         for event in &out.events {
             if let Event::OrderSubmitted {
                 origin,
@@ -554,6 +577,33 @@ impl ExecutionJournal {
                     .iter()
                     .map(|f| recovery::race(f.receipt.seq, &requests, &cancellations))
                     .collect();
+                let mut first_usable = None;
+                let mut usable_retracted = None;
+                if let Some(key) = batch.sent.get(&leg) {
+                    if let Some(r) = self
+                        .desk
+                        .view()
+                        .capital_releases()
+                        .iter()
+                        .rfind(|r| r.clients.contains(key))
+                    {
+                        first_usable = Some(
+                            *self
+                                .index
+                                .stamps
+                                .get(&r.at)
+                                .ok_or("unindexed capital release")?,
+                        );
+                        if let Some(seq) = r.retracted_at {
+                            usable_retracted =
+                                Some(*self.index.stamps.get(&seq).ok_or("unindexed correction")?);
+                        }
+                    } else if let Some(instruction) = instruction {
+                        if let Recovery::NoExposure { receipt } = self.recovery(key, instruction) {
+                            first_usable = Some(receipt);
+                        }
+                    }
+                }
                 rows.push(Observation {
                     decision_seq: seq,
                     origin: order.origin.clone(),
@@ -583,6 +633,9 @@ impl ExecutionJournal {
                     terminal,
                     terminal_quantity,
                     observed_through: self.audit.next,
+                    observed_at: self.index.last,
+                    first_usable,
+                    usable_retracted,
                 });
             }
         }
@@ -645,6 +698,12 @@ impl ExecutionJournal {
                 "order_execution":execution,"cause":cause,"claim":ledger.posting_inputs.get(&p.posting_id).map(|post|scoped_key(post.listing.id())),
                 "term":ledger.posting_terms.get(&p.posting_id).map(|e|e.term_id)})}).collect();
             let settlements:Vec<_>=ledger.settlement_claims.values().map(|s|json!({"claim":scoped_key(s.listing.id()),"record":s.record_id,"posting":s.posting_id,"occurrence":s.occurrence_id,"seq":s.received_cut,"cash":s.applied_cash.as_ref().map(ratio)})).collect();
+            let cycles = match ledger.claim_cash() {
+                Ok(groups) => {
+                    json!({"groups":groups.iter().map(|(name,g)|json!({"claim":name,"postings":g.postings.keys().collect::<Vec<_>>(),"trades":g.trades,"discharges":g.discharges,"net":ratio(&g.net())})).collect::<Vec<_>>()})
+                }
+                Err(reason) => json!({"refused":reason}),
+            };
             let mut orders = Vec::new();
             for ((_, id), row) in self
                 .index
@@ -662,14 +721,15 @@ impl ExecutionJournal {
                 let fills:Vec<_>=row.fills.iter().map(|(trade,f)|json!({"id":trade,"execution":f,"reported_fee":ledger.fills.get(trade).map(|f|ratio(&f.fee))})).collect();
                 orders.push(json!({"order":id,"clients":row.clients,"claim":row.listing,"states":row.states,"terminal_quantity":terminal_quantity,"fills":fills,"cancelled":row.cancels}));
             }
-            ledgers.push(json!({"pool":key,"orders":orders,"postings":posting_rows,"settlements":settlements,"conservation":ledger.conflicts.is_empty() && matches!(self.desk.view().check_account_conservation(&key.0,&key.1),exact::certificate::Verdict::Established{..}),"conflicts":ledger.conflicts.len()}));
+            ledgers.push(json!({"pool":key,"claim_cash":cycles,"orders":orders,"postings":posting_rows,"settlements":settlements,"conservation":ledger.conflicts.is_empty() && matches!(self.desk.view().check_account_conservation(&key.0,&key.1),exact::certificate::Verdict::Established{..}),"conflicts":ledger.conflicts.len()}));
         }
         let clients:Vec<_>=self.index.clients.iter().map(|(k,v)|json!({"key":k,"submitted":v.submit,"wal":v.wal,"order":v.order,
             "closures":v.closure.iter().map(|(t,posts,debit)|json!([t,posts,ratio(debit)])).collect::<Vec<_>>(),
             "recovery":self.recovery(k,v),"cancel_requests":self.index.requests(Some(v)),"cancel_targets":v.cancel_targets,"dispatch":v.dispatch.iter().map(|(t,d)|json!([t,format!("{d:?}")])).collect::<Vec<_>>() })).collect();
         let decisions:Vec<_>=self.audit.decisions.iter().map(|(seq,s)|json!({"receipt":s.key,"eligible":s.admitted,"legs":s.orders.len(),"basket":self.audit.batches.get(seq).map(|b|json!({"id":b.id,"sent":b.sent}))})).collect();
+        let capital=self.desk.view().capital_releases().iter().map(|r|json!({"clients":r.clients,"at":r.at,"retracted_at":r.retracted_at,"inventory":r.inventory,"available":r.available,"net":ratio(&r.cash.net()),"shortfall":ratio(&r.cash.shortfall()),"postings":r.cash.postings.keys().collect::<Vec<_>>() })).collect::<Vec<_>>();
         Ok(
-            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?}),
+            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"capital_releases":capital}),
         )
     }
 }

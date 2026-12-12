@@ -15660,15 +15660,25 @@ def conservation.conservation_admits
   | certificate.Verdict.Refuted _ _ _ => ok false
   | certificate.Verdict.Rejected _ => ok false
 
+/-- [exact::conservation::closed_shortfall]:
+    Source: 'exact/src/conservation.rs', lines 895:0-897:1
+    Visibility: public -/
+def conservation.closed_shortfall
+  (signed_postings : Slice num.Q) : Result num.Q := do
+  let q ← conservation.sum_postings signed_postings
+  let q1 ← num.Q.neg q
+  let q2 ← num.Q.zero
+  num.Q.max q1 q2
+
 /-- [exact::conservation::position_after]:
-    Source: 'exact/src/conservation.rs', lines 893:0-895:1
+    Source: 'exact/src/conservation.rs', lines 901:0-903:1
     Visibility: public -/
 def conservation.position_after
   (current : num.Q) (change : conservation.PositionChange) : Result num.Q := do
   num.Q.add current change.quantity
 
 /-- [exact::conservation::nonincreasing_requirement]:
-    Source: 'exact/src/conservation.rs', lines 898:0-906:1
+    Source: 'exact/src/conservation.rs', lines 906:0-914:1
     Visibility: public -/
 def conservation.nonincreasing_requirement
   (before : num.Q) (after : num.Q) : Result Bool := do

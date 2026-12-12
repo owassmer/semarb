@@ -1,7 +1,6 @@
 //! Observations of a single joint intervention. Receipt order, exchange time,
 //! final execution counts, and proof that capital is usable are different data.
 use super::{ExecutionJournal, Instruction, Native, ReceiptTime};
-use exact::certificate::Verdict;
 use exact::cumulative::Cumulative;
 use serde::Serialize;
 use view::{DispatchOutcome, ReserveKey};
@@ -122,55 +121,35 @@ impl ExecutionJournal {
                 Boundary::CancelPending
             });
         }
-        let Some(Cumulative::Agrees { filled, .. }) = ledger.check_order_cumulative(id) else {
+        let Some(Cumulative::Agrees { .. }) = ledger.check_order_cumulative(id) else {
             return censored(Boundary::FinalCount);
         };
-        let Some((closure, ids, remaining)) = i.closure.last() else {
-            return censored(Boundary::Postings);
+        let Some(r) = view.capital_release(key) else {
+            return censored(if view.has_unresolved_fill_exposure(key) {
+                Boundary::LossReserve
+            } else if view
+                .account_positions(&pool.0, &pool.1)
+                .is_none_or(|p| p.covered_inventory_cut.is_none())
+            {
+                Boundary::Position
+            } else if ledger.available_cut.is_none() || ledger.available_cut != ledger.attested_cut
+            {
+                Boundary::SpendableCash
+            } else {
+                Boundary::Postings
+            });
         };
-        if closure.seq < submit.seq
-            || !remaining.is_zero()
-            || view.open_reserves().contains_key(key)
-            || !ledger.conflicts.is_empty()
-            || ids.iter().any(|id| !ledger.postings.contains_key(id))
-            || (!filled.is_zero() && ids.is_empty())
-        {
-            return censored(Boundary::Postings);
-        }
-        let Some(positions) = view.account_positions(&pool.0, &pool.1) else {
-            return censored(Boundary::Position);
-        };
-        let Some(inventory) = positions
-            .covered_inventory_cut
-            .filter(|&s| Some(s) == positions.inventory_cut && s >= closure.seq && s >= order.cut)
-            .and_then(|s| self.index.stamps.get(&s))
-        else {
-            return censored(Boundary::Position);
-        };
-        let Some(available) = ledger
-            .available_cut
-            .filter(|&s| {
-                s >= inventory.seq
-                    && Some(s) == ledger.attested_cut
-                    && ledger.attestation_sources.contains_key(&s)
-            })
-            .and_then(|s| self.index.stamps.get(&s))
-        else {
-            return censored(Boundary::SpendableCash);
-        };
-        if !matches!(
-            view.check_account_conservation(&pool.0, &pool.1),
-            Verdict::Established { .. }
+        match (
+            self.index.stamps.get(&r.at),
+            self.index.stamps.get(&r.inventory),
+            self.index.stamps.get(&r.available),
         ) {
-            return censored(Boundary::SpendableCash);
-        }
-        if view.has_unresolved_fill_exposure(key) {
-            return censored(Boundary::LossReserve);
-        }
-        Recovery::Reconciled {
-            closure: *closure,
-            inventory: *inventory,
-            available: *available,
+            (Some(closure), Some(inventory), Some(available)) => Recovery::Reconciled {
+                closure: *closure,
+                inventory: *inventory,
+                available: *available,
+            },
+            _ => censored(Boundary::SpendableCash),
         }
     }
 }

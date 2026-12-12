@@ -99,6 +99,24 @@ fn native_execution_occurrences_precede_order_states_and_are_not_decisions() {
     assert_eq!(live, receipt(&t));
     assert_eq!(ids.len(), 568);
     assert_eq!(actual.len(), 208);
+    let groups = live["accounts"][0]["claim_cash"]["groups"]
+        .as_array()
+        .expect("trade identity partition");
+    let mut realized = exact::num::Q::zero();
+    let mut allocated = BTreeSet::new();
+    let mut trades = BTreeSet::new();
+    for claim in groups {
+        for id in claim["trades"].as_array().unwrap() {
+            assert!(trades.insert(id.as_str().unwrap()));
+        }
+        for id in claim["postings"].as_array().unwrap() {
+            assert!(allocated.insert(id.as_str().unwrap()));
+        }
+        realized = realized.add(&intake::forecast::number(claim["net"].as_str().unwrap()).unwrap());
+    }
+    assert_eq!(trades.len(), 208);
+    assert_eq!(allocated.len(), 2 * 208 + 2 * 89);
+    assert_eq!(proposer::q_to_ratio_string(&realized), "-826189/10000");
     let orders = live["accounts"][0]["orders"].as_array().unwrap();
     let mut missing = 0;
     let mut paired = BTreeMap::new();
@@ -134,6 +152,185 @@ fn native_execution_occurrences_precede_order_states_and_are_not_decisions() {
     );
     assert!(cursor.observations().unwrap().is_empty());
     assert!(cursor.reservations(0, "not-a-decision", 1).is_err());
+}
+
+/// Counterfactual tape: actual recorded maker executions and discharges in an
+/// isolated account, with a constructed pre-send prefix, client correlation,
+/// deposit/balance, inventory and pagination. These are NOT live capital.
+#[test]
+fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
+    use exact::{
+        funding::{Funded, LossRoom},
+        num::Q,
+    };
+    use serde_json::json;
+    const ORIGIN: &str = "polymarket-us";
+    let capture = "20261205T073848Z";
+    let manifest: Value =
+        serde_json::from_slice(&evidence::read(&format!("{capture}/manifest.json"))).unwrap();
+    let mut activities = Vec::new();
+    for page in manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "/v1/portfolio/activities")
+    {
+        let bytes = evidence::read(&format!("{capture}/{}", page["file"].as_str().unwrap()));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        activities.extend(value["activities"].as_array().unwrap().iter().cloned());
+    }
+    let deposit = activities
+        .iter()
+        .find(|a| {
+            a["type"] == "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
+                && a["accountBalanceChange"]["amount"]["value"] == "65"
+        })
+        .unwrap();
+    let q = |s: &str| intake::forecast::number(s).unwrap();
+    for (slug, net, total, remaining) in [
+        ("cpc-btc-updown-1h-2026-12-03-1400z", "41/5", "73.2", "30"),
+        (
+            "cpceth-eth-above-hr-2026-12-03-2000z-1575",
+            "-126/25",
+            "59.96",
+            "24.96",
+        ),
+    ] {
+        let trade = activities
+            .iter()
+            .find(|a| a["trade"]["marketSlug"] == slug)
+            .unwrap();
+        let payment = activities
+            .iter()
+            .find(|a| a["positionResolution"]["marketSlug"] == slug)
+            .unwrap();
+        let mut order = trade["trade"]["passiveExecution"]["order"].clone();
+        order["clientOrderId"] = json!("control-client");
+        let (t, w) = tape();
+        let append = |r| w.append_durable(r).unwrap();
+        let push = |origin: &str, channel: &str, direction: Direction, v: Value| {
+            append(Record::Frame {
+                stream_id: 7,
+                origin: origin.into(),
+                channel: channel.into(),
+                account: "cycle".into(),
+                direction,
+                kind: 200,
+                payload: serde_json::to_vec(&v).unwrap(),
+            })
+        };
+        let inbound = |channel: &str, v| push(ORIGIN, channel, Direction::In, v);
+        let request = |stream: &str| {
+            let base = format!("/v1/portfolio/{stream}");
+            push(
+                "capture",
+                "history/request",
+                Direction::Out,
+                json!({"schema":1,"origin":ORIGIN,"channel":format!("rest/{stream}"),"base_path":base,"target":format!("{base}?limit=100"),"cursor":null,"cursor_param":"cursor","limit":100,"walk_id":format!("covered-{stream}"),"page":1}),
+            )
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        for f in intake::provenance::load_source_bundle(&path)
+            .unwrap()
+            .frames
+        {
+            append(Record::Frame {
+                stream_id: 1,
+                origin: f.origin,
+                channel: f.channel,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: f.payload,
+            });
+        }
+        inbound("rest/markets", json!({"market":trade["trade"]["market"]}));
+        append(Record::Word {
+            said: "isolated-test".into(),
+            at: "test".into(),
+            given_in: "test".into(),
+            bound_asset: "USD".into(),
+            bound_loss: "30".into(),
+            acting: vec![ORIGIN.into()],
+        });
+        append(Record::OrderIntent {
+            client_order_id: "control-client".into(),
+            origin: ORIGIN.into(),
+            account: "cycle".into(),
+            asset: "USD".into(),
+            worst_loss: "20".into(),
+            worst_debit: "20".into(),
+            deadline_monotonic_ns: 1,
+            payload: serde_json::to_vec(&json!({"body":order})).unwrap(),
+        });
+        append(Record::OrderOutcome {
+            client_order_id: "control-client".into(),
+            origin: ORIGIN.into(),
+            account: "cycle".into(),
+            status: tape::record::DispatchStatus::WireUncertain,
+            detail: "loopback:lost acknowledgement".into(),
+        });
+        inbound("rest/orders", json!({"orders":[order]}));
+        inbound(
+            "rest/activities",
+            json!({"activities":[payment,trade,deposit]}),
+        );
+        let balance = || {
+            inbound(
+                "rest/balances",
+                json!({"balances":[{"currency":"USD","currentBalance":total,"buyingPower":total}]}),
+            )
+        };
+        balance();
+        request("positions");
+        inbound(
+            "rest/positions",
+            json!({"positions":{},"nextCursor":"","eof":true}),
+        );
+        let mut live = ExecutionJournal::open(&t.0, None, None).unwrap();
+        live.catch_up().unwrap();
+        assert_eq!(live.receipt().unwrap()["capital_releases"], json!([]));
+        request("activities");
+        inbound(
+            "rest/activities",
+            json!({"activities":[trade,payment,deposit],"nextCursor":"","eof":true}),
+        );
+        let at = live.catch_up().unwrap() - 1;
+        let r = live.receipt().unwrap();
+        assert_eq!(
+            r["accounts"][0]["conservation"], true,
+            "{}",
+            r["accounts"][0]["claim_cash"]
+        );
+        assert_eq!(r["capital_releases"][0]["at"], at, "{}", r["clients"]);
+        assert_eq!(r["capital_releases"][0]["net"], net);
+        assert_eq!(r, receipt(&t));
+        let mut desk = desk::Desk::open_view_only(&t.0).unwrap();
+        desk.catch_up().unwrap();
+        let v = desk.view();
+        assert!(v.open_reserves().is_empty());
+        let asset = &v.accounts().values().next().unwrap().asset;
+        assert!(
+            matches!(v.check_funded(ORIGIN,"cycle",asset,&q(total)), Funded::Admits{left} if left.is_zero())
+        );
+        assert!(
+            matches!(v.check_loss_room(ORIGIN,asset,&Q::zero()),Some(LossRoom::Within{remaining:room}) if room==q(remaining))
+        );
+        // Re-observation cannot extend coverage or reset the recovery clock.
+        balance();
+        live.catch_up().unwrap();
+        assert_eq!(
+            live.receipt().unwrap()["capital_releases"],
+            r["capital_releases"]
+        );
+        let mut revised = order.clone();
+        revised["cumQuantity"] = json!("99");
+        inbound("rest/orders", json!({"orders":[revised]}));
+        let revoked = live.catch_up().unwrap() - 1;
+        let corrected = live.receipt().unwrap();
+        assert_eq!(corrected["capital_releases"][0]["retracted_at"], revoked);
+        assert_eq!(corrected, receipt(&t));
+    }
 }
 
 #[test]

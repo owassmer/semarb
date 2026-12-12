@@ -1,0 +1,476 @@
+//! Cash follows the keeper's unit of settlement. A posting is an application
+//! to one execution or to the entire claim, never to every order that touched it.
+use super::*;
+use exact::conservation::{closed_shortfall, remaining_commitment};
+
+/// A partition of recorded cash, independent of funding authority and of
+/// whether the desk sent these orders. No inference from receipt proximity.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ClaimCash {
+    pub orders: BTreeMap<String, BTreeSet<String>>,
+    pub trades: BTreeSet<String>,
+    pub discharges: BTreeSet<String>,
+    pub postings: BTreeMap<String, Q>,
+}
+
+impl ClaimCash {
+    pub fn net(&self) -> Q {
+        sum_postings(&self.postings.values().cloned().collect::<Vec<_>>())
+    }
+    pub fn shortfall(&self) -> Q {
+        closed_shortfall(&self.postings.values().cloned().collect::<Vec<_>>())
+    }
+}
+
+impl AccountLedger {
+    /// The principal must identify the actual trade. Commission needs its own
+    /// posting edge; an execution adapter's zero placeholder is not evidence.
+    pub fn claim_cash(&self) -> Result<BTreeMap<Key, ClaimCash>, &'static str> {
+        let mut groups = BTreeMap::<Key, ClaimCash>::new();
+        let mut memberships = BTreeMap::new();
+        for fill in self.fills.values() {
+            let key = scoped_key(fill.listing.id());
+            let row = groups.entry(key.clone()).or_default();
+            if memberships
+                .insert(&fill.order_id, key.clone())
+                .is_some_and(|k| k != key)
+            {
+                return Err("order spans distinct settlement claims");
+            }
+            row.orders.entry(fill.order_id.clone()).or_default();
+            row.trades.insert(fill.trade_id.clone());
+        }
+        let mut principal = BTreeSet::new();
+        let mut commissions = BTreeMap::<String, Vec<Q>>::new();
+        for (id, post) in &self.postings {
+            let input = self.posting_inputs.get(id);
+            let fee = self.order_fee_inputs.get(id);
+            let mut edges = Vec::new();
+            if let Some((o, t)) = self.execution_postings.get(id) {
+                edges.push((o, t));
+            }
+            if let Some(p) = input {
+                if let Some(order) = &p.order_id {
+                    edges.push((order, &p.record_id));
+                }
+            }
+            if let Some(p) = fee {
+                edges.push((&p.order_id, &p.record_id));
+            }
+            if let Some(&(order, trade)) = edges.first() {
+                if edges.iter().any(|e| *e != (order, trade)) {
+                    return Err("conflicting order/trade posting edges");
+                }
+                let Some(fill) = self.fills.get(trade) else {
+                    return Err("posting before execution");
+                };
+                if fill.order_id != *order
+                    || input.is_some_and(|p| p.listing != fill.listing)
+                    || fee.is_some_and(|p| p.listing != fill.listing)
+                    || self
+                        .posting_terms
+                        .get(id)
+                        .and_then(|p| p.order_id.as_ref())
+                        .is_some_and(|o| o != order)
+                {
+                    return Err("execution posting identity mismatch");
+                }
+                let row = groups
+                    .get_mut(&scoped_key(fill.listing.id()))
+                    .ok_or("missing claim")?;
+                if input.is_some_and(|p| p.kind == "execution_principal") {
+                    if !principal.insert(trade.clone()) {
+                        return Err("duplicate principal");
+                    }
+                } else {
+                    commissions
+                        .entry(trade.clone())
+                        .or_default()
+                        .push(post.amount.clone());
+                }
+                row.orders
+                    .get_mut(order)
+                    .ok_or("missing order")?
+                    .insert(id.clone());
+                row.postings.insert(id.clone(), post.amount.clone());
+            } else if let Some(p) = input {
+                if let Some(row) = groups.get_mut(&scoped_key(p.listing.id())) {
+                    if self.settlement_claims.contains_key(id) || p.kind == "settlement_revenue" {
+                        row.discharges.insert(p.record_id.clone());
+                    }
+                    row.postings.insert(id.clone(), post.amount.clone());
+                }
+            } else if self
+                .posting_terms
+                .get(id)
+                .is_some_and(|e| e.order_id.is_some())
+            {
+                return Err("order posting without an execution edge");
+            }
+        }
+        groups.retain(|_, row| {
+            row.trades.iter().all(|t| {
+                principal.contains(t)
+                    && commissions
+                        .get(t)
+                        .is_some_and(|amounts| sum_postings(amounts).neg() == self.fills[t].fee)
+            })
+        });
+        Ok(groups)
+    }
+}
+
+/// A private, past-tense receipt. A later balance does not move the instant
+/// of first use. A correction appends a retraction, never overwrites history.
+#[derive(Clone)]
+pub struct CapitalRelease {
+    pub at: u64,
+    pub inventory: u64,
+    pub available: u64,
+    pub clients: BTreeSet<ReserveKey>,
+    pub cash: ClaimCash,
+    pub retracted_at: Option<u64>,
+    pool: AccountKey,
+    listing: Key,
+    reserves: Vec<(ReserveKey, Reserve)>,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Recoveries {
+    // An index by client, not a copy of the payment per client.
+    active: BTreeMap<ReserveKey, usize>,
+    history: Vec<CapitalRelease>,
+    submitted: BTreeMap<ReserveKey, (u64, Reserve)>,
+    // Identity of each loss already accrued from a negative fee/carry posting.
+    pub(super) charges: BTreeMap<(AccountKey, String), Q>,
+}
+
+impl View {
+    pub fn capital_releases(&self) -> &[CapitalRelease] {
+        &self.recoveries.history
+    }
+    pub fn capital_release(&self, key: &ReserveKey) -> Option<&CapitalRelease> {
+        self.recoveries
+            .active
+            .get(key)
+            .map(|i| &self.recoveries.history[*i])
+    }
+    pub(super) fn track_submission(&mut self, key: &ReserveKey, at: u64) {
+        if let Some(reserve) = self.open_reserves.get(key) {
+            self.recoveries
+                .submitted
+                .entry(key.clone())
+                .or_insert((at, reserve.clone()));
+        }
+    }
+    pub(super) fn has_submissions(&self, origin: &str, account: &str) -> bool {
+        self.recoveries
+            .submitted
+            .range((origin.to_owned(), account.to_owned(), String::new())..)
+            .next()
+            .is_some_and(|((o, a, _), _)| o == origin && a == account)
+    }
+    /// A cash-only closure can be stated independently by the keeper. Native
+    /// order identity is resolved in its own namespace, never by comparing the
+    /// literal spelling of the client tag with an exchange order number.
+    pub(super) fn posting_order<'a>(&'a self, key: &'a ReserveKey) -> Option<&'a str> {
+        let mut ids = self
+            .order_id_to_client
+            .iter()
+            .filter_map(|((o, a, id), cid)| {
+                (o == &key.0 && a == &key.1 && cid == &key.2).then_some(id.as_str())
+            });
+        let id = ids.next();
+        if ids.next().is_some() {
+            return None;
+        }
+        if id.is_none() && self.order_id_to_client.contains_key(key) {
+            return None;
+        }
+        // A direct client-scoped instruction has no separate venue namespace.
+        id.or_else(|| {
+            self.open_reserves
+                .get(key)
+                .filter(|r| r.listing.is_none())
+                .map(|_| key.2.as_str())
+        })
+    }
+
+    fn closed_group(
+        &self,
+        ledger: &AccountLedger,
+        listing: &Key,
+        cash: ClaimCash,
+        cut: u64,
+        order_ids: &BTreeSet<String>,
+    ) -> Option<CapitalRelease> {
+        let origin = &ledger.origin;
+        let account = &ledger.account;
+        let available = ledger.available_cut?;
+        let total = ledger.attested_cut?;
+        if available != total
+            || !ledger.attestation_sources.contains_key(&available)
+            || ledger.attested_available.as_ref()?.is_negative()
+        {
+            return None;
+        }
+        let positions = self.account_positions(origin, account)?;
+        let inventory = positions.covered_inventory_cut?;
+        if inventory != positions.inventory_cut? {
+            return None;
+        }
+        let mut latest = 0;
+        let mut clients = BTreeSet::new();
+        let mut reserves = Vec::new();
+        for order_id in order_ids {
+            let order = ledger.orders.get(order_id)?;
+            let key = (
+                origin.clone(),
+                account.clone(),
+                order.client_order_id.clone(),
+            );
+            let (sent, reserve) = self.recoveries.submitted.get(&key)?;
+            if self.recoveries.active.contains_key(&key)
+                || !clients.insert(key.clone())
+                || !(self.open_reserves.contains_key(&key)
+                    || self.committed_filled_loss.contains_key(&key))
+                || reserve.asset != ledger.asset
+                || reserve.listing.as_ref()? != &order.listing
+                || reserve.order_intent.is_some_and(|i| i != order.intent)
+                || order.cut <= *sent
+                || self.posting_order(&key)? != order_id
+                || !matches!(
+                    ledger.check_order_cumulative(order_id)?,
+                    Cumulative::Agrees { .. }
+                )
+                || order
+                    .stated_filled_lower_bound
+                    .as_ref()
+                    .is_some_and(|(q, _)| Some(q) != order.filled.as_ref())
+                || self
+                    .order_posting_closures
+                    .get(&key)
+                    .is_some_and(|c| !c.remaining_debit.is_zero())
+            {
+                return None;
+            }
+            if ledger.fills.values().any(|f| {
+                &f.order_id == order_id
+                    && (f.cut <= *sent || f.intent != order.intent || f.listing != order.listing)
+            }) {
+                return None;
+            }
+            let mut signed = Vec::new();
+            if let Some(ids) = cash.orders.get(order_id) {
+                for id in ids {
+                    signed.push(cash.postings.get(id)?.clone());
+                }
+            } else if !order.filled.as_ref()?.is_zero()
+                || ledger
+                    .posting_terms
+                    .values()
+                    .any(|p| p.order_id.as_ref() == Some(order_id))
+                || ledger
+                    .order_fee_inputs
+                    .values()
+                    .any(|p| &p.order_id == order_id)
+                || ledger
+                    .execution_postings
+                    .values()
+                    .any(|(o, _)| o == order_id)
+            {
+                return None;
+            }
+            if !conservation_admits(&releasable_after_reconciliation(
+                &reserve.original_debit,
+                &sum_postings(&signed).neg(),
+                &Q::zero(),
+                true,
+                true,
+            )) {
+                return None;
+            }
+            latest = latest.max(order.cut);
+            reserves.push((key, reserve.clone()));
+        }
+        if !cash.trades.is_empty() {
+            // A net zero position can still contain complementary claims. Require
+            // the actual matching discharge of cash AND of units, not net zero.
+            if cash.discharges.is_empty() {
+                return None;
+            }
+            let position = positions.positions.get(listing)?;
+            if !sum_postings(&position.postings.values().cloned().collect::<Vec<_>>()).is_zero() {
+                return None;
+            }
+            let mut seen = BTreeSet::new();
+            let mut retired = BTreeSet::new();
+            for id in position.postings.keys() {
+                let p = positions.posting_inputs.get(id)?;
+                if scoped_key(p.listing.id()) != *listing {
+                    return None;
+                }
+                if let Some(order) = &p.order_id {
+                    if !order_ids.contains(order)
+                        || &ledger.fills.get(&p.record_id)?.order_id != order
+                        || !seen.insert(p.record_id.clone())
+                    {
+                        return None;
+                    }
+                } else if p.kind != "settlement_position" || !retired.insert(p.record_id.clone()) {
+                    return None;
+                }
+            }
+            if seen != cash.trades || retired != cash.discharges {
+                return None;
+            }
+            for id in cash.postings.keys() {
+                latest = latest.max(ledger.postings.get(id)?.cut);
+            }
+            for id in &cash.trades {
+                latest = latest.max(ledger.fills.get(id)?.cut);
+            }
+        }
+        if inventory < latest || available < latest || available > cut || inventory > cut {
+            return None;
+        }
+        let reserved = sum_postings(
+            &reserves
+                .iter()
+                .map(|(_, r)| r.worst_loss.clone())
+                .collect::<Vec<_>>(),
+        );
+        if !conservation_admits(&remaining_commitment(&reserved, &cash.shortfall())) {
+            return None;
+        }
+        Some(CapitalRelease {
+            at: cut,
+            available,
+            inventory,
+            clients,
+            cash,
+            retracted_at: None,
+            pool: (
+                origin.clone(),
+                account.clone(),
+                scoped_key(ledger.asset.id()),
+            ),
+            listing: listing.clone(),
+            reserves,
+        })
+    }
+
+    // Replace only matching provisional charges. The profit of another claim
+    // is never available to pay a loss, including after a correction or restart.
+    fn charge_cycle(&mut self, receipt: &CapitalRelease, revoke: bool) {
+        let charges = receipt
+            .cash
+            .postings
+            .keys()
+            .filter_map(|id| {
+                self.recoveries
+                    .charges
+                    .get(&(receipt.pool.clone(), id.clone()))
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        let provisional = sum_postings(&charges);
+        let final_loss = receipt.cash.shortfall();
+        let (from, to) = if revoke {
+            (final_loss, provisional)
+        } else {
+            (provisional, final_loss)
+        };
+        let a = receipt.pool.2.clone();
+        let current = match self.realized_losses.get(&a) {
+            Some(loss) => loss.clone(),
+            None => Q::zero(),
+        };
+        self.realized_losses
+            .insert(a, sum_postings(&[current, from.neg(), to]));
+    }
+
+    pub(super) fn refresh_recovery(&mut self, origin: &str, account: &str, cut: u64) {
+        if !self.has_submissions(origin, account) {
+            return;
+        }
+        let mut new = Vec::new();
+        let mut revoked = BTreeSet::new();
+        let conserved = conservation_admits(&self.check_account_conservation(origin, account));
+        for (pool, ledger) in self
+            .accounts
+            .iter()
+            .filter(|((o, a, _), _)| o == origin && a == account)
+        {
+            let groups = ledger.claim_cash();
+            for (i, r) in self
+                .recoveries
+                .history
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| &r.pool == pool && r.retracted_at.is_none())
+            {
+                if !ledger.conflicts.is_empty()
+                    || (!r.cash.trades.is_empty()
+                        && !matches!(&groups, Ok(g) if g.get(&r.listing)==Some(&r.cash)))
+                    || r.clients.iter().any(|k| {
+                        self.posting_order(k).is_none_or(|o| {
+                            !matches!(
+                                ledger.check_order_cumulative(o),
+                                Some(Cumulative::Agrees { .. })
+                            )
+                        })
+                    })
+                {
+                    revoked.insert(i);
+                }
+            }
+            if !conserved {
+                continue;
+            }
+            for order in ledger
+                .orders
+                .values()
+                .filter(|o| o.terminal && o.filled.as_ref().is_some_and(Q::is_zero))
+            {
+                if let Some(r) = self.closed_group(
+                    ledger,
+                    &scoped_key(order.listing.id()),
+                    ClaimCash::default(),
+                    cut,
+                    &BTreeSet::from([order.order_id.clone()]),
+                ) {
+                    new.push(r);
+                }
+            }
+            if let Ok(groups) = groups {
+                for (listing, cash) in groups {
+                    let ids = cash.orders.keys().cloned().collect();
+                    if let Some(r) = self.closed_group(ledger, &listing, cash, cut, &ids) {
+                        new.push(r);
+                    }
+                }
+            }
+        }
+        for i in revoked {
+            self.recoveries.history[i].retracted_at = Some(cut);
+            let r = self.recoveries.history[i].clone();
+            self.charge_cycle(&r, true);
+            for (key, reserve) in r.reserves {
+                self.recoveries.active.remove(&key);
+                self.open_reserves.insert(key, reserve);
+            }
+        }
+        for r in new {
+            self.charge_cycle(&r, false);
+            for key in &r.clients {
+                self.open_reserves.remove(key);
+                self.committed_filled_loss.remove(key);
+                self.recoveries
+                    .active
+                    .insert(key.clone(), self.recoveries.history.len());
+            }
+            self.recoveries.history.push(r);
+        }
+    }
+}

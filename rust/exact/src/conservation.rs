@@ -888,6 +888,14 @@ pub fn conservation_admits(check: &Verdict<Q>) -> bool {
     }
 }
 
+/// Realized loss of one *discharged* economic position. The caller must
+/// establish the complete partition (principal, fees, financing and all
+/// redemptions), not just a terminal order count. An overlapping position's
+/// net payment occurs once. Profit never replenishes unrelated loss room.
+pub fn closed_shortfall(signed_postings: &[Q]) -> Q {
+    sum_postings(signed_postings).neg().max(&Q::zero())
+}
+
 /// Position changes are signed; the term decides whether an occurrence increases or decreases
 /// the position. This helper also keeps zero-quantity and short-position arithmetic exact.
 pub fn position_after(current: &Q, change: &PositionChange) -> Q {

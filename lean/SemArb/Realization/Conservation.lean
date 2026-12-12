@@ -293,6 +293,27 @@ theorem sum_postings_spec (postings : Slice num.Q) (B : Nat)
       exact ⟨htwf, by simpa [hieq] using ht, by simpa [hieq] using htl⟩
   · exact ⟨by simp, hzwf, by simp [hz], by simp [hzlimbs]⟩
 
+/-- Once all obligations on one economic position are extinguished, charge its
+net cash shortfall once, never a negative loss. Completeness and exclusive
+membership of the signed postings are separate keeper obligations. -/
+theorem closed_shortfall_spec (postings : Slice num.Q) (B : Nat)
+    (hwf : ∀ q ∈ postings.val, QWF q) (hr : SumResources postings B) :
+    conservation.closed_shortfall postings ⦃ loss =>
+      QWF loss ∧ absQ loss = max (-(postings.val.map absQ).sum) 0 ⦄ := by
+  unfold conservation.closed_shortfall
+  apply WP.spec_bind (sum_postings_spec postings B hwf hr)
+  intro total ⟨htwf, ht, htl⟩
+  apply WP.spec_bind (q_neg_spec total htwf)
+  intro debit ⟨hd, hdwf, hdl⟩
+  apply WP.spec_bind q_zero_spec
+  intro z ⟨hz, hzwf, hzl⟩
+  obtain ⟨_, _, hcap⟩ := hr
+  have hlen : postings.val.length * (B + 1) ≤ (postings.val.length + 1) * (B + 1) :=
+    Nat.mul_le_mul_right _ (by omega)
+  refine spec_mono (q_max_spec debit z hdwf hzwf (by omega)) ?_
+  rintro loss ⟨hl, hlwf, _⟩
+  exact ⟨hlwf, by rw [hl, hd, ht, hz]⟩
+
 /-- The remaining receivable subtracts all and only the supplied signed cash applications.
 Their source binding and uniqueness are the same separate obligations as account conservation. -/
 theorem unsettled_cash_spec (entitlement : num.Q) (applications : Slice num.Q) (B : Nat)
