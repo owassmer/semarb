@@ -14,7 +14,8 @@ use std::collections::BTreeSet;
 use view::{scoped_key, Key, TermRole, View};
 
 mod trajectory;
-pub use trajectory::{Step, Transition};
+pub(crate) use trajectory::compile as compile_strategy;
+pub use trajectory::{Clock, Cursor, Mark, Report, Step, Strategy, Transition};
 
 /// All prices are native book coordinates (not complementary outlay). Times
 /// are nanoseconds since the physical issuance receipt, not since a book tick.

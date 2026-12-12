@@ -29,7 +29,35 @@ use super::{
     checked, compile_view, name, opt, policy_model_json, positions, qs, role_fees, DeclaredPolicy,
     EconomicInput, NativePool,
 };
-use crate::settlement::response::{Basket, Fill, Law, Leg, Responses};
+use crate::settlement::response::{compile_strategy, Basket, Fill, Law, Leg, Responses, Strategy};
+
+/// One indivisible conditional program. A policy coin chooses one program,
+/// never the concatenation of every branch with positive mass.
+pub struct Program {
+    pub action: usize,
+    pub strategy: Option<Strategy>,
+    pub instructions: Vec<Instruction>,
+}
+
+pub struct Instruction {
+    pub pool_id: u64,
+    pub native_id: String,
+    pub account: String,
+    pub origin: String,
+    pub listing: view::Key,
+    pub buy: bool,
+    pub limit: Q,
+    pub quantity: Q,
+    pub condition: String,
+    pub maximum_debit: Q,
+}
+
+impl Program {
+    pub fn receipt(&self) -> Value {
+        json!({"action":self.action,"epochs":self.strategy.as_ref().map(Strategy::receipt),
+            "instructions":self.instructions.iter().map(|i|json!({"native":i.native_id,"pool":i.pool_id,"origin":i.origin,"account":i.account,"listing":i.listing,"buy":i.buy,"limit":qs(&i.limit),"quantity":qs(&i.quantity),"condition":i.condition,"maximum_debit":qs(&i.maximum_debit)})).collect::<Vec<_>>()})
+    }
+}
 
 /// Each action names a whole basket and each outcome a single release of
 /// segregated balances. No proceeds are reused between mutually exclusive paths.
@@ -40,14 +68,43 @@ pub struct Valuation {
     /// open is not a known reward with merely an unknown delivery time.
     pub action_indices: Vec<usize>,
     pub open_executions: Vec<usize>,
+    programs: Vec<Program>,
+    hold: usize,
 }
 
 impl Valuation {
+    pub fn beats_hold(&self) -> bool {
+        self.solution.lower.is_positive()
+            && self
+                .solution
+                .lower
+                .sub(&self.solution.pure[self.hold].1)
+                .is_positive()
+    }
+    /// Inverse CDF at a caller's independent unit-interval draw. This is a
+    /// model-relative choice only; it cannot be spent at the order boundary.
+    pub fn choose(&self, draw: &Q) -> Result<&Program, String> {
+        if draw.is_negative() || !Q::one().sub(draw).is_positive() {
+            return Err("draw outside [0,1)".into());
+        }
+        if !self.beats_hold() {
+            return Ok(&self.programs[self.hold]);
+        }
+        let mut mass = Q::zero();
+        for (p, program) in self.solution.action_probability.iter().zip(&self.programs) {
+            mass = mass.add(p);
+            if mass.sub(draw).is_positive() {
+                return Ok(program);
+            }
+        }
+        Err("policy distribution lost mass".into())
+    }
     pub fn receipt(&self) -> Value {
         let s = &self.solution;
         let witness = |w: &ReleaseSolution| json!({"lower":qs(&w.lower),"upper":qs(&w.upper),"x":w.action_probability.iter().map(qs).collect::<Vec<_>>(),"dual":w.upper_weights.iter().map(qs).collect::<Vec<_>>()});
         json!({"scope":"fixed terminal cash conditional on final executions and unchanged charges through release; one period only; elapsed on censored rows is a lower endpoint, not a release; open executions outside both bounds",
             "actions":self.action_indices,"open_executions":self.open_executions,"right_censored":s.right_censored,
+            "conditional_policy":{"programs":self.programs.iter().map(Program::receipt).collect::<Vec<_>>(),"hold":self.hold,"beats_hold":self.beats_hold()},
             "endpoint_witness":witness(&s.endpoints),"bounded_columns":s.bounded_actions,"bounded_witness":s.bounded.as_ref().map(witness),
             "pure_rate_brackets":s.pure.iter().map(|(l,u)|json!([qs(l),qs(u)])).collect::<Vec<_>>(),
             "model":policy_model_json(&self.policy),"lower_per_second":qs(&s.lower),"upper_per_second":qs(&s.upper),
@@ -310,6 +367,7 @@ fn product() -> ScalarExpr<usize> {
 }
 
 struct Binding<'a> {
+    order: &'a super::NativeOrder,
     pool: usize,
     claim: usize,
     leg: &'a Leg,
@@ -492,6 +550,7 @@ fn bind<'a>(
             amount: cap.clone(),
         });
         result.push(Binding {
+            order,
             pool,
             claim,
             terms,
@@ -544,7 +603,11 @@ fn final_executions(action: &Basket, path: &crate::settlement::response::Path) -
                     Transition::Canceled | Transition::Expired | Transition::Rejected => {
                         open = false
                     }
-                    Transition::Acknowledged | Transition::CancelRequested | Transition::CancelAcknowledged | Transition::Execution { .. } | Transition::Depth { .. } => {}
+                    Transition::Acknowledged
+                    | Transition::CancelRequested
+                    | Transition::CancelAcknowledged
+                    | Transition::Execution { .. }
+                    | Transition::Depth { .. } => {}
                 }
             }
             !open
@@ -625,6 +688,8 @@ pub(super) fn compile(
     let mut mask = Vec::new();
     let mut action_indices = Vec::new();
     let mut open_executions = Vec::new();
+    let mut programs = Vec::new();
+    let mut hold = None;
     if laws.is_empty()
         || laws.iter().any(|l| {
             l.probabilities.len() != actions.len()
@@ -636,6 +701,7 @@ pub(super) fn compile(
         return Err("incomplete joint action probabilities".into());
     }
     for (i, action) in actions.iter().enumerate() {
+        let strategy = compile_strategy(&action.outcomes)?;
         let bindings = bind(action, &pools, input, &claims)?;
         let mut unresolved = false;
         let from = states.len();
@@ -701,6 +767,28 @@ pub(super) fn compile(
             open_executions.push(i);
             continue;
         }
+        if bindings.is_empty() && hold.replace(rows.len()).is_some() {
+            return Err("multiple hold baselines".into());
+        }
+        programs.push(Program {
+            action: i,
+            strategy,
+            instructions: bindings
+                .iter()
+                .map(|b| Instruction {
+                    pool_id: b.order.pool_id,
+                    native_id: b.order.id.clone(),
+                    origin: b.order.origin.clone(),
+                    account: b.order.account.clone(),
+                    listing: b.leg.listing.clone(),
+                    buy: matches!(b.leg.side, Side::Buy),
+                    limit: b.leg.limit.clone(),
+                    quantity: b.leg.quantity.clone(),
+                    condition: b.leg.condition.clone(),
+                    maximum_debit: b.cap.clone(),
+                })
+                .collect(),
+        });
         action_indices.push(i);
         mask.push(
             action
@@ -758,5 +846,7 @@ pub(super) fn compile(
         solution,
         action_indices,
         open_executions,
+        programs,
+        hold: hold.ok_or("missing portfolio hold comparator")?,
     })
 }

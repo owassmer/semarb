@@ -37,8 +37,75 @@ pub enum Transition {
     },
 }
 
-type Clock = (u64, Option<u64>);
-type Mark = (usize, Transition);
+pub type Clock = (u64, Option<u64>);
+pub type Mark = (usize, Transition);
+
+/// A public reply to a command, or an exogenous book change. For fills the
+/// ordinal is insufficient: observed size, price and liquidity role matter.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Report {
+    pub leg: usize,
+    pub event: Transition,
+    pub execution: Option<(String, String, bool)>,
+}
+
+#[derive(Default)]
+struct Node {
+    commands: Vec<Mark>,
+    edges: BTreeMap<Vec<Report>, usize>,
+}
+
+/// A precompiled, nonanticipating strategy. Edges are indexed by information
+/// already observed. No path number, probabilities or terminal labels are inputs.
+pub struct Strategy {
+    epochs: Vec<(Clock, BTreeMap<usize, Node>)>,
+}
+
+pub struct Cursor<'a> {
+    strategy: &'a Strategy,
+    index: usize,
+    class: usize,
+}
+
+impl Strategy {
+    pub fn cursor(&self) -> Cursor<'_> {
+        Cursor {
+            strategy: self,
+            index: 0,
+            class: 0,
+        }
+    }
+    pub fn receipt(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.epochs.iter().map(|(clock,nodes)|serde_json::json!({"clock":clock,
+            "classes":nodes.iter().map(|(class,n)|serde_json::json!({"class":class,"commands":n.commands,
+            "edges":n.edges.iter().map(|(facts,next)|serde_json::json!([facts,next])).collect::<Vec<_>>()})).collect::<Vec<_>>()
+        })).collect())
+    }
+}
+impl Cursor<'_> {
+    /// Commands are chosen *before* reports at this clock. Consume this cursor
+    /// on transition so a caller cannot replay a prior command on a later state.
+    pub fn commands(&self) -> Option<(Clock, &[Mark])> {
+        let (time, nodes) = self.strategy.epochs.get(self.index)?;
+        Some((*time, &nodes[&self.class].commands))
+    }
+    pub fn advance(mut self, time: Clock, reports: &[Report]) -> Result<Self, String> {
+        let (epoch, nodes) = self
+            .strategy
+            .epochs
+            .get(self.index)
+            .ok_or("past strategy horizon")?;
+        if time != *epoch {
+            return Err("off-clock observation requires repricing".into());
+        }
+        self.class = *nodes[&self.class]
+            .edges
+            .get(reports)
+            .ok_or("off-path observation requires repricing")?;
+        self.index += 1;
+        Ok(self)
+    }
+}
 type Trace = BTreeMap<Clock, Vec<Mark>>;
 
 fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
@@ -145,8 +212,15 @@ fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
 /// Compare only at decision epochs. Omission of an instruction is a decision
 /// too. Neither the eventual grade nor a future recovery is in the history.
 pub(super) fn validate(paths: &[Path]) -> Result<(), String> {
+    compile(paths).map(|_| ())
+}
+
+pub(crate) fn compile(paths: &[Path]) -> Result<Option<Strategy>, String> {
+    if paths.is_empty() {
+        return Err("no execution trajectories".into());
+    }
     if paths.iter().all(|p| p.trajectory.is_none()) {
-        return Ok(());
+        return Ok(None);
     }
     let traces = paths
         .iter()
@@ -173,8 +247,9 @@ pub(super) fn validate(paths: &[Path]) -> Result<(), String> {
         }
     }
     let mut classes = vec![0usize; paths.len()];
+    let mut strategy = Strategy { epochs: Vec::new() };
     for clock in epochs {
-        let mut menus = BTreeMap::new();
+        let mut menus = BTreeMap::<usize, Node>::new();
         let mut split = BTreeMap::new();
         for ((path, trace), class) in paths.iter().zip(&traces).zip(&mut classes) {
             let mut commands = Vec::new();
@@ -182,35 +257,46 @@ pub(super) fn validate(paths: &[Path]) -> Result<(), String> {
             for (leg, event) in trace.get(&clock).into_iter().flatten() {
                 match event {
                     Transition::Submit | Transition::CancelRequested => {
-                        commands.push((*leg, event))
+                        commands.push((*leg, event.clone()))
                     }
                     Transition::Execution { index } => {
                         let f = &path.fills[*leg][*index];
-                        facts.push((
-                            *leg,
-                            event,
-                            Some((ratio(&f.quantity), ratio(&f.price), f.role)),
-                        ));
+                        facts.push(Report {
+                            leg: *leg,
+                            event: event.clone(),
+                            execution: Some((
+                                ratio(&f.quantity),
+                                ratio(&f.price),
+                                f.role == view::TermRole::Maker,
+                            )),
+                        });
                     }
                     Transition::Acknowledged
                     | Transition::CancelAcknowledged
                     | Transition::Canceled
                     | Transition::Expired
                     | Transition::Rejected
-                    | Transition::Depth { .. } => facts.push((*leg, event, None)),
+                    | Transition::Depth { .. } => facts.push(Report {
+                        leg: *leg,
+                        event: event.clone(),
+                        execution: None,
+                    }),
                 }
             }
-            if menus
-                .insert(*class, commands.clone())
-                .is_some_and(|old| old != commands)
-            {
+            let node = menus.entry(*class).or_insert_with(|| Node {
+                commands: commands.clone(),
+                edges: BTreeMap::new(),
+            });
+            if node.commands != commands {
                 return Err("contingent command anticipates an unobserved outcome".into());
             }
             let new = split.len();
-            *class = *split.entry((*class, facts)).or_insert(new);
+            *class = *split.entry((*class, facts.clone())).or_insert(new);
+            node.edges.insert(facts, *class);
         }
+        strategy.epochs.push((clock, menus));
     }
-    Ok(())
+    Ok(Some(strategy))
 }
 
 #[cfg(test)]
@@ -268,7 +354,53 @@ mod tests {
     #[test]
     fn late_fill_can_trigger_a_hedge_but_only_after_observation() {
         use Transition::*;
-        assert!(validate(&[path(true), path(false)]).is_ok());
+        let s = compile(&[path(true), path(false)]).unwrap().unwrap();
+        let before = || {
+            s.cursor()
+                .advance((0, None), &[])
+                .unwrap()
+                .advance((1, None), &[])
+                .unwrap()
+                .advance(
+                    (2, None),
+                    &[Report {
+                        leg: 0,
+                        event: CancelAcknowledged,
+                        execution: None,
+                    }],
+                )
+                .unwrap()
+        };
+        let fill = Report {
+            leg: 0,
+            event: Execution { index: 0 },
+            execution: Some(("1".into(), "1".into(), true)),
+        };
+        let depth = Report {
+            leg: 1,
+            event: Depth {
+                buy: true,
+                price: "1".into(),
+                quantity: "2".into(),
+            },
+            execution: None,
+        };
+        let hedge = before()
+            .advance((3, None), std::slice::from_ref(&fill))
+            .unwrap()
+            .advance((4, None), &[depth])
+            .unwrap();
+        assert_eq!(hedge.commands().unwrap().1, &[(1, Submit)]);
+        let wait = before()
+            .advance((3, None), &[])
+            .unwrap()
+            .advance((4, None), &[])
+            .unwrap();
+        assert!(wait.commands().unwrap().1.is_empty());
+        let mut wrong = fill;
+        wrong.execution.as_mut().unwrap().0 = "2".into();
+        assert!(before().advance((3, None), &[wrong]).is_err());
+        assert!(before().advance((4, None), &[]).is_err());
         let mut late = path(true);
         late.trajectory.as_mut().unwrap()[2].event = Canceled;
         assert!(validate(&[late]).is_err());

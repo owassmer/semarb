@@ -330,6 +330,12 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     let independent = compare(&menu, law(vec![number_q("1/4"); 4])).expect("independent control");
     assert!(independent.solution.lower.is_positive());
     assert!(independent.solution.action_probability == [Q::zero(), Q::one()]);
+    assert!(independent.beats_hold());
+    let choice = independent.choose(&Q::zero()).unwrap();
+    assert_eq!(choice.instructions.len(), 1);
+    assert_eq!(choice.instructions[0].native_id, native.id);
+    assert!(choice.instructions[0].maximum_debit.is_positive());
+    assert!(independent.choose(&Q::one()).is_err());
     let postings = &independent.policy.model.actions[1].outcomes[0].pool_paths[0].postings;
     assert_eq!(postings.len(), 2);
     assert!(
@@ -341,6 +347,7 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     let selected = compare(&menu, toxic()).expect("same marginals; only losing trades fill");
     assert!(selected.solution.action_probability == [Q::one(), Q::zero()]);
     assert!(selected.solution.lower.is_zero() && selected.solution.upper.is_zero());
+    assert!(selected.choose(&half).unwrap().instructions.is_empty());
     // A zero-mass path is still a physical path. No converting the horizon to release.
     menu[1].outcomes[2].released = false;
     let open = compare(&menu, toxic()).unwrap();
