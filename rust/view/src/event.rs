@@ -89,6 +89,43 @@ pub enum LifecycleKind {
     CorporateAction,
 }
 
+/// One leg selected inside a combinatorial RFQ or multi-leg quote (e.g., Kalshi MVE
+/// `mveSelectedLegs` / `RfqBatchCreated` legs).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RfqLegSelection {
+    pub event_id: Option<String>,
+    pub market_id: String,
+    /// Selected outcome side (`Side::Buy` = YES / long, `Side::Sell` = NO / short, `None` if absent).
+    pub side: Option<Side>,
+    /// Stated YES settlement value when already fixed/published on the wire.
+    pub yes_settlement_value: Option<Q>,
+}
+
+/// Lossless venue-agnostic combinatorial and quote metadata attached to [`Event::RfqSignal`].
+///
+/// Explicitly separates total spend budgets (`target_cost`) from unit prices, preserves `Some(0)`
+/// vs `None` (`allowed_leg_misses`), preserves distinct `quote_id` alongside `rfq_id`, and carries
+/// native/send timestamps with zero private cash inputs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RfqDetails {
+    pub quote_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub batch_child_index: Option<u32>,
+    pub collection_id: Option<String>,
+    pub allowed_leg_misses: Option<u8>,
+    pub legs: Vec<RfqLegSelection>,
+    pub target_cost: Option<Q>,
+    pub yes_bid: Option<Q>,
+    pub yes_qty: Option<Q>,
+    pub no_bid: Option<Q>,
+    pub no_qty: Option<Q>,
+    pub order_id: Option<String>,
+    pub client_order_id: Option<String>,
+    pub native_ts: Option<UtcInstant>,
+    pub sending_ts: Option<UtcInstant>,
+    pub subaccount: Option<i64>,
+}
+
 /// Positive MECE request-for-quote (RFQ) lifecycle action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RfqAction {
@@ -364,6 +401,7 @@ pub enum Event {
         side: Option<Side>,
         qty: Option<Q>,
         price: Option<Q>,
+        details: Option<Box<RfqDetails>>,
     },
     /// Official payout determination or settlement fix for a listing.
     Determination {

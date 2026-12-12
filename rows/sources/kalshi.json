@@ -662,6 +662,7 @@
             "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
             "every_n_cycles": 30,
             "phase_offset": 0,
+            "extract_governing_urls": true,
             "dedup_unchanged": true
           },
           {

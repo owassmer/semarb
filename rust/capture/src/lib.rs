@@ -22,6 +22,7 @@ pub mod decisions;
 pub mod feeds;
 pub mod governing;
 pub mod governor;
+pub mod latency;
 pub mod liquidity;
 pub mod orders;
 
@@ -262,6 +263,7 @@ const ASYNC_TAPE_MAX_BATCH: usize = 2048;
 impl AsyncTapeSink {
     pub fn spawn(
         writer: Arc<TapeWriter>,
+        latency: Arc<latency::LatencyRegistry>,
         stop: StopSignal,
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
         let (tx, rx) =
@@ -270,6 +272,8 @@ impl AsyncTapeSink {
             .name("tape-writer".to_owned())
             .spawn(move || {
                 let mut batch: Vec<(clock::Stamp, Record, StorageClass)> =
+                    Vec::with_capacity(ASYNC_TAPE_MAX_BATCH);
+                let mut timing_marks: Vec<(String, u64)> =
                     Vec::with_capacity(ASYNC_TAPE_MAX_BATCH);
                 let mut market_unflushed = false;
                 loop {
@@ -310,11 +314,32 @@ impl AsyncTapeSink {
                             }
                         }
                     }
+                    timing_marks.clear();
+                    for (stamp, rec, _) in &batch {
+                        if let Record::Frame {
+                            origin,
+                            direction: Direction::In,
+                            ..
+                        } = rec
+                        {
+                            if origin != "capture" {
+                                timing_marks.push((origin.clone(), stamp.monotonic_ns));
+                            }
+                        }
+                    }
                     let drained = std::mem::take(&mut batch);
                     if let Err(err) = writer.append_batch_stamped(drained) {
                         eprintln!("capture: fatal tape write error: {err}");
                         stop.trigger("tape_write_error");
                         break;
+                    }
+                    if !timing_marks.is_empty() {
+                        let written_mono = clock::now().monotonic_ns;
+                        for (origin, recv_mono) in timing_marks.drain(..) {
+                            if let Some(elapsed_ns) = written_mono.checked_sub(recv_mono) {
+                                latency.record_ns(&origin, "wire_to_tape", elapsed_ns);
+                            }
+                        }
                     }
                     batch.reserve(ASYNC_TAPE_MAX_BATCH);
                 }
@@ -433,7 +458,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    let (tape_sink, sink_handle) = AsyncTapeSink::spawn(Arc::clone(&writer), stop.clone())?;
+    let latency_registry = Arc::new(latency::LatencyRegistry::new());
+    let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
+        Arc::clone(&writer),
+        Arc::clone(&latency_registry),
+        stop.clone(),
+    )?;
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
@@ -1240,14 +1270,34 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     }
 
-    // Watchdog loop on main thread: checks stop file every 100ms, disk floor every 2s.
+    // Watchdog loop on main thread: checks stop file every 25ms, disk floor every 2s, and emits
+    // permanent `B3` lock-free latency histograms every 60s.
     let mut last_disk_check: Option<Instant> = None;
+    let mut last_latency_emit = Instant::now();
     let mut statvfs_errors: u32 = 0;
     while !stop.is_stopped() {
         if let Some(path) = &config.stop_file {
             if path.exists() {
                 stop.trigger("stop_file");
                 break;
+            }
+        }
+        if last_latency_emit.elapsed() >= Duration::from_secs(60) {
+            last_latency_emit = Instant::now();
+            if let Some(payload) = latency_registry.drain_report_json() {
+                let _ = tape_sink.enqueue(
+                    clock::now(),
+                    Record::Frame {
+                        stream_id: 0,
+                        origin: "capture".to_owned(),
+                        channel: "runtime/latency".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload,
+                    },
+                    StorageClass::Permanent,
+                );
             }
         }
         let check_disk = match last_disk_check {
@@ -1284,6 +1334,20 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     // thread drains 100% of remaining buffered frames cleanly before closing the tape.
     drop(tape_sink);
     let _ = sink_handle.join();
+    if let Some(payload) = latency_registry.drain_report_json() {
+        let _ = writer.append_with_class(
+            Record::Frame {
+                stream_id: 0,
+                origin: "capture".to_owned(),
+                channel: "runtime/latency".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload,
+            },
+            StorageClass::Permanent,
+        );
+    }
 
     let reason = match stop.reason() {
         Some(r) => r,

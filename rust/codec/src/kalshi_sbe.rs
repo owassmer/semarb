@@ -8,10 +8,13 @@
 //! `blockLength` advancement, and strict `DecodeError` rejection on truncated frames, wrong
 //! schema/version headers, or unrecognized template IDs.
 
+use exact::instant::UtcInstant;
 use exact::name::{Agreement, Party, Quantity, Scoped};
 use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Side};
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction};
+use view::{
+    Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, RfqDetails, RfqLegSelection,
+};
 
 use crate::num::{unix_millis_instant, usd_asset, usd_unit};
 use crate::DecodeError;
@@ -331,8 +334,19 @@ impl<'a> SbeCursor<'a> {
         decode_index_number8(kind, raw, self.channel)
     }
 
-    fn skip_rfq_timestamp(&mut self) -> Result<(), DecodeError> {
-        self.skip(12)
+    fn rfq_timestamp(&mut self) -> Result<Option<UtcInstant>, DecodeError> {
+        let secs = self.i64()?;
+        let nanos = self.u32()?;
+        // Zero timestamp of a required source field is `0001-01-01T00:00:00Z` (negative Unix secs).
+        if secs <= 0 || nanos >= 1_000_000_000 {
+            return Ok(None);
+        }
+        let secs_u = u64::try_from(secs).map_err(|_| self.err("negative rfqTimestamp seconds"))?;
+        let total_ns = secs_u
+            .checked_mul(1_000_000_000)
+            .and_then(|v| v.checked_add(u64::from(nanos)))
+            .ok_or_else(|| self.err("rfqTimestamp nanosecond overflow"))?;
+        Ok(Some(view::terms::utc_from_wall_ns(total_ns)))
     }
 
     fn skip_hash32(&mut self) -> Result<(), DecodeError> {
@@ -358,6 +372,56 @@ fn read_delivery_header(cur: &mut SbeCursor<'_>) -> Result<(u64, Option<u64>, i6
     let _request_id = cur.u64()?;
     let seq = if seq_raw == 0 { None } else { Some(seq_raw) };
     Ok((sid, seq, sending_ts_ms))
+}
+
+fn non_empty_str(s: &str) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_owned())
+    }
+}
+
+fn sending_ts_opt(sending_ts_ms: i64) -> Option<UtcInstant> {
+    if sending_ts_ms > 0 {
+        Some(unix_millis_instant("kalshi", sending_ts_ms))
+    } else {
+        None
+    }
+}
+
+fn decode_optional_leg_misses(raw: u8) -> Option<u8> {
+    if raw == 255 {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn read_mve_selected_legs(cur: &mut SbeCursor<'_>) -> Result<Vec<RfqLegSelection>, DecodeError> {
+    let (leg_bl, leg_n) = cur.group_header()?;
+    let mut legs = Vec::with_capacity(leg_n);
+    for _ in 0..leg_n {
+        let gstart = cur.pos;
+        let side_code = cur.u8()?;
+        let side = match side_code {
+            0 | 255 => None,
+            1 => Some(Side::Buy),
+            2 => Some(Side::Sell),
+            other => return Err(cur.err(format!("sbe mveSelectedLegs unknown side {other}"))),
+        };
+        let yes_settlement_value = cur.opt_scaled(10_000)?;
+        advance_block_tail(cur, gstart, leg_bl, 10)?;
+        let ev_t = cur.utf8_data()?;
+        let mk_t = cur.utf8_data()?;
+        legs.push(RfqLegSelection {
+            event_id: non_empty_str(ev_t),
+            market_id: mk_t.to_owned(),
+            side,
+            yes_settlement_value,
+        });
+    }
+    Ok(legs)
 }
 
 fn advance_block_tail(
@@ -756,25 +820,19 @@ pub fn decode_sbe(
             }])
         }
         T_RFQ_CREATED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
+            let native_ts = cur.rfq_timestamp()?;
             let qty = cur.opt_scaled(100)?;
-            let price = cur.opt_scaled(10_000)?;
-            let _allowed_leg_misses = cur.u8()?;
+            let target_cost = cur.opt_scaled(10_000)?;
+            let allowed_leg_misses = decode_optional_leg_misses(cur.u8()?);
             advance_block_tail(&mut cur, block_start, block_len, 95)?;
-            let (leg_bl, leg_n) = cur.group_header()?;
-            for _ in 0..leg_n {
-                let gstart = cur.pos;
-                advance_block_tail(&mut cur, gstart, leg_bl, 0)?;
-                let _ev_t = cur.utf8_data()?;
-                let _mk_t = cur.utf8_data()?;
-            }
+            let legs = read_mve_selected_legs(&mut cur)?;
             let rfq_id = cur.utf8_data()?;
             let market_ticker = cur.utf8_data()?;
             let event_ticker = cur.utf8_data()?;
-            let _mve_coll = cur.utf8_data()?;
-            let _rfq_batch = cur.utf8_data()?;
+            let mve_coll = cur.utf8_data()?;
+            let rfq_batch = cur.utf8_data()?;
             let ticker = if market_ticker.is_empty() {
                 event_ticker
             } else {
@@ -787,20 +845,31 @@ pub fn decode_sbe(
                 action: RfqAction::Created,
                 side: None,
                 qty,
-                price,
+                // `targetCostDollars` is a spend budget, NEVER a unit bid/ask price.
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    batch_id: non_empty_str(rfq_batch),
+                    collection_id: non_empty_str(mve_coll),
+                    allowed_leg_misses,
+                    legs,
+                    target_cost,
+                    native_ts,
+                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    ..RfqDetails::default()
+                })),
             }])
         }
         T_RFQ_DELETED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
+            let native_ts = cur.rfq_timestamp()?;
             let qty = cur.opt_scaled(100)?;
-            let price = cur.opt_scaled(10_000)?;
+            let target_cost = cur.opt_scaled(10_000)?;
             advance_block_tail(&mut cur, block_start, block_len, 94)?;
             let rfq_id = cur.utf8_data()?;
             let market_ticker = cur.utf8_data()?;
             let event_ticker = cur.utf8_data()?;
-            let _rfq_batch = cur.utf8_data()?;
+            let rfq_batch = cur.utf8_data()?;
             let ticker = if market_ticker.is_empty() {
                 event_ticker
             } else {
@@ -813,20 +882,27 @@ pub fn decode_sbe(
                 action: RfqAction::Deleted,
                 side: None,
                 qty,
-                price,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    batch_id: non_empty_str(rfq_batch),
+                    target_cost,
+                    native_ts,
+                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    ..RfqDetails::default()
+                })),
             }])
         }
         T_QUOTE_CREATED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
+            let native_ts = cur.rfq_timestamp()?;
             let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-            let _no_bid = cur.i64()?;
-            let qty = cur.opt_scaled(100)?;
-            let _no_qty = cur.opt_scaled(100)?;
-            let _target = cur.opt_scaled(10_000)?;
-            let _sub = cur.opt_i64()?;
+            let no_bid = q_scaled_i64(cur.i64()?, 10_000);
+            let yes_qty = cur.opt_scaled(100)?;
+            let no_qty = cur.opt_scaled(100)?;
+            let target_cost = cur.opt_scaled(10_000)?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 160)?;
             let quote_id = cur.utf8_data()?;
             let rfq_id = cur.utf8_data()?;
@@ -844,22 +920,34 @@ pub fn decode_sbe(
                 rfq_id: id.to_owned(),
                 action: RfqAction::QuoteCreated,
                 side: None,
-                qty,
-                price: Some(yes_bid),
+                qty: yes_qty.clone(),
+                price: Some(yes_bid.clone()),
+                details: Some(Box::new(RfqDetails {
+                    quote_id: non_empty_str(quote_id),
+                    target_cost,
+                    yes_bid: Some(yes_bid),
+                    yes_qty,
+                    no_bid: Some(no_bid),
+                    no_qty,
+                    native_ts,
+                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    subaccount,
+                    ..RfqDetails::default()
+                })),
             }])
         }
         T_QUOTE_ACCEPTED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
             cur.skip_hash32()?;
             let side_code = cur.u8()?;
             let qty = cur.opt_scaled(100)?;
             let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-            let _no_bid = cur.i64()?;
-            let _yes_off = cur.opt_scaled(100)?;
-            let _no_off = cur.opt_scaled(100)?;
-            let _target = cur.opt_scaled(10_000)?;
-            let _sub = cur.opt_i64()?;
+            let no_bid = q_scaled_i64(cur.i64()?, 10_000);
+            let yes_qty = cur.opt_scaled(100)?;
+            let no_qty = cur.opt_scaled(100)?;
+            let target_cost = cur.opt_scaled(10_000)?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 158)?;
             let quote_id = cur.utf8_data()?;
             let rfq_id = cur.utf8_data()?;
@@ -884,22 +972,33 @@ pub fn decode_sbe(
                 action: RfqAction::QuoteAccepted,
                 side,
                 qty,
-                price: Some(yes_bid),
+                price: Some(yes_bid.clone()),
+                details: Some(Box::new(RfqDetails {
+                    quote_id: non_empty_str(quote_id),
+                    target_cost,
+                    yes_bid: Some(yes_bid),
+                    yes_qty,
+                    no_bid: Some(no_bid),
+                    no_qty,
+                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    subaccount,
+                    ..RfqDetails::default()
+                })),
             }])
         }
         T_QUOTE_EXECUTED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
-            let _sub = cur.opt_i64()?;
+            let native_ts = cur.rfq_timestamp()?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 117)?;
             let quote_id = cur.utf8_data()?;
             let rfq_id = cur.utf8_data()?;
-            let _order_id = cur.utf8_data()?;
-            let _client_order_id = cur.utf8_data()?;
+            let order_id = cur.utf8_data()?;
+            let client_order_id = cur.utf8_data()?;
             let market_ticker = cur.utf8_data()?;
-            let _rfq_batch = cur.utf8_data()?;
+            let rfq_batch = cur.utf8_data()?;
             let id = if rfq_id.is_empty() { quote_id } else { rfq_id };
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
@@ -909,38 +1008,57 @@ pub fn decode_sbe(
                 side: None,
                 qty: None,
                 price: None,
+                details: Some(Box::new(RfqDetails {
+                    quote_id: non_empty_str(quote_id),
+                    batch_id: non_empty_str(rfq_batch),
+                    order_id: non_empty_str(order_id),
+                    client_order_id: non_empty_str(client_order_id),
+                    native_ts,
+                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    subaccount,
+                    ..RfqDetails::default()
+                })),
             }])
         }
         T_RFQ_BATCH_CREATED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
-            let _allowed = cur.u8()?;
+            let native_ts = cur.rfq_timestamp()?;
+            let allowed_leg_misses = decode_optional_leg_misses(cur.u8()?);
             advance_block_tail(&mut cur, block_start, block_len, 77)?;
-            let (leg_bl, leg_n) = cur.group_header()?;
-            for _ in 0..leg_n {
-                let gstart = cur.pos;
-                advance_block_tail(&mut cur, gstart, leg_bl, 0)?;
-                let _ev = cur.utf8_data()?;
-                let _mk = cur.utf8_data()?;
-            }
+            let shared_legs = read_mve_selected_legs(&mut cur)?;
             let (rfq_bl, rfq_n) = cur.group_header()?;
             let mut events = Vec::with_capacity(rfq_n.max(1));
-            for _ in 0..rfq_n {
+            for child_idx in 0..rfq_n {
                 let gstart = cur.pos;
                 let qty = cur.opt_scaled(100)?;
-                let price = cur.opt_scaled(10_000)?;
+                let target_cost = cur.opt_scaled(10_000)?;
                 advance_block_tail(&mut cur, gstart, rfq_bl, 18)?;
                 let (idx_bl, idx_n) = cur.group_header()?;
+                let mut child_legs = Vec::with_capacity(idx_n);
                 for _ in 0..idx_n {
                     let istart = cur.pos;
-                    advance_block_tail(&mut cur, istart, idx_bl, 0)?;
+                    let raw_idx = cur.i64()?;
+                    advance_block_tail(&mut cur, istart, idx_bl, 8)?;
+                    let leg_pos = usize::try_from(raw_idx).map_err(|_| {
+                        cur.err(format!("sbe rfq_batch_created negative leg index {raw_idx}"))
+                    })?;
+                    let leg = shared_legs.get(leg_pos).ok_or_else(|| {
+                        cur.err(format!(
+                            "sbe rfq_batch_created leg index {leg_pos} >= shared_legs {}",
+                            shared_legs.len()
+                        ))
+                    })?;
+                    child_legs.push(leg.clone());
                 }
                 let id = cur.utf8_data()?;
                 let mk = cur.utf8_data()?;
                 let ev = cur.utf8_data()?;
-                let _coll = cur.utf8_data()?;
+                let coll = cur.utf8_data()?;
                 let ticker = if mk.is_empty() { ev } else { mk };
+                let child_u32 = u32::try_from(child_idx).map_err(|_| {
+                    cur.err("sbe rfq_batch_created child index overflow")
+                })?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
@@ -948,10 +1066,21 @@ pub fn decode_sbe(
                     action: RfqAction::Created,
                     side: None,
                     qty,
-                    price,
+                    price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_child_index: Some(child_u32),
+                        collection_id: non_empty_str(coll),
+                        allowed_leg_misses,
+                        legs: child_legs,
+                        target_cost,
+                        native_ts: native_ts.clone(),
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        ..RfqDetails::default()
+                    })),
                 });
             }
             let batch_id = cur.utf8_data()?;
+            let batch_opt = non_empty_str(batch_id);
             if events.is_empty() {
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
@@ -961,21 +1090,42 @@ pub fn decode_sbe(
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_id: batch_opt,
+                        allowed_leg_misses,
+                        legs: shared_legs,
+                        native_ts,
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        ..RfqDetails::default()
+                    })),
                 });
+            } else if let Some(bid) = batch_opt {
+                for ev in &mut events {
+                    if let Event::RfqSignal {
+                        details: Some(ref mut d),
+                        ..
+                    } = ev
+                    {
+                        d.batch_id = Some(bid.clone());
+                    }
+                }
             }
             Ok(events)
         }
         T_RFQ_BATCH_DELETED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
+            let native_ts = cur.rfq_timestamp()?;
             advance_block_tail(&mut cur, block_start, block_len, 76)?;
             let (g_bl, g_n) = cur.group_header()?;
             let mut events = Vec::with_capacity(g_n.max(1));
-            for _ in 0..g_n {
+            for child_idx in 0..g_n {
                 let gstart = cur.pos;
                 advance_block_tail(&mut cur, gstart, g_bl, 0)?;
                 let rfq_id = cur.utf8_data()?;
+                let child_u32 = u32::try_from(child_idx).map_err(|_| {
+                    cur.err("sbe rfq_batch_deleted child index overflow")
+                })?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(""),
@@ -984,9 +1134,16 @@ pub fn decode_sbe(
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_child_index: Some(child_u32),
+                        native_ts: native_ts.clone(),
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        ..RfqDetails::default()
+                    })),
                 });
             }
             let batch_id = cur.utf8_data()?;
+            let batch_opt = non_empty_str(batch_id);
             if events.is_empty() {
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
@@ -996,25 +1153,41 @@ pub fn decode_sbe(
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_id: batch_opt,
+                        native_ts,
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        ..RfqDetails::default()
+                    })),
                 });
+            } else if let Some(bid) = batch_opt {
+                for ev in &mut events {
+                    if let Event::RfqSignal {
+                        details: Some(ref mut d),
+                        ..
+                    } = ev
+                    {
+                        d.batch_id = Some(bid.clone());
+                    }
+                }
             }
             Ok(events)
         }
         T_BATCH_QUOTE_CREATED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
-            let _sub = cur.opt_i64()?;
+            let native_ts = cur.rfq_timestamp()?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 85)?;
             let (g_bl, g_n) = cur.group_header()?;
             let mut events = Vec::with_capacity(g_n.max(1));
-            for _ in 0..g_n {
+            for child_idx in 0..g_n {
                 let gstart = cur.pos;
                 let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-                let _no_bid = cur.i64()?;
-                let qty = cur.opt_scaled(100)?;
-                let _no_qty = cur.opt_scaled(100)?;
-                let _target = cur.opt_scaled(10_000)?;
+                let no_bid = q_scaled_i64(cur.i64()?, 10_000);
+                let yes_qty = cur.opt_scaled(100)?;
+                let no_qty = cur.opt_scaled(100)?;
+                let target_cost = cur.opt_scaled(10_000)?;
                 advance_block_tail(&mut cur, gstart, g_bl, 43)?;
                 let qid = cur.utf8_data()?;
                 let rid = cur.utf8_data()?;
@@ -1022,18 +1195,35 @@ pub fn decode_sbe(
                 let ev = cur.utf8_data()?;
                 let ticker = if mk.is_empty() { ev } else { mk };
                 let id = if rid.is_empty() { qid } else { rid };
+                let child_u32 = u32::try_from(child_idx).map_err(|_| {
+                    cur.err("sbe batch_quote_created child index overflow")
+                })?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
                     rfq_id: id.to_owned(),
                     action: RfqAction::QuoteCreated,
                     side: None,
-                    qty,
-                    price: Some(yes_bid),
+                    qty: yes_qty.clone(),
+                    price: Some(yes_bid.clone()),
+                    details: Some(Box::new(RfqDetails {
+                        quote_id: non_empty_str(qid),
+                        batch_child_index: Some(child_u32),
+                        target_cost,
+                        yes_bid: Some(yes_bid),
+                        yes_qty,
+                        no_bid: Some(no_bid),
+                        no_qty,
+                        native_ts: native_ts.clone(),
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
             }
             let batch_qid = cur.utf8_data()?;
-            let _rfq_batch = cur.utf8_data()?;
+            let rfq_batch = cur.utf8_data()?;
+            let batch_opt = non_empty_str(rfq_batch).or_else(|| non_empty_str(batch_qid));
             if events.is_empty() {
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
@@ -1043,65 +1233,116 @@ pub fn decode_sbe(
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        quote_id: non_empty_str(batch_qid),
+                        batch_id: batch_opt,
+                        native_ts,
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
+            } else if let Some(bid) = batch_opt {
+                for ev in &mut events {
+                    if let Event::RfqSignal {
+                        details: Some(ref mut d),
+                        ..
+                    } = ev
+                    {
+                        d.batch_id = Some(bid.clone());
+                    }
+                }
             }
             Ok(events)
         }
         T_RFQ_BATCH_BEST_QUOTES => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             let _ver = cur.u64()?;
-            cur.skip_rfq_timestamp()?;
+            let native_ts = cur.rfq_timestamp()?;
             let _yes_c = cur.u8()?;
             let _no_c = cur.u8()?;
-            let _sub = cur.opt_i64()?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 63)?;
             let (g_bl, g_n) = cur.group_header()?;
             let mut events = Vec::with_capacity(g_n.max(1));
-            for _ in 0..g_n {
+            for child_idx in 0..g_n {
                 let gstart = cur.pos;
                 let yes_bid = cur.opt_scaled(10_000)?;
-                let _no_bid = cur.opt_scaled(10_000)?;
+                let no_bid = cur.opt_scaled(10_000)?;
                 let qty = cur.opt_scaled(100)?;
-                let _yes_off = cur.opt_scaled(100)?;
-                let _no_off = cur.opt_scaled(100)?;
-                let _target = cur.opt_scaled(10_000)?;
+                let yes_qty = cur.opt_scaled(100)?;
+                let no_qty = cur.opt_scaled(100)?;
+                let target_cost = cur.opt_scaled(10_000)?;
                 advance_block_tail(&mut cur, gstart, g_bl, 54)?;
                 let rid = cur.utf8_data()?;
                 let mk = cur.utf8_data()?;
                 let ev = cur.utf8_data()?;
                 let ticker = if mk.is_empty() { ev } else { mk };
+                let child_u32 = u32::try_from(child_idx).map_err(|_| {
+                    cur.err("sbe rfq_batch_best_quotes child index overflow")
+                })?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
                     rfq_id: rid.to_owned(),
-                    action: RfqAction::Created,
+                    action: RfqAction::QuoteCreated,
                     side: None,
                     qty,
-                    price: yes_bid,
+                    price: yes_bid.clone(),
+                    details: Some(Box::new(RfqDetails {
+                        batch_child_index: Some(child_u32),
+                        target_cost,
+                        yes_bid,
+                        yes_qty,
+                        no_bid,
+                        no_qty,
+                        native_ts: native_ts.clone(),
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
             }
             let batch_id = cur.utf8_data()?;
             let _client_batch = cur.utf8_data()?;
+            let batch_opt = non_empty_str(batch_id);
             if events.is_empty() {
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(""),
                     rfq_id: batch_id.to_owned(),
-                    action: RfqAction::Created,
+                    action: RfqAction::QuoteCreated,
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_id: batch_opt,
+                        native_ts,
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
+            } else if let Some(bid) = batch_opt {
+                for ev in &mut events {
+                    if let Event::RfqSignal {
+                        details: Some(ref mut d),
+                        ..
+                    } = ev
+                    {
+                        d.batch_id = Some(bid.clone());
+                    }
+                }
             }
             Ok(events)
         }
         T_BATCH_QUOTE_ACCEPTED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
             cur.skip_hash32()?;
             let side_code = cur.u8()?;
-            cur.skip_rfq_timestamp()?;
-            let _sub = cur.opt_i64()?;
+            let native_ts = cur.rfq_timestamp()?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 118)?;
             let side = match side_code {
                 1 => Some(Side::Buy),
@@ -1110,14 +1351,14 @@ pub fn decode_sbe(
             };
             let (g_bl, g_n) = cur.group_header()?;
             let mut events = Vec::with_capacity(g_n.max(1));
-            for _ in 0..g_n {
+            for child_idx in 0..g_n {
                 let gstart = cur.pos;
                 let qty = cur.opt_scaled(100)?;
                 let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-                let _no_bid = cur.i64()?;
-                let _yes_off = cur.opt_scaled(100)?;
-                let _no_off = cur.opt_scaled(100)?;
-                let _target = cur.opt_scaled(10_000)?;
+                let no_bid = q_scaled_i64(cur.i64()?, 10_000);
+                let yes_qty = cur.opt_scaled(100)?;
+                let no_qty = cur.opt_scaled(100)?;
+                let target_cost = cur.opt_scaled(10_000)?;
                 advance_block_tail(&mut cur, gstart, g_bl, 52)?;
                 let qid = cur.utf8_data()?;
                 let rid = cur.utf8_data()?;
@@ -1125,6 +1366,9 @@ pub fn decode_sbe(
                 let ev = cur.utf8_data()?;
                 let ticker = if mk.is_empty() { ev } else { mk };
                 let id = if rid.is_empty() { qid } else { rid };
+                let child_u32 = u32::try_from(child_idx).map_err(|_| {
+                    cur.err("sbe batch_quote_accepted child index overflow")
+                })?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
@@ -1132,11 +1376,25 @@ pub fn decode_sbe(
                     action: RfqAction::QuoteAccepted,
                     side,
                     qty,
-                    price: Some(yes_bid),
+                    price: Some(yes_bid.clone()),
+                    details: Some(Box::new(RfqDetails {
+                        quote_id: non_empty_str(qid),
+                        batch_child_index: Some(child_u32),
+                        target_cost,
+                        yes_bid: Some(yes_bid),
+                        yes_qty,
+                        no_bid: Some(no_bid),
+                        no_qty,
+                        native_ts: native_ts.clone(),
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
             }
             let batch_qid = cur.utf8_data()?;
-            let _rfq_batch = cur.utf8_data()?;
+            let rfq_batch = cur.utf8_data()?;
+            let batch_opt = non_empty_str(rfq_batch).or_else(|| non_empty_str(batch_qid));
             if events.is_empty() {
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
@@ -1146,22 +1404,43 @@ pub fn decode_sbe(
                     side,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        quote_id: non_empty_str(batch_qid),
+                        batch_id: batch_opt,
+                        native_ts,
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
+            } else if let Some(bid) = batch_opt {
+                for ev in &mut events {
+                    if let Event::RfqSignal {
+                        details: Some(ref mut d),
+                        ..
+                    } = ev
+                    {
+                        d.batch_id = Some(bid.clone());
+                    }
+                }
             }
             Ok(events)
         }
         T_RFQ_BATCH_EXECUTED | T_BATCH_QUOTE_EXECUTED => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
+            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
             cur.skip_hash32()?;
-            cur.skip_rfq_timestamp()?;
-            let _sub = cur.opt_i64()?;
+            let native_ts = cur.rfq_timestamp()?;
+            let subaccount = cur.opt_i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 85)?;
             let (ex_bl, ex_n) = cur.group_header()?;
             let mut events = Vec::with_capacity(ex_n.max(1));
-            for _ in 0..ex_n {
+            for child_idx in 0..ex_n {
                 let gstart = cur.pos;
                 advance_block_tail(&mut cur, gstart, ex_bl, 0)?;
                 let rid = cur.utf8_data()?;
+                let child_u32 = u32::try_from(child_idx).map_err(|_| {
+                    cur.err("sbe rfq_batch_executed child index overflow")
+                })?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(""),
@@ -1170,6 +1449,13 @@ pub fn decode_sbe(
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_child_index: Some(child_u32),
+                        native_ts: native_ts.clone(),
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
             }
             let (fl_bl, fl_n) = cur.group_header()?;
@@ -1179,8 +1465,9 @@ pub fn decode_sbe(
                 let _failed = cur.utf8_data()?;
             }
             let primary_id = cur.utf8_data()?;
-            let _secondary = cur.utf8_data()?;
+            let secondary = cur.utf8_data()?;
             let _reason = cur.utf8_data()?;
+            let batch_opt = non_empty_str(primary_id).or_else(|| non_empty_str(secondary));
             if events.is_empty() {
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
@@ -1190,7 +1477,24 @@ pub fn decode_sbe(
                     side: None,
                     qty: None,
                     price: None,
+                    details: Some(Box::new(RfqDetails {
+                        batch_id: batch_opt,
+                        native_ts,
+                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        subaccount,
+                        ..RfqDetails::default()
+                    })),
                 });
+            } else if let Some(bid) = batch_opt {
+                for ev in &mut events {
+                    if let Event::RfqSignal {
+                        details: Some(ref mut d),
+                        ..
+                    } = ev
+                    {
+                        d.batch_id = Some(bid.clone());
+                    }
+                }
             }
             Ok(events)
         }
@@ -1509,5 +1813,181 @@ mod tests {
             xml_entries, KALSHI_SBE_SCHEMA_TABLE,
             "KALSHI_SBE_SCHEMA_TABLE must match archived kalshi-predictions-sbe-v1.xml 100% bijectively"
         );
+    }
+
+    #[test]
+    fn sbe_rfq_and_quote_preserve_combo_legs_misses_budget_and_both_sides() {
+        let mut rfq = Vec::new();
+        push_header(&mut rfq, 95, T_RFQ_CREATED);
+        push_delivery(&mut rfq, 5, 11, 1_797_057_000_123, 0);
+        rfq.extend_from_slice(&[0xAAu8; 32]); // creatorId
+        rfq.extend_from_slice(&1_797_057_000i64.to_le_bytes()); // createdTs.seconds
+        rfq.extend_from_slice(&500_000_000u32.to_le_bytes()); // createdTs.nanoseconds
+        // contractsFp = absent (0, 0)
+        rfq.push(0);
+        rfq.extend_from_slice(&0i64.to_le_bytes());
+        // targetCostDollars = $25.5000 (spend budget, NOT unit price!)
+        rfq.push(1);
+        rfq.extend_from_slice(&255_000i64.to_le_bytes());
+        // allowedLegMisses = 0 (standard combo, strictly distinct from 255 = absent)
+        rfq.push(0);
+        // mveSelectedLegs: 2 legs, blockLength=10
+        rfq.extend_from_slice(&10u16.to_le_bytes());
+        rfq.extend_from_slice(&2u32.to_le_bytes());
+        // Leg 0: YES, no stated settlement
+        rfq.push(1);
+        rfq.push(0);
+        rfq.extend_from_slice(&0i64.to_le_bytes());
+        push_utf8(&mut rfq, "EV-BTC");
+        push_utf8(&mut rfq, "MK-BTC-YES");
+        // Leg 1: NO, stated YES settlement = $0.0000
+        rfq.push(2);
+        rfq.push(1);
+        rfq.extend_from_slice(&0i64.to_le_bytes());
+        push_utf8(&mut rfq, "EV-ETH");
+        push_utf8(&mut rfq, "MK-ETH-NO");
+        push_utf8(&mut rfq, "rfq-combo-1");
+        push_utf8(&mut rfq, "KXMVECROSS-1");
+        push_utf8(&mut rfq, "KXMVECROSS-EV");
+        push_utf8(&mut rfq, "KXMVECROSSCATEGORY-R");
+        push_utf8(&mut rfq, "batch-9");
+
+        let evs = decode_sbe("ws/v2", "k", 9, &rfq).expect("decode RfqCreated");
+        assert_eq!(evs.len(), 1);
+        let Event::RfqSignal {
+            rfq_id,
+            action,
+            price,
+            details: Some(d),
+            ..
+        } = &evs[0]
+        else {
+            panic!("unexpected RfqCreated event");
+        };
+        assert_eq!(rfq_id, "rfq-combo-1");
+        assert_eq!(*action, RfqAction::Created);
+        assert!(
+            price.is_none(),
+            "targetCostDollars spend budget MUST NEVER populate unit price"
+        );
+        assert_eq!(d.allowed_leg_misses, Some(0));
+        assert_eq!(d.collection_id.as_deref(), Some("KXMVECROSSCATEGORY-R"));
+        assert_eq!(d.batch_id.as_deref(), Some("batch-9"));
+        assert!(d.native_ts.is_some() && d.sending_ts.is_some());
+        assert_eq!(d.legs.len(), 2);
+        assert_eq!(d.legs[0].event_id.as_deref(), Some("EV-BTC"));
+        assert_eq!(d.legs[0].market_id, "MK-BTC-YES");
+        assert!(d.legs[0].side == Some(Side::Buy));
+        assert!(d.legs[0].yes_settlement_value.is_none());
+        assert!(d.legs[1].side == Some(Side::Sell));
+        assert!(d.legs[1].yes_settlement_value == Some(Q::zero()));
+        assert!(d.target_cost == Some(q("25.5")));
+
+        // Template 21: RfqBatchCreated with allowedLegMisses = 255 (absent != 0) + child legIndices
+        let mut batch = Vec::new();
+        push_header(&mut batch, 77, T_RFQ_BATCH_CREATED);
+        push_delivery(&mut batch, 5, 12, 1_797_057_001_000, 0);
+        batch.extend_from_slice(&[0xBBu8; 32]);
+        batch.extend_from_slice(&1_797_057_001i64.to_le_bytes());
+        batch.extend_from_slice(&0u32.to_le_bytes());
+        batch.push(255); // nullValue => None!
+        // shared legs: 2 legs
+        batch.extend_from_slice(&10u16.to_le_bytes());
+        batch.extend_from_slice(&2u32.to_le_bytes());
+        batch.push(1);
+        batch.push(0);
+        batch.extend_from_slice(&0i64.to_le_bytes());
+        push_utf8(&mut batch, "E0");
+        push_utf8(&mut batch, "M0");
+        batch.push(2);
+        batch.push(1);
+        batch.extend_from_slice(&10_000i64.to_le_bytes()); // $1.0000
+        push_utf8(&mut batch, "E1");
+        push_utf8(&mut batch, "M1");
+        // rfqs group: 1 child referencing leg index 1 only
+        batch.extend_from_slice(&18u16.to_le_bytes());
+        batch.extend_from_slice(&1u32.to_le_bytes());
+        batch.push(1);
+        batch.extend_from_slice(&500i64.to_le_bytes()); // 5.00 contracts
+        batch.push(0);
+        batch.extend_from_slice(&0i64.to_le_bytes()); // no targetCostDollars
+        batch.extend_from_slice(&8u16.to_le_bytes());
+        batch.extend_from_slice(&1u32.to_le_bytes());
+        batch.extend_from_slice(&1i64.to_le_bytes()); // leg index 1
+        push_utf8(&mut batch, "child-rfq-0");
+        push_utf8(&mut batch, "MK-CHILD");
+        push_utf8(&mut batch, "EV-CHILD");
+        push_utf8(&mut batch, "COLL-1MISS");
+        push_utf8(&mut batch, "batch-root-42");
+
+        let bevs = decode_sbe("ws/v2", "k", 9, &batch).expect("decode RfqBatchCreated");
+        assert_eq!(bevs.len(), 1);
+        let Event::RfqSignal {
+            rfq_id,
+            qty,
+            price,
+            details: Some(d),
+            ..
+        } = &bevs[0]
+        else {
+            panic!("unexpected RfqBatchCreated event");
+        };
+        assert_eq!(rfq_id, "child-rfq-0");
+        assert!(*qty == Some(q("5")));
+        assert!(price.is_none());
+        assert_eq!(d.allowed_leg_misses, None);
+        assert_eq!(d.batch_id.as_deref(), Some("batch-root-42"));
+        assert_eq!(d.batch_child_index, Some(0));
+        assert_eq!(d.legs.len(), 1);
+        assert_eq!(d.legs[0].market_id, "M1");
+        assert!(d.legs[0].side == Some(Side::Sell));
+        assert!(d.legs[0].yes_settlement_value == Some(Q::one()));
+
+        // Template 18: QuoteCreated preserves distinct quote_id + rfq_id + yes_bid + no_bid + both qtys
+        let mut qm = Vec::new();
+        push_header(&mut qm, 160, T_QUOTE_CREATED);
+        push_delivery(&mut qm, 5, 13, 1_797_057_002_000, 0);
+        qm.extend_from_slice(&[0xCCu8; 32]);
+        qm.extend_from_slice(&[0xDDu8; 32]);
+        qm.extend_from_slice(&1_797_057_002i64.to_le_bytes());
+        qm.extend_from_slice(&250_000_000u32.to_le_bytes());
+        qm.extend_from_slice(&3_400i64.to_le_bytes()); // yesBid = $0.3400
+        qm.extend_from_slice(&6_500i64.to_le_bytes()); // noBid = $0.6500
+        qm.push(1);
+        qm.extend_from_slice(&1_000i64.to_le_bytes()); // yesQty = 10.00
+        qm.push(1);
+        qm.extend_from_slice(&1_200i64.to_le_bytes()); // noQty = 12.00
+        qm.push(1);
+        qm.extend_from_slice(&100_000i64.to_le_bytes()); // targetCost = $10.0000
+        qm.push(1);
+        qm.extend_from_slice(&3i64.to_le_bytes()); // subaccount = 3
+        push_utf8(&mut qm, "quote-777");
+        push_utf8(&mut qm, "rfq-combo-1");
+        push_utf8(&mut qm, "KXMVECROSS-1");
+        push_utf8(&mut qm, "KXMVECROSS-EV");
+
+        let qevs = decode_sbe("ws/v2", "k", 9, &qm).expect("decode QuoteCreated");
+        let Event::RfqSignal {
+            rfq_id,
+            action,
+            price,
+            qty,
+            details: Some(d),
+            ..
+        } = &qevs[0]
+        else {
+            panic!("unexpected QuoteCreated event");
+        };
+        assert_eq!(rfq_id, "rfq-combo-1");
+        assert_eq!(*action, RfqAction::QuoteCreated);
+        assert!(*price == Some(q("0.34")));
+        assert!(*qty == Some(q("10")));
+        assert_eq!(d.quote_id.as_deref(), Some("quote-777"));
+        assert!(d.yes_bid == Some(q("0.34")));
+        assert!(d.no_bid == Some(q("0.65")));
+        assert!(d.yes_qty == Some(q("10")));
+        assert!(d.no_qty == Some(q("12")));
+        assert!(d.target_cost == Some(q("10")));
+        assert_eq!(d.subaccount, Some(3));
     }
 }

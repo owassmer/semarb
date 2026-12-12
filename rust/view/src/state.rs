@@ -29,8 +29,8 @@ use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, SettlementClaimInput, Stamp,
-    StatedValue,
+    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, RfqDetails, SettlementClaimInput,
+    Stamp, StatedValue,
 };
 use crate::source::{OccurrenceSource, PostingInputs};
 use crate::terms::{
@@ -94,6 +94,7 @@ pub struct RfqRecord {
     pub side: Option<Side>,
     pub qty: Option<Q>,
     pub price: Option<Q>,
+    pub details: RfqDetails,
     pub cut: u64,
     pub stamp: Stamp,
 }
@@ -1785,6 +1786,7 @@ impl View {
                 side,
                 qty,
                 price,
+                details,
             } => {
                 let rkey = (origin.clone(), rfq_id.clone());
                 match action {
@@ -1792,6 +1794,30 @@ impl View {
                         self.open_rfqs.remove(&rkey);
                     }
                     RfqAction::Created | RfqAction::QuoteCreated | RfqAction::QuoteAccepted => {
+                        let mut merged = match details {
+                            Some(d) => (**d).clone(),
+                            None => RfqDetails::default(),
+                        };
+                        if let Some(prev) = self.open_rfqs.get(&rkey) {
+                            if merged.legs.is_empty() && !prev.details.legs.is_empty() {
+                                merged.legs = prev.details.legs.clone();
+                            }
+                            if merged.collection_id.is_none() {
+                                merged.collection_id = prev.details.collection_id.clone();
+                            }
+                            if merged.allowed_leg_misses.is_none() {
+                                merged.allowed_leg_misses = prev.details.allowed_leg_misses;
+                            }
+                            if merged.batch_id.is_none() {
+                                merged.batch_id = prev.details.batch_id.clone();
+                            }
+                            if merged.batch_child_index.is_none() {
+                                merged.batch_child_index = prev.details.batch_child_index;
+                            }
+                            if merged.target_cost.is_none() {
+                                merged.target_cost = prev.details.target_cost.clone();
+                            }
+                        }
                         self.open_rfqs.insert(
                             rkey,
                             RfqRecord {
@@ -1802,6 +1828,7 @@ impl View {
                                 side: *side,
                                 qty: qty.clone(),
                                 price: price.clone(),
+                                details: merged,
                                 cut,
                                 stamp,
                             },

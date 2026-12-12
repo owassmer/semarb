@@ -3554,8 +3554,96 @@ impl IbkrSessionFold {
                 }
                 decode(channel, eff, payload)
             }
+            TwsMessage::ErrorMessage { id, error_code, .. } => {
+                // Handle documented IBKR TWS intra-run market-data & connectivity invalidations
+                // (`https://www.interactivebrokers.com/docs/tws-api/doc/error/codes`):
+                // - 317: Market depth data has been RESET for `req_id` -> clear session depth book
+                //   and emit an empty full BookSnapshot for that listing.
+                // - 1100 / 2110: Backend connectivity lost while local TWS socket stays alive ->
+                //   clear all session books and emit `Event::Maintenance { active: true }`.
+                // - 1101: Connectivity restored, market/account data LOST -> clear session caches
+                //   and emit `Event::Maintenance { active: false }`.
+                // - 1102: Connectivity restored, data maintained -> clear maintenance flag.
+                match error_code {
+                    Some(317) => {
+                        if let Some(req_id) = id {
+                            if let Some(sub) = self.depth_subs.get_mut(&(stream_id, req_id)) {
+                                sub.bids_by_pos.clear();
+                                sub.asks_by_pos.clear();
+                                sub.emitted_snapshot = true;
+                                return Ok(vec![Event::BookSnapshot {
+                                    origin: ORIGIN.to_owned(),
+                                    listing: listing_agreement(&sub.listing_code),
+                                    extent: BookExtent::Full,
+                                    bids: Vec::new(),
+                                    asks: Vec::new(),
+                                    stream_id,
+                                    sequence: None,
+                                }]);
+                            }
+                        }
+                        Ok(Vec::new())
+                    }
+                    Some(1100 | 2110) => {
+                        for ((sid, _), sub) in &mut self.depth_subs {
+                            if *sid == stream_id {
+                                sub.bids_by_pos.clear();
+                                sub.asks_by_pos.clear();
+                                sub.emitted_snapshot = false;
+                            }
+                        }
+                        for ((sid, _), top) in &mut self.top_subs {
+                            if *sid == stream_id {
+                                top.bid_px = None;
+                                top.bid_sz = None;
+                                top.ask_px = None;
+                                top.ask_sz = None;
+                            }
+                        }
+                        Ok(vec![Event::Maintenance {
+                            origin: ORIGIN.to_owned(),
+                            active: true,
+                        }])
+                    }
+                    Some(1101) => {
+                        for ((sid, _), sub) in &mut self.depth_subs {
+                            if *sid == stream_id {
+                                sub.bids_by_pos.clear();
+                                sub.asks_by_pos.clear();
+                                sub.emitted_snapshot = false;
+                            }
+                        }
+                        for ((sid, _), top) in &mut self.top_subs {
+                            if *sid == stream_id {
+                                top.bid_px = None;
+                                top.bid_sz = None;
+                                top.ask_px = None;
+                                top.ask_sz = None;
+                            }
+                        }
+                        Ok(vec![Event::Maintenance {
+                            origin: ORIGIN.to_owned(),
+                            active: false,
+                        }])
+                    }
+                    Some(1102) => Ok(vec![Event::Maintenance {
+                        origin: ORIGIN.to_owned(),
+                        active: false,
+                    }]),
+                    _ => {
+                        let eff = if account.is_empty() {
+                            match self.managed_accounts.get(&stream_id) {
+                                Some(m) => m.as_str(),
+                                None => account,
+                            }
+                        } else {
+                            account
+                        };
+                        decode(channel, eff, payload)
+                    }
+                }
+            }
             TwsMessage::NextValidId { .. }
-            | TwsMessage::ErrorMessage { .. }
             | TwsMessage::TickPrice { .. }
             | TwsMessage::TickSize { .. }
             | TwsMessage::TickString { .. }
@@ -5080,5 +5168,85 @@ mod tests {
             )),
             "fromDate > dateOpened MUST stay CompleteTraversal"
         );
+    }
+
+    #[test]
+    fn tws_error_codes_317_1100_2110_1101_1102_invalidate_session_books_cleanly() {
+        fn build_proto_error(id: i32, code: i32, msg: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            pb_put_int32(&mut body, 1, id);
+            pb_put_int32(&mut body, 3, code);
+            pb_put_str(&mut body, 4, msg);
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&(200 + 4u32).to_be_bytes());
+            frame.extend_from_slice(&body);
+            frame
+        }
+
+        let mut sess = IbkrSessionFold::new();
+        let req = Request::ReqMktDepth {
+            req_id: 700,
+            contract: ContractSpec {
+                con_id: Some(9001),
+                symbol: Some("CPIY".to_owned()),
+                sec_type: Some("OPT".to_owned()),
+                last_trade_date_or_contract_month: Some("20261215".to_owned()),
+                strike: Some("0.0".to_owned()),
+                right: Some("C".to_owned()),
+                multiplier: None,
+                exchange: Some("FORECASTX".to_owned()),
+                primary_exch: None,
+                currency: Some("USD".to_owned()),
+                local_symbol: Some("CPIY_121526_0.0_YES".to_owned()),
+                trading_class: None,
+                include_expired: false,
+                combo_legs: Vec::new(),
+            },
+            num_rows: 5,
+            is_smart_depth: false,
+        }
+        .to_v228_payload()
+        .expect("encode reqMktDepth");
+        sess.on_outbound(3, &req);
+
+        // Code 317 MUST emit an empty full BookSnapshot clearing depth for req_id=700!
+        let f317 = build_proto_error(700, 317, "Market depth data has been RESET");
+        let e317 = sess
+            .decode_inbound("tws/v228", "U30490765", 3, &f317)
+            .expect("decode 317");
+        assert!(matches!(
+            e317.as_slice(),
+            [Event::BookSnapshot {
+                extent: BookExtent::Full,
+                bids,
+                asks,
+                stream_id: 3,
+                ..
+            }] if bids.is_empty() && asks.is_empty()
+        ));
+
+        // Code 1100 and 2110 MUST emit Maintenance { active: true } retiring all IBKR books!
+        for code in [1100, 2110] {
+            let frame = build_proto_error(-1, code, "Connectivity lost");
+            let evs = sess
+                .decode_inbound("tws/v228", "U30490765", 3, &frame)
+                .expect("decode disconnect");
+            assert!(matches!(
+                evs.as_slice(),
+                [Event::Maintenance { origin, active: true }] if origin == "ibkr"
+            ));
+        }
+
+        // Code 1101 and 1102 MUST clear Maintenance { active: false }!
+        for code in [1101, 1102] {
+            let frame = build_proto_error(-1, code, "Connectivity restored");
+            let evs = sess
+                .decode_inbound("tws/v228", "U30490765", 3, &frame)
+                .expect("decode restore");
+            assert!(matches!(
+                evs.as_slice(),
+                [Event::Maintenance { origin, active: false }] if origin == "ibkr"
+            ));
+        }
     }
 }
