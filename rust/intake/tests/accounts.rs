@@ -2232,7 +2232,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
                 })
                 .expect("write frame");
         }
-        writer.close("mirror_replay_done").expect("close tape");
+        writer.flush().expect("flush live session tape");
     }
     let mut reader = tape::store::TapeReader::open(&dir).expect("reopen tape");
     let mut replay_fold = Fold::new();
@@ -2778,6 +2778,79 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         .account_positions("ibkr", "U-FULL")
         .expect("U-FULL empty position inventory");
     assert!(full_pos.covered_inventory_cut.is_some());
+
+    // 5. Real live-shaped IBKR single-currency `BaseCurrency`/`BASE_SUMMARY` Flex statement MUST
+    //    establish USD BalanceAttested + full cash & position inception coverage; multi-currency
+    //    `BASE_SUMMARY` (EUR + USD) MUST fail closed without fabricating USD attestation.
+    let base_summary_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U-BASE" fromDate="20260101" toDate="20261211" period="YearToDate"><AccountInformation dateOpened="20261204" accountId="U-BASE" currency="USD" accountType="Individual" accountCapabilities="Margin" ibEntity="IBLLC-US" /><OpenPositions /><CashReport><CashReportCurrency accountId="U-BASE" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U-BASE" transactionID="txBaseA" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U-BASE" transactionID="txBaseB" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+    let env_base = Envelope {
+        seq: Seq(14),
+        stamp: st(14),
+        record: Record::Frame {
+            stream_id: 300,
+            origin: "ibkr".to_owned(),
+            channel: "flex/statement".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: base_summary_xml.to_vec(),
+        },
+    };
+    assert!(fold.take(&env_base).decode_error.is_none());
+    let base_ledger = fold
+        .view()
+        .account("ibkr", "U-BASE", &codec::num::usd_asset())
+        .expect("U-BASE ledger");
+    assert!(
+        !base_ledger.inception_completions.is_empty(),
+        "single-currency BaseCurrency CashReportCurrency MUST establish cash inception coverage"
+    );
+    assert!(
+        fold.view()
+            .account_positions("ibkr", "U-BASE")
+            .and_then(|p| p.covered_inventory_cut)
+            .is_some(),
+        "single-currency BaseCurrency Flex statement MUST establish empty position inventory coverage"
+    );
+
+    // 6. Session-stop book retirement control (`delta` #423): live session books active before
+    //    `Record::Stopped` MUST retire immediately on `Record::Stopped` while accounts persist.
+    let book_env = Envelope {
+        seq: Seq(15),
+        stamp: st(15),
+        record: Record::Frame {
+            stream_id: 400,
+            origin: "kalshi".to_owned(),
+            channel: "ws/v2".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload: br#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXSTOP-TEST","yes_dollars_fp":[["0.40","10.00"]],"no_dollars_fp":[["0.55","10.00"]]}}"#.to_vec(),
+        },
+    };
+    assert!(fold.take(&book_env).decode_error.is_none());
+    assert!(
+        !fold.view().books().is_empty(),
+        "snapshot must install a live book before Record::Stopped"
+    );
+    let stop_env = Envelope {
+        seq: Seq(16),
+        stamp: st(16),
+        record: Record::Stopped {
+            reason: "sigterm".to_owned(),
+        },
+    };
+    assert!(fold.take(&stop_env).decode_error.is_none());
+    assert!(
+        fold.view().books().is_empty(),
+        "Record::Stopped MUST immediately retire live session books"
+    );
+    assert!(
+        fold.view()
+            .account("ibkr", "U-BASE", &codec::num::usd_asset())
+            .is_some(),
+        "Record::Stopped MUST preserve permanent account ledgers"
+    );
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

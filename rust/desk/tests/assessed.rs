@@ -29,11 +29,14 @@ impl Drop for RecordedIssues {
 }
 
 fn recorded_issues() -> RecordedIssues {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(include_bytes!("../src/bin/zstar/btc_pair.json")).unwrap();
     let dir = std::env::temp_dir().join(format!(
-        "assessed-decisions-{}-{}",
+        "assessed-decisions-{}-{}-{}",
         std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed),
         tape::clock::now().monotonic_ns
     ));
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();

@@ -4057,19 +4057,48 @@ fn decode_flex_statement(
     let mut cur_period = String::new();
     let mut cur_from_date: Option<(u32, u8, u8)> = None;
     let mut cur_date_opened: Option<(u32, u8, u8)> = None;
+    let mut cur_base_currency: Option<String> = None;
+    let mut cur_saw_currency_cash_report = false;
+    let mut cur_base_summary_cash: Option<(String, Q)> = None;
     let mut cur_currencies: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut cur_saw_open_positions = false;
     let mut cur_open_position_count: usize = 0;
     let mut row_seq: u64 = 0;
 
+    #[allow(clippy::too_many_arguments)]
     let flush_statement = |events: &mut Vec<Event>,
                            account: &str,
                            period: &str,
                            from_date: Option<(u32, u8, u8)>,
                            date_opened: Option<(u32, u8, u8)>,
+                           base_currency: Option<&str>,
+                           saw_currency_cash_report: bool,
+                           base_summary_cash: Option<(String, Q)>,
                            currencies: &mut std::collections::BTreeSet<String>,
                            saw_open_positions: bool,
                            open_position_count: usize| {
+        // Single-currency IBKR accounts omit per-currency `CashReportCurrency` rows and emit only
+        // `levelOfDetail="BaseCurrency"` / `currency="BASE_SUMMARY"`. Bind `BASE_SUMMARY` to the
+        // declared base currency strictly when NO other currency appears anywhere in the statement
+        // (zero FX coercion on multi-currency accounts).
+        if !saw_currency_cash_report {
+            if let (Some((summary_acct, ending)), Some(base_ccy)) =
+                (base_summary_cash, base_currency)
+            {
+                if currencies.iter().all(|c| c == base_ccy) {
+                    currencies.insert(base_ccy.to_owned());
+                    events.push(Event::BalanceAttested {
+                        origin: ORIGIN.to_owned(),
+                        account: summary_acct,
+                        asset: asset(base_ccy),
+                        total_cash: Some(ending),
+                        available: None,
+                        hold: None,
+                        net_liquidation: None,
+                    });
+                }
+            }
+        }
         if currencies.is_empty() {
             currencies.insert("USD".to_owned());
         }
@@ -4172,6 +4201,9 @@ fn decode_flex_statement(
                         &cur_period,
                         cur_from_date,
                         cur_date_opened,
+                        cur_base_currency.as_deref(),
+                        cur_saw_currency_cash_report,
+                        cur_base_summary_cash.take(),
                         &mut cur_currencies,
                         cur_saw_open_positions,
                         cur_open_position_count,
@@ -4192,6 +4224,9 @@ fn decode_flex_statement(
                     .get("fromDate")
                     .and_then(|s| parse_flex_yyyymmdd(s));
                 cur_date_opened = None;
+                cur_base_currency = None;
+                cur_saw_currency_cash_report = false;
+                cur_base_summary_cash = None;
                 cur_currencies.clear();
                 cur_saw_open_positions = false;
                 cur_open_position_count = 0;
@@ -4199,6 +4234,7 @@ fn decode_flex_statement(
             "AccountInformation" => {
                 let attrs = parse_xml_attrs(attr_body);
                 if let Some(ccy) = attrs.get("currency").filter(|s| !s.is_empty()) {
+                    cur_base_currency = Some(ccy.clone());
                     cur_currencies.insert(ccy.clone());
                 }
                 if let Some(opened) = attrs
@@ -4213,36 +4249,48 @@ fn decode_flex_statement(
             }
             "CashReportCurrency" => {
                 let attrs = parse_xml_attrs(attr_body);
-                if attrs
-                    .get("levelOfDetail")
-                    .is_some_and(|l| !l.is_empty() && !l.eq_ignore_ascii_case("Currency"))
-                {
-                    continue;
-                }
                 let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
                     Some(a) => a.as_str(),
                     None => &cur_account,
                 };
-                let Some(ccy) = attrs
+                let level = match attrs.get("levelOfDetail") {
+                    Some(l) => l.as_str(),
+                    None => "",
+                };
+                let ccy_opt = attrs
                     .get("currency")
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("BASE_SUMMARY"))
-                else {
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str);
+                let Some(ending_s) = attrs.get("endingCash").filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if let Some(ending_s) = attrs.get("endingCash").filter(|s| !s.is_empty()) {
+                if ccy_opt.is_some_and(|c| c.eq_ignore_ascii_case("BASE_SUMMARY"))
+                    || level.eq_ignore_ascii_case("BaseCurrency")
+                {
                     let ending =
                         parse_q_str(ORIGIN, channel, "CashReportCurrency.endingCash", ending_s)?;
-                    cur_currencies.insert(ccy.clone());
-                    events.push(Event::BalanceAttested {
-                        origin: ORIGIN.to_owned(),
-                        account: acct.to_owned(),
-                        asset: asset(ccy),
-                        total_cash: Some(ending),
-                        available: None,
-                        hold: None,
-                        net_liquidation: None,
-                    });
+                    cur_base_summary_cash = Some((acct.to_owned(), ending));
+                    continue;
                 }
+                if !level.is_empty() && !level.eq_ignore_ascii_case("Currency") {
+                    continue;
+                }
+                let Some(ccy) = ccy_opt else {
+                    continue;
+                };
+                let ending =
+                    parse_q_str(ORIGIN, channel, "CashReportCurrency.endingCash", ending_s)?;
+                cur_saw_currency_cash_report = true;
+                cur_currencies.insert(ccy.to_owned());
+                events.push(Event::BalanceAttested {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    total_cash: Some(ending),
+                    available: None,
+                    hold: None,
+                    net_liquidation: None,
+                });
             }
             "OpenPosition" => {
                 cur_saw_open_positions = true;
@@ -4662,6 +4710,9 @@ fn decode_flex_statement(
         &cur_period,
         cur_from_date,
         cur_date_opened,
+        cur_base_currency.as_deref(),
+        cur_saw_currency_cash_report,
+        cur_base_summary_cash.take(),
         &mut cur_currencies,
         cur_saw_open_positions,
         cur_open_position_count,
@@ -5173,6 +5224,68 @@ mod tests {
                 } if account == "U30490765"
             )),
             "fromDate > dateOpened MUST stay CompleteTraversal"
+        );
+
+        // Positive real-shape single-currency IBKR Flex: `<CashReportCurrency currency="BASE_SUMMARY"
+        // levelOfDetail="BaseCurrency" endingCash="59"/>` + `<AccountInformation currency="USD"/>`
+        // with zero foreign-currency rows MUST emit `BalanceAttested(USD, total_cash=59)`.
+        let live_base_summary = br#"<FlexQueryResponse queryName="Ledger" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261211" period="YearToDate">
+<AccountInformation dateOpened="20261204" accountId="U30490765" currency="USD" accountType="Individual" accountCapabilities="Margin" ibEntity="IBLLC-US" />
+<CashReport>
+<CashReportCurrency accountId="U30490765" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="59" />
+</CashReport>
+<OpenPositions />
+<CashTransactions>
+<CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="USD" accountId="U30490765" transactionID="44698300649" />
+<CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" amount="49" currency="USD" accountId="U30490765" transactionID="44700162376" />
+</CashTransactions>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>"#;
+        let evs_base = decode("flex/statement", "", live_base_summary).expect("decode base summary");
+        assert!(
+            evs_base.iter().any(|ev| matches!(
+                ev,
+                Event::BalanceAttested {
+                    account,
+                    asset,
+                    total_cash: Some(tc),
+                    ..
+                } if account == "U30490765"
+                    && asset == &usd_asset()
+                    && tc == &Q::from_u64_ratio(
+                        exact::num::Sign::Pos,
+                        59,
+                        exact::num::PosMag::from_u64(1).expect("1"),
+                    )
+            )),
+            "single-currency BaseCurrency CashReportCurrency MUST emit USD BalanceAttested"
+        );
+
+        // Adversarial multi-currency control: `BASE_SUMMARY` MUST NOT coerce FX-aggregated balance
+        // into USD when a foreign currency (`EUR`) appears in the same statement!
+        let multi_ccy_base_summary = br#"<FlexQueryResponse queryName="Ledger" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261211" period="YearToDate">
+<AccountInformation dateOpened="20261204" accountId="U30490765" currency="USD" />
+<CashReport>
+<CashReportCurrency accountId="U30490765" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" startingCash="0" endingCash="59" />
+</CashReport>
+<OpenPositions />
+<CashTransactions>
+<CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="10" currency="EUR" accountId="U30490765" transactionID="fx1" />
+</CashTransactions>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>"#;
+        let evs_multi = decode("flex/statement", "", multi_ccy_base_summary).expect("decode multi");
+        assert!(
+            !evs_multi
+                .iter()
+                .any(|ev| matches!(ev, Event::BalanceAttested { .. })),
+            "multi-currency BASE_SUMMARY MUST NOT emit single-currency BalanceAttested"
         );
     }
 
