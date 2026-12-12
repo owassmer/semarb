@@ -359,7 +359,9 @@ impl Fold {
         match self.history.request(env, &self.view) {
             Ok(recorded) => {
                 for event in recorded {
-                    self.view.apply(cut, stamp, &event);
+                    if keep(&event) {
+                        self.view.apply(cut, stamp, &event);
+                    }
                     events.push(event);
                 }
             }
@@ -834,7 +836,9 @@ impl Fold {
             Ok(recorded) => {
                 coverage_changed |= !recorded.is_empty();
                 for event in recorded {
-                    self.view.apply(cut, stamp, &event);
+                    if keep(&event) {
+                        self.view.apply(cut, stamp, &event);
+                    }
                     events.push(event);
                 }
             }
@@ -842,7 +846,9 @@ impl Fold {
         }
         if coverage_changed {
             for event in self.history.coverage(&self.view, cut) {
-                self.view.apply(cut, stamp, &event);
+                if keep(&event) {
+                    self.view.apply(cut, stamp, &event);
+                }
                 events.push(event);
             }
         }
@@ -945,5 +951,50 @@ mod tests {
         assert_eq!(proj.view().top_quotes().len(), 0);
         assert_eq!(full.view().top_quotes().len(), 1);
         assert_eq!(full.count().records, proj.count().records);
+
+        // Verify `take_projected` skips retaining `Event::AccountSourceServed` bodies emitted by
+        // `HistoryCompiler` when filtered out by `keep`, keeping `--keeper-only` RAM flat.
+        let mut full_h = Fold::new();
+        let mut proj_h = Fold::new();
+        full_h
+            .load_default_venue_terms()
+            .expect("load venue terms");
+        proj_h
+            .load_default_venue_terms()
+            .expect("load venue terms");
+        let flex_env = Envelope {
+            seq: Seq(2),
+            stamp: st,
+            record: Record::Frame {
+                stream_id: 9,
+                origin: "ibkr".to_owned(),
+                channel: "flex/statement".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U-PROJ" fromDate="20260101" toDate="20261211" period="YearToDate"><AccountInformation dateOpened="20261204" currency="USD" /><OpenPositions /><CashReport><CashReportCurrency accountId="U-PROJ" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" endingCash="59" /></CashReport><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" amount="59" currency="USD" accountId="U-PROJ" transactionID="tp1" /></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#.to_vec(),
+            },
+        };
+        let _ = full_h.take(&flex_env);
+        let _ = proj_h.take_projected(&flex_env, |ev| {
+            !matches!(ev, Event::AccountSourceServed { .. })
+        });
+        let full_acct = full_h
+            .view()
+            .account("ibkr", "U-PROJ", &codec::num::usd_asset())
+            .expect("full U-PROJ");
+        let proj_acct = proj_h
+            .view()
+            .account("ibkr", "U-PROJ", &codec::num::usd_asset())
+            .expect("proj U-PROJ");
+        assert!(full_acct.reconcile() == proj_acct.reconcile());
+        assert!(
+            !full_h.view().account_evidence_lineages().is_empty(),
+            "full fold must retain AccountSourceServed"
+        );
+        assert!(
+            proj_h.view().account_evidence_lineages().is_empty(),
+            "take_projected filtering AccountSourceServed must not retain raw bodies in RAM"
+        );
     }
 }
