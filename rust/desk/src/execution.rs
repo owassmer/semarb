@@ -20,7 +20,9 @@ use tape::record::{
 use view::{ReserveKey, View};
 
 mod journal;
-pub use journal::{ExecutionJournal, Observation};
+pub use journal::{
+    Boundary, Depth, Execution, ExecutionJournal, FillReceipt, Observation, ReceiptTime, Recovery,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +144,8 @@ pub(crate) struct DecisionAudit {
     decisions: BTreeMap<u64, Selection>,
     batches: BTreeMap<u64, Batch>,
     clients: BTreeSet<ReserveKey>,
+    prepared: BTreeSet<u64>,
+    leg_by_client: BTreeMap<ReserveKey, (u64, usize)>,
 }
 
 impl DecisionAudit {
@@ -154,6 +158,8 @@ impl DecisionAudit {
             decisions: BTreeMap::new(),
             batches: BTreeMap::new(),
             clients: BTreeSet::new(),
+            prepared: BTreeSet::new(),
+            leg_by_client: BTreeMap::new(),
         }
     }
 
@@ -279,10 +285,11 @@ impl DecisionAudit {
                 if batch.id != link.basket
                     || batch.wires[link.leg]
                         != serde_json::to_vec(&proposed).map_err(|e| e.to_string())?
-                    || batch.sent.insert(link.leg, client).is_some()
+                    || batch.sent.insert(link.leg, client.clone()).is_some()
                 {
                     return Err("basket replay differs from durable wire terms".into());
                 }
+                self.leg_by_client.insert(client, (id, link.leg));
             }
             Record::Began { .. }
             | Record::Stopped { .. }
@@ -303,7 +310,9 @@ impl DecisionAudit {
         let selection = self.decisions.get(&seq).ok_or("no recorded decision")?;
         if !selection.admitted
             || self.next != seq.checked_add(1).ok_or("sequence overflow")?
+            || selection.key.cut != seq
             || self.batches.contains_key(&seq)
+            || !self.prepared.insert(seq)
         {
             return Err("decision not admitted, already used, or superseded".into());
         }

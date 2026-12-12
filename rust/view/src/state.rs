@@ -4546,6 +4546,11 @@ impl View {
         }
     }
 
+    /// Closing a posting reserve need not extinguish the filled contract loss.
+    pub fn has_unresolved_fill_exposure(&self,key:&ReserveKey)->bool {
+        self.committed_filled_loss.get(key).is_some_and(|(_,loss)| loss.is_positive())
+    }
+
     /// Look up the exchange-assigned `order_id` bound to `(origin, account, client_order_id)`.
     pub fn exchange_order_id_for(
         &self,

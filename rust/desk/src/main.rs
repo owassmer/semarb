@@ -13,6 +13,7 @@
 //! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
 //! desk verify-shadow TAPE --shadow-output DIRECTORY
 //! desk verify-economic TAPE [--archive PATH]
+//! desk execution TAPE [--out PRIVATE_RECEIPT] [--archive PATH] [--blob-dir PATH]
 //! ```
 
 use std::env;
@@ -33,7 +34,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|execution|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -331,6 +332,28 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if cmd == "execution" {
+        if max_records.is_some()
+            || max_rolling.is_some()
+            || keeper_only
+            || persist_economic
+            || from_last_began
+            || min_wall_ns.is_some()
+            || shadow_issue.is_some()
+            || economic_output.is_some()
+            || shadow_output.is_some()
+        {
+            return Err("execution needs the complete original prefix and is read-only".into());
+        }
+        let mut journal = desk::execution::ExecutionJournal::open(
+            tape_dir,
+            archive.as_deref().map(Path::new),
+            blob_dir.as_deref(),
+        )?;
+        journal.catch_up()?;
+        println!("{}", journal.publish(out_dir.as_deref())?);
+        return Ok(());
+    }
     if cmd == "verify-economic" {
         let report = desk::persistence::verify_tape_with_blob_dir(
             tape_dir,

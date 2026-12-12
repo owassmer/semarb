@@ -14,7 +14,9 @@ use tape::record::{encode_envelope, Record};
 use view::{scoped_key, AccountFact, AccountKey, DispatchOutcome, Event, Key, ReserveKey, View};
 
 use super::{DecisionAudit, Reservations};
+mod recovery;
 use crate::{Desk, DeskError};
+pub use recovery::{Boundary, FillReceipt, Recovery};
 
 /// Monotonic readings from different run origins must not be subtracted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -50,6 +52,13 @@ pub struct Execution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Observation {
     pub decision_seq: u64,
+    pub origin: String,
+    pub listing: Key,
+    pub buy: bool,
+    pub quantity: String,
+    pub limit: String,
+    pub depth_at_submission: Vec<Depth>,
+    pub fill_receipt_order: Vec<FillReceipt>,
     pub leg: usize,
     pub leg_count: usize,
     pub submitted: Option<ReceiptTime>,
@@ -82,7 +91,8 @@ struct Instruction {
     dispatch: Vec<(ReceiptTime, DispatchOutcome)>,
     cancels: Vec<ReceiptTime>,
     cancel_targets: Vec<String>,
-    closure: Vec<(ReceiptTime, Vec<String>, String)>,
+    closure: Vec<(ReceiptTime, Vec<String>, exact::num::Q)>,
+    depth: Vec<Depth>,
     order: Option<Native>,
     wal: Option<[u8; 32]>,
 }
@@ -177,7 +187,8 @@ impl Index {
                 self.bind(&key, client_order_id)?;
                 let row = self.orders.entry(key).or_default();
                 if !listing.id().code().is_empty() {
-                    row.identify(scoped_key(listing.id()), *side).map_err(|e|format!("{origin} order state at {}: {e}",t.seq))?;
+                    row.identify(scoped_key(listing.id()), *side)
+                        .map_err(|e| format!("{origin} order state at {}: {e}", t.seq))?;
                 }
                 row.states.push(t);
             }
@@ -207,7 +218,8 @@ impl Index {
                     return Err("trade identity changed native order".into());
                 }
                 let row = self.orders.entry(key).or_default();
-                row.identify(scoped_key(listing.id()), *side).map_err(|e|format!("{origin} fill at {}: {e}",t.seq))?;
+                row.identify(scoped_key(listing.id()), *side)
+                    .map_err(|e| format!("{origin} fill at {}: {e}", t.seq))?;
                 let fills = &mut row.fills;
                 let prior = fills.get(trade_id);
                 if let Some(prior) = prior {
@@ -265,7 +277,7 @@ impl Index {
                     .entry((origin.clone(), account.clone(), client_order_id.clone()))
                     .or_default()
                     .closure
-                    .push((t, posting_ids.clone(), ratio(remaining_debit)));
+                    .push((t, posting_ids.clone(), remaining_debit.clone()));
             }
             // Only events which identify an order or carry a keeper clock
             // enter this index; the authoritative fold still consumes all events.
@@ -308,7 +320,13 @@ impl NativeOrder {
         if self.listing.as_ref().is_some_and(|l| l != &listing)
             || self.side.is_some_and(|s| s != side)
         {
-            return Err(format!("native order changed listing={} orientation={} prior_states={} prior_fills={}",self.listing.as_ref()!=Some(&listing),self.side!=Some(side),self.states.len(),self.fills.len()));
+            return Err(format!(
+                "native order changed listing={} orientation={} prior_states={} prior_fills={}",
+                self.listing.as_ref() != Some(&listing),
+                self.side != Some(side),
+                self.states.len(),
+                self.fills.len()
+            ));
         }
         self.listing = Some(listing);
         self.side = Some(side);
@@ -318,26 +336,24 @@ impl NativeOrder {
 
 impl DecisionAudit {
     fn depth(&self, view: &View, key: &ReserveKey) -> Vec<Depth> {
-        for (seq, batch) in &self.batches {
-            if batch.sent.values().any(|k| k == key) {
-                return self.decisions[seq]
-                    .orders
-                    .iter()
-                    .enumerate()
-                    .map(|(leg, o)| {
-                        let b = view.book(&o.origin, &o.listing);
-                        let level = |x: &exact::schema::BookLevel| (ratio(&x.price), ratio(&x.qty));
-                        Depth {
-                            leg,
-                            book_seq: b.map(|v| v.cut),
-                            trading_halted: view.is_in_maintenance(&o.origin),
-                            determined: view.payout_fix(&o.listing).is_some(),
-                            bid: b.and_then(|v| v.bids.first()).map(level),
-                            ask: b.and_then(|v| v.asks.first()).map(level),
-                        }
-                    })
-                    .collect();
-            }
+        if let Some((seq, _)) = self.leg_by_client.get(key) {
+            return self.decisions[seq]
+                .orders
+                .iter()
+                .enumerate()
+                .map(|(leg, o)| {
+                    let b = view.book(&o.origin, &o.listing);
+                    let level = |x: &exact::schema::BookLevel| (ratio(&x.price), ratio(&x.qty));
+                    Depth {
+                        leg,
+                        book_seq: b.map(|v| v.cut),
+                        trading_halted: view.is_in_maintenance(&o.origin),
+                        determined: view.payout_fix(&o.listing).is_some(),
+                        bid: b.and_then(|v| v.bids.first()).map(level),
+                        ask: b.and_then(|v| v.asks.first()).map(level),
+                    }
+                })
+                .collect();
         }
         Vec::new()
     }
@@ -453,6 +469,21 @@ impl ExecutionJournal {
             monotonic_ns: out.stamp.monotonic_ns,
         };
         for event in &out.events {
+            if let Event::OrderSubmitted {
+                origin,
+                account,
+                client_order_id,
+                ..
+            } = event
+            {
+                let key = (origin.clone(), account.clone(), client_order_id.clone());
+                let row = self
+                    .index
+                    .clients
+                    .get_mut(&key)
+                    .ok_or("submitted order lacks WAL receipt")?;
+                row.depth = self.audit.depth(self.desk.view(), &key);
+            }
             self.index.event(event, t, self.desk.view(), &self.audit)?;
         }
         Ok(Some(out.cut))
@@ -518,8 +549,23 @@ impl ExecutionJournal {
                         }
                     }
                 }
+                let requests = self.index.requests(instruction);
+                let fill_receipt_order = fills
+                    .iter()
+                    .map(|f| recovery::race(f.receipt.seq, &requests, &cancellations))
+                    .collect();
                 rows.push(Observation {
                     decision_seq: seq,
+                    origin: order.origin.clone(),
+                    listing: scoped_key(order.listing.id()),
+                    buy: matches!(order.side, Side::Buy),
+                    quantity: ratio(&order.quantity),
+                    limit: ratio(&order.limit_price),
+                    depth_at_submission: instruction
+                        .into_iter()
+                        .flat_map(|i| i.depth.iter().cloned())
+                        .collect(),
+                    fill_receipt_order,
                     leg,
                     leg_count: batch.wires.len(),
                     submitted: instruction.and_then(|i| i.submit),
@@ -532,7 +578,7 @@ impl ExecutionJournal {
                         })
                         .collect(),
                     fills,
-                    cancellation_requests: self.index.requests(instruction),
+                    cancellation_requests: requests,
                     cancellations,
                     terminal,
                     terminal_quantity,
@@ -541,6 +587,32 @@ impl ExecutionJournal {
             }
         }
         Ok(rows)
+    }
+
+    /// Publish to a caller-selected private file only. On restart, verify
+    /// original bytes rather than replacing the artifact. Stdout is aggregate.
+    pub fn publish(&self, file: Option<&Path>) -> Result<Value, String> {
+        let doc = self.receipt()?;
+        let digest = crate::persistence::input_identity_digest(&doc)?;
+        if let Some(file) = file {
+            let path = if file.is_absolute() {
+                file.to_owned()
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .join(file)
+            };
+            crate::persistence::comparison_file(&path, false, |w| {
+                serde_json::to_writer(w, &doc).map_err(|e| e.to_string())
+            })?;
+        }
+        Ok(
+            json!({"cut":self.audit.next,"sha256":tape::blob::digest_hex(&digest),
+            "decisions":self.audit.decisions.len(),"baskets":self.audit.batches.len(),"legs":self.audit.leg_by_client.len(),
+            "intents":self.audit.clients.len(),"native_orders":self.index.orders.len(),"trades":self.index.trades.len(),
+            "order_ids_without_state":self.index.orders.values().filter(|o|o.states.is_empty()).count(),
+            "accounts_with_conflicts":self.desk.view().accounts().values().filter(|l|!l.conflicts.is_empty()).count()}),
+        )
     }
 
     /// Private replay receipt. Never pass it to a model; observations() is the
@@ -592,7 +664,9 @@ impl ExecutionJournal {
             }
             ledgers.push(json!({"pool":key,"orders":orders,"postings":posting_rows,"settlements":settlements,"conservation":ledger.conflicts.is_empty() && matches!(self.desk.view().check_account_conservation(&key.0,&key.1),exact::certificate::Verdict::Established{..}),"conflicts":ledger.conflicts.len()}));
         }
-        let clients:Vec<_>=self.index.clients.iter().map(|(k,v)|json!({"key":k,"submitted":v.submit,"wal":v.wal,"order":v.order,"closures":v.closure,"cancel_requests":self.index.requests(Some(v)),"cancel_targets":v.cancel_targets,"dispatch":v.dispatch.iter().map(|(t,d)|json!([t,format!("{d:?}")])).collect::<Vec<_>>() })).collect();
+        let clients:Vec<_>=self.index.clients.iter().map(|(k,v)|json!({"key":k,"submitted":v.submit,"wal":v.wal,"order":v.order,
+            "closures":v.closure.iter().map(|(t,posts,debit)|json!([t,posts,ratio(debit)])).collect::<Vec<_>>(),
+            "recovery":self.recovery(k,v),"cancel_requests":self.index.requests(Some(v)),"cancel_targets":v.cancel_targets,"dispatch":v.dispatch.iter().map(|(t,d)|json!([t,format!("{d:?}")])).collect::<Vec<_>>() })).collect();
         let decisions:Vec<_>=self.audit.decisions.iter().map(|(seq,s)|json!({"receipt":s.key,"eligible":s.admitted,"legs":s.orders.len(),"basket":self.audit.batches.get(seq).map(|b|json!({"id":b.id,"sent":b.sent}))})).collect();
         Ok(
             json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?}),
