@@ -961,6 +961,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 let c = Arc::clone(&config.credentials);
                 let t = Arc::clone(&config.trust);
                 let gq = Arc::clone(&governing_queue);
+                let gov = Arc::clone(&rate_governor);
                 let s = stop.clone();
                 match thread::Builder::new()
                     .name(format!("{origin}-wspool-{ws_idx}-{h_idx}"))
@@ -976,6 +977,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                             t,
                             symbol_bus,
                             gq,
+                            gov,
                             poll,
                             wake,
                             s,
@@ -1027,6 +1029,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 let c = Arc::clone(&config.credentials);
                 let t = Arc::clone(&config.trust);
                 let gq = Arc::clone(&governing_queue);
+                let gov = Arc::clone(&rate_governor);
                 let s = stop.clone();
                 match thread::Builder::new()
                     .name(format!("{origin}-ws-{ws_idx}-{h_idx}-{shard_idx}"))
@@ -1046,6 +1049,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                             t,
                             symbol_bus,
                             gq,
+                            gov,
                             poll,
                             wake,
                             s,

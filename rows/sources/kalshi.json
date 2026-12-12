@@ -951,7 +951,7 @@
             "auth_mode": "required_header",
             "shards": 1,
             "chunk_size": 500,
-            "max_symbols_per_connection": 1000,
+            "max_symbols_per_connection": 5000,
             "grammar": {
               "kind": "json_cmd_params",
               "symbol_field": "market_tickers",

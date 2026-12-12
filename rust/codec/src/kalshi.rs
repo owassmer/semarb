@@ -3901,9 +3901,12 @@ fn decode_live_data_game_stats(
                                scope_prefix: &str,
                                label: &str,
                                obj: &serde_json::Map<String, Value>,
-                               valid_at: Option<exact::instant::UtcInstant>| {
+                               valid_at: Option<exact::instant::UtcInstant>,
+                               wall_clock_first_seen: Option<u64>| {
         for (k, v) in obj {
-            if matches!(k.as_str(), "wall_clock" | "sequence") {
+            // Preserve `sequence` explicitly as its own numeric fact; handle `wall_clock`
+            // explicitly via `valid_at` (event time) vs `wall_clock_first_seen` (observation time).
+            if k == "wall_clock" {
                 continue;
             }
             if !v.is_number() {
@@ -3921,12 +3924,35 @@ fn decode_live_data_game_stats(
                 });
             }
         }
+        if let Some(secs) = wall_clock_first_seen {
+            let qname = format!("{scope_prefix}:wall_clock_first_seen");
+            events.push(Event::StreamTick {
+                party: party.clone(),
+                quantity: Quantity::of(Scoped::of(b"kalshi game_stats", qname.as_bytes())),
+                stream_label: label.to_owned(),
+                value: Q::from_u64(secs),
+                unit: pure_unit(),
+                valid_at: None,
+            });
+        }
     };
-    let wall_clock_instant =
-        |obj: &serde_json::Map<String, Value>| -> Option<exact::instant::UtcInstant> {
-        let secs = obj.get("wall_clock").and_then(Value::as_u64)?;
-        let ns = secs.checked_mul(1_000_000_000)?;
-        Some(view::terms::utc_from_wall_ns(ns))
+    let extract_wall_clock =
+        |obj: &serde_json::Map<String, Value>| -> (Option<exact::instant::UtcInstant>, Option<u64>, Option<String>) {
+        let source = obj
+            .get("wall_clock_source")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let secs = obj.get("wall_clock").and_then(Value::as_u64);
+        match (source.as_deref(), secs) {
+            // Keep `wall_clock_source == "first_seen"` strictly separate from event time (`valid_at`).
+            (Some("first_seen"), Some(s)) => (None, Some(s), source),
+            (_, Some(s)) => {
+                let valid = s.checked_mul(1_000_000_000).map(view::terms::utc_from_wall_ns);
+                (valid, None, source)
+            }
+            (_, None) => (None, None, source),
+        }
     };
 
     for (p_idx, period) in periods.iter().enumerate() {
@@ -3965,17 +3991,16 @@ fn decode_live_data_game_stats(
             let Some(eobj) = ev.as_object() else {
                 continue;
             };
-            let ev_id = match eobj
+            // Always retain receipt-local ordinal (`e{e_idx}`) even when an external `id` is
+            // present so duplicated IDs inside one receipt never alias onto the same coordinate.
+            let ev_scope = match eobj
                 .get("id")
                 .or_else(|| eobj.get("event_id"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                Some(id) => id.to_owned(),
-                None => match eobj.get("sequence").and_then(Value::as_u64) {
-                    Some(seq) => format!("seq{seq}"),
-                    None => format!("ord{e_idx}"),
-                },
+                Some(id) => format!("{milestone_prefix}:{period_tag}:e{e_idx}:{id}"),
+                None => format!("{milestone_prefix}:{period_tag}:e{e_idx}"),
             };
             let mut ev_label = "event".to_owned();
             if let Some(ty) = eobj
@@ -3993,10 +4018,19 @@ fn decode_live_data_game_stats(
                     None => ty.to_owned(),
                 };
             }
-            let ev_valid = wall_clock_instant(eobj);
-            let ev_scope = format!("{milestone_prefix}:{period_tag}:{ev_id}");
+            let (ev_valid, ev_first_seen, ev_wcs) = extract_wall_clock(eobj);
+            if let Some(src) = ev_wcs {
+                ev_label = format!("{ev_label}|wcs={src}");
+            }
             let before_ev = events.len();
-            emit_numeric_fields(&mut events, &ev_scope, &ev_label, eobj, ev_valid.clone());
+            emit_numeric_fields(
+                &mut events,
+                &ev_scope,
+                &ev_label,
+                eobj,
+                ev_valid.clone(),
+                ev_first_seen,
+            );
             // Preserve authoritative non-numeric play-by-play events (e.g., basketball free_throw_in
             // carrying id + event_type + clock with no raw numeric score fields) rather than dropping.
             if events.len() == before_ev && eobj.get("plays").is_none() {
@@ -4016,17 +4050,17 @@ fn decode_live_data_game_stats(
                     let Some(plobj) = play.as_object() else {
                         continue;
                     };
-                    let pl_id = match plobj
+                    // Always retain receipt-local ordinal (`pl{pl_idx}`) alongside any `play_id`
+                    // so repeated `play_id` entries inside one receipt (e.g., sequence 52 vs 50
+                    // with different home_points) never collide.
+                    let pl_scope = match plobj
                         .get("play_id")
                         .or_else(|| plobj.get("id"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        Some(id) => id.to_owned(),
-                        None => match plobj.get("sequence").and_then(Value::as_u64) {
-                            Some(seq) => format!("seq{seq}"),
-                            None => format!("ord{pl_idx}"),
-                        },
+                        Some(id) => format!("{ev_scope}:pl{pl_idx}:{id}"),
+                        None => format!("{ev_scope}:pl{pl_idx}"),
                     };
                     let mut pl_label = "play".to_owned();
                     if let Some(ty) = plobj
@@ -4044,10 +4078,19 @@ fn decode_live_data_game_stats(
                             None => ty.to_owned(),
                         };
                     }
-                    let pl_valid = wall_clock_instant(plobj);
-                    let pl_scope = format!("{ev_scope}:play:{pl_id}");
+                    let (pl_valid, pl_first_seen, pl_wcs) = extract_wall_clock(plobj);
+                    if let Some(src) = pl_wcs {
+                        pl_label = format!("{pl_label}|wcs={src}");
+                    }
                     let before_pl = events.len();
-                    emit_numeric_fields(&mut events, &pl_scope, &pl_label, plobj, pl_valid.clone());
+                    emit_numeric_fields(
+                        &mut events,
+                        &pl_scope,
+                        &pl_label,
+                        plobj,
+                        pl_valid.clone(),
+                        pl_first_seen,
+                    );
                     if events.len() == before_pl {
                         let qname = format!("{pl_scope}:event");
                         events.push(Event::StreamTick {
@@ -4651,7 +4694,7 @@ mod live_data_and_overflow_tests {
                 ev,
                 Event::StreamTick { quantity, value, .. }
                     if quantity.id().code()
-                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:ord0:away_points"
+                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:e0:away_points"
                     && *value == Q::from_u64(24)
             )),
             "must decode period event away_points=24"
@@ -4661,12 +4704,83 @@ mod live_data_and_overflow_tests {
                 ev,
                 Event::StreamTick { quantity, value, valid_at, .. }
                     if quantity.id().code()
-                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:ord0:play:74358440-19b6-11ed-a27e-031346de53a8:home_points"
+                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:e0:pl0:74358440-19b6-11ed-a27e-031346de53a8:home_points"
                     && *value == Q::from_u64(22)
                     && valid_at.is_some()
             )),
             "must decode nested play home_points=22 with wall_clock valid_at"
         );
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                Event::StreamTick { quantity, value, .. }
+                    if quantity.id().code()
+                        == b"29e76d73-ab63-4a85-a3da-d35050bfdc8f:overtime/OT4/p8#0:e0:pl0:74358440-19b6-11ed-a27e-031346de53a8:sequence"
+                    && *value == Q::from_u64(1660250723866)
+            )),
+            "must emit sequence explicitly as a separate numeric fact"
+        );
+
+        // Adversarial real-data control (`c6b1b07c`): repeated identical `play_id` inside the same
+        // event with different `sequence`, `home_points`, `clock`, and `wall_clock_source=first_seen`.
+        let dup_play_id = br#"{"pbp":{"periods":[{"period_name":"Q3","period_number":3,"period_type":"quarter","events":[{"plays":[{"play_id":"opticodds:d78b83afa4cec9fa","wall_clock":1793478034,"wall_clock_source":"first_seen","sequence":52,"home_points":41,"clock":"08:43","play_type":"shot"},{"play_id":"opticodds:other","sequence":51,"home_points":44},{"play_id":"opticodds:d78b83afa4cec9fa","wall_clock":1793478034,"wall_clock_source":"first_seen","sequence":50,"home_points":47,"play_type":"shot"}]}]}]}}"#;
+        let dup_evs = decode(
+            "rest/live_data_game_stats/c6b1b07c-8a9d-5e3b-ac1c-df137302e378",
+            "",
+            1,
+            dup_play_id,
+        )
+        .expect("dup play_id decode");
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for ev in &dup_evs {
+            if let Event::StreamTick { quantity, .. } = ev {
+                assert!(
+                    seen_keys.insert(quantity.id().code().to_vec()),
+                    "duplicate coordinate inside single game_stats receipt: {:?}",
+                    std::str::from_utf8(quantity.id().code())
+                );
+            }
+        }
+        assert!(dup_evs.iter().any(|ev| matches!(
+            ev,
+            Event::StreamTick { quantity, value, valid_at, stream_label, .. }
+                if quantity.id().code()
+                    == b"c6b1b07c-8a9d-5e3b-ac1c-df137302e378:quarter/Q3/p3#0:e0:pl0:opticodds:d78b83afa4cec9fa:home_points"
+                && *value == Q::from_u64(41)
+                && valid_at.is_none()
+                && stream_label == "shot@08:43|wcs=first_seen"
+        )));
+        assert!(dup_evs.iter().any(|ev| matches!(
+            ev,
+            Event::StreamTick { quantity, value, valid_at, stream_label, .. }
+                if quantity.id().code()
+                    == b"c6b1b07c-8a9d-5e3b-ac1c-df137302e378:quarter/Q3/p3#0:e0:pl2:opticodds:d78b83afa4cec9fa:home_points"
+                && *value == Q::from_u64(47)
+                && valid_at.is_none()
+                && stream_label == "shot|wcs=first_seen"
+        )));
+        assert!(dup_evs.iter().any(|ev| matches!(
+            ev,
+            Event::StreamTick { quantity, value, valid_at, .. }
+                if quantity.id().code()
+                    == b"c6b1b07c-8a9d-5e3b-ac1c-df137302e378:quarter/Q3/p3#0:e0:pl0:opticodds:d78b83afa4cec9fa:wall_clock_first_seen"
+                && *value == Q::from_u64(1793478034)
+                && valid_at.is_none()
+        )));
+        assert!(dup_evs.iter().any(|ev| matches!(
+            ev,
+            Event::StreamTick { quantity, value, .. }
+                if quantity.id().code()
+                    == b"c6b1b07c-8a9d-5e3b-ac1c-df137302e378:quarter/Q3/p3#0:e0:pl0:opticodds:d78b83afa4cec9fa:sequence"
+                && *value == Q::from_u64(52)
+        )));
+        assert!(dup_evs.iter().any(|ev| matches!(
+            ev,
+            Event::StreamTick { quantity, value, .. }
+                if quantity.id().code()
+                    == b"c6b1b07c-8a9d-5e3b-ac1c-df137302e378:quarter/Q3/p3#0:e0:pl2:opticodds:d78b83afa4cec9fa:sequence"
+                && *value == Q::from_u64(50)
+        )));
 
         // Baseball top/bottom same period_number MUST NOT collide!
         let baseball_same_inning = br#"{"pbp":{"periods":[{"period_name":"Bottom 10","period_number":10,"period_type":"bottom","events":[{"away_points":4,"home_points":5}]},{"period_name":"Top 10","period_number":10,"period_type":"top","events":[{"away_points":4,"home_points":3}]}]}}"#;
@@ -4691,7 +4805,7 @@ mod live_data_and_overflow_tests {
             bbevs.iter().any(|ev| matches!(
                 ev,
                 Event::StreamTick { quantity, stream_label, .. }
-                    if quantity.id().code() == b"8c7e3fb7:quarter/Q4/p4#0:1-79005231:event"
+                    if quantity.id().code() == b"8c7e3fb7:quarter/Q4/p4#0:e0:1-79005231:event"
                     && stream_label == "free_throw_in@0:43"
             )),
             "must preserve authoritative non-numeric basketball event"

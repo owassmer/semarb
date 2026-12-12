@@ -32,6 +32,43 @@ pub enum WsMessage {
 }
 
 /// RFC 6455 WebSocket connection over TLS with stateful reassembly and microsecond wakeups.
+/// Typed error payload stored inside `io::Error::other(...)` when a WebSocket HTTP upgrade
+/// handshake returns a non-101 status code (preserving exact status and `Retry-After` seconds for
+/// `RateGovernor` feedback without string parsing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsUpgradeRejected {
+    pub status: Option<u16>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl std::fmt::Display for WsUpgradeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WS upgrade refused with HTTP {:?}", self.status)
+    }
+}
+
+impl std::error::Error for WsUpgradeRejected {}
+
+fn parse_retry_after_header(headers: &[httparse::Header<'_>]) -> Option<u64> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("retry-after") {
+            let raw = match std::str::from_utf8(h.value) {
+                Ok(s) => s.trim(),
+                Err(_) => return None,
+            };
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut acc: u64 = 0;
+            for b in raw.bytes() {
+                acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+            }
+            return Some(acc);
+        }
+    }
+    None
+}
+
 pub struct WsConnection {
     tls: StreamOwned<ClientConnection, TcpStream>,
     buf: Vec<u8>,
@@ -203,10 +240,11 @@ impl WsConnection {
         match parsed.parse(&buf[..head_end]) {
             Ok(httparse::Status::Complete(_)) if parsed.code == Some(101) => {}
             Ok(httparse::Status::Complete(_)) => {
-                return Err(io::Error::other(format!(
-                    "WS upgrade refused with HTTP {:?}",
-                    parsed.code
-                )))
+                let retry_after_secs = parse_retry_after_header(parsed.headers);
+                return Err(io::Error::other(WsUpgradeRejected {
+                    status: parsed.code,
+                    retry_after_secs,
+                }));
             }
             _ => {
                 return Err(io::Error::new(

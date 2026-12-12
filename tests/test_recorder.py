@@ -251,3 +251,75 @@ def test_release_can_share_only_matching_lean_dependencies(tmp_path, different):
         assert linked.is_symlink() and linked.resolve() == packages
     else:
         assert not linked.exists()
+
+
+def test_persistent_tape_and_auto_build_false(tmp_path, monkeypatch):
+    recorder = load_recorder()
+    persistent = tmp_path / "ibkr_live"
+    config = tmp_path / "recording.json"
+    rev = "c" * 40
+    config.write_text(json.dumps({
+        "root": str(tmp_path),
+        "tapes": str(tmp_path),
+        "persistent_tape": str(persistent),
+        "auto_build": False,
+        "env_file": ".env",
+        "capture": "capture",
+        "desk": "desk",
+        "revision": rev,
+        "clients": [11, 12],
+        "flags": ["--public", "ibkr"],
+    }))
+    (tmp_path / ".env").write_text("")
+    spawned = []
+    monkeypatch.setattr(
+        recorder.Run,
+        "spawn",
+        lambda self, kind, cmd, **opts: (
+            spawned.append((kind, list(cmd))),
+            SimpleNamespace(pid=1234, poll=lambda: None, returncode=None),
+        )[1],
+    )
+    monkeypatch.setattr(recorder, "say", lambda _m: None)
+
+    run1 = recorder.Run(json.loads(config.read_text()), 11, candidate=False)
+    run2 = recorder.Run(json.loads(config.read_text()), 12, candidate=False)
+    cand = recorder.Run(json.loads(config.read_text()), 12, candidate=True)
+
+    assert run1.tape == persistent and run2.tape == persistent
+    assert persistent.is_dir()
+    assert cand.tape != persistent and cand.tape.name.startswith("tape_")
+
+    # Verify auto_build=False never spawns background build workers.
+    handlers = {}
+    ticks = 0
+    built = []
+
+    def sleep(_s):
+        nonlocal ticks
+        ticks += 1
+        if ticks >= 3:
+            handlers[signal.SIGTERM]()
+
+    class StubRun:
+        def __init__(self, settings, client, *, candidate):
+            self.config = settings
+            self.revision = settings["revision"]
+            self.tape = Path(settings["persistent_tape"])
+            self.client = client
+            self.candidate = candidate
+            self.began = 0
+            self.capture = SimpleNamespace(poll=lambda: None, returncode=0)
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(recorder, "Run", StubRun)
+    monkeypatch.setattr(recorder, "build_in_background", lambda *a: built.append(a))
+    monkeypatch.setattr(recorder, "git", lambda *_: "d" * 40)
+    monkeypatch.setattr(recorder.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(recorder.subprocess, "Popen", lambda *_: SimpleNamespace(terminate=lambda: None))
+    monkeypatch.setattr(recorder.time, "sleep", sleep)
+    recorder.supervise(config)
+    assert built == []
+

@@ -218,9 +218,15 @@ class Run:
         flags = [flag.replace("{client}", str(client)) for flag in config["flags"]]
         if contains_word_flag(flags):
             raise ValueError("the recording service carries information requests only")
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        self.tape = Path(tempfile.mkdtemp(prefix=f"tape_{stamp}-", dir=config["tapes"]))
-        self.stop_file = self.tape.with_name(f"{self.tape.name}.stop")
+        if not candidate and config.get("persistent_tape"):
+            self.tape = Path(config["persistent_tape"])
+            self.tape.mkdir(parents=True, exist_ok=True)
+            self.stop_file = self.tape.with_name(f"{self.tape.name}.stop")
+            self.stop_file.unlink(missing_ok=True)
+        else:
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            self.tape = Path(tempfile.mkdtemp(prefix=f"tape_{stamp}-", dir=config["tapes"]))
+            self.stop_file = self.tape.with_name(f"{self.tape.name}.stop")
         self.began = time.monotonic()
         self.candidate = candidate
         self.logs = self.root / "data" / "recorder_logs"
@@ -478,12 +484,24 @@ def supervise(config_path: Path) -> None:
                             candidate_retry = now + RETRY_MIN
                         else:
                             say(f"{candidate.tape}: verified live cut {cut}; {candidate.revision[:12]} is active")
-                            old, run = run, candidate
-                            run.candidate = False
-                            active, candidate = run.config, None
-                            passed = None
-                            if old is not None:
-                                old.stop()
+                            if candidate.config.get("persistent_tape"):
+                                # Release LOCK on the persistent tape and reopen it cleanly with
+                                # the newly promoted binary so inception account history never resets.
+                                old = run
+                                promoted_cand = candidate
+                                active, candidate, run = candidate.config, None, None
+                                passed = None
+                                if old is not None:
+                                    old.stop()
+                                promoted_cand.stop()
+                                retry_at = 0.0
+                            else:
+                                old, run = run, candidate
+                                run.candidate = False
+                                active, candidate = run.config, None
+                                passed = None
+                                if old is not None:
+                                    old.stop()
                     elif getattr(candidate, "reject_reason", None):
                         say(
                             f"{candidate.tape}: candidate {candidate.revision[:12]} rejected "
@@ -514,7 +532,7 @@ def supervise(config_path: Path) -> None:
                     say(f"{passed[:12]}: unable to start the candidate: {error}")
                     candidate_retry = time.monotonic() + candidate_pause
                     candidate_pause = next_pause(candidate_pause, 0.0)
-            if worker is None:
+            if worker is None and active.get("auto_build", True):
                 try:
                     head = git(root, "rev-parse", "refs/heads/main")
                 except (OSError, subprocess.CalledProcessError) as error:

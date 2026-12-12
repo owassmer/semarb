@@ -226,11 +226,25 @@ impl RateGovernor {
         }
     }
 
-    /// Explicitly register or update the declarative quota for `origin`.
-    pub fn configure_origin(&self, origin: &str, quota: OriginQuota) {
-        let mut map = self.state.lock().expect("governor mutex");
-        let now = Instant::now();
-        match map.get_mut(origin) {
+    /// Bucket key for priority-tiered WebSocket upgrade dials belonging to `origin`.
+    pub fn ws_dial_bucket_key(origin: &str) -> String {
+        format!("{origin}:ws_dial")
+    }
+
+    fn derive_ws_dial_quota(quota: OriginQuota) -> OriginQuota {
+        // Pace WS upgrades conservatively relative to REST permits while always holding 2
+        // emergency dial tokens exclusively for private authenticated streams (OrderSubmit /
+        // CancelHedge) so dynamic public L2 pools can never 429-starve user/margin sockets.
+        let permits_per_sec = (quota.permits_per_sec / 4).clamp(2, 5);
+        OriginQuota {
+            permits_per_sec,
+            burst: 4,
+            cancel_reserve: 2,
+        }
+    }
+
+    fn upsert_bucket(map: &mut BTreeMap<String, Bucket>, key: &str, quota: OriginQuota, now: Instant) {
+        match map.get_mut(key) {
             Some(b) => {
                 b.quota = quota;
                 let max_milli = u64::from(quota.burst.max(1)) * 1_000;
@@ -239,9 +253,29 @@ impl RateGovernor {
                 }
             }
             None => {
-                map.insert(origin.to_owned(), Bucket::new(quota, now));
+                map.insert(key.to_owned(), Bucket::new(quota, now));
             }
         }
+    }
+
+    /// Explicitly register or update the declarative quota for `origin` and derive its paired
+    /// `{origin}:ws_dial` upgrade bucket automatically.
+    pub fn configure_origin(&self, origin: &str, quota: OriginQuota) {
+        let mut map = self.state.lock().expect("governor mutex");
+        let now = Instant::now();
+        Self::upsert_bucket(&mut map, origin, quota, now);
+        let ws_key = Self::ws_dial_bucket_key(origin);
+        let ws_quota = Self::derive_ws_dial_quota(quota);
+        Self::upsert_bucket(&mut map, &ws_key, ws_quota, now);
+        self.cvar.notify_all();
+    }
+
+    /// Explicitly override only the `{origin}:ws_dial` upgrade bucket quota (e.g., deterministic tests).
+    pub fn configure_ws_dial_origin(&self, origin: &str, quota: OriginQuota) {
+        let mut map = self.state.lock().expect("governor mutex");
+        let now = Instant::now();
+        let ws_key = Self::ws_dial_bucket_key(origin);
+        Self::upsert_bucket(&mut map, &ws_key, quota, now);
         self.cvar.notify_all();
     }
 
@@ -292,6 +326,53 @@ impl RateGovernor {
     pub fn origin_quota(&self, origin: &str) -> Option<OriginQuota> {
         let map = self.state.lock().expect("governor mutex");
         map.get(origin).map(|b| b.quota)
+    }
+
+    /// Non-blocking permit acquisition for single-thread multiplexed reactors (`run_dynamic_ws_pool`)
+    /// so waiting for a dial permit NEVER stalls active socket draining (zero HOL blocking).
+    ///
+    /// Returns `None` when the permit was granted immediately, or `Some(wait)` advising how long
+    /// before retrying.
+    pub fn try_acquire(&self, origin: &str, priority: Priority) -> Option<Duration> {
+        let now = Instant::now();
+        let p_idx = priority.index();
+        let mut map = self.state.lock().expect("governor mutex");
+        let bucket = map
+            .entry(origin.to_owned())
+            .or_insert_with(|| Bucket::new(OriginQuota::conservative_unconfigured(), now));
+        bucket.refill(now);
+
+        let hard_blocked = match bucket.blocked_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                bucket.blocked_until = None;
+                false
+            }
+            None => false,
+        };
+        let soft_paused = if !priority.may_use_emergency_reserve() {
+            match bucket.soft_pause_until {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    bucket.soft_pause_until = None;
+                    false
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let preempted = bucket.higher_priority_waiting(priority);
+        let need = bucket.min_required_milli(priority);
+        if !hard_blocked && !soft_paused && !preempted && bucket.milli_tokens >= need {
+            bucket.milli_tokens -= 1_000;
+            bucket.metrics.grants_by_priority[p_idx] += 1;
+            return None;
+        }
+        if preempted {
+            bucket.metrics.preemptions += 1;
+        }
+        Some(bucket.next_ready_wait(priority, now))
     }
 
     /// Acquire one request permit on `origin` at `priority`, respecting strict priority
@@ -641,5 +722,86 @@ mod tests {
         let kq = gov.origin_quota("kalshi").expect("kalshi quota");
         assert_eq!(kq.permits_per_sec, 35);
         assert!(kq.burst >= 35 && kq.cancel_reserve < kq.burst);
+
+        // WS dial bucket is derived automatically with emergency cancel_reserve=2 so dynamic
+        // public L2 book dials (HistoryBackfill) can never starve private authenticated WS dials
+        // (OrderSubmit).
+        let ws_key = RateGovernor::ws_dial_bucket_key("kalshi");
+        let wq = gov.origin_quota(&ws_key).expect("kalshi ws_dial quota");
+        assert_eq!(wq.burst, 4);
+        assert_eq!(wq.cancel_reserve, 2);
+        assert!(wq.permits_per_sec >= 2 && wq.permits_per_sec <= 5);
+    }
+
+    #[test]
+    fn public_ws_pool_dials_cannot_starve_private_authenticated_ws_dials() {
+        let gov = RateGovernor::new();
+        gov.configure_origin(
+            "kalshi",
+            OriginQuota {
+                permits_per_sec: 1,
+                burst: 4,
+                cancel_reserve: 2,
+            },
+        );
+        let ws_key = RateGovernor::ws_dial_bucket_key("kalshi");
+        // Tighten ws_dial refill to 1/s for deterministic timing.
+        gov.configure_ws_dial_origin(
+            "kalshi",
+            OriginQuota {
+                permits_per_sec: 1,
+                burst: 4,
+                cancel_reserve: 2,
+            },
+        );
+        let stop = StopSignal::new();
+
+        // Public L2 book pool consumes the 2 non-reserved burst tokens (leaving cancel_reserve=2).
+        gov.acquire(&ws_key, Priority::HistoryBackfill, &stop, None)
+            .expect("public dial 1");
+        gov.acquire(&ws_key, Priority::HistoryBackfill, &stop, None)
+            .expect("public dial 2");
+
+        // Third public dial MUST block (cannot consume reserved private-WS headroom), and
+        // non-blocking try_acquire must return Some(wait) without stalling the reactor.
+        assert!(gov.try_acquire(&ws_key, Priority::HistoryBackfill).is_some());
+        assert_eq!(
+            gov.acquire(
+                &ws_key,
+                Priority::HistoryBackfill,
+                &stop,
+                Some(Instant::now() + Duration::from_millis(25)),
+            ),
+            Err(AcquireError::DeadlineExpired)
+        );
+
+        // Private user/margin WS dials (OrderSubmit) acquire BOTH reserved tokens immediately!
+        gov.acquire(
+            &ws_key,
+            Priority::OrderSubmit,
+            &stop,
+            Some(Instant::now() + Duration::from_millis(50)),
+        )
+        .expect("private user-ws dial acquires reserved permit 1");
+        gov.acquire(
+            &ws_key,
+            Priority::OrderSubmit,
+            &stop,
+            Some(Instant::now() + Duration::from_millis(50)),
+        )
+        .expect("private margin-ws dial acquires reserved permit 2");
+
+        // HTTP 429 feedback on ws_dial throttles subsequent dials cleanly.
+        gov.observe_status_and_headers(&ws_key, 429, Some(2), Some(0), None);
+        assert_eq!(gov.metrics(&ws_key).rate_limit_429s, 1);
+        assert_eq!(
+            gov.acquire(
+                &ws_key,
+                Priority::HistoryBackfill,
+                &stop,
+                Some(Instant::now() + Duration::from_millis(25)),
+            ),
+            Err(AcquireError::DeadlineExpired)
+        );
     }
 }
