@@ -63,6 +63,40 @@
       }
     },
     {
+      "id": "pmus.maker_fee_combo",
+      "effective_from": "2026-11-26T02:45:00Z",
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees_20261212",
+          "sha256": "fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349",
+          "file": "sources/fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349.md",
+          "from": "The combo maker fee is:",
+          "through": "Fee = 0.03 × C × p × (1 - p)"
+        },
+        {
+          "doc_key": "pmus_fees_20261212",
+          "sha256": "fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349",
+          "file": "sources/fb152260c56697534913d26cfdd5330a34663b00679235e0d30f7a07c4bd9349.md",
+          "from": "Combo fills carry no maker rebate.",
+          "through": "Combo fills carry no maker rebate."
+        }
+      ],
+      "why": "Polymarket US combo maker fills pay Fee = 0.03 * C * p * (1 - p) with zero maker rebate (e.g. 100 contracts @ $0.10 = $0.27; archived from docs.polymarket.us/fees.md alongside the upcoming 2026-12-17T18:00:00Z combo taker +0.60*p^8*C*p*(1-p) revision).",
+      "scope": {
+        "role": "maker",
+        "when": [
+          { "term": "product_kind", "in": ["combo"] }
+        ]
+      },
+      "rule": {
+        "kind": "fee_formula",
+        "formula": "quadratic",
+        "rate": { "source": "const", "value": "0.03" },
+        "trade_rounding": null
+      }
+    },
+    {
       "id": "pmus.api_taker_rebate",
       "effective_from": "2026-11-21T05:01:00Z",
       "effective_until": "2027-01-01T05:00:00Z",

@@ -73,6 +73,21 @@ impl Filter {
         source: &Agreement,
         a: &Average,
     ) -> Result<(Q, Vec<u64>), Error> {
+        let (p, records, _) = self.average_factors(view, origin, source, a)?;
+        Ok((p, records))
+    }
+
+    /// The covariance is the Gram matrix of synchronized changes plus
+    /// independent spread noise. A common receipt is one shock, not one
+    /// independent draw per constituent. These loadings require equal horizons.
+    pub fn average_factors(
+        &self,
+        view: &View,
+        origin: &str,
+        source: &Agreement,
+        a: &Average,
+    ) -> Result<(Q, Vec<u64>, super::Exposure), Error> {
+        let mut loadings = BTreeMap::new();
         if a.samples == 0
             || a.length_ns == 0
             || a.min_span_ns == 0
@@ -107,6 +122,10 @@ impl Filter {
                 return Err(Error::StaleBook);
             }
             variation += (first.level - prev.level).powi(2);
+            let movement = (first.level - prev.level) / last.width;
+            if movement != 0.0 {
+                loadings.insert(first.seq, movement);
+            }
             first = prev;
             seqs.push(prev.seq);
         }
@@ -130,6 +149,11 @@ impl Filter {
         Ok((
             crate::projection::dyadic(smoothed).map_err(|_| Error::Numerical)?,
             seqs,
+            super::Exposure {
+                yes: smoothed,
+                select_yes: true,
+                loadings,
+            },
         ))
     }
 }

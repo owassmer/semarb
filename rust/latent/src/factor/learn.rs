@@ -249,6 +249,152 @@ impl Execution {
     }
 }
 
+/// A marked execution process. The unmarked order head updates on termination;
+/// settlement-specific log odds residuals learn only after both labels arrive.
+/// The contemporaneous base is frozen in each ticket, not recomputed from a
+/// later execution regime. No private balances, pool IDs or fee amounts enter.
+pub struct ResponseModel {
+    base: Execution,
+    residuals: Vec<(Head, Head)>,
+    last_update: Option<u64>,
+}
+
+pub struct Intervention {
+    ticket: Exposure,
+    conditional: Vec<(Prediction, Prediction)>,
+    marginal: Vec<f64>,
+}
+
+pub struct Marked {
+    terminal: u64,
+    conditional: Vec<(Prediction, Prediction)>,
+    any: bool,
+    full: bool,
+}
+
+impl ResponseModel {
+    pub fn new(outcomes: usize) -> Result<Self, Error> {
+        if outcomes == 0 {
+            return Err(Error::Dimension);
+        }
+        Ok(Self {
+            base: Execution::default(),
+            residuals: vec![(Head::default(), Head::default()); outcomes],
+            last_update: None,
+        })
+    }
+
+    /// The input is one public settlement law on the declared rows. This
+    /// model does not posit an independent payout draw per leg or per fill.
+    pub fn issue(
+        &self,
+        seq: u64,
+        action: &Action,
+        probabilities: &[f64],
+    ) -> Result<Intervention, Error> {
+        if probabilities.len() != self.residuals.len()
+            || probabilities.iter().any(|p| !(0.0..=1.0).contains(p))
+            || (probabilities.iter().sum::<f64>() - 1.0).abs()
+                > 16.0 * f64::EPSILON * super::count(probabilities.len())
+        {
+            return Err(Error::Dimension);
+        }
+        if self.last_update.is_some_and(|s| s >= seq) {
+            return Err(Error::Chronology);
+        }
+        let ticket = self.base.issue(seq, action)?;
+        let mut conditional = Vec::new();
+        for ((any, full), &mass) in self.residuals.iter().zip(probabilities) {
+            let mut x = ticket.any.x;
+            // The base keeps the size × buy interaction. In the residual
+            // head that slot instead carries the public probability of the mark.
+            x[11] = 2.0 * mass - 1.0;
+            conditional.push((
+                any.predict(seq, x, ticket.any.mean),
+                full.predict(seq, x, ticket.full.mean),
+            ));
+        }
+        Ok(Intervention {
+            ticket,
+            conditional,
+            marginal: probabilities.to_vec(),
+        })
+    }
+
+    pub fn terminate(
+        &mut self,
+        issued: Intervention,
+        seq: u64,
+        filled: &Q,
+    ) -> Result<Marked, Error> {
+        if issued.conditional.len() != self.residuals.len() {
+            return Err(Error::Dimension);
+        }
+        if self.last_update.is_some_and(|s| s > seq) {
+            return Err(Error::Chronology);
+        }
+        let full = *filled == issued.ticket.quantity;
+        self.base.resolve(issued.ticket, seq, filled)?;
+        self.last_update = Some(seq);
+        Ok(Marked {
+            terminal: seq,
+            conditional: issued.conditional,
+            any: !filled.is_zero(),
+            full,
+        })
+    }
+
+    pub fn settle(&mut self, ticket: Marked, seq: u64, row: usize) -> Result<(), Error> {
+        if seq < ticket.terminal || self.last_update.is_some_and(|s| s > seq) {
+            return Err(Error::Chronology);
+        }
+        if ticket.conditional.len() != self.residuals.len() {
+            return Err(Error::Dimension);
+        }
+        let (any, full) = self.residuals.get_mut(row).ok_or(Error::Dimension)?;
+        let (a, f) = ticket.conditional[row];
+        any.observe(a, seq, f64::from(ticket.any))?;
+        if ticket.any {
+            full.observe(f, seq, f64::from(ticket.full))?;
+        }
+        self.last_update = Some(seq);
+        Ok(())
+    }
+
+    pub fn parameters(&self) -> impl Iterator<Item = f64> + '_ {
+        self.base.parameters().chain(
+            self.residuals
+                .iter()
+                .flat_map(|(a, b)| a.parameters().chain(b.parameters())),
+        )
+    }
+}
+
+impl Intervention {
+    /// Rows: settlement. Columns: no fill, partial, full. This coarse read is
+    /// for learning and scoring only: it omits prices, timing and exact size.
+    pub fn joint(&self) -> Vec<[f64; 3]> {
+        self.conditional
+            .iter()
+            .zip(&self.marginal)
+            .map(|((a, f), &p)| {
+                [
+                    p * (1.0 - a.mean),
+                    p * a.mean * (1.0 - f.mean),
+                    p * a.mean * f.mean,
+                ]
+            })
+            .collect()
+    }
+
+    /// Matched ablation: same action, fast base and settlement probabilities,
+    /// but no settlement-specific execution response.
+    pub fn independent(&self) -> Vec<[f64; 3]> {
+        let base = self.ticket.probabilities();
+        self.marginal.iter().map(|&p| base.map(|x| p * x)).collect()
+    }
+}
+
 /// Working-order exposures. The first known live state must be unfilled;
 /// terminal-only history is not an issue. Changing an action censors it.
 /// Private identifiers are used only as join keys, never as model features.

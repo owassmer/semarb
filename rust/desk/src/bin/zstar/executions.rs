@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tape::record::{Direction, Envelope, Record, Seq};
 use view::Event;
 
+#[path = "intervention.rs"]
+pub(super) mod intervention;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {

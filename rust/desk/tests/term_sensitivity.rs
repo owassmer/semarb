@@ -2501,6 +2501,146 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         );
     }
     {
+        let eval_pmus_combo_maker = |bytes: &[u8]| -> EvalSnapshot {
+            let mut view = View::new();
+            load_terms(&mut view, bytes);
+            let mkt = Agreement::of(Scoped::of(b"polymarket-us market", b"pmus-combo-test-1"));
+            view.apply(
+                1,
+                stamp(1),
+                &Event::ListingDeclared {
+                    listing: mkt,
+                    constituting_source: exact::name::Source::of(Scoped::of(
+                        b"polymarket-us",
+                        b"pmus-combo-test-1",
+                    )),
+                    params: vec![
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"term",
+                                b"product_kind",
+                            )),
+                            value: exact::schema::ParamValue::Quantity {
+                                quantity: exact::name::Quantity::of(Scoped::of(
+                                    b"product_kind",
+                                    b"combo",
+                                )),
+                            },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
+                            value: exact::schema::ParamValue::Scalar {
+                                value: parse_q("0.01"),
+                            },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(b"term", b"least_fill")),
+                            value: exact::schema::ParamValue::Scalar { value: Q::one() },
+                        },
+                        exact::schema::Param {
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"term",
+                                b"quote_currency",
+                            )),
+                            value: exact::schema::ParamValue::Asset {
+                                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                            },
+                        },
+                    ],
+                    legs: Vec::new(),
+                },
+            );
+            let tags = [("product_kind".to_owned(), "combo".to_owned())];
+            // Combo taker fee (polynomial + Dec 17 0.60*p^8 term) is intentionally unmodeled until
+            // exact::fees lands it, so full combo resolution must fail closed.
+            assert!(
+                view.resolve_venue_terms(
+                    "polymarket-us",
+                    "primary",
+                    "pmus-combo-test-1",
+                    None,
+                    &tags,
+                    &today,
+                )
+                .is_err(),
+                "PMUS combo without taker fee term must fail closed"
+            );
+            let Some(rec) = view
+                .venue_terms()
+                .get(&("polymarket-us".to_owned(), "pmus.maker_fee_combo".to_owned()))
+            else {
+                return EvalSnapshot {
+                    native_funding: None,
+                    replay_failures: 1,
+                    replay_detail: "missing_combo_maker".to_owned(),
+                    consumer_metric: "none".to_owned(),
+                };
+            };
+            let view::VenueTermRule::FeeFormula(
+                ref formula @ view::FeeFormulaSpec::Quadratic {
+                    rate: view::RateSource::Const(ref maker_rate),
+                    ..
+                },
+            ) = rec.rule
+            else {
+                panic!("pmus.maker_fee_combo must be quadratic const");
+            };
+            let Some(fold_rec) = view
+                .venue_terms()
+                .get(&("polymarket-us".to_owned(), "pmus.order_fee_fold".to_owned()))
+            else {
+                panic!("missing pmus.order_fee_fold");
+            };
+            let view::VenueTermRule::OrderFeeFold(ref fold_spec) = fold_rec.rule else {
+                panic!("bad pmus.order_fee_fold");
+            };
+            let bal_grid = exact::num::PosQ::unit_fraction(
+                exact::num::PosMag::from_u64(10_000).expect("10000"),
+            );
+            let inst = view::terms::instantiate_fee_schedule(
+                formula,
+                fold_spec,
+                &bal_grid,
+                None,
+                &|src| match src {
+                    view::RateSource::Const(q) => Ok(q.clone()),
+                    view::RateSource::ListingParam(_)
+                    | view::RateSource::ListingParamScaled { .. }
+                    | view::RateSource::AccountParam(_) => Err("unexpected_param"),
+                },
+            )
+            .expect("instantiate pmus combo maker fee");
+            // Official PMUS fees.md Example 1: 100 contracts @ $0.10 -> 0.03 * 100 * 0.10 * 0.90 = $0.27.
+            let p10 = parse_q("0.10");
+            let one_minus_p = Q::one().sub(&p10);
+            let per_ct = inst.rate.mul(&p10).mul(&one_minus_p);
+            let expected_per_ct = parse_q("0.0027");
+            let replay_failures =
+                usize::from(maker_rate != &parse_q("0.03") || per_ct != expected_per_ct);
+            EvalSnapshot {
+                native_funding: None,
+                replay_failures,
+                replay_detail: format!("maker_rate={}", fmt_q(maker_rate)),
+                consumer_metric: format!("combo_maker_fee_at_10c={}", fmt_q(&per_ct)),
+            }
+        };
+        let base_cm = eval_pmus_combo_maker(&pmus_raw);
+        assert_eq!(base_cm.replay_failures, 0);
+        let m = mutate_term(&pmus_raw, "pmus.maker_fee_combo", |t| {
+            t["rule"]["rate"]["value"] = json!("0.05");
+        });
+        record_row(
+            "polymarket-us",
+            "pmus.maker_fee_combo",
+            "rate 0.03 -> 0.05",
+            &base_cm,
+            &eval_pmus_combo_maker(&m),
+            &eval_pmus_combo_maker(&pmus_raw),
+            true,
+            true,
+        );
+    }
+    {
         let m = mutate_term(&pmus_raw, "pmus.api_taker_rebate", |t| {
             t["rule"]["rate"] = json!("0.50");
         });
