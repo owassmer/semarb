@@ -233,6 +233,91 @@ fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
     });
 }
 
+/// Real PMUS book, schedule, and keeper cash. The fill/settlement coupling and
+/// clock are deliberately changed between controls, not observed executions.
+#[test]
+fn retained_pmus_release_values_joint_toxicity_and_rejects_censoring() {
+    use crate::economic::release::compile;
+    use crate::settlement::response::{Basket, Fill, Law, Leg, Path};
+    let (fold, input, domain) = recorded_market();
+    let native = input
+        .orders
+        .iter()
+        .find(|o| matches!(o.side, Side::Buy))
+        .unwrap();
+    let price = native.levels[1].price.clone();
+    let leg = Leg {
+        origin: native.origin.clone(),
+        listing: scoped_key(native.listing.id()),
+        side: Side::Buy,
+        limit: price.clone(),
+        quantity: Q::from_u64(2),
+        condition: "limit_gtc".into(),
+        book_seq: Some(native.provenance.cut),
+    };
+    let path = |settlement_row, fills| Path {
+        settlement_row,
+        fills,
+        elapsed_ns: 60_000_000_000,
+        released: true,
+        successor: "settled".into(),
+    };
+    let partial = || {
+        vec![vec![Fill {
+            quantity: Q::one(),
+            price: price.clone(),
+            elapsed_ns: 1_000_000,
+            role: view::TermRole::Taker,
+        }]]
+    };
+    let mut menu = vec![
+        Basket {
+            tag: "hold".into(),
+            legs: vec![],
+            outcomes: vec![path(0, vec![]), path(1, vec![])],
+        },
+        Basket {
+            tag: "two".into(),
+            legs: vec![leg],
+            outcomes: vec![
+                path(0, partial()),
+                path(0, vec![vec![]]),
+                path(1, partial()),
+                path(1, vec![vec![]]),
+            ],
+        },
+    ];
+    let half = number_q("1/2");
+    let law = |probs| Law {
+        id: [4; 32],
+        vertex: 0,
+        probabilities: vec![vec![half.clone(); 2], probs],
+    };
+    let gap = number_q("1/10000000");
+    let compare =
+        |menu: &[Basket], law: Law| compile(fold.view(), &input, &domain, menu, &[law], 4, &gap);
+    let independent = compare(&menu, law(vec![number_q("1/4"); 4])).expect("independent control");
+    assert!(independent.solution.lower.is_positive());
+    assert!(independent.solution.action_probability == [Q::zero(), Q::one()]);
+    let postings = &independent.policy.model.actions[1].outcomes[0].pool_paths[0].postings;
+    assert_eq!(postings.len(), 2);
+    assert!(
+        postings[0].posting.amount.neg().sub(&price).is_positive(),
+        "fee must survive lowering"
+    );
+    assert!(postings[1].posting.amount.is_zero());
+    let toxic = || law(vec![half.clone(), Q::zero(), Q::zero(), half.clone()]);
+    let selected = compare(&menu, toxic()).expect("same marginals; only losing trades fill");
+    assert!(selected.solution.action_probability == [Q::one(), Q::zero()]);
+    assert!(selected.solution.lower.is_zero() && selected.solution.upper.is_zero());
+    // A zero-mass path is still a physical path. No converting the horizon to release.
+    menu[1].outcomes[2].released = false;
+    assert!(compare(&menu, toxic()).is_err());
+    menu[1].outcomes[2].released = true;
+    menu[1].outcomes[2].fills[0][0].quantity = Q::from_u64(3);
+    assert!(compare(&menu, toxic()).is_err());
+}
+
 fn diagnostic_survivor(id: u8, probabilities: &[Q]) -> Survivor {
     Survivor {
         id: [id; 32],

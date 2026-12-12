@@ -1,0 +1,510 @@
+//! Conditional one-release valuation. A response law supplies a distribution of
+//! *ordered fills*, never a dollar return. Reconstruct each action on the private
+//! side of the information boundary; do not send balances or routes to the issuer.
+//! This forecast is not proof of keeper closure, intervention support or authority.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use exact::amount::{Rounding, ScalarExpr};
+use exact::certificate::{check_pool_funding, CertPoolBalance, CertPoolEntry};
+use exact::conservation::{
+    check_cash_path, claim_value, funded_binary_claim, remaining_commitment, Occurrence,
+    PostingTerm, TermPosting,
+};
+use exact::fees::{FeeSchedule, FillTerm};
+use exact::funding::{binary_order_debit, binary_unit_outlay, fill_debit, least_fills, OrderSpec};
+use exact::num::{PosMag, PosQ, Sign, Q};
+use exact::policy_certificate::{
+    InputScaling, PolicyAction, PolicyCoordinates, PolicyLaw, PolicyModel, PolicyOutcome,
+    PolicyPool, PolicyPoolPath, PolicyPosting, PolicyState,
+};
+use exact::schema::Side;
+use intake::forecast::NativeDomain;
+use proposer::growth::{solve_release, ReleaseSolution};
+use reading::corpus::Corpus;
+use serde_json::{json, Value};
+use view::{scoped_key, OrderFeeFoldSpec, ResolvedVenueTerms, View};
+
+use super::{
+    checked, compile_view, name, opt, policy_model_json, positions, qs, role_fees, DeclaredPolicy,
+    EconomicInput, NativePool,
+};
+use crate::settlement::response::{Basket, Fill, Law, Leg, Responses};
+
+/// Each action names a whole basket and each outcome a single release of
+/// segregated balances. No proceeds are reused between mutually exclusive paths.
+pub struct Valuation {
+    pub policy: DeclaredPolicy,
+    pub solution: ReleaseSolution,
+}
+
+impl Valuation {
+    pub fn receipt(&self) -> Value {
+        let s = &self.solution;
+        json!({"scope":"conditional gross-fee native cash through one forecast release; no wire authority or recurrent-rate assertion",
+            "model":policy_model_json(&self.policy),"lower_per_second":qs(&s.lower),"upper_per_second":qs(&s.upper),
+            "action_probability":s.action_probability.iter().map(qs).collect::<Vec<_>>(),
+            "upper_law_weights":s.upper_weights.iter().map(qs).collect::<Vec<_>>()})
+    }
+}
+
+/// Only an issued, authenticated assessment can enter this public constructor.
+/// A protocol with no response commitment cannot be retrofitted after the fact.
+pub fn value(
+    response: &Responses<'_>,
+    log_terms: u64,
+    gap_per_second: &Q,
+) -> Result<Valuation, String> {
+    let assessment = response.assessment();
+    let issue = assessment.issue();
+    let view = assessment.view();
+    let at = view.current_utc().ok_or("no issue clock")?;
+    let blobs = assessment.desk().blob_store();
+    let corpus = Corpus::from_view_with_loader(view, |id| blobs.get_verified(id))?;
+    let input = compile_view(view, &corpus, &at);
+    let mut result = compile(
+        view,
+        &input,
+        &issue.manifest.domain,
+        response.actions(),
+        response.laws(),
+        log_terms,
+        gap_per_second,
+    )?;
+    result.policy.evidence.push(json!({"tape":issue.tape,"issue":issue.seq,"cut":issue.manifest.cut,"manifest":issue.manifest_sha256,
+        "economic_source":crate::persistence::input_identity_digest(&input.identity)?}));
+    Ok(result)
+}
+
+fn ordinal(i: usize) -> Result<u64, String> {
+    u64::try_from(i).map_err(|_| "native policy index overflow".into())
+}
+
+fn multiple(q: &Q, grid: &PosQ) -> Result<(), String> {
+    opt(least_fills(q, grid), "response off native grid").map(|_| ())
+}
+
+/// The fee is an output of the shared, ordered fee fold; it is not supplied by
+/// the forecast. Neither round a whole order once nor apply a ticket per fill.
+fn fees(
+    terms: &ResolvedVenueTerms,
+    executions: &[Fill],
+    fills: &[FillTerm],
+) -> Result<Vec<Q>, String> {
+    let Some(first) = executions.first() else {
+        return Ok(Vec::new());
+    };
+    if executions.iter().all(|f| f.role == first.role) {
+        let mut charges = role_fees(terms, first.role, fills)?;
+        if charges.len() == 1 && fills.len() > 1 {
+            charges.resize(fills.len(), Q::zero());
+        }
+        if charges.len() != fills.len() {
+            return Err("fee fold did not cover execution path".into());
+        }
+        return Ok(charges);
+    }
+    // Splitting an accumulator by role would create two different rounding
+    // accounts. Only independently charged fills can be separated here.
+    if !matches!(terms.order_fold, OrderFeeFoldSpec::PerFill)
+        || matches!(terms.taker_fee, FeeSchedule::FlatTicket { .. })
+        || matches!(terms.maker_fee, Some(FeeSchedule::FlatTicket { .. }))
+    {
+        return Err("mixed roles need a common order-level fee fold".into());
+    }
+    executions
+        .iter()
+        .zip(fills)
+        .map(|(f, x)| {
+            let mut row = role_fees(terms, f.role, std::slice::from_ref(x))?;
+            row.pop().ok_or_else(|| "missing fill charge".to_owned())
+        })
+        .collect()
+}
+
+/// The evaluator verifies the signed application and path, including the
+/// rounding expression. All occurrences here are hypothetical, locally interned.
+fn posting(id: u64, inputs: Vec<Q>, expression: ScalarExpr<usize>, amount: Q) -> PolicyPosting {
+    PolicyPosting {
+        term_input_scaling: vec![InputScaling::Fixed; inputs.len()],
+        term: PostingTerm {
+            id,
+            input_count: inputs.len(),
+            expression,
+        },
+        occurrence: Occurrence { id, inputs },
+        posting: TermPosting {
+            occurrence_id: id,
+            term_id: id,
+            amount,
+        },
+    }
+}
+
+fn product() -> ScalarExpr<usize> {
+    ScalarExpr::Mul {
+        a: Box::new(ScalarExpr::Input { name: 0 }),
+        b: Box::new(ScalarExpr::Input { name: 1 }),
+    }
+}
+
+struct Binding<'a> {
+    pool: usize,
+    claim: usize,
+    leg: &'a Leg,
+    terms: &'a ResolvedVenueTerms,
+    cap: Q,
+}
+
+impl Binding<'_> {
+    fn append(
+        &self,
+        executions: &[Fill],
+        payout: &Q,
+        end: u64,
+        book: &mut CashBook,
+    ) -> Result<(), String> {
+        let mut remaining = self.leg.quantity.clone();
+        let mut at = 0;
+        let mut fills = Vec::new();
+        for execution in executions {
+            if execution.elapsed_ns < at
+                || execution.elapsed_ns > end
+                || !execution.quantity.is_positive()
+            {
+                return Err("unbound execution time or size".into());
+            }
+            at = execution.elapsed_ns;
+            multiple(&execution.quantity, &self.terms.least_fill)?;
+            remaining = checked(remaining_commitment(&remaining, &execution.quantity))?;
+            let outlay = opt(
+                binary_unit_outlay(self.leg.side, &execution.price, &self.terms.full_payout),
+                "execution outside native payout range",
+            )?;
+            let limit = opt(
+                binary_unit_outlay(self.leg.side, &self.leg.limit, &self.terms.full_payout),
+                "limit outside native payout range",
+            )?;
+            checked(remaining_commitment(&limit, &outlay))?;
+            fills.push(FillTerm {
+                qty: execution.quantity.clone(),
+                yes_price: execution.price.clone(),
+                outlay_price: outlay,
+            });
+        }
+        let charges = fees(self.terms, executions, &fills)?;
+        let mut reserve = self.cap.clone();
+        for ((fill, fee), execution) in fills.into_iter().zip(charges).zip(executions) {
+            let debit = fill_debit(
+                &fill.qty,
+                &fill.outlay_price,
+                &fee,
+                &self.terms.balance_grid,
+            );
+            reserve = checked(remaining_commitment(&reserve, &debit))?;
+            let expr = ScalarExpr::Neg {
+                a: Box::new(ScalarExpr::Round {
+                    mode: Rounding::Up,
+                    quantum: self.terms.balance_grid.clone(),
+                    a: Box::new(ScalarExpr::Add {
+                        a: Box::new(product()),
+                        b: Box::new(ScalarExpr::Input { name: 2 }),
+                    }),
+                }),
+            };
+            let item = posting(
+                book.id()?,
+                vec![fill.qty.clone(), fill.outlay_price, fee],
+                expr,
+                debit.neg(),
+            );
+            book.flows[self.pool].push((execution.elapsed_ns, false, item));
+            let claim = checked(funded_binary_claim(
+                self.leg.side,
+                &fill.qty,
+                &self.terms.full_payout,
+            ))?;
+            let unit = match self.leg.side {
+                Side::Buy => payout.clone(),
+                Side::Sell => checked(remaining_commitment(&self.terms.full_payout, payout))?,
+            };
+            book.credit(self.pool, end, fill.qty, unit, claim_value(&claim, payout))?;
+        }
+        Ok(())
+    }
+}
+
+struct CashBook {
+    next: u64,
+    flows: Vec<Vec<(u64, bool, PolicyPosting)>>,
+}
+impl CashBook {
+    fn id(&mut self) -> Result<u64, String> {
+        self.next = self.next.checked_add(1).ok_or("occurrence overflow")?;
+        Ok(self.next)
+    }
+    fn credit(&mut self, pool: usize, end: u64, qty: Q, unit: Q, value: Q) -> Result<(), String> {
+        let item = posting(self.id()?, vec![qty, unit], product(), value);
+        self.flows[pool].push((end, true, item));
+        Ok(())
+    }
+    fn release(
+        &mut self,
+        initial: &PolicyState,
+        floors: &[Q],
+        state_id: u64,
+    ) -> Result<(PolicyState, Vec<PolicyPoolPath>), String> {
+        let mut state = initial.clone();
+        state.information_class = state_id;
+        let mut paths = Vec::new();
+        for ((flow, pool), floor) in self.flows.iter_mut().zip(&mut state.pools).zip(floors) {
+            // At tied times an unposted credit cannot cover a debit.
+            flow.sort_by_key(|(elapsed, credit, _)| (*elapsed, *credit));
+            let postings: Vec<_> = flow.drain(..).map(|(_, _, p)| p).collect();
+            let amounts: Vec<_> = postings.iter().map(|p| p.posting.amount.clone()).collect();
+            let maintenance = vec![floor.clone(); amounts.len() + 1];
+            pool.opening_cash =
+                checked(check_cash_path(&pool.opening_cash, &amounts, &maintenance))?;
+            paths.push(PolicyPoolPath {
+                postings,
+                maintenance,
+            });
+        }
+        Ok((state, paths))
+    }
+}
+
+fn bind<'a>(
+    action: &'a Basket,
+    pools: &[&NativePool],
+    input: &'a EconomicInput,
+    claims: &BTreeMap<view::Key, usize>,
+) -> Result<Vec<Binding<'a>>, String> {
+    let mut result = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut debits = Vec::new();
+    for leg in &action.legs {
+        if !names.insert((&leg.origin, &leg.listing)) {
+            return Err("split or crossed response order".into());
+        }
+        let claim = *claims.get(&leg.listing).ok_or("leg outside forecast")?;
+        let choices: Vec<_> = input
+            .orders
+            .iter()
+            .filter(|o| {
+                o.origin == leg.origin
+                    && scoped_key(o.listing.id()) == leg.listing
+                    && o.side == leg.side
+            })
+            .collect();
+        let [order] = choices.as_slice() else {
+            return Err(
+                "response requires a unique native route and keeper allocation per leg".into(),
+            );
+        };
+        let pool = pools
+            .iter()
+            .position(|p| p.id == order.pool_id)
+            .ok_or("unknown action pool")?;
+        if leg.book_seq.is_some_and(|cut| cut != order.provenance.cut) || leg.condition.is_empty() {
+            return Err("response and execution book disagree".into());
+        }
+        let terms = &order.terms;
+        multiple(&leg.limit, &terms.price_tick)?;
+        let spec = OrderSpec {
+            side: leg.side,
+            quantity: leg.quantity.clone(),
+            limit: leg.limit.clone(),
+            least_fill: terms.least_fill.clone(),
+            price_tick: terms.price_tick.clone(),
+        };
+        let mut schedules = vec![terms.taker_fee.clone()];
+        if let Some(maker) = &terms.maker_fee {
+            schedules.push(maker.clone());
+        }
+        let cap = opt(
+            binary_order_debit(&spec, &terms.full_payout, &schedules, &terms.balance_grid),
+            "no native partition bound",
+        )?;
+        debits.push(CertPoolEntry {
+            pool_id: order.pool_id,
+            amount: cap.clone(),
+        });
+        result.push(Binding {
+            pool,
+            claim,
+            terms,
+            leg,
+            cap,
+        });
+    }
+    let balances: Vec<_> = pools
+        .iter()
+        .map(|p| CertPoolBalance {
+            pool_id: p.id,
+            cash: p.cash.clone(),
+            existing_encumbrance: p.encumbrance.clone(),
+        })
+        .collect();
+    checked(check_pool_funding(&balances, &debits, &[]))?;
+    Ok(result)
+}
+
+/// Native balances are not homothetic templates. This finite control values
+/// the actual opening cash denominator with existing held claims paid on each
+/// path (including hold). It never marks inventory at touch as spendable cash.
+pub(super) fn compile(
+    view: &View,
+    input: &EconomicInput,
+    domain: &NativeDomain,
+    actions: &[Basket],
+    laws: &[Law],
+    terms: u64,
+    gap: &Q,
+) -> Result<Valuation, String> {
+    let asset = &domain.factors.first().ok_or("empty release domain")?.asset;
+    if domain.factors.iter().any(|f| &f.asset != asset) {
+        return Err("joint release requires native conversion paths".into());
+    }
+    let pools: Vec<_> = input
+        .pools
+        .iter()
+        .filter(|p| &scoped_key(p.asset.id()) == asset)
+        .collect();
+    if pools.is_empty() || input.cut != view.cut_u64() || !input.reservation_coverage_complete {
+        return Err("missing same-cut native cash or reservation coverage".into());
+    }
+    let mut floors = Vec::new();
+    let mut opening = Vec::new();
+    for pool in &pools {
+        let free = checked(remaining_commitment(&pool.cash, &pool.encumbrance))?;
+        floors.push(checked(remaining_commitment(&pool.settlement_cash, &free))?);
+        opening.push(PolicyPool {
+            pool_id: pool.id,
+            unit_id: 1,
+            opening_cash: pool.settlement_cash.clone(),
+            numeraire_rate: Q::one(),
+        });
+    }
+    let mut states = vec![PolicyState {
+        information_class: 0,
+        pools: opening,
+    }];
+    let mut book = CashBook {
+        next: 0,
+        flows: vec![Vec::new(); pools.len()],
+    };
+    let claims: BTreeMap<_, _> = domain
+        .claims()
+        .enumerate()
+        .map(|(i, a)| (scoped_key(a.id()), i))
+        .collect();
+    let payouts = domain.payouts()?;
+    let mut held = Vec::new();
+    for holding in positions::compile(view) {
+        let unit = holding.asset.ok_or("unresolved holding denomination")?;
+        if &scoped_key(unit.id()) != asset {
+            continue;
+        }
+        let (claim, _) = holding.claim?;
+        if claim.quantity.is_zero() && claim.cash_entitlement.is_zero() {
+            continue;
+        }
+        let column = *claims
+            .get(&scoped_key(holding.listing.id()))
+            .ok_or("held claim outside joint response support")?;
+        let pool = pools
+            .iter()
+            .position(|p| p.origin == holding.origin && p.account == holding.account)
+            .ok_or("held claim without a pool")?;
+        held.push((column, pool, claim));
+    }
+    let mut rows = Vec::new();
+    let mut evidence = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
+        let bindings = bind(action, &pools, input, &claims)?;
+        let mut outcomes = Vec::new();
+        for path in &action.outcomes {
+            if !path.released || path.elapsed_ns == 0 {
+                return Err("censored release cannot supply a recovery clock".into());
+            }
+            let payout = payouts
+                .get(path.settlement_row)
+                .ok_or("unbound settlement row")?;
+            if path.fills.len() != bindings.len() {
+                return Err("missing execution coordinate".into());
+            }
+            for (leg, fills) in bindings.iter().zip(&path.fills) {
+                leg.append(fills, &payout[leg.claim], path.elapsed_ns, &mut book)?;
+            }
+            for (column, pool, claim) in &held {
+                let value = claim_value(claim, &payout[*column]);
+                if value.is_negative() {
+                    return Err("existing liability requires a maintenance path".into());
+                }
+                let expr = ScalarExpr::Add {
+                    a: Box::new(product()),
+                    b: Box::new(ScalarExpr::Input { name: 2 }),
+                };
+                let item = posting(
+                    book.id()?,
+                    vec![
+                        claim.quantity.clone(),
+                        payout[*column].clone(),
+                        claim.cash_entitlement.clone(),
+                    ],
+                    expr,
+                    value,
+                );
+                book.flows[*pool].push((path.elapsed_ns, true, item));
+            }
+            let next_state = states.len();
+            let (state, pool_paths) = book.release(&states[0], &floors, ordinal(next_state)?)?;
+            states.push(state);
+            let elapsed = Q::from_u64_ratio(
+                Sign::Pos,
+                path.elapsed_ns,
+                PosMag::from_u64(1_000_000_000).expect("ns per second"),
+            );
+            outcomes.push(PolicyOutcome {
+                next_state,
+                elapsed,
+                pool_paths,
+            });
+        }
+        rows.push(PolicyAction {
+            from_state: 0,
+            decision_id: ordinal(i)?,
+            outcomes,
+        });
+        evidence.push(json!({"tag":action.tag,"legs":bindings.iter().map(|b|json!({"pool":pools[b.pool].id,"claim":b.claim,"cap":qs(&b.cap),"condition":b.leg.condition,"book_cut":b.leg.book_seq,"terms":b.terms.term_ids_used})).collect::<Vec<_>>(),
+            "outcomes":action.outcomes.iter().map(|p|json!({"row":p.settlement_row,"successor":p.successor,"release_ns":p.elapsed_ns})).collect::<Vec<_>>() }));
+    }
+    evidence.push(json!({"native_asset":name(pools[0].asset.id()),"cash_pools":pools.iter().map(|p|p.id).collect::<Vec<_>>(),"outside_native_scope":input.pools.len()-pools.len(),"laws":laws.iter().map(|l|json!([l.id,l.vertex])).collect::<Vec<_>>() }));
+    let kernels = laws
+        .iter()
+        .enumerate()
+        .map(|(i, law)| {
+            Ok(PolicyLaw {
+                law_id: ordinal(i)?,
+                probabilities: law.probabilities.clone(),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let model = PolicyModel {
+        coordinates: PolicyCoordinates::NativeBalances,
+        states,
+        actions: rows,
+        laws: kernels,
+    };
+    let solution = solve_release(&model, terms, gap).map_err(|e| e.to_string())?;
+    let policy = DeclaredPolicy {
+        model,
+        evidence,
+        maximum_gap: gap.clone(),
+        log_terms: terms,
+        action_ids: actions.iter().map(|a| a.tag.clone()).collect(),
+        initial_state: 0,
+    };
+    Ok(Valuation { policy, solution })
+}

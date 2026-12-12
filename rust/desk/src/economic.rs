@@ -41,6 +41,8 @@ use view::{scoped_key, Listing, OrderFeeFoldSpec, ResolvedVenueTerms, View};
 mod identity;
 #[path = "economic_positions.rs"]
 mod positions;
+#[path = "economic_release.rs"]
+pub mod release;
 #[path = "economic_reserve.rs"]
 pub mod reserve;
 #[path = "economic_shadow.rs"]
@@ -1739,7 +1741,30 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
 /// Apply the published order fee fold to a native execution sequence. Empirical
 /// accumulation metadata remains available for diagnostics; it does not rewrite that law.
 fn evaluate_order_fees(terms: &ResolvedVenueTerms, fills: &[FillTerm]) -> Result<Vec<Q>, String> {
-    let fees = if matches!(terms.taker_fee, FeeSchedule::Zero) {
+    role_fees(terms, view::TermRole::Taker, fills)
+}
+
+fn role_fees(
+    terms: &ResolvedVenueTerms,
+    role: view::TermRole,
+    fills: &[FillTerm],
+) -> Result<Vec<Q>, String> {
+    let (schedule, rate, trade_rounding) = match role {
+        view::TermRole::Taker => (
+            &terms.taker_fee,
+            Some(&terms.taker_rate),
+            &terms.taker_trade_rounding,
+        ),
+        view::TermRole::Maker => (
+            terms
+                .maker_fee
+                .as_ref()
+                .ok_or("missing maker fee schedule")?,
+            terms.maker_rate.as_ref(),
+            &terms.maker_trade_rounding,
+        ),
+    };
+    let fees = if matches!(schedule, FeeSchedule::Zero) {
         vec![Q::zero(); fills.len()]
     } else {
         match &terms.order_fold {
@@ -1749,7 +1774,7 @@ fn evaluate_order_fees(terms: &ResolvedVenueTerms, fills: &[FillTerm]) -> Result
                 empirical_buy_per_price_level: _,
             } => opt(
                 eval_cumulative_cap_order_fees(
-                    &terms.taker_rate,
+                    rate.ok_or("missing cumulative fee rate")?,
                     *rounding,
                     quantum,
                     false,
@@ -1759,13 +1784,12 @@ fn evaluate_order_fees(terms: &ResolvedVenueTerms, fills: &[FillTerm]) -> Result
                 "source order fee fold failed",
             )?,
             OrderFeeFoldSpec::FeeAccumulator => {
-                let (rounding, quantum) = terms
-                    .taker_trade_rounding
+                let (rounding, quantum) = trade_rounding
                     .as_ref()
                     .ok_or("trade rounding source missing")?;
                 opt(
                     eval_accumulator_order_fees(
-                        &terms.taker_rate,
+                        rate.ok_or("missing accumulator fee rate")?,
                         *rounding,
                         quantum,
                         &terms.balance_grid,
@@ -1776,19 +1800,14 @@ fn evaluate_order_fees(terms: &ResolvedVenueTerms, fills: &[FillTerm]) -> Result
                 )?
             }
             OrderFeeFoldSpec::PerFill => {
-                if let FeeSchedule::FlatTicket { fee } = &terms.taker_fee {
+                if let FeeSchedule::FlatTicket { fee } = schedule {
                     vec![fee.clone()]
                 } else {
                     fills
                         .iter()
                         .map(|f| {
                             opt(
-                                fill_fee(
-                                    &terms.taker_fee,
-                                    &f.qty,
-                                    &f.yes_price,
-                                    &terms.full_payout,
-                                ),
+                                fill_fee(schedule, &f.qty, &f.yes_price, &terms.full_payout),
                                 "source fill fee failed",
                             )
                         })
