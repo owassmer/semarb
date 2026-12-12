@@ -1316,6 +1316,15 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             .expect("corrupt market tail");
     }
 
+    // Snapshot the Run 1 live pinned book before Run 2's `Record::Began` retires pre-restart sockets.
+    let pinned_ag =
+        exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXBTC-PINNED"));
+    let live_book_run1 = live_fold
+        .view()
+        .book("kalshi", &pinned_ag)
+        .expect("live View must hold pinned rolling L2 book during Run 1")
+        .clone();
+
     // === RUN 2: Recover from torn tails, restart cleanly, append post-restart records ===
     {
         let expected_next = Seq(u64::try_from(live_envelopes.len()).expect("len"));
@@ -1340,6 +1349,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         .expect("load venue terms");
     let mut local_reader = TapeReader::open(&dir).expect("open local reader");
     let mut saw_pinned_at_exact_seq = false;
+    let mut replay_book_run1: Option<view::Book> = None;
     let mut local_count = 0usize;
     while let Some(env) = local_reader.read_next().expect("local read") {
         if env.seq == pinned_book_seq {
@@ -1352,6 +1362,9 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             env.seq.0,
             out.decode_error
         );
+        if env.seq == pinned_book_seq {
+            replay_book_run1 = local_fold.view().book("kalshi", &pinned_ag).cloned();
+        }
         local_count += 1;
     }
     assert!(
@@ -1423,18 +1436,23 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         !rv.payout_fixes().is_empty(),
         "mixed-channel Kalshi ws/v2 determination must survive rolling pruning"
     );
-    let pinned_ag =
-        exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXBTC-PINNED"));
-    let live_book = lv
-        .book("kalshi", &pinned_ag)
-        .expect("live View must hold pinned rolling L2 book");
-    let replay_book = rv
-        .book("kalshi", &pinned_ag)
-        .expect("pinned rolling L2 book must remain present in replayed View after seg_0 pruning");
-    assert_eq!(live_book.cut, pinned_book_seq.0);
-    assert_eq!(replay_book.cut, pinned_book_seq.0);
-    assert_eq!(live_book.bids.len(), replay_book.bids.len());
-    assert_eq!(live_book.asks.len(), replay_book.asks.len());
+    // Pinned rolling L2 book from Run 1 MUST replay identically at its exact Run 1 cut (even after
+    // seg_0 pruning), AND MUST be retired once Run 2 emits `Record::Began` so abandoned pre-restart
+    // socket depth never masquerades as live executable liquidity across a restart!
+    let replay_book_run1 = replay_book_run1
+        .expect("pinned rolling L2 book must replay identically at its Run 1 cut after seg_0 pruning");
+    assert_eq!(live_book_run1.cut, pinned_book_seq.0);
+    assert_eq!(replay_book_run1.cut, pinned_book_seq.0);
+    assert_eq!(live_book_run1.bids.len(), replay_book_run1.bids.len());
+    assert_eq!(live_book_run1.asks.len(), replay_book_run1.asks.len());
+    assert!(
+        lv.book("kalshi", &pinned_ag).is_none(),
+        "live View must retire abandoned Run 1 socket book upon Run 2 Record::Began"
+    );
+    assert!(
+        rv.book("kalshi", &pinned_ag).is_none(),
+        "replayed View must retire abandoned Run 1 socket book upon Run 2 Record::Began"
+    );
 
     // === SHA-256 archival replay rehydrates 100% of pruned rolling records byte-identically ===
     let mut arch_reader = TapeReader::open_with_archive(&dir, &arch).expect("open archive reader");

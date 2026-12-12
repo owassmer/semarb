@@ -4720,6 +4720,20 @@ impl View {
         removed
     }
 
+    /// Retire all ephemeral session-scoped market state (full L2 socket books, top-of-book quotes,
+    /// and open RFQs) when a new capture process begins (`Record::Began`), because every transport
+    /// socket from the prior process is dead until fresh post-restart snapshots arrive. Permanent
+    /// world and account state (listings, governing documents, venue terms, accounts, postings,
+    /// positions, reserves, determinations, and settlements) is strictly preserved.
+    pub fn retire_all_session_books(&mut self) -> usize {
+        let removed = self.full_books.len();
+        self.socket_books.clear();
+        self.full_books.clear();
+        self.top_quotes.clear();
+        self.open_rfqs.clear();
+        removed
+    }
+
     /// Return the active declarative [`CapitalEnvironmentSpec`] published for `origin` at `at`
     /// along with its governing [`VenueTermRecord`].
     pub fn capital_environment_term(

@@ -369,6 +369,10 @@ impl Fold {
         match &env.record {
             Record::Began { .. } => {
                 self.count.began += 1;
+                if self.count.began > 1 {
+                    let _ = self.view.retire_all_session_books();
+                    self.decoder = SessionDecoder::new();
+                }
                 self.view.advance(cut, stamp);
             }
             Record::Stopped { .. } => {
