@@ -393,7 +393,11 @@ impl Desk {
                     direction: Direction::In,
                     payload,
                     ..
-                } => is_skippable_public_catalog_frame(origin, channel, payload),
+                } => {
+                    (origin == "issuer" && channel == "http/governing")
+                        || origin == "governing-document"
+                        || is_skippable_public_catalog_frame(origin, channel, payload)
+                }
                 Record::Frame { .. }
                 | Record::Began { .. }
                 | Record::Stopped { .. }
@@ -419,15 +423,12 @@ impl Desk {
                     view::Event::BalanceAttested { .. }
                         | view::Event::PositionAttested { .. }
                         | view::Event::CashPosting { .. }
-                        | view::Event::AccountEvidence { .. }
-                        | view::Event::PositionEvidence { .. }
                         | view::Event::HistoryWindow { .. }
                         | view::Event::Fill { .. }
                         | view::Event::OrderState { .. }
                         | view::Event::AccountTerms { .. }
                         | view::Event::AccountLifecycle { .. }
                         | view::Event::VenueTermDeclared(_)
-                        | view::Event::SourceServed { .. }
                         | view::Event::WordStated { .. }
                         | view::Event::OrderSubmitted { .. }
                         | view::Event::OrderDispatched { .. }
@@ -1154,6 +1155,19 @@ mod keeper_projection_tests {
                 payload: br#"{"deposits":[{"id":"dep-1","amount":1234,"status":"completed","created_time":"2026-12-10T00:00:00Z"}]}"#.to_vec(),
             })
             .expect("deposit");
+        // Governing PDF/HTML archive frame (`issuer:http/governing`): MUST be skipped before blob
+        // hydration in `--keeper-only` so 24k+ rulebook PDFs never accumulate in RAM!
+        writer
+            .append(Record::Frame {
+                stream_id: 4,
+                origin: "issuer".to_owned(),
+                channel: "http/governing".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: br#"{"schema":1,"url":"https://example.com/rule.pdf","sha256":"0000000000000000000000000000000000000000000000000000000000000000","body_len":1024}"#.to_vec(),
+            })
+            .expect("issuer governing");
         writer.flush().expect("flush");
         drop(writer);
 
@@ -1162,13 +1176,20 @@ mod keeper_projection_tests {
 
         let mut keeper = Desk::open_view_only_with_rolling_limit(&dir, 0).expect("open keeper");
         let (total_recs, skipped_pub) = keeper.catch_up_keeper_only().expect("keeper catch_up");
-        assert_eq!(total_recs, 3);
+        assert_eq!(total_recs, 4);
         assert_eq!(total_recs, full.counts().records);
-        assert_eq!(skipped_pub, 1, "must skip public multivariate_market_lifecycle");
+        assert_eq!(
+            skipped_pub, 2,
+            "must skip public multivariate_market_lifecycle AND issuer:http/governing"
+        );
         assert_eq!(keeper.counts().decode_errors, 0);
         assert!(
             keeper.view().listings().is_empty(),
             "keeper-only projection must NOT retain public MVE listings in RAM"
+        );
+        assert!(
+            keeper.view().source_lineages().is_empty(),
+            "keeper-only projection must NOT retain hydrated governing PDFs in RAM"
         );
         assert_eq!(full.view().listings().len(), 1);
         assert_eq!(
