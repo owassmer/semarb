@@ -18,6 +18,9 @@ import SemArb.World.PiecewisePayoff
 import SemArb.World.NumeraireBounds
 import SemArb.World.PortfolioCertificateControl
 import SemArb.World.LiquidityRepresentation
+import SemArb.World.BarrierEnvelope
+import SemArb.World.ContinuingPolicyDual
+import SemArb.World.MixedRankProduct
 import SemArb.Realization.Desk
 import SemArb.Realization.Latent
 import SemArb.Realization.Numbers

@@ -8,6 +8,9 @@ import SemArb.World.GrowthCertificate
 import SemArb.World.PolicyCertificate
 import SemArb.World.PolicyFinite
 import SemArb.World.LiquidityRepresentation
+import SemArb.World.BarrierEnvelope
+import SemArb.World.ContinuingPolicyDual
+import SemArb.World.MixedRankProduct
 import SemArb.CapacityComboVoI
 import SemArb.CombinatorialDealership
 import S1.CorpusClosure
@@ -37,7 +40,8 @@ open Lean in
     "SemArb.World.RealGrowthCertificates", "SemArb.World.PortfolioCertificateControl",
     "SemArb.World.Conservation", "SemArb.World.GrowthCertificate",
     "SemArb.World.PolicyCertificate", "SemArb.World.PolicyFinite",
-    "SemArb.World.LiquidityRepresentation"]
+    "SemArb.World.LiquidityRepresentation", "SemArb.World.BarrierEnvelope",
+    "SemArb.World.ContinuingPolicyDual", "SemArb.World.MixedRankProduct"]
   let mut audited : List String := []
   let mut theorems := 0
   let mut definitions := 0
