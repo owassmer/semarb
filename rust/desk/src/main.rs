@@ -10,7 +10,8 @@
 //! desk streams TAPE
 //! desk decide TAPE [--economic-output PATH] [--persist-economic]
 //! desk decide TAPE --shadow-issue SEQ [--shadow-output PATH]
-//! desk shadow TAPE --persist-economic
+//! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
+//! desk verify-shadow TAPE --shadow-output DIRECTORY
 //! desk verify-economic TAPE [--archive PATH]
 //! ```
 
@@ -32,7 +33,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--max-scopes N] [--max-records N] [--max-rolling N] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--max-scopes N] [--max-records N] [--max-rolling N] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -62,20 +63,11 @@ fn read_shadow_assessment(
             .step()?
             .ok_or_else(|| format!("evidence ends before issue {issue_seq}"))?;
     }
-    let issue = &journal
+    let index = journal
         .entries()
-        .iter()
-        .find(|entry| entry.issue.seq == issue_seq)
-        .ok_or_else(|| format!("record {issue_seq} is not a distinct issued law"))?
-        .issue;
-    ShadowAssessment::from_journal(
-        &journal,
-        journal.tape_identity(),
-        issue.manifest.cut,
-        issue_seq,
-        &issue.manifest.domain,
-        issue.manifest.reading.as_ref(),
-    )
+        .binary_search_by_key(&issue_seq, |entry| entry.issue.seq)
+        .map_err(|_| format!("record {issue_seq} is not a distinct issued law"))?;
+    desk::shadow::assessment_at(&journal, index)
 }
 
 fn format_mag(m: &Mag) -> String {
@@ -305,7 +297,10 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    if (cmd == "decide" || cmd == "shadow") && (max_rolling.is_some() || max_records.is_some()) {
+    let verify_shadow = cmd == "verify-shadow";
+    if (cmd == "decide" || cmd == "shadow" || verify_shadow)
+        && (max_rolling.is_some() || max_records.is_some())
+    {
         return Err("economic decisions require the complete available tape prefix; record limits apply only to inspection".to_owned());
     }
     if keeper_only && cmd != "reconcile" {
@@ -317,14 +312,18 @@ fn run() -> Result<(), String> {
     if shadow_issue.is_some() && cmd != "decide" {
         return Err("--shadow-issue requires the decide command".into());
     }
-    if shadow_output.is_some() && shadow_issue.is_none() {
-        return Err("--shadow-output requires --shadow-issue".into());
+    if shadow_output.is_some() && shadow_issue.is_none() && cmd != "shadow" && !verify_shadow {
+        return Err("--shadow-output requires --shadow-issue or a shadow replay command".into());
+    }
+    if verify_shadow && (shadow_output.is_none() || persist_economic || economic_output.is_some()) {
+        return Err("verify-shadow requires --shadow-output DIRECTORY and is read-only".into());
     }
     if archive.is_some() && max_rolling.is_some() {
         return Err("verified archive replay uses the complete exact view".to_owned());
     }
 
-    if cmd == "shadow" {
+    if cmd == "shadow" || verify_shadow {
+        let mut comparisons = desk::shadow::IssuedComparisons::default();
         let mut replay = desk::shadow::ShadowReplay::open(
             tape_dir,
             archive.as_deref().map(Path::new),
@@ -332,6 +331,20 @@ fn run() -> Result<(), String> {
         )?;
         loop {
             if let Some(cut) = replay.poll()? {
+                if verify_shadow {
+                    let dir = shadow_output
+                        .as_deref()
+                        .ok_or("missing comparison directory")?;
+                    let report = comparisons.through(&cut, Path::new(dir), true)?;
+                    println!(
+                        "paired={} refused={} duplicates={}",
+                        report.paired, report.refused, report.duplicates
+                    );
+                    if report.paired == 0 {
+                        return Err("no successfully paired shadow decisions".into());
+                    }
+                    return Ok(());
+                }
                 let decision = cut.decision();
                 if let Some(path) = &economic_output {
                     let file = std::fs::File::create(path)
@@ -351,6 +364,15 @@ fn run() -> Result<(), String> {
                     )?;
                     println!("economic_record_seq={}", seq.0);
                 }
+                if let Some(dir) = &shadow_output {
+                    let report = comparisons.through(&cut, Path::new(dir), false)?;
+                    println!(
+                        "paired={} refused={} duplicates={}",
+                        report.paired, report.refused, report.duplicates
+                    );
+                }
+            } else if verify_shadow {
+                return Err("no evidence to verify".into());
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -458,9 +480,8 @@ fn run() -> Result<(), String> {
         }
         "reconcile" => {
             if keeper_only {
-                let (records, skipped_public) = desk
-                    .catch_up_keeper_only()
-                    .map_err(|err| err.to_string())?;
+                let (records, skipped_public) =
+                    desk.catch_up_keeper_only().map_err(|err| err.to_string())?;
                 println!(
                     "MODE=keeper-only (bounded-RAM keeper-history projection; omits displayed books & unowned public listings; NOT a full-market decision) cut={} records={} skipped_public={} decode_errors={} max_rolling={}",
                     desk.view().cut_u64(),

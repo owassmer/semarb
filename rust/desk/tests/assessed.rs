@@ -136,10 +136,12 @@ fn recorded_issues() -> RecordedIssues {
             let bytes = serde_json::to_vec(&manifest).unwrap();
             let digest = writer.blob_store().put(&bytes).unwrap();
             family.previous = Some(digest);
-            append(
-                wall + offset,
-                manifest.record((digest, u64::try_from(bytes.len()).unwrap())),
-            );
+            let reference = (digest, u64::try_from(bytes.len()).unwrap());
+            append(wall + offset, manifest.record(reference));
+            if offset == 2 {
+                // A retransmission is a receipt, not another independent calibration stake.
+                append(wall + offset + 1, manifest.record(reference));
+            }
         }
         previous = family.previous;
         let (settled_at, determination) = raw(index + 1);
@@ -279,6 +281,87 @@ fn paired_receipt_keeps_pending_evidence_out_of_available_wealth() {
         paired["exact"],
         desk::persistence::canonical_payload(baseline.economic.as_ref().unwrap()).unwrap()
     );
+}
+
+#[test]
+fn shadow_reconstructs_each_physical_issue_before_its_grade_and_detects_tampering() {
+    use desk::shadow::{IssuedComparisons, ShadowReplay};
+    use std::fs;
+    let fixture = recorded_issues();
+    let dir = fixture.dir.join("comparisons");
+    let file = |seq: u64| {
+        dir.join(format!(
+            "{}-{seq}.json",
+            digest_hex(&fixture.journal.tape_identity())
+        ))
+    };
+    let mut history = ShadowReplay::open(&fixture.dir, None, None).unwrap();
+    let mut writer = IssuedComparisons::default();
+    history.advance_to(5).unwrap();
+    let first = history.evaluate().unwrap();
+    let missing = IssuedComparisons::default().through(&first, &dir, true);
+    assert!(missing.is_err() && !dir.exists());
+    let count = writer.through(&first, &dir, false).unwrap();
+    assert_eq!((count.paired, count.refused, count.duplicates), (1, 1, 0));
+    let refused: serde_json::Value = serde_json::from_slice(&fs::read(file(1)).unwrap()).unwrap();
+    assert_eq!(refused["kind"], "assessment_refused");
+    assert_eq!(refused["reason"], "no prior resolved calibration evidence");
+    assert!(!file(5).exists());
+    let tail = history.poll().unwrap().unwrap();
+    let exact = desk::persistence::canonical_payload(tail.decision()).unwrap();
+    let count = writer.through(&tail, &dir, false).unwrap();
+    assert_eq!((count.paired, count.refused, count.duplicates), (1, 0, 1));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    let verified = std::process::Command::new(env!("CARGO_BIN_EXE_desk"))
+        .arg("verify-shadow")
+        .arg(&fixture.dir)
+        .arg("--shadow-output")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(verified.stdout).unwrap().trim(),
+        "paired=2 refused=1 duplicates=1"
+    );
+    let original = fs::read(file(5)).unwrap();
+    let pair: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(pair["assessment"]["evidence_cut"], 5);
+    assert_eq!(pair["assessment"]["survivors"][0]["pending_stake"], "3/2");
+    assert_eq!(pair["exact"]["cut"], 5);
+    assert_eq!(pair["shadow"]["decision"]["cut"], 5);
+    assert_ne!(exact["cut"], pair["exact"]["cut"]);
+    assert_eq!(
+        exact,
+        desk::persistence::canonical_payload(tail.decision()).unwrap()
+    );
+    let mut cold = ShadowReplay::open(&fixture.dir, None, None).unwrap();
+    let cold_cut = cold.poll().unwrap().unwrap();
+    let report = IssuedComparisons::default()
+        .through(&cold_cut, &dir, true)
+        .unwrap();
+    assert_eq!(
+        (report.paired, report.refused, report.duplicates),
+        (2, 1, 1)
+    );
+    assert!(history.poll().unwrap().is_none());
+    let mut corrupted = original.clone();
+    corrupted.push(b' ');
+    fs::write(file(5), &corrupted).unwrap();
+    for verify in [false, true] {
+        let mut cursor = IssuedComparisons::default();
+        assert!(cursor.through(&cold_cut, &dir, verify).is_err());
+        assert!(cursor.through(&cold_cut, &dir, verify).is_err());
+        assert_eq!(fs::read(file(5)).unwrap(), corrupted);
+    }
+    fs::write(file(5), original).unwrap();
+    assert!(IssuedComparisons::default()
+        .through(&cold_cut, &dir, false)
+        .is_ok());
 }
 
 #[test]
