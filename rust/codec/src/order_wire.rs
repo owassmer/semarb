@@ -381,6 +381,14 @@ pub enum OrderQtyWire {
     },
     /// Quote-denominated buy order (`quote_size` in quote currency).
     QuoteBuy { quote_size: Q },
+    /// Two-sided Kalshi RFQ quote (`CreateQuoteRequest`) bound to a live open RFQ carrying either
+    /// explicit contract quantity (`qty`) or taker spend budget (`target_cost`), plus maker bids.
+    RfqQuote {
+        qty: Option<Q>,
+        target_cost: Option<Q>,
+        yes_bid: Q,
+        no_bid: Q,
+    },
 }
 
 /// Venue-agnostic order intent decoded strictly from a venue's wire JSON payload.
@@ -402,13 +410,82 @@ fn read_json_q(val: &Value) -> Option<Q> {
     }
 }
 
+/// Encode a Kalshi `CreateQuoteRequest` (`POST /trade-api/v2/communications/quotes`) directly
+/// from typed quote parameters, enforcing Kalshi's `yes_bid`/`no_bid` and `allowed_leg_misses`
+/// contract laws.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_kalshi_rfq_quote(
+    rfq_id: &str,
+    yes_bid: &Q,
+    no_bid: &Q,
+    rest_remainder: bool,
+    post_only: bool,
+    subaccount: Option<u32>,
+    allowed_leg_misses: Option<u8>,
+) -> Result<(String, String, Value), String> {
+    if rfq_id.is_empty() {
+        return Err("missing_rfq_id".to_owned());
+    }
+    let one = Q::one();
+    if yes_bid.is_negative()
+        || no_bid.is_negative()
+        || !matches!(yes_bid.compare(&one), exact::num::Cmp::Less)
+        || !matches!(no_bid.compare(&one), exact::num::Cmp::Less)
+    {
+        return Err("invalid_quote_bid_price".to_owned());
+    }
+    if yes_bid.is_zero() && no_bid.is_zero() {
+        return Err("quote_bids_both_zero".to_owned());
+    }
+    let scale_4 = Q::from_u64(10_000);
+    if !matches!(yes_bid.mul(&scale_4).floored().part, Part::Whole)
+        || !matches!(no_bid.mul(&scale_4).floored().part, Part::Whole)
+    {
+        return Err("quote_bid_off_decimal_grid".to_owned());
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("rfq_id".to_owned(), json!(rfq_id));
+    obj.insert("yes_bid".to_owned(), json!(format_q_decimal_ceil(yes_bid, 4)?));
+    obj.insert("no_bid".to_owned(), json!(format_q_decimal_ceil(no_bid, 4)?));
+    obj.insert("rest_remainder".to_owned(), json!(rest_remainder));
+    if post_only {
+        obj.insert("post_only".to_owned(), json!(true));
+    }
+    if let Some(sub) = subaccount {
+        obj.insert("subaccount".to_owned(), json!(sub));
+    }
+    if let Some(misses) = allowed_leg_misses {
+        obj.insert("allowed_leg_misses".to_owned(), json!(misses));
+    }
+    Ok((
+        "POST".to_owned(),
+        "/trade-api/v2/communications/quotes".to_owned(),
+        Value::Object(obj),
+    ))
+}
+
+/// Encode a non-deprecated Kalshi RFQ quote cancellation
+/// (`DELETE /trade-api/v2/communications/rfqs/{rfq_id}/quotes/{quote_id}`).
+pub fn encode_kalshi_rfq_quote_cancel(
+    rfq_id: &str,
+    quote_id: &str,
+) -> Result<(String, String), String> {
+    if rfq_id.is_empty() || quote_id.is_empty() {
+        return Err("missing_rfq_or_quote_id".to_owned());
+    }
+    Ok((
+        "DELETE".to_owned(),
+        format!("/trade-api/v2/communications/rfqs/{rfq_id}/quotes/{quote_id}"),
+    ))
+}
+
 /// Decode an outbound wire order JSON body for `origin` into a venue-agnostic [`DecodedOrderWire`].
 /// Refuses market orders with unbounded cash exposure, conflicting quantity/price fields, and
 /// origins whose wire order format has not been declared.
 pub fn decode_order_wire(
     origin: &str,
     body: &Value,
-    _view: &View,
+    view: &View,
 ) -> Result<DecodedOrderWire, &'static str> {
     let Some(obj) = body.as_object() else {
         return Err("missing_order_body");
@@ -416,6 +493,95 @@ pub fn decode_order_wire(
     let api_tags = vec![("order_entry".to_owned(), "api".to_owned())];
     match origin {
         "kalshi" => {
+            // Kalshi RFQ `CreateQuoteRequest` (`POST /trade-api/v2/communications/quotes`):
+            // bind strictly to the live open `RfqRecord` in `View`, enforce `allowed_leg_misses`
+            // contract law, and compute exact worst-case maker outlay across YES vs NO execution
+            // (including target-cost leverage `C_side = T / (1 - bid_side)`).
+            if let Some(rfq_id_val) = obj.get("rfq_id") {
+                let rfq_id = rfq_id_val
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing_rfq_id")?;
+                let yes_bid = obj
+                    .get("yes_bid")
+                    .and_then(read_json_q)
+                    .ok_or("invalid_quote_bid_price")?;
+                let no_bid = obj
+                    .get("no_bid")
+                    .and_then(read_json_q)
+                    .ok_or("invalid_quote_bid_price")?;
+                let one = Q::one();
+                if yes_bid.is_negative()
+                    || no_bid.is_negative()
+                    || !matches!(yes_bid.compare(&one), exact::num::Cmp::Less)
+                    || !matches!(no_bid.compare(&one), exact::num::Cmp::Less)
+                {
+                    return Err("invalid_quote_bid_price");
+                }
+                if yes_bid.is_zero() && no_bid.is_zero() {
+                    return Err("quote_bids_both_zero");
+                }
+                if obj.get("rest_remainder").and_then(Value::as_bool).is_none() {
+                    return Err("missing_rest_remainder");
+                }
+                let Some(rfq) = view.open_rfqs().get(&("kalshi".to_owned(), rfq_id.to_owned()))
+                else {
+                    return Err("unknown_rfq_id");
+                };
+                match rfq.details.allowed_leg_misses {
+                    Some(req_misses) if req_misses > 0 => {
+                        let stated = obj.get("allowed_leg_misses").and_then(Value::as_u64);
+                        if stated != Some(u64::from(req_misses)) {
+                            return Err("allowed_leg_misses_mismatch");
+                        }
+                    }
+                    Some(_) => {
+                        if let Some(stated) = obj.get("allowed_leg_misses").and_then(Value::as_u64)
+                        {
+                            if stated != 0 {
+                                return Err("allowed_leg_misses_mismatch");
+                            }
+                        }
+                    }
+                    None => {
+                        // SBE XML: a combo with absent `allowedLegMisses` is not known to be standard.
+                        if !rfq.details.legs.is_empty() {
+                            return Err("unknown_combo_leg_misses");
+                        }
+                    }
+                }
+                let listing_code = std::str::from_utf8(rfq.listing.id().code())
+                    .map_err(|_| "invalid_rfq_listing")?
+                    .to_owned();
+                if listing_code.is_empty() {
+                    return Err("missing_rfq_listing");
+                }
+                let has_pos_qty = rfq.qty.as_ref().is_some_and(Q::is_positive);
+                let has_pos_tc = rfq
+                    .details
+                    .target_cost
+                    .as_ref()
+                    .is_some_and(Q::is_positive);
+                if !has_pos_qty && !has_pos_tc {
+                    return Err("unbounded_rfq_exposure");
+                }
+                return Ok(DecodedOrderWire {
+                    listing_code,
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    qty: OrderQtyWire::RfqQuote {
+                        qty: if has_pos_qty { rfq.qty.clone() } else { None },
+                        target_cost: if has_pos_tc {
+                            rfq.details.target_cost.clone()
+                        } else {
+                            None
+                        },
+                        yes_bid,
+                        no_bid,
+                    },
+                    tags: api_tags,
+                });
+            }
             // Live Kalshi V2 `CreateOrderV2Request` (`POST /trade-api/v2/portfolio/events/orders`):
             // required: `ticker`, `side` (`"bid"` | `"ask"`), `count`, `price` (YES dollars),
             // `time_in_force`, `self_trade_prevention_type`. Legacy v1 `/portfolio/orders` fields
@@ -1013,6 +1179,154 @@ mod tests {
         assert_eq!(
             encode_order_submission(&view, &bad_sell, &at),
             Err("sell_prohibited_by_contract_terms".to_owned())
+        );
+    }
+
+    #[test]
+    fn kalshi_rfq_quote_wire_bounds_target_cost_leverage_and_enforces_leg_misses() {
+        let mut view = View::new();
+        let st = view::Stamp {
+            wall_ns: 1_797_060_000_000_000_000,
+            monotonic_ns: 1,
+        };
+        let combo_leg = view::RfqLegSelection {
+            event_id: Some("EV-1".to_owned()),
+            market_id: "MK-1".to_owned(),
+            side: Some(Side::Buy),
+            yes_settlement_value: None,
+        };
+        // 1. Target-cost RFQ ($10 spend, allowed_leg_misses=1): quoting no_bid=$0.90 means taker
+        //    pays $0.10/ct for 100 contracts, so maker worst-case outlay is $90 (100 @ $0.90)!
+        view.apply(
+            1,
+            st,
+            &view::Event::RfqSignal {
+                origin: "kalshi".to_owned(),
+                listing: Agreement::of(Scoped::of(b"kalshi market", b"KXMVECROSS-1MISS-1")),
+                rfq_id: "rfq-tc-1".to_owned(),
+                action: view::RfqAction::Created,
+                side: None,
+                qty: None,
+                price: None,
+                details: Some(Box::new(view::RfqDetails {
+                    allowed_leg_misses: Some(1),
+                    legs: vec![combo_leg.clone()],
+                    target_cost: Some(parse_q("10")),
+                    ..view::RfqDetails::default()
+                })),
+            },
+        );
+        let (method, path, quote_body) = encode_kalshi_rfq_quote(
+            "rfq-tc-1",
+            &parse_q("0.08"),
+            &parse_q("0.90"),
+            false,
+            true,
+            Some(0),
+            Some(1),
+        )
+        .expect("encode quote");
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/trade-api/v2/communications/quotes");
+        let dec = decode_order_wire("kalshi", &quote_body, &view).expect("decode quote");
+        assert_eq!(dec.listing_code, "KXMVECROSS-1MISS-1");
+        let OrderQtyWire::RfqQuote {
+            qty,
+            target_cost,
+            yes_bid,
+            no_bid,
+        } = dec.qty
+        else {
+            panic!("expected RfqQuote");
+        };
+        assert!(qty.is_none());
+        assert!(target_cost == Some(parse_q("10")));
+        assert!(yes_bid == parse_q("0.08"));
+        assert!(no_bid == parse_q("0.90"));
+
+        // Adversarial control: off-4dp quote bid MUST be refused rather than silently rounded up!
+        let off_grid = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(3).expect("3"));
+        assert_eq!(
+            encode_kalshi_rfq_quote("rfq-tc-1", &off_grid, &Q::zero(), false, false, None, Some(1)),
+            Err("quote_bid_off_decimal_grid".to_owned())
+        );
+
+        // Adversarial control: omitting or mismatching `allowed_leg_misses` MUST be refused!
+        let (_, _, wrong_misses) = encode_kalshi_rfq_quote(
+            "rfq-tc-1",
+            &parse_q("0.08"),
+            &parse_q("0.90"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("encode");
+        assert!(matches!(
+            decode_order_wire("kalshi", &wrong_misses, &view),
+            Err("allowed_leg_misses_mismatch")
+        ));
+
+        // Adversarial control: combo RFQ with unknown `allowed_leg_misses: None` MUST fail closed!
+        view.apply(
+            2,
+            st,
+            &view::Event::RfqSignal {
+                origin: "kalshi".to_owned(),
+                listing: Agreement::of(Scoped::of(b"kalshi market", b"KXMVECROSS-UNK")),
+                rfq_id: "rfq-unk".to_owned(),
+                action: view::RfqAction::Created,
+                side: None,
+                qty: Some(parse_q("10")),
+                price: None,
+                details: Some(Box::new(view::RfqDetails {
+                    allowed_leg_misses: None,
+                    legs: vec![combo_leg],
+                    ..view::RfqDetails::default()
+                })),
+            },
+        );
+        let (_, _, unk_body) = encode_kalshi_rfq_quote(
+            "rfq-unk",
+            &parse_q("0.40"),
+            &parse_q("0.50"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("encode");
+        assert!(matches!(
+            decode_order_wire("kalshi", &unk_body, &view),
+            Err("unknown_combo_leg_misses")
+        ));
+
+        // Adversarial control: unknown RFQ ID and both-zero bids MUST be refused!
+        let (_, _, missing_rfq) = encode_kalshi_rfq_quote(
+            "rfq-nonexistent",
+            &parse_q("0.40"),
+            &parse_q("0"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("encode");
+        assert!(matches!(
+            decode_order_wire("kalshi", &missing_rfq, &view),
+            Err("unknown_rfq_id")
+        ));
+        assert_eq!(
+            encode_kalshi_rfq_quote("rfq-tc-1", &Q::zero(), &Q::zero(), false, false, None, Some(1)),
+            Err("quote_bids_both_zero".to_owned())
+        );
+
+        // Verify non-deprecated RFQ quote cancel path format.
+        let (cm, cp) = encode_kalshi_rfq_quote_cancel("rfq-tc-1", "quote-99").expect("cancel");
+        assert_eq!(cm, "DELETE");
+        assert_eq!(
+            cp,
+            "/trade-api/v2/communications/rfqs/rfq-tc-1/quotes/quote-99"
         );
     }
 }

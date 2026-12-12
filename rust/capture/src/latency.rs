@@ -1,10 +1,11 @@
 //! Lock-free, zero-allocation live latency histograms (`B3`).
 //!
-//! Records exact monotonic nanosecond durations across every hot capture and execution path
-//! (`wire_to_tape`, `ws_dial`, `rest_rtt`, `order_gate`, `order_rtt`) using fixed-size atomic
-//! sub-logarithmic buckets (`100 ns` to `~100 s`, 128 buckets = `1 KiB` per series), emitting
-//! compact periodic `capture:runtime/latency` receipts carrying exact `p50`, `p99`, `p99.9`,
-//! `max`, and `count` without ever taking a lock or allocating on the hot path.
+//! Records exact monotonic nanosecond durations across four strictly orthogonal capture stages
+//! (`wire_to_enqueue`, `enqueue_to_dequeue`, `writer_service`, `flush_rotate`) and execution
+//! paths using fixed-size atomic sub-logarithmic buckets (`16` linear sub-bins per power-of-two
+//! doubling = `512` buckets = `4 KiB` per series, `~6.25%` resolution from `100 ns` to `~100 s`),
+//! emitting compact periodic `capture:runtime/latency` receipts carrying exact `p50`, `p99`,
+//! `p99.9`, `max`, and `count` without taking a lock or allocating on the hot path.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,17 +13,21 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
 
-/// Number of fixed histogram buckets (power-of-two coarse bins × 4 linear sub-buckets).
-const NUM_BUCKETS: usize = 128;
+/// Sub-buckets per power-of-two doubling (`16` => `<= 6.25%` relative bucket width).
+const SUB_BINS: usize = 16;
+/// Number of fixed histogram buckets (`32` doublings × `16` linear sub-bins = `512` = `4 KiB`).
+const NUM_BUCKETS: usize = 512;
 
 /// Upper bound in nanoseconds for `bucket` (`0..NUM_BUCKETS`).
 pub fn bucket_upper_ns(bucket: usize) -> u64 {
-    if bucket < 4 {
-        return u64::try_from((bucket + 1) * 250).expect("small");
+    if bucket < SUB_BINS {
+        return u64::try_from((bucket + 1) * 100).expect("small");
     }
-    let exp = u32::try_from(bucket / 4).expect("bucket < 128").min(54);
-    let sub = u128::try_from((bucket % 4) + 1).expect("0..4");
-    let raw = (250u128 << exp) * sub;
+    let band = bucket / SUB_BINS; // 1..31
+    let exp = u32::try_from(band - 1).expect("band >= 1").min(50);
+    let sub = u128::try_from((bucket % SUB_BINS) + 1).expect("1..=16");
+    // Band `b >= 1` covers `1600 * 2^(b-1)` .. `3200 * 2^(b-1)` in 16 steps of `100 * 2^(b-1)`.
+    let raw = ((16u128 + sub) * 100u128) << exp;
     if raw > u128::from(u64::MAX) {
         u64::MAX
     } else {
@@ -35,17 +40,17 @@ pub fn bucket_index(ns: u64) -> usize {
     if ns == 0 {
         return 0;
     }
-    if ns <= 1_000 {
-        let idx = usize::try_from((ns - 1) / 250).expect("<= 3");
-        return idx.min(3);
+    if ns <= 1_600 {
+        let idx = usize::try_from((ns - 1) / 100).expect("<= 15");
+        return idx.min(SUB_BINS - 1);
     }
-    // Find coarse power-of-two band relative to 1,000 ns (4 sub-buckets per doubling).
-    let scaled = ns / 250; // >= 4
-    let msb = 63 - scaled.leading_zeros(); // >= 2
-    let exp = usize::try_from(msb - 1).expect("msb >= 2");
-    let shift = msb - 2;
-    let sub = usize::try_from((scaled >> shift) & 3).expect("0..3");
-    let idx = exp * 4 + sub;
+    // Scale by 100 ns units (`scaled >= 16`); `msb >= 4` determines the doubling band.
+    let scaled = (ns - 1) / 100; // >= 16
+    let msb = 63 - scaled.leading_zeros(); // >= 4
+    let band = usize::try_from(msb - 3).expect("msb >= 4"); // >= 1
+    let shift = msb - 4;
+    let sub = usize::try_from((scaled >> shift) & 0x0f).expect("0..16");
+    let idx = band * SUB_BINS + sub;
     idx.min(NUM_BUCKETS - 1)
 }
 
@@ -222,10 +227,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latency_histogram_computes_monotone_p50_p99_p999_max_and_drains_cleanly() {
+    fn latency_histogram_16_subbins_preserves_monotonicity_and_6pct_precision() {
+        // Verify strictly increasing upper bounds across all 512 buckets and exact enclosure of
+        // every probe sample within <= 6.25% of its true value.
+        let mut prev = 0u64;
+        for b in 0..NUM_BUCKETS {
+            let up = bucket_upper_ns(b);
+            assert!(up >= prev, "bucket {b} upper {up} < prev {prev}");
+            prev = up;
+        }
+        for sample in [
+            100u64,
+            1_000,
+            1_600,
+            1_700,
+            16_000,
+            64_000,
+            512_000,
+            3_500_000,
+            45_000_000,
+            131_000_000,
+        ] {
+            let idx = bucket_index(sample);
+            let upper = bucket_upper_ns(idx);
+            assert!(upper >= sample, "sample {sample} > bucket {idx} upper {upper}");
+            if idx > 0 {
+                let lower = bucket_upper_ns(idx - 1);
+                assert!(sample > lower, "sample {sample} <= prev bucket upper {lower}");
+            }
+            if sample >= 1_600 {
+                // Max relative over-reporting is <= 1/16 (6.25%)
+                assert!(
+                    (upper - sample) * 16 <= sample + 1600,
+                    "sample {sample} bucket {idx} upper {upper} exceeds 6.25% resolution"
+                );
+            }
+        }
+
         let reg = LatencyRegistry::new();
-        let s = reg.series("kalshi", "ws_wire_to_tape");
-        // 990 fast samples (~1 us), 9 medium samples (~50 us), 1 tail sample (5 ms)
+        let s = reg.series("kalshi", "enqueue_to_dequeue");
         for _ in 0..990 {
             s.record_ns(1_000);
         }
@@ -239,16 +279,16 @@ mod tests {
         assert_eq!(val["schema"], 1);
         let row = &val["series"][0];
         assert_eq!(row["origin"], "kalshi");
-        assert_eq!(row["path"], "ws_wire_to_tape");
+        assert_eq!(row["path"], "enqueue_to_dequeue");
         assert_eq!(row["count"], 1_000);
         let p50 = row["p50_ns"].as_u64().expect("p50");
         let p99 = row["p99_ns"].as_u64().expect("p99");
         let p999 = row["p999_ns"].as_u64().expect("p999");
         let max = row["max_ns"].as_u64().expect("max");
         assert!(p50 <= p99 && p99 <= p999 && p999 <= max);
+        assert_eq!(p50, 1_000);
         assert_eq!(max, 5_000_000);
-        assert!(p50 <= 2_000, "p50 should stay near 1 us, got {p50}");
-        assert!(p999 >= 40_000, "p99.9 must reflect tail, got {p999}");
+        assert!((50_000..=54_000).contains(&p999), "p999={p999} must resolve 50us within 6.25%");
         assert!(reg.drain_report_json().is_none(), "second drain must be empty");
     }
 }

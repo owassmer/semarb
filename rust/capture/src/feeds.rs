@@ -1695,9 +1695,12 @@ pub fn run_rest_manifest_poller(
                         };
                         let mut page_len: usize = 0;
                         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                            if let Some(arr) =
+                            let arr_opt = if array_field.is_empty() {
+                                val.as_array()
+                            } else {
                                 val.get(array_field.as_str()).and_then(Value::as_array)
-                            {
+                            };
+                            if let Some(arr) = arr_opt {
                                 page_len = arr.len();
                             }
                             page_num += 1;

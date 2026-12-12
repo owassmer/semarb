@@ -5,6 +5,7 @@
 
 pub mod accounting;
 pub mod coinbase;
+pub mod global_discovery;
 pub mod gzip;
 pub mod ibkr;
 pub mod kalshi;
@@ -107,6 +108,10 @@ pub fn decode_frame(
         "polymarket-us" => pmus::decode(channel, account, stream_id, payload),
         "coinbase" => coinbase::decode(channel, account, stream_id, payload),
         "ibkr" => ibkr::decode(channel, account, payload),
+        "deribit" => global_discovery::decode_deribit(channel, payload),
+        "polymarket-intl" => global_discovery::decode_polymarket_intl(channel, payload),
+        "okx" => global_discovery::decode_okx(channel, stream_id, payload),
+        "kraken" => global_discovery::decode_kraken(channel, stream_id, payload),
         "cloudflare_ntp" | "nws" | "bls" | "sec_edgar" | "issuer" | "issuer_document" => {
             sources::decode(origin, channel, payload)
         }
@@ -228,6 +233,12 @@ pub fn frame_is_rolling_market_data(
     // public margin trade prints) carry zero permanent accounting state when their decoded events
     // are all non-permanent. (Settlement-relevant StreamTicks such as rest/weather/*,
     // rest/live_data_*, and rest/margin_funding_historical stay directly on the permanent ledger.)
+    // High-frequency non-executable global price-discovery quote polls (Deribit options/futures,
+    // OKX spot/swap tickers & mark prices, Kraken spot tickers) route cleanly to rolling
+    // `SACOL001` segments so permanent `ledger_*` stays focused on custody/governing/account state.
+    if matches!(origin, "deribit" | "okx" | "kraken") {
+        return true;
+    }
     if matches!(
         channel,
         "rest/rfqs" | "rest/incentives" | "rest/margin_trades"

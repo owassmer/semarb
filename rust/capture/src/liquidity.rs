@@ -69,6 +69,17 @@ pub fn admit_wire_liquidity(
             qty, limit_price, ..
         } => (Some(qty.clone()), None, Some(limit_price)),
         OrderQtyWire::QuoteBuy { quote_size } => (None, Some(quote_size.clone()), None),
+        OrderQtyWire::RfqQuote { .. } => {
+            // Bilateral RFQ quotes respond to an open RFQ rather than consuming displayed CLOB
+            // book depth; custody liquidity consumption is verified separately against RFQ capacity.
+            return Ok(CheckedLiquidity {
+                reservation: RecordedLiquidityReservation {
+                    cut: view.cut_u64(),
+                    uses: Vec::new(),
+                },
+                evidence_seqs: Vec::new(),
+            });
+        }
     };
     let mut proposed = Vec::new();
     let mut recorded = Vec::new();

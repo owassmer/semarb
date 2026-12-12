@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "origin": "polymarket-intl",
+  "terms": [
+    {
+      "id": "polymarket-intl.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "polymarket_intl_gamma_api",
+          "sha256": "5cd2c3891f321ab4e10faa0f233a073a2833eb97fd36fc3b3583d35ba44907d8",
+          "file": "sources/5cd2c3891f321ab4e10faa0f233a073a2833eb97fd36fc3b3583d35ba44907d8.json",
+          "from": "[{\"id\":\"559651\",\"question\":",
+          "through": "\"tradingEligible\":true,\"version\":\"v1\"}]"
+        }
+      ],
+      "why": "Polite read-only public REST rate quota for Polymarket International global prediction-market price discovery (strictly non-executable observable feed).",
+      "scope": { "role": null, "when": [] },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 5,
+        "burst": 10,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 1000
+      }
+    },
+    {
+      "id": "polymarket-intl.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "polymarket_intl_gamma_api",
+          "sha256": "5cd2c3891f321ab4e10faa0f233a073a2833eb97fd36fc3b3583d35ba44907d8",
+          "file": "sources/5cd2c3891f321ab4e10faa0f233a073a2833eb97fd36fc3b3583d35ba44907d8.json",
+          "from": "[{\"id\":\"559651\",\"question\":",
+          "through": "\"tradingEligible\":true,\"version\":\"v1\"}]"
+        }
+      ],
+      "why": "Unrestricted global prediction-market catalog and price-discovery feed on Polymarket International Gamma API (active open markets ordered by 24h volume with offset pagination to EOF on startup and incremental refreshes).",
+      "scope": { "role": null, "when": [] },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": "gamma-api.polymarket.com",
+        "public_rest_host": null,
+        "poll_interval_secs": 30,
+        "rest_endpoints": [
+          {
+            "channel": "rest/markets_active",
+            "path": "/markets?active=true&closed=false&order=volume24hr&ascending=false",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "offset",
+              "limit": 100,
+              "array_field": "",
+              "full_walk_once": true
+            },
+            "every_n_cycles": 2,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          }
+        ],
+        "ws_streams": [],
+        "brokerage_session": null
+      }
+    }
+  ]
+}

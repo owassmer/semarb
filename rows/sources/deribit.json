@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "origin": "deribit",
+  "terms": [
+    {
+      "id": "deribit.rate_quota",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "deribit_public_api",
+          "sha256": "c540a7232c0499143a20c8e213b2691f7cb5b706f6eecf6fc30aaadf49cf2ff6",
+          "file": "sources/c540a7232c0499143a20c8e213b2691f7cb5b706f6eecf6fc30aaadf49cf2ff6.json",
+          "from": "{\"jsonrpc\":\"2.0\",\"result\":",
+          "through": "\"testnet\":false}"
+        }
+      ],
+      "why": "Polite read-only public REST rate quota for Deribit global crypto options implied-vol surfaces and perpetual/futures price discovery (non-executable observable feed).",
+      "scope": { "role": null, "when": [] },
+      "rule": {
+        "kind": "rate_quota",
+        "permits_per_sec": 5,
+        "burst": 10,
+        "cancel_reserve": 0,
+        "default_backoff_ms": 1000
+      }
+    },
+    {
+      "id": "deribit.feed_manifest",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "deribit_public_api",
+          "sha256": "c540a7232c0499143a20c8e213b2691f7cb5b706f6eecf6fc30aaadf49cf2ff6",
+          "file": "sources/c540a7232c0499143a20c8e213b2691f7cb5b706f6eecf6fc30aaadf49cf2ff6.json",
+          "from": "{\"jsonrpc\":\"2.0\",\"result\":",
+          "through": "\"testnet\":false}"
+        }
+      ],
+      "why": "Unrestricted global observable options surface (all active Deribit option & futures/perpetual currencies: BTC, ETH, and USDC linear covering SOL/XRP/PAXG/AVAX/BNB/etc. carrying bid/ask/mark/mark_iv/underlying_price/estimated_delivery_price) on Deribit public REST v2.",
+      "scope": { "role": null, "when": [] },
+      "rule": {
+        "kind": "feed_manifest",
+        "rest_host": "www.deribit.com",
+        "public_rest_host": null,
+        "poll_interval_secs": 10,
+        "rest_endpoints": [
+          {
+            "channel": "rest/options_btc",
+            "path": "/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/options_eth",
+            "path": "/api/v2/public/get_book_summary_by_currency?currency=ETH&kind=option",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/options_usdc",
+            "path": "/api/v2/public/get_book_summary_by_currency?currency=USDC&kind=option",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/futures_btc",
+            "path": "/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=future",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/futures_eth",
+            "path": "/api/v2/public/get_book_summary_by_currency?currency=ETH&kind=future",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          },
+          {
+            "channel": "rest/futures_usdc",
+            "path": "/api/v2/public/get_book_summary_by_currency?currency=USDC&kind=future",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0
+          }
+        ],
+        "ws_streams": [],
+        "brokerage_session": null
+      }
+    }
+  ]
+}
