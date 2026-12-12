@@ -90,6 +90,7 @@ pub fn protocol(plan: &[u8; 32], role: &str) -> [u8; 32] {
 }
 
 impl Program {
+    pub(super) fn role_count(&self)->usize {self.roles.len()}
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let p: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();

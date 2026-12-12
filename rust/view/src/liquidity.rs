@@ -289,7 +289,7 @@ fn listing_records(listing: &Listing, book: &Book) -> Vec<Mag> {
 
 /// Lifecycle is checked at query time as well as when frames are folded. A delayed snapshot
 /// after a halt cannot make the listing executable again without an observed activation/resume.
-fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> bool {
+pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> bool {
     if view.is_in_maintenance(origin) || view.payout_fix(&listing.agreement).is_some() {
         return true;
     }

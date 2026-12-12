@@ -42,6 +42,7 @@ pub struct FoldOutcome {
     pub cut: u64,
     pub stamp: Stamp,
     pub events: Vec<Event>,
+    pub observations: Vec<std::sync::Arc<view::release::Observation>>,
     pub decode_error: Option<DecodeError>,
     /// Only a verified joint manifest is a candidate for prospective grading.
     pub forecast_receipt: Option<([u8; 32], u64)>,
@@ -135,30 +136,6 @@ fn decode_capture_session_environment(
             mk_param(b"term_source", &digest_hex),
         ],
     }])
-}
-
-fn kalshi_ws_invalidates_stream(payload: &[u8]) -> bool {
-    if payload.first() != Some(&b'{') {
-        return false;
-    }
-    if !payload.windows(14).any(|w| w == b"\"unsubscribed\"")
-        && !payload.windows(7).any(|w| w == b"\"error\"")
-    {
-        return false;
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(payload) else {
-        return false;
-    };
-    match val.get("type").and_then(Value::as_str) {
-        Some("unsubscribed") => true,
-        Some("error") => {
-            val.get("msg")
-                .and_then(|m| m.get("code"))
-                .and_then(Value::as_i64)
-                == Some(25)
-        }
-        _ => false,
-    }
 }
 
 /// The single venue-agnostic fold composing `tape` → `codec::SessionDecoder` → `view::View` + `Count`.
@@ -347,6 +324,7 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
+        let mut observations = Vec::new();
         let mut forecast_receipt = None;
         let cut = env.seq.0;
         let stamp = Stamp {
@@ -371,6 +349,7 @@ impl Fold {
         match &env.record {
             Record::Began { .. } => {
                 self.count.began += 1;
+                self.history.end_session();
                 if self.count.began > 1 {
                     let _ = self.view.retire_all_session_books();
                     self.decoder = SessionDecoder::new();
@@ -379,6 +358,7 @@ impl Fold {
             }
             Record::Stopped { .. } => {
                 self.count.stopped += 1;
+                self.history.end_session();
                 let _ = self.view.retire_all_session_books();
                 self.decoder = SessionDecoder::new();
                 self.view.advance(cut, stamp);
@@ -432,6 +412,7 @@ impl Fold {
                         if origin == "capture" && channel == "stream/closed" {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
+                                    self.decoder.close_stream(&native_origin, closed_sid);
                                     self.view.retire_stream_books(&native_origin, closed_sid);
                                     self.view.advance(cut, stamp);
                                 }
@@ -483,15 +464,12 @@ impl Fold {
                                 }
                             }
                         } else {
-                            let retire_stream = origin == "kalshi"
-                                && channel == "ws/v2"
-                                && kalshi_ws_invalidates_stream(payload);
-                            match self
-                                .decoder
-                                .decode_inbound(origin, channel, account, *stream_id, payload)
-                            {
-                                Ok(mut decoded) => {
-                                    if retire_stream {
+                            let delivery = self.decoder.decode_inbound(origin, channel, account, *stream_id, payload)
+                                .and_then(|decoded| self.decoder.delivery(origin, channel, *stream_id, payload, &decoded)
+                                    .map(|state| (decoded, state)));
+                            match delivery {
+                                Ok((mut decoded, delivery)) => {
+                                    if delivery.retire {
                                         self.view.retire_stream_books(origin, *stream_id);
                                     }
                                     if *kind == FRAME_KIND_HISTORY_COMPLETE {
@@ -621,12 +599,31 @@ impl Fold {
                                 }
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 let mut applied_any = false;
+                                let mut numbered = Vec::new();
                                 for ev in &decoded {
                                     if keep(ev) {
-                                        self.view.apply(cut, stamp, ev);
+                                        self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
                                         applied_any = true;
+                                        if account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
+                                            let result=codec::release::decode(ev,cut,stamp).and_then(|rows| {
+                                                for row in rows {
+                                                    let row=std::sync::Arc::new(row);
+                                                    self.view.record_observation(row.clone())?;
+                                                    if let Some(event)=row.numbered(){numbered.push(event);}
+                                                    observations.push(row);
+                                                }
+                                                Ok(())
+                                            });
+                                            if let Err(reason)=result {
+                                                stats.errors+=1;
+                                                decode_error=Some(DecodeError::new(origin,channel,reason));
+                                            }
+                                        }
                                     }
                                 }
+                                for event in &numbered {if keep(event){self.view.apply(cut,stamp,event);}}
+                                stats.events+=u64::try_from(numbered.len()).expect("release count");
+                                decoded.extend(numbered);
                                 if compile_accounting {
                                     let compiled = codec::accounting::compile_pending(&self.view);
                                     stats.events +=
@@ -645,6 +642,7 @@ impl Fold {
                                     events.extend(decoded);
                                 }
                                 Err(err) => {
+                                    self.view.retire_stream_books(origin, *stream_id);
                                     stats.errors += 1;
                                     self.view.advance(cut, stamp);
                                     decode_error = Some(err);
@@ -885,6 +883,7 @@ impl Fold {
             }
             Err(error) => decode_error = Some(error),
         }
+        self.history.retire_superseded(&mut self.view,cut);
         if coverage_changed {
             for event in self.history.coverage(&self.view, cut) {
                 if keep(&event) {
@@ -897,6 +896,7 @@ impl Fold {
         FoldOutcome {
             cut,
             forecast_receipt,
+            observations,
             stamp,
             events,
             decode_error,

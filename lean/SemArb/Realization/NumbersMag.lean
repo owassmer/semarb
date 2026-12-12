@@ -2834,6 +2834,99 @@ private theorem mag_div_rem_loop1_spec (divisor : num.PosMag) (words : alloc.vec
   · refine ⟨by simp [alloc.vec.Vec.len], by simp [hq0], trivial, by unfold absPosMag; simpa [absMag] using hwfd.2, ?_⟩
     simp [alloc.vec.Vec.len, hq0, absLimbs, absMag]
 
+private theorem digit_safe (top den : Std.U128) :
+    (match den with
+     | 0#uscalar => ok 0#u64
+     | _ => do
+       let q ← top / den
+       let p ← num.split_u128 q
+       ok p.lo) ⦃ _ => True ⦄ := by
+  split
+  · rw [spec_ok]; trivial
+  · rename_i _ nz
+    have ne : den.val ≠ 0 := fun h => nz (UScalar.eq_of_val_eq h)
+    apply WP.spec_bind (U128.div_spec top (y:=den) ne)
+    intro q _
+    apply WP.spec_bind (split_u128_spec q)
+    intro _ _; rw [spec_ok]; trivial
+
+/-- A leading-word division only proposes a digit. Its sole unconditional
+    obligation is totality; the full-width multiplication below verifies it. -/
+private theorem trial_digit_total (a d : num.Mag) :
+    num.Mag.trial_digit a d ⦃ _ => True ⦄ := by
+  unfold num.Mag.trial_digit
+  apply WP.spec_bind (mag_limb_len_spec d)
+  intro n hn
+  by_cases small : n < 2#usize
+  · rw [ite_eq_left small, spec_ok]; trivial
+  rw [ite_eq_right small]
+  apply WP.spec_bind (Usize.sub_spec (x:=n) (y:=1#usize) (by scalar_tac))
+  intro high _
+  apply WP.spec_bind (Usize.sub_spec (x:=n) (y:=2#usize) (by scalar_tac))
+  intro low _
+  apply WP.spec_bind (mag_limb_len_spec a)
+  intro i _
+  by_cases big : i > n
+  · rw [ite_eq_left big]
+    simp only [Aeneas.Std.bind_assoc]
+    apply WP.spec_bind (mag_limb_at_spec a high)
+    intro x _
+    apply WP.spec_bind (mag_limb_at_spec a n)
+    intro y _
+    apply WP.spec_bind (join_u128_spec x y)
+    intro top _
+    apply WP.spec_bind (mag_limb_at_spec d high)
+    intro digit _
+    simp only [lift,ok_bind]
+    exact digit_safe top (core.convert.num.FromU128U64.from digit)
+  · rw [ite_eq_right big]
+    simp only [Aeneas.Std.bind_assoc]
+    apply WP.spec_bind (mag_limb_at_spec a low)
+    intro x _
+    apply WP.spec_bind (mag_limb_at_spec a high)
+    intro y _
+    apply WP.spec_bind (join_u128_spec x y)
+    intro top _
+    apply WP.spec_bind (mag_limb_at_spec d low)
+    intro lowD _
+    apply WP.spec_bind (mag_limb_at_spec d high)
+    intro highD _
+    apply WP.spec_bind (join_u128_spec lowD highD)
+    intro den _
+    simp only [ok_bind]
+    exact digit_safe top den
+
+/-- Every accepted short quotient is the full Euclidean division result.
+    The natural remainder is nonnegative. Failure says nothing about it and
+    leaves the original unrestricted digit recurrence to compute it. -/
+theorem short_quotient_spec (a d : num.Mag) (hd : MagWF d)
+    (hcap : max (limbCount a) (limbCount d) + 2 < Usize.max) :
+    num.Mag.short_quotient a d ⦃ out => match out with
+      | none => True
+      | some r => MagWF r.quot ∧ MagWF r.rem ∧
+          absMag a = absMag r.quot * absMag d + absMag r.rem ∧ absMag r.rem < absMag d ⦄ := by
+  unfold num.Mag.short_quotient
+  apply WP.spec_bind (trial_digit_total a d)
+  intro word _
+  apply WP.spec_bind (mag_from_u64_spec word)
+  intro q ⟨_,qw,ql⟩
+  apply WP.spec_bind (mag_mul_spec q d qw hd (by omega))
+  intro p ⟨pv,_,pl⟩
+  apply WP.spec_bind (mag_minus_spec a p (by omega))
+  intro diff h
+  cases diff with
+  | none => rw [spec_ok]; trivial
+  | some rem =>
+    rcases h with ⟨hle, hv, hw, _⟩
+    apply WP.spec_bind (mag_compare_spec rem d hw hd)
+    intro c hc
+    cases c with
+    | Less =>
+      rw [spec_ok]
+      exact ⟨qw,hw,by dsimp only; rw [← pv,hv,Nat.add_sub_of_le hle],hc⟩
+    | Equal => rw [spec_ok]; trivial
+    | Greater => rw [spec_ok]; trivial
+
 theorem mag_div_rem_spec (a : num.Mag) (divisor : num.PosMag)
     (hwfa : MagWF a) (hwfd : PosMagWF divisor)
     (hcap : max (limbCount a) (limbCount divisor.mag) + 2 < Usize.max) :
@@ -2915,32 +3008,47 @@ theorem mag_div_rem_spec (a : num.Mag) (divisor : num.PosMag)
       exact ⟨hmqwf, trivial, by simpa [limbCount, hql1_len] using hmqlc, hrle_a, hrle_d, hqeq, hreq⟩
     | Wide vd =>
       dsimp only
-      have hva_cap : (alloc.vec.Vec.len va.words).val < Usize.max := by
-        rw [alloc.vec.Vec.len_val]; simp only [alloc.vec.Vec.length, limbCount] at hcap ⊢; omega
-      apply WP.spec_bind (zeros_spec (alloc.vec.Vec.len va.words) hva_cap)
-      intro ql hql
-      apply WP.spec_bind mag_zero_spec
-      intro rem0 ⟨hrem0_v, hrem0_wf, _⟩
-      have hrem0_eq : rem0 = .Small 0#u64 := by
-        cases rem0 with
-        | Small v =>
-          congr 1; exact UScalar.eq_of_val_eq (by simpa [absMag] using hrem0_v)
-        | Wide l =>
-          have := wide_wf_pos l hrem0_wf; omega
-      rw [hrem0_eq]
-      refine spec_bind_pair (mag_div_rem_loop1_spec divisor va.words hwfd ql hql (by omega)) ?_
-      intro ql1 rem1 ⟨hql1_len, hrem1_wf, hrem1_lt, heuc⟩
-      dsimp only at hql1_len hrem1_wf hrem1_lt heuc
-      apply WP.spec_bind (mag_from_limbs_spec ql1 (by simp only [limbCount] at hcap; omega))
-      intro mq ⟨hmqv, hmqwf, hmqlc⟩
-      simp only [spec_ok]
-      have ⟨hqeq, hreq⟩ := hdiv_unique (absMag mq) (absMag rem1)
-        (by rw [hmqv]; exact heuc) hrem1_lt
-      have hrle_a : limbCount rem1 ≤ limbCount (.Wide va) :=
-        limbCount_le_of_le hrem1_wf (by rw [hreq]; exact Nat.mod_le _ _)
-      have hrle_d : limbCount rem1 ≤ limbCount (.Wide vd) := by
-        simpa [hdm] using limbCount_le_of_le hrem1_wf (Nat.le_of_lt hrem1_lt)
-      exact ⟨hmqwf, hrem1_wf, by simpa [limbCount, hql1_len] using hmqlc, hrle_a, hrle_d, hqeq, hreq⟩
+      have hdw : MagWF (.Wide vd) := by simpa [hdm] using hwfd.1
+      apply WP.spec_bind (short_quotient_spec (.Wide va) (.Wide vd) hdw (by simpa [hdm] using hcap))
+      intro trial htrial
+      cases trial with
+      | some r =>
+        rcases htrial with ⟨qw, rwf, he, hr⟩
+        have he' : absMag (.Wide va) = absMag r.quot * absPosMag divisor + absMag r.rem := by
+          simpa only [absPosMag,hdm] using he
+        have hr' : absMag r.rem < absPosMag divisor := by simpa only [absPosMag,hdm] using hr
+        obtain ⟨qv,rv⟩ := hdiv_unique _ _ he' hr'
+        rw [spec_ok]
+        exact ⟨qw,rwf,limbCount_le_of_le qw (by rw [qv]; exact Nat.div_le_self _ _),
+          limbCount_le_of_le rwf (by rw [rv]; exact Nat.mod_le _ _),
+          limbCount_le_of_le rwf hr.le,qv,rv⟩
+      | none =>
+        have hva_cap : (alloc.vec.Vec.len va.words).val < Usize.max := by
+          rw [alloc.vec.Vec.len_val]; simp only [alloc.vec.Vec.length, limbCount] at hcap ⊢; omega
+        apply WP.spec_bind (zeros_spec (alloc.vec.Vec.len va.words) hva_cap)
+        intro ql hql
+        apply WP.spec_bind mag_zero_spec
+        intro rem0 ⟨hrem0_v, hrem0_wf, _⟩
+        have hrem0_eq : rem0 = .Small 0#u64 := by
+          cases rem0 with
+          | Small v =>
+            congr 1; exact UScalar.eq_of_val_eq (by simpa [absMag] using hrem0_v)
+          | Wide l =>
+            have := wide_wf_pos l hrem0_wf; omega
+        rw [hrem0_eq]
+        refine spec_bind_pair (mag_div_rem_loop1_spec divisor va.words hwfd ql hql (by omega)) ?_
+        intro ql1 rem1 ⟨hql1_len, hrem1_wf, hrem1_lt, heuc⟩
+        dsimp only at hql1_len hrem1_wf hrem1_lt heuc
+        apply WP.spec_bind (mag_from_limbs_spec ql1 (by simp only [limbCount] at hcap; omega))
+        intro mq ⟨hmqv, hmqwf, hmqlc⟩
+        simp only [spec_ok]
+        have ⟨hqeq, hreq⟩ := hdiv_unique (absMag mq) (absMag rem1)
+          (by rw [hmqv]; exact heuc) hrem1_lt
+        have hrle_a : limbCount rem1 ≤ limbCount (.Wide va) :=
+          limbCount_le_of_le hrem1_wf (by rw [hreq]; exact Nat.mod_le _ _)
+        have hrle_d : limbCount rem1 ≤ limbCount (.Wide vd) := by
+          simpa [hdm] using limbCount_le_of_le hrem1_wf (Nat.le_of_lt hrem1_lt)
+        exact ⟨hmqwf, hrem1_wf, by simpa [limbCount, hql1_len] using hmqlc, hrle_a, hrle_d, hqeq, hreq⟩
 
 /-! ### `Int` operations -/
 

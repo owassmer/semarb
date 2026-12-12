@@ -439,13 +439,17 @@ fn moments_as_actions(
     }).collect()
 }
 
+pub mod clairvoyance;
 pub mod continuing_recovery;
+pub mod identification;
 pub mod information;
+pub mod outer;
+pub mod prefix;
 mod release;
 mod robust;
 pub use release::{
-    solve_recovery, solve_release, verify_recovery, verify_release, RecoverySolution,
-    ReleaseSolution,
+    compare_pure, solve_recovery, solve_release, verify_recovery, verify_release, PureComparison,
+    RecoverySolution, ReleaseSolution,
 };
 
 /// Produce an executable exact policy certificate from occurrence-bound economic outcomes.

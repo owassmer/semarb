@@ -339,6 +339,41 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert!(independent.solution.lower.is_positive());
     assert!(independent.solution.action_probability == [Q::zero(), Q::one()]);
     assert!(independent.beats_hold());
+    // Fixed read charged before every branch of the recorded PMUS menu.
+    // The observation and release kernel are controlled alternatives.
+    let read = |p: &crate::economic::release::Valuation, labels: &[u64], cost: &Q| {
+        crate::economic::information::read::price(&input, p, labels, native.pool_id, cost)
+    };
+    let price_of_read = native.terms.balance_grid.to_q();
+    let revealed = read(&independent, &[0, 1], &price_of_read).unwrap();
+    assert!(
+        revealed["conditional_funding"]["net"].is_string(),
+        "{revealed}"
+    );
+    let no_answer = read(&independent, &[0, 0], &price_of_read).unwrap();
+    // A perfectly informative read avoids the one-quarter mass on a
+    // losing single fill. No answer leaves the original strategy net of
+    // exactly the read debit, even if the order never fills.
+    let loss = independent.policy.model.actions[1].outcomes[0].pool_paths[0].postings[0]
+        .posting
+        .amount
+        .neg();
+    assert_eq!(
+        revealed["conditional_funding"]["net"],
+        qs(&loss.mul(&number_q("1/4")).sub(&price_of_read))
+    );
+    assert_eq!(
+        no_answer["selected_net_cash_change"],
+        qs(
+            &number_q(no_answer["best_committed_cash_change"].as_str().unwrap())
+                .sub(&price_of_read)
+        )
+    );
+    eprintln!("PMUS paid-read control: revealed={revealed} no_answer={no_answer}");
+    assert!(no_answer["conditional_funding"]["refused"].is_string());
+    assert!(number_q(no_answer["net_improvement_nats"][1].as_str().unwrap()).is_negative());
+    assert!(read(&independent, &[0, 1], &input.pools[0].cash).is_err());
+    assert!(read(&independent, &[0], &price_of_read).is_err());
     let choice = independent.choose(&Q::zero()).unwrap();
     assert_eq!(choice.instructions.len(), 1);
     assert_eq!(choice.instructions[0].native_id, native.id);
@@ -409,11 +444,40 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert_eq!(open.open_executions, vec![1]);
     assert_eq!(open.action_indices, vec![0]);
     assert!(open.solution.lower.is_zero());
+    // No paid-arm data. Compare the actual limit, fee and native cash with
+    // controlled public completion floors under adversarial coupling. Even
+    // though this menu has no full fill we must fund (and price) its risk.
+    let horizon=|cost:&Q| crate::economic::release::horizon::build(&input,&open,&domain,1,Q::from_u64(60),cost,vec![vec![half.clone(),half.clone()]]).unwrap();
+    let stress=|cost:&Q,mass:&Q|{
+        let h=horizon(cost);let q=h.query();
+        let sol=proposer::growth::outer::solve(q.model,q.censored,q.open,q.hold,q.terms,q.support).unwrap();
+        let mut at=q.paired_at(&sol,mass).unwrap();q.verify_at(&sol,mass,&at).unwrap();
+        let rates=(at.positive_lower.clone(),at.relative_lower.clone());
+        at.relative_lower=at.relative_lower.add(&Q::one());assert!(q.verify_at(&sol,mass,&at).is_err());
+        let debit=&open.program(1).unwrap().instructions[0].maximum_debit;
+        let need=proposer::growth::prefix::requirements(q.model,1,q.terms).unwrap();
+        assert!(need.cash_draw==*debit);
+        eprintln!("PMUS controlled horizon mass={} charge={} peak={} lower={} relative={}",qs(mass),qs(cost),qs(debit),qs(&rates.0),qs(&rates.1));
+        rates
+    };
+    let positive=stress(&Q::zero(),&number_q("99/100"));
+    assert!(positive.0.is_positive()&&positive.1.is_positive());
+    assert!(stress(&Q::zero(),&half).0.is_negative());
+    let displaced=stress(&Q::from_u64(2),&number_q("99/100"));
+    assert!(displaced.0==positive.0 && displaced.1.is_negative());
     menu[1].outcomes[2].fills[0][0].quantity = Q::from_u64(2);
     let known = compare(&menu, toxic()).unwrap();
     assert_eq!(known.solution.bounded_actions, vec![0, 1]);
     let unknown_time = compare(&menu, law(vec![number_q("1/4"); 4])).unwrap();
     assert_eq!(unknown_time.solution.bounded_actions, vec![0]);
+    assert!(crate::economic::information::read::price(
+        &input,
+        &unknown_time,
+        &[0, 1],
+        native.pool_id,
+        &price_of_read
+    )
+    .is_err());
     assert!(
         unknown_time.solution.endpoints.lower.is_positive()
             && unknown_time.solution.upper.is_zero()

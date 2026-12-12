@@ -54,6 +54,7 @@ use wire::tws::TwsConnection;
 use wire::write::WriteProbe;
 
 pub(crate) mod authority;
+mod broker;
 #[cfg(test)]
 mod drills;
 mod http;
@@ -275,12 +276,9 @@ pub fn recompute_wire_order_bounds_at(
                     least_fill: terms.least_fill.clone(),
                     price_tick: terms.price_tick.clone(),
                 };
-                let Opt::Some { value } = binary_order_debit(
-                    &spec,
-                    &terms.full_payout,
-                    &schedules,
-                    &terms.balance_grid,
-                ) else {
+                let Opt::Some { value } =
+                    binary_order_debit(&spec, &terms.full_payout, &schedules, &terms.balance_grid)
+                else {
                     return Err("invalid_order_body_bounds");
                 };
                 worst = Some(match worst {
@@ -430,11 +428,15 @@ fn replay_ready(
 
 /// Persistent length-prefixed TCP protobuf session for `OrderTransport::TwsProto` origins.
 struct TwsOrderSession {
+    origin: String,
+    channel: String,
+    broken: bool,
+    pending: BTreeMap<(i32, bool), (Instant, Dispatch)>,
     conn: TwsConnection,
     _guard: crate::HandleGuard,
     account: String,
     next_order_id: i32,
-    client_id:u32,
+    client_id: u32,
 }
 
 impl TwsOrderSession {
@@ -536,7 +538,12 @@ impl TwsOrderSession {
             return Err("tws_missing_managed_accounts".to_owned());
         }
         let next_id = next_order_id.ok_or_else(|| "tws_missing_next_valid_id".to_owned())?;
+        conn.nonblocking().map_err(|e| e.to_string())?;
         Ok(Self {
+            origin: origin.into(),
+            channel: ack_channel.into(),
+            broken: false,
+            pending: BTreeMap::new(),
             conn,
             _guard: guard,
             account,
@@ -665,6 +672,7 @@ fn verify_cancel(
 /// becomes a request. The tape is rechecked separately before every admission.
 #[derive(Default)]
 struct OrderInbox {
+    broker: broker::Pool,
     partial: Vec<Incoming>,
     complete: VecDeque<PendingSubmission>,
     deferred: Vec<(Instant, Priority, PendingSubmission)>,
@@ -680,6 +688,7 @@ impl OrderInbox {
             .chain(self.deferred.iter().map(|v| &v.2))
             .chain(self.verifying.iter().map(|v| &v.1))
             .chain(self.connecting.iter().map(|v| &v.2))
+            .chain(self.broker.waiting.iter().map(|v| &v.2))
             .map(|p| p.payload.len())
             .sum::<usize>()
     }
@@ -708,7 +717,7 @@ impl OrderInbox {
 
     fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll) -> io::Result<()> {
         let now = Instant::now();
-        let mut idle = Duration::from_millis(20);
+        let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
         for t in self
             .verifying
             .iter()
@@ -738,7 +747,7 @@ impl OrderInbox {
                 .iter()
                 .map(Incoming::payload_bytes)
                 .sum::<usize>();
-        let accept = if self.partial.is_empty() {
+        let accept = if self.partial.is_empty() && self.broker.live.is_empty() {
             let ready = poll.wait(listener, Some(idle))?;
             if ready.socket_hangup_or_err || ready.wake_closed {
                 return Err(io::Error::other("order-boundary poll closed"));
@@ -756,6 +765,7 @@ impl OrderInbox {
                     None => Duration::ZERO,
                 };
             }
+            fds.extend(self.broker.live.values().map(|sess| sess.conn.as_fd()));
             let (ready, _) = poll.wait_many(&fds, wait)?;
             let mut ready = ready.into_iter().peekable();
             let accept = ready.next_if_eq(&0).is_some();
@@ -777,6 +787,7 @@ impl OrderInbox {
                         + self.deferred.len()
                         + self.verifying.len()
                         + self.connecting.len()
+                        + self.broker.submit_count()
                         >= self.limit
                     {
                         peer.reject("submission_overload");
@@ -895,7 +906,7 @@ pub(crate) fn serve_pinned(
             return;
         }
     };
-    let mut tws_sessions = BTreeMap::new();
+    let broker_wake = wake.clone();
     let mut http_pool = match OrderHttpPool::open(
         fold.view(),
         &host_overrides,
@@ -945,6 +956,21 @@ pub(crate) fn serve_pinned(
         if stop.is_stopped() {
             break;
         }
+        inbox.broker.collect(&mut inbox.complete);
+        for (dispatch, result, time) in inbox.broker.service(&writer, &stop) {
+            dispatch.finish(
+                result,
+                time,
+                &writer,
+                &mut reader,
+                &mut fold,
+                &mut authority,
+                &stop,
+            );
+        }
+        if stop.is_stopped() {
+            break;
+        }
         if !replay_ready(&mut authority, &writer, &mut reader, &mut fold, &stop) {
             break;
         }
@@ -980,7 +1006,7 @@ pub(crate) fn serve_pinned(
             &creds,
             &host_overrides,
             tws_cfg.as_ref(),
-            &mut tws_sessions,
+            &broker_wake,
             &mut http_pool,
             &governor,
             &stop,
@@ -988,6 +1014,17 @@ pub(crate) fn serve_pinned(
             &mut authority,
             &mut lane,
             &mut inbox,
+        );
+    }
+    for dispatch in inbox.broker.drain() {
+        dispatch.finish(
+            uncertain("stopped before TWS reply"),
+            None,
+            &writer,
+            &mut reader,
+            &mut fold,
+            &mut authority,
+            &stop,
         );
     }
     lane.join(&stop);
@@ -1069,11 +1106,11 @@ fn handle_order(
     pending: PendingSubmission,
     reader: &mut TapeReader,
     fold: &mut Fold,
-    writer: &TapeWriter,
+    writer: &Arc<TapeWriter>,
     creds: &Credentials,
     host_overrides: &BTreeMap<String, String>,
     tws_cfg: Option<&TwsConfig>,
-    tws_sessions: &mut BTreeMap<String, TwsOrderSession>,
+    broker_wake: &wire::poll::WakeHandle,
     http_pool: &mut OrderHttpPool,
     governor: &RateGovernor,
     stop: &StopSignal,
@@ -1117,7 +1154,7 @@ fn handle_order(
     // - `TwsProto`: from existing `TwsOrderSession` -> `req["body"]["account"]` -> existing `View` account.
     let account_owned: String = match ep_cfg_opt.as_ref().map(|c| c.transport) {
         Some(OrderTransport::TwsProto) => {
-            if let Some(sess) = tws_sessions.get(&resolved_host) {
+            if let Some(sess) = inbox.broker.live.get(&resolved_host) {
                 if let Some(body_acct) = req
                     .get("body")
                     .and_then(|b| b.get("account"))
@@ -1537,7 +1574,7 @@ fn handle_order(
             }
         }
         if !matches!(
-            fold.view().check_account_conservation(origin, account),
+            fold.view().check_pool_conservation(origin, account, &asset),
             Verdict::Established { .. }
         ) {
             refuse_pre_send(
@@ -1682,6 +1719,30 @@ fn handle_order(
             return;
         }
     }
+    match governor.order_wait(origin, priority) {
+        Ok(None) => {}
+        Ok(Some(wait)) => {
+            let ready = Instant::now() + wait;
+            if ready >= deadline_instant {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    "deadline_expired_in_rate_governor",
+                );
+            } else {
+                inbox.deferred.push((ready, priority, pending));
+            }
+            return;
+        }
+        Err(err) => {
+            let _ = pending.reply(false, err);
+            return;
+        }
+    }
     let http_connection = if matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
         let (host, port) = split_host_port(&resolved_host, 443);
         if !authority.endpoint(fold.view(), origin, account, host, port) {
@@ -1691,30 +1752,6 @@ fn handle_order(
         if lane.full() {
             let _ = pending.reply(false, "http_capacity_exhausted");
             return;
-        }
-        match governor.order_wait(origin, priority) {
-            Ok(None) => {}
-            Ok(Some(wait)) => {
-                let ready = Instant::now() + wait;
-                if ready >= deadline_instant {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        "deadline_expired_in_rate_governor",
-                    );
-                } else {
-                    inbox.deferred.push((ready, priority, pending));
-                }
-                return;
-            }
-            Err(err) => {
-                let _ = pending.reply(false, err);
-                return;
-            }
         }
         match http_pool.take(origin, host, port) {
             Ok(Some(conn)) => Some(conn),
@@ -1748,30 +1785,34 @@ fn handle_order(
         if let Some(ch) = ep_cfg.ack_channel.as_deref() {
             ack_ch = ch;
         }
-        if !tws_sessions.contains_key(&resolved_host) {
-            match TwsOrderSession::connect(&resolved_host, tws_cfg, writer, origin, ack_ch, stop) {
-                Ok(sess) => {
-                    if !replay_ready(authority, writer, reader, fold, stop) {
-                        let _ = pending.reply(false, "tape_catchup_failed");
-                        return;
-                    }
-                    tws_sessions.insert(resolved_host.clone(), sess);
-                }
-                Err(err) => {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        &err,
-                    );
-                    return;
+        if !inbox.broker.live.contains_key(&resolved_host) {
+            let ctx = broker::SetupContext {
+                cfg: tws_cfg.cloned(),
+                writer: writer.clone(),
+                stop: stop.clone(),
+                wake: broker_wake.clone(),
+            };
+            match inbox.broker.connect(&resolved_host, origin, ack_ch, ctx) {
+                Ok(()) => inbox
+                    .broker
+                    .waiting
+                    .push((deadline_instant, resolved_host, pending)),
+                Err(e) => {
+                    let _ = pending.reply(false, &format!("tws_connector: {e}"));
                 }
             }
+            return;
         }
-        let live_acct = &tws_sessions.get(&resolved_host).expect("connected").account;
+        let sess = &inbox.broker.live[&resolved_host];
+        if sess.origin != origin
+            || sess.channel != ack_ch
+            || sess.broken
+            || inbox.broker.submit_count() >= inbox.limit
+        {
+            let _ = pending.reply(false, "tws_session_or_capacity");
+            return;
+        }
+        let live_acct = &sess.account;
         if account.is_empty() || live_acct != account {
             let _ = pending.reply(false, "account_mismatch");
             return;
@@ -1787,8 +1828,9 @@ fn handle_order(
                 .and_then(Value::as_str)
                 .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target));
             let address = raw_id.and_then(|target| {
-                let client = tws_sessions.get(&resolved_host)?.client_id;
-                fold.view().cancellation_address(origin, account, &client.to_string(), target)
+                let client = inbox.broker.live.get(&resolved_host)?.client_id;
+                fold.view()
+                    .cancellation_address(origin, account, &client.to_string(), target)
             });
             let Some(Ok(oid)) = address.map(str::parse::<i32>) else {
                 refuse_pre_send(
@@ -1802,6 +1844,13 @@ fn handle_order(
                 );
                 return;
             };
+            if inbox.broker.live[&resolved_host]
+                .pending
+                .contains_key(&(oid, true))
+            {
+                let _ = pending.reply(false, "cancel_already_pending");
+                return;
+            }
             Some(oid)
         } else {
             None
@@ -1876,17 +1925,25 @@ fn handle_order(
         }
     }
     if is_cancel {
-        if let Some(client)=req.get("cancel_client_order_id").and_then(Value::as_str) {
-            intent_meta["cancel_client_order_id"]=json!(client);
+        if let Some(client) = req.get("cancel_client_order_id").and_then(Value::as_str) {
+            intent_meta["cancel_client_order_id"] = json!(client);
         }
         // The addressed venue order and the cancellation's own client ID
         // occupy distinct namespaces. Retain all batch members, never just #0.
-        let mut targets=Vec::new();
-        if let Some(target_id)=extract_endpoint_id_param(&ep_cfg,method,target){targets.push(target_id);}
-        if let Some(ids)=req.get("body").and_then(|b|b.get("order_ids")).and_then(Value::as_array){
+        let mut targets = Vec::new();
+        if let Some(target_id) = extract_endpoint_id_param(&ep_cfg, method, target) {
+            targets.push(target_id);
+        }
+        if let Some(ids) = req
+            .get("body")
+            .and_then(|b| b.get("order_ids"))
+            .and_then(Value::as_array)
+        {
             targets.extend(ids.iter().filter_map(Value::as_str));
         }
-        if !targets.is_empty(){intent_meta["cancel_order_ids"]=json!(targets);}
+        if !targets.is_empty() {
+            intent_meta["cancel_order_ids"] = json!(targets);
+        }
     }
     if let Some(decision) = req.get("economic_decision") {
         intent_meta["economic_decision"] = decision.clone();
@@ -1961,7 +2018,6 @@ fn handle_order(
         deadline_mono,
         deadline_instant,
     );
-    let mut response_ns = None;
     let (status, accepted, detail, ack_frames): (
         DispatchStatus,
         bool,
@@ -2108,7 +2164,7 @@ fn handle_order(
             }
         }
         OrderTransport::TwsProto => {
-            let Some(sess) = tws_sessions.get_mut(&resolved_host) else {
+            let Some(sess) = inbox.broker.live.get_mut(&resolved_host) else {
                 refuse_pre_send(
                     pending,
                     writer,
@@ -2201,42 +2257,72 @@ fn handle_order(
                 );
                 return;
             }
-            if let Err(err) = sess
-                .conn
-                .send_frame_tracked(&wire_payload, stop.flag(), &mut probe)
-            {
-                if probe.attempt().is_none() {
-                    refuse_pre_send(
+            if is_cancel {
+                let post = req.get("post_cancel_encumbrance").and_then(read_json_q);
+                if let Err(why) = verify_cancel(
+                    fold.view(),
+                    &ep_cfg,
+                    origin,
+                    account,
+                    &asset,
+                    method,
+                    target,
+                    &req,
+                    post.as_ref(),
+                ) {
+                    refuse_pre_send(pending, writer, stop, client_order_id, origin, account, why);
+                    return;
+                }
+            }
+            if sess.pending.contains_key(&(tws_order_id, is_cancel)) {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    "repeated_broker_id",
+                );
+                return;
+            }
+            match governor.write_order(origin, priority, deadline_instant, stop, || {
+                if !is_cancel && !authority.can_write(fold.view()) {
+                    return Err(io::Error::other("verifier expired at broker write"));
+                }
+                sess.conn
+                    .send_frame_tracked(&wire_payload, stop.flag(), &mut probe)
+            }) {
+                Ok(Ok(())) => {
+                    let dispatch = Dispatch {
                         pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        &format!("tws_pre_send: {err}"),
+                        client_order_id: client_order_id.into(),
+                        origin: origin.into(),
+                        account: account.into(),
+                        host: resolved_host,
+                        port: 0,
+                        ack_channel: ep_cfg.ack_channel.clone(),
+                        run_id,
+                        intent_seq,
+                        probe,
+                    };
+                    sess.pending.insert(
+                        (tws_order_id, is_cancel),
+                        (Instant::now() + Duration::from_secs(5), dispatch),
                     );
                     return;
                 }
-                tws_sessions.remove(&resolved_host);
-                (
-                    DispatchStatus::WireUncertain,
-                    true,
-                    format!("wire_uncertain: tws_send: {err}"),
-                    Vec::new(),
-                )
-            } else {
-                let reply = read_tws_response(
-                    &mut sess.conn,
-                    tws_order_id,
-                    is_cancel,
-                    deadline_instant,
-                    stop,
-                );
-                response_ns = reply.response_ns;
-                if reply.disconnected {
-                    tws_sessions.remove(&resolved_host);
+                Ok(Err(err)) if probe.attempt().is_some() => {
+                    sess.broken = true;
+                    uncertain(&format!("tws_send: {err}"))
                 }
-                (reply.status, reply.accepted, reply.detail, reply.frames)
+                Ok(Err(err)) => (
+                    DispatchStatus::PreSendRefused,
+                    false,
+                    format!("tws_pre_send: {err}"),
+                    vec![],
+                ),
+                Err(reason) => (DispatchStatus::PreSendRefused, false, reason.into(), vec![]),
             }
         }
     };
@@ -2255,7 +2341,7 @@ fn handle_order(
     }
     .finish(
         (status, accepted, detail, ack_frames),
-        response_ns,
+        None,
         writer,
         reader,
         fold,
@@ -2419,178 +2505,6 @@ impl Dispatch {
     }
 }
 
-struct TwsReply {
-    status: DispatchStatus,
-    accepted: bool,
-    detail: String,
-    frames: Vec<(u16, Vec<u8>)>,
-    response_ns: Option<u64>,
-    disconnected: bool,
-}
-
-// A session also carries unrelated status, warning and market-data frames. Timestamp
-// each return before decoding, retaining only the first decisive match for this act.
-fn read_tws_response(
-    conn: &mut TwsConnection,
-    tws_order_id: i32,
-    is_cancel: bool,
-    deadline_instant: Instant,
-    stop: &StopSignal,
-) -> TwsReply {
-    let mut response_ns = None;
-    let mut disconnected = false;
-    let mut frames: Vec<(u16, Vec<u8>)> = Vec::new();
-    let mut outcome: Option<(DispatchStatus, bool, String)> = None;
-    let wait_until = deadline_instant.min(Instant::now() + Duration::from_secs(5));
-    while Instant::now() < wait_until && !stop.is_stopped() {
-        match conn.read_frame(stop.flag()) {
-            Ok(raw) => {
-                let received = clock::now().monotonic_ns;
-                let decoded = codec::ibkr::decode_v228(&raw);
-                frames.push((0, raw));
-                if let Ok(msg) = decoded {
-                    match msg {
-                        TwsMessage::OpenOrder(oo)
-                            if !is_cancel
-                                && oo.order_id == Some(tws_order_id)
-                                && !oo.order.what_if =>
-                        {
-                            response_ns.get_or_insert(received);
-                            outcome = Some((
-                                DispatchStatus::Accepted,
-                                true,
-                                format!("tws accepted order_id={tws_order_id}"),
-                            ));
-                            break;
-                        }
-                        TwsMessage::OrderStatus {
-                            order_id: Some(id),
-                            status: Some(st),
-                            ..
-                        } if id == tws_order_id => {
-                            if is_cancel
-                                && matches!(st.as_str(), "Cancelled" | "ApiCancelled" | "Inactive")
-                            {
-                                response_ns.get_or_insert(received);
-                                outcome = Some((
-                                    DispatchStatus::Accepted,
-                                    true,
-                                    format!("tws canceled order_id={tws_order_id}"),
-                                ));
-                                break;
-                            }
-                            if !is_cancel
-                                && matches!(st.as_str(), "PreSubmitted" | "Submitted" | "Filled")
-                            {
-                                response_ns.get_or_insert(received);
-                                outcome = Some((
-                                    DispatchStatus::Accepted,
-                                    true,
-                                    format!("tws {st} order_id={tws_order_id}"),
-                                ));
-                            }
-                        }
-                        TwsMessage::ErrorMessage {
-                            id: Some(id),
-                            error_code: Some(code),
-                            error_msg,
-                            ..
-                        } if id == tws_order_id => {
-                            let mut emsg = String::new();
-                            if let Some(m) = error_msg {
-                                emsg = m;
-                            }
-                            if is_cancel && code == 202 {
-                                response_ns.get_or_insert(received);
-                                outcome = Some((
-                                    DispatchStatus::Accepted,
-                                    true,
-                                    format!("tws 202 canceled order_id={tws_order_id}"),
-                                ));
-                            } else if !(2100..=2199).contains(&code) && code != 399 {
-                                response_ns.get_or_insert(received);
-                                outcome = Some((
-                                    DispatchStatus::VenueRejected,
-                                    false,
-                                    format!("tws {code} rejected ({emsg})"),
-                                ));
-                                break;
-                            }
-                        }
-                        TwsMessage::ManagedAccounts { .. }
-                        | TwsMessage::NextValidId { .. }
-                        | TwsMessage::ErrorMessage { .. }
-                        | TwsMessage::TickPrice { .. }
-                        | TwsMessage::TickSize { .. }
-                        | TwsMessage::TickString { .. }
-                        | TwsMessage::TickGeneric { .. }
-                        | TwsMessage::TickSnapshotEnd { .. }
-                        | TwsMessage::MarketDataType { .. }
-                        | TwsMessage::MarketDepth { .. }
-                        | TwsMessage::OrderStatus { .. }
-                        | TwsMessage::OpenOrder(_)
-                        | TwsMessage::AccountValue { .. }
-                        | TwsMessage::PortfolioValue { .. }
-                        | TwsMessage::AccountUpdateTime { .. }
-                        | TwsMessage::AccountDataEnd { .. }
-                        | TwsMessage::ContractData { .. }
-                        | TwsMessage::ContractDataEnd { .. }
-                        | TwsMessage::ExecutionDetails(_)
-                        | TwsMessage::ExecutionDetailsEnd { .. }
-                        | TwsMessage::CommissionReport { .. }
-                        | TwsMessage::Position { .. }
-                        | TwsMessage::PositionEnd
-                        | TwsMessage::OpenOrdersEnd
-                        | TwsMessage::CompletedOrdersEnd
-                        | TwsMessage::AccountSummary { .. }
-                        | TwsMessage::AccountSummaryEnd { .. }
-                        | TwsMessage::SecDefOptParameter { .. }
-                        | TwsMessage::SecDefOptParameterEnd { .. }
-                        | TwsMessage::CurrentTime { .. }
-                        | TwsMessage::CurrentTimeInMillis { .. }
-                        | TwsMessage::ConfigResponse { .. }
-                        | TwsMessage::OtherDocumented { .. } => {}
-                    }
-                }
-            }
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if outcome.is_some() {
-                    break;
-                }
-                continue;
-            }
-            Err(err) => {
-                disconnected = true;
-                outcome = Some((
-                    DispatchStatus::WireUncertain,
-                    true,
-                    format!("wire_uncertain: tws_read: {err}"),
-                ));
-                break;
-            }
-        }
-    }
-    let (status, accepted, detail) = match outcome {
-        Some(result) => result,
-        None => (
-            DispatchStatus::WireUncertain,
-            true,
-            "wire_uncertain: tws_ack_timeout".to_owned(),
-        ),
-    };
-    TwsReply {
-        status,
-        accepted,
-        detail,
-        frames,
-        response_ns,
-        disconnected,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2674,25 +2588,70 @@ mod tests {
         let mut probe = WriteProbe::new(|| clock::now().monotonic_ns, u64::MAX, deadline);
         conn.send_frame_tracked(&cancel, stop.flag(), &mut probe)
             .expect("write");
-        let reply = read_tws_response(&mut conn, 101, true, deadline, &stop);
-        assert_eq!(reply.status, DispatchStatus::Accepted);
-        assert_eq!(reply.frames.len(), 3);
-        let response = reply.response_ns.expect("decisive response");
-        let attempt = probe.attempt().expect("write clock");
+        conn.nonblocking().expect("nonblocking");
+        let (poll, _wake) = WakeablePoll::new().unwrap();
+        let mut read_match = || loop {
+            match conn.read_frame(stop.flag()) {
+                Ok(raw) => {
+                    let at = clock::now().monotonic_ns;
+                    return (
+                        broker::response(codec::ibkr::decode_v228(&raw).unwrap())
+                            .unwrap()
+                            .0,
+                        at,
+                    );
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline);
+                    poll.wait(
+                        &conn,
+                        deadline
+                            .checked_duration_since(Instant::now())
+                            .or(Some(Duration::ZERO)),
+                    )
+                    .unwrap();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(read_match().0, (101, false));
+        assert_eq!(read_match().0, (102, true));
+        let (key, response) = read_match();
+        assert_eq!(key, (101, true));
+        let attempt = probe.attempt().unwrap();
         assert!(
             attempt.flushed && attempt.start_ns <= attempt.end_ns && attempt.end_ns <= response
         );
         conn.send_frame(&cancel).expect("second request");
-        let timeout = read_tws_response(
-            &mut conn,
-            101,
-            true,
-            Instant::now() + Duration::from_millis(150),
-            &stop,
-        );
-        assert_eq!(timeout.frames.len(), 1);
-        assert_eq!(timeout.status, DispatchStatus::WireUncertain);
-        assert!(timeout.response_ns.is_none());
+        // An unmatched order cannot hold the caller in a receive loop.
+        let mut seen = false;
+        loop {
+            match conn.read_frame(stop.flag()) {
+                Ok(raw) => {
+                    assert_eq!(
+                        broker::response(codec::ibkr::decode_v228(&raw).unwrap())
+                            .unwrap()
+                            .0,
+                        (101, false)
+                    );
+                    seen = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if seen {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    poll.wait(
+                        &conn,
+                        deadline
+                            .checked_duration_since(Instant::now())
+                            .or(Some(Duration::ZERO)),
+                    )
+                    .unwrap();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
         tx.send(()).expect("release peer");
         assert!(peer.join().expect("join") <= response);
     }

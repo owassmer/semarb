@@ -1065,13 +1065,13 @@ fn all_law_moments(
     Verdict::Established { checked: moments }
 }
 
-/// Derive every law's gains, holding times and transition probabilities from one economic model.
-/// Funding is evaluated before probabilities, so assigning a losing path probability zero cannot
-/// remove it from structural solvency checks.
-pub fn derive_policy_moments(
+/// Cash-derived gain intervals in action/outcome order, before probability
+/// weighting. This checks every structural path including zero-mass paths;
+/// it deliberately does not assert feasibility of any probability law.
+pub fn derive_path_gains(
     model: &PolicyModel,
     terms: u64,
-) -> Verdict<Vec<Vec<PolicyActionMoments>>> {
+) -> Verdict<Vec<Vec<LogInterval>>> {
     let state_values = match check_state_domains(model) {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
@@ -1090,7 +1090,17 @@ pub fn derive_policy_moments(
             violation,
         } => return refuted(kind, loc, violation),
     }
-    let gains = match all_action_gains(model, &state_values, terms) {
+    all_action_gains(model, &state_values, terms)
+}
+
+/// Derive every law's gains, holding times and transition probabilities from one economic model.
+/// Funding is evaluated before probabilities, so assigning a losing path probability zero cannot
+/// remove it from structural solvency checks.
+pub fn derive_policy_moments(
+    model: &PolicyModel,
+    terms: u64,
+) -> Verdict<Vec<Vec<PolicyActionMoments>>> {
+    let gains = match derive_path_gains(model, terms) {
         Verdict::Established { checked } => checked,
         Verdict::Refuted {
             kind,

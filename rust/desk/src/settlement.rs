@@ -25,6 +25,8 @@ pub mod observation;
 pub mod reader;
 pub mod response;
 pub mod score;
+pub mod support;
+pub mod success;
 
 /// A prospectively issued payout forecast and its subsequently observed settlement, if any.
 pub struct Issued {

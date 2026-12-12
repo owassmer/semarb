@@ -74,14 +74,22 @@ impl Submissions {
 
     fn bind_at(tape_dir: &Path, name: &str, max_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(tape_dir)?;
-        let _ = fs::set_permissions(tape_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(tape_dir, fs::Permissions::from_mode(0o700))?;
         let path = tape_dir.join(name);
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        // bind(2) creates a name before listen(2). Publish only a ready
+        // listener; retrying a submission is not a safe readiness protocol.
+        // The tape writer holds the exclusive directory lock. Keep staging
+        // names shorter than the public names for sockaddr_un path limits.
+        let staging = tape_dir.join(if name == SOCKET_NAME { ".orders" } else { ".records" });
+        match fs::remove_file(&staging) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let listener = UnixListener::bind(&staging)?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
+        fs::rename(staging, &path)?;
         Ok(Self {
             path,
             listener,
@@ -246,6 +254,12 @@ impl Submitter {
 
     /// Submit `payload` and wait for `capture`'s post-validation, post-WAL reply.
     pub fn send(&self, payload: &[u8]) -> io::Result<String> {
+        self.begin(payload)?.finish()
+    }
+
+    /// Submit a complete frame without waiting for venue feedback. A caller
+    /// may then wait on physical WAL order before submitting the next leg.
+    pub fn begin(&self, payload: &[u8]) -> io::Result<PendingReply> {
         if payload.len() > self.max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -261,8 +275,54 @@ impl Submitter {
         stream.write_all(&len.to_le_bytes())?;
         stream.write_all(payload)?;
         stream.flush()?;
+        Ok(PendingReply {
+            stream,
+            status: None,
+        })
+    }
+}
+
+pub struct PendingReply {
+    stream: UnixStream,
+    status: Option<u8>,
+}
+impl PendingReply {
+    pub fn ready(&mut self) -> io::Result<bool> {
+        if self.status.is_some() {
+            return Ok(true);
+        }
+        self.stream.set_nonblocking(true)?;
+        let mut byte = [0; 1];
+        let read = self.stream.read(&mut byte);
+        self.stream.set_nonblocking(false)?;
+        match read {
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "custody closed before receipt",
+            )),
+            Ok(_) => {
+                self.status = Some(byte[0]);
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    pub fn finish(self) -> io::Result<String> {
+        let mut stream = self.stream;
         let mut status = [0u8; 1];
-        stream.read_exact(&mut status)?;
+        if let Some(byte) = self.status {
+            status[0] = byte;
+        } else {
+            stream.read_exact(&mut status)?;
+        }
         let mut rlen_buf = [0u8; 4];
         stream.read_exact(&mut rlen_buf)?;
         let rlen = usize::try_from(u32::from_le_bytes(rlen_buf))

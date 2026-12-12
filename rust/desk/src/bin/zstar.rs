@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]
-//! zstar rfq TAPE OUT.csv DURATION_SECONDS
+//! zstar rfq TAPE OUT.csv DURATION_SECONDS [--selections OUT.jsonl]
 //! zstar lag TAPE OUT.csv --under "REGISTRY=CODE" [--under "REGISTRY=CODE" ...] [--max-rss-mb N]
 //!           [--only ORIGIN:CHANNEL ...] [--duration-s N] [--reference-fold]
 //! ```
@@ -81,13 +81,15 @@ mod paired;
 mod quote_projection;
 #[path = "zstar/rfq.rs"]
 mod rfq;
+#[path = "zstar/scenarios.rs"]
+mod scenarios;
 #[path = "zstar/source.rs"]
 mod source;
 
 use quote_projection::{Ancestry, Projection};
 
 const USAGE: &str =
-    "usage: zstar intervention PANEL.json\n       zstar source TAPE PLAN.json CLOSE_EPOCH_S\n       zstar basis TAPE PLAN.json CLOSE_EPOCH_S PAIRS SEED\n       zstar paired TAPE PLAN.json EXCLUSIVE_TAIL NEW_DIRECTORY\n       zstar observe TAPE PLAN.json\n       zstar executions ORDER_ARCHIVE.json\n       zstar factors TAPE PLAN.json NEW_OUTPUT_DIR\n       zstar condition TAPE MODEL DOMAIN.json PROFILE.json PANEL.json\n       zstar initialize SEED NEW_MODEL\n       zstar forecast TAPE MODEL DOMAIN.json [FAMILY.json]\n       zstar learn TAPE INITIAL_MODEL RATE\n       zstar score TAPE LOG_SERIES_TERMS\n       zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]\n       zstar rfq TAPE OUT.csv DURATION_SECONDS\n       zstar lag TAPE OUT.csv --under \"REGISTRY=CODE\" [--under ...] [--max-rss-mb N] \
+    "usage: zstar scenarios STUDY.json NEW.jsonl [--profile | --public-segment FILE.zst PREFIX_CLOCKS REGISTRY START_NS END_NS STUDY_SHA256]\n       zstar intervention PANEL.json\n       zstar source TAPE PLAN.json CLOSE_EPOCH_S\n       zstar basis TAPE PLAN.json CLOSE_EPOCH_S PAIRS SEED\n       zstar paired TAPE PLAN.json EXCLUSIVE_TAIL NEW_DIRECTORY\n       zstar observe TAPE PLAN.json\n       zstar executions ORDER_ARCHIVE.json\n       zstar factors TAPE PLAN.json NEW_OUTPUT_DIR\n       zstar condition TAPE MODEL DOMAIN.json PROFILE.json PANEL.json\n       zstar initialize SEED NEW_MODEL\n       zstar forecast TAPE MODEL DOMAIN.json [FAMILY.json]\n       zstar learn TAPE INITIAL_MODEL RATE\n       zstar score TAPE LOG_SERIES_TERMS\n       zstar openings TAPE OUT.csv DURATION_SECONDS [--start-cut BEGAN_SEQ] [--only ORIGIN:CHANNEL ...]\n       zstar rfq TAPE OUT.csv DURATION_SECONDS [--selections OUT.jsonl]\n       zstar lag TAPE OUT.csv --under \"REGISTRY=CODE\" [--under ...] [--max-rss-mb N] \
        [--only ORIGIN:CHANNEL ...] [--duration-s N] [--reference-fold]";
 
 /// The process's resident memory in MiB, where the host states it in `/proc/self/statm` (pages of
@@ -920,6 +922,7 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or_else(|| USAGE.to_owned())?;
     match cmd.as_str() {
+        "scenarios" => scenarios::run(&args.collect::<Vec<_>>()),
         "source" => source::run(&args.collect::<Vec<_>>()),
         "intervention" => executions::intervention::run(&args.collect::<Vec<_>>()),
         "basis" => basis::run(&args.collect::<Vec<_>>()),
@@ -939,10 +942,13 @@ fn run() -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|e| format!("{cmd} duration: {e}"))?;
             if cmd == "rfq" {
-                if args.next().is_some() {
-                    return Err(USAGE.to_owned());
-                }
-                return rfq::export(Path::new(&tape), Path::new(&out), seconds);
+                let flags = args.collect::<Vec<_>>();
+                let selections = match flags.as_slice() {
+                    [] => None,
+                    [flag, file] if flag == "--selections" => Some(Path::new(file)),
+                    _ => return Err(USAGE.to_owned()),
+                };
+                return rfq::export(Path::new(&tape), Path::new(&out), seconds, selections);
             }
             let mut only = BTreeSet::new();
             let mut start_cut = 0;

@@ -82,6 +82,10 @@ pub const VERIFIER_CHANNEL: &str = "order/verifier";
 pub struct Verifier {
     pub protocol: String,
     pub binary_sha256: [u8; 32],
+    /// Independently pinned public designs, including the transport hypothesis.
+    /// No plan means no statistical execution authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_plans: Option<Vec<[u8; 32]>>,
     pub run_id: u64,
 }
 
@@ -117,6 +121,9 @@ impl Verifier {
             || v.protocol != crate::admission::PROTOCOL
             || v.run_id == 0
             || v.binary_sha256 == [0; 32]
+            || v.execution_plans.as_ref().is_some_and(|p| {
+                p.is_empty() || p.contains(&[0; 32]) || p.windows(2).any(|w| w[0] >= w[1])
+            })
         {
             return Err("invalid verifier protocol or identity".into());
         }

@@ -5,6 +5,7 @@
 
 pub mod accounting;
 pub mod coinbase;
+pub mod delivery;
 pub mod global_discovery;
 pub mod gzip;
 pub mod ibkr;
@@ -18,6 +19,7 @@ pub mod num;
 pub mod order_wire;
 pub mod pmus;
 pub mod provenance;
+pub mod release;
 pub mod sources;
 pub mod terms;
 
@@ -167,6 +169,7 @@ pub struct SessionDecoder {
     /// Per-stream Kalshi `ws/v2` `use_yes_price` subscription flag captured strictly from
     /// outbound `Direction::Out` `cmd == "subscribe"` frames (defaults to `false` = NO-price mode).
     kalshi_use_yes_price: std::collections::BTreeMap<u64, bool>,
+    kalshi_books: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
 impl SessionDecoder {

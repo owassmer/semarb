@@ -27,7 +27,17 @@ pub struct TwsConnection {
     pub handshake: TwsHandshake,
 }
 
+impl std::os::fd::AsFd for TwsConnection {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.tcp.as_fd()
+    }
+}
 impl TwsConnection {
+    /// After StartApi, the custody reactor owns every read and write.
+    pub fn nonblocking(&self) -> io::Result<()> {
+        self.tcp.set_nonblocking(true)
+    }
+
     /// Connect to IBKR Gateway, register the socket via `on_socket` before handshake I/O,
     /// perform the `API\0` version handshake, and send `StartApi` (msg 271).
     #[allow(clippy::too_many_arguments)]

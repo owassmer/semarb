@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use codec::FRAME_KIND_HISTORY_COMPLETE;
@@ -124,370 +124,11 @@ fn gunzip_strict(resp: Response) -> Result<(u16, Vec<u8>), String> {
     }
 }
 
-/// Thread-safe, `O(1)` version-stamped symbol discovery bus connecting REST discovery to both
-/// fixed-shard and dynamically capacity-scaled WebSocket connection pools.
-///
-/// Hot WebSocket read loops check [`SymbolBus::version`] (one atomic load) instead of cloning
-/// tens of thousands of symbol strings on every incoming tick, eliminating hot-path CPU spikes
-/// and server-side subscription buffer overflows.
-pub struct SymbolBus {
-    symbols: RwLock<Vec<String>>,
-    index: RwLock<BTreeSet<String>>,
-    sources: Mutex<BTreeMap<String, BTreeSet<String>>>,
-    /// Live WS-declared symbols mapped to optional `close_ts` (Unix seconds) so ephemeral
-    /// contracts (including MVE combinations) enter L2 immediately and retire cleanly on close or
-    /// settlement without arbitrary exclusions or unbounded set growth.
-    live_declared: Mutex<BTreeMap<String, Option<u64>>>,
-    version: AtomicU64,
-    /// Incremented ONLY when symbols are removed/compacted (invalidating slot index positions);
-    /// append-only additions leave `rewrite_epoch` unchanged so already-filled RangeSlots skip
-    /// sync in O(1) without locking or cloning.
-    rewrite_epoch: AtomicU64,
-    sym_len: AtomicUsize,
-    wakes: Mutex<Vec<WakeHandle>>,
-}
-
-impl Default for SymbolBus {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SymbolBus {
-    pub fn new() -> Self {
-        Self {
-            symbols: RwLock::new(Vec::new()),
-            index: RwLock::new(BTreeSet::new()),
-            sources: Mutex::new(BTreeMap::new()),
-            live_declared: Mutex::new(BTreeMap::new()),
-            version: AtomicU64::new(0),
-            rewrite_epoch: AtomicU64::new(0),
-            sym_len: AtomicUsize::new(0),
-            wakes: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
-    }
-
-    /// Lock-free `(version, rewrite_epoch, len)` snapshot for O(1) per-slot sync filtering.
-    pub fn state_stamps(&self) -> (u64, u64, usize) {
-        let ver = self.version.load(Ordering::Acquire);
-        let rewrite = self.rewrite_epoch.load(Ordering::Acquire);
-        let len = self.sym_len.load(Ordering::Acquire);
-        (ver, rewrite, len)
-    }
-
-    pub fn len(&self) -> usize {
-        self.sym_len.load(Ordering::Acquire)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn register_wake(&self, wake: WakeHandle) {
-        if let Ok(mut w) = self.wakes.lock() {
-            w.push(wake);
-        }
-    }
-
-    fn wake_all(&self) {
-        if let Ok(w) = self.wakes.lock() {
-            for h in w.iter() {
-                let _ = h.wake();
-            }
-        }
-    }
-
-    /// Monotonically merge newly discovered symbols mid-walk without removing any live symbol
-    /// (preventing mid-pagination unsubscribe/resubscribe thrashing).
-    pub fn publish_merge(&self, partial: &[String]) {
-        if partial.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
-            for s in partial {
-                if !s.is_empty() && idx.insert(s.clone()) {
-                    syms.push(s.clone());
-                    changed = true;
-                }
-            }
-            if changed {
-                self.sym_len.store(syms.len(), Ordering::Release);
-            }
-        }
-        if changed {
-            self.version.fetch_add(1, Ordering::Release);
-            self.wake_all();
-        }
-    }
-
-    /// Atomically reconcile one named REST discovery source (e.g., `rest/events_open` vs
-    /// `rest/events_unopened`) after an unbroken walk to EOF. The active symbol list is the exact
-    /// union across ALL declared REST sources plus any live WS-announced symbols, preserving
-    /// stable slot indices for surviving symbols and pruning only symbols absent everywhere.
-    pub fn publish_source_complete(&self, source_key: &str, complete: &[String]) {
-        let mut union: BTreeSet<String> = BTreeSet::new();
-        let src_set: BTreeSet<String> = complete
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect();
-        if let Ok(mut sources) = self.sources.lock() {
-            sources.insert(source_key.to_owned(), src_set);
-            for s in sources.values() {
-                union.extend(s.iter().cloned());
-            }
-        }
-        if let Ok(mut live) = self.live_declared.lock() {
-            let now_secs = clock::now().wall_ns / 1_000_000_000;
-            // Once a REST source adopts a live-declared symbol, or once its declared `close_ts`
-            // has elapsed, retire it from `live_declared` cleanly without unbounded growth.
-            live.retain(|sym, close_ts| {
-                if union.contains(sym) {
-                    return false;
-                }
-                !matches!(*close_ts, Some(exp) if now_secs > exp)
-            });
-            union.extend(live.keys().cloned());
-        }
-        if union.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        let mut rewrote = false;
-        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
-            let old_len = syms.len();
-            syms.retain(|s| union.contains(s.as_str()));
-            if syms.len() != old_len {
-                idx.clear();
-                for s in syms.iter() {
-                    idx.insert(s.clone());
-                }
-                changed = true;
-                rewrote = true;
-            }
-            for s in complete {
-                if !s.is_empty() && idx.insert(s.clone()) {
-                    syms.push(s.clone());
-                    changed = true;
-                }
-            }
-            for s in &union {
-                if idx.insert(s.clone()) {
-                    syms.push(s.clone());
-                    changed = true;
-                }
-            }
-            if changed {
-                if rewrote {
-                    self.rewrite_epoch.fetch_add(1, Ordering::Release);
-                }
-                self.sym_len.store(syms.len(), Ordering::Release);
-            }
-        }
-        if changed {
-            self.version.fetch_add(1, Ordering::Release);
-            self.wake_all();
-        }
-    }
-
-    /// Immediately admit a newly declared/activated symbol arriving on a live WebSocket lifecycle
-    /// stream (optionally carrying its declared `close_ts` Unix epoch seconds for expiry cleanup)
-    /// and wake every dynamic/sharded WS worker in sub-millisecond time.
-    pub fn publish_live_declared_with_expiry(&self, symbol: &str, close_ts_secs: Option<u64>) {
-        if symbol.is_empty() {
-            return;
-        }
-        if let Ok(mut live) = self.live_declared.lock() {
-            match live.get_mut(symbol) {
-                Some(existing) => {
-                    if close_ts_secs.is_some() {
-                        *existing = close_ts_secs;
-                    }
-                }
-                None => {
-                    live.insert(symbol.to_owned(), close_ts_secs);
-                }
-            }
-        }
-        let mut changed = false;
-        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
-            if idx.insert(symbol.to_owned()) {
-                syms.push(symbol.to_owned());
-                changed = true;
-                self.sym_len.store(syms.len(), Ordering::Release);
-            }
-        }
-        if changed {
-            self.version.fetch_add(1, Ordering::Release);
-            self.wake_all();
-        }
-    }
-
-    /// Immediately admit a newly declared/activated symbol arriving on a live WebSocket lifecycle
-    /// stream and wake every dynamic/sharded WS worker in sub-millisecond time.
-    pub fn publish_live_declared(&self, symbol: &str) {
-        self.publish_live_declared_with_expiry(symbol, None);
-    }
-
-    /// Retire every live-declared symbol whose declared `close_ts` has strictly passed
-    /// `now_secs` (and is not held by an active REST discovery source).
-    pub fn prune_expired_live_declared(&self, now_secs: u64) -> usize {
-        let expired: Vec<String> = match self.live_declared.lock() {
-            Ok(mut live) => {
-                let mut out = Vec::new();
-                live.retain(|sym, close_ts| match *close_ts {
-                    Some(exp) if now_secs > exp => {
-                        out.push(sym.clone());
-                        false
-                    }
-                    _ => true,
-                });
-                out
-            }
-            Err(_) => return 0,
-        };
-        if expired.is_empty() {
-            return 0;
-        }
-        let rest_held: BTreeSet<String> = match self.sources.lock() {
-            Ok(sources) => sources
-                .values()
-                .flat_map(|s| s.iter().cloned())
-                .collect(),
-            Err(_) => BTreeSet::new(),
-        };
-        let to_remove: BTreeSet<String> = expired
-            .into_iter()
-            .filter(|s| !rest_held.contains(s))
-            .collect();
-        if to_remove.is_empty() {
-            return 0;
-        }
-        let mut removed = 0usize;
-        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
-            let before = syms.len();
-            syms.retain(|s| !to_remove.contains(s));
-            removed = before - syms.len();
-            if removed > 0 {
-                for s in &to_remove {
-                    idx.remove(s);
-                }
-                self.rewrite_epoch.fetch_add(1, Ordering::Release);
-                self.sym_len.store(syms.len(), Ordering::Release);
-            }
-        }
-        if removed > 0 {
-            self.version.fetch_add(1, Ordering::Release);
-            self.wake_all();
-        }
-        removed
-    }
-
-    /// Retire a closed/finalized symbol from `live_declared` (if no active REST source holds it).
-    pub fn retire_live_declared(&self, symbol: &str) {
-        if symbol.is_empty() {
-            return;
-        }
-        let removed_live = match self.live_declared.lock() {
-            Ok(mut live) => live.remove(symbol).is_some(),
-            Err(_) => false,
-        };
-        if !removed_live {
-            return;
-        }
-        let held_by_rest = match self.sources.lock() {
-            Ok(sources) => sources.values().any(|s| s.contains(symbol)),
-            Err(_) => false,
-        };
-        if held_by_rest {
-            return;
-        }
-        let mut changed = false;
-        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
-            if idx.remove(symbol) {
-                syms.retain(|s| s != symbol);
-                changed = true;
-                self.rewrite_epoch.fetch_add(1, Ordering::Release);
-                self.sym_len.store(syms.len(), Ordering::Release);
-            }
-        }
-        if changed {
-            self.version.fetch_add(1, Ordering::Release);
-            self.wake_all();
-        }
-    }
-
-    /// Atomically reconcile the active symbol list after an unbroken full walk to EOF, preserving
-    /// stable slot indices for surviving symbols and pruning only genuinely delisted/closed ones.
-    pub fn publish_complete(&self, complete: &[String]) {
-        self.publish_source_complete("default", complete);
-    }
-
-    /// Copy only the subset of symbols owned by `assignment` into a `BTreeSet`, returning the
-    /// linearizable `(version, rewrite_epoch, len)` stamps observed under the read lock.
-    pub fn snapshot_for_stamped(&self, assignment: WsSlotAssignment) -> (BTreeSet<String>, u64, u64, usize) {
-        let Ok(g) = self.symbols.read() else {
-            return (BTreeSet::new(), 0, 0, 0);
-        };
-        let ver = self.version.load(Ordering::Acquire);
-        let rewrite = self.rewrite_epoch.load(Ordering::Acquire);
-        let len = g.len();
-        let set = match assignment {
-            WsSlotAssignment::HashShard {
-                shard_idx,
-                shard_count,
-            } => g
-                .iter()
-                .filter(|s| shard_of_symbol(s, shard_count) == shard_idx)
-                .cloned()
-                .collect(),
-            WsSlotAssignment::RangeSlot { slot_idx, capacity } => {
-                let Some(start) = slot_idx.checked_mul(capacity) else {
-                    return (BTreeSet::new(), ver, rewrite, len);
-                };
-                if start >= len {
-                    return (BTreeSet::new(), ver, rewrite, len);
-                }
-                let end = match start.checked_add(capacity) {
-                    Some(e) => e.min(len),
-                    None => len,
-                };
-                g[start..end].iter().cloned().collect()
-            }
-        };
-        (set, ver, rewrite, len)
-    }
-
-    /// Copy only the subset of symbols owned by `assignment` into a `BTreeSet`.
-    pub fn snapshot_for(&self, assignment: WsSlotAssignment) -> BTreeSet<String> {
-        self.snapshot_for_stamped(assignment).0
-    }
-
-    pub fn has_any_for(&self, assignment: WsSlotAssignment) -> bool {
-        let Ok(g) = self.symbols.read() else {
-            return false;
-        };
-        match assignment {
-            WsSlotAssignment::HashShard {
-                shard_idx,
-                shard_count,
-            } => g
-                .iter()
-                .any(|s| shard_of_symbol(s, shard_count) == shard_idx),
-            WsSlotAssignment::RangeSlot { slot_idx, capacity } => {
-                match slot_idx.checked_mul(capacity) {
-                    Some(start) => start < g.len(),
-                    None => false,
-                }
-            }
-        }
-    }
-}
+mod dial;
+mod discovery;
+mod symbols;
+use discovery::Discovery;
+pub use symbols::SymbolBus;
 
 /// Shared wallet UUID bus connecting `LiveDiscovery` account listings (`rest/accounts`) to the
 /// isolated `HistoryBackfill` per-wallet transaction traversal (`PerAccountWallet`).
@@ -1369,7 +1010,7 @@ pub fn run_rest_manifest_poller(
                     "rest/historical_fills" | "rest/historical_positions"
                 );
 
-            let mut handle_page = |body: &[u8], val: &Value, page_num: usize| {
+            let mut handle_page = |body: &[u8], val: &Value, _page_num: usize| {
                 if ep.extract_governing_urls {
                     enqueue_governing_from_frame(
                         &governing,
@@ -1383,17 +1024,8 @@ pub fn run_rest_manifest_poller(
                 }
                 if let Some(ref sym_spec) = ep.extract_symbols {
                     let prev_len = ep_symbols.len();
-                    extract_symbols_from_page(
-                        sym_spec,
-                        val,
-                        &mut ep_symbols,
-                        &mut ep_seen_symbols,
-                    );
-                    if ep_symbols.len() > prev_len
-                        && (page_num == 1 || page_num % 10 == 0)
-                    {
-                        symbol_bus.publish_merge(&ep_symbols);
-                    }
+                    extract_symbols_from_page(sym_spec, val, &mut ep_symbols, &mut ep_seen_symbols);
+                    symbol_bus.publish_page(&ep.channel, &ep_symbols[prev_len..]);
                 }
                 if collect_hist_tickers {
                     for arr_key in ["fills", "market_positions", "positions"] {
@@ -1490,16 +1122,15 @@ pub fn run_rest_manifest_poller(
                         pk,
                         &body,
                     ) && !record_http_body(
-                            &writer,
-                            &stop,
-                            stream_id,
-                            &origin,
-                            &ep.channel,
-                            &account,
-                            status,
-                            body,
-                        )
-                    {
+                        &writer,
+                        &stop,
+                        stream_id,
+                        &origin,
+                        &ep.channel,
+                        &account,
+                        status,
+                        body,
+                    ) {
                         return;
                     }
                 }
@@ -1716,16 +1347,15 @@ pub fn run_rest_manifest_poller(
                             pk,
                             &body,
                         ) && !record_http_body(
-                                &writer,
-                                &stop,
-                                stream_id,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                status,
-                                body,
-                            )
-                        {
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        ) {
                             return;
                         }
                         if page_len < *limit {
@@ -1810,16 +1440,15 @@ pub fn run_rest_manifest_poller(
                             pk,
                             &body,
                         ) && !record_http_body(
-                                &writer,
-                                &stop,
-                                stream_id,
-                                &origin,
-                                &ep.channel,
-                                &account,
-                                status,
-                                body,
-                            )
-                        {
+                            &writer,
+                            &stop,
+                            stream_id,
+                            &origin,
+                            &ep.channel,
+                            &account,
+                            status,
+                            body,
+                        ) {
                             return;
                         }
                         match next_tok {
@@ -1963,13 +1592,10 @@ pub fn run_rest_manifest_poller(
                 }
             }
 
-            if ep.extract_symbols.is_some() {
-                if ep_walk_completed {
-                    symbol_bus.publish_source_complete(&ep.channel, &ep_symbols);
-                } else if !ep_symbols.is_empty() {
-                    symbol_bus.publish_merge(&ep_symbols);
-                }
+            if ep.extract_symbols.is_some() && ep_walk_completed {
+                symbol_bus.replace(&ep.channel, ep_seen_symbols);
             }
+            symbol_bus.prune_expired_live_declared(clock::now().wall_ns / 1_000_000_000);
 
             // Close pre-cutoff historical market settlement results (`B2` Kalshi inception):
             // batch-fetch `/trade-api/v2/historical/markets?tickers=...` for every newly seen
@@ -2211,53 +1837,71 @@ fn ws_dial_priority(spec: &WsStreamSpec) -> Priority {
     }
 }
 
-/// Lock-free O(1) check whether a slot needs to snapshot `SymbolBus` and sync diffs.
-#[allow(clippy::too_many_arguments)]
-fn slot_needs_sync(
-    assignment: WsSlotAssignment,
-    cur_ver: u64,
-    cur_rewrite_epoch: u64,
-    cur_len: usize,
-    last_synced_ver: u64,
-    last_synced_rewrite_epoch: u64,
-    last_synced_len: usize,
-    sync_pending: bool,
-) -> bool {
-    if sync_pending {
-        return true;
+/// A socket has one subscription per channel, not per chunk. The first
+/// subscribe returns a SID, subsequent commands amend that SID and return
+/// the entire roster. Never treat a nested message or error as acceptance.
+fn subscription_reply(
+    grammar: &WsSubscribeGrammar,
+    kind: u16,
+    payload: &[u8],
+    pending: Option<u64>,
+    sid: &mut Option<u64>,
+    subscribed: &BTreeSet<String>,
+) -> Result<bool, ()> {
+    let WsSubscribeGrammar::JsonCmdParams {
+        symbol_channels,
+        symbol_field,
+        ..
+    } = grammar
+    else {
+        return Ok(kind == 1 || kind == 2);
+    };
+    if kind != 1 {
+        return Ok(false);
     }
-    if last_synced_ver == cur_ver {
-        return false;
+    if pending.is_none()
+        && !payload.windows(14).any(|w| w == b"\"unsubscribed\"")
+        && !payload.windows(7).any(|w| w == b"\"error\"")
+    {
+        return Ok(false);
     }
-    if last_synced_rewrite_epoch != cur_rewrite_epoch {
-        return true;
+    let v: Value = serde_json::from_slice(payload).map_err(|_| ())?;
+    let ty = v["type"].as_str();
+    if matches!(ty, Some("error" | "unsubscribed")) {
+        return Err(());
     }
-    match assignment {
-        WsSlotAssignment::HashShard { .. } => true,
-        WsSlotAssignment::RangeSlot { slot_idx, capacity } => {
-            let Some(start) = slot_idx.checked_mul(capacity) else {
-                return false;
-            };
-            let end = match start.checked_add(capacity) {
-                Some(e) => e.min(cur_len),
-                None => cur_len,
-            };
-            cur_len > start && last_synced_len < end
+    if pending.is_none() || pending != v["id"].as_u64() {
+        return Ok(false);
+    }
+    match (ty, *sid) {
+        (Some("subscribed"), None) => {
+            if symbol_channels.len() != 1
+                || v["msg"]["channel"].as_str() != Some(symbol_channels[0].as_str())
+            {
+                return Err(());
+            }
+            *sid = Some(v["msg"]["sid"].as_u64().filter(|s| *s != 0).ok_or(())?);
+            Ok(true)
         }
-    }
-}
-
-/// Returns `true` if an inbound WS frame clears an in-flight subscription window for `grammar`.
-fn payload_acks_subscription(grammar: &WsSubscribeGrammar, frame_kind: u16, payload: &[u8]) -> bool {
-    match grammar {
-        WsSubscribeGrammar::JsonCmdParams { .. } => {
-            frame_kind == 1
-                && (payload.windows(12).any(|w| w == b"\"subscribed\"")
-                    || payload.windows(4).any(|w| w == b"\"ok\"")
-                    || payload.windows(7).any(|w| w == b"\"error\""))
+        (Some("ok"), Some(id)) => {
+            if v["sid"].as_u64() != Some(id) {
+                return Err(());
+            }
+            let symbols = v["msg"][symbol_field].as_array().ok_or(())?;
+            if symbols.len() != subscribed.len() {
+                return Err(());
+            }
+            let mut seen = BTreeSet::new();
+            for value in symbols {
+                let symbol = value.as_str().ok_or(())?;
+                if !subscribed.contains(symbol) || !seen.insert(symbol) {
+                    return Err(());
+                }
+            }
+            Ok(true)
         }
-        WsSubscribeGrammar::NestedSubscribeObject { .. }
-        | WsSubscribeGrammar::TypedChannelEnvelope { .. } => frame_kind == 1 || frame_kind == 2,
+        (Some("ok" | "subscribed"), _) => Err(()),
+        _ => Ok(false),
     }
 }
 
@@ -2285,8 +1929,46 @@ fn sync_ws_symbol_diff(
     cmd_id: &mut u64,
     subs_sent: &mut usize,
 ) -> Result<bool, String> {
-    if !spec.uses_discovered_symbols || live_set.is_empty() {
+    if !spec.uses_discovered_symbols {
         return Ok(false);
+    }
+    // Never exceed the active subscription quota while recycling a slot.
+    // An endpoint lacking incremental delete must retire its old connection.
+    if !subscribed.is_subset(live_set) {
+        if let (
+            Some(sid),
+            WsSubscribeGrammar::JsonCmdParams {
+                delete_action: Some(action),
+                symbol_field,
+                ..
+            },
+        ) = (ob_sid, &spec.grammar)
+        {
+            let remove: Vec<_> = subscribed
+                .difference(live_set)
+                .take(spec.chunk_size.max(1))
+                .cloned()
+                .collect();
+            let msg = json!({"id":*cmd_id, "cmd":"update_subscription", "params": {"sid":sid,"action":action,(symbol_field):remove}});
+            *cmd_id += 1;
+            let text = msg.to_string();
+            ws.send_text_nonblocking_safe(&text)
+                .map_err(|e| format!("ws send del: {e}"))?;
+            record_ws_out(
+                sink,
+                stop,
+                stream_id,
+                origin,
+                &spec.channel,
+                account,
+                text.into_bytes(),
+            );
+            for s in remove {
+                subscribed.remove(&s);
+            }
+            return Ok(true);
+        }
+        return Err("subscription removal requires reconnect".to_owned());
     }
     let to_add: Vec<String> = live_set.difference(subscribed).cloned().collect();
     let chunk_size = spec.chunk_size.max(1);
@@ -2313,7 +1995,6 @@ fn sync_ws_symbol_diff(
             symbol_field,
             symbol_channels,
             symbol_requires_auth,
-            delete_action,
             ..
         } => {
             if (*symbol_requires_auth && !authed) || symbol_channels.is_empty() {
@@ -2346,37 +2027,6 @@ fn sync_ws_symbol_diff(
                     subscribed.insert(s.clone());
                 }
                 return Ok(true);
-            }
-            if let (Some(sid), Some(del_act)) = (ob_sid, delete_action.as_deref()) {
-                let to_remove: Vec<String> = subscribed.difference(live_set).cloned().collect();
-                if let Some(chunk) = to_remove.chunks(chunk_size).next() {
-                    let mut params = serde_json::Map::new();
-                    params.insert("sid".to_owned(), json!(sid));
-                    params.insert("action".to_owned(), json!(del_act));
-                    params.insert(symbol_field.clone(), json!(chunk));
-                    let msg = json!({
-                        "id": *cmd_id,
-                        "cmd": "update_subscription",
-                        "params": Value::Object(params)
-                    });
-                    *cmd_id += 1;
-                    let text = msg.to_string();
-                    ws.send_text_nonblocking_safe(&text)
-                        .map_err(|e| format!("ws send del: {e}"))?;
-                    record_ws_out(
-                        sink,
-                        stop,
-                        stream_id,
-                        origin,
-                        &spec.channel,
-                        account,
-                        text.into_bytes(),
-                    );
-                    for s in chunk {
-                        subscribed.remove(s);
-                    }
-                    return Ok(true);
-                }
             }
             Ok(false)
         }
@@ -2473,8 +2123,6 @@ struct LiveWsConn {
     stream_id: u64,
     subscribed: BTreeSet<String>,
     last_synced_version: u64,
-    last_synced_rewrite_epoch: u64,
-    last_synced_bus_len: usize,
     sync_pending: bool,
     in_flight_sub_since: Option<Instant>,
     subs_sent: usize,
@@ -2487,6 +2135,7 @@ struct LiveWsConn {
 
 struct ReactorSlot {
     slot_idx: usize,
+    revision: Arc<AtomicU64>,
     conn: Option<LiveWsConn>,
     next_dial_at: Instant,
     backoff: Duration,
@@ -2583,8 +2232,6 @@ fn dial_nonblocking_ws(
         stream_id,
         subscribed: BTreeSet::new(),
         last_synced_version: u64::MAX,
-        last_synced_rewrite_epoch: u64::MAX,
-        last_synced_bus_len: 0,
         sync_pending: spec.uses_discovered_symbols,
         in_flight_sub_since: None,
         subs_sent: 0,
@@ -2720,46 +2367,26 @@ fn process_ws_payload(
     stream_id: u64,
     frame_kind: u16,
     stamp: tape::clock::Stamp,
-    ob_sid: &mut Option<u64>,
-    seen_first_in: &mut bool,
+    conn: &mut LiveWsConn,
     sink: &AsyncTapeSink,
-    symbol_bus: &SymbolBus,
-    governing: &GoverningQueue,
+    discovery: &Discovery,
     stop: &StopSignal,
     payload: Vec<u8>,
 ) -> WsFrameOutcome {
-    let sub_acked = payload_acks_subscription(&spec.grammar, frame_kind, &payload);
-    let mut should_reconnect = false;
-    if frame_kind == 1 {
-        if ob_sid.is_none() {
-            if let WsSubscribeGrammar::JsonCmdParams {
-                symbol_channels, ..
-            } = &spec.grammar
-            {
-                if !symbol_channels.is_empty() {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
-                        if v.get("type").and_then(Value::as_str) == Some("subscribed") {
-                            if let Some(m) = v.get("msg") {
-                                if let Some(ch) = m.get("channel").and_then(Value::as_str) {
-                                    if symbol_channels.iter().any(|sc| sc == ch) {
-                                        *ob_sid = m.get("sid").and_then(Value::as_u64);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Server-initiated unsubscribe or Kalshi subscription buffer overflow (code 25): record
-        // the frame verbatim first, then signal a clean reconnect so the stream never sits zombied.
-        if payload.windows(14).any(|w| w == b"\"unsubscribed\"")
-            || (payload.windows(7).any(|w| w == b"\"error\"")
-                && payload.windows(9).any(|w| w == b"\"code\":25"))
-        {
-            should_reconnect = true;
-        }
-    }
+    let pending = conn
+        .in_flight_sub_since
+        .and_then(|_| conn.cmd_id.checked_sub(1));
+    let reply = subscription_reply(
+        &spec.grammar,
+        frame_kind,
+        &payload,
+        pending,
+        &mut conn.ob_sid,
+        &conn.subscribed,
+    );
+    let sub_acked = reply == Ok(true);
+    let should_reconnect = reply.is_err();
+    let seen_first_in = &mut conn.seen_first_in;
     let first_frame = !*seen_first_in;
     *seen_first_in = true;
     // Classify in parallel on socket-reader threads (`~50 ns` zero-alloc fast path) so the single
@@ -2803,26 +2430,13 @@ fn process_ws_payload(
             sub_acked,
         };
     }
-    if let Some(scan_payload) = post_enqueue_scan {
-        if scan_payload.windows(4).any(|w| w == b"http") {
-            enqueue_governing_from_frame(
-                governing,
-                origin,
-                &spec.channel,
-                account,
-                stream_id,
-                &scan_payload,
-                None,
-            );
+    if let Some(bytes) = post_enqueue_scan {
+        if !discovery.submit(stream_id, stamp, bytes) {
+            return WsFrameOutcome {
+                action: WsFrameAction::Stop,
+                sub_acked,
+            };
         }
-        publish_ws_lifecycle_symbols(
-            origin,
-            &spec.channel,
-            account,
-            stream_id,
-            &scan_payload,
-            symbol_bus,
-        );
     }
     WsFrameOutcome {
         action: if should_reconnect {
@@ -2859,26 +2473,40 @@ pub fn run_dynamic_ws_pool(
     wake: WakeHandle,
     stop: StopSignal,
 ) {
+    let mut dialers = [
+        dial::Dialer::new(wake.clone(), &stop),
+        dial::Dialer::new(wake.clone(), &stop),
+    ];
     let _wake_guard = stop.register_wake(wake);
     let account = creds.account_id(&origin).to_owned();
     let authed = creds.get(&origin).is_some();
     let ws_dial_key = RateGovernor::ws_dial_bucket_key(&origin);
     let dial_priority = ws_dial_priority(&spec);
-    let cap = match spec.max_symbols_per_connection {
-        Some(c) if c > 0 => c,
-        _ => 100,
+    let Some(cap) = spec.max_symbols_per_connection.filter(|n| *n > 0) else {
+        stop.trigger("missing_pool_capacity");
+        return;
     };
     let min_slots = spec.shards.max(1);
     let mut slots: Vec<ReactorSlot> = Vec::new();
     let mut last_pool_ver = u64::MAX;
     let mut msg_buf: Vec<WsMessage> = Vec::with_capacity(256);
     let mut dial_err_logged = false;
+    let discovery = Discovery::start(
+        &origin,
+        &spec.channel,
+        &account,
+        Arc::clone(&symbol_bus),
+        Arc::clone(&governing),
+        &sink,
+        &stop,
+    );
 
     while !stop.is_stopped() {
         // 1. Scale slot count monotonically as REST/WS discovers more symbols.
-        let (cur_ver, _cur_rewrite_epoch, cur_len) = symbol_bus.state_stamps();
+        let cur_ver = symbol_bus.version();
         if cur_ver != last_pool_ver || slots.is_empty() {
             last_pool_ver = cur_ver;
+            let cur_len = symbol_bus.span();
             let needed = if cur_len == 0 {
                 if spec.wait_for_symbols {
                     0
@@ -2892,6 +2520,7 @@ pub fn run_dynamic_ws_pool(
                 let idx = slots.len();
                 slots.push(ReactorSlot {
                     slot_idx: idx,
+                    revision: symbol_bus.revision(cap, idx),
                     conn: None,
                     next_dial_at: Instant::now(),
                     backoff: Duration::from_secs(2),
@@ -2899,59 +2528,14 @@ pub fn run_dynamic_ws_pool(
             }
         }
 
-        // 2. Dial up to 2 disconnected slots per tick via non-blocking `RateGovernor::try_acquire`
-        //    so active sockets keep draining with zero HOL blocking and private WS never starves.
-        let now = Instant::now();
-        let mut dials_this_tick: usize = 0;
-        let mut any_pending_dial = false;
-        for slot in &mut slots {
-            if stop.is_stopped() {
-                return;
-            }
-            if slot.conn.is_some() {
+        // Each handshake owns a distinct vacant slot through completion.
+        // The wake pipe publishes ready connections without a timeout poll.
+        for worker in &mut dialers {
+            let Some((idx, slot_primary, result)) = worker.completed() else {
                 continue;
-            }
-            let assignment = WsSlotAssignment::RangeSlot {
-                slot_idx: slot.slot_idx,
-                capacity: cap,
             };
-            if spec.wait_for_symbols && !symbol_bus.has_any_for(assignment) {
-                continue;
-            }
-            if now < slot.next_dial_at {
-                any_pending_dial = true;
-                continue;
-            }
-            if dials_this_tick >= 2 {
-                any_pending_dial = true;
-                break;
-            }
-            if let Some(wait_dur) = governor.try_acquire(&ws_dial_key, dial_priority) {
-                slot.next_dial_at = Instant::now() + wait_dur;
-                any_pending_dial = true;
-                break;
-            }
-            dials_this_tick += 1;
-            let mut slot_primary = if slot.slot_idx == 0 {
-                primary_stream_id.take()
-            } else {
-                None
-            };
-            match dial_nonblocking_ws(
-                &origin,
-                &account,
-                &spec,
-                &host,
-                None,
-                &creds,
-                &trust,
-                &governor,
-                authed,
-                &mut slot_primary,
-                &stream_alloc,
-                &sink,
-                &stop,
-            ) {
+            let slot = &mut slots[idx];
+            match result {
                 Ok(conn) => {
                     slot.conn = Some(conn);
                     slot.backoff = Duration::from_secs(2);
@@ -2972,12 +2556,75 @@ pub fn run_dynamic_ws_pool(
                 }
             }
         }
+        let now = Instant::now();
+        let mut any_pending_dial = false;
+        for slot in &mut slots {
+            if stop.is_stopped() {
+                return;
+            }
+            if slot.conn.is_some() || dialers.iter().any(|d| d.slot() == Some(slot.slot_idx)) {
+                continue;
+            }
+            let assignment = WsSlotAssignment::RangeSlot {
+                slot_idx: slot.slot_idx,
+                capacity: cap,
+            };
+            if spec.wait_for_symbols && !symbol_bus.has_any_for(assignment) {
+                continue;
+            }
+            if now < slot.next_dial_at {
+                any_pending_dial = true;
+                continue;
+            }
+            let Some(dialer) = dialers.iter_mut().find(|d| d.slot().is_none()) else {
+                any_pending_dial = true;
+                break;
+            };
+            if let Some(wait_dur) = governor.try_acquire(&ws_dial_key, dial_priority) {
+                slot.next_dial_at = Instant::now() + wait_dur;
+                any_pending_dial = true;
+                break;
+            }
+            let mut slot_primary = if slot.slot_idx == 0 {
+                primary_stream_id.take()
+            } else {
+                None
+            };
+            let idx = slot.slot_idx;
+            let (origin, account, host, spec) =
+                (origin.clone(), account.clone(), host.clone(), spec.clone());
+            let (creds, trust, governor) = (
+                Arc::clone(&creds),
+                Arc::clone(&trust),
+                Arc::clone(&governor),
+            );
+            let (sink, stop, alloc) = (Arc::clone(&sink), stop.clone(), Arc::clone(&stream_alloc));
+            dialer.start(
+                idx,
+                Box::new(move || {
+                    let result = dial_nonblocking_ws(
+                        &origin,
+                        &account,
+                        &spec,
+                        &host,
+                        None,
+                        &creds,
+                        &trust,
+                        &governor,
+                        authed,
+                        &mut slot_primary,
+                        &alloc,
+                        &sink,
+                        &stop,
+                    );
+                    (idx, slot_primary, result)
+                }),
+            );
+        }
 
-        // 3. O(1) per-slot sync check + ack-paced 1-chunk-in-flight subscription flow control.
-        let (sync_ver, sync_rewrite, sync_len) = symbol_bus.state_stamps();
+        // Only slots whose actual membership changed need to snapshot and diff.
         let sync_now = Instant::now();
         let mut any_in_flight_sub = false;
-        let mut any_ready_pending_sub = false;
         for slot in &mut slots {
             let assignment = WsSlotAssignment::RangeSlot {
                 slot_idx: slot.slot_idx,
@@ -2987,25 +2634,21 @@ pub fn run_dynamic_ws_pool(
             if let Some(ref mut c) = slot.conn {
                 if let Some(sent_at) = c.in_flight_sub_since {
                     if sync_now.duration_since(sent_at) >= WS_SUB_ACK_TIMEOUT {
-                        c.in_flight_sub_since = None;
+                        if matches!(spec.grammar, WsSubscribeGrammar::JsonCmdParams { .. }) {
+                            drop_conn = true;
+                        } else {
+                            c.in_flight_sub_since = None;
+                        }
                     }
                 }
-                let needs = slot_needs_sync(
-                    assignment,
-                    sync_ver,
-                    sync_rewrite,
-                    sync_len,
-                    c.last_synced_version,
-                    c.last_synced_rewrite_epoch,
-                    c.last_synced_bus_len,
-                    c.sync_pending,
-                );
-                if needs {
+                if !drop_conn
+                    && (c.sync_pending
+                        || c.last_synced_version != slot.revision.load(Ordering::Acquire))
+                {
                     if c.in_flight_sub_since.is_some() {
                         any_in_flight_sub = true;
                     } else {
-                        let (live_set, s_ver, s_rewrite, s_len) =
-                            symbol_bus.snapshot_for_stamped(assignment);
+                        let (live_set, s_ver) = symbol_bus.snapshot(assignment, &slot.revision);
                         match sync_ws_symbol_diff(
                             &mut c.ws,
                             &spec,
@@ -3031,17 +2674,12 @@ pub fn run_dynamic_ws_pool(
                             Ok(false) => {
                                 c.sync_pending = false;
                                 c.last_synced_version = s_ver;
-                                c.last_synced_rewrite_epoch = s_rewrite;
-                                c.last_synced_bus_len = s_len;
                             }
                             Err(_) => {
                                 drop_conn = true;
                             }
                         }
                     }
-                } else {
-                    // Advance version cursor in O(1) for unchanged filled slots.
-                    c.last_synced_version = sync_ver;
                 }
             }
             if drop_conn {
@@ -3093,73 +2731,36 @@ pub fn run_dynamic_ws_pool(
                             c.last_activity = Instant::now();
                             let batch_stamp = clock::now();
                             for msg in msg_buf.drain(..) {
-                                match msg {
-                                    WsMessage::Text(payload) => {
-                                        let out = process_ws_payload(
-                                            &origin,
-                                            &spec,
-                                            &account,
-                                            c.stream_id,
-                                            1,
-                                            batch_stamp,
-                                            &mut c.ob_sid,
-                                            &mut c.seen_first_in,
-                                            &sink,
-                                            &symbol_bus,
-                                            &governing,
-                                            &stop,
-                                            payload,
-                                        );
-                                        if out.sub_acked {
-                                            c.in_flight_sub_since = None;
-                                            if c.sync_pending {
-                                                any_ready_pending_sub = true;
-                                            }
-                                        }
-                                        match out.action {
-                                            WsFrameAction::Continue => {}
-                                            WsFrameAction::Reconnect => {
-                                                drop_conn = true;
-                                                break;
-                                            }
-                                            WsFrameAction::Stop => return,
-                                        }
-                                    }
-                                    WsMessage::Binary(payload) => {
-                                        let out = process_ws_payload(
-                                            &origin,
-                                            &spec,
-                                            &account,
-                                            c.stream_id,
-                                            2,
-                                            batch_stamp,
-                                            &mut c.ob_sid,
-                                            &mut c.seen_first_in,
-                                            &sink,
-                                            &symbol_bus,
-                                            &governing,
-                                            &stop,
-                                            payload,
-                                        );
-                                        if out.sub_acked {
-                                            c.in_flight_sub_since = None;
-                                            if c.sync_pending {
-                                                any_ready_pending_sub = true;
-                                            }
-                                        }
-                                        match out.action {
-                                            WsFrameAction::Continue => {}
-                                            WsFrameAction::Reconnect => {
-                                                drop_conn = true;
-                                                break;
-                                            }
-                                            WsFrameAction::Stop => return,
-                                        }
-                                    }
+                                let (kind, payload) = match msg {
+                                    WsMessage::Text(bytes) => (1, bytes),
+                                    WsMessage::Binary(bytes) => (2, bytes),
                                     WsMessage::Close(_) => {
                                         drop_conn = true;
-                                        break;
+                                        continue;
                                     }
+                                };
+                                let out = process_ws_payload(
+                                    &origin,
+                                    &spec,
+                                    &account,
+                                    c.stream_id,
+                                    kind,
+                                    batch_stamp,
+                                    c,
+                                    &sink,
+                                    &discovery,
+                                    &stop,
+                                    payload,
+                                );
+                                if out.sub_acked {
+                                    c.in_flight_sub_since = None;
+                                }
+                                // A refusal ends this connection, but does not erase
+                                // later receipts already returned by this drain.
+                                match out.action {
+                                    WsFrameAction::Continue => {}
+                                    WsFrameAction::Reconnect => drop_conn = true,
+                                    WsFrameAction::Stop => return,
                                 }
                             }
                         }
@@ -3177,7 +2778,6 @@ pub fn run_dynamic_ws_pool(
                 slots[idx].backoff = next_backoff(slots[idx].backoff);
             }
         }
-        let _ = any_ready_pending_sub;
 
         // 6. Keepalive pings & idle reconnect checks across all connected slots.
         let now_liveness = Instant::now();
@@ -3243,6 +2843,15 @@ pub fn run_sharded_ws_worker(
     let mut backoff = Duration::from_secs(2);
     let mut msg_buf: Vec<WsMessage> = Vec::with_capacity(256);
     let mut dial_err_logged = false;
+    let discovery = Discovery::start(
+        &origin,
+        &spec.channel,
+        &account,
+        Arc::clone(&symbol_bus),
+        Arc::clone(&governing),
+        &sink,
+        &stop,
+    );
 
     while !stop.is_stopped() {
         if spec.wait_for_symbols && !symbol_bus.has_any_for(assignment) {
@@ -3301,23 +2910,16 @@ pub fn run_sharded_ws_worker(
             if spec.uses_discovered_symbols {
                 if let Some(sent_at) = conn.in_flight_sub_since {
                     if sent_at.elapsed() >= WS_SUB_ACK_TIMEOUT {
+                        if matches!(spec.grammar, WsSubscribeGrammar::JsonCmdParams { .. }) {
+                            break;
+                        }
                         conn.in_flight_sub_since = None;
                     }
                 }
-                let (cur_ver, cur_rewrite, cur_len) = symbol_bus.state_stamps();
-                let needs = slot_needs_sync(
-                    assignment,
-                    cur_ver,
-                    cur_rewrite,
-                    cur_len,
-                    conn.last_synced_version,
-                    conn.last_synced_rewrite_epoch,
-                    conn.last_synced_bus_len,
-                    conn.sync_pending,
-                );
-                if needs && conn.in_flight_sub_since.is_none() {
-                    let (live_set, s_ver, s_rewrite, s_len) =
-                        symbol_bus.snapshot_for_stamped(assignment);
+                if (conn.sync_pending || conn.last_synced_version != symbol_bus.version())
+                    && conn.in_flight_sub_since.is_none()
+                {
+                    let (live_set, s_ver) = symbol_bus.global_snapshot(assignment);
                     match sync_ws_symbol_diff(
                         &mut conn.ws,
                         &spec,
@@ -3342,8 +2944,6 @@ pub fn run_sharded_ws_worker(
                         Ok(false) => {
                             conn.sync_pending = false;
                             conn.last_synced_version = s_ver;
-                            conn.last_synced_rewrite_epoch = s_rewrite;
-                            conn.last_synced_bus_len = s_len;
                         }
                         Err(_) => break,
                     }
@@ -3369,67 +2969,36 @@ pub fn run_sharded_ws_worker(
                             conn.last_activity = Instant::now();
                             let batch_stamp = clock::now();
                             for msg in msg_buf.drain(..) {
-                                match msg {
-                                    WsMessage::Text(payload) => {
-                                        let out = process_ws_payload(
-                                            &origin,
-                                            &spec,
-                                            &account,
-                                            conn.stream_id,
-                                            1,
-                                            batch_stamp,
-                                            &mut conn.ob_sid,
-                                            &mut conn.seen_first_in,
-                                            &sink,
-                                            &symbol_bus,
-                                            &governing,
-                                            &stop,
-                                            payload,
-                                        );
-                                        if out.sub_acked {
-                                            conn.in_flight_sub_since = None;
-                                        }
-                                        match out.action {
-                                            WsFrameAction::Continue => {}
-                                            WsFrameAction::Reconnect => {
-                                                closed = true;
-                                                break;
-                                            }
-                                            WsFrameAction::Stop => return,
-                                        }
-                                    }
-                                    WsMessage::Binary(payload) => {
-                                        let out = process_ws_payload(
-                                            &origin,
-                                            &spec,
-                                            &account,
-                                            conn.stream_id,
-                                            2,
-                                            batch_stamp,
-                                            &mut conn.ob_sid,
-                                            &mut conn.seen_first_in,
-                                            &sink,
-                                            &symbol_bus,
-                                            &governing,
-                                            &stop,
-                                            payload,
-                                        );
-                                        if out.sub_acked {
-                                            conn.in_flight_sub_since = None;
-                                        }
-                                        match out.action {
-                                            WsFrameAction::Continue => {}
-                                            WsFrameAction::Reconnect => {
-                                                closed = true;
-                                                break;
-                                            }
-                                            WsFrameAction::Stop => return,
-                                        }
-                                    }
+                                let (kind, payload) = match msg {
+                                    WsMessage::Text(bytes) => (1, bytes),
+                                    WsMessage::Binary(bytes) => (2, bytes),
                                     WsMessage::Close(_) => {
                                         closed = true;
-                                        break;
+                                        continue;
                                     }
+                                };
+                                let out = process_ws_payload(
+                                    &origin,
+                                    &spec,
+                                    &account,
+                                    conn.stream_id,
+                                    kind,
+                                    batch_stamp,
+                                    &mut conn,
+                                    &sink,
+                                    &discovery,
+                                    &stop,
+                                    payload,
+                                );
+                                if out.sub_acked {
+                                    conn.in_flight_sub_since = None;
+                                }
+                                // A refusal ends this connection, but does not erase
+                                // later receipts already returned by this drain.
+                                match out.action {
+                                    WsFrameAction::Continue => {}
+                                    WsFrameAction::Reconnect => closed = true,
+                                    WsFrameAction::Stop => return,
                                 }
                             }
                         }
@@ -4182,11 +3751,8 @@ pub fn run_brokerage_session_worker(
 
 /// Convert Unix UTC nanoseconds to `"YYYYMMDD"` using exact integer arithmetic (Howard Hinnant's
 /// proleptic Gregorian civil-date algorithm).
-fn utc_yyyymmdd_from_wall_ns(wall_ns: u64) -> String {
-    let mut days = 0i64;
-    if let Ok(d) = i64::try_from(wall_ns / 86_400_000_000_000) {
-        days = d;
-    }
+pub(crate) fn utc_yyyymmdd_from_wall_ns(wall_ns: u64) -> String {
+    let days = i64::try_from(wall_ns / 86_400_000_000_000).expect("u64 nanoseconds fit i64 days");
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -4505,8 +4071,8 @@ mod tests {
     }
 
     #[test]
-    fn semantic_declaration_dedup_skips_volatile_quotes_and_records_novel_or_amended_or_settled_pages()
-    {
+    fn semantic_declaration_dedup_skips_volatile_quotes_and_records_novel_or_amended_or_settled_pages(
+    ) {
         let mut dedup = super::SemanticPageDedup::new();
         let base_page = serde_json::json!({
             "cursor": "cur-1",
@@ -4720,43 +4286,36 @@ mod tests {
     }
 
     #[test]
-    fn range_slot_sync_skips_filled_slots_on_append_and_resyncs_on_rewrite() {
-        let bus = super::SymbolBus::new();
-        let cap = 2usize;
-        bus.publish_merge(&["A0".to_owned(), "A1".to_owned()]);
-        let (v0, r0, l0) = bus.state_stamps();
-        let slot0 = super::WsSlotAssignment::RangeSlot {
-            slot_idx: 0,
-            capacity: cap,
+    fn only_changed_slots_resync_and_empty_sources_release_their_own_symbols() {
+        use std::sync::atomic::Ordering;
+        let b = super::SymbolBus::new();
+        let slot = |slot_idx| super::WsSlotAssignment::RangeSlot {
+            slot_idx,
+            capacity: 2,
         };
-        let slot1 = super::WsSlotAssignment::RangeSlot {
-            slot_idx: 1,
-            capacity: cap,
-        };
-        // Initial connection (u64::MAX) requires sync on slot0.
-        assert!(super::slot_needs_sync(slot0, v0, r0, l0, u64::MAX, u64::MAX, 0, false));
-        // After slot0 synced at (v0, r0, l0), appending a symbol into slot1 MUST NOT wake slot0!
-        bus.publish_live_declared("A2");
-        let (v1, r1, l1) = bus.state_stamps();
-        assert_eq!(r1, r0, "append-only update must not bump rewrite_epoch");
-        assert!(
-            !super::slot_needs_sync(slot0, v1, r1, l1, v0, r0, l0, false),
-            "filled slot 0 must skip sync in O(1) when tail slot 1 receives an appended symbol"
+        let a = b.revision(2, 0);
+        let z = b.revision(2, 1);
+        b.publish_page("one", &["A".into(), "B".into()]);
+        b.publish_page("two", &["B".into(), "C".into()]);
+        b.publish_live_declared_with_expiry("D", Some(500));
+        let (unchanged, rev) = b.snapshot(slot(1), &z);
+        let old = a.load(Ordering::Acquire);
+        b.publish_source_complete("one", &[]);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.snapshot_for(slot(0)), ["B".to_owned()].into());
+        b.publish_live_declared("E");
+        assert_ne!(old, a.load(Ordering::Acquire));
+        assert_eq!(
+            b.snapshot_for(slot(0)),
+            ["B".to_owned(), "E".to_owned()].into()
         );
-        assert!(
-            super::slot_needs_sync(slot1, v1, r1, l1, v0, r0, l0, false),
-            "tail slot 1 must wake immediately for its new symbol"
-        );
-        // Retiring a symbol bumps rewrite_epoch and forces every slot to resync cleanly.
-        bus.retire_live_declared("A2");
-        let (v2, r2, l2) = bus.state_stamps();
-        assert!(r2 > r1, "removal must bump rewrite_epoch");
-        assert!(
-            super::slot_needs_sync(slot0, v2, r2, l2, v1, r1, l1, false),
-            "rewrite_epoch bump must trigger clean resync"
-        );
-        // Pending multi-chunk ack pacing always stays true until caught up.
-        assert!(super::slot_needs_sync(slot0, v2, r2, l2, v2, r2, l2, true));
+        assert_eq!(b.snapshot(slot(1), &z), (unchanged, rev));
+        b.publish_live_declared_with_expiry("D", Some(600));
+        assert_eq!(b.prune_expired_live_declared(501), 0);
+        assert_eq!(b.prune_expired_live_declared(601), 1);
+        b.publish_source_complete("two", &[]);
+        b.retire_live_declared("E");
+        assert!(!b.has_any_for(slot(0)) && !b.has_any_for(slot(1)) && b.is_empty());
     }
 
     #[test]
@@ -4792,20 +4351,55 @@ mod tests {
         let mut public_global_spec = private_spec.clone();
         public_global_spec.auth_mode = view::WsAuthMode::OptionalHeader;
 
-        assert_eq!(super::ws_dial_priority(&private_spec), crate::governor::Priority::OrderSubmit);
-        assert_eq!(super::ws_dial_priority(&public_global_spec), crate::governor::Priority::LiveDiscovery);
-        assert_eq!(super::ws_dial_priority(&public_book_spec), crate::governor::Priority::HistoryBackfill);
+        assert_eq!(
+            super::ws_dial_priority(&private_spec),
+            crate::governor::Priority::OrderSubmit
+        );
+        assert_eq!(
+            super::ws_dial_priority(&public_global_spec),
+            crate::governor::Priority::LiveDiscovery
+        );
+        assert_eq!(
+            super::ws_dial_priority(&public_book_spec),
+            crate::governor::Priority::HistoryBackfill
+        );
 
-        assert!(super::payload_acks_subscription(
-            &json_grammar,
-            1,
-            br#"{"id":1,"type":"subscribed","msg":{"channel":"orderbook_delta","sid":4}}"#
-        ));
-        assert!(super::payload_acks_subscription(
-            &json_grammar,
-            1,
-            br#"{"id":2,"type":"ok","msg":{}}"#
-        ));
-        assert!(!super::payload_acks_subscription(&json_grammar, 2, &[1, 2, 3, 4]));
+        let roster = ["A".to_owned(), "B".to_owned()].into();
+        let mut sid = None;
+        let mut reply = |command, body: &[u8]| {
+            super::subscription_reply(&json_grammar, 1, body, Some(command), &mut sid, &roster)
+        };
+        assert_eq!(
+            reply(
+                1,
+                br#"{"id":1,"type":"subscribed","msg":{"channel":"orderbook_delta","sid":4}}"#
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            reply(
+                2,
+                br#"{"id":1,"type":"ok","sid":4,"msg":{"market_tickers":["A"]}}"#
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            reply(
+                2,
+                br#"{"id":2,"type":"ok","sid":4,"msg":{"market_tickers":["B","A"]}}"#
+            ),
+            Ok(true)
+        );
+        assert!(reply(
+            2,
+            br#"{"id":2,"type":"ok","sid":4,"msg":{"market_tickers":["A","A"]}}"#
+        )
+        .is_err());
+        assert!(reply(
+            2,
+            br#"{"id":2,"type":"ok","sid":5,"msg":{"market_tickers":["A","B"]}}"#
+        )
+        .is_err());
+        assert!(reply(2, br#"{"id":2,"type":"error","msg":{"code":27}}"#).is_err());
     }
 }

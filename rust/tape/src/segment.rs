@@ -48,7 +48,29 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn new_encoder(file: File, level: i32) -> io::Result<zstd::stream::write::Encoder<'static, File>> {
+/// Hash exactly the compressed bytes accepted by the OS, including checksums
+/// and frame boundaries. Retention appends do not start at byte zero and must
+/// never issue a receipt for a suffix.
+struct Output {
+    file: File,
+    digest: Option<crate::sha256::Sha256>,
+    bytes: u64,
+}
+
+impl Write for Output {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(src)?;
+        if let Some(digest) = self.digest.as_mut() {
+            digest.update(&src[..n]);
+            self.bytes = self.bytes.checked_add(u64::try_from(n).expect("file write width"))
+                .ok_or_else(|| io::Error::other("compressed size overflow"))?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.file.flush() }
+}
+
+fn new_encoder(file: Output, level: i32) -> io::Result<zstd::stream::write::Encoder<'static, Output>> {
     let mut encoder = zstd::stream::write::Encoder::new(file, level)?;
     encoder.include_checksum(true)?;
     Ok(encoder)
@@ -76,7 +98,7 @@ fn frame_raw_body(body: &[u8]) -> io::Result<Vec<u8>> {
 /// (writing its `xxHash64` content checksum trailer) and calls `F_FULLFSYNC` before opening the
 /// next concatenated zstd frame on the same file.
 pub struct SegmentWriter {
-    encoder: Option<zstd::stream::write::Encoder<'static, File>>,
+    encoder: Option<zstd::stream::write::Encoder<'static, Output>>,
     level: i32,
     uncompressed_bytes: u64,
     dirty_unsealed: bool,
@@ -94,7 +116,8 @@ impl SegmentWriter {
             let _ = fs::remove_file(path);
             return Err(err);
         }
-        let encoder = match new_encoder(file, level) {
+        let output = Output { file, digest: Some(crate::sha256::Sha256::new()), bytes: 0 };
+        let encoder = match new_encoder(output, level) {
             Ok(enc) => enc,
             Err(err) => {
                 let _ = fs::remove_file(path);
@@ -117,7 +140,7 @@ impl SegmentWriter {
         if !existed {
             sync_parent_dir(path)?;
         }
-        let encoder = new_encoder(file, ZSTD_LEVEL)?;
+        let encoder = new_encoder(Output { file, digest: None, bytes: 0 }, ZSTD_LEVEL)?;
         Ok(Self {
             encoder: Some(encoder),
             level: ZSTD_LEVEL,
@@ -173,7 +196,7 @@ impl SegmentWriter {
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
         let file = enc.finish()?;
-        flush_process(&file)?;
+        flush_process(&file.file)?;
         self.encoder = Some(new_encoder(file, self.level)?);
         self.dirty_unsealed = false;
         Ok(())
@@ -201,7 +224,7 @@ impl SegmentWriter {
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
         let file = enc.finish()?;
-        flush_drive(&file)?;
+        flush_drive(&file.file)?;
         self.encoder = Some(new_encoder(file, self.level)?);
         self.dirty_unsealed = false;
         Ok(())
@@ -213,13 +236,24 @@ impl SegmentWriter {
     }
 
     /// Finish the zstd frame (writing its `xxHash64` content checksum trailer) and sync to OS.
-    pub fn finish(mut self) -> io::Result<()> {
-        if let Some(enc) = self.encoder.take() {
-            let file = enc.finish()?;
-            flush_process(&file)?;
-            self.dirty_unsealed = false;
+    pub fn finish(self) -> io::Result<()> {
+        self.close_output().map(drop)
+    }
+
+    fn close_output(mut self) -> io::Result<Output> {
+        let enc = self.encoder.take().ok_or_else(|| io::Error::other("segment already closed"))?;
+        let output = enc.finish()?;
+        flush_process(&output.file)?;
+        Ok(output)
+    }
+
+    pub(crate) fn finish_receipt(self) -> io::Result<([u8; 32], u64)> {
+        let output = self.close_output()?;
+        let digest = output.digest.ok_or_else(|| io::Error::other("cannot seal a suffix"))?;
+        if output.file.metadata()?.len() != output.bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "writer segment length changed"));
         }
-        Ok(())
+        Ok((digest.finalize(),output.bytes))
     }
 }
 
@@ -227,7 +261,7 @@ impl Drop for SegmentWriter {
     fn drop(&mut self) {
         if let Some(enc) = self.encoder.take() {
             if let Ok(file) = enc.finish() {
-                let _ = flush_process(&file);
+                let _ = flush_process(&file.file);
             }
         }
     }

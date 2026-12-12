@@ -55,14 +55,24 @@ pub(super) fn communications_header(frame: &[u8]) -> Option<(u16, u64, u64)> {
     Some((template, sid, seq))
 }
 
-pub(super) fn export(tape: &Path, output: &Path, seconds: u64) -> Result<(), String> {
+pub(super) fn export(
+    tape: &Path,
+    output: &Path,
+    seconds: u64,
+    selections: Option<&Path>,
+) -> Result<(), String> {
     let duration = seconds
         .checked_mul(NS_PER_SECOND)
         .filter(|&ns| ns > 0)
         .ok_or_else(|| "RFQ receipt window must be a positive duration in seconds".to_owned())?;
     let io = |err: std::io::Error| err.to_string();
     let mut reader = TapeReader::open(tape).map_err(io)?;
-    let mut out = BufWriter::new(File::create(output).map_err(io)?);
+    let mut trace = selections
+        .map(File::create_new)
+        .transpose()
+        .map_err(io)?
+        .map(BufWriter::new);
+    let mut out = BufWriter::new(File::create_new(output).map_err(io)?);
     let mut fold = Fold::new();
     let mut bounds = None;
     let mut channels: BTreeMap<(u64, u64, u64), Sequence> = BTreeMap::new();
@@ -160,8 +170,15 @@ pub(super) fn export(tape: &Path, output: &Path, seconds: u64) -> Result<(), Str
             return Err(format!("refused RFQ frame at cut {}: {error:?}", env.seq.0));
         }
         frames_with_events += 1;
-        for ev in outcome.events {
-            let Event::RfqSignal { rfq_id, action, .. } = ev else {
+        for (ordinal, ev) in outcome.events.into_iter().enumerate() {
+            let Event::RfqSignal {
+                rfq_id,
+                action,
+                listing,
+                details,
+                ..
+            } = ev
+            else {
                 return Err(format!("expected RFQ event at cut {}", env.seq.0));
             };
             let code = match action {
@@ -177,6 +194,33 @@ pub(super) fn export(tape: &Path, output: &Path, seconds: u64) -> Result<(), Str
             if rfq_id.is_empty() {
                 return Err(format!("empty RFQ identifier at cut {}", env.seq.0));
             }
+            if let (Some(file), RfqAction::Created) = (&mut trace, action) {
+                // Keep one row per request at its physical cut, even if no
+                // component has ever traded. The ordinal disambiguates a batch.
+                let ticker = std::str::from_utf8(listing.id().code()).map_err(|e| e.to_string())?;
+                let registry =
+                    std::str::from_utf8(listing.id().registry()).map_err(|e| e.to_string())?;
+                let mut row = serde_json::json!({"seq":env.seq.0,"ordinal":ordinal,"wall_ns":env.stamp.wall_ns,"registry":registry,"parent":ticker});
+                if let Some(d) = details {
+                    let legs = d
+                        .legs
+                        .iter()
+                        .map(|l| {
+                            serde_json::json!([
+                                l.event_id,
+                                l.market_id,
+                                l.side.map(|s| s == exact::schema::Side::Buy),
+                                l.yes_settlement_value
+                                    .as_ref()
+                                    .map(proposer::q_to_ratio_string)
+                            ])
+                        })
+                        .collect::<Vec<_>>();
+                    row["legs"] = serde_json::json!(legs);
+                    row["misses"] = serde_json::json!(d.allowed_leg_misses);
+                }
+                writeln!(file, "{row}").map_err(io)?;
+            }
             writeln!(
                 out,
                 "{code},{},{mono},{},{},{stream_id},{sid},{seq},{template}",
@@ -189,6 +233,9 @@ pub(super) fn export(tape: &Path, output: &Path, seconds: u64) -> Result<(), Str
         }
     };
     out.flush().map_err(io)?;
+    if let Some(mut file) = trace {
+        file.flush().map_err(io)?;
+    }
     eprintln!("rfq done end_mono_ns={end} records={records} decoded_frames={frames_with_events} rows={rows} templates={templates:?}");
     for ((run_id, stream, sid), s) in channels {
         eprintln!("rfq sequence run_id={run_id} stream={stream} sid={sid} first={} highest={} apparent_missing={} repeated_or_reordered={} unsequenced={}", s.first, s.highest, s.missing, s.repeated_or_reordered, s.unsequenced);

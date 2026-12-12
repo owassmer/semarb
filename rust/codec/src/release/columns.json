@@ -1,0 +1,106 @@
+[
+  {
+    "endpoint": "https://weather.com/kalshi/api/climate/primary",
+    "query": "date",
+    "party": "The Weather Company",
+    "rows": "/results",
+    "count": "/totalStations",
+    "period": "/date",
+    "subject": "/station/cliId",
+    "identity": "/station/icao",
+    "status": "/status",
+    "official": "/data/isOfficial",
+    "publication": "/data/issueTime",
+    "row_data": "/data",
+    "column_station": "/data/stationId",
+    "row_period": "/data/reportDate",
+    "absent": "no_report",
+    "attributes": {"lastUpdated":"/lastUpdated","fetchedAt":"/fetchedAt","timezone":"/station/timezone","city":"/station/city"},
+    "fields": {
+      "maxTemp": [
+        "F",
+        "/data/maxTemp"
+      ],
+      "minTemp": [
+        "F",
+        "/data/minTemp"
+      ],
+      "precipitation": [
+        "IN",
+        "/data/precipitation"
+      ],
+      "snowfall": [
+        "IN",
+        "/data/snowfall"
+      ],
+      "dailyMean": [
+        "F",
+        "/dailyMean"
+      ],
+      "avgTemp": [
+        "F",
+        "/avgTemp"
+      ],
+      "hdd": [
+        "F day",
+        "/hdd"
+      ],
+      "cdd": [
+        "F day",
+        "/cdd"
+      ],
+      "avgHours": [
+        "hour",
+        "/avgHours"
+      ]
+    }
+  },
+  {
+    "endpoint": "https://weather.com/kalshi/api/climate/international",
+    "query": "date",
+    "party": "The Weather Company",
+    "rows": "/results",
+    "count": "/totalCities",
+    "period": "/date",
+    "subject": "/icao",
+    "identity": "/icao",
+    "status": "/status",
+    "official_status": "official",
+    "row_data": "",
+    "row_period": "/date",
+    "column_station": "/icao",
+    "absent": "no_report",
+    "attributes": {
+      "timezone": "/timezone",
+      "attribution": "/attribution",
+      "city": "/city",
+      "source": "/source"
+    },
+    "fields": {
+      "maxTemp": [
+        "C",
+        "/maxTemp"
+      ],
+      "minTemp": [
+        "C",
+        "/minTemp"
+      ],
+      "precipitation": [
+        "mm",
+        "/precip"
+      ],
+      "observationCount": [
+        "count",
+        "/observationCount"
+      ],
+      "avgTemp": [
+        "C",
+        "/avgTemp"
+      ],
+      "avgHours": [
+        "hour",
+        "/avgHours"
+      ]
+    }
+  }
+]

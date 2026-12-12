@@ -37,10 +37,14 @@ use reading::corpus::{Corpus, Rulebook};
 use serde_json::{json, Value};
 use view::{scoped_key, Listing, OrderFeeFoldSpec, ResolvedVenueTerms, View};
 
+#[path = "economic_information.rs"]
+pub mod information;
 #[path = "economic_identity.rs"]
 mod identity;
 #[path = "economic_positions.rs"]
 mod positions;
+#[path = "economic_policy.rs"]
+pub(crate) mod policy;
 #[path = "economic_release.rs"]
 pub mod release;
 #[path = "economic_reserve.rs"]
@@ -512,6 +516,7 @@ pub struct EconomicDecision {
     /// Only present for a separately committed execution experiment. Not
     /// copied into the canonical exact decision or its custody permission.
     pub intervention: Option<Arc<release::Intervention>>,
+    pub(crate) activation:Option<Arc<policy::Activation>>,
     pub pool_shadow_prices: Vec<(u64, Q)>,
     pub resource_used: Vec<(u64, Q)>,
     pub funding: Vec<(u64, Q)>,
@@ -569,11 +574,24 @@ pub(crate) fn quote_asset(listing: &Listing) -> Option<Asset> {
 /// evidence, but only a complete-basis cash relation can narrow joint hard support.
 /// Absence of a law means the full probability simplex, not an estimated probability.
 pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicInput {
+    compile_with_public(view, corpus, at, None)
+}
+
+pub(crate) fn compile_with_public(
+    view: &View,
+    corpus: &Corpus,
+    at: &UtcInstant,
+    snapshot: Option<Arc<valuation::Valuation>>,
+) -> EconomicInput {
+    let fresh = snapshot.is_none();
     let profile = EconomicProfile::new();
     profile.mark("compile_view_begin");
     let mut input = EconomicInput {
         cut: view.cut_u64(),
-        public_valuation: Arc::new(valuation::Valuation::new(view.cut_u64())),
+        public_valuation: match snapshot {
+            Some(v) => v,
+            None => Arc::new(valuation::Valuation::new(view.cut_u64())),
+        },
         identity: Value::Null,
         pools: Vec::new(),
         orders: Vec::new(),
@@ -732,10 +750,13 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
                 "position_inventory_cut":conservation.position_inventory_cut,"position_evidence_cut":conservation.position_evidence_cut,
                 "evidence_sources":conservation.sources.iter().map(|(s,cut)|json!({"source":name(s.source.id()),"digest":s.digest.bytes(),"cut":cut})).collect::<Vec<_>>()}) });
     }
-    let public = Arc::get_mut(&mut input.public_valuation).expect("new valuation has one owner");
+    let mut public = fresh
+        .then(|| Arc::get_mut(&mut input.public_valuation).expect("new valuation has one owner"));
     for book in Rulebook::listings(view) {
         let closure = book.close(corpus);
-        public.observe(&book, &closure);
+        if let Some(index) = &mut public {
+            index.observe(&book, &closure);
+        }
         if !closure.owed.is_empty() || !closure.disputed.is_empty() || !closure.unread.is_empty() {
             // Source closure is needed here; constructing the legacy ordinary-case cash-cell
             // Cartesian output would add neither support evidence nor a production constraint.
@@ -2247,6 +2268,9 @@ pub fn decide_input_owned(mut input: EconomicInput) -> EconomicDecision {
 }
 
 fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> EconomicDecision {
+    scoped_decision(input,retain_source_identity,None)
+}
+fn scoped_decision(input:&EconomicInput,retain_source_identity:bool,native:Option<&view::Key>)->EconomicDecision{
     let holding_basis_conditional = input.identity["unresolved_holding_bases"]
         .as_array()
         .is_some_and(|records| !records.is_empty())
@@ -2270,6 +2294,7 @@ fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> Econ
         portfolio: None,
         policy: None,
         intervention: None,
+        activation:None,
         pool_shadow_prices: Vec::new(),
         resource_used: Vec::new(),
         funding: Vec::new(),
@@ -2281,7 +2306,7 @@ fn initial_decision(input: &EconomicInput, retain_source_identity: bool) -> Econ
         failure: None,
         currency_results: Vec::new(),
     };
-    if input.pools.iter().any(|pool| {
+    if input.pools.iter().filter(|pool|native.is_none_or(|a|*a==scoped_key(pool.asset.id()))).any(|pool| {
         pool.evidence
             .get("capital_environment")
             .and_then(Value::as_str)
@@ -2771,6 +2796,13 @@ impl EconomicDecision {
             "obligations":null});
         if let Some(policy) = &self.intervention {
             fields["intervention"] = policy.receipt();
+        }
+        if let Some(a)=&self.activation {
+            fields["policy"]=a.receipt();
+            fields["objective"]=json!("risk-budgeted native log-growth and paired holding contrast");
+            fields["execution_condition"]=json!("common-horizon whole-action envelope; no credit on incomplete or unreleased paths; independent custody admission per wire");
+            fields["execution"]=json!(a.manifest);
+            fields["certificate"]=json!(a.certificate);
         }
         fields
     }

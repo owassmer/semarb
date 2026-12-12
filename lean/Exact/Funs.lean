@@ -113,7 +113,7 @@ def num.Mag.is_zero (self : num.Mag) : Result Bool := do
   | num.Mag.Wide _ => ok false
 
 /-- [exact::num::{exact::num::PosMag}::from_mag]:
-    Source: 'exact/src/num.rs', lines 535:4-541:5
+    Source: 'exact/src/num.rs', lines 582:4-588:5
     Visibility: public -/
 def num.PosMag.from_mag (mag : num.Mag) : Result (Option num.PosMag) := do
   let b ← num.Mag.is_zero mag
@@ -122,7 +122,7 @@ def num.PosMag.from_mag (mag : num.Mag) : Result (Option num.PosMag) := do
   else ok (some { mag })
 
 /-- [exact::num::{exact::num::Int}::of]:
-    Source: 'exact/src/num.rs', lines 583:4-588:5
+    Source: 'exact/src/num.rs', lines 630:4-635:5
     Visibility: public -/
 def num.Int.of (sign : num.Sign) (mag : num.Mag) : Result num.Int := do
   let o ← num.PosMag.from_mag mag
@@ -420,7 +420,7 @@ def num.Mag.add (self : num.Mag) (other : num.Mag) : Result num.Mag := do
     num.Mag.from_limbs out1
 
 /-- [exact::num::{exact::num::PosMag}::plus]:
-    Source: 'exact/src/num.rs', lines 567:4-571:5
+    Source: 'exact/src/num.rs', lines 614:4-618:5
     Visibility: public -/
 def num.PosMag.plus
   (self : num.PosMag) (more : num.Mag) : Result num.PosMag := do
@@ -428,7 +428,7 @@ def num.PosMag.plus
   ok { mag := m }
 
 /-- [exact::num::{exact::num::PosMag}::as_mag]:
-    Source: 'exact/src/num.rs', lines 543:4-545:5
+    Source: 'exact/src/num.rs', lines 590:4-592:5
     Visibility: public -/
 def num.PosMag.as_mag (self : num.PosMag) : Result num.Mag := do
   ok self.mag
@@ -440,113 +440,11 @@ def num.Mag.one : Result num.Mag := do
   ok (num.Mag.Small 1#u64)
 
 /-- [exact::num::{exact::num::PosMag}::one]:
-    Source: 'exact/src/num.rs', lines 511:4-513:5
+    Source: 'exact/src/num.rs', lines 558:4-560:5
     Visibility: public -/
 def num.PosMag.one : Result num.PosMag := do
   let m ← num.Mag.one
   ok { mag := m }
-
-/-- [exact::num::{exact::num::Mag}::twice_plus]: loop body 0:
-    Source: 'exact/src/num.rs', lines 425:8-430:9 -/
-@[rust_loop_body]
-def num.Mag.twice_plus_loop.body
-  (self : num.Mag) (len : Std.Usize) (out : alloc.vec.Vec Std.U64)
-  (carry : Std.U64) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U64))
-  := do
-  if i < len
-  then
-    let i1 ← num.Mag.limb_at self i
-    let i2 ← lift (core.convert.num.FromU128U64.from i1)
-    let i3 ← i2 * 2#u128
-    let i4 ← lift (core.convert.num.FromU128U64.from carry)
-    let i5 ← i3 + i4
-    let parts ← num.split_u128 i5
-    let out1 ← alloc.vec.Vec.push out parts.lo
-    let i6 ← i + 1#usize
-    ok (cont (out1, parts.hi, i6))
-  else ok (done (out, carry))
-
-/-- [exact::num::{exact::num::Mag}::twice_plus]: loop 0:
-    Source: 'exact/src/num.rs', lines 425:8-430:9 -/
-@[rust_loop]
-def num.Mag.twice_plus_loop
-  (self : num.Mag) (len : Std.Usize) (out : alloc.vec.Vec Std.U64)
-  (carry : Std.U64) (i : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U64)
-  := do
-  loop
-    (fun (out1, carry1, i1) => num.Mag.twice_plus_loop.body self len out1
-      carry1 i1)
-    (out, carry, i)
-
-/-- [exact::num::{exact::num::Mag}::twice_plus]:
-    Source: 'exact/src/num.rs', lines 420:4-435:5 -/
-def num.Mag.twice_plus (self : num.Mag) (and_one : Bool) : Result num.Mag := do
-  let len ← num.Mag.limb_len self
-  let carry ← if and_one
-                then ok 1#u64
-                else ok 0#u64
-  let (out, carry1) ←
-    num.Mag.twice_plus_loop self len (alloc.vec.Vec.new Std.U64) carry 0#usize
-  let out1 ← if carry1 > 0#u64
-               then alloc.vec.Vec.push out carry1
-               else ok out
-  num.Mag.from_limbs out1
-
-/-- [exact::num::{exact::num::PosMag}::into_mag]:
-    Source: 'exact/src/num.rs', lines 547:4-549:5
-    Visibility: public -/
-def num.PosMag.into_mag (self : num.PosMag) : Result num.Mag := do
-  ok self.mag
-
-/-- [exact::num::radix_complement]: loop body 0:
-    Source: 'exact/src/num.rs', lines 139:4-145:5 -/
-@[rust_loop_body]
-def num.radix_complement_loop.body
-  (words : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
-  (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U128))
-  := do
-  let i1 := Slice.len words
-  if i < i1
-  then
-    let i2 ← Slice.index_usize words i
-    let flipped ← core.num.U64.MAX - i2
-    let i3 ← lift (core.convert.num.FromU128U64.from flipped)
-    let i4 ← i3 + carry
-    let parts ← num.split_u128 i4
-    let out1 ← alloc.vec.Vec.push out parts.lo
-    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
-    let i5 ← i + 1#usize
-    ok (cont (out1, carry1, i5))
-  else ok (done (out, carry))
-
-/-- [exact::num::radix_complement]: loop 0:
-    Source: 'exact/src/num.rs', lines 139:4-145:5 -/
-@[rust_loop]
-def num.radix_complement_loop
-  (words : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
-  (i : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U128)
-  := do
-  loop
-    (fun (out1, carry1, i1) => num.radix_complement_loop.body words out1 carry1
-      i1)
-    (out, carry, i)
-
-/-- [exact::num::radix_complement]:
-    Source: 'exact/src/num.rs', lines 135:0-150:1 -/
-def num.radix_complement
-  (words : Slice Std.U64) : Result (alloc.vec.Vec Std.U64) := do
-  let (out, carry) ←
-    num.radix_complement_loop words (alloc.vec.Vec.new Std.U64) 1#u128 0#usize
-  if carry > 0#u128
-  then let up ← num.split_u128 carry
-       alloc.vec.Vec.push out up.lo
-  else ok out
 
 /-- [exact::num::join_u128]:
     Source: 'exact/src/num.rs', lines 86:0-93:1
@@ -575,197 +473,47 @@ def num.join_u128 (lo : Std.U64) (hi : Std.U64) : Result Std.U128 := do
       i, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15
       ]))
 
-/-- [exact::num::{exact::num::Mag}::difference]: loop body 0:
-    Source: 'exact/src/num.rs', lines 352:16-363:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.difference_loop0.body
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
-  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U128))
-  := do
-  if i < max_len
-  then
-    let i1 ← num.Mag.limb_at self i
-    let a_i ← lift (core.convert.num.FromU128U64.from i1)
-    let i2 ← num.Mag.limb_at other i
-    let i3 ← lift (core.convert.num.FromU128U64.from i2)
-    let b_i ← i3 + borrow
-    let (out1, borrow1) ←
-      if a_i >= b_i
+/-- [exact::num::{exact::num::Mag}::trial_digit]:
+    Source: 'exact/src/num.rs', lines 440:4-464:5 -/
+def num.Mag.trial_digit
+  (self : num.Mag) (divisor : num.Mag) : Result Std.U64 := do
+  let n ← num.Mag.limb_len divisor
+  if n < 2#usize
+  then ok 0#u64
+  else
+    let high ← n - 1#usize
+    let low ← n - 2#usize
+    let i ← num.Mag.limb_len self
+    let (a, d) ←
+      if i > n
       then
         do
-        let i4 ← a_i - b_i
-        let up ← num.split_u128 i4
-        let out2 ← alloc.vec.Vec.push out up.lo
-        ok (out2, 0#u128)
+        let i1 ← num.Mag.limb_at self high
+        let i2 ← num.Mag.limb_at self n
+        let i3 ← num.join_u128 i1 i2
+        let i4 ← num.Mag.limb_at divisor high
+        let i5 ← lift (core.convert.num.FromU128U64.from i4)
+        ok (i3, i5)
       else
         do
-        let i4 ← base + a_i
-        let i5 ← i4 - b_i
-        let up ← num.split_u128 i5
-        let out2 ← alloc.vec.Vec.push out up.lo
-        ok (out2, 1#u128)
-    let i4 ← i + 1#usize
-    ok (cont (out1, borrow1, i4))
-  else ok (done (out, borrow))
-
-/-- [exact::num::{exact::num::Mag}::difference]: loop 0:
-    Source: 'exact/src/num.rs', lines 352:16-363:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.difference_loop0
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
-  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U128)
-  := do
-  loop
-    (fun (out1, borrow1, i1) => num.Mag.difference_loop0.body self other
-      max_len base out1 borrow1 i1)
-    (out, borrow, i)
-
-/-- [exact::num::{exact::num::Mag}::difference]: loop body 1:
-    Source: 'exact/src/num.rs', lines 352:16-363:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.difference_loop1.body
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
-  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U128))
-  := do
-  if i < max_len
-  then
-    let i1 ← num.Mag.limb_at self i
-    let a_i ← lift (core.convert.num.FromU128U64.from i1)
-    let i2 ← num.Mag.limb_at other i
-    let i3 ← lift (core.convert.num.FromU128U64.from i2)
-    let b_i ← i3 + borrow
-    let (out1, borrow1) ←
-      if a_i >= b_i
-      then
-        do
-        let i4 ← a_i - b_i
-        let up ← num.split_u128 i4
-        let out2 ← alloc.vec.Vec.push out up.lo
-        ok (out2, 0#u128)
-      else
-        do
-        let i4 ← base + a_i
-        let i5 ← i4 - b_i
-        let up ← num.split_u128 i5
-        let out2 ← alloc.vec.Vec.push out up.lo
-        ok (out2, 1#u128)
-    let i4 ← i + 1#usize
-    ok (cont (out1, borrow1, i4))
-  else ok (done (out, borrow))
-
-/-- [exact::num::{exact::num::Mag}::difference]: loop 1:
-    Source: 'exact/src/num.rs', lines 352:16-363:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.difference_loop1
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
-  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U128)
-  := do
-  loop
-    (fun (out1, borrow1, i1) => num.Mag.difference_loop1.body self other
-      max_len base out1 borrow1 i1)
-    (out, borrow, i)
-
-/-- [exact::num::{exact::num::Mag}::difference]:
-    Source: 'exact/src/num.rs', lines 333:4-371:5
-    Visibility: public -/
-def num.Mag.difference
-  (self : num.Mag) (other : num.Mag) : Result num.Int := do
-  match self with
-  | num.Mag.Small a =>
-    match other with
-    | num.Mag.Small b =>
-      if a >= b
-      then let i ← a - b
-           num.Int.of num.Sign.Pos (num.Mag.Small i)
-      else let i ← b - a
-           num.Int.of num.Sign.Neg (num.Mag.Small i)
-    | num.Mag.Wide _ =>
-      let len_a ← num.Mag.limb_len self
-      let len_b ← num.Mag.limb_len other
-      let max_len ← if len_a >= len_b
-                      then ok len_a
-                      else ok len_b
-      let base ← num.join_u128 0#u64 1#u64
-      let (out, borrow) ←
-        num.Mag.difference_loop0 self other max_len base (alloc.vec.Vec.new
-          Std.U64) 0#u128 0#usize
-      if borrow = 0#u128
-      then let m ← num.Mag.from_limbs out
-           num.Int.of num.Sign.Pos m
-      else
-        let s := alloc.vec.Vec.deref out
-        let v ← num.radix_complement s
-        let m ← num.Mag.from_limbs v
-        num.Int.of num.Sign.Neg m
-  | num.Mag.Wide _ =>
-    let len_a ← num.Mag.limb_len self
-    let len_b ← num.Mag.limb_len other
-    let max_len ← if len_a >= len_b
-                    then ok len_a
-                    else ok len_b
-    let base ← num.join_u128 0#u64 1#u64
-    let (out, borrow) ←
-      num.Mag.difference_loop1 self other max_len base (alloc.vec.Vec.new
-        Std.U64) 0#u128 0#usize
-    if borrow = 0#u128
-    then let m ← num.Mag.from_limbs out
-         num.Int.of num.Sign.Pos m
-    else
-      let s := alloc.vec.Vec.deref out
-      let v ← num.radix_complement s
-      let m ← num.Mag.from_limbs v
-      num.Int.of num.Sign.Neg m
+        let i1 ← num.Mag.limb_at self low
+        let i2 ← num.Mag.limb_at self high
+        let i3 ← num.join_u128 i1 i2
+        let i4 ← num.Mag.limb_at divisor low
+        let i5 ← num.Mag.limb_at divisor high
+        let i6 ← num.join_u128 i4 i5
+        ok (i3, i6)
+    match d with
+    | 0#uscalar => ok 0#u64
+    | _ => let i1 ← a / d
+           let up ← num.split_u128 i1
+           ok up.lo
 
 /-- [exact::num::{exact::num::Mag}::zero]:
     Source: 'exact/src/num.rs', lines 153:4-155:5
     Visibility: public -/
 def num.Mag.zero : Result num.Mag := do
   ok (num.Mag.Small 0#u64)
-
-/-- [exact::num::{exact::num::Mag}::minus]:
-    Source: 'exact/src/num.rs', lines 374:4-382:5
-    Visibility: public -/
-def num.Mag.minus
-  (self : num.Mag) (other : num.Mag) : Result (Option num.Mag) := do
-  let i ← num.Mag.difference self other
-  match i with
-  | num.Int.Zero => let m ← num.Mag.zero
-                    ok (some m)
-  | num.Int.Of sign mag =>
-    match sign with
-    | num.Sign.Pos => let m ← num.PosMag.into_mag mag
-                      ok (some m)
-    | num.Sign.Neg => ok none
-
-/-- [exact::num::{impl core::clone::Clone for exact::num::Limbs}::clone]:
-    Source: 'exact/src/num.rs', lines 114:9-114:14
-    Visibility: public -/
-def num.Limbs.Insts.CoreCloneClone.clone
-  (self : num.Limbs) : Result num.Limbs := do
-  let v ← alloc.vec.CloneVec.clone core.clone.CloneU64 self.words
-  ok { words := v }
-
-/-- [exact::num::{impl core::clone::Clone for exact::num::Mag}::clone]:
-    Source: 'exact/src/num.rs', lines 120:9-120:14
-    Visibility: public -/
-def num.Mag.Insts.CoreCloneClone.clone (self : num.Mag) : Result num.Mag := do
-  match self with
-  | num.Mag.Small __self_0 =>
-    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
-    ok (num.Mag.Small i)
-  | num.Mag.Wide __self_0 =>
-    let l ← num.Limbs.Insts.CoreCloneClone.clone __self_0
-    ok (num.Mag.Wide l)
 
 /-- [exact::num::zeros]: loop body 0:
     Source: 'exact/src/num.rs', lines 105:4-108:5 -/
@@ -798,271 +546,6 @@ def num.zeros_loop
 @[reducible]
 def num.zeros (count : Std.Usize) : Result (alloc.vec.Vec Std.U64) := do
   num.zeros_loop count (alloc.vec.Vec.new Std.U64) 0#usize
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 0:
-    Source: 'exact/src/num.rs', lines 456:16-461:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.div_rem_loop0.body
-  (v : alloc.vec.Vec Std.U64) («by» : Std.U128)
-  (quot : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U64))
-  := do
-  if idx > 0#usize
-  then
-    let idx1 ← idx - 1#usize
-    let i ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
-        idx1
-    let cur ← num.join_u128 i rem
-    let i1 ← cur / «by»
-    let up ← num.split_u128 i1
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
-        quot idx1
-    let i2 ← cur % «by»
-    let up1 ← num.split_u128 i2
-    let quot1 := index_mut_back up.lo
-    ok (cont (quot1, up1.lo, idx1))
-  else ok (done (quot, rem))
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 0:
-    Source: 'exact/src/num.rs', lines 456:16-461:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.div_rem_loop0
-  (v : alloc.vec.Vec Std.U64) («by» : Std.U128)
-  (quot : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U64)
-  := do
-  loop
-    (fun (quot1, rem1, idx1) => num.Mag.div_rem_loop0.body v «by» quot1 rem1
-      idx1)
-    (quot, rem, idx)
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 2:
-    Source: 'exact/src/num.rs', lines 480:20-492:21
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.div_rem_loop1_loop0.body
-  (divisor : num.PosMag) (word : Std.U64) (rem : num.Mag) (bit : Std.U32)
-  (quot_word : Std.U64) :
-  Result (ControlFlow (num.Mag × Std.U32 × Std.U64) (num.Mag × Std.U64))
-  := do
-  if bit > 0#u32
-  then
-    let bit1 ← bit - 1#u32
-    let i ← word >>> bit1
-    let i1 ← lift (i &&& 1#u64)
-    let next ← num.Mag.twice_plus rem (i1 = 1#u64)
-    let m ← num.PosMag.as_mag divisor
-    let o ← num.Mag.minus next m
-    match o with
-    | none => ok (cont (next, bit1, quot_word))
-    | some less =>
-      let i2 ← 1#u64 <<< bit1
-      let quot_word1 ← lift (quot_word ||| i2)
-      ok (cont (less, bit1, quot_word1))
-  else ok (done (rem, quot_word))
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 2:
-    Source: 'exact/src/num.rs', lines 480:20-492:21
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.div_rem_loop1_loop0
-  (divisor : num.PosMag) (rem : num.Mag) (word : Std.U64) (bit : Std.U32)
-  (quot_word : Std.U64) :
-  Result (num.Mag × Std.U64)
-  := do
-  loop
-    (fun (rem1, bit1, quot_word1) => num.Mag.div_rem_loop1_loop0.body divisor
-      word rem1 bit1 quot_word1)
-    (rem, bit, quot_word)
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 1:
-    Source: 'exact/src/num.rs', lines 475:16-494:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.div_rem_loop1.body
-  (divisor : num.PosMag) (v : alloc.vec.Vec Std.U64)
-  (quot : alloc.vec.Vec Std.U64) (rem : num.Mag) (idx : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × num.Mag × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × num.Mag))
-  := do
-  if idx > 0#usize
-  then
-    let idx1 ← idx - 1#usize
-    let word ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
-        idx1
-    let (rem1, quot_word) ←
-      num.Mag.div_rem_loop1_loop0 divisor rem word 64#u32 0#u64
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
-        quot idx1
-    let quot1 := index_mut_back quot_word
-    ok (cont (quot1, rem1, idx1))
-  else ok (done (quot, rem))
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 1:
-    Source: 'exact/src/num.rs', lines 475:16-494:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.div_rem_loop1
-  (divisor : num.PosMag) (v : alloc.vec.Vec Std.U64)
-  (quot : alloc.vec.Vec Std.U64) (rem : num.Mag) (idx : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × num.Mag)
-  := do
-  loop
-    (fun (quot1, rem1, idx1) => num.Mag.div_rem_loop1.body divisor v quot1 rem1
-      idx1)
-    (quot, rem, idx)
-
-/-- [exact::num::{exact::num::Mag}::div_rem]:
-    Source: 'exact/src/num.rs', lines 438:4-501:5
-    Visibility: public -/
-def num.Mag.div_rem
-  (self : num.Mag) (divisor : num.PosMag) : Result num.DivRem := do
-  let m ← num.PosMag.as_mag divisor
-  match self with
-  | num.Mag.Small a =>
-    match m with
-    | num.Mag.Small b =>
-      let i ← a / b
-      let i1 ← a % b
-      ok { quot := (num.Mag.Small i), rem := (num.Mag.Small i1) }
-    | num.Mag.Wide _ =>
-      let m1 ← num.Mag.zero
-      let m2 ← num.Mag.Insts.CoreCloneClone.clone self
-      ok { quot := m1, rem := m2 }
-  | num.Mag.Wide limbs =>
-    match m with
-    | num.Mag.Small d =>
-      let «by» ← lift (core.convert.num.FromU128U64.from d)
-      let len := alloc.vec.Vec.len limbs.words
-      let quot ← num.zeros len
-      let (quot1, rem) ←
-        num.Mag.div_rem_loop0 limbs.words «by» quot 0#u64 len
-      let m1 ← num.Mag.from_limbs quot1
-      ok { quot := m1, rem := (num.Mag.Small rem) }
-    | num.Mag.Wide _ =>
-      let len := alloc.vec.Vec.len limbs.words
-      let quot ← num.zeros len
-      let rem ← num.Mag.zero
-      let (quot1, rem1) ←
-        num.Mag.div_rem_loop1 divisor limbs.words quot rem len
-      let m1 ← num.Mag.from_limbs quot1
-      ok { quot := m1, rem := rem1 }
-
-/-- [exact::num::{exact::num::Mag}::compare]: loop body 0:
-    Source: 'exact/src/num.rs', lines 285:16-297:5
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.compare_loop.body
-  (v : alloc.vec.Vec Std.U64) (v1 : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
-  Result (ControlFlow Std.Usize num.Cmp)
-  := do
-  if idx > 0#usize
-  then
-    let idx1 ← idx - 1#usize
-    let i ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
-        idx1
-    let i1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v1
-        idx1
-    if i < i1
-    then ok (done num.Cmp.Less)
-    else if i > i1
-         then ok (done num.Cmp.Greater)
-         else ok (cont idx1)
-  else ok (done num.Cmp.Equal)
-
-/-- [exact::num::{exact::num::Mag}::compare]: loop 0:
-    Source: 'exact/src/num.rs', lines 285:16-297:5
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.compare_loop
-  (v : alloc.vec.Vec Std.U64) (v1 : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
-  Result num.Cmp
-  := do
-  loop
-    (fun idx1 => num.Mag.compare_loop.body v v1 idx1)
-    idx
-
-/-- [exact::num::{exact::num::Mag}::compare]:
-    Source: 'exact/src/num.rs', lines 264:4-297:5
-    Visibility: public -/
-def num.Mag.compare (self : num.Mag) (other : num.Mag) : Result num.Cmp := do
-  match self with
-  | num.Mag.Small a =>
-    match other with
-    | num.Mag.Small b =>
-      if a < b
-      then ok num.Cmp.Less
-      else if a > b
-           then ok num.Cmp.Greater
-           else ok num.Cmp.Equal
-    | num.Mag.Wide _ => ok num.Cmp.Less
-  | num.Mag.Wide a =>
-    match other with
-    | num.Mag.Small _ => ok num.Cmp.Greater
-    | num.Mag.Wide b =>
-      let i := alloc.vec.Vec.len a.words
-      let i1 := alloc.vec.Vec.len b.words
-      if i < i1
-      then ok num.Cmp.Less
-      else
-        let i2 := alloc.vec.Vec.len a.words
-        let i3 := alloc.vec.Vec.len b.words
-        if i2 > i3
-        then ok num.Cmp.Greater
-        else
-          let idx := alloc.vec.Vec.len a.words
-          num.Mag.compare_loop a.words b.words idx
-
-/-- [exact::num::{exact::num::Q}::floored]:
-    Source: 'exact/src/num.rs', lines 1034:4-1077:5
-    Visibility: public -/
-def num.Q.floored (self : num.Q) : Result num.Floored := do
-  match self with
-  | num.Q.Zero => ok { floor := num.Int.Zero, part := num.Part.Whole }
-  | num.Q.Of sign size =>
-    let m ← num.PosMag.as_mag size.numer
-    let parts ← num.Mag.div_rem m size.denom
-    let b ← num.Mag.is_zero parts.rem
-    if b
-    then
-      let i ← num.Int.of sign parts.quot
-      ok { floor := i, part := num.Part.Whole }
-    else
-      let m1 ← num.Mag.add parts.rem parts.rem
-      let m2 ← num.PosMag.as_mag size.denom
-      let against_half ← num.Mag.compare m1 m2
-      match sign with
-      | num.Sign.Pos =>
-        let i ← num.Int.of num.Sign.Pos parts.quot
-        match against_half with
-        | num.Cmp.Less => ok { floor := i, part := num.Part.UnderHalf }
-        | num.Cmp.Equal => ok { floor := i, part := num.Part.Half }
-        | num.Cmp.Greater => ok { floor := i, part := num.Part.OverHalf }
-      | num.Sign.Neg =>
-        let pm ← num.PosMag.one
-        let pm1 ← num.PosMag.plus pm parts.quot
-        match against_half with
-        | num.Cmp.Less =>
-          ok
-            { floor := (num.Int.Of num.Sign.Neg pm1), part := num.Part.OverHalf
-            }
-        | num.Cmp.Equal =>
-          ok { floor := (num.Int.Of num.Sign.Neg pm1), part := num.Part.Half }
-        | num.Cmp.Greater =>
-          ok
-            {
-              floor := (num.Int.Of num.Sign.Neg pm1),
-              part := num.Part.UnderHalf
-            }
 
 /-- [exact::num::{exact::num::Mag}::mul]: loop body 1:
     Source: 'exact/src/num.rs', lines 403:20-410:21
@@ -1273,8 +756,588 @@ def num.Mag.mul (self : num.Mag) (other : num.Mag) : Result num.Mag := do
         let out1 ← num.Mag.mul_loop1 l other1 len_a len_b out 0#usize
         num.Mag.from_limbs out1
 
+/-- [exact::num::{exact::num::PosMag}::into_mag]:
+    Source: 'exact/src/num.rs', lines 594:4-596:5
+    Visibility: public -/
+def num.PosMag.into_mag (self : num.PosMag) : Result num.Mag := do
+  ok self.mag
+
+/-- [exact::num::radix_complement]: loop body 0:
+    Source: 'exact/src/num.rs', lines 139:4-145:5 -/
+@[rust_loop_body]
+def num.radix_complement_loop.body
+  (words : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
+  := do
+  let i1 := Slice.len words
+  if i < i1
+  then
+    let i2 ← Slice.index_usize words i
+    let flipped ← core.num.U64.MAX - i2
+    let i3 ← lift (core.convert.num.FromU128U64.from flipped)
+    let i4 ← i3 + carry
+    let parts ← num.split_u128 i4
+    let out1 ← alloc.vec.Vec.push out parts.lo
+    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
+    let i5 ← i + 1#usize
+    ok (cont (out1, carry1, i5))
+  else ok (done (out, carry))
+
+/-- [exact::num::radix_complement]: loop 0:
+    Source: 'exact/src/num.rs', lines 139:4-145:5 -/
+@[rust_loop]
+def num.radix_complement_loop
+  (words : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
+  (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
+  := do
+  loop
+    (fun (out1, carry1, i1) => num.radix_complement_loop.body words out1 carry1
+      i1)
+    (out, carry, i)
+
+/-- [exact::num::radix_complement]:
+    Source: 'exact/src/num.rs', lines 135:0-150:1 -/
+def num.radix_complement
+  (words : Slice Std.U64) : Result (alloc.vec.Vec Std.U64) := do
+  let (out, carry) ←
+    num.radix_complement_loop words (alloc.vec.Vec.new Std.U64) 1#u128 0#usize
+  if carry > 0#u128
+  then let up ← num.split_u128 carry
+       alloc.vec.Vec.push out up.lo
+  else ok out
+
+/-- [exact::num::{exact::num::Mag}::difference]: loop body 0:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.difference_loop0.body
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
+  := do
+  if i < max_len
+  then
+    let i1 ← num.Mag.limb_at self i
+    let a_i ← lift (core.convert.num.FromU128U64.from i1)
+    let i2 ← num.Mag.limb_at other i
+    let i3 ← lift (core.convert.num.FromU128U64.from i2)
+    let b_i ← i3 + borrow
+    let (out1, borrow1) ←
+      if a_i >= b_i
+      then
+        do
+        let i4 ← a_i - b_i
+        let up ← num.split_u128 i4
+        let out2 ← alloc.vec.Vec.push out up.lo
+        ok (out2, 0#u128)
+      else
+        do
+        let i4 ← base + a_i
+        let i5 ← i4 - b_i
+        let up ← num.split_u128 i5
+        let out2 ← alloc.vec.Vec.push out up.lo
+        ok (out2, 1#u128)
+    let i4 ← i + 1#usize
+    ok (cont (out1, borrow1, i4))
+  else ok (done (out, borrow))
+
+/-- [exact::num::{exact::num::Mag}::difference]: loop 0:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.difference_loop0
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
+  := do
+  loop
+    (fun (out1, borrow1, i1) => num.Mag.difference_loop0.body self other
+      max_len base out1 borrow1 i1)
+    (out, borrow, i)
+
+/-- [exact::num::{exact::num::Mag}::difference]: loop body 1:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.difference_loop1.body
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
+  := do
+  if i < max_len
+  then
+    let i1 ← num.Mag.limb_at self i
+    let a_i ← lift (core.convert.num.FromU128U64.from i1)
+    let i2 ← num.Mag.limb_at other i
+    let i3 ← lift (core.convert.num.FromU128U64.from i2)
+    let b_i ← i3 + borrow
+    let (out1, borrow1) ←
+      if a_i >= b_i
+      then
+        do
+        let i4 ← a_i - b_i
+        let up ← num.split_u128 i4
+        let out2 ← alloc.vec.Vec.push out up.lo
+        ok (out2, 0#u128)
+      else
+        do
+        let i4 ← base + a_i
+        let i5 ← i4 - b_i
+        let up ← num.split_u128 i5
+        let out2 ← alloc.vec.Vec.push out up.lo
+        ok (out2, 1#u128)
+    let i4 ← i + 1#usize
+    ok (cont (out1, borrow1, i4))
+  else ok (done (out, borrow))
+
+/-- [exact::num::{exact::num::Mag}::difference]: loop 1:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.difference_loop1
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
+  := do
+  loop
+    (fun (out1, borrow1, i1) => num.Mag.difference_loop1.body self other
+      max_len base out1 borrow1 i1)
+    (out, borrow, i)
+
+/-- [exact::num::{exact::num::Mag}::difference]:
+    Source: 'exact/src/num.rs', lines 333:4-371:5
+    Visibility: public -/
+def num.Mag.difference
+  (self : num.Mag) (other : num.Mag) : Result num.Int := do
+  match self with
+  | num.Mag.Small a =>
+    match other with
+    | num.Mag.Small b =>
+      if a >= b
+      then let i ← a - b
+           num.Int.of num.Sign.Pos (num.Mag.Small i)
+      else let i ← b - a
+           num.Int.of num.Sign.Neg (num.Mag.Small i)
+    | num.Mag.Wide _ =>
+      let len_a ← num.Mag.limb_len self
+      let len_b ← num.Mag.limb_len other
+      let max_len ← if len_a >= len_b
+                      then ok len_a
+                      else ok len_b
+      let base ← num.join_u128 0#u64 1#u64
+      let (out, borrow) ←
+        num.Mag.difference_loop0 self other max_len base (alloc.vec.Vec.new
+          Std.U64) 0#u128 0#usize
+      if borrow = 0#u128
+      then let m ← num.Mag.from_limbs out
+           num.Int.of num.Sign.Pos m
+      else
+        let s := alloc.vec.Vec.deref out
+        let v ← num.radix_complement s
+        let m ← num.Mag.from_limbs v
+        num.Int.of num.Sign.Neg m
+  | num.Mag.Wide _ =>
+    let len_a ← num.Mag.limb_len self
+    let len_b ← num.Mag.limb_len other
+    let max_len ← if len_a >= len_b
+                    then ok len_a
+                    else ok len_b
+    let base ← num.join_u128 0#u64 1#u64
+    let (out, borrow) ←
+      num.Mag.difference_loop1 self other max_len base (alloc.vec.Vec.new
+        Std.U64) 0#u128 0#usize
+    if borrow = 0#u128
+    then let m ← num.Mag.from_limbs out
+         num.Int.of num.Sign.Pos m
+    else
+      let s := alloc.vec.Vec.deref out
+      let v ← num.radix_complement s
+      let m ← num.Mag.from_limbs v
+      num.Int.of num.Sign.Neg m
+
+/-- [exact::num::{exact::num::Mag}::minus]:
+    Source: 'exact/src/num.rs', lines 374:4-382:5
+    Visibility: public -/
+def num.Mag.minus
+  (self : num.Mag) (other : num.Mag) : Result (Option num.Mag) := do
+  let i ← num.Mag.difference self other
+  match i with
+  | num.Int.Zero => let m ← num.Mag.zero
+                    ok (some m)
+  | num.Int.Of sign mag =>
+    match sign with
+    | num.Sign.Pos => let m ← num.PosMag.into_mag mag
+                      ok (some m)
+    | num.Sign.Neg => ok none
+
+/-- [exact::num::{exact::num::Mag}::compare]: loop body 0:
+    Source: 'exact/src/num.rs', lines 285:16-297:5
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.compare_loop.body
+  (v : alloc.vec.Vec Std.U64) (v1 : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
+  Result (ControlFlow Std.Usize num.Cmp)
+  := do
+  if idx > 0#usize
+  then
+    let idx1 ← idx - 1#usize
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
+        idx1
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v1
+        idx1
+    if i < i1
+    then ok (done num.Cmp.Less)
+    else if i > i1
+         then ok (done num.Cmp.Greater)
+         else ok (cont idx1)
+  else ok (done num.Cmp.Equal)
+
+/-- [exact::num::{exact::num::Mag}::compare]: loop 0:
+    Source: 'exact/src/num.rs', lines 285:16-297:5
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.compare_loop
+  (v : alloc.vec.Vec Std.U64) (v1 : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
+  Result num.Cmp
+  := do
+  loop
+    (fun idx1 => num.Mag.compare_loop.body v v1 idx1)
+    idx
+
+/-- [exact::num::{exact::num::Mag}::compare]:
+    Source: 'exact/src/num.rs', lines 264:4-297:5
+    Visibility: public -/
+def num.Mag.compare (self : num.Mag) (other : num.Mag) : Result num.Cmp := do
+  match self with
+  | num.Mag.Small a =>
+    match other with
+    | num.Mag.Small b =>
+      if a < b
+      then ok num.Cmp.Less
+      else if a > b
+           then ok num.Cmp.Greater
+           else ok num.Cmp.Equal
+    | num.Mag.Wide _ => ok num.Cmp.Less
+  | num.Mag.Wide a =>
+    match other with
+    | num.Mag.Small _ => ok num.Cmp.Greater
+    | num.Mag.Wide b =>
+      let i := alloc.vec.Vec.len a.words
+      let i1 := alloc.vec.Vec.len b.words
+      if i < i1
+      then ok num.Cmp.Less
+      else
+        let i2 := alloc.vec.Vec.len a.words
+        let i3 := alloc.vec.Vec.len b.words
+        if i2 > i3
+        then ok num.Cmp.Greater
+        else
+          let idx := alloc.vec.Vec.len a.words
+          num.Mag.compare_loop a.words b.words idx
+
+/-- [exact::num::{exact::num::Mag}::from_u64]:
+    Source: 'exact/src/num.rs', lines 161:4-163:5
+    Visibility: public -/
+def num.Mag.from_u64 (value : Std.U64) : Result num.Mag := do
+  ok (num.Mag.Small value)
+
+/-- [exact::num::{exact::num::Mag}::short_quotient]:
+    Source: 'exact/src/num.rs', lines 469:4-479:5 -/
+def num.Mag.short_quotient
+  (self : num.Mag) (divisor : num.Mag) : Result (Option num.DivRem) := do
+  let i ← num.Mag.trial_digit self divisor
+  let quot ← num.Mag.from_u64 i
+  let product ← num.Mag.mul quot divisor
+  let o ← num.Mag.minus self product
+  match o with
+  | none => ok none
+  | some rem =>
+    let c ← num.Mag.compare rem divisor
+    match c with
+    | num.Cmp.Less => ok (some { quot, rem })
+    | num.Cmp.Equal => ok none
+    | num.Cmp.Greater => ok none
+
+/-- [exact::num::{exact::num::Mag}::twice_plus]: loop body 0:
+    Source: 'exact/src/num.rs', lines 425:8-430:9 -/
+@[rust_loop_body]
+def num.Mag.twice_plus_loop.body
+  (self : num.Mag) (len : Std.Usize) (out : alloc.vec.Vec Std.U64)
+  (carry : Std.U64) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U64))
+  := do
+  if i < len
+  then
+    let i1 ← num.Mag.limb_at self i
+    let i2 ← lift (core.convert.num.FromU128U64.from i1)
+    let i3 ← i2 * 2#u128
+    let i4 ← lift (core.convert.num.FromU128U64.from carry)
+    let i5 ← i3 + i4
+    let parts ← num.split_u128 i5
+    let out1 ← alloc.vec.Vec.push out parts.lo
+    let i6 ← i + 1#usize
+    ok (cont (out1, parts.hi, i6))
+  else ok (done (out, carry))
+
+/-- [exact::num::{exact::num::Mag}::twice_plus]: loop 0:
+    Source: 'exact/src/num.rs', lines 425:8-430:9 -/
+@[rust_loop]
+def num.Mag.twice_plus_loop
+  (self : num.Mag) (len : Std.Usize) (out : alloc.vec.Vec Std.U64)
+  (carry : Std.U64) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U64)
+  := do
+  loop
+    (fun (out1, carry1, i1) => num.Mag.twice_plus_loop.body self len out1
+      carry1 i1)
+    (out, carry, i)
+
+/-- [exact::num::{exact::num::Mag}::twice_plus]:
+    Source: 'exact/src/num.rs', lines 420:4-435:5 -/
+def num.Mag.twice_plus (self : num.Mag) (and_one : Bool) : Result num.Mag := do
+  let len ← num.Mag.limb_len self
+  let carry ← if and_one
+                then ok 1#u64
+                else ok 0#u64
+  let (out, carry1) ←
+    num.Mag.twice_plus_loop self len (alloc.vec.Vec.new Std.U64) carry 0#usize
+  let out1 ← if carry1 > 0#u64
+               then alloc.vec.Vec.push out carry1
+               else ok out
+  num.Mag.from_limbs out1
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Limbs}::clone]:
+    Source: 'exact/src/num.rs', lines 114:9-114:14
+    Visibility: public -/
+def num.Limbs.Insts.CoreCloneClone.clone
+  (self : num.Limbs) : Result num.Limbs := do
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneU64 self.words
+  ok { words := v }
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Mag}::clone]:
+    Source: 'exact/src/num.rs', lines 120:9-120:14
+    Visibility: public -/
+def num.Mag.Insts.CoreCloneClone.clone (self : num.Mag) : Result num.Mag := do
+  match self with
+  | num.Mag.Small __self_0 =>
+    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
+    ok (num.Mag.Small i)
+  | num.Mag.Wide __self_0 =>
+    let l ← num.Limbs.Insts.CoreCloneClone.clone __self_0
+    ok (num.Mag.Wide l)
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 0:
+    Source: 'exact/src/num.rs', lines 500:16-505:17
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.div_rem_loop0.body
+  (v : alloc.vec.Vec Std.U64) («by» : Std.U128)
+  (quot : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U64))
+  := do
+  if idx > 0#usize
+  then
+    let idx1 ← idx - 1#usize
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
+        idx1
+    let cur ← num.join_u128 i rem
+    let i1 ← cur / «by»
+    let up ← num.split_u128 i1
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        quot idx1
+    let i2 ← cur % «by»
+    let up1 ← num.split_u128 i2
+    let quot1 := index_mut_back up.lo
+    ok (cont (quot1, up1.lo, idx1))
+  else ok (done (quot, rem))
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop 0:
+    Source: 'exact/src/num.rs', lines 500:16-505:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.div_rem_loop0
+  (v : alloc.vec.Vec Std.U64) («by» : Std.U128)
+  (quot : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U64)
+  := do
+  loop
+    (fun (quot1, rem1, idx1) => num.Mag.div_rem_loop0.body v «by» quot1 rem1
+      idx1)
+    (quot, rem, idx)
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 2:
+    Source: 'exact/src/num.rs', lines 527:20-539:21
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.div_rem_loop1_loop0.body
+  (divisor : num.PosMag) (word : Std.U64) (rem : num.Mag) (bit : Std.U32)
+  (quot_word : Std.U64) :
+  Result (ControlFlow (num.Mag × Std.U32 × Std.U64) (num.Mag × Std.U64))
+  := do
+  if bit > 0#u32
+  then
+    let bit1 ← bit - 1#u32
+    let i ← word >>> bit1
+    let i1 ← lift (i &&& 1#u64)
+    let next ← num.Mag.twice_plus rem (i1 = 1#u64)
+    let m ← num.PosMag.as_mag divisor
+    let o ← num.Mag.minus next m
+    match o with
+    | none => ok (cont (next, bit1, quot_word))
+    | some less =>
+      let i2 ← 1#u64 <<< bit1
+      let quot_word1 ← lift (quot_word ||| i2)
+      ok (cont (less, bit1, quot_word1))
+  else ok (done (rem, quot_word))
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop 2:
+    Source: 'exact/src/num.rs', lines 527:20-539:21
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.div_rem_loop1_loop0
+  (divisor : num.PosMag) (rem : num.Mag) (word : Std.U64) (bit : Std.U32)
+  (quot_word : Std.U64) :
+  Result (num.Mag × Std.U64)
+  := do
+  loop
+    (fun (rem1, bit1, quot_word1) => num.Mag.div_rem_loop1_loop0.body divisor
+      word rem1 bit1 quot_word1)
+    (rem, bit, quot_word)
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 1:
+    Source: 'exact/src/num.rs', lines 522:16-541:17
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.div_rem_loop1.body
+  (divisor : num.PosMag) (v : alloc.vec.Vec Std.U64)
+  (quot : alloc.vec.Vec Std.U64) (rem : num.Mag) (idx : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × num.Mag × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × num.Mag))
+  := do
+  if idx > 0#usize
+  then
+    let idx1 ← idx - 1#usize
+    let word ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
+        idx1
+    let (rem1, quot_word) ←
+      num.Mag.div_rem_loop1_loop0 divisor rem word 64#u32 0#u64
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        quot idx1
+    let quot1 := index_mut_back quot_word
+    ok (cont (quot1, rem1, idx1))
+  else ok (done (quot, rem))
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop 1:
+    Source: 'exact/src/num.rs', lines 522:16-541:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.div_rem_loop1
+  (divisor : num.PosMag) (v : alloc.vec.Vec Std.U64)
+  (quot : alloc.vec.Vec Std.U64) (rem : num.Mag) (idx : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × num.Mag)
+  := do
+  loop
+    (fun (quot1, rem1, idx1) => num.Mag.div_rem_loop1.body divisor v quot1 rem1
+      idx1)
+    (quot, rem, idx)
+
+/-- [exact::num::{exact::num::Mag}::div_rem]:
+    Source: 'exact/src/num.rs', lines 482:4-548:5
+    Visibility: public -/
+def num.Mag.div_rem
+  (self : num.Mag) (divisor : num.PosMag) : Result num.DivRem := do
+  let m ← num.PosMag.as_mag divisor
+  match self with
+  | num.Mag.Small a =>
+    match m with
+    | num.Mag.Small b =>
+      let i ← a / b
+      let i1 ← a % b
+      ok { quot := (num.Mag.Small i), rem := (num.Mag.Small i1) }
+    | num.Mag.Wide _ =>
+      let m1 ← num.Mag.zero
+      let m2 ← num.Mag.Insts.CoreCloneClone.clone self
+      ok { quot := m1, rem := m2 }
+  | num.Mag.Wide limbs =>
+    match m with
+    | num.Mag.Small d =>
+      let «by» ← lift (core.convert.num.FromU128U64.from d)
+      let len := alloc.vec.Vec.len limbs.words
+      let quot ← num.zeros len
+      let (quot1, rem) ←
+        num.Mag.div_rem_loop0 limbs.words «by» quot 0#u64 len
+      let m1 ← num.Mag.from_limbs quot1
+      ok { quot := m1, rem := (num.Mag.Small rem) }
+    | num.Mag.Wide _ =>
+      let o ← num.Mag.short_quotient self m
+      match o with
+      | none =>
+        let len := alloc.vec.Vec.len limbs.words
+        let quot ← num.zeros len
+        let rem ← num.Mag.zero
+        let (quot1, rem1) ←
+          num.Mag.div_rem_loop1 divisor limbs.words quot rem len
+        let m1 ← num.Mag.from_limbs quot1
+        ok { quot := m1, rem := rem1 }
+      | some result => ok result
+
+/-- [exact::num::{exact::num::Q}::floored]:
+    Source: 'exact/src/num.rs', lines 1081:4-1124:5
+    Visibility: public -/
+def num.Q.floored (self : num.Q) : Result num.Floored := do
+  match self with
+  | num.Q.Zero => ok { floor := num.Int.Zero, part := num.Part.Whole }
+  | num.Q.Of sign size =>
+    let m ← num.PosMag.as_mag size.numer
+    let parts ← num.Mag.div_rem m size.denom
+    let b ← num.Mag.is_zero parts.rem
+    if b
+    then
+      let i ← num.Int.of sign parts.quot
+      ok { floor := i, part := num.Part.Whole }
+    else
+      let m1 ← num.Mag.add parts.rem parts.rem
+      let m2 ← num.PosMag.as_mag size.denom
+      let against_half ← num.Mag.compare m1 m2
+      match sign with
+      | num.Sign.Pos =>
+        let i ← num.Int.of num.Sign.Pos parts.quot
+        match against_half with
+        | num.Cmp.Less => ok { floor := i, part := num.Part.UnderHalf }
+        | num.Cmp.Equal => ok { floor := i, part := num.Part.Half }
+        | num.Cmp.Greater => ok { floor := i, part := num.Part.OverHalf }
+      | num.Sign.Neg =>
+        let pm ← num.PosMag.one
+        let pm1 ← num.PosMag.plus pm parts.quot
+        match against_half with
+        | num.Cmp.Less =>
+          ok
+            { floor := (num.Int.Of num.Sign.Neg pm1), part := num.Part.OverHalf
+            }
+        | num.Cmp.Equal =>
+          ok { floor := (num.Int.Of num.Sign.Neg pm1), part := num.Part.Half }
+        | num.Cmp.Greater =>
+          ok
+            {
+              floor := (num.Int.Of num.Sign.Neg pm1),
+              part := num.Part.UnderHalf
+            }
+
 /-- [exact::num::{exact::num::PosMag}::mul]:
-    Source: 'exact/src/num.rs', lines 560:4-564:5
+    Source: 'exact/src/num.rs', lines 607:4-611:5
     Visibility: public -/
 def num.PosMag.mul
   (self : num.PosMag) (other : num.PosMag) : Result num.PosMag := do
@@ -1282,7 +1345,7 @@ def num.PosMag.mul
   ok { mag := m }
 
 /-- [exact::num::descend]:
-    Source: 'exact/src/num.rs', lines 683:0-746:1 -/
+    Source: 'exact/src/num.rs', lines 730:0-793:1 -/
 def num.descend («at» : num.Descent) : Result num.Descended := do
   let m ← num.PosMag.as_mag «at».x
   let m1 ← num.PosMag.as_mag «at».y
@@ -1330,7 +1393,7 @@ def num.descend («at» : num.Descent) : Result num.Descended := do
           { «at» with y := rest, a := a_next, c := m5 })
 
 /-- [exact::num::{exact::num::PosQ}::of]: loop body 0:
-    Source: 'exact/src/num.rs', lines 759:8-764:9
+    Source: 'exact/src/num.rs', lines 806:8-811:9
     Visibility: public -/
 @[rust_loop_body]
 def num.PosQ.of_loop.body
@@ -1341,7 +1404,7 @@ def num.PosQ.of_loop.body
   | num.Descended.Lowest pq => ok (done pq)
 
 /-- [exact::num::{exact::num::PosQ}::of]: loop 0:
-    Source: 'exact/src/num.rs', lines 759:8-764:9
+    Source: 'exact/src/num.rs', lines 806:8-811:9
     Visibility: public -/
 @[rust_loop]
 def num.PosQ.of_loop («at» : num.Descent) : Result num.PosQ := do
@@ -1350,7 +1413,7 @@ def num.PosQ.of_loop («at» : num.Descent) : Result num.PosQ := do
     «at»
 
 /-- [exact::num::{exact::num::PosQ}::of]:
-    Source: 'exact/src/num.rs', lines 750:4-765:5
+    Source: 'exact/src/num.rs', lines 797:4-812:5
     Visibility: public -/
 def num.PosQ.of
   (numer : num.PosMag) (denom : num.PosMag) : Result num.PosQ := do
@@ -1359,7 +1422,7 @@ def num.PosQ.of
   num.PosQ.of_loop { x := numer, y := denom, a := pm, b := m, c := m, e := pm }
 
 /-- [exact::num::{exact::num::PosQ}::times]:
-    Source: 'exact/src/num.rs', lines 803:4-805:5
+    Source: 'exact/src/num.rs', lines 850:4-852:5
     Visibility: public -/
 def num.PosQ.times (self : num.PosQ) (other : num.PosQ) : Result num.PosQ := do
   let pm ← num.PosMag.mul self.numer other.numer
@@ -1381,7 +1444,7 @@ def num.Sign.times (self : num.Sign) (other : num.Sign) : Result num.Sign := do
     | num.Sign.Neg => ok num.Sign.Pos
 
 /-- [exact::num::{exact::num::Q}::scaled]:
-    Source: 'exact/src/num.rs', lines 1010:4-1018:5
+    Source: 'exact/src/num.rs', lines 1057:4-1065:5
     Visibility: public -/
 def num.Q.scaled
   (self : num.Q) (by_sign : num.Sign) («by» : num.PosQ) : Result num.Q := do
@@ -1393,7 +1456,7 @@ def num.Q.scaled
     ok (num.Q.Of s pq)
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::PosMag}::clone]:
-    Source: 'exact/src/num.rs', lines 505:9-505:14
+    Source: 'exact/src/num.rs', lines 552:9-552:14
     Visibility: public -/
 def num.PosMag.Insts.CoreCloneClone.clone
   (self : num.PosMag) : Result num.PosMag := do
@@ -1401,7 +1464,7 @@ def num.PosMag.Insts.CoreCloneClone.clone
   ok { mag := m }
 
 /-- [exact::num::{exact::num::PosQ}::reciprocal]:
-    Source: 'exact/src/num.rs', lines 796:4-801:5
+    Source: 'exact/src/num.rs', lines 843:4-848:5
     Visibility: public -/
 def num.PosQ.reciprocal (self : num.PosQ) : Result num.PosQ := do
   let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
@@ -1409,7 +1472,7 @@ def num.PosQ.reciprocal (self : num.PosQ) : Result num.PosQ := do
   ok { numer := pm, denom := pm1 }
 
 /-- [exact::num::{exact::num::Q}::over]:
-    Source: 'exact/src/num.rs', lines 1029:4-1031:5
+    Source: 'exact/src/num.rs', lines 1076:4-1078:5
     Visibility: public -/
 def num.Q.over
   (self : num.Q) (by_sign : num.Sign) («by» : num.PosQ) : Result num.Q := do
@@ -1417,14 +1480,14 @@ def num.Q.over
   num.Q.scaled self by_sign pq
 
 /-- [exact::num::{exact::num::PosQ}::whole]:
-    Source: 'exact/src/num.rs', lines 768:4-773:5
+    Source: 'exact/src/num.rs', lines 815:4-820:5
     Visibility: public -/
 def num.PosQ.whole (numer : num.PosMag) : Result num.PosQ := do
   let pm ← num.PosMag.one
   ok { numer, denom := pm }
 
 /-- [exact::num::{exact::num::Int}::to_q]:
-    Source: 'exact/src/num.rs', lines 642:4-650:5
+    Source: 'exact/src/num.rs', lines 689:4-697:5
     Visibility: public -/
 def num.Int.to_q (self : num.Int) : Result num.Q := do
   match self with
@@ -1435,7 +1498,7 @@ def num.Int.to_q (self : num.Int) : Result num.Q := do
     ok (num.Q.Of sign pq)
 
 /-- [exact::num::{exact::num::Int}::plus]:
-    Source: 'exact/src/num.rs', lines 598:4-609:5
+    Source: 'exact/src/num.rs', lines 645:4-656:5
     Visibility: public -/
 def num.Int.plus (self : num.Int) (more : num.Mag) : Result num.Int := do
   match self with
@@ -1451,7 +1514,7 @@ def num.Int.plus (self : num.Int) (more : num.Mag) : Result num.Int := do
                       num.Mag.difference more m
 
 /-- [exact::num::{exact::num::Int}::plus_one]:
-    Source: 'exact/src/num.rs', lines 611:4-613:5
+    Source: 'exact/src/num.rs', lines 658:4-660:5
     Visibility: public -/
 def num.Int.plus_one (self : num.Int) : Result num.Int := do
   let m ← num.Mag.one
@@ -1472,7 +1535,7 @@ def num.Mag.is_even (self : num.Mag) : Result Bool := do
     ok (i1 = 0#u64)
 
 /-- [exact::num::{exact::num::Int}::is_even]:
-    Source: 'exact/src/num.rs', lines 590:4-595:5
+    Source: 'exact/src/num.rs', lines 637:4-642:5
     Visibility: public -/
 def num.Int.is_even (self : num.Int) : Result Bool := do
   match self with
@@ -1554,7 +1617,7 @@ impl_def amount.LegCombine.Insts.CoreCmpEq : core.cmp.Eq amount.LegCombine := {
 }
 
 /-- [exact::num::{exact::num::Q}::mul]:
-    Source: 'exact/src/num.rs', lines 1020:4-1025:5
+    Source: 'exact/src/num.rs', lines 1067:4-1072:5
     Visibility: public -/
 def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
   match other with
@@ -1562,7 +1625,7 @@ def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
   | num.Q.Of sign size => num.Q.scaled self sign size
 
 /-- [exact::num::int_over]:
-    Source: 'exact/src/num.rs', lines 849:0-857:1 -/
+    Source: 'exact/src/num.rs', lines 896:0-904:1 -/
 def num.int_over (numer : num.Int) (denom : num.PosMag) : Result num.Q := do
   match numer with
   | num.Int.Zero => ok num.Q.Zero
@@ -1571,7 +1634,7 @@ def num.int_over (numer : num.Int) (denom : num.PosMag) : Result num.Q := do
     ok (num.Q.Of sign pq)
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::PosQ}::clone]:
-    Source: 'exact/src/num.rs', lines 654:9-654:14
+    Source: 'exact/src/num.rs', lines 701:9-701:14
     Visibility: public -/
 def num.PosQ.Insts.CoreCloneClone.clone
   (self : num.PosQ) : Result num.PosQ := do
@@ -1587,7 +1650,7 @@ def num.Sign.Insts.CoreCloneClone.clone
   ok self
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::Q}::clone]:
-    Source: 'exact/src/num.rs', lines 822:9-822:14
+    Source: 'exact/src/num.rs', lines 869:9-869:14
     Visibility: public -/
 def num.Q.Insts.CoreCloneClone.clone (self : num.Q) : Result num.Q := do
   match self with
@@ -1598,7 +1661,7 @@ def num.Q.Insts.CoreCloneClone.clone (self : num.Q) : Result num.Q := do
     ok (num.Q.Of s pq)
 
 /-- [exact::num::{exact::num::Q}::add]:
-    Source: 'exact/src/num.rs', lines 972:4-1003:5
+    Source: 'exact/src/num.rs', lines 1019:4-1050:5
     Visibility: public -/
 def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
   match self with
@@ -1637,14 +1700,14 @@ def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
           ok (num.Q.Of num.Sign.Neg pq)
 
 /-- [exact::num::{exact::num::PosMag}::compare]:
-    Source: 'exact/src/num.rs', lines 555:4-557:5
+    Source: 'exact/src/num.rs', lines 602:4-604:5
     Visibility: public -/
 def num.PosMag.compare
   (self : num.PosMag) (other : num.PosMag) : Result num.Cmp := do
   num.Mag.compare self.mag other.mag
 
 /-- [exact::num::{exact::num::PosQ}::compare]:
-    Source: 'exact/src/num.rs', lines 807:4-811:5
+    Source: 'exact/src/num.rs', lines 854:4-858:5
     Visibility: public -/
 def num.PosQ.compare
   (self : num.PosQ) (other : num.PosQ) : Result num.Cmp := do
@@ -1653,7 +1716,7 @@ def num.PosQ.compare
   num.PosMag.compare left right
 
 /-- [exact::num::{exact::num::Q}::compare]:
-    Source: 'exact/src/num.rs', lines 931:4-956:5
+    Source: 'exact/src/num.rs', lines 978:4-1003:5
     Visibility: public -/
 def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
   match self with
@@ -1682,7 +1745,7 @@ def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
         | num.Sign.Neg => num.PosQ.compare other_size size
 
 /-- [exact::num::{exact::num::Q}::max]:
-    Source: 'exact/src/num.rs', lines 965:4-970:5
+    Source: 'exact/src/num.rs', lines 1012:4-1017:5
     Visibility: public -/
 def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
   let c ← num.Q.compare self other
@@ -1692,7 +1755,7 @@ def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
   | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone self
 
 /-- [exact::num::{exact::num::Q}::min]:
-    Source: 'exact/src/num.rs', lines 958:4-963:5
+    Source: 'exact/src/num.rs', lines 1005:4-1010:5
     Visibility: public -/
 def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
   let c ← num.Q.compare self other
@@ -1874,14 +1937,14 @@ def num.Mag.Insts.CoreCmpPartialEqMag.eq
   else ok false
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::PosMag> for exact::num::PosMag}::eq]:
-    Source: 'exact/src/num.rs', lines 505:16-505:25
+    Source: 'exact/src/num.rs', lines 552:16-552:25
     Visibility: public -/
 def num.PosMag.Insts.CoreCmpPartialEqPosMag.eq
   (self : num.PosMag) (other : num.PosMag) : Result Bool := do
   num.Mag.Insts.CoreCmpPartialEqMag.eq self.mag other.mag
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::PosQ> for exact::num::PosQ}::eq]:
-    Source: 'exact/src/num.rs', lines 654:16-654:25
+    Source: 'exact/src/num.rs', lines 701:16-701:25
     Visibility: public -/
 def num.PosQ.Insts.CoreCmpPartialEqPosQ.eq
   (self : num.PosQ) (other : num.PosQ) : Result Bool := do
@@ -1891,7 +1954,7 @@ def num.PosQ.Insts.CoreCmpPartialEqPosQ.eq
   else ok false
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::PosQ> for exact::num::PosQ}]
-    Source: 'exact/src/num.rs', lines 654:16-654:25 -/
+    Source: 'exact/src/num.rs', lines 701:16-701:25 -/
 @[reducible]
 def num.PosQ.Insts.CoreCmpPartialEqPosQ : core.cmp.PartialEq num.PosQ num.PosQ
   := {
@@ -1916,7 +1979,7 @@ def num.Sign.Insts.CoreCmpPartialEqSign : core.cmp.PartialEq num.Sign num.Sign
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::Q> for exact::num::Q}::eq]:
-    Source: 'exact/src/num.rs', lines 822:16-822:25
+    Source: 'exact/src/num.rs', lines 869:16-869:25
     Visibility: public -/
 def num.Q.Insts.CoreCmpPartialEqQ.eq
   (self : num.Q) (other : num.Q) : Result Bool := do
@@ -1937,7 +2000,7 @@ def num.Q.Insts.CoreCmpPartialEqQ.eq
   else ok false
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Q> for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 822:16-822:25 -/
+    Source: 'exact/src/num.rs', lines 869:16-869:25 -/
 @[reducible]
 def num.Q.Insts.CoreCmpPartialEqQ : core.cmp.PartialEq num.Q num.Q := {
   eq := num.Q.Insts.CoreCmpPartialEqQ.eq
@@ -2900,7 +2963,7 @@ def num.Sign.flip (self : num.Sign) : Result num.Sign := do
   | num.Sign.Neg => ok num.Sign.Pos
 
 /-- [exact::num::{exact::num::Q}::neg]:
-    Source: 'exact/src/num.rs', lines 911:4-919:5
+    Source: 'exact/src/num.rs', lines 958:4-966:5
     Visibility: public -/
 def num.Q.neg (self : num.Q) : Result num.Q := do
   match self with
@@ -4031,7 +4094,7 @@ def certificate.gt_q (a : num.Q) (b : num.Q) : Result Bool := do
   | num.Cmp.Greater => ok true
 
 /-- [exact::num::{exact::num::Q}::is_negative]:
-    Source: 'exact/src/num.rs', lines 901:4-909:5
+    Source: 'exact/src/num.rs', lines 948:4-956:5
     Visibility: public -/
 def num.Q.is_negative (self : num.Q) : Result Bool := do
   match self with
@@ -4057,7 +4120,7 @@ def certificate.on_whole (part : num.Part) : Result Bool := do
   | num.Part.OverHalf => ok false
 
 /-- [exact::num::{exact::num::Q}::zero]:
-    Source: 'exact/src/num.rs', lines 860:4-862:5
+    Source: 'exact/src/num.rs', lines 907:4-909:5
     Visibility: public -/
 def num.Q.zero : Result num.Q := do
   ok num.Q.Zero
@@ -4212,7 +4275,7 @@ def certificate.eq_q_slice
   else certificate.eq_q_slice_loop a b 0#usize
 
 /-- [exact::num::{exact::num::Q}::is_positive]:
-    Source: 'exact/src/num.rs', lines 891:4-899:5
+    Source: 'exact/src/num.rs', lines 938:4-946:5
     Visibility: public -/
 def num.Q.is_positive (self : num.Q) : Result Bool := do
   match self with
@@ -4343,7 +4406,7 @@ def certificate.CertBookLevel.effective_buy_cost
   num.Q.add self.price self.max_fee_per_ct
 
 /-- [exact::num::{exact::num::Q}::sub]:
-    Source: 'exact/src/num.rs', lines 1005:4-1007:5
+    Source: 'exact/src/num.rs', lines 1052:4-1054:5
     Visibility: public -/
 def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
   let q ← num.Q.neg other
@@ -4561,14 +4624,14 @@ def certificate.sum_bid_conjugate
   certificate.sum_bid_conjugate_loop bids p lambda cap acc 0#usize
 
 /-- [exact::num::{exact::num::PosQ}::one]:
-    Source: 'exact/src/num.rs', lines 775:4-777:5
+    Source: 'exact/src/num.rs', lines 822:4-824:5
     Visibility: public -/
 def num.PosQ.one : Result num.PosQ := do
   let pm ← num.PosMag.one
   num.PosQ.whole pm
 
 /-- [exact::num::{exact::num::Q}::one]:
-    Source: 'exact/src/num.rs', lines 864:4-869:5
+    Source: 'exact/src/num.rs', lines 911:4-916:5
     Visibility: public -/
 def num.Q.one : Result num.Q := do
   let pq ← num.PosQ.one
@@ -4676,7 +4739,7 @@ def certificate.CertFill.Insts.CoreCmpEq : core.cmp.Eq certificate.CertFill
 }
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 822:9-822:14 -/
+    Source: 'exact/src/num.rs', lines 869:9-869:14 -/
 @[reducible]
 def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
   clone := num.Q.Insts.CoreCloneClone.clone
@@ -6426,7 +6489,7 @@ def certificate.sum_book_conjugates
     acc 0#usize
 
 /-- [exact::num::{exact::num::Q}::is_zero]:
-    Source: 'exact/src/num.rs', lines 884:4-889:5
+    Source: 'exact/src/num.rs', lines 931:4-936:5
     Visibility: public -/
 def num.Q.is_zero (self : num.Q) : Result Bool := do
   match self with
@@ -6745,7 +6808,7 @@ def certificate.fill_level_fee_per_ct
         ok (opt.Opt.Some q)
 
 /-- [exact::num::{exact::num::PosQ}::to_q]:
-    Source: 'exact/src/num.rs', lines 813:4-818:5
+    Source: 'exact/src/num.rs', lines 860:4-865:5
     Visibility: public -/
 def num.PosQ.to_q (self : num.PosQ) : Result num.Q := do
   let pq ← num.PosQ.Insts.CoreCloneClone.clone self
@@ -6875,14 +6938,8 @@ def certificate.check_executable_grid
         certificate.RejectReason.DimensionMismatch)
     else certificate.check_fills_grid_loop books fills least_fills price_ticks
 
-/-- [exact::num::{exact::num::Mag}::from_u64]:
-    Source: 'exact/src/num.rs', lines 161:4-163:5
-    Visibility: public -/
-def num.Mag.from_u64 (value : Std.U64) : Result num.Mag := do
-  ok (num.Mag.Small value)
-
 /-- [exact::num::{exact::num::Q}::from_u64]:
-    Source: 'exact/src/num.rs', lines 871:4-873:5
+    Source: 'exact/src/num.rs', lines 918:4-920:5
     Visibility: public -/
 def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
   let m ← num.Mag.from_u64 value
@@ -10447,7 +10504,7 @@ def certificate.check_originating_event_return
           ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::num::{exact::num::Q}::abs]:
-    Source: 'exact/src/num.rs', lines 921:4-929:5
+    Source: 'exact/src/num.rs', lines 968:4-976:5
     Visibility: public -/
 def num.Q.abs (self : num.Q) : Result num.Q := do
   match self with
@@ -12780,13 +12837,13 @@ def unit.UnitSpec.impl.numerator
   ok self.numerator
 
 /-- [exact::num::{exact::num::PosQ}::denom]:
-    Source: 'exact/src/num.rs', lines 791:4-793:5
+    Source: 'exact/src/num.rs', lines 838:4-840:5
     Visibility: public -/
 def num.PosQ.impl.denom (self : num.PosQ) : Result num.PosMag := do
   ok self.denom
 
 /-- [exact::num::{exact::num::PosQ}::numer]:
-    Source: 'exact/src/num.rs', lines 787:4-789:5
+    Source: 'exact/src/num.rs', lines 834:4-836:5
     Visibility: public -/
 def num.PosQ.impl.numer (self : num.PosQ) : Result num.PosMag := do
   ok self.numer
@@ -12800,7 +12857,7 @@ def num.Mag.is_one (self : num.Mag) : Result Bool := do
   | num.Mag.Wide _ => ok false
 
 /-- [exact::num::{exact::num::PosMag}::is_one]:
-    Source: 'exact/src/num.rs', lines 551:4-553:5
+    Source: 'exact/src/num.rs', lines 598:4-600:5
     Visibility: public -/
 def num.PosMag.is_one (self : num.PosMag) : Result Bool := do
   num.Mag.is_one self.mag
@@ -16316,7 +16373,7 @@ def decimal.digit (byte : Std.U8) : Result (Option decimal.Digit) := do
                     else ok none
 
 /-- [exact::num::{exact::num::PosMag}::after]:
-    Source: 'exact/src/num.rs', lines 517:4-521:5
+    Source: 'exact/src/num.rs', lines 564:4-568:5
     Visibility: public -/
 def num.PosMag.after (n : num.Mag) : Result num.PosMag := do
   let m ← num.Mag.one
@@ -16494,7 +16551,7 @@ def decimal.exponent_digits
   ok { extent := e, count := i, «end» := i1 }
 
 /-- [exact::num::{exact::num::Q}::from_ratio]:
-    Source: 'exact/src/num.rs', lines 876:4-878:5
+    Source: 'exact/src/num.rs', lines 923:4-925:5
     Visibility: public -/
 def num.Q.from_ratio
   (sign : num.Sign) (numer : num.Mag) (denom : num.PosMag) : Result num.Q := do
@@ -21086,7 +21143,7 @@ def instant.Precision.impl.step_ns
   ok self.step_ns
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::Int}::clone]:
-    Source: 'exact/src/num.rs', lines 575:9-575:14
+    Source: 'exact/src/num.rs', lines 622:9-622:14
     Visibility: public -/
 def num.Int.Insts.CoreCloneClone.clone (self : num.Int) : Result num.Int := do
   match self with
@@ -21123,7 +21180,7 @@ def instant.UtcInstant.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::PosMag> for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 505:16-505:25 -/
+    Source: 'exact/src/num.rs', lines 552:16-552:25 -/
 @[reducible]
 def num.PosMag.Insts.CoreCmpPartialEqPosMag : core.cmp.PartialEq num.PosMag
   num.PosMag := {
@@ -21131,7 +21188,7 @@ def num.PosMag.Insts.CoreCmpPartialEqPosMag : core.cmp.PartialEq num.PosMag
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::Int> for exact::num::Int}::eq]:
-    Source: 'exact/src/num.rs', lines 575:16-575:25
+    Source: 'exact/src/num.rs', lines 622:16-622:25
     Visibility: public -/
 def num.Int.Insts.CoreCmpPartialEqInt.eq
   (self : num.Int) (other : num.Int) : Result Bool := do
@@ -21207,7 +21264,7 @@ def instant.UtcInstant.Insts.CoreCmpEq : core.cmp.Eq instant.UtcInstant := {
 }
 
 /-- [exact::num::{exact::num::Int}::compare]:
-    Source: 'exact/src/num.rs', lines 615:4-640:5
+    Source: 'exact/src/num.rs', lines 662:4-687:5
     Visibility: public -/
 def num.Int.compare (self : num.Int) (other : num.Int) : Result num.Cmp := do
   match self with
@@ -24128,28 +24185,28 @@ def num.DivRem.Insts.CoreCmpEq : core.cmp.Eq num.DivRem := {
 }
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 505:9-505:14 -/
+    Source: 'exact/src/num.rs', lines 552:9-552:14 -/
 @[reducible]
 def num.PosMag.Insts.CoreCloneClone : core.clone.Clone num.PosMag := {
   clone := num.PosMag.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 505:16-505:25 -/
+    Source: 'exact/src/num.rs', lines 552:16-552:25 -/
 @[reducible]
 def num.PosMag.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.PosMag := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::PosMag}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 505:27-505:29
+    Source: 'exact/src/num.rs', lines 552:27-552:29
     Visibility: public -/
 def num.PosMag.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.PosMag) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 505:27-505:29 -/
+    Source: 'exact/src/num.rs', lines 552:27-552:29 -/
 @[reducible]
 def num.PosMag.Insts.CoreCmpEq : core.cmp.Eq num.PosMag := {
   partialEqInst := num.PosMag.Insts.CoreCmpPartialEqPosMag
@@ -24157,7 +24214,7 @@ def num.PosMag.Insts.CoreCmpEq : core.cmp.Eq num.PosMag := {
 }
 
 /-- [exact::num::{exact::num::PosMag}::from_u64]:
-    Source: 'exact/src/num.rs', lines 524:4-532:5
+    Source: 'exact/src/num.rs', lines 571:4-579:5
     Visibility: public -/
 def num.PosMag.from_u64 (value : Std.U64) : Result (Option num.PosMag) := do
   if value = 0#u64
@@ -24166,35 +24223,35 @@ def num.PosMag.from_u64 (value : Std.U64) : Result (Option num.PosMag) := do
        ok (some { mag := m })
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Int}]
-    Source: 'exact/src/num.rs', lines 575:9-575:14 -/
+    Source: 'exact/src/num.rs', lines 622:9-622:14 -/
 @[reducible]
 def num.Int.Insts.CoreCloneClone : core.clone.Clone num.Int := {
   clone := num.Int.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Int> for exact::num::Int}]
-    Source: 'exact/src/num.rs', lines 575:16-575:25 -/
+    Source: 'exact/src/num.rs', lines 622:16-622:25 -/
 @[reducible]
 def num.Int.Insts.CoreCmpPartialEqInt : core.cmp.PartialEq num.Int num.Int := {
   eq := num.Int.Insts.CoreCmpPartialEqInt.eq
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Int}]
-    Source: 'exact/src/num.rs', lines 575:16-575:25 -/
+    Source: 'exact/src/num.rs', lines 622:16-622:25 -/
 @[reducible]
 def num.Int.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.Int := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::Int}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 575:27-575:29
+    Source: 'exact/src/num.rs', lines 622:27-622:29
     Visibility: public -/
 def num.Int.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.Int) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Int}]
-    Source: 'exact/src/num.rs', lines 575:27-575:29 -/
+    Source: 'exact/src/num.rs', lines 622:27-622:29 -/
 @[reducible]
 def num.Int.Insts.CoreCmpEq : core.cmp.Eq num.Int := {
   partialEqInst := num.Int.Insts.CoreCmpPartialEqInt
@@ -24202,28 +24259,28 @@ def num.Int.Insts.CoreCmpEq : core.cmp.Eq num.Int := {
 }
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::PosQ}]
-    Source: 'exact/src/num.rs', lines 654:9-654:14 -/
+    Source: 'exact/src/num.rs', lines 701:9-701:14 -/
 @[reducible]
 def num.PosQ.Insts.CoreCloneClone : core.clone.Clone num.PosQ := {
   clone := num.PosQ.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::PosQ}]
-    Source: 'exact/src/num.rs', lines 654:16-654:25 -/
+    Source: 'exact/src/num.rs', lines 701:16-701:25 -/
 @[reducible]
 def num.PosQ.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.PosQ := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::PosQ}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 654:27-654:29
+    Source: 'exact/src/num.rs', lines 701:27-701:29
     Visibility: public -/
 def num.PosQ.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.PosQ) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::PosQ}]
-    Source: 'exact/src/num.rs', lines 654:27-654:29 -/
+    Source: 'exact/src/num.rs', lines 701:27-701:29 -/
 @[reducible]
 def num.PosQ.Insts.CoreCmpEq : core.cmp.Eq num.PosQ := {
   partialEqInst := num.PosQ.Insts.CoreCmpPartialEqPosQ
@@ -24231,28 +24288,28 @@ def num.PosQ.Insts.CoreCmpEq : core.cmp.Eq num.PosQ := {
 }
 
 /-- [exact::num::{exact::num::PosQ}::unit_fraction]:
-    Source: 'exact/src/num.rs', lines 780:4-785:5
+    Source: 'exact/src/num.rs', lines 827:4-832:5
     Visibility: public -/
 def num.PosQ.unit_fraction (denom : num.PosMag) : Result num.PosQ := do
   let pm ← num.PosMag.one
   ok { numer := pm, denom }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 822:16-822:25 -/
+    Source: 'exact/src/num.rs', lines 869:16-869:25 -/
 @[reducible]
 def num.Q.Insts.CoreMarkerStructuralPartialEq : core.marker.StructuralPartialEq
   num.Q := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::Q}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 822:27-822:29
+    Source: 'exact/src/num.rs', lines 869:27-869:29
     Visibility: public -/
 def num.Q.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.Q) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 822:27-822:29 -/
+    Source: 'exact/src/num.rs', lines 869:27-869:29 -/
 @[reducible]
 def num.Q.Insts.CoreCmpEq : core.cmp.Eq num.Q := {
   partialEqInst := num.Q.Insts.CoreCmpPartialEqQ
@@ -24260,28 +24317,28 @@ def num.Q.Insts.CoreCmpEq : core.cmp.Eq num.Q := {
 }
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::Part}::clone]:
-    Source: 'exact/src/num.rs', lines 829:9-829:14
+    Source: 'exact/src/num.rs', lines 876:9-876:14
     Visibility: public -/
 def num.Part.Insts.CoreCloneClone.clone
   (self : num.Part) : Result num.Part := do
   ok self
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Part}]
-    Source: 'exact/src/num.rs', lines 829:9-829:14 -/
+    Source: 'exact/src/num.rs', lines 876:9-876:14 -/
 @[reducible]
 def num.Part.Insts.CoreCloneClone : core.clone.Clone num.Part := {
   clone := num.Part.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::Copy for exact::num::Part}]
-    Source: 'exact/src/num.rs', lines 829:16-829:20 -/
+    Source: 'exact/src/num.rs', lines 876:16-876:20 -/
 @[reducible]
 def num.Part.Insts.CoreMarkerCopy : core.marker.Copy num.Part := {
   cloneInst := num.Part.Insts.CoreCloneClone
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::Part> for exact::num::Part}::eq]:
-    Source: 'exact/src/num.rs', lines 829:22-829:31
+    Source: 'exact/src/num.rs', lines 876:22-876:31
     Visibility: public -/
 def num.Part.Insts.CoreCmpPartialEqPart.eq
   (self : num.Part) (other : num.Part) : Result Bool := do
@@ -24290,7 +24347,7 @@ def num.Part.Insts.CoreCmpPartialEqPart.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Part> for exact::num::Part}]
-    Source: 'exact/src/num.rs', lines 829:22-829:31 -/
+    Source: 'exact/src/num.rs', lines 876:22-876:31 -/
 @[reducible]
 def num.Part.Insts.CoreCmpPartialEqPart : core.cmp.PartialEq num.Part num.Part
   := {
@@ -24298,14 +24355,14 @@ def num.Part.Insts.CoreCmpPartialEqPart : core.cmp.PartialEq num.Part num.Part
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Part}]
-    Source: 'exact/src/num.rs', lines 829:22-829:31 -/
+    Source: 'exact/src/num.rs', lines 876:22-876:31 -/
 @[reducible]
 def num.Part.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.Part := {
 }
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Part}]
-    Source: 'exact/src/num.rs', lines 829:33-829:35 -/
+    Source: 'exact/src/num.rs', lines 876:33-876:35 -/
 @[reducible]
 impl_def num.Part.Insts.CoreCmpEq : core.cmp.Eq num.Part := {
   partialEqInst := num.Part.Insts.CoreCmpPartialEqPart
@@ -24314,7 +24371,7 @@ impl_def num.Part.Insts.CoreCmpEq : core.cmp.Eq num.Part := {
 }
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::Floored}::clone]:
-    Source: 'exact/src/num.rs', lines 842:9-842:14
+    Source: 'exact/src/num.rs', lines 889:9-889:14
     Visibility: public -/
 def num.Floored.Insts.CoreCloneClone.clone
   (self : num.Floored) : Result num.Floored := do
@@ -24323,14 +24380,14 @@ def num.Floored.Insts.CoreCloneClone.clone
   ok { floor := i, part := p }
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Floored}]
-    Source: 'exact/src/num.rs', lines 842:9-842:14 -/
+    Source: 'exact/src/num.rs', lines 889:9-889:14 -/
 @[reducible]
 def num.Floored.Insts.CoreCloneClone : core.clone.Clone num.Floored := {
   clone := num.Floored.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::Floored> for exact::num::Floored}::eq]:
-    Source: 'exact/src/num.rs', lines 842:16-842:25
+    Source: 'exact/src/num.rs', lines 889:16-889:25
     Visibility: public -/
 def num.Floored.Insts.CoreCmpPartialEqFloored.eq
   (self : num.Floored) (other : num.Floored) : Result Bool := do
@@ -24340,7 +24397,7 @@ def num.Floored.Insts.CoreCmpPartialEqFloored.eq
   else ok false
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Floored> for exact::num::Floored}]
-    Source: 'exact/src/num.rs', lines 842:16-842:25 -/
+    Source: 'exact/src/num.rs', lines 889:16-889:25 -/
 @[reducible]
 def num.Floored.Insts.CoreCmpPartialEqFloored : core.cmp.PartialEq num.Floored
   num.Floored := {
@@ -24348,21 +24405,21 @@ def num.Floored.Insts.CoreCmpPartialEqFloored : core.cmp.PartialEq num.Floored
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Floored}]
-    Source: 'exact/src/num.rs', lines 842:16-842:25 -/
+    Source: 'exact/src/num.rs', lines 889:16-889:25 -/
 @[reducible]
 def num.Floored.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.Floored := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::Floored}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 842:27-842:29
+    Source: 'exact/src/num.rs', lines 889:27-889:29
     Visibility: public -/
 def num.Floored.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.Floored) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Floored}]
-    Source: 'exact/src/num.rs', lines 842:27-842:29 -/
+    Source: 'exact/src/num.rs', lines 889:27-889:29 -/
 @[reducible]
 def num.Floored.Insts.CoreCmpEq : core.cmp.Eq num.Floored := {
   partialEqInst := num.Floored.Insts.CoreCmpPartialEqFloored
@@ -24370,7 +24427,7 @@ def num.Floored.Insts.CoreCmpEq : core.cmp.Eq num.Floored := {
 }
 
 /-- [exact::num::{exact::num::Q}::from_u64_ratio]:
-    Source: 'exact/src/num.rs', lines 880:4-882:5
+    Source: 'exact/src/num.rs', lines 927:4-929:5
     Visibility: public -/
 def num.Q.from_u64_ratio
   (sign : num.Sign) (numer : Std.U64) (denom : num.PosMag) : Result num.Q := do
@@ -33376,13 +33433,13 @@ def policy_certificate.all_law_moments
   policy_certificate.all_law_moments_loop model gains (alloc.vec.Vec.new
     (alloc.vec.Vec policy_certificate.PolicyActionMoments)) 0#usize
 
-/-- [exact::policy_certificate::derive_policy_moments]:
-    Source: 'exact/src/policy_certificate.rs', lines 1071:0-1103:1
+/-- [exact::policy_certificate::derive_path_gains]:
+    Source: 'exact/src/policy_certificate.rs', lines 1071:0-1094:1
     Visibility: public -/
-def policy_certificate.derive_policy_moments
+def policy_certificate.derive_path_gains
   (model : policy_certificate.PolicyModel) (terms : Std.U64) :
   Result (certificate.Verdict (alloc.vec.Vec (alloc.vec.Vec
-    policy_certificate.PolicyActionMoments)))
+    logarithm.LogInterval)))
   := do
   let v ← policy_certificate.check_state_domains model
   match v with
@@ -33391,23 +33448,33 @@ def policy_certificate.derive_policy_moments
     match v1 with
     | certificate.Verdict.Established _ =>
       let s := alloc.vec.Vec.deref checked
-      let v2 ← policy_certificate.all_action_gains model s terms
-      match v2 with
-      | certificate.Verdict.Established checked1 =>
-        let s1 := alloc.vec.Vec.deref checked1
-        policy_certificate.all_law_moments model s1
-      | certificate.Verdict.Refuted kind loc violation =>
-        policy_certificate.refuted (alloc.vec.Vec (alloc.vec.Vec
-          policy_certificate.PolicyActionMoments)) kind loc violation
-      | certificate.Verdict.Rejected reason =>
-        policy_certificate.rejected (alloc.vec.Vec (alloc.vec.Vec
-          policy_certificate.PolicyActionMoments)) reason
+      policy_certificate.all_action_gains model s terms
     | certificate.Verdict.Refuted kind loc violation =>
       policy_certificate.refuted (alloc.vec.Vec (alloc.vec.Vec
-        policy_certificate.PolicyActionMoments)) kind loc violation
+        logarithm.LogInterval)) kind loc violation
     | certificate.Verdict.Rejected reason =>
       policy_certificate.rejected (alloc.vec.Vec (alloc.vec.Vec
-        policy_certificate.PolicyActionMoments)) reason
+        logarithm.LogInterval)) reason
+  | certificate.Verdict.Refuted kind loc violation =>
+    policy_certificate.refuted (alloc.vec.Vec (alloc.vec.Vec
+      logarithm.LogInterval)) kind loc violation
+  | certificate.Verdict.Rejected reason =>
+    policy_certificate.rejected (alloc.vec.Vec (alloc.vec.Vec
+      logarithm.LogInterval)) reason
+
+/-- [exact::policy_certificate::derive_policy_moments]:
+    Source: 'exact/src/policy_certificate.rs', lines 1099:0-1113:1
+    Visibility: public -/
+def policy_certificate.derive_policy_moments
+  (model : policy_certificate.PolicyModel) (terms : Std.U64) :
+  Result (certificate.Verdict (alloc.vec.Vec (alloc.vec.Vec
+    policy_certificate.PolicyActionMoments)))
+  := do
+  let v ← policy_certificate.derive_path_gains model terms
+  match v with
+  | certificate.Verdict.Established checked =>
+    let s := alloc.vec.Vec.deref checked
+    policy_certificate.all_law_moments model s
   | certificate.Verdict.Refuted kind loc violation =>
     policy_certificate.refuted (alloc.vec.Vec (alloc.vec.Vec
       policy_certificate.PolicyActionMoments)) kind loc violation
@@ -33416,7 +33483,7 @@ def policy_certificate.derive_policy_moments
       policy_certificate.PolicyActionMoments)) reason
 
 /-- [exact::policy_certificate::expected_bias]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1108:4-1111:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1118:4-1121:5 -/
 @[rust_loop_body]
 def policy_certificate.expected_bias_loop.body
   (probabilities : Slice num.Q) (bias : Slice num.Q) (value : num.Q)
@@ -33435,7 +33502,7 @@ def policy_certificate.expected_bias_loop.body
   else ok (done value)
 
 /-- [exact::policy_certificate::expected_bias]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1108:4-1111:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1118:4-1121:5 -/
 @[rust_loop]
 def policy_certificate.expected_bias_loop
   (probabilities : Slice num.Q) (bias : Slice num.Q) (value : num.Q)
@@ -33448,14 +33515,14 @@ def policy_certificate.expected_bias_loop
     (value, s)
 
 /-- [exact::policy_certificate::expected_bias]:
-    Source: 'exact/src/policy_certificate.rs', lines 1105:0-1113:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1115:0-1123:1 -/
 def policy_certificate.expected_bias
   (probabilities : Slice num.Q) (bias : Slice num.Q) : Result num.Q := do
   let value ← num.Q.zero
   policy_certificate.expected_bias_loop probabilities bias value 0#usize
 
 /-- [exact::policy_certificate::matching_action]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1117:4-1126:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1127:4-1136:1 -/
 @[rust_loop_body]
 def policy_certificate.matching_action_loop.body
   (model : policy_certificate.PolicyModel) (state : Std.Usize)
@@ -33479,7 +33546,7 @@ def policy_certificate.matching_action_loop.body
   else ok (done opt.Opt.None)
 
 /-- [exact::policy_certificate::matching_action]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1117:4-1126:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1127:4-1136:1 -/
 @[rust_loop]
 def policy_certificate.matching_action_loop
   (model : policy_certificate.PolicyModel) (state : Std.Usize)
@@ -33492,7 +33559,7 @@ def policy_certificate.matching_action_loop
     action
 
 /-- [exact::policy_certificate::matching_action]:
-    Source: 'exact/src/policy_certificate.rs', lines 1115:0-1126:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1125:0-1136:1 -/
 @[reducible]
 def policy_certificate.matching_action
   (model : policy_certificate.PolicyModel) (state : Std.Usize)
@@ -33502,7 +33569,7 @@ def policy_certificate.matching_action
   policy_certificate.matching_action_loop model state decision 0#usize
 
 /-- [exact::policy_certificate::action_information_matches]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1131:4-1145:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1141:4-1155:1 -/
 @[rust_loop_body]
 def policy_certificate.action_information_matches_loop.body
   (pc : policy_certificate.PolicyCoordinates)
@@ -33544,7 +33611,7 @@ def policy_certificate.action_information_matches_loop.body
   else ok (done true)
 
 /-- [exact::policy_certificate::action_information_matches]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1131:4-1145:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1141:4-1155:1 -/
 @[rust_loop]
 def policy_certificate.action_information_matches_loop
   (pc : policy_certificate.PolicyCoordinates)
@@ -33561,7 +33628,7 @@ def policy_certificate.action_information_matches_loop
     state
 
 /-- [exact::policy_certificate::action_information_matches]:
-    Source: 'exact/src/policy_certificate.rs', lines 1128:0-1145:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1138:0-1155:1 -/
 def policy_certificate.action_information_matches
   (model : policy_certificate.PolicyModel) (policy : Slice num.Q)
   (action : Std.Usize) :
@@ -33574,7 +33641,7 @@ def policy_certificate.action_information_matches
     model.states model.actions model.laws policy action act 0#usize
 
 /-- [exact::policy_certificate::check_state_policy]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1150:4-1168:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1160:4-1178:1 -/
 @[rust_loop_body]
 def policy_certificate.check_state_policy_loop.body
   (model : policy_certificate.PolicyModel) (policy : Slice num.Q)
@@ -33618,7 +33685,7 @@ def policy_certificate.check_state_policy_loop.body
       ok (done v)
 
 /-- [exact::policy_certificate::check_state_policy]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1150:4-1168:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1160:4-1178:1 -/
 @[rust_loop]
 def policy_certificate.check_state_policy_loop
   (model : policy_certificate.PolicyModel) (policy : Slice num.Q)
@@ -33631,7 +33698,7 @@ def policy_certificate.check_state_policy_loop
     (mass, action)
 
 /-- [exact::policy_certificate::check_state_policy]:
-    Source: 'exact/src/policy_certificate.rs', lines 1147:0-1168:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1157:0-1178:1 -/
 def policy_certificate.check_state_policy
   (model : policy_certificate.PolicyModel) (policy : Slice num.Q)
   (state : Std.Usize) :
@@ -33641,7 +33708,7 @@ def policy_certificate.check_state_policy
   policy_certificate.check_state_policy_loop model policy state mass 0#usize
 
 /-- [exact::policy_certificate::check_policy_nonnegative]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1172:4-1183:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1182:4-1193:1 -/
 @[rust_loop_body]
 def policy_certificate.check_policy_nonnegative_loop.body
   (policy : Slice num.Q) (action : Std.Usize) :
@@ -33665,7 +33732,7 @@ def policy_certificate.check_policy_nonnegative_loop.body
   else ok (done (certificate.Verdict.Established ()))
 
 /-- [exact::policy_certificate::check_policy_nonnegative]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1172:4-1183:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1182:4-1193:1 -/
 @[rust_loop]
 def policy_certificate.check_policy_nonnegative_loop
   (policy : Slice num.Q) (action : Std.Usize) :
@@ -33677,14 +33744,14 @@ def policy_certificate.check_policy_nonnegative_loop
     action
 
 /-- [exact::policy_certificate::check_policy_nonnegative]:
-    Source: 'exact/src/policy_certificate.rs', lines 1170:0-1183:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1180:0-1193:1 -/
 @[reducible]
 def policy_certificate.check_policy_nonnegative
   (policy : Slice num.Q) : Result (certificate.Verdict Unit) := do
   policy_certificate.check_policy_nonnegative_loop policy 0#usize
 
 /-- [exact::policy_certificate::check_information_policy]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1203:4-1216:1
+    Source: 'exact/src/policy_certificate.rs', lines 1213:4-1226:1
     Visibility: public -/
 @[rust_loop_body]
 def policy_certificate.check_information_policy_loop.body
@@ -33715,7 +33782,7 @@ def policy_certificate.check_information_policy_loop.body
   else ok (done (certificate.Verdict.Established ()))
 
 /-- [exact::policy_certificate::check_information_policy]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1203:4-1216:1
+    Source: 'exact/src/policy_certificate.rs', lines 1213:4-1226:1
     Visibility: public -/
 @[rust_loop]
 def policy_certificate.check_information_policy_loop
@@ -33732,7 +33799,7 @@ def policy_certificate.check_information_policy_loop
     state
 
 /-- [exact::policy_certificate::check_information_policy]:
-    Source: 'exact/src/policy_certificate.rs', lines 1189:0-1216:1
+    Source: 'exact/src/policy_certificate.rs', lines 1199:0-1226:1
     Visibility: public -/
 def policy_certificate.check_information_policy
   (model : policy_certificate.PolicyModel) (policy : Slice num.Q) :
@@ -33755,7 +33822,7 @@ def policy_certificate.check_information_policy
       policy_certificate.rejected Unit reason
 
 /-- [exact::policy_certificate::check_occupancy_totals]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1233:4-1261:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1243:4-1271:1 -/
 @[rust_loop_body]
 def policy_certificate.check_occupancy_totals_loop.body
   (model : policy_certificate.PolicyModel)
@@ -33808,7 +33875,7 @@ def policy_certificate.check_occupancy_totals_loop.body
       ok (done v)
 
 /-- [exact::policy_certificate::check_occupancy_totals]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1233:4-1261:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1243:4-1271:1 -/
 @[rust_loop]
 def policy_certificate.check_occupancy_totals_loop
   (model : policy_certificate.PolicyModel)
@@ -33824,7 +33891,7 @@ def policy_certificate.check_occupancy_totals_loop
     (time, lower, upper, action)
 
 /-- [exact::policy_certificate::check_occupancy_totals]:
-    Source: 'exact/src/policy_certificate.rs', lines 1223:0-1261:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1233:0-1271:1 -/
 def policy_certificate.check_occupancy_totals
   (model : policy_certificate.PolicyModel)
   (witness : policy_certificate.PolicyWitness)
@@ -33836,7 +33903,7 @@ def policy_certificate.check_occupancy_totals
     time time 0#usize
 
 /-- [exact::policy_certificate::policy_action_lower_excess]:
-    Source: 'exact/src/policy_certificate.rs', lines 1269:0-1290:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1279:0-1300:1 -/
 def policy_certificate.policy_action_lower_excess
   (model : policy_certificate.PolicyModel)
   (witness : policy_certificate.PolicyWitness)
@@ -33868,7 +33935,7 @@ def policy_certificate.policy_action_lower_excess
     num.Q.mul q1 excess
 
 /-- [exact::policy_certificate::policy_state_totals]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1303:4-1318:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1313:4-1328:5 -/
 @[rust_loop_body]
 def policy_certificate.policy_state_totals_loop.body
   (model : policy_certificate.PolicyModel)
@@ -33913,7 +33980,7 @@ def policy_certificate.policy_state_totals_loop.body
   else ok (done (flow, mass, lower_excess))
 
 /-- [exact::policy_certificate::policy_state_totals]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1303:4-1318:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1313:4-1328:5 -/
 @[rust_loop]
 def policy_certificate.policy_state_totals_loop
   (model : policy_certificate.PolicyModel)
@@ -33930,7 +33997,7 @@ def policy_certificate.policy_state_totals_loop
     (flow, mass, lower_excess, action)
 
 /-- [exact::policy_certificate::policy_state_totals]:
-    Source: 'exact/src/policy_certificate.rs', lines 1292:0-1324:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1302:0-1334:1 -/
 def policy_certificate.policy_state_totals
   (model : policy_certificate.PolicyModel)
   (witness : policy_certificate.PolicyWitness)
@@ -33945,7 +34012,7 @@ def policy_certificate.policy_state_totals
   ok { flow := flow1, mass, lower_excess }
 
 /-- [exact::policy_certificate::check_occupancy_policy]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1334:4-1352:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1344:4-1362:1 -/
 @[rust_loop_body]
 def policy_certificate.check_occupancy_policy_loop.body
   (model : policy_certificate.PolicyModel)
@@ -33988,7 +34055,7 @@ def policy_certificate.check_occupancy_policy_loop.body
   else ok (done (certificate.Verdict.Established ()))
 
 /-- [exact::policy_certificate::check_occupancy_policy]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1334:4-1352:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1344:4-1362:1 -/
 @[rust_loop]
 def policy_certificate.check_occupancy_policy_loop
   (model : policy_certificate.PolicyModel)
@@ -34002,7 +34069,7 @@ def policy_certificate.check_occupancy_policy_loop
     action
 
 /-- [exact::policy_certificate::check_occupancy_policy]:
-    Source: 'exact/src/policy_certificate.rs', lines 1326:0-1352:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1336:0-1362:1 -/
 @[reducible]
 def policy_certificate.check_occupancy_policy
   (model : policy_certificate.PolicyModel)
@@ -34014,7 +34081,7 @@ def policy_certificate.check_occupancy_policy
     0#usize
 
 /-- [exact::policy_certificate::check_policy_state]:
-    Source: 'exact/src/policy_certificate.rs', lines 1354:0-1383:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1364:0-1393:1 -/
 def policy_certificate.check_policy_state
   (model : policy_certificate.PolicyModel)
   (witness : policy_certificate.PolicyWitness)
@@ -34043,7 +34110,7 @@ def policy_certificate.check_policy_state
       (certificate.WitnessLoc.Pair law state) q
 
 /-- [exact::policy_certificate::check_policy_law]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1408:4-1429:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1418:4-1439:5 -/
 @[rust_loop_body]
 def policy_certificate.check_policy_law_loop.body
   (pc : policy_certificate.PolicyCoordinates)
@@ -34100,7 +34167,7 @@ def policy_certificate.check_policy_law_loop.body
   else ok (done failure)
 
 /-- [exact::policy_certificate::check_policy_law]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1408:4-1429:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1418:4-1439:5 -/
 @[rust_loop]
 def policy_certificate.check_policy_law_loop
   (pc : policy_certificate.PolicyCoordinates)
@@ -34123,7 +34190,7 @@ def policy_certificate.check_policy_law_loop
     (state, failure, stopped)
 
 /-- [exact::policy_certificate::check_policy_law]:
-    Source: 'exact/src/policy_certificate.rs', lines 1385:0-1434:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1395:0-1444:1 -/
 def policy_certificate.check_policy_law
   (model : policy_certificate.PolicyModel)
   (witness : policy_certificate.PolicyWitness)
@@ -34170,7 +34237,7 @@ def policy_certificate.check_policy_law
         policy_certificate.rejected policy_certificate.PolicyLawGains reason
 
 /-- [exact::policy_certificate::check_all_policy_laws]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1451:4-1475:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1461:4-1485:5 -/
 @[rust_loop_body]
 def policy_certificate.check_all_policy_laws_loop.body
   (model : policy_certificate.PolicyModel)
@@ -34218,7 +34285,7 @@ def policy_certificate.check_all_policy_laws_loop.body
   else ok (done (lower, upper, failure))
 
 /-- [exact::policy_certificate::check_all_policy_laws]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1451:4-1475:5 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1461:4-1485:5 -/
 @[rust_loop]
 def policy_certificate.check_all_policy_laws_loop
   (model : policy_certificate.PolicyModel)
@@ -34237,7 +34304,7 @@ def policy_certificate.check_all_policy_laws_loop
     (lower, upper, law, failure, stopped)
 
 /-- [exact::policy_certificate::check_all_policy_laws]:
-    Source: 'exact/src/policy_certificate.rs', lines 1441:0-1482:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1451:0-1492:1 -/
 def policy_certificate.check_all_policy_laws
   (model : policy_certificate.PolicyModel)
   (witness : policy_certificate.PolicyWitness)
@@ -34253,7 +34320,7 @@ def policy_certificate.check_all_policy_laws
   | opt.Opt.Some value => ok value
 
 /-- [exact::policy_certificate::check_policy_upper]: loop body 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1490:4-1513:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1500:4-1523:1 -/
 @[rust_loop_body]
 def policy_certificate.check_policy_upper_loop.body
   (model : policy_certificate.PolicyModel)
@@ -34291,7 +34358,7 @@ def policy_certificate.check_policy_upper_loop.body
   else ok (done (certificate.Verdict.Established ()))
 
 /-- [exact::policy_certificate::check_policy_upper]: loop 0:
-    Source: 'exact/src/policy_certificate.rs', lines 1490:4-1513:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1500:4-1523:1 -/
 @[rust_loop]
 def policy_certificate.check_policy_upper_loop
   (model : policy_certificate.PolicyModel)
@@ -34306,7 +34373,7 @@ def policy_certificate.check_policy_upper_loop
     action
 
 /-- [exact::policy_certificate::check_policy_upper]:
-    Source: 'exact/src/policy_certificate.rs', lines 1484:0-1513:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1494:0-1523:1 -/
 @[reducible]
 def policy_certificate.check_policy_upper
   (model : policy_certificate.PolicyModel)
@@ -34317,7 +34384,7 @@ def policy_certificate.check_policy_upper
   policy_certificate.check_policy_upper_loop model witness moments 0#usize
 
 /-- [exact::policy_certificate::check_policy_certificate]:
-    Source: 'exact/src/policy_certificate.rs', lines 1517:0-1591:1
+    Source: 'exact/src/policy_certificate.rs', lines 1527:0-1601:1
     Visibility: public -/
 def policy_certificate.check_policy_certificate
   (model : policy_certificate.PolicyModel)

@@ -425,6 +425,15 @@ impl Desk {
                     view::Event::BalanceAttested { .. }
                         | view::Event::PositionAttested { .. }
                         | view::Event::CashPosting { .. }
+                        // Cash is sometimes a derived posting, not a frame on the
+                        // wire. Keep the same discharge and execution identities
+                        // as the normal fold even when documents are projected out.
+                        | view::Event::AccountEvidence {
+                            fact: view::AccountFact::SettlementClaim(_)
+                                | view::AccountFact::ExecutionPosting { .. }
+                                | view::AccountFact::SeparateCommission { .. },
+                            ..
+                        }
                         | view::Event::HistoryWindow { .. }
                         | view::Event::Fill { .. }
                         | view::Event::OrderState { .. }
@@ -1046,6 +1055,48 @@ mod keeper_projection_tests {
             assert!(keep_l.reconcile() == full_l.reconcile());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeper_projection_reconstructs_settlements_even_when_the_discharge_arrives_first() {
+        let root = "20261205T073848Z";
+        let manifest: Value = serde_json::from_slice(&evidence::read(&format!("{root}/manifest.json"))).unwrap();
+        let pages: Vec<_> = manifest["entries"].as_array().unwrap().iter()
+            .filter(|r| r["path"] == "/v1/portfolio/activities")
+            .map(|r| evidence::read(&format!("{root}/{}", r["file"].as_str().unwrap())))
+            .collect();
+        assert_eq!(pages.len(), 71);
+        for reverse in [false, true] {
+            let dir = std::env::temp_dir().join(format!("pm-discharge-{}-{}", std::process::id(), tape::clock::now().monotonic_ns));
+            let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+            for i in 0..pages.len() {
+                let index = if reverse { pages.len() - 1 - i } else { i };
+                writer.append(Record::Frame {
+                    stream_id: 1, origin: "polymarket-us".into(), channel: "rest/activities".into(),
+                    account: "pmus-retail".into(), direction: Direction::In, kind: 200,
+                    payload: pages[index].clone(),
+                }).unwrap();
+            }
+            writer.close("end").unwrap();
+            let mut full = Desk::open_view_only(&dir).unwrap();
+            let mut compact = Desk::open_view_only_with_rolling_limit(&dir, 0).unwrap();
+            full.catch_up().unwrap();
+            compact.catch_up_keeper_only().unwrap();
+            assert_eq!((full.counts().decode_errors, compact.counts().decode_errors), (0, 0));
+            assert_eq!(full.view().accounts().len(), 1);
+            for (key, actual) in full.view().accounts() {
+                let projected = &compact.view().accounts()[key];
+                assert_eq!((actual.fills.len(), actual.settlement_claims.len(), actual.postings.len()), (1258, 154, 2676));
+                assert_eq!(projected.postings.len(), actual.postings.len());
+                assert!(projected.settlement_claims == actual.settlement_claims);
+                for (id, p) in &actual.postings {
+                    let q = &projected.postings[id];
+                    assert!(p.amount == q.amount && p.kind == q.kind && p.cut == q.cut && p.effective_at == q.effective_at);
+                }
+                assert!(matches!(projected.reconcile(), exact::fees::CashCheck::Unestablished { .. }));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

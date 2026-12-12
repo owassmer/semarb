@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use exact::cumulative::Cumulative;
+use exact::num::{Cmp, Q};
 use exact::schema::Side;
 use proposer::q_to_ratio_string as ratio;
 use serde::Serialize;
@@ -17,6 +18,18 @@ use super::{DecisionAudit, Reservations};
 mod recovery;
 use crate::{Desk, DeskError};
 pub use recovery::{Boundary, FillReceipt, Recovery};
+
+/// Frozen public outcome of the precommitted whole intervention. Not an input
+/// to its own prediction. No account, balance, price of money or loss cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReleaseTrial {
+    pub decision_seq: u64,
+    pub arm: [u8; 32],
+    pub treatment: [u8; 32],
+    pub horizon_ns: u64,
+    pub success: bool,
+    pub observed_at: u64,
+}
 
 /// Monotonic readings from different run origins must not be subtracted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -116,6 +129,112 @@ struct Index {
     run: Option<u64>,
     run_id: Option<u64>,
     last: Option<ReceiptTime>,
+    feedback: Feedback,
+    pending_trials: BTreeSet<(u64, u64)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Feedback {
+    trials: BTreeMap<u64, ReleaseTrial>,
+    floors: BTreeMap<u64, (u64, Q)>,
+    corrections: BTreeMap<u64, u64>,
+    posted_net: BTreeMap<u64, String>,
+}
+impl Feedback {
+    /// For success Y with conditional probability at least p, (2-Y)/(2-p)
+    /// has conditional expectation <= 1. Test nonoverlapping trials only,
+    /// ordered by their deciding prefix. Empty history is the identity, not
+    /// evidence against a new action. A crossing cannot be undone by a win.
+    pub(crate) fn test(
+        &self,
+        a: &crate::economic::policy::Activation,
+        cut: u64,
+    ) -> Result<Value, String> {
+        self.evaluate(a.arm.id(), cut, &a.identified.transport.alpha)
+    }
+    fn evaluate(&self, arm: [u8; 32], cut: u64, alpha: &Q) -> Result<Value, String> {
+        let mut available = 0;
+        let mut e = Q::one();
+        let mut n = 0;
+        let mut hits = 0;
+        for (_, trial) in self.trials.range(..cut).filter(|(_, r)| r.arm == arm) {
+            if self
+                .corrections
+                .get(&trial.decision_seq)
+                .is_some_and(|s| *s < cut)
+            {
+                return Err("keeper retracted treatment outcome".into());
+            }
+            let (start, p) = self
+                .floors
+                .get(&trial.decision_seq)
+                .ok_or("missing decision floor")?;
+            if *start < available {
+                continue;
+            }
+            if trial.observed_at > cut {
+                break;
+            }
+            available = trial.observed_at;
+            n += 1;
+            hits += u64::from(trial.success);
+            let two = Q::from_u64(2);
+            e = proposer::qmath::q_div(
+                &e.mul(&Q::from_u64(if trial.success { 1 } else { 2 })),
+                &two.sub(p),
+            )
+            .map_err(|x| x.to_string())?;
+            if e.mul(alpha).compare(&Q::one()) != Cmp::Less {
+                return Err("precommitted transport rejected by observed interventions".into());
+            }
+        }
+        Ok(json!({"completed":n,"hits":hits,"e_value":ratio(&e),"alpha":ratio(alpha)}))
+    }
+    fn interrupt(&mut self, pending: &mut BTreeSet<(u64, u64)>, cut: u64) -> Result<(), String> {
+        for (_, id) in std::mem::take(pending) {
+            let trial = self
+                .trials
+                .get_mut(&id)
+                .ok_or("interrupted unregistered arm")?;
+            trial.success = false;
+            trial.observed_at = cut;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn paid_feedback_is_not_an_entry_ticket_and_failure_cannot_be_filtered() {
+    let mut f = Feedback::default();
+    let arm = [2; 32];
+    let alpha = intake::forecast::number("1/20").unwrap();
+    assert_eq!(f.evaluate(arm, 0, &alpha).unwrap()["completed"], 0);
+    for i in 1..=7 {
+        let id = i * 4;
+        f.trials.insert(
+            id,
+            ReleaseTrial {
+                decision_seq: id,
+                arm,
+                treatment: [4; 32],
+                horizon_ns: 1,
+                success: false,
+                observed_at: id + 3,
+            },
+        );
+        f.floors.insert(id, (id - 1, Q::one()));
+    }
+    assert_eq!(f.evaluate(arm, 10, &alpha).unwrap()["completed"], 1);
+    assert!(f.evaluate(arm, 32, &alpha).is_err());
+    assert!(f.evaluate([3; 32], 32, &alpha).is_ok());
+    f.trials.get_mut(&4).unwrap().observed_at = u64::MAX;
+    assert_eq!(f.evaluate(arm, 32, &alpha).unwrap()["completed"], 0);
+    f.interrupt(&mut BTreeSet::from([(5, 4)]), 7).unwrap();
+    assert!(f.evaluate(arm, 32, &alpha).is_err());
+    f.corrections.insert(4, 9);
+    assert!(f.evaluate(arm, 9, &alpha).is_ok());
+    assert!(f.evaluate(arm, 10, &alpha).is_err());
 }
 
 impl Index {
@@ -415,6 +534,7 @@ impl DecisionAudit {
 /// The caller may append more receipts and ask again. A corrupt prefix cannot
 /// continue, and a fresh instance fully checks every previous economic receipt.
 pub struct ExecutionJournal {
+    tape_dir: std::path::PathBuf,
     desk: Desk,
     audit: DecisionAudit,
     index: Index,
@@ -424,6 +544,7 @@ pub struct ExecutionJournal {
 impl ExecutionJournal {
     pub fn open(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<Self, String> {
         Ok(Self {
+            tape_dir: tape.to_owned(),
             desk: crate::persistence::open_desk(tape, archive, blobs)?,
             audit: DecisionAudit::new(tape, archive, blobs),
             index: Index::default(),
@@ -448,6 +569,36 @@ impl ExecutionJournal {
         Ok(selection.approval.as_ref().map(|a| &a.arm))
     }
 
+    pub fn desk(&self) -> &Desk {
+        &self.desk
+    }
+    pub(crate) fn report(self) -> crate::persistence::ReplayReport {
+        self.audit.report
+    }
+    /// Select from the same incremental economic cursor used to reconstruct
+    /// subsequent durable decisions. No tape reopen at dispatch.
+    pub fn select(
+        &mut self,
+    ) -> Result<(Option<crate::economic::EconomicDecision>, Vec<Value>), String> {
+        if self.failed {
+            return Err("invalid execution cursor".into());
+        }
+        self.audit
+            .cursor
+            .select(self.audit.next, &self.index.feedback)
+    }
+
+    /// Only a published, exclusive watermark, never a decision or a waiver.
+    pub(super) fn advance_prefix(&mut self, cut: u64) -> Result<(), String> {
+        if self.failed || cut < self.audit.next {
+            return Err("regressing verifier watermark".into());
+        }
+        while self.audit.next < cut {
+            self.step()?.ok_or("unpublished verifier prefix")?;
+        }
+        self.audit.cursor.warm(cut)
+    }
+
     pub(super) fn verify_request(
         &mut self,
         key: &intake::execution::DecisionKey,
@@ -469,6 +620,8 @@ impl ExecutionJournal {
             return Ok(refused());
         };
         if !selected.admitted
+            || !self.audit.invalidated.is_empty()
+            || self.audit.current != Some(key.seq)
             || self.index.run_id != a.certificate["run_id"].as_u64()
             || self.index.run != a.certificate["run_seq"].as_u64()
             || intake::admission::verify(self.desk.view(), key, &a.manifest, &a.certificate, 0)
@@ -493,13 +646,17 @@ impl ExecutionJournal {
         let out = self
             .desk
             .step_observed(|e| {
-                self.audit.observe(e).map_err(|why| {
+                self.audit.observe(e,&self.index.feedback).map_err(|why| {
                     DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
                 })?;
                 if let Record::Began {run_id,..} = &e.record {
                     self.index.run = Some(e.seq.0);
                     self.index.run_id=Some(*run_id);
                     self.index.last = None;
+
+                }
+                if matches!(e.record,Record::Began{..}|Record::Stopped{..}){
+                    self.index.feedback.interrupt(&mut self.index.pending_trials,self.audit.next).map_err(|why|DeskError::Tape(std::io::Error::other(why)))?;
                 }
                 let mut prefix_monotonic_ns = e.stamp.monotonic_ns;
                 if let Some(last) = self.index.last {
@@ -513,6 +670,13 @@ impl ExecutionJournal {
                     prefix_monotonic_ns,
                 };
                 self.index.last = Some(t);
+                if let Some(approval)=self.audit.decisions.get(&e.seq.0).and_then(|s|s.approval.as_ref()) {
+                    let end=approval.start_ns.checked_add(approval.horizon_ns).ok_or_else(|| DeskError::Tape(std::io::Error::other("trial horizon overflow")))?;
+                    self.index.pending_trials.insert((end,e.seq.0));
+                    self.index.feedback.floors.insert(e.seq.0,(self.audit.decisions[&e.seq.0].key.cut,approval.mass.clone()));
+                    self.index.feedback.trials.insert(e.seq.0,ReleaseTrial{decision_seq:e.seq.0,arm:approval.arm.id(),treatment:approval.treatment,horizon_ns:approval.horizon_ns,success:false,observed_at:u64::MAX});
+                    self.index.stamps.insert(t.seq,t);
+                }
                 if matches!(&e.record,Record::Frame{origin,channel,..} if origin=="capture" && channel==intake::transport::CHANNEL){
                     self.index.transport(e,t).map_err(|why|DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData,why)))?;
                 }
@@ -602,7 +766,119 @@ impl ExecutionJournal {
             }
             self.index.event(event, t, self.desk.view(), &self.audit)?;
         }
+        if self.desk.view().last_capital_change() == Some(t.seq) {
+            for release in self
+                .desk
+                .view()
+                .capital_releases()
+                .iter()
+                .filter(|r| r.retracted_at == Some(t.seq))
+            {
+                for key in &release.clients {
+                    if let Some((id, _)) = self.audit.leg_by_client.get(key) {
+                        self.index.feedback.corrections.entry(*id).or_insert(t.seq);
+                    }
+                }
+            }
+        }
+        while let Some(&(end, id)) = self.index.pending_trials.first() {
+            if t.prefix_monotonic_ns <= end {
+                break;
+            }
+            self.index.pending_trials.remove(&(end, id));
+            let mut net = Q::zero();
+            let success = self.realized(id, end, &mut net)?;
+            if success {
+                self.index.feedback.posted_net.insert(id, ratio(&net));
+            }
+            let trial = self
+                .index
+                .feedback
+                .trials
+                .get_mut(&id)
+                .ok_or("missing trial")?;
+            trial.success = success;
+            trial.observed_at = self.audit.next;
+        }
         Ok(Some(out.cut))
+    }
+
+    fn realized(&self, id: u64, end: u64, net: &mut Q) -> Result<bool, String> {
+        let Some(batch) = self.audit.batches.get(&id) else {
+            return Ok(false);
+        };
+        let selected = self.audit.decisions.get(&id).ok_or("missing approval")?;
+        if batch.sent.len() != batch.wires.len() {
+            return Ok(false);
+        }
+        let members: BTreeSet<_> = batch.sent.values().cloned().collect();
+        let mut cash = BTreeMap::new();
+        let start = self.index.stamps.get(&id).ok_or("missing issuance time")?;
+        let view = self.desk.view();
+        for (&leg, key) in &batch.sent {
+            let Some(ins) = self.index.clients.get(key) else {
+                return Ok(false);
+            };
+            let Some((written, receipt)) = &ins.transport else {
+                return Ok(false);
+            };
+            if written.run != start.run
+                || written.prefix_monotonic_ns > end
+                || receipt.write_outcome != intake::transport::WriteOutcome::Flushed
+            {
+                return Ok(false);
+            }
+            let Some((acct, order)) = &ins.order else {
+                return Ok(false);
+            };
+            let Some(ledger) = view.accounts().get(acct) else {
+                return Ok(false);
+            };
+            if !ledger.conflicts.is_empty()
+                || !ledger.orders.get(order).is_some_and(|o| o.terminal)
+                || !matches!(ledger.check_order_cumulative(order),Some(Cumulative::Agrees{filled,..}) if filled==selected.orders[leg].quantity)
+            {
+                return Ok(false);
+            }
+            let Some(release) = view.capital_release(key) else {
+                return Ok(false);
+            };
+            let Some(stamp) = self.index.stamps.get(&release.at) else {
+                return Ok(false);
+            };
+            if release.retracted_at.is_some()
+                || !release.clients.is_subset(&members)
+                || stamp.run != start.run
+                || stamp.prefix_monotonic_ns > end
+                || stamp.seq <= start.seq
+                || !release.cash.without_principal.is_empty()
+                || !release.cash.without_matching_commission.is_empty()
+                || release.cash.trades.is_empty()
+            {
+                return Ok(false);
+            }
+            for (posting, amount) in &release.cash.postings {
+                let k = (&key.0, &key.1, posting);
+                if cash
+                    .insert(k, amount.clone())
+                    .is_some_and(|prior| prior != *amount)
+                {
+                    return Err("conflicting trial posting".into());
+                }
+            }
+        }
+        if cash.is_empty() {
+            return Ok(false);
+        }
+        *net = exact::conservation::sum_postings(&cash.into_values().collect::<Vec<_>>());
+        Ok(true)
+    }
+
+    pub fn release_trials(&self) -> Result<Vec<ReleaseTrial>, String> {
+        if self.failed {
+            return Err("invalid execution cursor".into());
+        }
+        Ok(self.index.feedback.trials.values().cloned().collect())
     }
 
     pub fn catch_up(&mut self) -> Result<u64, String> {
@@ -620,6 +896,85 @@ impl ExecutionJournal {
             return Err("execution cursor invalidated".into());
         }
         self.audit.prepare(self.desk.view(), seq, prefix, deadline)
+    }
+
+    /// Dispatch just the independently reconstructed current decision. Neither a
+    /// roster nor any price, account, epoch or deadline comes from the caller.
+    /// Wait for each durable intent before offering its successor, not for the
+    /// venue's answer. Never retry an uncertain leg or return unspent credits.
+    pub fn dispatch(&mut self, seq: u64) -> Result<Value, String> {
+        self.catch_up()?;
+        let (prefix, deadline) = {
+            let m = &self
+                .audit
+                .decisions
+                .get(&seq)
+                .and_then(|s| s.approval.as_ref())
+                .ok_or("no verified actionable record")?
+                .manifest;
+            (m.prefix.clone(), m.deadline_monotonic_ns)
+        };
+        let wires = {
+            let reserve = self.reservations(seq, &prefix, deadline)?;
+            crate::decide::build_economic_order_submissions(&reserve, 0)
+                .map_err(|e| format!("funded basket refused: {e:?}"))?
+                .to_owned()
+        };
+        let channel = tape::submission::Submitter::new(&self.tape_dir);
+        let mut replies = Vec::new();
+        for (leg, wire) in wires.iter().enumerate() {
+            if self.audit.current != Some(seq)
+                || self.failed
+                || !self.audit.invalidated.is_empty()
+                || tape::clock::now().monotonic_ns >= deadline
+            {
+                return Err(format!("basket expired or superseded before leg {leg}"));
+            }
+            let selection = self
+                .audit
+                .decisions
+                .get(&seq)
+                .ok_or("missing verified receipt")?;
+            super::Recorded { selection }.check_current(self.desk.view(), leg)?;
+            let mut reply = channel
+                .begin(wire)
+                .map_err(|e| format!("submission {seq}/{leg} requires tape reconciliation: {e}"))?;
+            loop {
+                if self
+                    .audit
+                    .batches
+                    .get(&seq)
+                    .is_some_and(|b| b.sent.contains_key(&leg))
+                {
+                    break;
+                }
+                if self.step()?.is_none() {
+                    if reply.ready().map_err(|e| e.to_string())? {
+                        let detail = reply.finish().map_err(|e| e.to_string())?;
+                        return Err(format!(
+                            "reply before local WAL observation; reconcile {seq}/{leg}: {detail}"
+                        ));
+                    }
+                    if tape::clock::now().monotonic_ns >= deadline {
+                        return Err(format!(
+                            "no timely WAL observation for {seq}/{leg}; do not resubmit"
+                        ));
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            replies.push(reply);
+        }
+        // Every leg already has a WAL. Consume every reply even on rejection.
+        let mut reports = Vec::new();
+        for reply in replies {
+            reports.push(match reply.finish() {
+                Ok(detail) => json!({"reported":detail}),
+                Err(e) => json!({"reconcile":e.to_string()}),
+            });
+        }
+        self.catch_up()?;
+        Ok(json!({"decision_seq":seq,"legs":reports,"observed_through":self.audit.next}))
     }
 
     /// Group by actual decision receipt, retaining unsubmitted sibling legs.
@@ -767,6 +1122,7 @@ impl ExecutionJournal {
         Ok(
             json!({"cut":self.audit.next,"sha256":tape::blob::digest_hex(&digest),
             "decisions":self.audit.decisions.len(),"baskets":self.audit.batches.len(),"legs":self.audit.leg_by_client.len(),
+            "release_trials":self.index.feedback.trials.len(),"completed_trials":self.index.feedback.trials.values().filter(|t|t.observed_at!=u64::MAX).count(),
             "write_attempts":self.index.clients.values().filter(|v|v.transport.is_some()).count(),
             "release_episodes":self.desk.view().capital_releases().len(),
             "retractions":self.desk.view().capital_releases().iter().filter(|r|r.retracted_at.is_some()).count(),
@@ -837,7 +1193,7 @@ impl ExecutionJournal {
         let decisions:Vec<_>=self.audit.decisions.iter().map(|(seq,s)|json!({"receipt":s.key,"eligible":s.admitted,"legs":s.orders.len(),"basket":self.audit.batches.get(seq).map(|b|json!({"id":b.id,"sent":b.sent}))})).collect();
         let capital=self.desk.view().capital_releases().iter().map(|r|json!({"clients":r.clients,"at":r.at,"retracted_at":r.retracted_at,"inventory":r.inventory,"available":r.available,"net":ratio(&r.cash.net()),"shortfall":ratio(&r.cash.shortfall()),"postings":r.cash.postings.keys().collect::<Vec<_>>() })).collect::<Vec<_>>();
         Ok(
-            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"capital_releases":capital}),
+            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"release_trials":self.release_trials()?,"completed_posted_net":self.index.feedback.posted_net,"treatment_retractions":self.index.feedback.corrections,"capital_releases":capital}),
         )
     }
 }

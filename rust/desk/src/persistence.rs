@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
+use crate::execution::Feedback;
 use exact::num::Mag;
 use reading::corpus::Corpus;
 use serde_json::{json, Value};
 use tape::blob::BlobStore;
 use tape::record::{EconomicBlobRef, Record, Seq, ECONOMIC_BLOB_SCHEMA, ECONOMIC_INLINE_SCHEMA};
 use tape::sha256::Sha256;
-use tape::store::TapeReader;
 use tape::submission::Submitter;
 use view::View;
 
@@ -449,8 +449,10 @@ pub(crate) fn comparison_file(
     File::open(dir).and_then(|f| f.sync_all()).map_err(io)
 }
 
-fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<(R, EconomicDecision), String> {
-    let decision = recompute(view)?;
+fn compare_payload<R: Read>(
+    decision: EconomicDecision,
+    recorded: R,
+) -> Result<(R, EconomicDecision), String> {
     let mut comparison = PayloadComparison::new(recorded);
     write_canonical_payload(&decision, &mut comparison)?;
     Ok((comparison.finish()?, decision))
@@ -458,7 +460,7 @@ fn compare_payload<R: Read>(view: &View, recorded: R) -> Result<(R, EconomicDeci
 
 /// Compare a legacy inline claim with a newly reconstructed production result.
 pub fn compare_record(record: &Record, view: &View) -> Result<(), String> {
-    compare_record_inner(record, view, None).map(drop)
+    compare_record_inner(record, view, None, None).map(drop)
 }
 
 /// Verify archived bytes and compare every canonical output byte with the production result.
@@ -467,13 +469,14 @@ pub fn compare_record_with_blob_store(
     view: &View,
     store: &BlobStore,
 ) -> Result<(), String> {
-    compare_record_inner(record, view, Some(store)).map(drop)
+    compare_record_inner(record, view, Some(store), None).map(drop)
 }
 
 fn compare_record_inner(
     record: &Record,
     view: &View,
     store: Option<&BlobStore>,
+    issued: Option<EconomicDecision>,
 ) -> Result<EconomicDecision, String> {
     let Record::EconomicDecision {
         cut,
@@ -490,9 +493,13 @@ fn compare_record_inner(
             view.cut_u64()
         ));
     }
+    let decision = match issued {
+        Some(d) => d,
+        None => recompute(view)?,
+    };
     match *schema {
         ECONOMIC_INLINE_SCHEMA => {
-            compare_payload(view, payload.as_slice()).map(|(_, decision)| decision)
+            compare_payload(decision, payload.as_slice()).map(|(_, decision)| decision)
         }
         ECONOMIC_BLOB_SCHEMA => {
             let reference = EconomicBlobRef::decode(payload).map_err(|e| e.to_string())?;
@@ -512,7 +519,7 @@ fn compare_record_inner(
                 .reader(reference.sha256, reference.bytes)
                 .map_err(unavailable)?;
             let (compared, decision) =
-                compare_payload(view, BufReader::with_capacity(64 * 1024, reader))?;
+                compare_payload(decision, BufReader::with_capacity(64 * 1024, reader))?;
             compared.into_inner().finish().map_err(unavailable)?;
             Ok(decision)
         }
@@ -552,6 +559,155 @@ pub(crate) fn open_desk(
     Ok(desk)
 }
 
+/// Physical context kept next to the canonical fold. A bare View cannot invent
+/// original issuance, the host run, a word, or an independent verifier.
+#[derive(Default)]
+struct PolicyContext {
+    panel: crate::settlement::response::transport::Panel,
+    cursor: crate::settlement::journal::EconomicCursor,
+    prefix: crate::settlement::journal::Prefix,
+    run: Option<(u64, u64)>,
+    word: Option<u64>,
+    verifier: Option<(u64, intake::execution::Verifier)>,
+    clock: Option<tape::clock::Stamp>,
+    issued: bool,
+    next: u64,
+    journal: Option<Box<crate::settlement::journal::Journal>>,
+}
+
+impl PolicyContext {
+    fn step(&mut self, desk: &mut Desk) -> Result<Option<u64>, String> {
+        let mut ended = false;
+        let out = desk
+            .step_observed(|env| {
+                self.prefix.push(env)?;
+                match &env.record {
+                    Record::Began { run_id, .. } => {
+                        ended = true;
+                        self.run = Some((env.seq.0, *run_id));
+                        self.word = None;
+                        self.verifier = None;
+                        self.clock = None;
+                    }
+                    Record::Word { .. } => {
+                        self.word = Some(env.seq.0);
+                        self.verifier = None;
+                    }
+                    Record::Stopped { .. } => {
+                        ended = true;
+                        self.run = None;
+                        self.word = None;
+                        self.verifier = None;
+                    }
+                    Record::Frame {
+                        origin, channel, ..
+                    } if origin == "capture" && channel == intake::execution::VERIFIER_CHANNEL => {
+                        let pin = intake::execution::Verifier::decode(env)
+                            .map_err(|e| crate::DeskError::Tape(std::io::Error::other(e)))?;
+                        if self.verifier.replace((env.seq.0, pin)).is_some() {
+                            return Err(crate::DeskError::Tape(std::io::Error::other(
+                                "repeated verifier",
+                            )));
+                        }
+                    }
+                    Record::Forecast { .. }
+                    | Record::Frame { .. }
+                    | Record::OrderIntent { .. }
+                    | Record::OrderOutcome { .. }
+                    | Record::EconomicDecision { .. } => {}
+                }
+                let mut now = env.stamp;
+                if let Some(prev) = self.clock {
+                    now.wall_ns = now.wall_ns.max(prev.wall_ns);
+                    now.monotonic_ns = now.monotonic_ns.max(prev.monotonic_ns);
+                }
+                self.clock = Some(now);
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        let Some(out) = out else { return Ok(None) };
+        if out.cut != self.next || out.decode_error.is_some() {
+            return Err(format!("incomplete physical evidence at {}", self.next));
+        }
+        self.next = self.next.checked_add(1).ok_or("policy sequence overflow")?;
+        self.issued |= out.forecast_receipt.is_some();
+        if ended {
+            self.panel.interrupt(self.next)?;
+        }
+        let clock = self.clock.ok_or("no physical clock")?;
+        self.panel.step(
+            desk,
+            self.run.map(|x| x.0),
+            clock.monotonic_ns,
+            clock.wall_ns,
+            out.forecast_receipt,
+        )?;
+        Ok(Some(out.cut))
+    }
+
+    fn epoch(&self) -> Option<crate::economic::policy::Epoch> {
+        let (run_seq, run_id) = self.run?;
+        let word_seq = self.word?;
+        let clock = self.clock?;
+        (self
+            .verifier
+            .as_ref()
+            .is_some_and(|(seq, v)| v.run_id == run_id && *seq > word_seq)
+            && run_seq < word_seq)
+            .then_some(crate::economic::policy::Epoch {
+                run_seq,
+                run_id,
+                word_seq,
+                wall_ns: clock.wall_ns,
+                monotonic_ns: clock.monotonic_ns,
+            })
+    }
+
+    fn select(
+        &mut self,
+        desk: &Desk,
+        tape: &Path,
+        archive: Option<&Path>,
+        feedback: &Feedback,
+    ) -> Result<(Option<EconomicDecision>, Vec<Value>), String> {
+        if self.next != desk.view().cut_u64() || desk.counts().decode_errors != 0 {
+            return Err("policy context differs from economic cut".into());
+        }
+        if !self.issued {
+            return Ok((None, vec![]));
+        }
+        let epoch = self.epoch();
+        if self.journal.is_none() {
+            self.journal = Some(Box::new(
+                crate::settlement::journal::Journal::comparison_audit(
+                    tape,
+                    desk.blob_store().root().to_owned(),
+                    archive,
+                )?,
+            ));
+        }
+        let journal = self.journal.as_mut().ok_or("missing physical audit")?;
+        journal.advance_comparisons(self.next, self.prefix)?;
+        let pins = match self
+            .verifier
+            .as_ref()
+            .and_then(|(_, v)| v.execution_plans.as_deref())
+        {
+            Some(plans) => plans,
+            None => &[],
+        };
+        let evidence = crate::economic::policy::Evidence {
+            run: self.run.map(|x| x.0),
+            epoch,
+            pins,
+            pinned_at: self.verifier.as_ref().map(|x| x.0),
+            panel: &self.panel,
+            feedback,
+        };
+        crate::economic::policy::select(desk.view(), journal, &mut self.cursor, evidence)
+    }
+}
+
 /// Per-tape, independent evidence cursor. Never use the live tail in place of
 /// the decision's own exclusive prefix, even for delayed decision receipts.
 pub(crate) struct DecisionCursor {
@@ -559,6 +715,7 @@ pub(crate) struct DecisionCursor {
     archive: Option<std::path::PathBuf>,
     blobs: Option<std::path::PathBuf>,
     desk: Option<Desk>,
+    context: PolicyContext,
 }
 
 impl DecisionCursor {
@@ -568,33 +725,58 @@ impl DecisionCursor {
             archive: archive.map(Path::to_owned),
             blobs: blobs.map(Path::to_owned),
             desk: None,
+            context: PolicyContext::default(),
         }
     }
 
-    pub(crate) fn assessment(
-        &self,
-        seq: u64,
-        cut: u64,
-    ) -> Result<crate::decide::ShadowAssessment, String> {
-        if seq >= cut {
-            return Err("forecast is not in the decision prefix".into());
+    /// Advance the economic and forecast readers between decisions. Never
+    /// select, reserve or construct an approval on a progress message.
+    pub(crate) fn warm(&mut self, cut: u64) -> Result<(), String> {
+        self.at(cut)?;
+        let ctx = &mut self.context;
+        if !ctx.issued {
+            return Ok(());
         }
-        let desk = self.desk.as_ref().ok_or("no economic evidence cursor")?;
-        let mut audit = crate::settlement::journal::Journal::comparison_audit(
-            &self.tape,
-            desk.blob_store().root().to_owned(),
-            self.archive.as_deref(),
-        )?;
-        audit.advance_before(cut)?;
-        let index = audit
-            .entries()
-            .binary_search_by_key(&seq, |entry| entry.issue.seq)
-            .map_err(|_| "no original forecast at cited receipt")?;
-        crate::shadow::assessment_at(&audit, index)
+        if ctx.journal.is_none() {
+            let desk = self.desk.as_ref().ok_or("no verifier prefix")?;
+            ctx.journal = Some(Box::new(
+                crate::settlement::journal::Journal::comparison_audit(
+                    &self.tape,
+                    desk.blob_store().root().to_owned(),
+                    self.archive.as_deref(),
+                )?,
+            ));
+        }
+        let journal = ctx.journal.as_mut().ok_or("no forecast replay")?;
+        for index in journal.advance_comparisons(cut, ctx.prefix)? {
+            if journal.binding(index)?.manifest.observation.is_some() {
+                ctx.cursor.with_issue(journal, index, |_| ())?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn verified_view(&self, cut: u64) -> Result<&View, String> {
+        self.desk
+            .as_ref()
+            .map(Desk::view)
+            .filter(|v| v.cut_u64() == cut)
+            .ok_or_else(|| "wrong replay view".to_owned())
+    }
+
+    pub(crate) fn select(
+        &mut self,
+        cut: u64,
+        feedback: &Feedback,
+    ) -> Result<(Option<EconomicDecision>, Vec<Value>), String> {
+        self.at(cut)?;
+        let desk = self.desk.as_ref().ok_or("no decision prefix")?;
+        self.context
+            .select(desk, &self.tape, self.archive.as_deref(), feedback)
     }
 
     pub(crate) fn at(&mut self, cut: u64) -> Result<&View, String> {
         if self.desk.as_ref().is_none_or(|d| d.counts().records > cut) {
+            self.context = PolicyContext::default();
             self.desk = Some(open_desk(
                 &self.tape,
                 self.archive.as_deref(),
@@ -603,9 +785,9 @@ impl DecisionCursor {
         }
         let desk = self.desk.as_mut().ok_or("missing decision cursor")?;
         for expected in desk.counts().records..cut {
-            let seq = desk
-                .step_one()
-                .map_err(|e| e.to_string())?
+            let seq = self
+                .context
+                .step(desk)?
                 .ok_or_else(|| format!("evidence ends before decision cut {cut}"))?;
             if seq != expected {
                 return Err(format!("replay evidence is missing at {expected}; next retained record is {seq}; provide the verified archive"));
@@ -628,10 +810,18 @@ impl DecisionCursor {
         record: &Record,
         cut: u64,
         seq: u64,
+        feedback: &Feedback,
     ) -> Result<EconomicDecision, String> {
         self.at(cut)?;
         let d = self.desk.as_ref().ok_or("missing decision cursor")?;
-        compare_record_inner(record, d.view(), Some(&d.blob_store()))
+        let active = if self.context.epoch().is_some() {
+            self.context
+                .select(d, &self.tape, self.archive.as_deref(), feedback)?
+                .0
+        } else {
+            None
+        };
+        compare_record_inner(record, d.view(), Some(&d.blob_store()), active)
             .map_err(|e| format!("decision {seq}: {e}"))
     }
 }
@@ -651,17 +841,9 @@ pub fn verify_tape_with_blob_dir(
     archive: Option<&Path>,
     blob_dir: Option<&Path>,
 ) -> Result<ReplayReport, String> {
-    let mut records = match archive {
-        Some(path) => TapeReader::open_with_archive(tape_dir, path),
-        None => TapeReader::open(tape_dir),
-    }
-    .map_err(|e| e.to_string())?;
-    let mut audit = crate::execution::DecisionAudit::new(tape_dir, archive, blob_dir);
-    while let Some(envelope) = records.read_next().map_err(|e| e.to_string())? {
-        audit.observe(&envelope)?;
-    }
-    let report = audit.report;
-    Ok(report)
+    let mut journal = crate::execution::ExecutionJournal::open(tape_dir, archive, blob_dir)?;
+    journal.catch_up()?;
+    Ok(journal.report())
 }
 
 #[cfg(test)]

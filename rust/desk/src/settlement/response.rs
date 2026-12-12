@@ -14,6 +14,9 @@ use std::collections::BTreeSet;
 use view::{scoped_key, Key, TermRole, View};
 
 mod completion;
+pub mod outer;
+pub mod persistence;
+pub(crate) mod transport;
 pub use completion::HoldCompletion;
 mod trajectory;
 pub(crate) use trajectory::compile as compile_strategy;
@@ -86,6 +89,7 @@ impl<'a> Responses<'a> {
 pub(super) struct Design {
     /// Historical estimation provenance; not itself a license to act.
     estimator_sha256: [u8; 32],
+    transport: Option<transport::Transfer>,
     horizon_ns: u64,
     baskets: Vec<Offer>,
 }
@@ -239,6 +243,7 @@ fn sequence(leg: &Leg, fills: &[Execution], end: u64) -> Result<Vec<Fill>, Strin
 
 impl Design {
     fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Vec<Kernel>, String> {
+        if let Some(t)=&self.transport {t.check(self.horizon_ns)?;}
         let mut tags = BTreeSet::new();
         if self.estimator_sha256 == [0; 32]
             || self.horizon_ns == 0

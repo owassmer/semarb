@@ -14,6 +14,10 @@ pub(super) struct Approval {
     pub(super) arm: crate::settlement::arm::PublicArm,
     pub(super) manifest: Manifest,
     pub(super) certificate: Value,
+    pub(super) horizon_ns: u64,
+    pub(super) treatment: [u8; 32],
+    pub(super) start_ns: u64,
+    pub(super) mass: exact::num::Q,
 }
 
 /// Called only after byte equality with the independently rebuilt decision.
@@ -63,30 +67,22 @@ pub(super) fn checked(
         &p.policy.maximum_gap,
     )
     .map_err(|e| e.to_string())?;
-    if !p.beats_hold()
-        || intake::forecast::number(&c.lower)? != p.solution.lower
-        || p.solution
-            .action_probability
-            .iter()
-            .filter(|p| p.is_positive())
-            .count()
-            != 1
+    let active = d
+        .activation
+        .as_ref()
+        .ok_or("no physical action certificate")?;
+    active.identified.check()?;
+    let bound = &active.identified.bound;
+    if !active.identified.beats_hold()
+        || intake::forecast::number(&c.lower)? != bound.positive_lower
+        || intake::forecast::number(&c.relative_lower)? != bound.relative_lower
+        || m.deadline_monotonic_ns > active.identified.transport.deadline
     {
-        return Err("missing strict pure-action improvement over hold".into());
+        return Err("missing paired improvement over holding".into());
     }
-    use crate::settlement::{
-        arm::{Citation, Instruction, PublicArm},
-        response,
-    };
-    let assessment = cursor.assessment(c.issue_seq, key.cut)?;
-    let responses = response::issued(&assessment)?;
-    let citation = Citation {
-        issue_seq: c.issue_seq,
-        issue_sha256: c.issue_sha256,
-        tag: c.arm_tag,
-    };
-    let arm = PublicArm::bind_at(&responses, &citation, key.cut, key.seq, key.tape)?;
-    let choice = p.choose(&exact::num::Q::zero())?;
+    use crate::settlement::arm::Instruction;
+    let arm = active.arm.recorded(key)?;
+    let choice = p.program(active.program)?;
     if choice.instructions.len() != d.selected.len()
         || choice.instructions.iter().zip(&d.selected).any(|(i, o)| {
             i.native_id != o.id
@@ -115,24 +111,39 @@ pub(super) fn checked(
             book_seq: i.book_seq,
         })
         .collect::<Vec<_>>();
-    if !arm.matches(&public)
-        || responses
-            .actions()
-            .get(choice.action)
-            .is_none_or(|a| a.tag != citation.tag)
-    {
+    if !arm.matches(&public) || c.arm_tag != active.certificate.arm_tag {
         return Err("different public arm".into());
     }
-    let hashes = p.wire_commitments(
-        assessment.view(),
-        &exact::num::Q::zero(),
+    let current = cursor.verified_view(key.cut)?;
+    let input = crate::economic::compile_view(
+        current,
+        &reading::corpus::Corpus::from_view(current),
+        &current.current_utc().ok_or("missing clock")?,
+    );
+    let wires = crate::economic::release::Valuation::encode(
+        &input,
+        current,
+        choice,
         &m.prefix,
         m.deadline_monotonic_ns,
     )?;
-    if !hashes.iter().eq(m.legs.iter().map(|l| &l.wire_sha256)) {
+    if !wires
+        .iter()
+        .map(|b| tape::blob::sha256_bytes(b))
+        .eq(m.legs.iter().map(|l| l.wire_sha256))
+        || wires
+            .iter()
+            .zip(&c.wires)
+            .any(|(raw, v)| !matches!(serde_json::to_vec(v),Ok(bytes) if &bytes==raw))
+    {
         return Err("arm wire mismatch".into());
     }
+    let transport = &active.identified.transport;
     Ok(Some(Approval {
+        horizon_ns: transport.horizon,
+        treatment: active.treatment,
+        start_ns: transport.start,
+        mass: transport.mass.clone(),
         arm,
         manifest: m,
         certificate: value["certificate"].clone(),
@@ -166,6 +177,11 @@ pub fn serve(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Resul
         }
         if request.pop() != Some(b'\n') {
             return Err("truncated admission request".into());
+        }
+        if let Ok(cut) = serde_json::from_slice::<u64>(&request) {
+            journal.advance_prefix(cut)?;
+            line(&mut output, &json!(cut))?;
+            continue;
         }
         let key: DecisionKey = serde_json::from_slice(&request).map_err(|e| e.to_string())?;
         line(&mut output, &journal.verify_request(&key)?)?;

@@ -42,6 +42,7 @@ pub struct Document {
     version: SourceVersion,
     bytes: Arc<[u8]>,
     sections: Arc<OnceLock<Result<Vec<Section>, Fault>>>,
+    pub(crate) boundaries: Arc<OnceLock<Result<Vec<crate::governing::BoundaryRule>, String>>>,
 }
 
 impl Document {
@@ -59,6 +60,7 @@ impl Document {
         Ok(Document {
             version,
             bytes,
+            boundaries: Arc::default(),
             sections: Arc::default(),
         })
     }
@@ -80,6 +82,7 @@ impl Document {
                 digest,
             },
             bytes: Arc::from(bytes),
+            boundaries: Arc::default(),
             sections: Arc::default(),
         })
     }

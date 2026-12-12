@@ -9,6 +9,8 @@
 //! The caller separately establishes signal availability and accounts for
 //! inquiry price, execution decay and delay in the same utility units.
 
+pub mod successor;
+
 use super::continuing_recovery::Interval;
 use crate::credal::DiscreteLaw;
 use crate::qmath::{q_cmp, q_sum, verdict_to_result, ProposerError};

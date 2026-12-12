@@ -3,21 +3,25 @@
 //! particular an inactive implication is not an award to the other side.
 use crate::{
     corpus::{Closure, Rulebook},
-    formula::{Clock, Flow, FlowKey, Graph, Requirement},
-    rules::{self, Coordinate, Threshold},
-    source_text::PassageText,
+    formula::Graph,
 };
 use exact::{
-    amount::ScalarExpr as E,
     name::Agreement,
-    num::{Cmp, Mag, Q},
-    schema::{ParamValue, SourceVersion},
+    num::{Cmp, Mag},
+    schema::SourceVersion,
 };
 use std::collections::BTreeMap;
 use view::scoped_key;
+mod boundaries;
+mod compile;
+mod observation;
 mod public;
+pub(crate) use boundaries::BoundaryRule;
+pub mod disagreement;
+pub use compile::{compile, conditional, declaration, Basis, Input, Meaning};
 pub use public::{Delta, Ladder, Public};
 
+#[derive(Clone)]
 pub struct Reading {
     pub cut: Mag,
     pub claim: Agreement,
@@ -94,63 +98,9 @@ fn inferred(book: &Rulebook<'_>, scope: &Closure<'_>, graph: Graph) -> Result<Re
         graph,
     })
 }
-/// Expose only the affirmative consequence in the text. A binary valuation
-/// conditioned on a determination is a different projection (rules::Compiled).
-pub(crate) fn condition(
-    book: &Rulebook<'_>,
-    coord: &Coordinate,
-    t: &Threshold,
-) -> Result<Graph, String> {
-    let Some(ParamValue::Asset { asset }) = rules::term(book, b"quote_currency") else {
-        return Err("no declared settlement unit".into());
-    };
-    let port = coord.port();
-    let when = t.comparison.select(
-        E::Input { name: port.clone() },
-        E::Const {
-            value: t.strike.clone(),
-        },
-        E::Const { value: Q::one() },
-        E::Const { value: Q::zero() },
-    );
-    let evidence = vec![
-        PassageText::Verbatim(t.predicate.clone()),
-        PassageText::Verbatim(t.operand.clone()),
-        PassageText::Verbatim(t.consequence.clone()),
-    ];
-    let id = book.listing.agreement.id();
-    let obligation = serde_json::json!([id.registry(), id.code(), "affirmative"]).to_string();
-    let key = FlowKey {
-        obligation: obligation.clone(),
-        asset: scoped_key(asset.id()),
-        observation: Clock::Event(port),
-        due: Clock::Event(serde_json::json!([id.registry(), id.code(), "settlement"]).to_string()),
-    };
-    Ok(Graph {
-        requirements: vec![Requirement {
-            obligation,
-            when: when.clone(),
-            evidence: evidence.clone(),
-        }],
-        flows: vec![Flow {
-            key,
-            when,
-            amount: E::Const {
-                value: t.whole.clone(),
-            },
-            evidence,
-        }],
-    })
-}
 /// Compile the stated conditional consequence. Do not project a governing
 /// dependency past a competing mandate or a missing referenced document.
 pub fn at(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Reading, String> {
     complete(book, scope)?;
     inferred(book, scope, conditional(book, scope)?)
-}
-/// A separate nominal inquiry can be useful before the reference closure
-/// passes. It carries no all-bases verdict and cannot be installed in Public.
-pub fn conditional(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Graph, String> {
-    let (coord, t) = rules::threshold(book, scope).ok_or("no complete scalar consequence")?;
-    condition(book, &coord, &t)
 }

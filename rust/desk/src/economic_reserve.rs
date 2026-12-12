@@ -247,7 +247,8 @@ impl<'v> Reservations<'v> {
                     .ok_or("order outside native menu")?;
                 let pool = pools.get(&native.pool_id).ok_or("unknown native pool")?;
                 if !order.quantity.is_positive()
-                    || evaluate_order(native, &order.quantity)?.as_ref() != Some(order)
+                    || (recorded.is_none()
+                        && evaluate_order(native, &order.quantity)?.as_ref() != Some(order))
                 {
                     return Err("proposed order differs from native sweep".into());
                 }
@@ -262,13 +263,10 @@ impl<'v> Reservations<'v> {
                 if !clients.insert(id.clone()) {
                     return Err("reused basket order identity".into());
                 }
-                wires.push(bind_wire(
-                    view,
-                    &pool.asset,
-                    order,
-                    id,
-                    b.deadline_monotonic_ns,
-                )?);
+                wires.push(match recorded {
+                    Some(proof) => proof.wire(i, order)?,
+                    None => bind_wire(view, &pool.asset, order, id, b.deadline_monotonic_ns)?,
+                });
                 claims
                     .entry(Limit::Cash(pool.id))
                     .or_default()
@@ -277,8 +275,10 @@ impl<'v> Reservations<'v> {
                 // A confirmed production environment is necessary but not enough:
                 // custody checks every account, the permitted origins and currency,
                 // and the one cumulative loss bound across the entire word.
-                keeper &= pool.conservation_established
-                    && pool.evidence["capital_environment"] == "production"
+                keeper &= matches!(
+                    view.check_pool_conservation(&pool.origin, &pool.account, &pool.asset),
+                    Verdict::Established { .. }
+                ) && pool.evidence["capital_environment"] == "production"
                     && matches!(
                         view.check_funded(
                             &pool.origin,

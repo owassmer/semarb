@@ -1,10 +1,12 @@
 //! Source-licensed whole-account coverage from recorded request/response cursor lineage.
 
+mod postings;
 use codec::accounting::{identity, retained_governing_source};
 use codec::DecodeError;
 use exact::conservation::{CoverageRequirement, HistoryCoverage};
 use exact::name::{Agreement, Scoped, Source};
 use exact::schema::SourceVersion;
+use postings::Rows;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use tape::record::{Direction, Envelope, Record};
@@ -30,6 +32,7 @@ struct Request {
 }
 
 struct Walk {
+    rows: Rows,
     id: String,
     next_page: u64,
     next_cursor: Option<String>,
@@ -41,6 +44,7 @@ struct Walk {
 }
 
 struct Completion {
+    rows: Rows,
     id: String,
     sources: Vec<SourceVersion>,
     attestations: BTreeMap<Key, u64>,
@@ -57,6 +61,9 @@ pub(crate) struct HistoryCompiler {
     pending: BTreeMap<RequestKey, Request>,
     walks: BTreeMap<RequestKey, Walk>,
     complete: BTreeMap<StreamKey, Completion>,
+    // Never refresh a cursor walk on redelivery, including A -> B -> A.
+    revisions: BTreeMap<(StreamKey, String), Vec<SourceVersion>>,
+    retired: Vec<(StreamKey, SourceVersion)>,
 }
 
 fn document(
@@ -89,6 +96,24 @@ fn escape(value: &str) -> String {
 }
 
 impl HistoryCompiler {
+    pub fn end_session(&mut self) {
+        // A response after reconnect cannot complete the prior socket's request.
+        self.pending.clear();
+        self.walks.clear();
+    }
+
+    fn withdraw(&mut self, key: &StreamKey) {
+        if let Some(previous) = self.complete.remove(key) {
+            self.retired.push((key.clone(), previous.ending_source));
+        }
+    }
+
+    pub fn retire_superseded(&mut self, view: &mut View, cut: u64) {
+        for ((origin, account, _), version) in self.retired.drain(..) {
+            view.retire_keeper_history(&origin, &account, &version, cut);
+        }
+    }
+
     /// Requests name their actual unfiltered path and cursor. The source declaration and the
     /// feed grammar both have to agree; a terminal response by itself cannot start a walk.
     pub fn request(&mut self, env: &Envelope, view: &View) -> Result<Vec<Event>, DecodeError> {
@@ -207,6 +232,7 @@ impl HistoryCompiler {
             self.walks.insert(
                 key.clone(),
                 Walk {
+                    rows: Rows::default(),
                     id: walk_id.to_owned(),
                     next_page: 1,
                     next_cursor: None,
@@ -424,10 +450,15 @@ impl HistoryCompiler {
                     stmt_acct,
                     String::from_utf8(doc.version().digest.lower_hex()).expect("hex is UTF-8")
                 );
+                let mut rows = Rows::default();
+                rows.observe(origin, &stmt_acct, events)
+                    .map_err(|detail| DecodeError::new(origin, channel, detail))?;
                 let stream_key = (origin.clone(), stmt_acct.clone(), channel.clone());
+                self.withdraw(&stream_key);
                 self.complete.insert(
                     stream_key,
                     Completion {
+                        rows,
                         id: walk_id,
                         sources: vec![governing.clone(), doc.version().clone()],
                         attestations,
@@ -448,6 +479,7 @@ impl HistoryCompiler {
             return Err(error("history response lost its request"));
         };
         if !decoded {
+            self.withdraw(&(origin.clone(), account.clone(), channel.clone()));
             return Ok(Vec::new());
         }
         if request.key != key
@@ -477,6 +509,10 @@ impl HistoryCompiler {
             Some(Value::String(s)) => Some(s.clone()),
             _ => return Err(error("history response cursor has wrong type")),
         };
+        if eof.is_some() && eof == has_next {
+            self.withdraw(&(origin.clone(), account.clone(), channel.clone()));
+            return Err(error("keeper continuation flags disagree"));
+        }
         let finished = eof == Some(true)
             || has_next == Some(false)
             || (eof.is_none() && has_next.is_none() && next.is_none());
@@ -508,16 +544,23 @@ impl HistoryCompiler {
                 }
             }
         }
+        walk.rows.observe(origin, account, events).map_err(error)?;
         walk.sources.push(request.source);
         walk.sources.push(doc.version().clone());
         let mut emitted = Vec::new();
         if finished {
             let stream = (origin.clone(), account.clone(), channel.clone());
-            if self
-                .complete
-                .get(&stream)
-                .is_none_or(|old| old.id != walk.id)
-            {
+            let revision = (stream.clone(), walk.id.clone());
+            if let Some(previous) = self.revisions.get(&revision) {
+                if previous != &walk.sources {
+                    self.withdraw(&stream);
+                    return Err(error(
+                        "conflicting responses for a completed keeper acquisition",
+                    ));
+                }
+            } else {
+                self.revisions.insert(revision, walk.sources.clone());
+                self.withdraw(&stream);
                 if request.position_inventory {
                     emitted.push(Event::PositionEvidence {
                         origin: origin.clone(),
@@ -530,6 +573,7 @@ impl HistoryCompiler {
                 self.complete.insert(
                     stream,
                     Completion {
+                        rows: walk.rows,
                         id: walk.id,
                         sources: walk.sources,
                         attestations: walk.attestations,
@@ -591,6 +635,7 @@ impl HistoryCompiler {
                 continue;
             }
             let mut sources = vec![attestation_source.clone()];
+            let mut histories = Vec::new();
             let mut ids = Vec::new();
             let mut required = Vec::new();
             let mut observed = Vec::new();
@@ -610,6 +655,7 @@ impl HistoryCompiler {
                     break;
                 }
                 sources.extend(completion.sources.iter().cloned());
+                histories.push(completion);
                 ids.push(completion.id.as_str());
                 let stream = identity(&[&ledger.origin, channel]);
                 required.push(CoverageRequirement {
@@ -626,7 +672,15 @@ impl HistoryCompiler {
                 continue;
             }
             let completion_id = identity(&ids);
-            if ledger.inception_completions.contains_key(&completion_id) {
+            if ledger.inception_completions.contains_key(&completion_id)
+                || !postings::cash_matches(
+                    ledger,
+                    &histories,
+                    &self.complete,
+                    &spec.required_streams,
+                    view.cut_u64(),
+                )
+            {
                 continue;
             }
             events.push(Event::AccountEvidence {
@@ -665,6 +719,7 @@ impl HistoryCompiler {
             {
                 continue;
             }
+            let mut histories = Vec::new();
             let mut sources = inventory.sources.clone();
             let mut required = Vec::new();
             let mut observed = Vec::new();
@@ -678,6 +733,7 @@ impl HistoryCompiler {
                 if history.first_request_cut < inventory.source_cut {
                     break;
                 }
+                histories.push(&history.rows);
                 sources.extend(history.sources.iter().cloned());
                 let stream = identity(&[origin, history_channel]);
                 required.push(CoverageRequirement {
@@ -691,6 +747,9 @@ impl HistoryCompiler {
                 });
             }
             if required.len() != spec.required_streams.len() || required.is_empty() {
+                continue;
+            }
+            if !postings::positions_match(ledger, &histories) {
                 continue;
             }
             let inventory_at = utc_from_wall_ns(inventory.source_stamp.wall_ns);

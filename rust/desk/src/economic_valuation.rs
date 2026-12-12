@@ -2,13 +2,15 @@
 //! into the authenticated exact decision, used to suppress a funding world,
 //! multiplied by an assumed probability, or mistaken for spendable funds.
 use exact::name::Agreement;
+use exact::{num::Q, schema::SourceVersion};
 use reading::{
     corpus::{Closure, Corpus, Rulebook},
     formula::{Awards, Bindings, Graph},
-    governing::{Delta, Public},
+    governing::{disagreement::Effects, Basis, Delta, Public},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use view::{scoped_key, Key, View};
+use std::sync::Arc;
+use view::{release::Series, scoped_key, Event, Key, View};
 
 /// An exploratory implication carries the specific reason it needs more
 /// evidence. It cannot be consumed as the filed reading of a claim.
@@ -23,13 +25,14 @@ pub struct Projection<'a> {
     pub inferred: BTreeMap<Key, Awards>,
     pub exploratory: BTreeMap<Key, Inquiry<'a>>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Valuation {
     cut: u64,
     public: Public,
     faults: BTreeMap<Key, String>,
     candidates: BTreeMap<Key, Graph>,
     ports: BTreeMap<String, BTreeSet<Key>>,
+    bases: BTreeMap<Key, Basis>,
 }
 impl Valuation {
     pub(super) fn new(cut: u64) -> Self {
@@ -52,6 +55,7 @@ impl Valuation {
     }
     fn remove(&mut self, key: &Key) {
         self.faults.remove(key);
+        self.bases.remove(key);
         if let Some(g) = self.candidates.remove(key) {
             for port in g.ports() {
                 if let Some(group) = self.ports.get_mut(port) {
@@ -72,6 +76,7 @@ impl Valuation {
         {
             self.remove(k);
         }
+        self.bases.extend(delta.bases);
         self.faults.extend(delta.faults);
         for (k, g) in delta.conditional {
             for port in g.ports() {
@@ -140,4 +145,439 @@ impl Valuation {
             exploratory,
         })
     }
+    pub fn basis(&self, key: &Key) -> Option<&Basis> {
+        self.bases.get(key)
+    }
+    pub fn graph(&self, key: &Key) -> Option<&Graph> {
+        self.public
+            .get(key)
+            .map(|r| &r.graph)
+            .or_else(|| self.candidates.get(key))
+    }
+    fn affected(&self, port: &str) -> impl Iterator<Item = &Key> {
+        self.public
+            .affected(port)
+            .chain(self.ports.get(port).into_iter().flatten())
+    }
+}
+
+/// Immutable, public-only incidence at one update. The signed orientation is
+/// in the graph; no scalar sign can encode a general dated program.
+#[derive(Clone, PartialEq, Eq)]
+pub struct State {
+    pub graph: Arc<Graph>,
+    pub basis: Basis,
+    pub sources: Vec<SourceVersion>,
+    pub receipts: BTreeSet<u64>,
+    pub exploratory: Option<String>,
+    /// One projection per distinct simultaneous reading. No award is
+    /// represented by an empty Awards map, not an invented cash zero.
+    pub effects: Vec<Awards>,
+    pub errors: BTreeSet<String>,
+}
+pub struct Revision {
+    pub cut: u64,
+    pub claim: Key,
+    pub before: Option<Arc<State>>,
+    pub after: Option<Arc<State>>,
+}
+impl Revision {
+    pub fn added(&self) -> impl Iterator<Item = &str> {
+        self.after
+            .iter()
+            .flat_map(|s| s.basis.inputs.keys())
+            .filter(|p| {
+                self.before
+                    .as_ref()
+                    .is_none_or(|s| !s.basis.inputs.contains_key(*p))
+            })
+            .map(String::as_str)
+    }
+    pub fn removed(&self) -> impl Iterator<Item = &str> {
+        self.before
+            .iter()
+            .flat_map(|s| s.basis.inputs.keys())
+            .filter(|p| {
+                self.after
+                    .as_ref()
+                    .is_none_or(|s| !s.basis.inputs.contains_key(*p))
+            })
+            .map(String::as_str)
+    }
+}
+/// One writer, immutable retained states. These reports are conditional
+/// hypotheses about the measured quantity; no payment label is a binding.
+#[derive(Default)]
+pub struct Cursor {
+    corpus: Corpus,
+    valuation: Arc<Valuation>,
+    by_series: BTreeMap<Series, BTreeSet<Key>>,
+    reports: BTreeMap<String, BTreeMap<Key, (u64, Q)>>,
+    states: BTreeMap<Key, Arc<State>>,
+    revisions: Vec<Revision>,
+}
+impl Cursor {
+    pub fn cut(&self) -> u64 {
+        self.valuation.cut()
+    }
+    pub fn revisions(&self) -> &[Revision] {
+        &self.revisions
+    }
+    pub fn get(&self, k: &Key) -> Option<&Arc<State>> {
+        self.states.get(k)
+    }
+    pub fn valuation(&self) -> &Valuation {
+        &self.valuation
+    }
+    pub(crate) fn compile(&self, view: &View) -> Result<super::EconomicInput, String> {
+        if self.cut() != view.cut_u64() {
+            return Err("stale public valuation".into());
+        }
+        let at = view.current_utc().ok_or("missing evaluation clock")?;
+        Ok(super::compile_with_public(
+            view,
+            &self.corpus,
+            &at,
+            Some(self.valuation.clone()),
+        ))
+    }
+    pub(crate) fn mark(&self, input: &super::EconomicInput) -> Result<Marks, String> {
+        if input.cut != self.cut() || !Arc::ptr_eq(&self.valuation, &input.public_valuation) {
+            return Err("unrelated evidence cut".into());
+        }
+        let mut result = Marks::default();
+        for order in &input.orders {
+            let key = scoped_key(order.listing.id());
+            let Some(state) = self.states.get(&key) else {
+                result.no_graph += 1;
+                continue;
+            };
+            if state.effects.is_empty() {
+                result.no_observation += 1;
+                continue;
+            }
+            let factor = input
+                .factors
+                .get(order.factor)
+                .ok_or("unbound payoff factor")?;
+            if factor.claims.get(order.claim) != Some(&order.listing) {
+                return Err("inconsistent claim incidence".into());
+            }
+            match impact(order, &factor.asset, state) {
+                Ok(v) => result.conditional.push(v),
+                Err(why) => *result.excluded.entry(why).or_default() += 1,
+            }
+        }
+        Ok(result)
+    }
+    fn project(&self, k: &Key, view: &View, recompiled: bool) -> Option<State> {
+        let basis = self.valuation.basis(k)?.clone();
+        let graph = if recompiled {
+            Arc::new(self.valuation.graph(k)?.clone())
+        } else {
+            self.states.get(k)?.graph.clone()
+        };
+        let mut sources = if let Some(r) = self.valuation.filed().get(k) {
+            r.sources.clone()
+        } else {
+            let mut src = vec![];
+            for p in graph
+                .flows
+                .iter()
+                .flat_map(|f| &f.evidence)
+                .chain(graph.requirements.iter().flat_map(|r| &r.evidence))
+            {
+                let v = &p.original().version;
+                if !src.contains(v) {
+                    src.push(v.clone());
+                }
+            }
+            src
+        };
+        let mut receipts = BTreeSet::new();
+        let mut effects = vec![];
+        let mut errors = BTreeSet::new();
+        let mut add = |a| {
+            if !effects.contains(&a) {
+                effects.push(a)
+            }
+        };
+        let mut evaluate =
+            |world: Result<Bindings, String>| match world.and_then(|w| basis.project(&graph, &w)) {
+                Ok(Effects::Identified(v)) => add(v),
+                Ok(Effects::Disputed(d)) => {
+                    add(d.left);
+                    add(d.right);
+                }
+                Err(e) => {
+                    errors.insert(e);
+                }
+            };
+        if let Some(series) = &basis.series {
+            // Keep the entire publication lineage, never pick a vintage by
+            // fetch order. Multiple versions are not independent votes.
+            for row in view.observations(series) {
+                if !sources.contains(&row.value.version) {
+                    sources.push(row.value.version.clone());
+                }
+                receipts.insert(row.seq);
+                evaluate(basis.report(row));
+            }
+        } else {
+            let mut facts = Bindings::new();
+            let mut conflict = false;
+            for port in basis.inputs.keys() {
+                if let Some(group) = self.reports.get(port) {
+                    for (seq, q) in group.values() {
+                        receipts.insert(*seq);
+                        if facts
+                            .insert(port.clone(), q.clone())
+                            .is_some_and(|x| x != *q)
+                        {
+                            conflict = true;
+                        }
+                    }
+                }
+            }
+            if conflict {
+                evaluate(Err("incompatible observations of one measurement".into()));
+            } else if !facts.is_empty() || basis.inputs.is_empty() {
+                evaluate(Ok(facts));
+            }
+        }
+        Some(State {
+            graph,
+            basis,
+            sources,
+            receipts,
+            exploratory: self.valuation.faults.get(k).cloned(),
+            effects,
+            errors,
+        })
+    }
+    pub(crate) fn advance(
+        &mut self,
+        view: &View,
+        step: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        if self.cut() != step.cut
+            || step.cut.checked_add(1) != Some(view.cut_u64())
+            || step.decode_error.is_some()
+        {
+            return Err("discontinuous valuation prefix".into());
+        }
+        self.revisions.clear();
+        let mut roots = vec![];
+        let mut sources = BTreeSet::new();
+        let mut fixes = BTreeSet::new();
+        for event in &step.events {
+            match event {
+                Event::ListingDeclared { listing, .. }
+                | Event::AgreementTerms {
+                    agreement: listing, ..
+                } => roots.push(listing.clone()),
+                Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
+                    sources.insert(scoped_key(source.id()));
+                    if let Some(rev) = view.source_lineage(source).and_then(|l| l.active()) {
+                        if let Some(d) = &rev.body {
+                            let doc = reading::corpus::Document::of(
+                                rev.version.clone(),
+                                Arc::from(d.bytes()),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            sources.extend(
+                                self.corpus
+                                    .receive(doc)
+                                    .into_iter()
+                                    .map(|s| scoped_key(s.id())),
+                            );
+                        }
+                    }
+                }
+                Event::Determination { listing, .. } | Event::SettlementFinalized { listing } => {
+                    fixes.insert(scoped_key(listing.id()));
+                }
+                Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
+                | Event::VenueTermDeclared(_)
+                | Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::LifecycleSignal { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::CashPosting { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::HistoryWindow { .. }
+                | Event::Fill { .. }
+                | Event::OrderState { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::Maintenance { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. }
+                | Event::ForecastIssued { .. } => (),
+            }
+        }
+        let mut changed = BTreeSet::new();
+        let valuation = Arc::make_mut(&mut self.valuation);
+        if !roots.is_empty() || !sources.is_empty() {
+            let delta = valuation.public.refresh(
+                view,
+                &self.corpus,
+                &roots,
+                &sources.into_iter().collect::<Vec<_>>(),
+            )?;
+            changed.extend(
+                delta
+                    .updated
+                    .iter()
+                    .chain(&delta.retired)
+                    .chain(delta.faults.keys())
+                    .cloned(),
+            );
+            valuation.apply(delta);
+        }
+        valuation.cut = view.cut_u64();
+        let mut touched = changed.clone();
+        let mut ports = BTreeSet::new();
+        for k in &changed {
+            if let Some(s) = self.states.get(k).and_then(|s| s.basis.series.as_ref()) {
+                if let Some(keys) = self.by_series.get_mut(s) {
+                    keys.remove(k);
+                    if keys.is_empty() {
+                        self.by_series.remove(s);
+                    }
+                }
+            }
+            if let Some(s) = self.valuation.basis(k).and_then(|b| b.series.as_ref()) {
+                self.by_series
+                    .entry(s.clone())
+                    .or_default()
+                    .insert(k.clone());
+            }
+        }
+        for o in &step.observations {
+            for key in o.series_keys() {
+                touched.extend(self.by_series.get(key).into_iter().flatten().cloned());
+            }
+        }
+        for k in changed.union(&fixes) {
+            let old = self.states.get(k).and_then(|s| s.basis.reported.as_ref());
+            let new = self
+                .valuation
+                .basis(k)
+                .filter(|b| b.series.is_none())
+                .and_then(|b| b.reported.as_ref());
+            if old != new || fixes.contains(k) {
+                if let Some(p) = old {
+                    if let Some(rows) = self.reports.get_mut(p) {
+                        if rows.remove(k).is_some() {
+                            ports.insert(p.clone());
+                        }
+                        if rows.is_empty() {
+                            self.reports.remove(p);
+                        }
+                    }
+                }
+            }
+            if let (Some(port), Some(fix)) = (new, view.payout_fixes().get(k)) {
+                if fixes.contains(k) && !fix.disputed && !fix.preliminary {
+                    if let Some(q) = fix
+                        .stated_underlying
+                        .as_ref()
+                        .and_then(|v| v.value.as_ref())
+                    {
+                        self.reports
+                            .entry(port.clone())
+                            .or_default()
+                            .insert(k.clone(), (step.cut, q.clone()));
+                        ports.insert(port.clone());
+                    }
+                }
+            }
+        }
+        for port in ports {
+            touched.extend(self.valuation.affected(&port).cloned());
+        }
+        for k in touched {
+            let after = self.project(&k, view, changed.contains(&k)).map(Arc::new);
+            let before = self.states.get(&k);
+            if before == after.as_ref() {
+                continue;
+            }
+            let before = match &after {
+                Some(s) => self.states.insert(k.clone(), s.clone()),
+                None => self.states.remove(&k),
+            };
+            self.revisions.push(Revision {
+                cut: self.cut(),
+                claim: k,
+                before,
+                after,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Alternative marks for the same proposed order. These are neither
+/// additive across shared depth nor a certificate of execution or release.
+#[derive(Default)]
+pub struct Marks {
+    pub no_graph: usize,
+    pub no_observation: usize,
+    pub excluded: BTreeMap<String, usize>,
+    pub conditional: Vec<Impact>,
+}
+pub struct Impact {
+    pub proposal: super::SelectedOrder,
+    pub conditional_award: reading::formula::FlowKey,
+    pub after_debit: Q,
+    pub state: Arc<State>,
+}
+fn impact(
+    order: &super::NativeOrder,
+    asset: &exact::name::Asset,
+    s: &Arc<State>,
+) -> Result<Impact, String> {
+    if !order.terms.is_binary || !s.errors.is_empty() {
+        return Err("unresolved observation or price basis".into());
+    }
+    let [effects] = s.effects.as_slice() else {
+        return Err("competing award vectors".into());
+    };
+    if effects.len() != 1 {
+        return Err("no unique active obligation".into());
+    }
+    let (key, payment) = effects
+        .first_key_value()
+        .ok_or("missing active obligation")?;
+    if key.asset != scoped_key(asset.id()) || payment != &order.terms.full_payout {
+        return Err("different payable or asset".into());
+    }
+    // Compare a single native proposal at the same quote, quantity and fee
+    // basis as the economic compiler. Hold gets no synthetic proceeds.
+    let qty = super::on_grid(
+        &super::sum(order.levels.iter().map(|l| l.capacity.clone())),
+        &order.terms.least_fill,
+    );
+    let proposal = super::evaluate_order(order, &qty)?.ok_or("no whole native lot")?;
+    let claim = super::checked(exact::conservation::funded_binary_claim(
+        order.side,
+        &qty,
+        &order.terms.full_payout,
+    ))?;
+    let after_debit = exact::conservation::claim_value(&claim, payment).sub(&proposal.worst_debit);
+    Ok(Impact {
+        proposal,
+        conditional_award: key.clone(),
+        after_debit,
+        state: s.clone(),
+    })
 }

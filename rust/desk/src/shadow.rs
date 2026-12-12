@@ -90,6 +90,7 @@ pub struct ShadowCut<'a> {
     archive: Option<&'a Path>,
     last_issue: Option<(u64, Prefix)>,
     decision: EconomicDecision,
+    pub marks: Option<crate::economic::valuation::Marks>,
 }
 
 impl<'a> ShadowCut<'a> {
@@ -136,6 +137,7 @@ pub struct ShadowReplay {
     desk: Desk,
     failed: bool,
     last_source_records: u64,
+    valuation: Option<crate::economic::valuation::Cursor>,
     tape: PathBuf,
     archive: Option<PathBuf>,
     prefix: Prefix,
@@ -156,6 +158,7 @@ impl ShadowReplay {
             desk,
             failed: false,
             last_source_records: 0,
+            valuation: None,
             tape: tape.to_owned(),
             archive: archive.map(Path::to_path_buf),
             prefix: Prefix::default(),
@@ -163,6 +166,23 @@ impl ShadowReplay {
         })
     }
 
+    /// Subscribe before the first envelope so original releases, revisions
+    /// and withdrawals cannot be recovered from a later snapshot by mistake.
+    pub fn with_valuation(mut self) -> Result<Self, String> {
+        if self.failed || self.next_sequence() != 0 {
+            return Err("valuation requires the original prefix".into());
+        }
+        self.valuation = Some(crate::economic::valuation::Cursor::default());
+        Ok(self)
+    }
+    pub fn valuation(&self) -> Result<&crate::economic::valuation::Cursor, String> {
+        if self.failed {
+            return Err("invalid evidence prefix".into());
+        }
+        self.valuation
+            .as_ref()
+            .ok_or_else(|| "no public valuation subscription".into())
+    }
     pub fn next_sequence(&self) -> u64 {
         self.desk.counts().records
     }
@@ -187,6 +207,9 @@ impl ShadowReplay {
             if self.desk.counts().decode_errors != 0 {
                 return Err(format!("decode failed at sequence {actual}"));
             }
+        }
+        if let (Some(v), Some(step)) = (&mut self.valuation, &receipt) {
+            v.advance(self.desk.view(), step)?;
         }
         if receipt.is_some_and(|r| r.forecast_receipt.is_some()) {
             self.last_issue = Some((self.next_sequence(), self.prefix));
@@ -223,7 +246,7 @@ impl ShadowReplay {
         if self.last_source_records == count {
             return Ok(None);
         }
-        let decision = self.recompute()?;
+        let (decision, marks) = self.recompute()?;
         self.last_source_records = count;
         Ok(Some(ShadowCut {
             desk: &self.desk,
@@ -231,20 +254,31 @@ impl ShadowReplay {
             archive: self.archive.as_deref(),
             last_issue: self.last_issue,
             decision,
+            marks,
         }))
     }
 
-    fn recompute(&self) -> Result<EconomicDecision, String> {
-        persistence::recompute(self.checked_view()?)
+    fn recompute(
+        &self,
+    ) -> Result<(EconomicDecision, Option<crate::economic::valuation::Marks>), String> {
+        let view = self.checked_view()?;
+        if let Some(cursor) = &self.valuation {
+            let input = cursor.compile(view)?;
+            let marks = cursor.mark(&input)?;
+            return Ok((crate::economic::decide_input_owned(input), Some(marks)));
+        }
+        Ok((persistence::recompute(view)?, None))
     }
 
     pub fn evaluate(&self) -> Result<ShadowCut<'_>, String> {
+        let (decision, marks) = self.recompute()?;
         Ok(ShadowCut {
             desk: &self.desk,
             tape: &self.tape,
             archive: self.archive.as_deref(),
             last_issue: self.last_issue,
-            decision: self.recompute()?,
+            decision,
+            marks,
         })
     }
 

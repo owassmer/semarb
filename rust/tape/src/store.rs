@@ -1502,13 +1502,12 @@ impl TapeWriter {
         Ok(env)
     }
 
-    fn seal_ledger_receipt_locked(guard: &mut Inner, closed_idx: u64) -> io::Result<()> {
+    fn seal_ledger_receipt_locked(guard: &mut Inner, closed_idx: u64, (file_sha256, file_bytes): ([u8;32],u64)) -> io::Result<()> {
         let finished_runs = std::mem::take(&mut guard.open_ledger_runs);
         if finished_runs.is_empty() {
             return Ok(());
         }
-        let path = guard.dir.join(ledger_segment_name(closed_idx));
-        let (file_sha256, file_bytes) = hash_file(&path)?;
+
         let rec = RetentionRecord::LedgerSegmentSealed {
             segment_index: closed_idx,
             file_sha256,
@@ -1524,8 +1523,7 @@ impl TapeWriter {
     fn rotate_ledger_locked(guard: &mut Inner) -> io::Result<()> {
         let closed_idx = guard.ledger_segment_index;
         if let Some(writer) = guard.ledger_writer.take() {
-            writer.finish()?;
-            Self::seal_ledger_receipt_locked(guard, closed_idx)?;
+            Self::seal_ledger_receipt_locked(guard, closed_idx, writer.finish_receipt()?)?;
         }
         guard.ledger_segment_index = guard
             .ledger_segment_index
@@ -1538,12 +1536,12 @@ impl TapeWriter {
         guard: &mut Inner,
         closed_idx: u64,
         finished_runs: &SeqRuns,
+        (file_sha256, file_bytes): ([u8;32],u64),
     ) -> io::Result<()> {
         if finished_runs.is_empty() {
             return Ok(());
         }
-        let path = guard.dir.join(market_segment_name(closed_idx));
-        let (file_sha256, file_bytes) = hash_file(&path)?;
+
         let rec = RetentionRecord::MarketSegmentSealed {
             segment_index: closed_idx,
             file_sha256,
@@ -1559,14 +1557,10 @@ impl TapeWriter {
     fn rotate_market_locked(guard: &mut Inner) -> io::Result<()> {
         let closed_idx = guard.market_segment_index;
         let closed_path = guard.dir.join(market_segment_name(closed_idx));
-        let mut was_written = false;
-        if let Some(writer) = guard.market_writer.take() {
-            writer.finish()?;
-            was_written = true;
-        }
+        let receipt = guard.market_writer.take().map(SegmentWriter::finish_receipt).transpose()?;
         let finished_runs = std::mem::take(&mut guard.open_market_runs);
-        if was_written && !finished_runs.is_empty() {
-            Self::seal_market_receipt_locked(guard, closed_idx, &finished_runs)?;
+        if let Some(digest) = receipt {
+            Self::seal_market_receipt_locked(guard, closed_idx, &finished_runs, digest)?;
             guard.closed_market_runs.insert(closed_idx, finished_runs);
         }
         guard.market_segment_index = guard
@@ -1594,7 +1588,7 @@ impl TapeWriter {
             }
         }
 
-        if was_written && !guard.retention.pruned_segments.contains(&closed_idx) {
+        if receipt.is_some() && !guard.retention.pruned_segments.contains(&closed_idx) {
             if let Some(ref tx) = guard.compactor_tx {
                 let _ = tx.try_send(CompactJob {
                     segment_index: closed_idx,
@@ -1821,10 +1815,10 @@ impl TapeWriter {
         }
         if let Some(mw) = guard.market_writer.take() {
             let closed_idx = guard.market_segment_index;
-            mw.finish()?;
+            let receipt = mw.finish_receipt()?;
             let finished_runs = std::mem::take(&mut guard.open_market_runs);
             if !finished_runs.is_empty() {
-                Self::seal_market_receipt_locked(&mut guard, closed_idx, &finished_runs)?;
+                Self::seal_market_receipt_locked(&mut guard, closed_idx, &finished_runs, receipt)?;
                 guard.closed_market_runs.insert(closed_idx, finished_runs);
             }
         }
@@ -1844,12 +1838,12 @@ impl TapeWriter {
         if let Some(mut lw) = guard.ledger_writer.take() {
             let closed_idx = guard.ledger_segment_index;
             lw.append(&env)?;
-            lw.finish()?;
+            let receipt = lw.finish_receipt()?;
             guard.epoch.observe(&env);
             guard.next_seq = env.seq.next();
             guard.durable_watermark = Some(env.seq);
             guard.open_ledger_runs.insert_seq(env.seq);
-            Self::seal_ledger_receipt_locked(&mut guard, closed_idx)?;
+            Self::seal_ledger_receipt_locked(&mut guard, closed_idx, receipt)?;
             Self::notify(&mut guard, &env);
         }
         if let Some(rw) = guard.retention_writer.take() {

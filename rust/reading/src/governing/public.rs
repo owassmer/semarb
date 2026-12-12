@@ -1,7 +1,7 @@
 //! Public-only delta consumer. One owner per physical tape prefix. Callers
 //! pass actual declaration changes and the affected source keys returned by
 //! Corpus::{file,receive,withdraw}, including targets of new push edges.
-use super::{complete, conditional, inferred, Reading};
+use super::{complete, declaration, inferred, Basis, Meaning, Reading};
 use crate::{
     corpus::{Closure, Corpus, Reference, Rulebook},
     formula::{Awards, Bindings, Graph},
@@ -26,8 +26,9 @@ pub struct Delta {
     /// For exploration only. Failures remain faults; these partial effects
     /// never enter the filed graph or survive as a previous valuation.
     pub conditional: BTreeMap<Key, Graph>,
+    pub bases: BTreeMap<Key, Basis>,
 }
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Dependencies {
     sources: BTreeSet<Key>,
     parents: BTreeSet<Key>,
@@ -70,7 +71,7 @@ impl Dependencies {
 type Incidence = BTreeMap<Key, BTreeSet<Key>>;
 /// No order, account, private inventory or funding input. Failed reads keep
 /// reverse dependency links for acquisition, never a synthetic world.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Public {
     cut: Option<u64>,
     claims: BTreeMap<Key, Reading>,
@@ -188,7 +189,7 @@ impl Public {
         changed: &[Agreement],
         sources: &[Key],
     ) -> Result<Delta, String> {
-        self.refresh_with(view, corpus, changed, sources, conditional)
+        self.advance(view, corpus, changed, sources, declaration)
     }
     /// An alternate public compiler (e.g. a dated program) shares the same
     /// cut and incidence. Recompute with the same compiler; a compiler
@@ -201,6 +202,21 @@ impl Public {
         changed: &[Agreement],
         sources: &[Key],
         mut compile: impl FnMut(&Rulebook<'_>, &Closure<'_>) -> Result<Graph, String>,
+    ) -> Result<Delta, String> {
+        self.advance(view, corpus, changed, sources, |b, s| {
+            compile(b, s).map(|graph| Meaning {
+                graph,
+                basis: Basis::default(),
+            })
+        })
+    }
+    fn advance(
+        &mut self,
+        view: &View,
+        corpus: &Corpus,
+        changed: &[Agreement],
+        sources: &[Key],
+        mut compile: impl FnMut(&Rulebook<'_>, &Closure<'_>) -> Result<Meaning, String>,
     ) -> Result<Delta, String> {
         if self.cut.is_some_and(|old| view.cut_u64() < old) {
             return Err("public evidence cut regressed".into());
@@ -246,7 +262,7 @@ impl Public {
         }
         let mut delta = Delta::default();
         let k = scoped_key(book.listing.agreement.id());
-        self.install(k, book, scope, conditional(book, scope), &mut delta);
+        self.install(k, book, scope, declaration(book, scope), &mut delta);
         self.cut = Some(cut);
         Ok(delta)
     }
@@ -255,13 +271,19 @@ impl Public {
         k: Key,
         book: &Rulebook<'_>,
         scope: &Closure<'_>,
-        graph: Result<Graph, String>,
+        meaning: Result<Meaning, String>,
         delta: &mut Delta,
     ) {
         let deps = Dependencies::read(book, scope);
+        let mut basis = Basis::default();
+        let graph = meaning.map(|m| {
+            basis = m.basis;
+            m.graph
+        });
         let reading = match (complete(book, scope), graph) {
             (Ok(()), Ok(g)) => inferred(book, scope, g),
             (Err(why), Ok(g)) => {
+                delta.bases.insert(k.clone(), std::mem::take(&mut basis));
                 delta.conditional.insert(k.clone(), g);
                 Err(why)
             }
@@ -308,6 +330,7 @@ impl Public {
                         .insert(k.clone());
                 }
                 self.claims.insert(k.clone(), new);
+                delta.bases.insert(k.clone(), basis);
                 delta.updated.push(k);
             }
             Err(reason) => {

@@ -41,6 +41,18 @@ impl Order {
     }
 }
 
+/// The inclusion operand is read only on the equality face. Nothing
+/// about the spelling of an interval implies either boundary convention.
+pub(crate) fn boundary<I: Clone>(
+    a: ScalarExpr<I>,
+    b: ScalarExpr<I>,
+    included: ScalarExpr<I>,
+) -> ScalarExpr<I> {
+    let bit = |value| ScalarExpr::Const { value };
+    let tie = Order::AtMost.select(a.clone(), b.clone(), included, bit(exact::num::Q::zero()));
+    Order::Less.select(a, b, bit(exact::num::Q::one()), tie)
+}
+
 /// A cash expression addressed to the passages its reading used. A branch carries the passages
 /// that bind its operands and comparison; its two continuations carry their own evidence.
 pub struct CashClause {

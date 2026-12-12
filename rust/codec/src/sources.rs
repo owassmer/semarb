@@ -366,7 +366,7 @@ pub fn decode_governing_root_summary(
         ));
     }
     match val.get("kind").and_then(Value::as_str) {
-        Some("s3_list_v2" | "html_index") => {}
+        Some("s3_list_v2" | "html_index" | "json_index" | "daily_documents") => {}
         other => {
             return Err(DecodeError::new(
                 origin,

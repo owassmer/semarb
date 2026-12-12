@@ -1,0 +1,95 @@
+//! Sequence numbers belong to a delivery channel, not to the instrument
+//! named by the message. Kalshi has one orderbook subscription per socket;
+//! `ok` replies to filter changes share its sequence with the book messages.
+use crate::{DecodeError, SessionDecoder};
+use serde_json::Value;
+use view::Event;
+
+#[derive(Debug, Default)]
+pub struct Delivery {
+    pub retire: bool,
+    pub sequenced: bool,
+    pub sending_wall_ns: Option<u64>,
+}
+
+impl SessionDecoder {
+    pub fn close_stream(&mut self, origin: &str, stream: u64) {
+        if origin == "kalshi" {
+            self.kalshi_books.remove(&stream);
+            self.kalshi_use_yes_price.remove(&stream);
+        }
+    }
+
+    /// Called once per decoded delivery, including administrative messages.
+    /// A gap retires *all* bases on that subscription. A fresh full snapshot
+    /// on the far side of the gap can start a new run, a delta cannot.
+    pub fn delivery(
+        &mut self,
+        origin: &str,
+        channel: &str,
+        stream: u64,
+        raw: &[u8],
+        events: &[Event],
+    ) -> Result<Delivery, DecodeError> {
+        if origin != "kalshi" || channel != "ws/v2" {
+            return Ok(Delivery::default());
+        }
+        let err = |why| DecodeError::new(origin, channel, why);
+        let book = events.iter().any(|e| {
+            matches!(
+                e,
+                Event::BookSnapshot {
+                    extent: exact::schema::BookExtent::Full,
+                    ..
+                } | Event::BookUpdates { .. }
+            )
+        });
+        let prior = self.kalshi_books.get(&stream).copied();
+        let (sid, seq, sent_ms) = if raw.first() == Some(&b'{') {
+            if !book && prior.is_none() {
+                return Ok(Delivery::default());
+            }
+            let v: Value =
+                serde_json::from_slice(raw).map_err(|_| err("invalid delivery envelope"))?;
+            match v["type"].as_str() {
+                Some("unsubscribed") | Some("error") => {
+                    self.kalshi_books.remove(&stream);
+                    return Ok(Delivery {
+                        retire: true,
+                        sequenced: false,
+                        sending_wall_ns: None,
+                    });
+                }
+                Some("ok") if prior.is_some_and(|(sid, _)| Some(sid) == v["sid"].as_u64()) => {}
+                Some("orderbook_delta" | "orderbook_snapshot") if book => {}
+                _ => return Ok(Delivery::default()),
+            }
+            (
+                v["sid"].as_u64(),
+                v["seq"].as_u64(),
+                v["sending_ts_ms"].as_u64(),
+            )
+        } else if book {
+            // The SBE decoder has already checked the schema, template and block.
+            let field = |i: usize| {
+                raw.get(i..i + 8)
+                    .map(|v| u64::from_le_bytes(v.try_into().expect("eight bytes")))
+            };
+            (field(8), field(16), field(24))
+        } else {
+            return Ok(Delivery::default());
+        };
+        let Some((sid, seq)) = sid.zip(seq).filter(|&(s, q)| s > 0 && q > 0) else {
+            return Err(err("book delivery lacks subscription or sequence"));
+        };
+        if prior.is_some_and(|(s, q)| s == sid && q >= seq) {
+            return Err(err("replayed or regressing book delivery"));
+        }
+        self.kalshi_books.insert(stream, (sid, seq));
+        Ok(Delivery {
+            retire: prior.is_some_and(|(s, q)| s != sid || q.checked_add(1) != Some(seq)),
+            sequenced: book,
+            sending_wall_ns: sent_ms.and_then(|ms| ms.checked_mul(1_000_000)),
+        })
+    }
+}

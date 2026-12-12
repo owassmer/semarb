@@ -72,14 +72,21 @@ pub struct Valuation {
     /// open is not a known reward with merely an unknown delivery time.
     pub action_indices: Vec<usize>,
     pub open_executions: Vec<usize>,
+    open_programs: Vec<Program>,
     pub excluded_allocations: Vec<Value>,
-    programs: Vec<Program>,
-    hold: usize,
-    cut: u64,
-    source: [u8; 32],
+    pub(crate) programs: Vec<Program>,
+    pub(crate) hold: usize,
+    /// Grade and clock at compilation, independent of any subsequent signal.
+    pub(super) grades: Vec<Vec<usize>>,
+    pub(super) censored: Vec<Vec<bool>>,
+    pub(super) cut: u64,
+    pub(super) source: [u8; 32],
 }
 
 impl Valuation {
+    pub(crate) fn allocations(&self)->impl Iterator<Item=&Program>{self.programs.iter().chain(&self.open_programs)}
+    pub(crate) fn program(&self,index:usize)->Result<&Program,String>{self.allocations().nth(index).ok_or_else(||"foreign native allocation".into())}
+
     pub fn beats_hold(&self) -> bool {
         self.solution.lower.is_positive()
             && self
@@ -116,8 +123,6 @@ impl Valuation {
         prefix: &str,
         deadline: u64,
     ) -> Result<Vec<[u8; 32]>, String> {
-        use intake::order_wire::{OutboundOrderIntent, TimeInForce};
-        use view::OrderIntent;
         if self.cut != view.cut_u64() || prefix.is_empty() || deadline == 0 {
             return Err("stale or unbound policy".into());
         }
@@ -126,8 +131,14 @@ impl Valuation {
         if self.source != crate::persistence::input_identity_digest(&input.identity)? {
             return Err("foreign policy evidence".into());
         }
-        let program = self.choose(draw)?;
-        let mut digests = Vec::new();
+        let program=self.choose(draw)?;
+        Ok(Self::encode(&input,view,program,prefix,deadline)?.iter().map(|b|tape::blob::sha256_bytes(b)).collect())
+    }
+    pub(crate) fn encode(input:&EconomicInput,view:&View,program:&Program,prefix:&str,deadline:u64)->Result<Vec<Vec<u8>>,String>{
+        use intake::order_wire::{OutboundOrderIntent, TimeInForce};
+        use view::OrderIntent;
+        if input.cut!=view.cut_u64() || prefix.is_empty() || deadline==0 {return Err("stale native instruction".into());}
+        let mut wires = Vec::new();
         for (i, p) in program.instructions.iter().enumerate() {
             let native = input
                 .orders
@@ -177,9 +188,9 @@ impl Valuation {
                 deadline_monotonic_ns: deadline,
             };
             let bytes = super::reserve::checked_wire(view, &pool.asset, &order)?;
-            digests.push(tape::blob::sha256_bytes(&bytes));
+            wires.push(bytes);
         }
-        Ok(digests)
+        Ok(wires)
     }
     pub fn receipt(&self) -> Value {
         let s = &self.solution;
@@ -214,6 +225,49 @@ pub(super) fn sensitivity(
     actions: &[Basket],
     forecasts: &[Law],
 ) -> Result<Value, String> {
+    let flows_by_action = gross_paths(view, domain, actions)?;
+    let mut report = Vec::new();
+    for (i, (action, flows)) in actions.iter().zip(flows_by_action).enumerate() {
+        let mut censored = Vec::new();
+        let mut filled = Vec::new();
+        for path in &action.outcomes {
+            censored.push(if path.released { Q::zero() } else { Q::one() });
+            filled.push(if path.fills.iter().any(|x| !x.is_empty()) {
+                Q::one()
+            } else {
+                Q::zero()
+            });
+        }
+        let mut laws = Vec::new();
+        for law in forecasts {
+            let p = law.probabilities.get(i).ok_or("missing intervention law")?;
+            if !exact::growth_certificate::probability_law(p) {
+                return Err("invalid action mass".into());
+            }
+            let expected = |v: &[Q]| {
+                proposer::qmath::q_dot(p, v)
+                    .map(|q| qs(&q))
+                    .map_err(|e| e.to_string())
+            };
+            let mut amounts = Vec::new();
+            for (asset, flow) in &flows {
+                amounts.push(json!({"asset":asset,"gross":expected(flow)?}));
+            }
+            laws.push(json!({"id":law.id,"vertex":law.vertex,"fill_probability":expected(&filled)?,
+                "censored_probability":expected(&censored)?,"expected_terminal_pnl_before_charges":amounts}));
+        }
+        report.push(json!({"basket":action.tag,"paths":action.outcomes.len(),"laws":laws}));
+    }
+    Ok(Value::Array(report))
+}
+
+/// Gross terminal cash increments on precisely the issued paths. They do
+/// not include the unobserved tail of any open execution.
+pub(super) fn gross_paths(
+    view: &View,
+    domain: &NativeDomain,
+    actions: &[Basket],
+) -> Result<Vec<BTreeMap<view::Key, Vec<Q>>>, String> {
     let claims = domain
         .claims()
         .enumerate()
@@ -224,18 +278,10 @@ pub(super) fn sensitivity(
         })
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let outcomes = domain.payouts()?;
-    let mut report = Vec::new();
-    for (i, action) in actions.iter().enumerate() {
+    let mut result = Vec::new();
+    for action in actions {
         let mut flows = BTreeMap::<view::Key, Vec<Q>>::new();
-        let mut censored = Vec::new();
-        let mut filled = Vec::new();
         for (j, path) in action.outcomes.iter().enumerate() {
-            censored.push(if path.released { Q::zero() } else { Q::one() });
-            filled.push(if path.fills.iter().any(|x| !x.is_empty()) {
-                Q::one()
-            } else {
-                Q::zero()
-            });
             let row = outcomes
                 .get(path.settlement_row)
                 .ok_or("missing joint payout row")?;
@@ -260,27 +306,9 @@ pub(super) fn sensitivity(
                 }
             }
         }
-        let mut laws = Vec::new();
-        for law in forecasts {
-            let p = law.probabilities.get(i).ok_or("missing intervention law")?;
-            if !exact::growth_certificate::probability_law(p) {
-                return Err("invalid action mass".into());
-            }
-            let expected = |v: &[Q]| {
-                proposer::qmath::q_dot(p, v)
-                    .map(|q| qs(&q))
-                    .map_err(|e| e.to_string())
-            };
-            let mut amounts = Vec::new();
-            for (asset, flow) in &flows {
-                amounts.push(json!({"asset":asset,"gross":expected(flow)?}));
-            }
-            laws.push(json!({"id":law.id,"vertex":law.vertex,"fill_probability":expected(&filled)?,
-                "censored_probability":expected(&censored)?,"expected_terminal_pnl_before_charges":amounts}));
-        }
-        report.push(json!({"basket":action.tag,"paths":action.outcomes.len(),"laws":laws}));
+        result.push(flows);
     }
-    Ok(Value::Array(report))
+    Ok(result)
 }
 
 /// The actual decision carries the complete joint path distribution, including
@@ -306,6 +334,10 @@ pub(super) fn intervention(
     input: &EconomicInput,
     r: &Responses<'_>,
 ) -> Result<Intervention, String> {
+    intervention_at(r.assessment().view(),input,r)
+}
+
+pub(crate) fn intervention_at(view:&View,input:&EconomicInput,r:&Responses<'_>)->Result<Intervention,String>{
     let terminal = terminal_sensitivity(r)?;
     let paths = json!({
         "actions":r.actions().iter().map(|a|json!({"tag":a.tag,
@@ -322,7 +354,7 @@ pub(super) fn intervention(
             }).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "laws":r.laws().iter().map(|law|json!({"id":law.id,"vertex":law.vertex,"action_path_probabilities":super::identity::rows(&law.probabilities)})).collect::<Vec<_>>()});
     let gap = proposer::q_ratio_u64(1, 1_000_000_000).map_err(|e| e.to_string())?;
-    let release = at_input(r, input, 12, &gap);
+    let release = at_input(view,r, input, 12, &gap);
     Ok(Intervention {
         terminal,
         paths,
@@ -343,10 +375,11 @@ pub fn value(
     let blobs = assessment.desk().blob_store();
     let corpus = Corpus::from_view_with_loader(view, |id| blobs.get_verified(id))?;
     let input = compile_view(view, &corpus, &at);
-    at_input(response, &input, log_terms, gap_per_second)
+    at_input(view,response, &input, log_terms, gap_per_second)
 }
 
 fn at_input(
+    view:&View,
     response: &Responses<'_>,
     input: &EconomicInput,
     log_terms: u64,
@@ -354,8 +387,7 @@ fn at_input(
 ) -> Result<Valuation, String> {
     let assessment = response.assessment();
     let issue = assessment.issue();
-    let view = assessment.view();
-    if input.cut != issue.manifest.cut || view.cut_u64() != input.cut {
+    if input.cut < issue.manifest.cut || view.cut_u64() != input.cut {
         return Err("release cut differs from issue".into());
     }
     if input.pools.is_empty()
@@ -429,7 +461,12 @@ fn fees(
 
 /// The evaluator verifies the signed application and path, including the
 /// rounding expression. All occurrences here are hypothetical, locally interned.
-fn posting(id: u64, inputs: Vec<Q>, expression: ScalarExpr<usize>, amount: Q) -> PolicyPosting {
+pub(super) fn posting(
+    id: u64,
+    inputs: Vec<Q>,
+    expression: ScalarExpr<usize>,
+    amount: Q,
+) -> PolicyPosting {
     PolicyPosting {
         term_input_scaling: vec![InputScaling::Fixed; inputs.len()],
         term: PostingTerm {
@@ -594,6 +631,9 @@ impl Binding<'_> {
     }
 }
 
+#[path="economic_horizon.rs"]
+pub(crate) mod horizon;
+
 struct CashBook {
     next: u64,
     flows: Vec<Vec<(u64, bool, PolicyPosting)>>,
@@ -754,7 +794,7 @@ fn bind<'a>(
 /// A missing terminal count is *not* a zero-fill outcome. Only a complete
 /// path (or an affirmative closure of the order after its last execution)
 /// allows the payment to be held fixed while varying the recovery clock.
-fn final_executions(action: &Basket, path: &crate::settlement::response::Path) -> bool {
+pub(crate) fn final_executions(action: &Basket, path: &crate::settlement::response::Path) -> bool {
     use crate::settlement::response::Transition;
     if action.legs.len() != path.fills.len() {
         return false;
@@ -874,6 +914,7 @@ pub(super) fn compile(
     let mut mask = Vec::new();
     let mut action_indices = Vec::new();
     let mut open_executions = Vec::new();
+    let mut open_programs=Vec::new();
     let mut excluded_allocations = Vec::new();
     let mut programs = Vec::new();
     let mut hold = None;
@@ -1016,19 +1057,7 @@ pub(super) fn compile(
                     pool_paths,
                 });
             }
-            // All observed cash prefixes, including zero-law-mass ones, passed
-            // funding above. An open order's future executions have no fixed gain.
-            if unresolved {
-                states.truncate(from);
-                if open_executions.last() != Some(&i) {
-                    open_executions.push(i);
-                }
-                continue;
-            }
-            if bindings.is_empty() && hold.replace(rows.len()).is_some() {
-                return Err("multiple hold baselines".into());
-            }
-            programs.push(Program {
+            let program=Program {
                 action: i,
                 resources,
                 strategy,
@@ -1049,7 +1078,21 @@ pub(super) fn compile(
                         maximum_debit: b.cap.clone(),
                     })
                     .collect(),
-            });
+            };
+            // All observed cash prefixes, including zero-law-mass ones, passed
+            // funding above. An open order's future executions have no fixed gain.
+            if unresolved {
+                states.truncate(from);
+                open_programs.push(program);
+                if open_executions.last() != Some(&i) {
+                    open_executions.push(i);
+                }
+                continue;
+            }
+            if bindings.is_empty() && hold.replace(rows.len()).is_some() {
+                return Err("multiple hold baselines".into());
+            }
+            programs.push(program);
             action_indices.push(i);
             mask.push(
                 action
@@ -1103,11 +1146,24 @@ pub(super) fn compile(
             .collect(),
         initial_state: 0,
     };
+    let grades = programs
+        .iter()
+        .map(|program| {
+            actions[program.action]
+                .outcomes
+                .iter()
+                .map(|o| o.settlement_row)
+                .collect()
+        })
+        .collect();
     Ok(Valuation {
+        grades,
+        censored: mask,
         policy,
         solution,
         action_indices,
         open_executions,
+        open_programs,
         excluded_allocations,
         programs,
         hold: hold.ok_or("missing portfolio hold comparator")?,

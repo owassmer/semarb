@@ -7,6 +7,7 @@
 
 pub mod event;
 pub mod liquidity;
+pub mod release;
 pub mod source;
 pub mod state;
 pub mod terms;

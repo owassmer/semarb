@@ -41,7 +41,11 @@ fn main() -> Result<(), String> {
                     Ok(valuation)=>valuation.receipt(),
                     Err(e)=>json!({"refused":e}),
                 };
-                json!({"pre_fee_execution_hypothesis":terminal,"one_release":forecast})
+                let premium=match desk::economic::information::public_premium(&r){
+                    Ok(value)=>value,
+                    Err(reason)=>json!({"refused":reason}),
+                };
+                json!({"pre_fee_execution_hypothesis":terminal,"one_release":forecast,"gross_perfect_information":premium})
             },
             Err(e)=>json!({"refused":e}),
         };

@@ -319,6 +319,147 @@ fn restrict(rows: &[Vec<PolicyActionMoments>], ids: &[usize]) -> Vec<Vec<PolicyA
         .collect()
 }
 
+fn pure_bounds(
+    rows: &[Vec<PolicyActionMoments>],
+    bounded_actions: &[usize],
+) -> Result<Vec<(Q, Q)>, ProposerError> {
+    let mut pure = Vec::new();
+    for a in 0..rows.first().ok_or(ProposerError::EmptyWorldSet)?.len() {
+        let cap = |v: Q| {
+            if bounded_actions.binary_search(&a).is_ok() {
+                v
+            } else {
+                v.min(&Q::zero())
+            }
+        };
+        pure.push((
+            cap(minimum(
+                rows.iter().map(|r| q_div(&r[a].gain_lower, &r[a].duration)),
+            )?),
+            cap(minimum(
+                rows.iter().map(|r| q_div(&r[a].gain_upper, &r[a].duration)),
+            )?),
+        ));
+    }
+    Ok(pure)
+}
+
+/// A deterministic alternative to a randomized optimum. Each index describes
+/// a complete executable policy, never a trade selected from a mixture.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PureComparison {
+    /// Largest positive certified lower rate strictly above the upper bound
+    /// on the *worst* hold rate. None if no such certificate was established.
+    pub best: Option<usize>,
+    /// Stronger: positive and better than hold under every common mixture
+    /// of the supplied laws, for every compatible clock completion.
+    pub dominant: Option<usize>,
+    pub hold_upper: Q,
+    pub hold_uniform_upper: Q,
+    /// Worst-completion intervals in native policy order. None for an open
+    /// execution even if an optimistic law gives that branch zero probability.
+    pub rates: Vec<Option<(Q, Q)>>,
+}
+
+// With a positive lower rate the action uses only bounded clocks. Hold
+// with negative gain can never beat it, and with positive gain is best at
+// the shortest clock. Vertex-wise ratio comparisons alone are insufficient:
+// each action changes the relative *time* weights. If dominance fails at
+// some mixture with hold rate r, minimize g_a - r t_a on the simplex cut
+// by g_hold - r t_hold = 0. An extreme minimizer uses at most two vertices.
+// On each edge the cross-product has form ax²+bxy+cy²; it is positive on
+// the nonnegative quadrant off zero iff a,c>0 and b>=0 or b²<4ac.
+fn dominates(rows: &[Vec<PolicyActionMoments>], a: usize, hold: usize) -> bool {
+    let cross = |i: usize, j: usize| {
+        rows[i][a]
+            .gain_lower
+            .mul(&rows[j][hold].duration)
+            .sub(&rows[i][hold].gain_upper.mul(&rows[j][a].duration))
+    };
+    let d: Vec<_> = (0..rows.len()).map(|i| cross(i, i)).collect();
+    if d.iter().any(|v| !v.is_positive()) {
+        return false;
+    }
+    for i in 0..rows.len() {
+        for j in 0..i {
+            let b = cross(i, j).add(&cross(j, i));
+            if b.is_negative() && !q_lt(&b.mul(&b), &Q::from_u64(4).mul(&d[i]).mul(&d[j])) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Checks the full native posting and solvency model before any projection.
+/// A marked clock has fixed gain and arbitrary finite delay at constant costs.
+/// A missing execution is *not* a mere delay. Holds must have known cash flows.
+/// An issuer must independently establish coverage of these law vertices.
+pub fn compare_pure(
+    model: &PolicyModel,
+    right_censored: &[Vec<bool>],
+    open_execution: &[Vec<bool>],
+    hold: usize,
+    log_terms: u64,
+) -> Result<PureComparison, ProposerError> {
+    if model.coordinates != PolicyCoordinates::NativeBalances
+        || model.actions.iter().any(|a| a.from_state != 0)
+        || hold >= model.actions.len()
+        || open_execution.len() != model.actions.len()
+        || open_execution
+            .iter()
+            .zip(&model.actions)
+            .any(|(m, a)| m.len() != a.outcomes.len())
+        || open_execution[hold].iter().any(|v| *v)
+    {
+        return Err(ProposerError::InvalidInput(
+            "invalid pure release scope or open hold".into(),
+        ));
+    }
+    let rows = verdict_to_result(derive_policy_moments(model, log_terms))?;
+    let bounded = bounded_actions(model, right_censored)?;
+    let bounds = pure_bounds(&rows, &bounded)?;
+    let hold_upper = bounds[hold].1.clone();
+    let mut hold_uniform_upper = maximum(
+        rows.iter()
+            .map(|row| q_div(&row[hold].gain_upper, &row[hold].duration)),
+    )?;
+    if bounded.binary_search(&hold).is_err() {
+        hold_uniform_upper = hold_uniform_upper.max(&Q::zero());
+    }
+    let mut candidates: Vec<_> = (0..bounds.len())
+        .filter(|&i| {
+            i != hold
+                && !open_execution[i].iter().any(|v| *v)
+                && bounds[i].0.is_positive()
+                && q_gt(&bounds[i].0, &hold_upper)
+        })
+        .collect();
+    candidates.sort_by(|&a, &b| {
+        q_cmp(&bounds[b].0, &bounds[a].0).then_with(|| {
+            model.actions[a]
+                .decision_id
+                .cmp(&model.actions[b].decision_id)
+        })
+    });
+    let best = candidates.first().copied();
+    let dominant = candidates
+        .into_iter()
+        .find(|&i| q_gt(&bounds[i].0, &hold_uniform_upper) || dominates(&rows, i, hold));
+    let rates = bounds
+        .into_iter()
+        .zip(open_execution)
+        .map(|(r, m)| (!m.iter().any(|v| *v)).then_some(r))
+        .collect();
+    Ok(PureComparison {
+        best,
+        dominant,
+        hold_upper,
+        hold_uniform_upper,
+        rates,
+    })
+}
+
 fn combine(
     rows: &[Vec<PolicyActionMoments>],
     right_censored: Vec<Vec<bool>>,
@@ -342,24 +483,7 @@ fn combine(
             lower = b.lower.clone();
         }
     }
-    let mut pure = Vec::new();
-    for a in 0..x.len() {
-        let cap = |v: Q| {
-            if bounded_actions.binary_search(&a).is_ok() {
-                v
-            } else {
-                v.min(&Q::zero())
-            }
-        };
-        pure.push((
-            cap(minimum(
-                rows.iter().map(|r| q_div(&r[a].gain_lower, &r[a].duration)),
-            )?),
-            cap(minimum(
-                rows.iter().map(|r| q_div(&r[a].gain_upper, &r[a].duration)),
-            )?),
-        ));
-    }
+    let pure = pure_bounds(rows, &bounded_actions)?;
     Ok(RecoverySolution {
         action_probability: x,
         lower,

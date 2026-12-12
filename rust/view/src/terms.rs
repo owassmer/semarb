@@ -434,6 +434,18 @@ pub struct BrokerageSessionSpec {
 /// Declarative protocol kind for an external public governing-document archive root (`B1` / `D1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoverningRootKind {
+    /// Publisher report keyed by a calendar label. The range names labels
+    /// to request, not the publication instant, timezone or settlement date.
+    DailyDocuments { url_template: String, first_unix_day: u64 },
+    /// Public HTTPS collection with publisher-provided JSON pointers (RFC 6901).
+    /// Absence of a continuation field in the declaration means a single document index.
+    JsonIndex {
+        index_url: String,
+        entries: String,
+        link: String,
+        continuation: Option<String>,
+        document_prefix: String,
+    },
     /// AWS S3 public `ListObjectsV2` XML bucket root (`https://<bucket_host>/?list-type=2...`),
     /// paginating `IsTruncated`/`NextContinuationToken` to EOF and enqueueing matching objects
     /// with RFC 3986 path encoding.

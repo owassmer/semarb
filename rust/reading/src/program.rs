@@ -1527,9 +1527,7 @@ impl Builder<'_> {
                     } else {
                         (x.clone(), b)
                     };
-                    let tied_or_outside =
-                        Order::AtMost.select(a.clone(), b.clone(), included, bit(false));
-                    Order::Less.select(a, b, bit(true), tied_or_outside)
+                    crate::clause::boundary(a, b, included)
                 };
                 Value::Truth(Expr::Least {
                     a: Box::new(edge(lo, true)),

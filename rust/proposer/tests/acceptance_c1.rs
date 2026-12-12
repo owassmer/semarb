@@ -830,6 +830,13 @@ fn array(x: &JsonVal) -> &[JsonVal] {
     v
 }
 
+#[path = "outer/sensitivity.rs"]
+mod sensitivity;
+#[path = "outer/identification.rs"]
+mod identification;
+#[path="outer/recorded.rs"]
+mod recorded;
+
 fn kalshi_book() -> InstrumentBook {
     let raw = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

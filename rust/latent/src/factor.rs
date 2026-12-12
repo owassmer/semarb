@@ -6,6 +6,7 @@ mod copula;
 mod driver;
 mod fixing;
 mod learn;
+pub mod scenarios;
 pub mod surface;
 mod underlying;
 pub use driver::{Binding, Source};

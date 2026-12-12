@@ -157,6 +157,11 @@ impl PublicArm {
             instructions,
         })
     }
+    /// Only after independent reconstruction and comparison of the exact decision bytes.
+    pub(crate) fn recorded(&self,key:&intake::execution::DecisionKey)->Result<Self,String>{
+        if !self.at(key.tape,key.cut) || key.seq<key.cut{return Err("foreign arm receipt".into());}
+        let mut arm=self.clone();arm.decision_seq=key.seq;Ok(arm)
+    }
     pub fn at(&self, tape: Digest, decision_seq: u64) -> bool {
         self.tape == tape && self.decision_seq == decision_seq
     }

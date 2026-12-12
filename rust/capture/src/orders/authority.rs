@@ -30,6 +30,7 @@ pub(super) struct Config {
     path: PathBuf,
     sha256: [u8; 32],
     replay_timeout_ns: std::num::NonZeroU64,
+    execution_plans: Option<Vec<[u8; 32]>>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +253,7 @@ impl Pinned {
             identity: Verifier {
                 protocol: hello.ready,
                 binary_sha256: hello.binary_sha256,
+                execution_plans: cfg.execution_plans.clone(),
                 run_id,
             },
         })
@@ -264,15 +266,21 @@ impl Pinned {
             identity: Verifier {
                 protocol: admission::PROTOCOL.into(),
                 binary_sha256: [7; 32],
+                execution_plans: None,
                 run_id,
             },
         }
     }
 }
 
+enum Work {
+    Advance(u64),
+    Verify(Box<Request>),
+}
 struct Worker {
+    advancing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     process: Option<Process>,
-    send: Option<SyncSender<Request>>,
+    send: Option<SyncSender<Work>>,
     results: Receiver<(DecisionKey, Option<Capability>)>,
     thread: Option<JoinHandle<()>>,
     busy: Option<Instant>,
@@ -289,7 +297,10 @@ impl Worker {
         wake: WakeHandle,
     ) -> Result<Self, String> {
         let interrupt = io.get_ref().try_clone().map_err(|e| e.to_string())?;
-        let (send, rx) = mpsc::sync_channel::<Request>(1);
+        // At most one progress watermark and one authorization request.
+        let (send, rx) = mpsc::sync_channel::<Work>(2);
+        let advancing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = advancing.clone();
         let (tx, results) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("decision-verification".into())
@@ -302,7 +313,22 @@ impl Worker {
                     io.get_mut().write_all(&key).map_err(|e| e.to_string())?;
                     req.check(read_line(io, timeout)?, &store)
                 };
-                for req in rx {
+                for work in rx {
+                    let req = match work {
+                        Work::Verify(req) => *req,
+                        Work::Advance(cut) => {
+                            if writeln!(io.get_mut(), "{cut}").is_err()
+                                || !matches!(read_line::<u64>(&mut io,timeout),Ok(ack) if ack==cut)
+                            {
+                                break;
+                            }
+                            progress.store(false, std::sync::atomic::Ordering::Release);
+                            if wake.wake().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     let key = req.key.clone();
                     match exchange(&mut io, req) {
                         Ok(c) => {
@@ -323,6 +349,7 @@ impl Worker {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            advancing,
             process: Some(child),
             send: Some(send),
             results,
@@ -365,6 +392,7 @@ pub(super) struct Authority {
     current: Option<DecisionKey>,
     next: usize,
     issued: Option<Request>,
+    advance_to: Option<u64>,
     authorized: Option<Capability>,
     checking: Option<DecisionKey>,
     sessions: std::collections::BTreeMap<(String, String), String>,
@@ -391,6 +419,7 @@ impl Authority {
         self.current = None;
         self.next = 0;
         self.issued = None;
+        self.advance_to = None;
         self.authorized = None;
     }
     pub fn observe(&mut self, env: &Envelope) -> Result<(), String> {
@@ -453,6 +482,7 @@ impl Authority {
                     return Err("misplaced verifier metadata".into());
                 }
                 self.verifier = Some(identity);
+                self.advance_to = env.seq.0.checked_add(1);
             }
             Record::EconomicDecision {
                 cut,
@@ -528,10 +558,8 @@ impl Authority {
                     self.next = self.next.checked_add(1).ok_or("leg overflow")?;
                 }
             }
-            Record::OrderIntent { .. }
-            | Record::OrderOutcome { .. }
-            | Record::Frame { .. }
-            | Record::Forecast { .. } => {}
+            Record::Forecast { .. } => self.advance_to = env.seq.0.checked_add(1),
+            Record::OrderIntent { .. } | Record::OrderOutcome { .. } | Record::Frame { .. } => {}
         }
         Ok(())
     }
@@ -558,8 +586,24 @@ impl Authority {
                 if let Some(req) = self.issued.take() {
                     self.checking = Some(req.key.clone());
                     w.busy = Some(Instant::now());
-                    if w.send.as_ref().is_none_or(|tx| tx.try_send(req).is_err()) {
+                    if w.send
+                        .as_ref()
+                        .is_none_or(|tx| tx.try_send(Work::Verify(Box::new(req))).is_err())
+                    {
                         return false;
+                    }
+                } else if self.verifier == self.expected
+                    && !w.advancing.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    if let Some(cut) = self.advance_to.take() {
+                        w.advancing
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        if w.send
+                            .as_ref()
+                            .is_none_or(|tx| tx.try_send(Work::Advance(cut)).is_err())
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -890,6 +934,7 @@ mod tests {
                 protocol: admission::PROTOCOL.into(),
                 run_id: 8,
                 binary_sha256: [1; 32],
+                execution_plans: None,
             };
             let mut owner = Authority::new(
                 Some(Pinned {

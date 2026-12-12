@@ -434,6 +434,50 @@ impl Mag {
         Mag::from_limbs(out)
     }
 
+    /// Estimate a single quotient digit using the highest aligned words.
+    /// No accuracy premise: the caller verifies the Euclidean identity and
+    /// the strict remainder bound on the original arbitrary-size operands.
+    fn trial_digit(&self, divisor: &Mag) -> u64 {
+        let n = divisor.limb_len();
+        if n < 2 {
+            return 0;
+        }
+        let high = n - 1;
+        let low = n - 2;
+        let (a, d) = if self.limb_len() > n {
+            (
+                join_u128(self.limb_at(high), self.limb_at(n)),
+                u128::from(divisor.limb_at(high)),
+            )
+        } else {
+            (
+                join_u128(self.limb_at(low), self.limb_at(high)),
+                join_u128(divisor.limb_at(low), divisor.limb_at(high)),
+            )
+        };
+        // The top word is nonzero for a canonical wide divisor. A zero
+        // estimate is also safe: it passes only for a smaller dividend.
+        match d {
+            0 => 0,
+            positive => split_u128(a / positive).lo,
+        }
+    }
+
+    /// Euclidean reduction commonly divides wide, similarly sized numbers.
+    /// If q*d <= a < (q+1)*d this one word is the *entire* quotient. A
+    /// larger quotient or a poor estimate takes the full digit recurrence.
+    fn short_quotient(&self, divisor: &Mag) -> Option<DivRem> {
+        let quot = Mag::from_u64(self.trial_digit(divisor));
+        let product = quot.mul(divisor);
+        match self.minus(&product) {
+            Some(rem) => match rem.compare(divisor) {
+                Cmp::Less => Some(DivRem { quot, rem }),
+                Cmp::Equal | Cmp::Greater => None,
+            },
+            None => None,
+        }
+    }
+
     /// The quotient and the remainder of this by a number that is not zero.
     pub fn div_rem(&self, divisor: &PosMag) -> DivRem {
         match (self, divisor.as_mag()) {
@@ -468,6 +512,9 @@ impl Mag {
             // next bit; where the divisor can be taken from it, it is, and that bit of the
             // quotient is one.
             (Mag::Wide { limbs }, Mag::Wide { limbs: _ }) => {
+                if let Some(result) = self.short_quotient(divisor.as_mag()) {
+                    return result;
+                }
                 let len = limbs.words.len();
                 let mut quot = zeros(len);
                 let mut rem = Mag::zero();

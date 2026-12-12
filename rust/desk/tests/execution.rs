@@ -159,6 +159,334 @@ fn native_execution_occurrences_precede_order_states_and_are_not_decisions() {
     assert!(cursor.reservations(0, "not-a-decision", 1).is_err());
 }
 
+/// Preexisting positions do not vanish when a new authorization starts.
+/// All original fills and paired disposals use the same posting identities.
+#[test]
+fn equal_opposite_preexisting_claims_are_not_a_free_position() {
+    use exact::num::Q;
+    use serde_json::json;
+    let original: Value = serde_json::from_slice(&raw("portfolio_settlements_p1")).unwrap();
+    let settlements = original["settlements"].as_array().unwrap();
+    let same = settlements
+        .iter()
+        .filter(|s| {
+            s["yes_count_fp"] == s["no_count_fp"]
+                && intake::forecast::number(s["yes_count_fp"].as_str().unwrap())
+                    .unwrap()
+                    .is_positive()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(same.len(), 26);
+    let tickers = same
+        .iter()
+        .map(|s| s["ticker"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    let mut trades = Vec::new();
+    for key in ["portfolio_fills_p1", "portfolio_fills_p2"] {
+        let page: Value = serde_json::from_slice(&raw(key)).unwrap();
+        trades.extend(
+            page["fills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| tickers.contains(t["ticker"].as_str().unwrap()))
+                .cloned(),
+        );
+    }
+    let (t, w) = tape();
+    w.append_durable(frame(
+        "rest/fills",
+        "keeper",
+        serde_json::to_vec(&json!({"fills":trades})).unwrap(),
+    ))
+    .unwrap();
+    let mut desk = desk::Desk::open_view_only(&t.0).unwrap();
+    desk.catch_up().unwrap();
+    let check = |v: &view::View| {
+        let mut v = v.clone();
+        let unit = v.accounts().values().next().unwrap().asset.clone();
+        let cut = v.cut_u64();
+        v.apply(
+            cut,
+            view::Stamp {
+                wall_ns: cut + 1,
+                monotonic_ns: cut + 1,
+            },
+            &view::Event::WordStated {
+                bound_asset: unit.clone(),
+                bound_loss: Q::one(),
+                acting: vec!["kalshi".into()],
+            },
+        );
+        v.check_shared_allocation("kalshi", &unit, &Q::one(), &Q::one())
+    };
+    let positions = desk.view().account_positions("kalshi", "keeper").unwrap();
+    assert_eq!(positions.positions.len(), 26);
+    assert!(positions
+        .positions
+        .values()
+        .all(|p| exact::conservation::sum_postings(
+            &p.postings.values().cloned().collect::<Vec<_>>()
+        )
+        .is_zero()));
+    assert!(matches!(check(desk.view()),Err(e) if e=="prior execution lacks complete disposition"));
+    let post = |rows: Value| {
+        w.append_durable(frame(
+            "rest/settlements",
+            "keeper",
+            serde_json::to_vec(&json!({"settlements":rows})).unwrap(),
+        ))
+        .unwrap()
+    };
+    post(json!(&same[1..]));
+    desk.catch_up().unwrap();
+    assert!(check(desk.view()).is_err());
+    post(json!([same[0]]));
+    desk.catch_up().unwrap();
+    assert!(check(desk.view()).unwrap().is_zero());
+    let mut cold = desk::Desk::open_view_only(&t.0).unwrap();
+    cold.catch_up().unwrap();
+    assert!(check(cold.view()).unwrap().is_zero());
+    // No trial or budget on the tape: proving the absence of old units is
+    // not certification of available cash or of an actual capital release.
+    assert!(cold.view().capital_releases().is_empty());
+}
+
+/// Replay the original 10.37 of 11 terminal and fills. The cancellation
+/// acknowledgment and stale poll are constructed interleavings, not claims
+/// that these messages arrived in the historical account.
+#[test]
+fn independent_terminal_count_survives_cancel_in_either_order() {
+    use exact::cumulative::Cumulative;
+    use serde_json::json;
+    use view::state::OrderCancellationObligation as Need;
+    let id = "01a23d7e-e0d8-7025-a35a-7ed277960096";
+    let terminal = raw(&format!("order_{id}"));
+    let original: Value = serde_json::from_slice(&terminal).unwrap();
+    let mut stale = original.clone();
+    stale["order"]["status"] = json!("resting");
+    stale["order"]["fill_count_fp"] = json!("10.00");
+    let mut omitted = original.clone();
+    omitted["order"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fill_count_fp");
+    let cancel = |qty: &str| {
+        serde_json::to_vec(&json!({"order_id":id,"reduced_by":qty,"ts_ms":1796328067675_i64}))
+            .unwrap()
+    };
+    let q = |s| intake::forecast::number(s).unwrap();
+    for cancel_first in [true, false] {
+        for reduction in ["0.63", "0.62"] {
+            let (t, w) = tape();
+            let put = |v| w.append_durable(frame("rest/order", "keeper", v)).unwrap();
+            let mut d = desk::Desk::open_view_only(&t.0).unwrap();
+            if cancel_first {
+                put(cancel(reduction));
+                put(serde_json::to_vec(&stale).unwrap());
+                d.catch_up().unwrap();
+                let l = d.view().accounts().values().next().unwrap();
+                assert!(l.orders[id].filled.is_none());
+            }
+            put(terminal.clone());
+            d.catch_up().unwrap();
+            let l = d.view().accounts().values().next().unwrap();
+            let at = l.orders[id].cut;
+            assert!(matches!(
+                l.check_order_cumulative(id),
+                Some(Cumulative::Differs { .. })
+            ));
+            put(cancel(reduction));
+            put(serde_json::to_vec(&omitted).unwrap());
+            put(serde_json::to_vec(&stale).unwrap());
+            put(terminal.clone());
+            for key in ["portfolio_fills_p1", "portfolio_fills_p2"] {
+                w.append_durable(frame("rest/fills", "keeper", raw(key)))
+                    .unwrap();
+            }
+            d.catch_up().unwrap();
+            let mut cold = desk::Desk::open_view_only(&t.0).unwrap();
+            cold.catch_up().unwrap();
+            for v in [cold.view(), d.view()] {
+                let l = v.accounts().values().next().unwrap();
+                assert_eq!(l.orders[id].cut, at);
+                assert!(
+                    matches!(l.check_order_cumulative(id),Some(Cumulative::Agrees{filled,fills:2}) if filled==q("10.37"))
+                );
+                let needs = v.order_cancellation_obligations("kalshi", "keeper", &l.asset, id);
+                assert_eq!(
+                    needs.contains(&Need::FinalExecutionCountAndQuantityLineage),
+                    reduction != "0.63"
+                );
+                assert!(needs.contains(&Need::CompletePostingClosure));
+                assert!(!needs.contains(&Need::RetainedCancellationSourceMissing));
+            }
+            let mut incompatible = original.clone();
+            incompatible["order"]["fill_count_fp"] = json!("10.36");
+            put(serde_json::to_vec(&incompatible).unwrap());
+            d.catch_up().unwrap();
+            let l = d.view().accounts().values().next().unwrap();
+            assert!(!l.conflicts.is_empty());
+            assert!(d
+                .view()
+                .order_cancellation_obligations("kalshi", "keeper", &l.asset, id)
+                .contains(&Need::FinalExecutionCountAndQuantityLineage));
+        }
+    }
+}
+
+/// Real quantity, executions and native limit; a constructed authority,
+/// submission and position marks let us vary inventory independently.
+#[test]
+fn one_reserved_order_does_not_own_the_rest_of_its_listing() {
+    use exact::{
+        name::{Agreement, Asset, Scoped},
+        num::Q,
+        schema::Digest,
+    };
+    use serde_json::json;
+    use view::{Event, OrderIntent, PositionFact, View};
+    let q = |s| intake::forecast::number(s).unwrap();
+    let id = "01a23d7e-e0d8-7025-a35a-7ed277960096";
+    let bytes = raw(&format!("order_{id}"));
+    let o: Value = serde_json::from_slice(&bytes).unwrap();
+    let order = &o["order"];
+    let ticker = order["ticker"].as_str().unwrap();
+    let client = order["client_order_id"].as_str().unwrap();
+    let listing = Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()));
+    let usd = Asset::of(Scoped::of(b"asset", b"USD"));
+    let account = "keeper";
+    let mut fold = intake::Fold::new();
+    let apply = |v: &mut View, e| {
+        let cut = v.cut_u64();
+        v.apply(
+            cut,
+            view::Stamp {
+                wall_ns: cut + 1,
+                monotonic_ns: cut + 1,
+            },
+            &e,
+        )
+    };
+    apply(
+        fold.view_mut(),
+        Event::WordStated {
+            bound_asset: usd.clone(),
+            bound_loss: q("30"),
+            acting: vec!["kalshi".into()],
+        },
+    );
+    let sent = fold.view().cut_u64();
+    apply(
+        fold.view_mut(),
+        Event::OrderSubmitted {
+            client_order_id: client.into(),
+            origin: "kalshi".into(),
+            account: account.into(),
+            asset: usd.clone(),
+            worst_debit: q("6"),
+            worst_loss: q("6"),
+            order_intent: Some(OrderIntent::BuyLong),
+            listing: Some(listing.clone()),
+            body_sha256: Digest::from_bytes(&tape::blob::sha256_bytes(&bytes)),
+            body_bytes: u64::try_from(bytes.len()).unwrap(),
+            governing_term_sources: vec![],
+        },
+    );
+    fold.view_mut()
+        .record_order_limit(
+            ("kalshi".into(), account.into(), client.into()),
+            sent,
+            q("11"),
+            q("0.52"),
+        )
+        .unwrap();
+    let mut push = |channel, bytes| {
+        let seq = fold.view().cut_u64();
+        let outcome = fold.take(&tape::record::Envelope {
+            seq: tape::record::Seq(seq),
+            stamp: tape::clock::Stamp {
+                wall_ns: seq + 1,
+                monotonic_ns: seq + 1,
+            },
+            record: frame(channel, account, bytes),
+        });
+        assert!(outcome.decode_error.is_none());
+    };
+    push("rest/order", bytes);
+    let mut trades = Vec::new();
+    for key in ["portfolio_fills_p1", "portfolio_fills_p2"] {
+        let page: Value = serde_json::from_slice(&raw(key)).unwrap();
+        trades.extend(
+            page["fills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["order_id"] == id)
+                .cloned(),
+        );
+    }
+    assert_eq!(trades.len(), 2);
+    push(
+        "rest/fills",
+        serde_json::to_vec(&json!({"fills":trades})).unwrap(),
+    );
+    let mark = |v: &mut View, quantity| {
+        apply(
+            v,
+            Event::PositionEvidence {
+                origin: "kalshi".into(),
+                account: account.into(),
+                fact: PositionFact::Attestation {
+                    listing: listing.clone(),
+                    quantity,
+                },
+            },
+        )
+    };
+    let check = |v: &View| v.check_shared_allocation("kalshi", &usd, &Q::zero(), &Q::zero());
+    let mut v = fold.view().clone();
+    mark(&mut v, q("10.37"));
+    assert!(check(&v).unwrap() == q("24"));
+    for wrong in ["100", "10", "0", "-10.37"] {
+        let mut changed = v.clone();
+        mark(&mut changed, q(wrong));
+        assert!(check(&changed).is_err());
+    }
+    // An additional trade under the original client exceeds the WAL cap
+    // even if the signed inventory and every position application agree.
+    let mut excess = trades
+        .iter()
+        .find(|f| f["count_fp"] == "10.00")
+        .unwrap()
+        .clone();
+    excess["fill_id"] = json!("overfill");
+    let seq = fold.view().cut_u64();
+    assert!(fold
+        .take(&tape::record::Envelope {
+            seq: tape::record::Seq(seq),
+            stamp: tape::clock::Stamp {
+                wall_ns: seq + 1,
+                monotonic_ns: seq + 1
+            },
+            record: frame(
+                "rest/fills",
+                account,
+                serde_json::to_vec(&json!({"fills":[excess]})).unwrap()
+            )
+        })
+        .decode_error
+        .is_none());
+    mark(fold.view_mut(), q("20.37"));
+    assert_eq!(
+        match check(fold.view()) {
+            Err(e) => e,
+            Ok(_) => panic!("admitted overfill"),
+        },
+        "fills exceed submitted quantity"
+    );
+}
+
 /// Counterfactual tape: actual recorded maker executions and discharges in an
 /// isolated account, with a constructed pre-send prefix, client correlation,
 /// deposit/balance, inventory and pagination. These are NOT live capital.
@@ -192,25 +520,47 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         })
         .unwrap();
     let q = |s: &str| intake::forecast::number(s).unwrap();
-    for (slug, net, total, remaining) in [
-        ("cpc-btc-updown-1h-2026-12-03-1400z", "41/5", "73.2", "30"),
+    for (slug, net, total, remaining, settled) in [
+        // Two independent terminal orders, 20 bought at .47 then sold
+        // at .50, with NO resolution record. Both clients share one return.
+        (
+            "cpceth-eth-updown-15m-2026-12-03-1415z",
+            "3/5",
+            "65.60",
+            "30",
+            false,
+        ),
+        (
+            "cpc-btc-updown-1h-2026-12-03-1400z",
+            "41/5",
+            "73.2",
+            "30",
+            true,
+        ),
         (
             "cpceth-eth-above-hr-2026-12-03-2000z-1575",
             "-126/25",
             "59.96",
             "24.96",
+            true,
         ),
     ] {
-        let trade = activities
+        let trades = activities
             .iter()
-            .find(|a| a["trade"]["marketSlug"] == slug)
-            .unwrap();
-        let payment = activities
+            .filter(|a| a["trade"]["marketSlug"] == slug)
+            .collect::<Vec<_>>();
+        let payments = activities
             .iter()
-            .find(|a| a["positionResolution"]["marketSlug"] == slug)
-            .unwrap();
-        let mut order = trade["trade"]["passiveExecution"]["order"].clone();
-        order["clientOrderId"] = json!("control-client");
+            .filter(|a| a["positionResolution"]["marketSlug"] == slug)
+            .collect::<Vec<_>>();
+        assert_eq!(payments.len(), usize::from(settled));
+        assert_eq!(trades.len() + payments.len(), 2);
+        let rows = payments
+            .iter()
+            .chain(&trades)
+            .copied()
+            .chain(std::iter::once(deposit))
+            .collect::<Vec<_>>();
         let (t, w) = tape();
         let append = |r| w.append_durable(r).unwrap();
         let push = |origin: &str, channel: &str, direction: Direction, v: Value| {
@@ -249,7 +599,10 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
                 payload: f.payload,
             });
         }
-        inbound("rest/markets", json!({"market":trade["trade"]["market"]}));
+        inbound(
+            "rest/markets",
+            json!({"market":trades[0]["trade"]["market"]}),
+        );
         append(Record::Word {
             said: "isolated-test".into(),
             at: "test".into(),
@@ -258,28 +611,36 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
             bound_loss: "30".into(),
             acting: vec![ORIGIN.into()],
         });
-        append(Record::OrderIntent {
-            client_order_id: "control-client".into(),
-            origin: ORIGIN.into(),
-            account: "cycle".into(),
-            asset: "USD".into(),
-            worst_loss: "20".into(),
-            worst_debit: "20".into(),
-            deadline_monotonic_ns: 1,
-            payload: serde_json::to_vec(&json!({"body":order})).unwrap(),
-        });
-        append(Record::OrderOutcome {
-            client_order_id: "control-client".into(),
-            origin: ORIGIN.into(),
-            account: "cycle".into(),
-            status: tape::record::DispatchStatus::WireUncertain,
-            detail: "loopback:lost acknowledgement".into(),
-        });
-        inbound("rest/orders", json!({"orders":[order]}));
-        inbound(
-            "rest/activities",
-            json!({"activities":[payment,trade,deposit]}),
-        );
+        let mut orders = Vec::new();
+        for (i, trade) in trades.iter().enumerate() {
+            let (client, cap) = if i == 0 {
+                ("control-client", "20")
+            } else {
+                ("second-client", "10")
+            };
+            let mut order = trade["trade"]["passiveExecution"]["order"].clone();
+            order["clientOrderId"] = json!(client);
+            append(Record::OrderIntent {
+                client_order_id: client.into(),
+                origin: ORIGIN.into(),
+                account: "cycle".into(),
+                asset: "USD".into(),
+                worst_loss: cap.into(),
+                worst_debit: cap.into(),
+                deadline_monotonic_ns: 1,
+                payload: serde_json::to_vec(&json!({"body":order})).unwrap(),
+            });
+            append(Record::OrderOutcome {
+                client_order_id: client.into(),
+                origin: ORIGIN.into(),
+                account: "cycle".into(),
+                status: tape::record::DispatchStatus::WireUncertain,
+                detail: "loopback:lost acknowledgement".into(),
+            });
+            orders.push(order);
+        }
+        inbound("rest/orders", json!({"orders":orders}));
+        inbound("rest/activities", json!({"activities":rows}));
         let balance = || {
             inbound(
                 "rest/balances",
@@ -298,7 +659,7 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         request("activities");
         inbound(
             "rest/activities",
-            json!({"activities":[trade,payment,deposit],"nextCursor":"","eof":true}),
+            json!({"activities":rows,"nextCursor":"","eof":true}),
         );
         let at = live.catch_up().unwrap() - 1;
         let r = live.receipt().unwrap();
@@ -321,6 +682,13 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         assert!(
             matches!(v.check_loss_room(ORIGIN,asset,&Q::zero()),Some(LossRoom::Within{remaining:room}) if room==q(remaining))
         );
+        assert!(v
+            .check_shared_allocation(ORIGIN, asset, &q(remaining), &q(remaining))
+            .unwrap()
+            .is_zero());
+        assert!(v
+            .check_shared_allocation(ORIGIN, asset, &q(remaining).add(&q("0.0001")), &Q::zero())
+            .is_err());
         // Re-observation cannot extend coverage or reset the recovery clock.
         balance();
         live.catch_up().unwrap();
@@ -328,13 +696,48 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
             live.receipt().unwrap()["capital_releases"],
             r["capital_releases"]
         );
-        let mut revised = order.clone();
+        assert_eq!(v.capital_releases().len(), 1);
+        assert_eq!(v.capital_releases()[0].clients.len(), trades.len());
+        assert_eq!(
+            v.capital_releases()[0].cash.discharges.len(),
+            payments.len()
+        );
+        let mut revised = orders[0].clone();
         revised["cumQuantity"] = json!("99");
         inbound("rest/orders", json!({"orders":[revised]}));
         let revoked = live.catch_up().unwrap() - 1;
         let corrected = live.receipt().unwrap();
         assert_eq!(corrected["capital_releases"][0]["retracted_at"], revoked);
         assert_eq!(corrected, receipt(&t));
+        // A corrected order reopens exposure, not the pre-write state. A
+        // stale rejection must not release the original uncertain reserve.
+        append(Record::OrderOutcome {
+            client_order_id: "control-client".into(),
+            origin: ORIGIN.into(),
+            account: "cycle".into(),
+            status: tape::record::DispatchStatus::PreSendRefused,
+            detail: "late contradictory refusal".into(),
+        });
+        desk.catch_up().unwrap();
+        let mut replay = desk::Desk::open_view_only(&t.0).unwrap();
+        replay.catch_up().unwrap();
+        for v in [desk.view(), replay.view()] {
+            assert_eq!(v.open_reserves().len(), trades.len());
+            let r = &v.open_reserves()[&(
+                ORIGIN.to_owned(),
+                "cycle".to_owned(),
+                "control-client".to_owned(),
+            )];
+            assert_eq!(
+                r.dispatch_status,
+                Some(view::DispatchOutcome::WireUncertain)
+            );
+            assert!(r.terminal_filled_cut.is_some());
+            assert!(r.original_debit == q("20"));
+            assert!(v
+                .check_shared_allocation(ORIGIN, &r.asset, &q("11"), &Q::zero())
+                .is_err());
+        }
     }
 }
 

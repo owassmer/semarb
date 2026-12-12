@@ -5,6 +5,8 @@
 //! state. Bland pivots operate on sparse dictionaries and an inverse column index; no dense
 //! matrix, leg cutoff or search-step cutoff determines the answer.
 
+pub mod sensitivity;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use exact::growth_certificate::{
@@ -162,6 +164,7 @@ pub fn solve_with_slack_basis(
 
 /// A sparse dictionary x_B = rhs − rows x_N. The inverse index is updated
 /// on every pivot, including when elimination cancels a coefficient exactly.
+#[derive(Clone)]
 struct Tableau {
     rows: Vec<BTreeMap<usize, Q>>,
     inverse: Vec<BTreeSet<usize>>,

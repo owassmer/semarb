@@ -20,9 +20,11 @@ use tape::record::{
 use view::{ReserveKey, View};
 
 mod journal;
+pub(crate) use journal::Feedback;
 pub mod worker;
 pub use journal::{
     Boundary, Depth, Execution, ExecutionJournal, FillReceipt, Observation, ReceiptTime, Recovery,
+    ReleaseTrial,
 };
 
 struct Selection {
@@ -116,6 +118,29 @@ pub(crate) struct Recorded<'a> {
     selection: &'a Selection,
 }
 impl Recorded<'_> {
+    pub(crate) fn wire(&self, leg: usize, order: &SelectedOrder) -> Result<Vec<u8>, String> {
+        let a = self
+            .selection
+            .approval
+            .as_ref()
+            .ok_or("unverified basket")?;
+        let raw = a.certificate["wires"]
+            .get(leg)
+            .ok_or("unknown committed wire")?;
+        if self.selection.orders.get(leg) != Some(order) {
+            return Err("unverified native order".into());
+        }
+        let bytes = serde_json::to_vec(raw).map_err(|e| e.to_string())?;
+        if a.manifest
+            .legs
+            .get(leg)
+            .is_none_or(|l| l.wire_sha256 != sha256_bytes(&bytes))
+        {
+            return Err("wire digest changed".into());
+        }
+        Ok(bytes)
+    }
+
     /// An old model-relative approval cannot outlive a dependency change.
     /// This checks the read-only reconstructed roster, never a caller flag.
     pub(crate) fn check_current(&self, view: &View, leg: usize) -> Result<(), String> {
@@ -166,6 +191,13 @@ struct Batch {
     sent: BTreeMap<usize, ReserveKey>,
 }
 
+fn check_lease(env: &Envelope, deadline: u64) -> Result<(), String> {
+    if env.stamp.monotonic_ns >= deadline {
+        return Err("expired decision at WAL".into());
+    }
+    Ok(())
+}
+
 impl Batch {
     /// Match the economic content of the WAL, not the JSON object order or
     /// optional custody-only liquidity evidence appended to that record.
@@ -199,7 +231,6 @@ impl Batch {
             || order.account != *account
             || format!("{}-{}", link.prefix, link.leg) != *client_order_id
             || link.leg != self.sent.len()
-            || env.stamp.monotonic_ns >= *deadline_monotonic_ns
         {
             return Err("stale, reordered or foreign order identity".into());
         }
@@ -283,6 +314,7 @@ pub(crate) fn check_basket_identity(view: &View, orders: Vec<SelectedOrder>) {
                 payload,
             },
         };
+        check_lease(&env, b.deadline_monotonic_ns)?;
         batch.consume(&s, &link, &env, &m)
     };
     assert!(attempt(1, "reverse", &mut batch).is_err());
@@ -307,6 +339,9 @@ pub(crate) struct DecisionAudit {
     clients: BTreeSet<ReserveKey>,
     prepared: BTreeSet<u64>,
     leg_by_client: BTreeMap<ReserveKey, (u64, usize)>,
+    invalidated: BTreeSet<ReserveKey>,
+    refused: BTreeSet<ReserveKey>,
+    attempted: BTreeSet<ReserveKey>,
 }
 
 impl DecisionAudit {
@@ -322,10 +357,13 @@ impl DecisionAudit {
             clients: BTreeSet::new(),
             prepared: BTreeSet::new(),
             leg_by_client: BTreeMap::new(),
+            invalidated: BTreeSet::new(),
+            refused: BTreeSet::new(),
+            attempted: BTreeSet::new(),
         }
     }
 
-    pub(crate) fn observe(&mut self, env: &Envelope) -> Result<(), String> {
+    pub(crate) fn observe(&mut self, env: &Envelope, feedback: &Feedback) -> Result<(), String> {
         let seq = env.seq.0;
         if seq != self.next {
             return Err(format!(
@@ -348,7 +386,7 @@ impl DecisionAudit {
                 if cut.0 == 0 || cut.0 > seq {
                     return Err("decision does not precede its own receipt".into());
                 }
-                let d = self.cursor.replay(&env.record, cut.0, seq)?;
+                let d = self.cursor.replay(&env.record, cut.0, seq, feedback)?;
                 let sha256 = match *schema {
                     ECONOMIC_INLINE_SCHEMA => sha256_bytes(payload),
                     ECONOMIC_BLOB_SCHEMA => {
@@ -419,7 +457,6 @@ impl DecisionAudit {
                 // Reconstruct exactly the pre-WAL prefix. Delayed receipts do
                 // not require market-wide silence. Changes to used resources,
                 // including already spent siblings, are bound to this leg.
-                Recorded { selection }.check_current(self.cursor.at(seq)?, link.leg)?;
                 if let std::collections::btree_map::Entry::Vacant(entry) = self.batches.entry(id) {
                     let expected = selection.reconstruct(
                         self.cursor.at(selection.key.cut)?,
@@ -437,12 +474,57 @@ impl DecisionAudit {
                     .get_mut(&id)
                     .ok_or("missing reconstructed basket")?;
                 let client = batch.consume(selection, &link, env, &meta)?;
+                // Reconstruct at decision.cut first, then advance exactly once to
+                // the WAL. A new affected receipt during fsync invalidates the
+                // dispatch but does not make a genuine refused intent a forgery.
+                // A torn tail gives no proof of refusal: leave the reserve open.
+                let at = self.cursor.at(seq)?;
+                if check_lease(env, *deadline_monotonic_ns).is_err()
+                    || (Recorded { selection })
+                        .check_current(at, link.leg)
+                        .is_err()
+                {
+                    self.invalidated.insert(client.clone());
+                }
                 self.leg_by_client.insert(client, (id, link.leg));
             }
             Record::Began { .. } | Record::Stopped { .. } | Record::Word { .. } => {
                 self.current = None
             }
-            Record::Frame { .. } | Record::Forecast { .. } | Record::OrderOutcome { .. } => {}
+            Record::OrderOutcome {
+                origin,
+                account,
+                client_order_id,
+                status,
+                ..
+            } => {
+                let key = (origin.clone(), account.clone(), client_order_id.clone());
+                if self.leg_by_client.contains_key(&key) {
+                    if *status == tape::record::DispatchStatus::PreSendRefused {
+                        if self.attempted.contains(&key) || !self.refused.insert(key.clone()) {
+                            return Err("conflicting pre-send refusal".into());
+                        }
+                        self.invalidated.remove(&key);
+                    } else {
+                        if self.invalidated.contains(&key)
+                            || self.refused.contains(&key)
+                            || !self.attempted.insert(key)
+                        {
+                            return Err("dispatched stale, refused or duplicate leg".into());
+                        }
+                    }
+                }
+            }
+            Record::Frame {
+                origin, channel, ..
+            } if origin == "capture" && channel == intake::transport::CHANNEL => {
+                let t = intake::transport::decode(env)?;
+                let key = (t.origin, t.account, t.client_order_id);
+                if self.leg_by_client.contains_key(&key) && !self.attempted.contains(&key) {
+                    return Err("transport without valid dispatch".into());
+                }
+            }
+            Record::Frame { .. } | Record::Forecast { .. } => {}
         }
         Ok(())
     }
@@ -456,6 +538,7 @@ impl DecisionAudit {
     ) -> Result<Reservations<'a>, String> {
         let selection = self.decisions.get(&seq).ok_or("no recorded decision")?;
         if !selection.admitted
+            || !self.invalidated.is_empty()
             || self.current != Some(seq)
             || self.next != current.cut_u64()
             || self.batches.contains_key(&seq)

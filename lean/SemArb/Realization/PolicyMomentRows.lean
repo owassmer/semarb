@@ -439,16 +439,16 @@ structure DerivedPolicyFacts (model : policy_certificate.PolicyModel)
   outcomes : ∀ action, action < model.actions.val.length →
     ∀ outcome, outcome < (actionAt model action).outcomes.val.length → OutcomeEconomics model action outcome
 
-/-- Refinement of the public Rust derivation from governing posting expressions through cash
-prefixes and successor allocations to every law's expected log gain. No successful helper
-output or independently claimed gain is assumed. -/
-theorem derive_policy_moments_spec (model : policy_certificate.PolicyModel) (terms : Std.U64)
+/-- Cash and solvency of the entire path space, independent of how any
+particular decision or law weights it. No synthetic law is used to isolate a path. -/
+theorem derive_path_gains_spec (model : policy_certificate.PolicyModel) (terms : Std.U64)
     (B C T N P L M R : Nat) (domain : PolicyDerivationDomain model terms B C T N P L M R) :
-    policy_certificate.derive_policy_moments model terms ⦃ result =>
+    policy_certificate.derive_path_gains model terms ⦃ result =>
       match result with
-      | .Established rows => DerivedPolicyFacts model rows R
+      | .Established gains => AllGains model gains L ∧
+          (∀ state ∈ model.states.val, StateFacts state (stateAt model 0)) ∧ PolicyIdentities model
       | .Refuted _ _ _ | .Rejected _ => True ⦄ := by
-  unfold policy_certificate.derive_policy_moments
+  unfold policy_certificate.derive_path_gains
   apply WP.spec_bind (check_state_domains_spec model C P domain.states domain.states_nonempty
     domain.actions_nonempty domain.laws_nonempty domain.pools_nonempty
     domain.moments.state_index domain.pool_index domain.state_cap)
@@ -465,29 +465,47 @@ theorem derive_policy_moments_spec (model : policy_certificate.PolicyModel) (ter
     | Rejected reason => simp [policy_certificate.rejected]
     | Refuted kind loc violation => simp [policy_certificate.refuted]
     | Established checked =>
-      apply WP.spec_bind (all_action_gains_spec model (alloc.vec.Vec.deref values) terms
+      refine spec_mono (all_action_gains_spec model (alloc.vec.Vec.deref values) terms
         B C T N (P * (2 * C + 1)) L domain.actions domain.action_resources
-        domain.gain_storage domain.moments.action_index hvalues)
-      intro actionGains hgains
-      cases actionGains with
-      | Rejected reason => simp [policy_certificate.rejected]
-      | Refuted kind loc violation => simp [policy_certificate.refuted]
-      | Established gains =>
-        refine spec_mono (all_law_moments_spec model gains M L R domain.moments.law_shape
-          domain.moments.action_index domain.moments.law_index (by
-            intro law action hl ha
-            exact moment_domain_of_all_gains model gains law action B C T N L M R hl ha
-              (domain.actions action.val ha) domain.moments hgains domain.gain_bound)
-          hgains domain.moments.moment_cap domain.moments.moment_storage) ?_
-        intro result hresult
-        cases result with
-        | Refuted kind loc violation => trivial
-        | Rejected reason => trivial
-        | Established rows =>
-          refine ⟨hresult, hstatefacts, hidentities, ?_, ?_⟩
-          · intro action ha
-            exact (hgains.2 action ha).2
-          · intro action ha outcome ho
-            exact ((hgains.2 action ha).1.2 outcome ho).economics
+        domain.gain_storage domain.moments.action_index hvalues) ?_
+      intro result h
+      cases result with
+      | Rejected reason => trivial
+      | Refuted kind loc violation => trivial
+      | Established gains => exact ⟨h, hstatefacts, hidentities⟩
+
+/-- Refinement of the public Rust derivation from governing posting expressions through cash
+prefixes and successor allocations to every law's expected log gain. No successful helper
+output or independently claimed gain is assumed. -/
+theorem derive_policy_moments_spec (model : policy_certificate.PolicyModel) (terms : Std.U64)
+    (B C T N P L M R : Nat) (domain : PolicyDerivationDomain model terms B C T N P L M R) :
+    policy_certificate.derive_policy_moments model terms ⦃ result =>
+      match result with
+      | .Established rows => DerivedPolicyFacts model rows R
+      | .Refuted _ _ _ | .Rejected _ => True ⦄ := by
+  unfold policy_certificate.derive_policy_moments
+  apply WP.spec_bind (derive_path_gains_spec model terms B C T N P L M R domain)
+  intro actionGains hgains
+  cases actionGains with
+  | Rejected reason => simp [policy_certificate.rejected]
+  | Refuted kind loc violation => simp [policy_certificate.refuted]
+  | Established gains =>
+    obtain ⟨hgains, hstatefacts, hidentities⟩ := hgains
+    refine spec_mono (all_law_moments_spec model gains M L R domain.moments.law_shape
+      domain.moments.action_index domain.moments.law_index (by
+        intro law action hl ha
+        exact moment_domain_of_all_gains model gains law action B C T N L M R hl ha
+          (domain.actions action.val ha) domain.moments hgains domain.gain_bound)
+      hgains domain.moments.moment_cap domain.moments.moment_storage) ?_
+    intro result hresult
+    cases result with
+    | Refuted kind loc violation => trivial
+    | Rejected reason => trivial
+    | Established rows =>
+      refine ⟨hresult, hstatefacts, hidentities, ?_, ?_⟩
+      · intro action ha
+        exact (hgains.2 action ha).2
+      · intro action ha outcome ho
+        exact ((hgains.2 action ha).1.2 outcome ho).economics
 
 end SemArb.Realization.PolicyCertificate

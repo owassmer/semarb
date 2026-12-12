@@ -8,7 +8,7 @@
 //! desk reconcile TAPE
 //! desk rulebooks TAPE
 //! desk streams TAPE
-//! desk decide TAPE [--economic-output PATH] [--persist-economic]
+//! desk decide TAPE [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH]
 //! desk decide TAPE --shadow-issue SEQ [--shadow-output PATH]
 //! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
 //! desk verify-shadow TAPE --shadow-output DIRECTORY
@@ -35,7 +35,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -116,6 +116,14 @@ fn format_opt_q(val: Option<&Q>) -> String {
     }
 }
 
+fn decision_journal(
+    tape: &Path,
+    archive: Option<&Path>,
+    blobs: Option<&Path>,
+) -> Result<Box<desk::execution::ExecutionJournal>, String> {
+    desk::execution::ExecutionJournal::open(tape, archive, blobs).map(Box::new)
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or_else(|| USAGE.to_owned())?;
@@ -130,6 +138,8 @@ fn run() -> Result<(), String> {
     let mut shadow_issue: Option<u64> = None;
     let mut shadow_output: Option<String> = None;
     let mut persist_economic = false;
+    let mut dispatch = false;
+    let mut policy_output = None;
     let mut keeper_only = false;
     let mut from_last_began = false;
     let mut out_dir: Option<PathBuf> = None;
@@ -138,6 +148,10 @@ fn run() -> Result<(), String> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--persist-economic" => persist_economic = true,
+            "--dispatch" => dispatch = true,
+            "--policy-output" => {
+                policy_output = Some(args.next().ok_or("missing policy output path")?)
+            }
             "--keeper-only" => keeper_only = true,
             "--from-last-began" => from_last_began = true,
             "--out" => {
@@ -237,12 +251,42 @@ fn run() -> Result<(), String> {
         }
     }
     let tape_dir = Path::new(&tape_arg);
+    if (dispatch || policy_output.is_some()) && (cmd != "decide" || shadow_issue.is_some()) {
+        return Err("policy output and dispatch require the full current decision".into());
+    }
+    if dispatch
+        && (!persist_economic
+            || archive.is_some()
+            || from_last_began
+            || min_wall_ns.is_some()
+            || max_scopes.is_some())
+    {
+        return Err(
+            "dispatch requires explicit durable current unfiltered decide --persist-economic"
+                .into(),
+        );
+    }
 
     if cmd == "verify-admission" {
-        if max_records.is_some() || max_rolling.is_some() || persist_economic || keeper_only || from_last_began || economic_output.is_some() || shadow_output.is_some() || shadow_issue.is_some() || out_dir.is_some() || min_wall_ns.is_some() || segments_arg.is_some() {
+        if max_records.is_some()
+            || max_rolling.is_some()
+            || persist_economic
+            || keeper_only
+            || from_last_began
+            || economic_output.is_some()
+            || shadow_output.is_some()
+            || shadow_issue.is_some()
+            || out_dir.is_some()
+            || min_wall_ns.is_some()
+            || segments_arg.is_some()
+        {
             return Err("verify-admission requires a complete, read-only evidence prefix".into());
         }
-        return desk::execution::worker::serve(tape_dir,archive.as_deref().map(Path::new),blob_dir.as_deref());
+        return desk::execution::worker::serve(
+            tape_dir,
+            archive.as_deref().map(Path::new),
+            blob_dir.as_deref(),
+        );
     }
     if cmd == "export-public" {
         let dst = out_dir.ok_or_else(|| "export-public requires --out PATH".to_owned())?;
@@ -404,7 +448,8 @@ fn run() -> Result<(), String> {
             tape_dir,
             archive.as_deref().map(Path::new),
             blob_dir.as_deref(),
-        )?;
+        )?
+        .with_valuation()?;
         loop {
             if let Some(cut) = replay.poll()? {
                 if verify_shadow {
@@ -431,6 +476,10 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("write economic decision: {e}"))?;
                 }
                 print_economic(decision)?;
+                if let Some(marks) = &cut.marks {
+                    eprintln!("conditional order marks={} positive={} no_graph={} no_observation={} excluded={:?}",
+                        marks.conditional.len(),marks.conditional.iter().filter(|i|i.after_debit.is_positive()).count(),marks.no_graph,marks.no_observation,marks.excluded);
+                }
                 if persist_economic {
                     let seq = desk::persistence::persist_live_with_blob_store(
                         tape_dir,
@@ -572,10 +621,23 @@ fn run() -> Result<(), String> {
             } else {
                 desk.catch_up().map_err(|err| err.to_string())?;
             }
+            // Do not call a skipped decode a completed tie-out. Keep payloads and
+            // decoder details private, but identify each affected source and count.
+            if desk.counts().decode_errors != 0 {
+                let mut failures = std::collections::BTreeMap::new();
+                for ((origin, channel, _), n) in &desk.counts().decode_error_counts {
+                    *failures.entry((origin, channel)).or_insert(0u64) += *n;
+                }
+                return Err(format!(
+                    "incomplete reconciliation: decode failures {failures:?}"
+                ));
+            }
+            let mut unresolved = 0;
             for ledger in desk.view().accounts().values() {
                 let asset = String::from_utf8_lossy(ledger.asset.id().code());
                 let status = match ledger.reconcile() {
                     CashCheck::Unestablished { attested, postings } => {
+                        unresolved += 1;
                         let att = match attested {
                             Opt::Some { value } => format_q(&value),
                             Opt::None => "none".to_owned(),
@@ -593,12 +655,15 @@ fn run() -> Result<(), String> {
                         attested,
                         residual,
                         postings,
-                    } => format!(
-                        "RESIDUAL computed={} attested={} residual={} postings={postings}",
-                        format_q(&computed),
-                        format_q(&attested),
-                        format_q(&residual)
-                    ),
+                    } => {
+                        unresolved += 1;
+                        format!(
+                            "RESIDUAL computed={} attested={} residual={} postings={postings}",
+                            format_q(&computed),
+                            format_q(&attested),
+                            format_q(&residual)
+                        )
+                    }
                 };
                 println!(
                     "origin={} account={} asset={} total_cash={} available={} hold={} net_liq={} streams={}/{} fills={} orders={} conflicts={} {status}",
@@ -609,12 +674,23 @@ fn run() -> Result<(), String> {
                     format_opt_q(ledger.attested_available.as_ref()),
                     format_opt_q(ledger.attested_hold.as_ref()),
                     format_opt_q(ledger.attested_net_liquidation.as_ref()),
-                    ledger.completed_streams.len(),
+                    ledger.completed_streams.intersection(&ledger.required_streams).count(),
                     ledger.required_streams.len(),
                     ledger.fills.len(),
                     ledger.orders.len(),
                     ledger.conflicts.len()
                 );
+                if !ledger.conflicts.is_empty()
+                    && matches!(ledger.reconcile(), CashCheck::Reconciled { .. })
+                {
+                    unresolved += 1;
+                }
+            }
+            if unresolved > 0 || desk.view().accounts().is_empty() {
+                return Err(format!(
+                    "cash tie-out incomplete: {unresolved} unresolved of {} observed ledgers",
+                    desk.view().accounts().len()
+                ));
             }
         }
         "rulebooks" => {
@@ -634,18 +710,20 @@ fn run() -> Result<(), String> {
             let assessment = shadow_issue
                 .map(|seq| read_shadow_assessment(tape_dir, blob_dir.as_deref(), seq))
                 .transpose()?;
+            let mut journal = decision_journal(
+                tape_dir,
+                archive.as_deref().map(Path::new),
+                blob_dir.as_deref(),
+            )?;
+            let selection = if assessment.is_none() {
+                journal.catch_up()?;
+                Some(journal.select()?)
+            } else {
+                None
+            };
             let selected = match &assessment {
-                Some(assessment) => assessment.desk(),
-                None => {
-                    desk.catch_up().map_err(|err| err.to_string())?;
-                    if desk.counts().decode_errors != 0 {
-                        return Err(format!(
-                            "decision evidence contains {} decode errors",
-                            desk.counts().decode_errors
-                        ));
-                    }
-                    &desk
-                }
+                Some(a) => a.desk(),
+                None => journal.desk(),
             };
             let blobs = selected.blob_store();
             let corpus = Corpus::from_view_with_loader(selected.view(), |digest| {
@@ -655,7 +733,30 @@ fn run() -> Result<(), String> {
                 max_scopes,
                 ..DecideConfig::default()
             };
-            let summary = decide_view(selected.view(), &corpus, assessment.as_ref(), &config);
+            let mut summary = decide_view(selected.view(), &corpus, assessment.as_ref(), &config);
+            if let Some((active, comparisons)) = selection {
+                if let Some(d) = active {
+                    summary.economic = Some(d);
+                }
+                if let Some(path) = &policy_output {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_writer(&file, &comparisons).map_err(|e| e.to_string())?;
+                    file.sync_all().map_err(|e| e.to_string())?;
+                }
+                println!(
+                    "policy_cut={} evaluated_issues={} admitted={}",
+                    summary.cut,
+                    comparisons
+                        .iter()
+                        .filter(|v| v.get("issue").is_some())
+                        .count(),
+                    summary.economic.as_ref().is_some_and(|d| d.admitted)
+                );
+            }
             if let Some(decision) = &summary.economic {
                 if let Some(path) = &economic_output {
                     let file = std::fs::File::create(path)
@@ -690,6 +791,12 @@ fn run() -> Result<(), String> {
                         decision,
                     )?;
                     println!("economic_record_seq={}", seq.0);
+                    if dispatch {
+                        if !decision.admitted {
+                            return Err("no admitted action; nothing submitted".into());
+                        }
+                        println!("DISPATCH {}", journal.dispatch(seq.0)?);
+                    }
                 }
             }
             let unpriced: usize = summary.unpriced_by_reason.values().sum();

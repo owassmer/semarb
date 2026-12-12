@@ -31,7 +31,7 @@ inductive amount.Rounding where
 | HalfEven : amount.Rounding
 
 /-- [exact::num::Part]
-    Source: 'exact/src/num.rs', lines 830:0-839:1
+    Source: 'exact/src/num.rs', lines 877:0-886:1
     Visibility: public -/
 @[discriminant isize]
 inductive num.Part where
@@ -55,7 +55,7 @@ inductive num.Mag where
 | Wide : num.Limbs → num.Mag
 
 /-- [exact::num::PosMag]
-    Source: 'exact/src/num.rs', lines 506:0-508:1
+    Source: 'exact/src/num.rs', lines 553:0-555:1
     Visibility: public -/
 structure num.PosMag where
   mag : num.Mag
@@ -69,7 +69,7 @@ inductive num.Sign where
 | Neg : num.Sign
 
 /-- [exact::num::Int]
-    Source: 'exact/src/num.rs', lines 576:0-579:1
+    Source: 'exact/src/num.rs', lines 623:0-626:1
     Visibility: public -/
 @[discriminant isize]
 inductive num.Int where
@@ -77,21 +77,21 @@ inductive num.Int where
 | Of : num.Sign → num.PosMag → num.Int
 
 /-- [exact::num::Floored]
-    Source: 'exact/src/num.rs', lines 843:0-846:1
+    Source: 'exact/src/num.rs', lines 890:0-893:1
     Visibility: public -/
 structure num.Floored where
   floor : num.Int
   part : num.Part
 
 /-- [exact::num::PosQ]
-    Source: 'exact/src/num.rs', lines 655:0-658:1
+    Source: 'exact/src/num.rs', lines 702:0-705:1
     Visibility: public -/
 structure num.PosQ where
   numer : num.PosMag
   denom : num.PosMag
 
 /-- [exact::num::Q]
-    Source: 'exact/src/num.rs', lines 823:0-826:1
+    Source: 'exact/src/num.rs', lines 870:0-873:1
     Visibility: public -/
 @[discriminant isize]
 inductive num.Q where
@@ -105,13 +105,6 @@ structure num.U128Parts where
   lo : Std.U64
   hi : Std.U64
 
-/-- [exact::num::DivRem]
-    Source: 'exact/src/num.rs', lines 128:0-131:1
-    Visibility: public -/
-structure num.DivRem where
-  quot : num.Mag
-  rem : num.Mag
-
 /-- [exact::num::Cmp]
     Source: 'exact/src/num.rs', lines 38:0-42:1
     Visibility: public -/
@@ -121,8 +114,15 @@ inductive num.Cmp where
 | Equal : num.Cmp
 | Greater : num.Cmp
 
+/-- [exact::num::DivRem]
+    Source: 'exact/src/num.rs', lines 128:0-131:1
+    Visibility: public -/
+structure num.DivRem where
+  quot : num.Mag
+  rem : num.Mag
+
 /-- [exact::num::Descent]
-    Source: 'exact/src/num.rs', lines 664:0-671:1 -/
+    Source: 'exact/src/num.rs', lines 711:0-718:1 -/
 structure num.Descent where
   x : num.PosMag
   y : num.PosMag
@@ -132,7 +132,7 @@ structure num.Descent where
   e : num.PosMag
 
 /-- [exact::num::Descended]
-    Source: 'exact/src/num.rs', lines 674:0-677:1 -/
+    Source: 'exact/src/num.rs', lines 721:0-724:1 -/
 @[discriminant isize]
 inductive num.Descended where
 | Further : num.Descent → num.Descended
@@ -1912,20 +1912,20 @@ structure policy_certificate.OutcomeCash where
   wealth : num.Q
 
 /-- [exact::policy_certificate::PolicyLawGains]
-    Source: 'exact/src/policy_certificate.rs', lines 1218:0-1221:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1228:0-1231:1 -/
 structure policy_certificate.PolicyLawGains where
   lower : num.Q
   upper : num.Q
 
 /-- [exact::policy_certificate::PolicyStateTotals]
-    Source: 'exact/src/policy_certificate.rs', lines 1263:0-1267:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1273:0-1277:1 -/
 structure policy_certificate.PolicyStateTotals where
   flow : num.Q
   mass : num.Q
   lower_excess : num.Q
 
 /-- [exact::policy_certificate::PolicyStationaryGains]
-    Source: 'exact/src/policy_certificate.rs', lines 1436:0-1439:1 -/
+    Source: 'exact/src/policy_certificate.rs', lines 1446:0-1449:1 -/
 structure policy_certificate.PolicyStationaryGains where
   lower : alloc.vec.Vec num.Q
   upper : alloc.vec.Vec num.Q

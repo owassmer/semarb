@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use exact::amount::ScalarExpr;
-mod order;
+pub(crate) mod order;
 use exact::name::Source;
 use exact::num::{Cmp, Mag, Q};
 use exact::payout::{
@@ -32,7 +32,7 @@ pub enum Comparison {
 }
 
 impl Comparison {
-    fn by_kalshi_strike(strike: &[u8]) -> Option<Self> {
+    pub(crate) fn by_strike(strike: &[u8]) -> Option<Self> {
         match strike {
             b"greater" => Some(Self::Greater),
             b"greater_or_equal" => Some(Self::AtLeast),
@@ -42,7 +42,7 @@ impl Comparison {
         }
     }
 
-    fn strike_term(self) -> &'static [u8] {
+    pub(crate) fn strike_term(self) -> &'static [u8] {
         match self {
             Self::Greater | Self::AtLeast => b"floor strike",
             Self::Less | Self::AtMost => b"cap strike",
@@ -122,20 +122,14 @@ pub(crate) struct Coordinate {
     after_number: String,
 }
 
-struct Clause<'a> {
-    subject: &'a str,
-    before_number: &'a str,
-    after_number: &'a str,
-    comparison: Comparison,
-    strike: Q,
-    predicate: Range<usize>,
-    operand: Range<usize>,
-}
-
-impl Coordinate {
-    pub(crate) fn port(&self) -> String {
-        serde_json::json!([self.subject, self.before_number, self.after_number]).to_string()
-    }
+pub(crate) struct Clause<'a> {
+    pub subject: &'a str,
+    pub before_number: &'a str,
+    pub after_number: &'a str,
+    pub comparison: Comparison,
+    pub strike: Q,
+    pub predicate: Range<usize>,
+    pub operand: Range<usize>,
 }
 
 pub(crate) fn term<'a>(book: &'a Rulebook<'_>, field: &[u8]) -> Option<&'a ParamValue> {
@@ -167,8 +161,7 @@ pub(crate) fn threshold(
     {
         return None;
     }
-    let comparison =
-        Comparison::by_kalshi_strike(quantity(book, b"strike type", b"kalshi strike type")?)?;
+    let comparison = Comparison::by_strike(quantity(book, b"strike type", b"kalshi strike type")?)?;
     let ParamValue::Scalar { value: strike } = term(book, comparison.strike_term())? else {
         return None;
     };

@@ -1825,6 +1825,45 @@ fn parse_feed_manifest(
                         )
                     })?;
                 let kind = match kind_str {
+                    "daily_documents" => {
+                        let bad = || DecodeError::new(origin, "venue/terms", format!("invalid calendar root {name}"));
+                        let url_template = r.get("url_template").and_then(Value::as_str).ok_or_else(bad)?;
+                        let Some(("https", address)) = url_template.split_once("://") else {return Err(bad());};
+                        let (host, path) = address.split_once('/').ok_or_else(bad)?;
+                        let (prefix, suffix) = path.split_once("{date}").ok_or_else(bad)?;
+                        let hostname = match host.split_once(':') {
+                            Some((h, p)) if matches!(p.parse::<u16>(), Ok(1..)) => h,
+                            Some(_) => return Err(bad()),
+                            None => host,
+                        };
+                        if hostname.split('.').any(|label| label.is_empty() || label.len() > 63
+                            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || label.as_bytes().first() == Some(&b'-') || label.as_bytes().last() == Some(&b'-'))
+                            || prefix.bytes().chain(suffix.bytes()).any(|b| !b.is_ascii_graphic()
+                                || matches!(b, b'{' | b'}' | b'#' | b'\\')) {
+                            return Err(bad());
+                        }
+                        GoverningRootKind::DailyDocuments {
+                            url_template: url_template.into(),
+                            first_unix_day: r.get("first_unix_day").and_then(Value::as_u64).ok_or_else(bad)?,
+                        }
+                    }
+                    "json_index" => {
+                        let field = |key: &str, prefix: &str| {
+                            r.get(key).and_then(Value::as_str)
+                                .filter(|s| s.len() > prefix.len() && s.as_bytes().get(..prefix.len()) == Some(prefix.as_bytes())
+                                    && !s.chars().any(char::is_control))
+                                .map(str::to_owned)
+                                .ok_or_else(|| DecodeError::new(origin, "venue/terms", format!("invalid {key} for {name}")))
+                        };
+                        GoverningRootKind::JsonIndex {
+                            index_url: field("index_url", "https://")?,
+                            entries: field("entries", "/")?,
+                            link: field("link", "/")?,
+                            document_prefix: field("document_prefix", "https://")?,
+                            continuation: r.get("continuation").map(|_| field("continuation", "/")).transpose()?,
+                        }
+                    }
                     "s3_list_v2" => {
                         let bucket_host = r
                             .get("bucket_host")

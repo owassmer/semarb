@@ -258,6 +258,42 @@ fn native_release_separates_clock_uncertainty_from_compounding() {
         ],
     };
     let gap = q(1, 10000);
+    // A deterministic modest winner still exists even though neither
+    // member of the best mixture is profitable on its own.
+    let mut choices = model.clone();
+    choices.actions.push(PolicyAction {
+        from_state: 0,
+        decision_id: 4,
+        outcomes: vec![outcome(1, q(100, 1), vec![Q::one()])],
+    });
+    for law in &mut choices.laws {
+        law.probabilities.push(vec![Q::one()]);
+    }
+    let mut censored = vec![vec![false; 3], vec![false; 3], vec![false], vec![false]];
+    let closed = censored.clone();
+    let pure = proposer::growth::compare_pure(&choices, &censored, &closed, 2, 6).unwrap();
+    assert_eq!(pure.best, Some(3));
+    assert_eq!(pure.dominant, Some(3));
+    let mixed = solve_release(&choices, 6, &gap).unwrap();
+    assert!(mixed.action_probability[3].is_zero());
+    assert!(mixed
+        .lower
+        .sub(&pure.rates[3].as_ref().unwrap().1)
+        .is_positive());
+    censored[3][0] = true;
+    assert_eq!(
+        proposer::growth::compare_pure(&choices, &censored, &closed, 2, 6)
+            .unwrap()
+            .best,
+        None
+    );
+    assert!(
+        proposer::growth::compare_pure(&choices, &closed, &censored, 2, 6)
+            .unwrap()
+            .rates[3]
+            .is_none()
+    );
+    assert!(proposer::growth::compare_pure(&choices, &closed, &censored, 3, 6).is_err());
     let mut solution = solve_release(&model, 6, &gap).unwrap();
     verify_release(&model, &solution, &gap).unwrap();
     assert!(solution.lower.sub(&q(57, 1000)).is_positive());
@@ -305,6 +341,60 @@ fn native_release_separates_clock_uncertainty_from_compounding() {
             ..
         })
     ));
+}
+
+#[test]
+fn comparing_only_vertex_rates_misses_an_interior_reversal() {
+    use proposer::growth::compare_pure;
+    // r_A > r_H at each vertex: (2,1) and (10,9) in units of log 2.
+    // But A is slow in the low-rate world, H slow in the high-rate
+    // world: even 50/50 has r_A=30/11 < 91/11=r_H.
+    let mut states = vec![state(0)];
+    let mut path = |units: u32, elapsed: u64| {
+        let mut s = state(u64::try_from(states.len()).unwrap());
+        let mut cash = Q::one();
+        for _ in 0..units {
+            cash = cash.add(&cash);
+        }
+        s.pools[0].opening_cash = cash.clone();
+        states.push(s);
+        outcome(states.len() - 1, q(elapsed, 1), vec![cash.sub(&Q::one())])
+    };
+    let hold = PolicyAction {
+        from_state: 0,
+        decision_id: 0,
+        outcomes: vec![path(1, 1), path(90, 10)],
+    };
+    let action = PolicyAction {
+        from_state: 0,
+        decision_id: 1,
+        outcomes: vec![path(20, 10), path(10, 1)],
+    };
+    let mut model = PolicyModel {
+        coordinates: PolicyCoordinates::NativeBalances,
+        states,
+        actions: vec![hold, action],
+        laws: vec![
+            PolicyLaw {
+                law_id: 1,
+                probabilities: vec![vec![Q::one(), Q::zero()]; 2],
+            },
+            PolicyLaw {
+                law_id: 2,
+                probabilities: vec![vec![Q::zero(), Q::one()]; 2],
+            },
+        ],
+    };
+    let m = vec![vec![false; 2]; 2];
+    let r = compare_pure(&model, &m, &m, 0, 6).unwrap();
+    assert_eq!(r.best, Some(1));
+    assert_eq!(r.dominant, None);
+    assert!(r.hold_upper.sub(&r.hold_uniform_upper).is_negative());
+    model.actions[1].outcomes[0].elapsed = Q::one();
+    assert_eq!(
+        compare_pure(&model, &m, &m, 0, 6).unwrap().dominant,
+        Some(1)
+    );
 }
 
 #[test]

@@ -122,3 +122,504 @@ fn conditional_graph_at_the_desk_cut() {
     drop(writer);
     std::fs::remove_dir_all(tmp).expect("remove test tape");
 }
+
+#[test]
+fn public_releases_at_original_receipts() {
+    use desk::shadow::ShadowReplay;
+    let tmp = std::env::temp_dir().join(format!(
+        "public-releases-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open(&tmp, TapeConfig::unbounded()).unwrap();
+    let put = |origin: &str, channel: &str, body: &[u8]| {
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: origin.into(),
+                channel: channel.into(),
+                account: String::new(),
+                kind: 200,
+                direction: Direction::In,
+                payload: body.to_vec(),
+            })
+            .unwrap();
+    };
+    let m: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../reading/tests/fixtures/observed.json"))
+            .unwrap();
+    let url = m["source"]["url"].as_str().unwrap();
+    let raw = m["wire"].as_str().unwrap().as_bytes();
+    assert_eq!(
+        tape::blob::digest_hex(&tape::blob::sha256_bytes(raw)),
+        m["source"]["sha256"]
+    );
+    let live = include_bytes!("../../reading/tests/fixtures/release.json");
+    let product: serde_json::Value = serde_json::from_slice(live).unwrap();
+    // Withhold even the exchange's stated number, not just its cash label.
+    let mut listing = m["markets"][0].clone();
+    for k in [
+        "result",
+        "expiration_value",
+        "settlement_value_dollars",
+        "settlement_ts",
+    ] {
+        listing.as_object_mut().unwrap().remove(k);
+    }
+    listing["status"] = "active".into();
+    put(
+        "kalshi",
+        "rest/markets",
+        &serde_json::to_vec(&serde_json::json!({"markets":[listing]})).unwrap(),
+    );
+    put("issuer_document", product["@id"].as_str().unwrap(), live);
+    put("issuer_document", url, raw);
+    let page = include_bytes!("../../reading/tests/fixtures/doge_adjacent.json");
+    put("kalshi", "rest/markets", page);
+    put(
+        "kalshi",
+        "rest/markets",
+        include_bytes!("../../reading/tests/fixtures/kalshi_settled_interval_tie.json"),
+    );
+    drop(writer);
+    let open = || {
+        ShadowReplay::open(&tmp, None, None)
+            .unwrap()
+            .with_valuation()
+            .unwrap()
+    };
+    let mut cursor = open();
+    let k = |id: &str| (b"kalshi market".to_vec(), id.as_bytes().to_vec());
+    let rain = k("KXRAINNYC-26MAR08-T0");
+    cursor.advance_to(1).unwrap();
+    let before = cursor.valuation().unwrap().get(&rain).unwrap().clone();
+    assert!(before.effects.is_empty() && before.basis.series.is_some());
+    assert_eq!(
+        cursor.valuation().unwrap().revisions()[0].added().count(),
+        before.basis.inputs.len()
+    );
+    cursor.advance_to(2).unwrap();
+    assert!(cursor.valuation().unwrap().revisions().is_empty());
+    cursor.advance_to(3).unwrap();
+    let v = cursor.valuation().unwrap();
+    let after = v.get(&rain).unwrap();
+    assert!(
+        before.effects.is_empty() && after.errors.is_empty(),
+        "{:?}",
+        after.errors
+    );
+    assert_eq!(after.effects.len(), 1);
+    assert!(after.effects[0].values().next() == Some(&Q::one()));
+    assert_eq!(v.revisions().len(), 1);
+    assert!(v.revisions()[0].before.as_ref() == Some(&before));
+    assert!(std::sync::Arc::ptr_eq(&before.graph, &after.graph));
+    let cut = cursor.evaluate().unwrap();
+    let series = before.basis.series.as_ref().unwrap();
+    let rows = cut.view().observations(series);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(
+        row.literal == "T" && row.numeric.is_none() && row.seq == 2 && row.revision_seq.is_none()
+    );
+    let mut other = series.clone();
+    other.period = "DECEMBER 11 2026".into();
+    let native = &cut.view().observations(&other)[0];
+    assert!(native.numeric == Some(Q::zero()));
+    for (o, data) in [(row, raw), (native, live.as_slice())] {
+        let pos = |n: &exact::num::Mag| match n {
+            exact::num::Mag::Small { value } => usize::try_from(*value).unwrap(),
+            exact::num::Mag::Wide { .. } => panic!(),
+        };
+        let span = &o.value.span;
+        assert_eq!(
+            &data[pos(span.start())..pos(span.stop())],
+            o.literal.as_bytes()
+        );
+    }
+    let key = k("KXDOGE15M-26SEP282030-30");
+    cursor.advance_to(4).unwrap();
+    let doge = cursor.valuation().unwrap().get(&key).unwrap();
+    assert!(
+        doge.basis.inputs.len() == 2 && doge.effects.len() == 1 && doge.effects[0].is_empty(),
+        "{:?}",
+        doge.errors
+    );
+    cursor.advance_to(5).unwrap();
+    let tie = k("KXLOWTSDF-26NOV10-B42.5");
+    // The exchange reported a number, but the named publication has not
+    // arrived. The report must not be replaced by the exchange's answer.
+    let state = cursor.valuation().unwrap().get(&tie).unwrap();
+    assert_eq!(
+        state.basis.series.as_ref().unwrap().party,
+        "The Weather Company"
+    );
+    assert!(state.effects.is_empty() && state.receipts.is_empty());
+    let port = state.basis.reported.as_ref().unwrap();
+    let reading::governing::disagreement::Effects::Disputed(d) = state
+        .basis
+        .project(
+            &state.graph,
+            &Bindings::from([(port.clone(), quantity("43").unwrap())]),
+        )
+        .unwrap()
+    else {
+        panic!("uncited tie resolved")
+    };
+    assert!(d.left.is_empty() && !d.right.is_empty());
+    let mut restart = open();
+    restart.advance_to(5).unwrap();
+    for id in [&key, &tie, &rain] {
+        assert!(cursor.valuation().unwrap().get(id) == restart.valuation().unwrap().get(id));
+    }
+    drop(restart);
+    drop(cursor);
+    verify_release_tape(&tmp);
+    std::fs::remove_dir_all(tmp).unwrap();
+    if let Some(path) = std::env::var_os("SEM_ARB_PUBLIC_RELEASE_TAPE") {
+        verify_release_tape(std::path::Path::new(&path));
+    }
+}
+
+/// Cross-check each actual payload and product identifier independently
+/// from the native decoder. The @graph is an index, never a publication.
+fn verify_release_tape(path: &std::path::Path) {
+    use std::collections::BTreeSet;
+    let mut replay = desk::shadow::ShadowReplay::open(path, None, None)
+        .unwrap()
+        .with_valuation()
+        .unwrap();
+    let cut = replay.poll().unwrap().unwrap();
+    let view = cut.view();
+    let mut ids = BTreeSet::new();
+    let mut expected = BTreeSet::new();
+    let mut receipts = vec![];
+    for series in view.observed_series() {
+        for item in view.observations(series) {
+            let doc = view
+                .retained_governing_document(&item.value.version)
+                .expect("public receipt");
+            let url = std::str::from_utf8(doc.version().source.id().code()).unwrap();
+            receipts.push((item.seq, series.period.clone(), item.literal.clone()));
+            if matches!(
+                url.rsplit_once('/'),
+                Some(("https://api.weather.gov/products", _))
+            ) {
+                let product: serde_json::Value = serde_json::from_slice(doc.bytes()).unwrap();
+                assert_eq!(product["@id"], url);
+                let section = product["productText"]
+                    .as_str()
+                    .unwrap()
+                    .split_once("PRECIPITATION (IN)")
+                    .unwrap()
+                    .1;
+                assert_eq!(section.split_whitespace().nth(1).unwrap(), item.literal);
+                ids.insert(url.to_owned());
+            }
+        }
+    }
+    for lineage in view.source_lineages().values() {
+        for r in &lineage.revisions {
+            if r.version.source.id().code()
+                == b"https://api.weather.gov/products/types/CLI/locations/NYC"
+            {
+                let index: serde_json::Value =
+                    serde_json::from_slice(r.body.as_ref().unwrap().bytes()).unwrap();
+                for link in index["@graph"].as_array().unwrap() {
+                    expected.insert(link["@id"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+    }
+    assert!(!ids.is_empty());
+    if !expected.is_empty() {
+        assert_eq!(ids, expected);
+    }
+    receipts.sort();
+    println!(
+        "records={} products={} observations={receipts:?}",
+        view.cut_u64(),
+        ids.len()
+    );
+    let cold = desk::persistence::recompute(view).unwrap();
+    assert_eq!(cold.to_json(), cut.decision().to_json());
+}
+
+#[test]
+fn original_station_report_and_governing_definition_meet_on_the_same_cut() {
+    let root = std::env::temp_dir().join(format!(
+        "climate-primary-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open(&root, TapeConfig::unbounded()).unwrap();
+    let put = |origin: &str, channel: &str, payload: &[u8]| {
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: origin.into(),
+                channel: channel.into(),
+                account: String::new(),
+                kind: 200,
+                direction: Direction::In,
+                payload: payload.into(),
+            })
+            .unwrap()
+    };
+    // The first release arrives before the listing and contains three
+    // explicitly absent station reports. Neither is an observation of zero.
+    let raw = include_bytes!("../../reading/tests/fixtures/climate.json");
+    let meta: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/climate.receipt"
+    ))
+    .unwrap();
+    assert_eq!(
+        tape::blob::digest_hex(&tape::blob::sha256_bytes(raw)),
+        meta["sha256"]
+    );
+    put("issuer_document", meta["url"].as_str().unwrap(), raw);
+    let mut payload: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/kalshi_settled_interval_tie.json"
+    ))
+    .unwrap();
+    let m = &mut payload["markets"][0];
+    for k in [
+        "status",
+        "expiration_value",
+        "settlement_ts",
+        "settlement_value_dollars",
+        "result",
+    ] {
+        m.as_object_mut().unwrap().remove(k);
+    }
+    let event = m["event_ticker"].clone();
+    put(
+        "kalshi",
+        "rest/markets",
+        &serde_json::to_vec(&payload).unwrap(),
+    );
+    put(
+        "kalshi",
+        "rest/events",
+        &serde_json::to_vec(
+            &serde_json::json!({"events":[{"event_ticker":event,"series_ticker":"KXLOWTSDF"}]}),
+        )
+        .unwrap(),
+    );
+    let url = "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf";
+    put(
+        "kalshi",
+        "rest/series",
+        &serde_json::to_vec(
+            &serde_json::json!({"series":[{"ticker":"KXLOWTSDF","contract_terms_url":url}]}),
+        )
+        .unwrap(),
+    );
+    put(
+        "issuer_document",
+        url,
+        include_bytes!("../../reading/tests/fixtures/temperature.pdf"),
+    );
+    drop(writer);
+    let mut cursor = desk::shadow::ShadowReplay::open(&root, None, None)
+        .unwrap()
+        .with_valuation()
+        .unwrap();
+    let key = (
+        b"kalshi market".to_vec(),
+        b"KXLOWTSDF-26NOV10-B42.5".to_vec(),
+    );
+    cursor.advance_to(4).unwrap();
+    let before = cursor.valuation().unwrap().get(&key).unwrap().clone();
+    assert_eq!(before.effects.len(), 2, "{:?}", before.errors);
+    cursor.advance_to(5).unwrap();
+    let after = cursor.valuation().unwrap().get(&key).unwrap();
+    assert_eq!(after.effects.len(), 1);
+    assert!(after.effects[0].values().next() == Some(&Q::one()));
+    let series = after.basis.series.as_ref().unwrap();
+    assert_eq!(series.subject, "SDF");
+    assert_eq!(series.quantity, "minTemp");
+    assert_eq!(
+        cursor.valuation().unwrap().revisions()[0].removed().count(),
+        2
+    );
+    let cut = cursor.evaluate().unwrap();
+    let view = cut.view();
+    let observed = view.observations(series);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].literal, "43");
+    let mut alias = series.clone();
+    alias.subject = "KSDF".into();
+    assert!(std::sync::Arc::ptr_eq(
+        &observed[0],
+        &view.observations(&alias)[0]
+    ));
+    assert_eq!(observed[0].official, Some(true));
+    let mut altered = (*observed[0]).clone();
+    altered.official = Some(false);
+    assert!(after.basis.report(&altered).is_err());
+    altered.official = Some(true);
+    altered.series.quantity = "maxTemp".into();
+    assert!(after.basis.report(&altered).is_err());
+    assert_eq!(view.observed_series().count(), 69 * 9);
+    assert_eq!(
+        view.observed_series()
+            .filter(|s| s.quantity == "minTemp" && view.observations(s)[0].numeric.is_none())
+            .count(),
+        3
+    );
+    drop(cut);
+    drop(cursor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn station_collections_preserve_records_and_nulls() {
+    let root = std::env::temp_dir().join(format!(
+        "climate-collections-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    let writer = TapeWriter::open(&root, TapeConfig::unbounded()).unwrap();
+    for (wire, header) in [
+        (
+            include_bytes!("../../reading/tests/fixtures/climate.json").as_slice(),
+            include_bytes!("../../reading/tests/fixtures/climate.receipt").as_slice(),
+        ),
+        (
+            include_bytes!("../../reading/tests/fixtures/international.json").as_slice(),
+            include_bytes!("../../reading/tests/fixtures/international.receipt").as_slice(),
+        ),
+    ] {
+        let meta: serde_json::Value = serde_json::from_slice(header).unwrap();
+        assert_eq!(
+            meta["sha256"],
+            tape::blob::digest_hex(&tape::blob::sha256_bytes(wire))
+        );
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "issuer_document".into(),
+                channel: meta["url"].as_str().unwrap().into(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: wire.to_vec(),
+            })
+            .unwrap();
+    }
+    drop(writer);
+    verify_station_collection(&root);
+    std::fs::remove_dir_all(root).unwrap();
+    if let Some(tape) = std::env::var_os("SEM_ARB_CLIMATE_TAPE") {
+        verify_station_collection(std::path::Path::new(&tape));
+    }
+}
+fn verify_station_collection(path: &std::path::Path) {
+    use std::collections::BTreeMap;
+    let mut cursor = desk::shadow::ShadowReplay::open(path, None, None)
+        .unwrap()
+        .with_valuation()
+        .unwrap();
+    let cut = cursor.poll().unwrap().unwrap();
+    let v = cut.view();
+    let mut source_rows = BTreeMap::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    for lineage in v.source_lineages().values() {
+        for rev in &lineage.revisions {
+            let url = std::str::from_utf8(rev.version.source.id().code()).unwrap();
+            let Some((endpoint, _)) = url.split_once('?') else {
+                continue;
+            };
+            let domestic = match endpoint {
+                "https://weather.com/kalshi/api/climate/primary" => true,
+                "https://weather.com/kalshi/api/climate/international" => false,
+                _ => continue,
+            };
+            let json: serde_json::Value =
+                serde_json::from_slice(rev.body.as_ref().unwrap().bytes()).unwrap();
+            for row in json["results"].as_array().unwrap() {
+                let subject = if domestic {
+                    &row["station"]["cliId"]
+                } else {
+                    &row["icao"]
+                };
+                let date = json["date"].as_str().unwrap().to_owned();
+                let subject = subject.as_str().unwrap().to_owned();
+                let data = if domestic { &row["data"] } else { row };
+                let mut values = vec![
+                    ("minTemp", &data["minTemp"]),
+                    ("maxTemp", &data["maxTemp"]),
+                    ("avgHours", &row["avgHours"]),
+                    ("avgTemp", &row["avgTemp"]),
+                ];
+                if domestic {
+                    values.extend([
+                        ("precipitation", &data["precipitation"]),
+                        ("snowfall", &data["snowfall"]),
+                        ("dailyMean", &row["dailyMean"]),
+                        ("hdd", &row["hdd"]),
+                        ("cdd", &row["cdd"]),
+                    ]);
+                } else {
+                    values.extend([
+                        ("precipitation", &row["precip"]),
+                        ("observationCount", &row["observationCount"]),
+                    ]);
+                }
+                for (name, cell) in values {
+                    let key = (
+                        rev.version.digest.bytes().to_vec(),
+                        subject.clone(),
+                        date.clone(),
+                        name.to_owned(),
+                    );
+                    assert!(source_rows.insert(key, cell.clone()).is_none());
+                }
+                *counts
+                    .entry(format!("{endpoint}:{}", row["status"]))
+                    .or_default() += 1;
+            }
+        }
+    }
+    let n = source_rows.len();
+    assert!(n > 0);
+    let mut checked = 0;
+    for s in v.observed_series() {
+        for obs in v.observations(s) {
+            let key = (
+                obs.value.version.digest.bytes().to_vec(),
+                s.subject.clone(),
+                s.period.clone(),
+                s.quantity.clone(),
+            );
+            let expected = source_rows.remove(&key).expect("unmatched release");
+            let doc = v.retained_governing_document(&obs.value.version).unwrap();
+            let pos = |m: &exact::num::Mag| match m {
+                exact::num::Mag::Small { value } => usize::try_from(*value).unwrap(),
+                exact::num::Mag::Wide { .. } => panic!(),
+            };
+            let span = &obs.value.span;
+            let wire = &doc.bytes()[pos(span.start())..pos(span.stop())];
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(wire).unwrap(),
+                expected
+            );
+            if expected.is_null() {
+                assert!(obs.numeric.is_none());
+            } else if expected.is_number() {
+                assert!(obs.numeric == quantity(&expected.to_string()));
+            }
+            checked += 1;
+        }
+    }
+    assert!(source_rows.is_empty());
+    println!(
+        "climate cut={} checked={} rows={counts:?}",
+        v.cut_u64(),
+        checked
+    );
+    assert_eq!(
+        desk::persistence::recompute(v).unwrap().to_json(),
+        cut.decision().to_json()
+    );
+}

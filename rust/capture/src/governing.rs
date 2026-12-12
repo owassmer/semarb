@@ -1158,6 +1158,90 @@ fn run_governing_root_cycle(
     stop: &StopSignal,
 ) -> Result<bool, String> {
     match &spec.kind {
+        GoverningRootKind::DailyDocuments {url_template, first_unix_day} => {
+            let root = parse_https_url(url_template).ok_or("invalid daily publication URL")?;
+            let hosts = [root.host];
+            const DAY_NS:u64 = 86_400_000_000_000;
+            let today = clock::now().wall_ns / DAY_NS;
+            let mut count = 0;
+            for day in (*first_unix_day..=today).rev() {
+                if count != 0 { sleep_interruptible(u128::from(spec.min_interval_ms), stop); }
+                if stop.is_stopped() {return Ok(false);}
+                let date = crate::feeds::utc_yyyymmdd_from_wall_ns(day * DAY_NS);
+                let label=format!("{}-{}-{}",&date[..4],&date[4..6],&date[6..]);
+                let url=url_template.replace("{date}",&label);
+                let (actual,resp)=fetch_https_pooled(&url,origin,governor,trust,pool,Some(&hosts),&[],stop)?;
+                if actual!=url || resp.status!=200 {
+                    record_governing_root_summary(root_stream_id,origin,&spec.name,"daily_documents",resp.status,count,count,count,true,Some(&url),writer)?;
+                    if matches!(resp.status,403|429){return Ok(true);}
+                    return Err(format!("unserved issuer date {url}: {}",resp.status));
+                }
+                let body=gunzip_strict_body(&resp)?;
+                writer.append(Record::Frame {stream_id:gov_stream_id,origin:"issuer_document".into(),channel:url,account:String::new(),direction:Direction::In,kind:200,payload:body}).map_err(|e|format!("issuer report: {e}"))?;
+                count+=1;
+            }
+            record_governing_root_summary(root_stream_id,origin,&spec.name,"daily_documents",200,count,count,count,false,None,writer)?;
+            Ok(false)
+        }
+        GoverningRootKind::JsonIndex { index_url, entries, link, continuation, document_prefix } => {
+            let root = parse_https_url(index_url).ok_or("invalid issuer index")?;
+            let allowed = [root.host.clone()];
+            let mut seen_pages = BTreeSet::new();
+            let mut seen_documents = BTreeSet::new();
+            let mut pending = VecDeque::from([(index_url.clone(), true)]);
+            let mut requests = 0;
+            while let Some((url, is_page)) = pending.pop_front() {
+                if stop.is_stopped() {
+                    return Ok(false);
+                }
+                if !is_page && !seen_documents.insert(url.clone()) {
+                    continue;
+                }
+                let parsed = parse_https_url(&url).ok_or("non-HTTPS issuer link")?;
+                if parsed.host != root.host || parsed.port != root.port
+                    || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    || (!is_page && (!has_prefix_bytes(url.as_bytes(),document_prefix.as_bytes()) || url.len() == document_prefix.len()))
+                    || (is_page && (target_path_without_query(&parsed.target) != target_path_without_query(&root.target)
+                        || !seen_pages.insert(url.clone()))) {
+                    return Err("out-of-scope or repeated issuer index link".into());
+                }
+                if requests != 0 {
+                    sleep_interruptible(u128::from(spec.min_interval_ms), stop);
+                }
+                requests += 1;
+                let (actual, resp) = fetch_https_pooled(&url, origin, governor, trust, pool, Some(&allowed), &[], stop)?;
+                if actual != url || resp.status != 200 {
+                    record_governing_root_summary(root_stream_id, origin, &spec.name, "json_index", resp.status,
+                        u64::try_from(seen_pages.len()).expect("index count fits"), u64::try_from(seen_documents.len()).expect("document count fits"), 0, true, Some(&url), writer)?;
+                    if matches!(resp.status,403|429) { return Ok(true); }
+                    return Err(format!("unserved issuer resource {url}: {}",resp.status));
+                }
+                let body = gunzip_strict_body(&resp)?;
+                if is_page {
+                    let page: Value = serde_json::from_slice(&body).map_err(|e|format!("issuer index: {e}"))?;
+                    for row in page.pointer(entries).and_then(Value::as_array).ok_or("issuer index entries missing")? {
+                        let href = row.pointer(link).and_then(Value::as_str).ok_or("issuer document link missing")?;
+                        pending.push_back((href.to_owned(),false));
+                    }
+                    if let Some(pointer)=continuation {
+                        match page.pointer(pointer) {
+                            Some(Value::Null) => {},
+                            Some(Value::String(s)) if !s.is_empty() => pending.push_back((s.clone(),true)),
+                            _ => return Err("issuer index lacks a declared continuation or terminal marker".into()),
+                        }
+                    }
+                }
+                writer.append(Record::Frame {
+                    stream_id: if is_page {root_stream_id} else {gov_stream_id},
+                    origin: "issuer_document".into(), channel: url, account: String::new(),
+                    direction: Direction::In, kind: 200, payload: body,
+                }).map_err(|e|format!("issuer publication: {e}"))?;
+            }
+            let docs = u64::try_from(seen_documents.len()).expect("document count fits");
+            record_governing_root_summary(root_stream_id,origin,&spec.name,"json_index",200,
+                u64::try_from(seen_pages.len()).expect("index count fits"), docs, docs, false, None, writer)?;
+            Ok(false)
+        }
         GoverningRootKind::S3ListV2 {
             bucket_host,
             prefix,

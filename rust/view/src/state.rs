@@ -215,6 +215,9 @@ pub struct Book {
     pub bids: Vec<BookLevel>,
     pub asks: Vec<BookLevel>,
     pub last_sequence: Option<u64>,
+    /// Physical cut of the full snapshot on a verified delivery sequence.
+    sequence_run: Option<u64>,
+    sending_wall_ns: Option<u64>,
     pub epoch: u64,
     pub updated_at: Stamp,
     pub cut: u64,
@@ -253,93 +256,71 @@ fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<Stri
     Some(format!("{prefix}{}", rule.canonical_suffix))
 }
 
-fn clean_and_sort_levels(raw: &[BookLevel], descending: bool) -> Vec<BookLevel> {
-    let mut out: Vec<BookLevel> = Vec::new();
-    for lvl in raw {
-        if !lvl.qty.is_positive() {
-            continue;
-        }
-        if let Some(existing) = out.iter_mut().find(|x| x.price == lvl.price) {
-            existing.qty = lvl.qty.clone();
-        } else {
-            out.push(lvl.clone());
-        }
+fn level_order(a: &Q, b: &Q, descending: bool) -> std::cmp::Ordering {
+    let ord = match a.compare(b) {
+        Cmp::Less => std::cmp::Ordering::Less,
+        Cmp::Equal => std::cmp::Ordering::Equal,
+        Cmp::Greater => std::cmp::Ordering::Greater,
+    };
+    if descending {
+        ord.reverse()
+    } else {
+        ord
     }
-    sort_levels(&mut out, descending);
-    out
 }
 
-fn sort_levels(levels: &mut [BookLevel], descending: bool) {
-    levels.sort_by(|a, b| {
-        let ord = match a.price.compare(&b.price) {
-            Cmp::Less => std::cmp::Ordering::Less,
-            Cmp::Equal => std::cmp::Ordering::Equal,
-            Cmp::Greater => std::cmp::Ordering::Greater,
-        };
-        if descending {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
+fn clean_and_sort_levels(raw: &[BookLevel], descending: bool) -> Vec<BookLevel> {
+    // Stable price order, last positive observation per price wins.
+    let mut levels: Vec<_> = raw
+        .iter()
+        .rev()
+        .filter(|l| l.qty.is_positive())
+        .cloned()
+        .collect();
+    levels.sort_by(|a, b| level_order(&a.price, &b.price, descending));
+    levels.dedup_by(|a, b| a.price == b.price);
+    levels
 }
 
 impl Book {
-    /// Apply one atomic batch of level updates. Returns `false` if any update causes negative
-    /// resting quantity (underflow / missing-level decrement), signaling book desynchronization
-    /// so the caller invalidates the book rather than silently corrupting depth.
+    /// Only the session-aware fold observes intervening messages for other
+    /// instruments and subscription controls. Raw event application is not
+    /// evidence of a continuous feed.
+    pub fn sequence_run(&self) -> Option<u64> { self.sequence_run }
+
+    /// Publisher gateway clock, not exchange arrival or the local receipt.
+    pub fn sending_wall_ns(&self) -> Option<u64> { self.sending_wall_ns }
+    /// Exclusive batch. On underflow the caller discards this entire socket
+    /// book before returning; no partially applied batch can be published.
     fn apply_updates(&mut self, updates: &[LevelUpdate]) -> bool {
-        let mut next_bids = self.bids.clone();
-        let mut next_asks = self.asks.clone();
         for u in updates {
             let (levels, descending) = match u.side {
-                Side::Buy => (&mut next_bids, true),
-                Side::Sell => (&mut next_asks, false),
+                Side::Buy => (&mut self.bids, true),
+                Side::Sell => (&mut self.asks, false),
             };
-            match u.op {
-                LevelOp::AddDelta => {
-                    if let Some(pos) = levels.iter().position(|lvl| lvl.price == u.price) {
-                        let next = levels[pos].qty.add(&u.qty);
-                        if next.is_negative() {
-                            return false;
-                        }
-                        if next.is_zero() {
-                            levels.remove(pos);
-                        } else {
-                            levels[pos].qty = next;
-                        }
-                    } else if u.qty.is_negative() {
-                        return false;
-                    } else if u.qty.is_positive() {
-                        levels.push(BookLevel {
-                            price: u.price.clone(),
-                            qty: u.qty.clone(),
-                        });
-                        sort_levels(levels, descending);
-                    }
+            let slot = levels.binary_search_by(|l| level_order(&l.price, &u.price, descending));
+            let qty = match (slot, u.op) {
+                (Ok(i), LevelOp::AddDelta) => levels[i].qty.add(&u.qty),
+                (Err(_), LevelOp::AddDelta) | (_, LevelOp::SetLevel) => u.qty.clone(),
+            };
+            if qty.is_negative() {
+                return false;
+            }
+            match slot {
+                Ok(i) if qty.is_zero() => {
+                    levels.remove(i);
                 }
-                LevelOp::SetLevel => {
-                    if u.qty.is_negative() {
-                        return false;
-                    }
-                    if let Some(pos) = levels.iter().position(|lvl| lvl.price == u.price) {
-                        if u.qty.is_zero() {
-                            levels.remove(pos);
-                        } else {
-                            levels[pos].qty = u.qty.clone();
-                        }
-                    } else if u.qty.is_positive() {
-                        levels.push(BookLevel {
-                            price: u.price.clone(),
-                            qty: u.qty.clone(),
-                        });
-                        sort_levels(levels, descending);
-                    }
-                }
+                Ok(i) => levels[i].qty = qty,
+                Err(i) if qty.is_positive() => levels.insert(
+                    i,
+                    BookLevel {
+                        price: u.price.clone(),
+                        qty,
+                    },
+                ),
+                Err(_) => (),
             }
         }
-        self.bids = next_bids;
-        self.asks = next_asks;
         true
     }
 }
@@ -566,6 +547,17 @@ pub struct InceptionCompletion {
     pub attestation_cut: u64,
     pub first_received_cut: u64,
     pub sources: Vec<SourceVersion>,
+}
+
+/// Physical receipts of current, covered keeper coordinates. Each entry is a
+/// receipt sequence, not a keeper timestamp, amount, or permission to trade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeeperCoverage {
+    pub total: Option<u64>,
+    pub available: Option<u64>,
+    pub hold: Option<u64>,
+    pub net_liquidation: Option<u64>,
+    pub inventory: Option<u64>,
 }
 
 /// Complete windowed ledger for one `(origin, account, asset)`.
@@ -1298,11 +1290,12 @@ pub struct View {
     liquidity_reservations: BTreeMap<ReserveKey, crate::liquidity::RecordedLiquidityReservation>,
     liquidity_reservation_conflicts: BTreeSet<ReserveKey>,
     liquidity_dispatches: BTreeMap<ReserveKey, Vec<(u64, DispatchOutcome)>>,
-    /// Per-socket-connection L2 books indexed by `(origin, listing_key, stream_id)`.
-    /// Deltas apply strictly within one connection's sequence and never merge across sockets.
-    socket_books: BTreeMap<SocketBookKey, Book>,
-    /// Coherent published L2 book per `(origin, listing_key)`, always a whole copy of the freshest
-    /// valid per-socket book (switching via coherent replacement).
+    /// Reverse ownership index, independent of which socket is published.
+    socket_books: BTreeSet<(String, u64, Key)>,
+    /// Every full socket book is owned exactly once. Published books live
+    /// in full_books, the other sockets in alternate_books. Switching moves
+    /// the coherent book, including its history, without copying either.
+    alternate_books: BTreeMap<SocketBookKey, Book>,
     full_books: BTreeMap<BookKey, Book>,
     top_quotes: BTreeMap<BookKey, TopQuote>,
     origin_epoch: BTreeMap<String, u64>,
@@ -1310,6 +1303,8 @@ pub struct View {
     payout_fixes: BTreeMap<Key, PayoutFix>,
     stream_ticks: BTreeMap<StreamTickKey, StreamTickState>,
     official_releases: BTreeMap<ReleaseKey, OfficialReleaseState>,
+    observations:
+        BTreeMap<crate::release::Series, Vec<std::sync::Arc<crate::release::Observation>>>,
     lifecycle_signals: BTreeMap<Key, Vec<LifecycleRecord>>,
     clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
@@ -1526,6 +1521,14 @@ impl View {
 
     /// Apply one canonical domain `Event` at `cut` and `stamp`.
     pub fn apply(&mut self, cut: u64, stamp: Stamp, event: &Event) {
+        self.apply_delivery(cut, stamp, event, false, None);
+    }
+
+    /// Apply an event after resolving its transport sequence at session scope.
+    pub fn apply_delivery(&mut self, cut: u64, stamp: Stamp, event: &Event, sequenced: bool, sending_wall_ns: Option<u64>) {
+        // The exclusive high watermark proves this receipt is new on the
+        // ordered path. Preserve exact deduplication for replayed cuts too.
+        let fresh_cut = cut >= self.cut && cut != u64::MAX;
         self.advance_clock(cut, stamp);
         let rec_mag = Mag::from_u64(cut);
 
@@ -1660,7 +1663,12 @@ impl View {
                 match extent {
                     BookExtent::Full => {
                         let skey = (origin.clone(), listing_key, *stream_id);
-                        let accept = match self.socket_books.get(&skey) {
+                        let current = self
+                            .full_books
+                            .get(&key)
+                            .filter(|book| book.stream_id == *stream_id)
+                            .or_else(|| self.alternate_books.get(&skey));
+                        let accept = match current {
                             Some(cur) if cur.epoch == epoch => match (cur.last_sequence, *sequence)
                             {
                                 (Some(old), Some(new)) => new >= old,
@@ -1678,13 +1686,17 @@ impl View {
                                 bids: clean_bids,
                                 asks: clean_asks,
                                 last_sequence: *sequence,
+                                sequence_run: (sequenced && sequence.is_some()).then_some(cut),
+                                sending_wall_ns,
                                 epoch,
                                 updated_at: stamp,
                                 cut,
                                 records: vec![rec_mag.clone()],
                             };
-                            self.socket_books.insert(skey, book.clone());
-                            self.full_books.insert(key, book);
+                            self.alternate_books.remove(&skey);
+                            self.socket_books
+                                .insert((origin.clone(), *stream_id, skey.1));
+                            self.publish_book(key, book);
                         }
                     }
                     BookExtent::Top => {
@@ -1723,72 +1735,50 @@ impl View {
                 if self.is_in_maintenance(origin) {
                     return;
                 }
-                let listing_key = scoped_key(listing.id());
-                let key = (origin.clone(), listing_key.clone());
-                let skey = (origin.clone(), listing_key.clone(), *stream_id);
+                let key = (origin.clone(), scoped_key(listing.id()));
                 let epoch = self.epoch_of(origin);
-                let mut invalidated = false;
-                let mut updated_book: Option<Book> = None;
-                if let Some(book) = self.socket_books.get_mut(&skey) {
-                    if book.epoch == epoch {
-                        match (book.last_sequence, *sequence) {
-                            (Some(old), Some(new)) => match new.cmp(&old) {
-                                std::cmp::Ordering::Greater => {
-                                    if book.apply_updates(updates) {
-                                        book.last_sequence = Some(new);
-                                        book.updated_at = stamp;
-                                        book.cut = cut;
-                                        push_unique_record(&mut book.records, rec_mag.clone());
-                                        updated_book = Some(book.clone());
-                                    } else {
-                                        invalidated = true;
-                                    }
-                                }
-                                std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {}
-                            },
-                            (Some(_), None) => {}
-                            (None, seq_opt) => {
-                                if book.apply_updates(updates) {
-                                    book.last_sequence = seq_opt;
-                                    book.updated_at = stamp;
-                                    book.cut = cut;
-                                    push_unique_record(&mut book.records, rec_mag.clone());
-                                    updated_book = Some(book.clone());
-                                } else {
-                                    invalidated = true;
-                                }
-                            }
-                        }
-                    } else {
-                        invalidated = true;
+                let active = self
+                    .full_books
+                    .get_mut(&key)
+                    .filter(|b| b.stream_id == *stream_id);
+                // Only an alternate socket needs a second key or an ownership transfer.
+                let (book, alternate) = match active {
+                    Some(b) => (b, None),
+                    None => {
+                        let skey = (key.0.clone(), key.1.clone(), *stream_id);
+                        let Some(b) = self.alternate_books.get_mut(&skey) else {
+                            return;
+                        };
+                        (b, Some(skey))
                     }
+                };
+                if book.epoch == epoch
+                    && book
+                        .last_sequence
+                        .is_some_and(|old| sequence.is_none_or(|new| new <= old))
+                {
+                    return;
                 }
-                if let Some(book) = updated_book {
-                    self.full_books.insert(key, book);
-                } else if invalidated {
-                    self.socket_books.remove(&skey);
-                    let was_active = self
-                        .full_books
-                        .get(&key)
-                        .is_some_and(|b| b.stream_id == *stream_id);
-                    if was_active {
-                        let replacement = self
-                            .socket_books
-                            .iter()
-                            .filter(|((o, lk, _), b)| {
-                                o == origin && lk == &listing_key && b.epoch == epoch
-                            })
-                            .max_by_key(|(_, b)| b.cut)
-                            .map(|(_, b)| b.clone());
-                        match replacement {
-                            Some(fallback) => {
-                                self.full_books.insert(key, fallback);
-                            }
-                            None => {
-                                self.full_books.remove(&key);
-                            }
-                        }
-                    }
+                if book.epoch != epoch || !book.apply_updates(updates) {
+                    self.drop_socket_book(key, *stream_id, true);
+                    return;
+                }
+                if !sequenced {book.sequence_run = None;}
+                book.sending_wall_ns = sending_wall_ns;
+                book.last_sequence = *sequence;
+                book.updated_at = stamp;
+                book.cut = cut;
+                if fresh_cut {
+                    book.records.push(rec_mag);
+                } else if book.records.last() != Some(&rec_mag) {
+                    push_unique_record(&mut book.records, rec_mag);
+                }
+                if let Some(skey) = alternate {
+                    let promoted = self
+                        .alternate_books
+                        .remove(&skey)
+                        .expect("updated alternate book");
+                    self.publish_book(key, promoted);
                 }
             }
             Event::TradePrint { .. } => {
@@ -2050,17 +2040,21 @@ impl View {
                     LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
                 ) {
                     let book_key = (origin.clone(), key.clone());
-                    self.full_books.remove(&book_key);
+                    if let Some(active) = self.full_books.remove(&book_key) {
+                        self.socket_books
+                            .remove(&(origin.clone(), active.stream_id, key.clone()));
+                    }
                     self.top_quotes.remove(&book_key);
                     let start = (origin.clone(), key.clone(), 0u64);
                     let end = (origin.clone(), key, u64::MAX);
                     let socket_keys: Vec<SocketBookKey> = self
-                        .socket_books
+                        .alternate_books
                         .range(start..=end)
                         .map(|(k, _)| k.clone())
                         .collect();
                     for sk in socket_keys {
-                        self.socket_books.remove(&sk);
+                        self.alternate_books.remove(&sk);
+                        self.socket_books.remove(&(sk.0, sk.2, sk.1));
                     }
                 }
             }
@@ -2446,121 +2440,107 @@ impl View {
                     (_, Some(current)) => Some((current.clone(), cut)),
                     (prior, None) => prior,
                 };
-                let (
-                    accept_state,
-                    effective_filled,
-                    effective_listing,
-                    effective_side,
-                    effective_intent,
-                    effective_limit,
-                    effective_qty,
-                ) = match ledger.orders.get(order_id) {
-                    Some(prev) => {
-                        let is_v2_cancel_ack =
-                            *terminal && status == "canceled" && filled.is_none();
-                        if prev.terminal && !*terminal {
-                            (
-                                false,
-                                filled.clone(),
-                                listing.clone(),
-                                *side,
-                                *intent,
-                                limit.clone(),
-                                qty.clone(),
-                            )
-                        } else if is_v2_cancel_ack {
-                            (
-                                true,
-                                None,
-                                prev.listing.clone(),
-                                prev.side,
-                                prev.intent,
-                                prev.limit.clone(),
-                                prev.qty.clone(),
-                            )
-                        } else {
-                            let ok = match (&prev.filled, filled) {
-                                (Some(pf), Some(nf)) => !matches!(nf.compare(pf), Cmp::Less),
-                                (Some(_), None) => false,
-                                (None, _) => true,
-                            };
-                            let eff_listing = if listing.id().code().is_empty() {
-                                prev.listing.clone()
-                            } else {
-                                listing.clone()
-                            };
-                            let eff_limit = if limit.is_zero() && !prev.limit.is_zero() {
-                                prev.limit.clone()
-                            } else {
-                                limit.clone()
-                            };
-                            (
-                                ok,
-                                filled.clone(),
-                                eff_listing,
-                                *side,
-                                *intent,
-                                eff_limit,
-                                qty.clone(),
-                            )
-                        }
-                    }
-                    None => (
-                        true,
-                        filled.clone(),
-                        listing.clone(),
-                        *side,
-                        *intent,
-                        limit.clone(),
-                        qty.clone(),
-                    ),
-                };
-                if !accept_state {
-                    if let Some(previous) = ledger.orders.get_mut(order_id) {
-                        previous.stated_filled_lower_bound = stated_filled_lower_bound.clone();
+                let previous = ledger.orders.get(order_id);
+                // Finality of the remaining interest and finality of CumQty
+                // are independent. A duplicate receipt changes neither cut.
+                let prior_final = previous.filter(|o| o.terminal && o.filled.is_some());
+                let incoming_final = filled.as_ref().filter(|_| *terminal);
+                let identified = !resolved_cid.is_empty();
+                if identified
+                    && (previous.is_some_and(|o| {
+                        !o.client_order_id.is_empty() && o.client_order_id != resolved_cid
+                    }) || ledger.order_cancellations.get(order_id).is_some_and(|rs| {
+                        rs.iter().any(|r| {
+                            r.client_order_id
+                                .as_ref()
+                                .is_some_and(|id| id != &resolved_cid)
+                        })
+                    }))
+                {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting client for order {order_id}"));
+                }
+                let final_count = prior_final
+                    .and_then(|o| o.filled.as_ref())
+                    .or(incoming_final);
+                if final_count.is_some_and(|q| {
+                    q.is_negative()
+                        || incoming_final.is_some_and(|f| f != q)
+                        || stated_filled_lower_bound
+                            .as_ref()
+                            .is_some_and(|(high, _)| high != q)
+                }) {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting terminal cumulative for {order_id}"));
+                }
+                // An independently repeated, fully specified terminal state
+                // cannot rewrite the original order economics.
+                if let (Some(o), Some(_)) = (prior_final, incoming_final) {
+                    if !listing.id().code().is_empty()
+                        && !o.listing.id().code().is_empty()
+                        && (o.listing != *listing
+                            || o.qty != *qty
+                            || o.side != *side
+                            || o.intent != *intent
+                            || o.limit != *limit)
+                    {
+                        ledger
+                            .conflicts
+                            .push(format!("conflicting terminal terms for {order_id}"));
                     }
                 }
-                if accept_state {
-                    ledger.orders.insert(
-                        order_id.clone(),
-                        OrderRecord {
-                            order_id: order_id.clone(),
-                            client_order_id: resolved_cid.clone(),
-                            listing: effective_listing,
-                            side: effective_side,
-                            intent: effective_intent,
-                            limit: effective_limit,
-                            qty: effective_qty,
-                            filled: if cancellation_known {
-                                None
-                            } else {
-                                effective_filled.clone()
-                            },
-                            stated_filled_lower_bound,
-                            terminal: *terminal || cancellation_known,
-                            status: if cancellation_known {
-                                "canceled".to_owned()
-                            } else {
-                                status.clone()
-                            },
-                            cut,
-                        },
-                    );
-                    if !resolved_cid.is_empty() {
-                        let native = (origin.clone(), account.clone(), order_id.clone());
-                        if self
-                            .order_id_to_client
-                            .get(&native)
-                            .is_some_and(|old| old != &resolved_cid)
-                        {
-                            ledger
-                                .conflicts
-                                .push(format!("conflicting client for order {order_id}"));
-                        } else {
-                            self.order_id_to_client.insert(native, resolved_cid.clone());
+                let stale = previous.is_some_and(|o| {
+                    o.terminal && (!*terminal || incoming_final.is_none())
+                        || !*terminal
+                            && o.filled.as_ref().is_some_and(|q| {
+                                filled.as_ref().is_none_or(|f| f.compare(q) == Cmp::Less)
+                            })
+                });
+                if stale || prior_final.is_some_and(|o| !o.listing.id().code().is_empty()) {
+                    if let Some(o) = ledger.orders.get_mut(order_id) {
+                        o.stated_filled_lower_bound = stated_filled_lower_bound;
+                        if identified && o.client_order_id.is_empty() {
+                            o.client_order_id = resolved_cid.clone();
+                            o.cut = cut;
                         }
                     }
-                    if (*terminal || cancellation_known) && !resolved_cid.is_empty() {
+                } else {
+                    let (listing,side,intent,limit,qty) = match previous {
+                        Some(o) if listing.id().code().is_empty() => (&o.listing,&o.side,&o.intent,&o.limit,&o.qty),
+                        _ => (listing,side,intent,limit,qty),
+                    };
+                    let terminal = *terminal || cancellation_known;
+                    let record = OrderRecord {
+                        order_id: order_id.clone(),
+                        client_order_id: resolved_cid.clone(),
+                        listing: listing.clone(),
+                        side: *side,
+                        intent: *intent,
+                        limit: limit.clone(),
+                        qty: qty.clone(),
+                        filled: if terminal {
+                            final_count.cloned()
+                        } else {
+                            filled.clone()
+                        },
+                        stated_filled_lower_bound,
+                        terminal,
+                        status: if cancellation_known {
+                            "canceled".to_owned()
+                        } else {
+                            status.clone()
+                        },
+                        cut,
+                    };
+                    ledger.orders.insert(order_id.clone(), record);
+                }
+                if identified {
+                    self.order_id_to_client
+                        .entry((origin.clone(), account.clone(), order_id.clone()))
+                        .or_insert(resolved_cid.clone());
+                    if ledger.orders.get(order_id).is_some_and(|o| o.terminal) {
                         let rkey = (origin.clone(), account.clone(), resolved_cid);
                         if let Some(res) = self.open_reserves.get_mut(&rkey) {
                             // Terminal order state closes executable quantity, not necessarily
@@ -2706,7 +2686,8 @@ impl View {
                     if let Some(next) = epoch.checked_add(1) {
                         *epoch = next;
                     }
-                    self.socket_books.retain(|(o, _, _), _| o != origin);
+                    self.socket_books.retain(|(o, _, _)| o != origin);
+                    self.alternate_books.retain(|(o, _, _), _| o != origin);
                     self.full_books.retain(|(o, _), _| o != origin);
                     self.top_quotes.retain(|(o, _), _| o != origin);
                 }
@@ -2768,7 +2749,8 @@ impl View {
                     return;
                 }
                 let rkey = (origin.clone(), account.clone(), client_order_id.clone());
-                if !self.open_reserves.contains_key(&rkey)
+                if self.submission_cut(&rkey).is_none()
+                    && !self.open_reserves.contains_key(&rkey)
                     && self.capital_release(&rkey).is_none()
                     && !self.committed_filled_loss.contains_key(&rkey)
                     && !self.released_zero_fill_reserves.contains_key(&rkey)
@@ -2802,6 +2784,7 @@ impl View {
                 outcome,
             } => {
                 let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                self.remember_dispatch(&rkey,*outcome);
                 let dispatches = self.liquidity_dispatches.entry(rkey.clone()).or_default();
                 if !dispatches.contains(&(cut, *outcome)) {
                     dispatches.push((cut, *outcome));
@@ -3239,6 +3222,39 @@ impl View {
             .collect()
     }
 
+    pub fn observed_series(&self) -> impl Iterator<Item = &crate::release::Series> {
+        self.observations
+            .iter()
+            .filter_map(|(k, rows)| rows.iter().any(|o| &o.series == k).then_some(k))
+    }
+    pub fn observations(
+        &self,
+        key: &crate::release::Series,
+    ) -> &[std::sync::Arc<crate::release::Observation>] {
+        match self.observations.get(key) {
+            Some(rows) => rows,
+            None => &[],
+        }
+    }
+    pub fn record_observation(
+        &mut self,
+        obs: std::sync::Arc<crate::release::Observation>,
+    ) -> Result<(), String> {
+        let version = &obs.value.version;
+        if obs.seq.checked_add(1) != Some(self.cut_u64())
+            || self.retained_governing_document(version).is_none()
+            || obs.fields.values().any(|p| &p.version != version)
+        {
+            return Err("release outside its public receipt".into());
+        }
+        for k in obs.series_keys() {
+            self.observations
+                .entry(k.clone())
+                .or_default()
+                .push(obs.clone());
+        }
+        Ok(())
+    }
     pub fn official_releases(&self) -> &BTreeMap<ReleaseKey, OfficialReleaseState> {
         &self.official_releases
     }
@@ -3554,10 +3570,19 @@ impl View {
                     });
                 }
                 if let Some(order) = ledger.orders.get_mut(order_id) {
-                    order.terminal = true;
+                    if resolved_client.as_ref().is_some_and(|id| {
+                        !order.client_order_id.is_empty() && id != &order.client_order_id
+                    }) {
+                        ledger
+                            .conflicts
+                            .push(format!("conflicting cancellation client for {order_id}"));
+                    }
+                    if !order.terminal {
+                        order.terminal = true;
+                        order.filled = None;
+                        order.cut = cut;
+                    }
                     order.status = "canceled".to_owned();
-                    order.filled = None;
-                    order.cut = cut;
                 }
                 if let Some(client) = resolved_client {
                     if let Some(reserve) =
@@ -4232,11 +4257,52 @@ impl View {
     /// A different currency in the same keeper account cannot be ignored because today's order
     /// is denominated in USD. Independent accounts remain independently admissible.
     pub fn check_account_conservation(&self, origin: &str, account: &str) -> Verdict<Q> {
+        self.check_conserved_ledgers(origin, account, self.accounts.values()
+            .filter(|l| l.origin == origin && l.account == account))
+    }
+
+    /// One native cash ledger AND the account's complete position inventory.
+    /// This is not evidence that the pool is economically segregated. A caller
+    /// claiming account-wide solvency must check every liable pool.
+    pub fn check_pool_conservation(&self, origin: &str, account: &str, asset: &Asset) -> Verdict<Q> {
+        self.check_conserved_ledgers(origin, account, self.account(origin, account, asset))
+    }
+
+    /// The total-cash proof cannot migrate to a later unrelated coordinate.
+    /// Only an attestation carried by the same retained keeper record is joined.
+    pub fn keeper_coverage(&self, origin: &str, account: &str, asset: &Asset) -> KeeperCoverage {
+        let Some(ledger) = self.account(origin, account, asset) else {
+            return KeeperCoverage::default();
+        };
+        let inventory = self.account_positions(origin, account).and_then(|p| {
+            p.covered_inventory_cut.filter(|_| conservation_admits(&self.check_account_positions(origin, account)))
+        });
+        let total = ledger.attested_cut.filter(|cut| {
+            *cut < self.cut_u64()
+                && conservation_admits(&ledger.check_inception_cash())
+                && ledger.active_inception_completion
+                    .and_then(|id| ledger.inception_completions.get(&id))
+                    .is_some_and(|completion| {
+                        completion.first_received_cut < self.cut_u64()
+                            && completion.sources.iter().all(|s| self.has_retained_source(s))
+                            && ledger.attestation_sources.get(cut)
+                                .is_some_and(|s| completion.sources.contains(s))
+                    })
+        });
+        let same = |seq: Option<u64>| seq.filter(|&s| Some(s) == total);
+        KeeperCoverage {
+            total,
+            available: same(ledger.available_cut),
+            hold: same(ledger.hold_cut),
+            net_liquidation: same(ledger.net_liquidation_cut),
+            inventory,
+        }
+    }
+
+    fn check_conserved_ledgers<'a>(&self, origin: &str, account: &str,
+        ledgers: impl IntoIterator<Item = &'a AccountLedger>) -> Verdict<Q> {
         let mut found = false;
-        for ledger in self
-            .accounts
-            .values()
-            .filter(|l| l.origin == origin && l.account == account)
+        for ledger in ledgers
         {
             found = true;
             let cash = ledger.check_inception_cash();
@@ -4458,14 +4524,24 @@ impl View {
             needed.push(Need::CompletePostingClosure);
             return needed;
         };
-        if order.filled.is_none() {
-            needed.push(Need::FinalExecutionCountAndQuantityLineage);
-        }
-        if !self.order_posting_closures.contains_key(&(
+        let key = (
             origin.to_owned(),
             account.to_owned(),
             order.client_order_id.clone(),
-        )) {
+        );
+        if self.posting_order(&key) != Some(order_id)
+            || records
+                .iter()
+                .any(|r| r.client_order_id.as_ref().is_some_and(|c| c != &key.2))
+        {
+            needed.push(Need::OrderIdentityUnbound);
+        }
+        if !ledger.conflicts.is_empty() || !self.final_quantity(ledger, order) {
+            needed.push(Need::FinalExecutionCountAndQuantityLineage);
+        }
+        // A declared closure can itself fail verification. Only the actual
+        // discharge, including a grouped discharge, removes this obligation.
+        if self.capital_release(&key).is_none() && !self.committed_filled_loss.contains_key(&key) {
             needed.push(Need::CompletePostingClosure);
         }
         needed
@@ -4705,7 +4781,8 @@ impl View {
             account.to_owned(),
             client_order_id.to_owned(),
         );
-        self.open_reserves.contains_key(&rkey)
+        self.submission_cut(&rkey).is_some()
+            || self.open_reserves.contains_key(&rkey)
             || self.capital_release(&rkey).is_some()
             || self.committed_filled_loss.contains_key(&rkey)
             || self.released_zero_fill_reserves.contains_key(&rkey)
@@ -4888,6 +4965,13 @@ impl View {
         self.account_terms.len()
     }
 
+    /// First observations, amendments and lifecycle changes invalidate the
+    /// current charge or margin binding. Equal redelivery adds no term record.
+    pub fn account_terms_changed_since(&self,origin:&str,account:&str,cut:u64)->bool{
+        self.account_terms.iter().any(|((o,a,_),v)|o==origin && a==account && v.records.iter().any(|n|!matches!(n,Mag::Small{value} if *value<cut)))
+        || self.account_lifecycles.iter().any(|((o,a,_),v)|o==origin && a==account && v.iter().any(|l|l.cut>=cut))
+    }
+
     /// Return all account-private lifecycle histories keyed strictly by `(origin, account, target_key)`.
     pub fn account_lifecycles(&self) -> &BTreeMap<AccountTermKey, Vec<LifecycleRecord>> {
         &self.account_lifecycles
@@ -4983,62 +5067,101 @@ impl View {
 
     /// Return the active declarative [`CashHistorySpec`] published for `origin` at `at`.
     pub fn cash_history_spec(&self, origin: &str, at: &UtcInstant) -> Option<&CashHistorySpec> {
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
-                continue;
+        let mut active = self.venue_terms.values().filter_map(|rec| {
+            if rec.origin == origin && is_term_active_at(rec, at) {
+                if let VenueTermRule::CashHistoryStreams(spec) = &rec.rule {
+                    return Some(spec);
+                }
             }
-            if let VenueTermRule::CashHistoryStreams(spec) = &rec.rule {
-                return Some(spec);
+            None
+        });
+        let spec = active.next()?;
+        active.next().is_none().then_some(spec)
+    }
+
+    /// A superseded traversal is still evidence, but cannot authorize new
+    /// exposure. In particular an empty replacement can contradict two
+    /// offsetting postings without causing any new accounting event.
+    pub fn retire_keeper_history(&mut self, origin: &str, account: &str, source: &SourceVersion, cut: u64) {
+        for ledger in self.accounts.values_mut().filter(|l| l.origin==origin && l.account==account) {
+            if ledger.active_inception_completion.and_then(|id| ledger.inception_completions.get(&id))
+                .is_some_and(|c| c.sources.contains(source)) {
+                ledger.active_inception_completion=None;
+                ledger.evidence_cut=cut;
             }
         }
-        None
+        if let Some(p) = self.account_positions.get_mut(&(origin.to_owned(),account.to_owned())) {
+            if p.coverage_sources.contains(source) {
+                p.covered_inventory_cut=None;
+                p.evidence_cut=cut;
+            }
+        }
     }
 
     /// Invalidate all full L2 books belonging to a disconnected or overflowed `(origin, stream_id)`
     /// connection, promoting the freshest surviving alternate socket book if one exists or retiring
     /// the listing's full book until a fresh snapshot arrives.
     pub fn retire_stream_books(&mut self, origin: &str, stream_id: u64) -> usize {
-        let mut affected_listings: Vec<Key> = Vec::new();
-        self.socket_books.retain(|(o, listing_key, sid), _| {
-            if o == origin && *sid == stream_id {
-                affected_listings.push(listing_key.clone());
-                false
-            } else {
-                true
-            }
-        });
-        let removed = affected_listings.len();
-        for listing_key in affected_listings {
-            let key = (origin.to_owned(), listing_key.clone());
-            let should_refresh = self
-                .full_books
-                .get(&key)
-                .is_some_and(|b| b.stream_id == stream_id);
-            if !should_refresh {
-                continue;
-            }
-            let mut best: Option<Book> = None;
-            for ((o, lk, _), book) in &self.socket_books {
-                if o == origin && *lk == listing_key {
-                    let take = match &best {
-                        None => true,
-                        Some(cur) => book.cut > cur.cut,
-                    };
-                    if take {
-                        best = Some(book.clone());
-                    }
-                }
-            }
-            match best {
-                Some(replacement) => {
-                    self.full_books.insert(key, replacement);
-                }
-                None => {
-                    self.full_books.remove(&key);
-                }
-            }
+        let start = (origin.to_owned(), stream_id, (vec![], vec![]));
+        let affected: Vec<_> = self
+            .socket_books
+            .range(start..)
+            .take_while(|(o, s, _)| o == origin && *s == stream_id)
+            .map(|(o, _, k)| (o.clone(), k.clone()))
+            .collect();
+        let removed = affected.len();
+        for key in affected {
+            self.drop_socket_book(key, stream_id, false);
         }
         removed
+    }
+
+    fn publish_book(&mut self, key: BookKey, book: Book) {
+        let sid = book.stream_id;
+        if let Some(old) = self.full_books.insert(key, book) {
+            if old.stream_id != sid {
+                self.alternate_books.insert(
+                    (
+                        old.origin.clone(),
+                        scoped_key(old.listing.id()),
+                        old.stream_id,
+                    ),
+                    old,
+                );
+            }
+        }
+    }
+
+    fn drop_socket_book(&mut self, key: BookKey, sid: u64, underflow: bool) {
+        self.socket_books
+            .remove(&(key.0.clone(), sid, key.1.clone()));
+        if !self
+            .full_books
+            .get(&key)
+            .is_some_and(|b| b.stream_id == sid)
+        {
+            self.alternate_books.remove(&(key.0, key.1, sid));
+            return;
+        }
+        self.full_books.remove(&key);
+        let epoch = self.epoch_of(&key.0);
+        let start = (key.0.clone(), key.1.clone(), 0);
+        let end = (key.0.clone(), key.1.clone(), u64::MAX);
+        // Preserve existing equal-cut precedence: largest stream on a bad
+        // batch, smallest on disconnect. Never search unrelated listings.
+        let next = self
+            .alternate_books
+            .range(start..=end)
+            .filter(|(_, b)| b.epoch == epoch)
+            .max_by_key(|(_, b)| (b.cut, if underflow { b.stream_id } else { !b.stream_id }))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = next {
+            let book = self
+                .alternate_books
+                .remove(&k)
+                .expect("selected alternate book");
+            self.full_books.insert(key, book);
+        }
     }
 
     /// Retire all ephemeral session-scoped market state (full L2 socket books, top-of-book quotes,
@@ -5049,6 +5172,7 @@ impl View {
     pub fn retire_all_session_books(&mut self) -> usize {
         let removed = self.full_books.len();
         self.socket_books.clear();
+        self.alternate_books.clear();
         self.full_books.clear();
         self.top_quotes.clear();
         self.open_rfqs.clear();
@@ -6122,6 +6246,73 @@ mod tests {
                     balance: Q::from_u64(20),
                     postings: 1,
                 }
+        );
+    }
+
+    #[test]
+    fn published_socket_moves_once_and_carries_its_own_lineage() {
+        let mut view = View::new();
+        let m = mkt("X");
+        let level = |n| BookLevel {
+            price: Q::from_u64(42),
+            qty: Q::from_u64(n),
+        };
+        let snap = |stream_id, n| Event::BookSnapshot {
+            origin: "feed".into(),
+            stream_id,
+            listing: m.clone(),
+            extent: BookExtent::Full,
+            bids: vec![level(9), level(n), level(0)],
+            asks: vec![],
+            sequence: Some(10),
+        };
+        let add = |qty| LevelUpdate {
+            side: Side::Buy,
+            price: Q::from_u64(42),
+            qty,
+            op: LevelOp::AddDelta,
+        };
+        let change = |stream_id, seq, updates| Event::BookUpdates {
+            origin: "feed".into(),
+            stream_id,
+            listing: m.clone(),
+            updates,
+            sequence: Some(seq),
+        };
+        view.apply(1, stamp(1), &snap(0, 1));
+        view.apply(2, stamp(2), &snap(u64::MAX, 3));
+        view.apply(3, stamp(3), &change(0, 11, vec![add(Q::one())]));
+        // A duplicate sequence from the alternate cannot promote it.
+        view.apply(4, stamp(4), &change(u64::MAX, 10, vec![add(Q::one())]));
+        let active = view.book("feed", &m).unwrap();
+        assert!(active.stream_id == 0 && active.bids == [level(2)]);
+        assert_eq!(view.alternate_books.len(), 1);
+        for (seq, cut) in [(12, 3), (13, 1), (14, 5), (15, 5)] {
+            view.apply(cut, stamp(seq), &change(0, seq, vec![add(Q::one())]));
+        }
+        let active = view.book("feed", &m).unwrap();
+        assert!(active.bids == [level(6)] && active.records == [1, 3, 5].map(Mag::from_u64));
+        // First change succeeds; second disqualifies the whole batch/socket.
+        view.apply(
+            6,
+            stamp(16),
+            &change(0, 16, vec![add(Q::one()), add(Q::from_u64(8).neg())]),
+        );
+        let restored = view.book("feed", &m).unwrap();
+        assert!(
+            restored.stream_id == u64::MAX
+                && restored.records == [Mag::from_u64(2)]
+                && restored.bids == [level(3)]
+        );
+        assert_eq!(view.retire_stream_books("feed", 0), 0);
+        view.apply(7, stamp(17), &snap(0, 2));
+        assert_eq!(view.retire_stream_books("feed", 0), 1);
+        assert!(view.book("feed", &m).unwrap().bids == [level(3)]);
+        assert_eq!(view.retire_stream_books("feed", u64::MAX), 1);
+        assert!(
+            view.socket_books.is_empty()
+                && view.full_books.is_empty()
+                && view.alternate_books.is_empty()
         );
     }
 

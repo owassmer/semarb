@@ -2,9 +2,21 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 376,
-  "total_bytes": 19361084,
+  "document_count": 377,
+  "total_bytes": 19392324,
   "documents": [
+    {
+      "doc_key": "twc_climate_primary",
+      "sha256": "fdaac34e03f60aaeefd3e3f0721700e4db052636f2c9217bc1183cfb7ff5239e",
+      "file": "fdaac34e03f60aaeefd3e3f0721700e4db052636f2c9217bc1183cfb7ff5239e.json",
+      "origin": "twc",
+      "issuer": "The Weather Company",
+      "url": "https://weather.com/kalshi/api/climate/primary?date=2026-10-31",
+      "fetched_utc": "2026-12-12T22:11:39.632327+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 31240
+    },
     {
       "doc_key": "kalshi_ws_connection",
       "sha256": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
