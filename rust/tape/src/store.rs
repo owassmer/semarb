@@ -1750,7 +1750,11 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
         match rec {
             RetentionRecord::LedgerSegmentSealed { .. }
             | RetentionRecord::MarketSegmentSealed { .. } => {}
-            other => kept_non_sealed.push(other),
+            other @ (RetentionRecord::EvidencePin { .. }
+            | RetentionRecord::EvidenceRangePin { .. }
+            | RetentionRecord::PromotedEnvelope(_)
+            | RetentionRecord::SegmentPruned { .. }
+            | RetentionRecord::TornTailDropped { .. }) => kept_non_sealed.push(other),
         }
     }
 
