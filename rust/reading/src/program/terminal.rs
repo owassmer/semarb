@@ -2,7 +2,7 @@
 //! its arguments. A long or unusual subject should not reverse a known relation.
 //! Training inputs are the same source annotations and interventions as the
 //! contextual scorer. No challenge questions, answer labels or vendor keys.
-use crate::measurement::align::{tokens, Example, Head};
+use crate::align::{tokens, Example, Head};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock};
 

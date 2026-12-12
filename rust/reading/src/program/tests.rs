@@ -412,8 +412,8 @@ fn signed_difference_has_two_distinct_scoped_inputs() {
 
 #[test]
 fn cited_instants_not_caller_order_bind_exact_publications() {
+    use crate::calendar::Calendar;
     use crate::joint::{Joint, Row};
-    use crate::measurement::calendar::Calendar;
     use exact::instant::Offset;
     use exact::num::Mag;
     use exact::schema::ParamValue;
@@ -839,8 +839,8 @@ fn factorized_mixed_ladders_match_exact_in_both_directions_and_at_ties() {
 
 #[test]
 fn a_quoted_level_is_scoped_by_version_and_date_not_table_position() {
+    use crate::calendar::Calendar;
     use crate::measurement::{
-        calendar::Calendar,
         column::Columns,
         link::{quantity, Reduction},
     };

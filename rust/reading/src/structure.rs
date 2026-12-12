@@ -2,7 +2,7 @@
 //! key. A substitution changes only typed leaves; all bytes between them must agree.
 //! A transported graph is a model hypothesis with its own version and witnesses, NOT a
 //! theorem that two clauses mean the same thing. New constructions require induction.
-use crate::measurement::calendar::Calendar;
+use crate::calendar::Calendar;
 use crate::program::{compile, Node, Program};
 use crate::source_text::{PassageText, SourceText};
 use sha2::{Digest, Sha256};

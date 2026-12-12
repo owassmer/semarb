@@ -1,10 +1,8 @@
 //! A quoted column reference into a dated publication. Effective dates order the
 //! rows *inside* a given snapshot. They do not establish when that snapshot was
 //! observable. Keep the authority, header, row and cell addresses together.
-use super::{
-    calendar::Calendar,
-    link::{quantity, Reduction},
-};
+use super::link::{quantity, Reduction};
+use crate::calendar::Calendar;
 use crate::source_text::{PassageText, SourceText};
 use exact::{
     instant::{civil, Date, Offset, Time},

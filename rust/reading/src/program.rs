@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+pub use crate::quantity::numeral;
 use exact::amount::{Expr as Aggregate, Inputs, LegCombine, Rounding, ScalarExpr, Scoped};
-use exact::decimal::{self, Exponents};
 use exact::num::{Cmp, PosMag, PosQ, Q};
 
 use crate::clause::Order;
@@ -1542,37 +1542,6 @@ impl Builder<'_> {
         self.compiled.insert(at, value.clone());
         Ok(value)
     }
-}
-
-// The numeric syntax here is a decimal point and optional comma-separated groups of three.
-// Group separators are syntax, never rounding or an inferred change of scale.
-pub fn numeral(bytes: &[u8]) -> Option<Q> {
-    if !bytes.contains(&b',') {
-        return decimal::read(bytes, Exponents::None);
-    }
-    let unsigned = match bytes {
-        [b'+' | b'-', rest @ ..] => rest,
-        _ => bytes,
-    };
-    let mut parts = unsigned.split(|b| *b == b'.');
-    let mut groups = parts.next()?.split(|b| *b == b',');
-    let first = groups.next()?;
-    if !(1..=3).contains(&first.len())
-        || !first.iter().all(u8::is_ascii_digit)
-        || groups.any(|digits| digits.len() != 3 || !digits.iter().all(u8::is_ascii_digit))
-        || parts
-            .next()
-            .is_some_and(|digits| digits.is_empty() || !digits.iter().all(u8::is_ascii_digit))
-        || parts.next().is_some()
-    {
-        return None;
-    }
-    let number = bytes
-        .iter()
-        .copied()
-        .filter(|b| *b != b',')
-        .collect::<Vec<_>>();
-    decimal::read(&number, Exponents::None)
 }
 
 impl Chart<'_> {

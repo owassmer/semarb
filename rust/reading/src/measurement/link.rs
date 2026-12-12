@@ -2,43 +2,15 @@
 //! scope separately from argument sites in the publication. The source chart keeps
 //! every score, including null and negative scores; the preferred binding is a
 //! prediction. Only the enclosing governing graph can establish authority.
-use super::align::{Example, Head};
-use crate::program::{numeral, Binding, Kind, Program};
+use crate::align::{Example, Head};
+use crate::program::{Binding, Kind, Program};
 use crate::source_text::{PassageText, SourceText};
-use exact::num::{Cmp, Mag, PosMag, Sign, Q};
+use exact::num::{Cmp, PosMag, Sign, Q};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn quantity(raw: &str) -> Option<Q> {
-    let (unsigned, sign) = match raw.as_bytes().first() {
-        Some(b'-') => (&raw[1..], Sign::Neg),
-        Some(b'+') => (&raw[1..], Sign::Pos),
-        _ => (raw, Sign::Pos),
-    };
-    let Some((numerator, denominator)) = unsigned.split_once('/') else {
-        return numeral(raw.as_bytes());
-    };
-    let (whole, part) = match numerator.split_once(['-', '‑', '‐']) {
-        Some(pair) => pair,
-        None => ("0", numerator),
-    };
-    let magnitude = |s: &str| -> Option<Mag> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        Some(s.bytes().fold(Mag::zero(), |x, b| {
-            x.mul(&Mag::from_u64(10))
-                .add(&Mag::from_u64(u64::from(b - b'0')))
-        }))
-    };
-    let divisor = magnitude(denominator)?;
-    Some(Q::from_ratio(
-        sign,
-        magnitude(whole)?.mul(&divisor).add(&magnitude(part)?),
-        PosMag::from_mag(divisor)?,
-    ))
-}
+pub use crate::quantity::quantity;
 
 pub struct Aligner {
     operation: Head<4>,
@@ -104,7 +76,8 @@ impl Aligner {
             .chain_update(b"SemArb:alignment:v1\0")
             .chain_update(parser);
         for content in [
-            include_str!("align.rs"),
+            include_str!("../align.rs"),
+            include_str!("../quantity.rs"),
             include_str!("link.rs"),
             include_str!("separation.rs"),
             include_str!("column.rs"),

@@ -18,12 +18,15 @@
 //! - [`relation`]: the seven-way question the relation graph is made of, its two orders, their
 //!   pool, and the probability each joint outcome is empty.
 
+mod align;
 pub mod archive;
 #[cfg(feature = "encoder")]
 pub mod attachment;
 #[cfg(feature = "encoder")]
 pub mod boundary;
+pub mod calendar;
 pub mod clause;
+pub mod combination;
 pub mod comparison;
 pub mod corpus;
 pub mod decision;
@@ -48,6 +51,7 @@ pub mod prefill;
 pub mod processor;
 #[cfg(feature = "encoder")]
 pub mod program;
+pub mod quantity;
 pub mod relation;
 pub mod rules;
 pub mod safetensors;

@@ -3,10 +3,10 @@
 //! labels in the challenge. Every prediction is addressable and reproducible.
 use exact::num::{Mag, Q};
 use reading::{
+    calendar::Calendar,
     corpus::Document,
     induction::Parser,
     measurement::{
-        calendar::Calendar,
         column::Columns,
         link::{exercise, quantity, Aligner, Definition, Reduction},
         projection::{Alternative, Factor},

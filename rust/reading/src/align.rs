@@ -3,7 +3,7 @@
 //! another argument of the very same sentence. The feature map is the tensor product
 //! of a declaration and a candidate's lexical context, not a product of probabilities.
 //! No product codes, source names, dates, settlement labels or magnitudes as features.
-use super::link::quantity;
+use crate::quantity::quantity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -187,13 +187,31 @@ pub(crate) struct Head<const N: usize> {
     // question, not a dense allocation over every possible feature pair.
     coefficients: Vec<Vec<[i64; N]>>,
     numbers: bool,
+    antecedents: bool,
 }
 
-fn contexts(raw: &str, words: &[Token], numbers: bool, mut visit: impl FnMut(usize, Vec<String>)) {
+fn contexts(
+    raw: &str,
+    words: &[Token],
+    numbers: bool,
+    antecedents: bool,
+    mut visit: impl FnMut(usize, Vec<String>),
+) {
     for part in fragments(raw, words) {
         for i in part.clone() {
             if words[i].numeric == numbers {
-                visit(i, attributes(&words[part.clone()], i - part.start));
+                let mut attrs = attributes(&words[part.clone()], i - part.start);
+                if antecedents {
+                    // The same conclusion can follow a different antecedent.
+                    // Include the complete left constituent as well as the right.
+                    for (offset, token) in words[part.start..i].iter().rev().enumerate() {
+                        attrs.push(format!(
+                            "antecedent:{}:{offset}:{}",
+                            words[i].form, token.form
+                        ));
+                    }
+                }
+                visit(i, attrs);
             }
         }
     }
@@ -214,7 +232,16 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> i64 {
 }
 
 impl<const N: usize> Head<N> {
+    #[cfg(feature = "encoder")]
     pub fn fit(training: &[Example<'_>], numbers: bool, epochs: usize) -> Result<Self, String> {
+        Self::fit_scoped(training, numbers, false, epochs)
+    }
+    pub fn fit_scoped(
+        training: &[Example<'_>],
+        numbers: bool,
+        antecedents: bool,
+        epochs: usize,
+    ) -> Result<Self, String> {
         let mut queries = Vec::new();
         let mut events = Vec::new();
         let mut index = BTreeMap::new();
@@ -243,7 +270,7 @@ impl<const N: usize> Head<N> {
                     return Err(format!("invalid role or token {raw:?}"));
                 }
             }
-            contexts(example.body, &words, numbers, |i, attrs| {
+            contexts(example.body, &words, numbers, antecedents, |i, attrs| {
                 let span = &words[i].span;
                 let label = match marks.remove(&(span.start, span.end)) {
                     Some(channel) => channel,
@@ -310,6 +337,7 @@ impl<const N: usize> Head<N> {
             index,
             coefficients,
             numbers,
+            antecedents,
         })
     }
 
@@ -319,7 +347,7 @@ impl<const N: usize> Head<N> {
         let mut cache = vec![None; self.coefficients.len()];
         let words = tokens(body);
         let mut sites = Vec::new();
-        contexts(body, &words, self.numbers, |i, attrs| {
+        contexts(body, &words, self.numbers, self.antecedents, |i, attrs| {
             let mut scores = [0; N];
             for name in attrs {
                 if let Some(&feat) = self.index.get(&name) {
