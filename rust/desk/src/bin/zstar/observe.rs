@@ -14,6 +14,7 @@ use tape::blob::digest_hex;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+    Sync,
     Advance,
     Issue {
         role: String,
@@ -63,6 +64,7 @@ impl Observer {
         }
         let tape = digest_hex(&self.journal.tape_identity());
         match cmd {
+            Command::Sync => Ok(json!({"tape":tape,"cut":cut,"plan":digest_hex(&self.plan.0),"issues":self.journal.entries().len()})),
             Command::Advance => {
                 let mut results = Vec::new();
                 for entry in self.journal.entries() {

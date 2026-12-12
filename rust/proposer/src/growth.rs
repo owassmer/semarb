@@ -439,6 +439,10 @@ fn moments_as_actions(
     }).collect()
 }
 
+mod release;
+mod robust;
+pub use release::{solve_release, verify_release, ReleaseSolution};
+
 /// Produce an executable exact policy certificate from occurrence-bound economic outcomes.
 /// Candidate search uses the existing semi-Markov LP, then a shared policy is evaluated under
 /// every whole law. A favorable recurrent class never stands in for the initial-state guarantee.
@@ -453,46 +457,11 @@ pub fn solve_certified_policy(
     use crate::qmath::verdict_to_result;
 
     let moments = verdict_to_result(derive_policy_moments(model, log_terms))?;
-    let proposal = solve_semi_markov_log_growth(model.states.len(), &moments_as_actions(model, &moments[0], false)?)?;
-    let mut policy = vec![Q::zero(); model.actions.len()];
-    for state in 0..model.states.len() {
-        let representative = model.states.iter().position(|s| s.information_class == model.states[state].information_class)
-            .ok_or_else(|| ProposerError::InvalidInput("information class has no state".to_owned()))?;
-        let mut mass = Q::zero();
-        let mut first = None;
-        for (a, action) in model.actions.iter().enumerate() {
-            if action.from_state == representative {
-                mass = mass.add(&proposal.occupancy_mu[a]);
-                if first.is_none() { first = Some(action.decision_id); }
-            }
-        }
-        let first = first.ok_or_else(|| ProposerError::InvalidInput("state has no available action".to_owned()))?;
-        for (a, action) in model.actions.iter().enumerate() {
-            if action.from_state == state {
-                let reference = model.actions.iter().position(|candidate|
-                    candidate.from_state == representative && candidate.decision_id == action.decision_id)
-                    .ok_or(ProposerError::Rejected(exact::certificate::RejectReason::PolicyInformationMismatch))?;
-                policy[a] = if mass.is_zero() {
-                    if action.decision_id == first { Q::one() } else { Q::zero() }
-                } else {
-                    q_div(&proposal.occupancy_mu[reference], &mass)?
-                };
-            }
-        }
-    }
-    let mut occupancy = Vec::new();
-    let mut lower_bias = Vec::new();
-    let mut lower_rate: Option<Q> = None;
+    let robust::Candidate { policy, occupancy, lower_bias, lower_rate } = robust::propose(model, &moments)?;
     let mut upper_rate: Option<Q> = None;
     let mut upper_bias = Vec::new();
     let mut upper_law = 0;
     for (law, law_moments) in moments.iter().enumerate() {
-        let (mu, rate, bias) = fixed_policy_witness(model, law_moments, &policy)?;
-        if lower_rate.as_ref().is_none_or(|current| q_lt(&rate, current)) {
-            lower_rate = Some(rate);
-        }
-        occupancy.push(mu);
-        lower_bias.push(bias);
         let upper = solve_semi_markov_log_growth(model.states.len(), &moments_as_actions(model, law_moments, true)?)?;
         if upper_rate.as_ref().is_none_or(|current| q_lt(&upper.optimal_growth_rho, current)) {
             upper_rate = Some(upper.optimal_growth_rho);
@@ -502,7 +471,7 @@ pub fn solve_certified_policy(
     }
     let witness = PolicyWitness {
         action_probability: policy, occupancy, lower_bias, upper_law, upper_bias,
-        lower_rate: lower_rate.ok_or(ProposerError::EmptyWorldSet)?,
+        lower_rate,
         upper_rate: upper_rate.ok_or(ProposerError::EmptyWorldSet)?, maximum_gap: maximum_gap.clone(),
     };
     let checked = verdict_to_result(check_policy_certificate(model, &witness, log_terms))?;

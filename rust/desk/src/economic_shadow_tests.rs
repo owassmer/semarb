@@ -142,6 +142,230 @@ fn recorded_market() -> (Fold, EconomicInput, NativeDomain) {
     (fold, input, funded)
 }
 
+#[test]
+fn retained_pmus_wire_baskets_share_one_atomic_reservation() {
+    use crate::economic::reserve::{Basket, Limit, Refusal, Reservations};
+    let (fold, input, _) = recorded_market();
+    let native = input
+        .orders
+        .iter()
+        .find(|o| matches!(o.side, Side::Buy))
+        .unwrap();
+    let order = evaluate_order(native, &Q::one()).unwrap().unwrap();
+    assert_eq!(qs(&order.limit_price), "11/50");
+    assert_eq!(order.route_uses.len(), 2);
+    let offers = [order.clone()];
+    let basket = |id_prefix| Basket {
+        orders: &offers,
+        id_prefix,
+        deadline_monotonic_ns: 1000,
+    };
+    let book = Reservations::compile(fold.view(), &[basket("left"), basket("right")]).unwrap();
+    // The attested dollar figure is not inception proof or a loss word.
+    assert!(matches!(
+        crate::decide::build_economic_order_submissions(&book, 0),
+        Err(Refusal::MissingAuthority)
+    ));
+    assert!(matches!(
+        book.reserve_shadow(0, 1000),
+        Err(Refusal::Deadline)
+    ));
+    let receipt = book
+        .reserve_shadow(0, 10)
+        .expect("complete conditional basket");
+    assert_eq!(receipt.order_sha256.len(), 1);
+    assert!(receipt
+        .debits
+        .iter()
+        .any(|(key, q)| *key == Limit::Cash(native.pool_id) && *q == order.worst_debit));
+    assert_eq!(receipt.debits.len(), 5);
+    assert!(matches!(
+        book.reserve_shadow(0, 11),
+        Err(Refusal::AlreadyReserved)
+    ));
+    let before = book.remaining();
+    assert!(matches!(
+        book.reserve_shadow(1, 12),
+        Err(Refusal::Short(Limit::Route(_)))
+    ));
+    assert!(
+        book.remaining() == before,
+        "route refusal must not burn staged cash"
+    );
+    assert!(Reservations::compile(fold.view(), &[basket("left"), basket("left")]).is_err());
+    let mut changed = offers.clone();
+    changed[0].worst_debit = Q::zero();
+    assert!(Reservations::compile(
+        fold.view(),
+        &[Basket {
+            orders: &changed,
+            ..basket("bad-debit")
+        }]
+    )
+    .is_err());
+    changed = offers.clone();
+    changed[0].route_uses.pop();
+    assert!(Reservations::compile(
+        fold.view(),
+        &[Basket {
+            orders: &changed,
+            ..basket("hidden-use")
+        }]
+    )
+    .is_err());
+    changed = offers.clone();
+    changed[0].provenance.epoch += 1;
+    assert!(Reservations::compile(
+        fold.view(),
+        &[Basket {
+            orders: &changed,
+            ..basket("stale")
+        }]
+    )
+    .is_err());
+    // Both users see the same one-tenth contract offered at .20. Only one
+    // can consume that route, even if the deeper .22 level remains large.
+    let concurrent = Reservations::compile(fold.view(), &[basket("a"), basket("b")]).unwrap();
+    let go = std::sync::Barrier::new(2);
+    let race = |i| {
+        go.wait();
+        concurrent.reserve_shadow(i, 20).is_ok()
+    };
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| race(0));
+        let two = race(1);
+        assert_ne!(one.join().unwrap(), two);
+    });
+    if std::env::var_os("SEMARB_ECONOMIC_PROFILE").is_some() {
+        use std::time::Instant;
+        let mut success = Vec::new();
+        let mut refused = Vec::new();
+        for _ in 0..10000 {
+            // Independent trials of the same observed cut, not recycled cash.
+            let trial =
+                Reservations::trial(fold.view(), &input, &[basket("a"), basket("b")]).unwrap();
+            let start = Instant::now();
+            let receipt = trial.reserve_shadow(0, 20).unwrap();
+            success.push(start.elapsed().as_nanos());
+            assert_eq!(receipt.debits.len(), 5);
+            let start = Instant::now();
+            let result = trial.reserve_shadow(1, 21);
+            refused.push(start.elapsed().as_nanos());
+            assert!(matches!(result, Err(Refusal::Short(Limit::Route(_)))));
+        }
+        for (lane, mut times) in [("admit", success), ("refuse", refused)] {
+            times.sort_unstable();
+            eprintln!(
+                "reservation {lane} wall ns n=10000 p50={} p99={} p99.9={} max={}",
+                times[4999], times[9899], times[9989], times[9999]
+            );
+        }
+    }
+}
+
+/// Real PMUS book, schedule, and keeper cash. The fill/settlement coupling and
+/// clock are deliberately changed between controls, not observed executions.
+#[test]
+fn retained_pmus_release_values_joint_toxicity_and_rejects_censoring() {
+    use crate::economic::release::compile;
+    use crate::settlement::response::{Basket, Fill, Law, Leg, Path};
+    let (fold, input, domain) = recorded_market();
+    let native = input
+        .orders
+        .iter()
+        .find(|o| matches!(o.side, Side::Buy))
+        .unwrap();
+    let price = native.levels[1].price.clone();
+    let leg = Leg {
+        origin: native.origin.clone(),
+        listing: scoped_key(native.listing.id()),
+        side: Side::Buy,
+        limit: price.clone(),
+        quantity: Q::from_u64(2),
+        condition: "limit_gtc".into(),
+        book_seq: Some(native.provenance.cut),
+    };
+    let path = |settlement_row, fills| Path {
+        settlement_row,
+        fills,
+        elapsed_ns: 60_000_000_000,
+        released: true,
+        successor: "settled".into(),
+    };
+    let partial = || {
+        vec![vec![Fill {
+            quantity: Q::one(),
+            price: price.clone(),
+            elapsed_ns: 1_000_000,
+            role: view::TermRole::Taker,
+        }]]
+    };
+    let mut menu = vec![
+        Basket {
+            tag: "hold".into(),
+            legs: vec![],
+            outcomes: vec![path(0, vec![]), path(1, vec![])],
+        },
+        Basket {
+            tag: "two".into(),
+            legs: vec![leg],
+            outcomes: vec![
+                path(0, partial()),
+                path(0, vec![vec![]]),
+                path(1, partial()),
+                path(1, vec![vec![]]),
+            ],
+        },
+    ];
+    let half = number_q("1/2");
+    let law = |probs| Law {
+        id: [4; 32],
+        vertex: 0,
+        probabilities: vec![vec![half.clone(); 2], probs],
+    };
+    let gap = number_q("1/10000000");
+    let compare =
+        |menu: &[Basket], law: Law| compile(fold.view(), &input, &domain, menu, &[law], 4, &gap);
+    let independent = compare(&menu, law(vec![number_q("1/4"); 4])).expect("independent control");
+    assert!(independent.solution.lower.is_positive());
+    assert!(independent.solution.action_probability == [Q::zero(), Q::one()]);
+    let postings = &independent.policy.model.actions[1].outcomes[0].pool_paths[0].postings;
+    assert_eq!(postings.len(), 2);
+    assert!(
+        postings[0].posting.amount.neg().sub(&price).is_positive(),
+        "fee must survive lowering"
+    );
+    assert!(postings[1].posting.amount.is_zero());
+    let toxic = || law(vec![half.clone(), Q::zero(), Q::zero(), half.clone()]);
+    let selected = compare(&menu, toxic()).expect("same marginals; only losing trades fill");
+    assert!(selected.solution.action_probability == [Q::one(), Q::zero()]);
+    assert!(selected.solution.lower.is_zero() && selected.solution.upper.is_zero());
+    // A zero-mass path is still a physical path. No converting the horizon to release.
+    menu[1].outcomes[2].released = false;
+    assert!(compare(&menu, toxic()).is_err());
+    // Even without a release date, the gross terminal loss under toxic fills
+    // is identified: half of paths lose the 22-cent purchase, half never fill.
+    let mut censored = menu;
+    for path in &mut censored[1].outcomes {
+        path.released = false;
+    }
+    let diagnostic =
+        crate::economic::release::sensitivity(fold.view(), &domain, &censored, &[toxic()]).unwrap();
+    let row = &diagnostic[1]["laws"][0];
+    assert_eq!(row["fill_probability"], "1/2");
+    assert_eq!(row["censored_probability"], "1");
+    assert_eq!(
+        row["expected_terminal_pnl_before_charges"][0]["gross"],
+        "-11/100"
+    );
+    let mut menu = censored;
+    for path in &mut menu[1].outcomes {
+        path.released = true;
+    }
+    menu[1].outcomes[2].fills[0][0].quantity = Q::from_u64(3);
+    assert!(compare(&menu, toxic()).is_err());
+}
+
 fn diagnostic_survivor(id: u8, probabilities: &[Q]) -> Survivor {
     Survivor {
         id: [id; 32],

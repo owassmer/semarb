@@ -150,6 +150,136 @@ fn proposer_keeps_the_losing_recurrent_class_in_its_lower_bound() {
 }
 
 #[test]
+fn crossed_laws_mix_complete_decisions_not_positions_or_marginal_returns() {
+    let action = |id, elapsed: Q| PolicyAction {
+        from_state: 0,
+        decision_id: id,
+        outcomes: vec![
+            outcome(0, elapsed.clone(), vec![Q::one()]),
+            outcome(0, elapsed, vec![q(1, 4).neg()]),
+        ],
+    };
+    let up = vec![Q::one(), Q::zero()];
+    let down = vec![Q::zero(), Q::one()];
+    let mut model = PolicyModel {
+        coordinates: PolicyCoordinates::CapitalNormalized,
+        states: vec![state(1)],
+        actions: vec![
+            action(8, Q::one()),
+            action(2, Q::from_u64(3)),
+            PolicyAction {
+                from_state: 0,
+                decision_id: 6,
+                outcomes: vec![outcome(0, Q::one(), vec![])],
+            },
+        ],
+        laws: vec![
+            PolicyLaw {
+                law_id: 1,
+                probabilities: vec![up.clone(), down.clone(), vec![Q::one()]],
+            },
+            PolicyLaw {
+                law_id: 2,
+                probabilities: vec![down, up, vec![Q::one()]],
+            },
+        ],
+    };
+    for _ in 0..2 {
+        let s = solve_certified_policy(&model, 9, &Q::one()).unwrap();
+        assert!(s.checked.action_probability == [q(1, 2), q(1, 2), Q::zero()]);
+        // E log W / E time = log(3/2)/4, not the mean of per-leg rates.
+        assert!(s.checked.lower_rate.sub(&q(101, 1000)).is_positive());
+        assert!(s.checked.lower_rate.sub(&q(102, 1000)).is_negative());
+        let mut unpaired = s.witness;
+        unpaired.action_probability = vec![Q::one(), Q::zero(), Q::zero()];
+        assert!(!matches!(
+            check_policy_certificate(&model, &unpaired, 9),
+            Verdict::Established { .. }
+        ));
+        model.laws.reverse();
+    }
+    // Zero probability cannot hide an insolvent intra-action posting.
+    model.actions[0].outcomes.push(outcome(
+        0,
+        Q::one(),
+        vec![Q::from_u64(2).neg(), Q::from_u64(3)],
+    ));
+    for law in &mut model.laws {
+        law.probabilities[0].push(Q::zero());
+    }
+    assert!(matches!(
+        solve_certified_policy(&model, 9, &Q::one()),
+        Err(ProposerError::Refuted {
+            kind: WitnessKind::PoolShortfall,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn native_release_separates_clock_uncertainty_from_compounding() {
+    use proposer::growth::{solve_release, verify_release};
+    let mut high = state(2);
+    high.pools[0].opening_cash = q(2, 1);
+    let mut low = state(3);
+    low.pools[0].opening_cash = q(3, 4);
+    let choices = |id, win, lose| PolicyAction {
+        from_state: 0,
+        decision_id: id,
+        outcomes: vec![
+            outcome(1, q(win, 1), vec![Q::one()]),
+            outcome(2, q(lose, 1), vec![q(1, 4).neg()]),
+            outcome(0, Q::one(), vec![]),
+        ],
+    };
+    let up = vec![Q::one(), Q::zero(), Q::zero()];
+    let down = vec![Q::zero(), Q::one(), Q::zero()];
+    let mut model = PolicyModel {
+        coordinates: PolicyCoordinates::NativeBalances,
+        states: vec![state(1), high, low],
+        actions: vec![
+            choices(1, 1, 3),
+            choices(2, 4, 2),
+            PolicyAction {
+                from_state: 0,
+                decision_id: 3,
+                outcomes: vec![outcome(0, Q::one(), vec![])],
+            },
+        ],
+        laws: vec![
+            PolicyLaw {
+                law_id: 1,
+                probabilities: vec![up.clone(), down.clone(), vec![Q::one()]],
+            },
+            PolicyLaw {
+                law_id: 2,
+                probabilities: vec![down, up, vec![Q::one()]],
+            },
+        ],
+    };
+    let gap = q(1, 10000);
+    let mut solution = solve_release(&model, 6, &gap).unwrap();
+    verify_release(&model, &solution, &gap).unwrap();
+    assert!(solution.lower.sub(&q(57, 1000)).is_positive());
+    assert!(solution.upper.sub(&q(14, 100)).is_negative());
+    assert!(solution.action_probability[0].sub(&q(1, 2)).is_negative());
+    assert!(solution.action_probability[2].is_zero());
+    solution.upper_weights.swap(0, 1);
+    assert!(verify_release(&model, &solution, &gap).is_err());
+    solution.upper_weights.swap(0, 1);
+    solution.action_probability = vec![Q::one(), Q::zero(), Q::zero()];
+    assert!(verify_release(&model, &solution, &gap).is_err());
+    model.actions[1].outcomes[2] = outcome(0, Q::one(), vec![q(2, 1).neg(), q(2, 1)]);
+    assert!(matches!(
+        solve_release(&model, 6, &gap),
+        Err(ProposerError::Refuted {
+            kind: WitnessKind::PoolShortfall,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn proposer_evaluates_one_candidate_under_both_whole_laws() {
     let positive = outcome(0, Q::one(), vec![Q::one()]);
     let negative = outcome(0, Q::one(), vec![q(1, 2).neg()]);
@@ -181,8 +311,15 @@ fn proposer_evaluates_one_candidate_under_both_whole_laws() {
     };
     let solution = solve_certified_policy(&model, 8, &q(2, 1))
         .expect("a valid common policy can have a wide robust bracket");
-    assert!(solution.checked.lower_rate.is_negative());
-    assert!(solution.witness.action_probability == vec![Q::one(), Q::zero()]);
+    // Either law-specific optimizer loses log(2) under the other law. Draw
+    // between whole baskets, never buy the union of the two positive weights.
+    assert!(solution
+        .checked
+        .lower_rate
+        .abs()
+        .sub(&q(1, 1_000_000))
+        .is_negative());
+    assert!(solution.witness.action_probability == vec![q(1, 2), q(1, 2)]);
     assert!(solution.witness.occupancy[0] == solution.witness.occupancy[1]);
     assert!(matches!(
         solve_certified_policy(&model, 8, &q(1, 1_000_000)),

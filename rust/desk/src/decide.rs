@@ -471,16 +471,38 @@ impl ShadowAssessment {
             proposal,
             reading,
         )?;
-        let blobs = checked.desk.blob_store();
-        let corpus = Corpus::from_view_with_loader(checked.desk.view(), |digest| {
-            blobs.get_verified(digest)
-        })?;
-        let compiled =
-            crate::economic::shadow::native_domain(checked.desk.view(), &corpus, proposal)?;
-        if compiled != checked.issue.manifest.domain {
+        let assessment = Self { checked };
+        assessment.checked_corpus()?;
+        Ok(assessment)
+    }
+
+    fn checked_corpus(&self) -> Result<Corpus, String> {
+        let blobs = self.desk().blob_store();
+        let corpus =
+            Corpus::from_view_with_loader(self.view(), |digest| blobs.get_verified(digest))?;
+        let domain = &self.issue().manifest.domain;
+        let compiled = crate::economic::shadow::native_domain(self.view(), &corpus, domain)?;
+        if compiled != *domain {
             return Err("issued law differs from the independently compiled native domain".into());
         }
-        Ok(Self { checked })
+        Ok(corpus)
+    }
+
+    /// Lend the verified desk only for this assessment, then return it unchanged
+    /// to the forward cursor. A refusal must not discard the consumed prefix.
+    pub(crate) fn visit_checked<T>(
+        checked: crate::settlement::journal::CheckedAssessment,
+        consume: impl FnOnce(Result<(&Self, &Corpus), String>) -> T,
+    ) -> (crate::Desk, T) {
+        let assessment = Self { checked };
+        let corpus = assessment.checked_corpus();
+        let result = consume(
+            corpus
+                .as_ref()
+                .map(|c| (&assessment, c))
+                .map_err(Clone::clone),
+        );
+        (assessment.checked.desk, result)
     }
 
     pub fn desk(&self) -> &crate::Desk {
@@ -1670,46 +1692,15 @@ pub fn build_order_submissions(
     Ok(payloads)
 }
 
-/// Emit the jointly checked native selection through the existing source-declared wire encoder.
-/// A static completed-portfolio valuation alone cannot authorize a growth act. Custody still
-/// recomputes native funding, source conservation, shared capacity and the current loss word.
-pub fn build_economic_order_submissions(
-    decision: &crate::economic::EconomicDecision,
-    view: &View,
-    at: &UtcInstant,
-    deadline_monotonic_ns: u64,
-    id_prefix: &str,
-) -> Result<Vec<Vec<u8>>, String> {
-    if decision.cut != view.cut_u64() {
-        return Err(
-            "economic decision requires recompilation at the current evidence cut".to_owned(),
-        );
-    }
-    if !decision.admitted || decision.portfolio.is_none() || decision.policy.is_none() {
-        return Err("joint growth admission requires conserved cash, all-fill-path funding and a source-bound release/transition policy".to_owned());
-    }
-    decision
-        .selected
-        .iter()
-        .enumerate()
-        .map(|(index, order)| {
-            let intent = OutboundOrderIntent {
-                origin: order.origin.clone(),
-                account: order.account.clone(),
-                client_order_id: format!("{id_prefix}-{index}"),
-                listing_code: String::from_utf8_lossy(order.listing.id().code()).into_owned(),
-                intent: view::OrderIntent::from_two_way_side(order.side),
-                qty: order.quantity.clone(),
-                limit_price: order.limit_price.clone(),
-                worst_debit: order.worst_debit.clone(),
-                worst_loss: order.worst_debit.clone(),
-                time_in_force: TimeInForce::ImmediateOrCancel,
-                post_only: false,
-                deadline_monotonic_ns,
-            };
-            encode_order_submission(view, &intent, at)
-        })
-        .collect()
+/// Consume a previously compiled whole basket. A mutable display decision is
+/// not a capability, even if it repeats the current cut and claims admission.
+/// The caller must share one reservation book across all competing moves.
+/// Custody independently checks the wire, deadline, live word and durable WAL.
+pub fn build_economic_order_submissions<'a>(
+    reservations: &'a crate::economic::reserve::Reservations<'_>,
+    index: usize,
+) -> Result<&'a [Vec<u8>], crate::economic::reserve::Refusal> {
+    reservations.funded_wires(index, tape::clock::now().monotonic_ns)
 }
 
 /// Format a human-readable one-line summary for one `ScopeDecision`.

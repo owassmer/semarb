@@ -198,9 +198,18 @@ impl Desk {
     /// Same canonical transition, moving out the decoded events and raw receipt
     /// rather than recovering a timestamp from the view's running maximum.
     pub(crate) fn step_with_events(&mut self) -> Result<Option<intake::FoldOutcome>, DeskError> {
+        self.step_observed(|_| Ok(()))
+    }
+
+    /// Let an audit cursor commit exactly the envelope about to enter the canonical fold.
+    pub(crate) fn step_observed(
+        &mut self,
+        observe: impl FnOnce(&tape::record::Envelope) -> Result<(), DeskError>,
+    ) -> Result<Option<intake::FoldOutcome>, DeskError> {
         let Some(env) = self.reader.read_next().map_err(DeskError::Tape)? else {
             return Ok(None);
         };
+        observe(&env)?;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
             monotonic_ns: env.stamp.monotonic_ns,
