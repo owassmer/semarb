@@ -203,6 +203,42 @@ theorem position_after_spec (current : num.Q) (change : conservation.PositionCha
   unfold conservation.position_after
   exact spec_mono (q_add_spec current change.quantity hc hd hcap) (fun r h => ⟨h.1, h.2.1⟩)
 
+/-- Claim valuation is computed from its two source coordinates, with no independent mark. -/
+theorem claim_value_spec (position : conservation.ClaimPosition) (unitPayoff : num.Q)
+    (hq : QWF position.quantity) (he : QWF position.cash_entitlement) (hp : QWF unitPayoff)
+    (hcap : 2 * (qLimbs position.quantity + qLimbs unitPayoff +
+      qLimbs position.cash_entitlement) + 4 < Usize.max) :
+    conservation.claim_value position unitPayoff ⦃ result =>
+      absQ result = World.Conservation.claimValue (absQ position.quantity)
+        (absQ position.cash_entitlement) (absQ unitPayoff) ∧ QWF result ∧
+      qLimbs result ≤ qLimbs position.quantity + qLimbs unitPayoff +
+        qLimbs position.cash_entitlement + 1 ⦄ := by
+  unfold conservation.claim_value
+  apply WP.spec_bind (q_mul_spec position.quantity unitPayoff hq hp (by omega))
+  intro part ⟨hv, hvwf, hvl⟩
+  refine spec_mono (q_add_spec part position.cash_entitlement hvwf he (by omega)) ?_
+  rintro result ⟨hr, hrwf, hrl⟩
+  exact ⟨by rw [hr, hv]; rfl, hrwf, by omega⟩
+
+/-- An occurrence changes quantity and fixed entitlement separately, including at zero net
+quantity. Acquisition cost is not substituted for either coordinate. -/
+theorem claim_after_spec (position change : conservation.ClaimPosition)
+    (hpq : QWF position.quantity) (hpe : QWF position.cash_entitlement)
+    (hcq : QWF change.quantity) (hce : QWF change.cash_entitlement)
+    (hqcap : 2 * (qLimbs position.quantity + qLimbs change.quantity) + 4 < Usize.max)
+    (hecap : 2 * (qLimbs position.cash_entitlement + qLimbs change.cash_entitlement) + 4 < Usize.max) :
+    conservation.claim_after position change ⦃ result =>
+      QWF result.quantity ∧ QWF result.cash_entitlement ∧
+      absQ result.quantity = absQ position.quantity + absQ change.quantity ∧
+      absQ result.cash_entitlement = absQ position.cash_entitlement + absQ change.cash_entitlement ⦄ := by
+  unfold conservation.claim_after
+  apply WP.spec_bind (q_add_spec position.quantity change.quantity hpq hcq hqcap)
+  intro quantity ⟨hq, hqwf, _⟩
+  apply WP.spec_bind (q_add_spec position.cash_entitlement change.cash_entitlement hpe hce hecap)
+  intro entitlement ⟨he, hewf, _⟩
+  rw [spec_ok]
+  exact ⟨hqwf, hewf, hq, he⟩
+
 /-- Resource bounds concern representation capacity, not financial admissibility. -/
 def SumResources (postings : Slice num.Q) (B : Nat) : Prop :=
   postings.val.length < Usize.max ∧
@@ -257,6 +293,73 @@ theorem sum_postings_spec (postings : Slice num.Q) (B : Nat)
       exact ⟨htwf, by simpa [hieq] using ht, by simpa [hieq] using htl⟩
   · exact ⟨by simp, hzwf, by simp [hz], by simp [hzlimbs]⟩
 
+/-- The remaining receivable subtracts all and only the supplied signed cash applications.
+Their source binding and uniqueness are the same separate obligations as account conservation. -/
+theorem unsettled_cash_spec (entitlement : num.Q) (applications : Slice num.Q) (B : Nat)
+    (he : QWF entitlement) (ha : ∀ q ∈ applications.val, QWF q)
+    (resources : SumResources applications B)
+    (hcap : 2 * (qLimbs entitlement + applications.val.length * (B + 1)) + 4 < Usize.max) :
+    conservation.unsettled_cash entitlement applications ⦃ result =>
+      absQ result = World.Conservation.unsettledCash (absQ entitlement)
+        (applications.val.map absQ) ∧ QWF result ∧
+      qLimbs result ≤ qLimbs entitlement + applications.val.length * (B + 1) + 1 ⦄ := by
+  unfold conservation.unsettled_cash
+  apply WP.spec_bind (sum_postings_spec applications B ha resources)
+  intro total ⟨htwf, ht, htl⟩
+  refine spec_mono (q_sub_spec entitlement total he htwf (by omega)) ?_
+  rintro result ⟨hr, hrwf, hrl⟩
+  exact ⟨by rw [hr, ht]; rfl, hrwf, by omega⟩
+
+def RemainingCommitmentSpec (cap paid : ℚ) : certificate.Verdict num.Q → Prop
+  | .Established remaining => QWF remaining ∧ 0 ≤ cap ∧ paid ≤ cap ∧
+      absQ remaining = cap - paid
+  | .Refuted kind loc violation => kind = .ReserveTransition ∧ loc = .Index 0#usize ∧
+      QWF violation ∧ 0 ≤ cap ∧ 0 < absQ violation ∧ absQ violation = paid - cap
+  | .Rejected reason => reason = .InvalidContinuation ∧ cap < 0
+
+/-- The exact receiving boundary derives the residual of a cumulative cap; it does not certify
+that cap's source coverage. In particular, an overdraw is refuted rather than clamped to zero. -/
+theorem remaining_commitment_spec (cap paid : num.Q) (hc : QWF cap) (hp : QWF paid)
+    (hcap : 2 * (qLimbs cap + qLimbs paid) + 4 < Usize.max) :
+    conservation.remaining_commitment cap paid ⦃ result =>
+      RemainingCommitmentSpec (absQ cap) (absQ paid) result ⦄ := by
+  unfold conservation.remaining_commitment
+  apply WP.spec_bind (q_is_negative_spec cap hc)
+  intro negative hn
+  by_cases hnegative : negative = true
+  · rw [ite_eq_left hnegative, spec_ok]
+    exact ⟨rfl, hn.mp hnegative⟩
+  · rw [ite_eq_right hnegative]
+    have hcn : 0 ≤ absQ cap := le_of_not_gt (fun h => hnegative (hn.mpr h))
+    apply WP.spec_bind (q_sub_spec cap paid hc hp hcap)
+    intro remaining ⟨hr, hrwf, _⟩
+    apply WP.spec_bind (q_is_negative_spec remaining hrwf)
+    intro overdraw ho
+    by_cases hoverdraw : overdraw = true
+    · rw [ite_eq_left hoverdraw]
+      apply WP.spec_bind (q_neg_spec remaining hrwf)
+      intro violation ⟨hv, hvwf, _⟩
+      rw [spec_ok]
+      exact ⟨rfl, rfl, hvwf, hcn, by rw [hv]; linarith [ho.mp hoverdraw],
+        by rw [hv, hr]; ring⟩
+    · rw [ite_eq_right hoverdraw, spec_ok]
+      have hrn : 0 ≤ absQ remaining := le_of_not_gt (fun h => hoverdraw (ho.mpr h))
+      exact ⟨hrwf, hcn, by linarith, hr⟩
+
+theorem remaining_commitment_positive (cap paid : num.Q) (hc : QWF cap) (hp : QWF paid)
+    (hcap : 2 * (qLimbs cap + qLimbs paid) + 4 < Usize.max)
+    (hcn : 0 ≤ absQ cap) (hpaid : absQ paid ≤ absQ cap) :
+    ∃ remaining, conservation.remaining_commitment cap paid = ok (.Established remaining) ∧
+      QWF remaining ∧ absQ remaining = absQ cap - absQ paid := by
+  obtain ⟨result, hresult, hspec⟩ := exists_ok_of_spec (remaining_commitment_spec cap paid hc hp hcap)
+  cases result with
+  | Established remaining => exact ⟨remaining, hresult, hspec.1, hspec.2.2.2⟩
+  | Rejected reason => exact False.elim ((not_lt_of_ge hcn) hspec.2)
+  | Refuted kind loc violation =>
+    have hpositive := hspec.2.2.2.2.1
+    have hvalue := hspec.2.2.2.2.2
+    exact False.elim (by linarith)
+
 def ContinuationSpec (before debit after : ℚ) : certificate.Verdict num.Q → Prop
   | .Established slack => QWF slack ∧ 0 ≤ before ∧ 0 ≤ after ∧
       debit + after ≤ before ∧ absQ slack = before - (debit + after)
@@ -271,35 +374,25 @@ theorem check_continuation_transition_spec (before debit after : num.Q)
     conservation.check_continuation_transition before debit after ⦃ result =>
       ContinuationSpec (absQ before) (absQ debit) (absQ after) result ⦄ := by
   unfold conservation.check_continuation_transition
-  apply WP.spec_bind (q_is_negative_spec before hb)
-  intro bn hbn
-  by_cases hbt : bn = true
-  · rw [ite_eq_left hbt, spec_ok]
-    exact ⟨rfl, Or.inl (hbn.mp hbt)⟩
-  · rw [ite_eq_right hbt]
-    have hbn0 : 0 ≤ absQ before := le_of_not_gt (fun h => hbt (hbn.mpr h))
-    apply WP.spec_bind (q_is_negative_spec after ha)
-    intro an han
-    by_cases hat : an = true
-    · rw [ite_eq_left hat, spec_ok]
-      exact ⟨rfl, Or.inr (han.mp hat)⟩
-    · rw [ite_eq_right hat]
-      have han0 : 0 ≤ absQ after := le_of_not_gt (fun h => hat (han.mpr h))
-      apply WP.spec_bind (q_add_spec debit after hd ha (by omega))
-      intro needed ⟨hn, hnwf, hnl⟩
-      apply WP.spec_bind (q_sub_spec before needed hb hnwf (by omega))
-      intro slack ⟨hs, hswf, hsl⟩
-      apply WP.spec_bind (q_is_negative_spec slack hswf)
-      intro sn hsn
-      by_cases hst : sn = true
-      · rw [ite_eq_left hst]
-        apply WP.spec_bind (q_neg_spec slack hswf)
-        rintro violation ⟨hv, hvwf, _⟩
-        rw [spec_ok]
-        exact ⟨rfl, hvwf, by rw [hv]; linarith [hsn.mp hst], by rw [hv, hs, hn]; ring⟩
-      · rw [ite_eq_right hst, spec_ok]
-        have hs0 : 0 ≤ absQ slack := le_of_not_gt (fun h => hst (hsn.mpr h))
-        exact ⟨hswf, hbn0, han0, by rw [hs, hn] at hs0; linarith, by rw [hs, hn]⟩
+  apply WP.spec_bind (q_is_negative_spec after ha)
+  intro an han
+  by_cases hat : an = true
+  · rw [ite_eq_left hat, spec_ok]
+    exact ⟨rfl, Or.inr (han.mp hat)⟩
+  · rw [ite_eq_right hat]
+    have han0 : 0 ≤ absQ after := le_of_not_gt (fun h => hat (han.mpr h))
+    apply WP.spec_bind (q_add_spec debit after hd ha (by omega))
+    intro needed ⟨hn, hnwf, hnl⟩
+    refine spec_mono (remaining_commitment_spec before needed hb hnwf (by omega)) ?_
+    intro result hresult
+    cases result with
+    | Established slack =>
+      exact ⟨hresult.1, hresult.2.1, han0, by simpa [hn] using hresult.2.2.1,
+        by simpa [hn] using hresult.2.2.2⟩
+    | Rejected reason => exact ⟨hresult.1, Or.inl hresult.2⟩
+    | Refuted kind loc violation =>
+      exact ⟨hresult.1, hresult.2.2.1, hresult.2.2.2.2.1,
+        by simpa [hn] using hresult.2.2.2.2.2⟩
 
 
 /-- Exactly the finite indices the term names; no lookup outside this domain is assumed. -/
@@ -633,6 +726,358 @@ theorem releasable_after_reconciliation_spec (before debit after : num.Q)
       | Rejected reason => exact Or.inr hr
 
 
+/-- Changing the quote does not change any other recorded occurrence input. -/
+def quotedValue (e : amount.ScalarExpr Std.Usize) (he : ScalarExprWF e)
+    (env : Std.Usize → ℚ) (input : Std.Usize) (price : ℚ) : ℚ :=
+  (absScalarExpr id e he).eval (Function.update env input price)
+
+theorem price_independent_spec (e : amount.ScalarExpr Std.Usize) (input : Std.Usize)
+    (he : ScalarExprWF e) :
+    conservation.price_independent e input ⦃ result =>
+      result = true ↔ input ∉ (absScalarExpr id e he).reads ⦄ := by
+  induction e with
+  | Const q => simp [conservation.price_independent, absScalarExpr, World.ScalarExpr.reads]
+  | Input i => simp [conservation.price_independent, absScalarExpr, World.ScalarExpr.reads, ne_comm]
+  | Neg a ih => simpa [conservation.price_independent, absScalarExpr, World.ScalarExpr.reads] using ih he
+  | Round mode qm a ih =>
+    simpa [conservation.price_independent, absScalarExpr, World.ScalarExpr.reads] using ih he.2
+  | Add a b iha ihb | Mul a b iha ihb | Least a b iha ihb | Greatest a b iha ihb =>
+    rw [conservation.price_independent]
+    simpa only [absScalarExpr, World.ScalarExpr.reads, Finset.mem_union, not_or] using
+      bool_and_spec _ _ _ _ (iha he.1) (ihb he.2)
+  | DivOr a b o iha ihb iho =>
+    rw [conservation.price_independent]
+    simpa only [absScalarExpr, World.ScalarExpr.reads, Finset.mem_union, not_or, and_assoc] using
+      bool_and_spec _ _ _ _ (iha he.1) (bool_and_spec _ _ _ _ (ihb he.2.1) (iho he.2.2))
+  | IfLe a b y no iha ihb ihy ihn =>
+    rw [conservation.price_independent]
+    simpa only [absScalarExpr, World.ScalarExpr.reads, Finset.mem_union, not_or, and_assoc] using
+      bool_and_spec _ _ _ _ (iha he.1)
+        (bool_and_spec _ _ _ _ (ihb he.2.1) (bool_and_spec _ _ _ _ (ihy he.2.2.1) (ihn he.2.2.2)))
+
+theorem quotedValue_constant (e : amount.ScalarExpr Std.Usize) (he : ScalarExprWF e)
+    (env : Std.Usize → ℚ) (input : Std.Usize)
+    (h : input ∉ (absScalarExpr id e he).reads) (price : ℚ) :
+    quotedValue e he env input price = quotedValue e he env input 0 := by
+  apply World.ScalarExpr.eval_eq_of_agree
+  intro i hi
+  have hne : i ≠ input := by intro heq; subst i; exact h hi
+  simp [Function.update_of_ne hne]
+
+private theorem price_independent_constant_spec (e : amount.ScalarExpr Std.Usize)
+    (he : ScalarExprWF e) (env : Std.Usize → ℚ) (input : Std.Usize) :
+    conservation.price_independent e input ⦃ result => result = true →
+      ∀ price, quotedValue e he env input price = quotedValue e he env input 0 ⦄ := by
+  refine spec_mono (price_independent_spec e input he) ?_
+  intro result h htrue price
+  exact quotedValue_constant e he env input (h.mp htrue) price
+
+/-- A semantic property of the original quote function, not a new expression or proof language. -/
+def AffineQuote (f : ℚ → ℚ) : Prop := ∃ slope intercept, ∀ price, f price = slope * price + intercept
+
+private theorem bool_and_implies (left right : Result Bool) (P Q : Prop)
+    (hl : left ⦃ b => b = true → P ⦄) (hr : right ⦃ b => b = true → Q ⦄) :
+    (do let b ← left; if b then right else ok false) ⦃ b => b = true → P ∧ Q ⦄ := by
+  apply WP.spec_bind hl
+  intro b hb
+  cases b with
+  | false => simp
+  | true =>
+    refine spec_mono hr ?_
+    intro result h htrue
+    exact ⟨hb rfl, h htrue⟩
+
+/-- Structural acceptance establishes affinity for every rational quote. Other occurrence
+inputs stay fixed, including price-independent branch conditions and divisors. -/
+theorem price_affine_spec (e : amount.ScalarExpr Std.Usize) (he : ScalarExprWF e)
+    (env : Std.Usize → ℚ) (input : Std.Usize) :
+    conservation.price_affine e input ⦃ result => result = true →
+      AffineQuote (quotedValue e he env input) ⦄ := by
+  induction e with
+  | Const q =>
+    rw [conservation.price_affine, spec_ok]
+    intro _
+    exact ⟨0, absQ q, fun price => by simp [quotedValue, absScalarExpr, World.ScalarExpr.eval]⟩
+  | Input i =>
+    rw [conservation.price_affine, spec_ok]
+    intro _
+    by_cases hi : i = input
+    · subst i
+      exact ⟨1, 0, fun price => by simp [quotedValue, absScalarExpr, World.ScalarExpr.eval]⟩
+    · exact ⟨0, env i, fun price => by
+        simp [quotedValue, absScalarExpr, World.ScalarExpr.eval, Function.update_of_ne hi]⟩
+  | Neg a iha =>
+    rw [conservation.price_affine]
+    refine spec_mono (iha he) ?_
+    intro result h htrue
+    obtain ⟨slope, intercept, hv⟩ := h htrue
+    refine ⟨-slope, -intercept, ?_⟩
+    intro price
+    change -quotedValue a he env input price = _
+    rw [hv]
+    ring
+  | Add a b iha ihb =>
+    rw [conservation.price_affine]
+    refine spec_mono (bool_and_implies _ _ _ _ (iha he.1) (ihb he.2)) ?_
+    intro result h htrue
+    obtain ⟨⟨sa, ia, ha⟩, ⟨sb, ib, hb⟩⟩ := h htrue
+    refine ⟨sa + sb, ia + ib, ?_⟩
+    intro price
+    change quotedValue a he.1 env input price + quotedValue b he.2 env input price = _
+    rw [ha, hb]
+    ring
+  | Mul a b iha ihb =>
+    have right := bool_and_implies _ _ _ _ (iha he.1)
+      (price_independent_constant_spec b he.2 env input)
+    have hright :
+        (do
+          let accepted ← conservation.price_affine a input
+          if accepted then conservation.price_independent b input else ok false)
+        ⦃ result => result = true → AffineQuote (quotedValue (.Mul a b) he env input) ⦄ := by
+      refine spec_mono right ?_
+      intro result h htrue
+      obtain ⟨⟨sa, ia, ha⟩, hb⟩ := h htrue
+      refine ⟨sa * quotedValue b he.2 env input 0, ia * quotedValue b he.2 env input 0, ?_⟩
+      intro price
+      change quotedValue a he.1 env input price * quotedValue b he.2 env input price = _
+      rw [ha, hb]
+      ring
+    rw [conservation.price_affine]
+    apply WP.spec_bind (price_independent_constant_spec a he.1 env input)
+    intro independent hindependent
+    by_cases hi : independent = true
+    · rw [ite_eq_left hi]
+      apply WP.spec_bind (ihb he.2)
+      intro affine haffine
+      by_cases hb : affine = true
+      · rw [ite_eq_left hb, spec_ok]
+        intro _
+        obtain ⟨sb, ib, hv⟩ := haffine hb
+        refine ⟨quotedValue a he.1 env input 0 * sb, quotedValue a he.1 env input 0 * ib, ?_⟩
+        intro price
+        change quotedValue a he.1 env input price * quotedValue b he.2 env input price = _
+        rw [hindependent hi, hv]
+        ring
+      · rw [ite_eq_right hb]
+        exact hright
+    · rw [ite_eq_right hi]
+      exact hright
+  | DivOr a b o iha ihb iho =>
+    rw [conservation.price_affine]
+    refine spec_mono (bool_and_implies _ _ _ _
+      (price_independent_constant_spec b he.2.1 env input)
+      (bool_and_implies _ _ _ _ (iha he.1) (iho he.2.2))) ?_
+    intro result h htrue
+    obtain ⟨hb, ⟨sa, ia, ha⟩, ⟨so, io, ho⟩⟩ := h htrue
+    by_cases hz : quotedValue b he.2.1 env input 0 = 0
+    · refine ⟨so, io, ?_⟩
+      intro price
+      change (if quotedValue b he.2.1 env input price = 0 then
+        quotedValue o he.2.2 env input price else
+        quotedValue a he.1 env input price / quotedValue b he.2.1 env input price) = _
+      rw [hb, ite_eq_left hz, ho]
+    · refine ⟨sa / quotedValue b he.2.1 env input 0,
+        ia / quotedValue b he.2.1 env input 0, ?_⟩
+      intro price
+      change (if quotedValue b he.2.1 env input price = 0 then
+        quotedValue o he.2.2 env input price else
+        quotedValue a he.1 env input price / quotedValue b he.2.1 env input price) = _
+      rw [hb, ite_eq_right hz, ha]
+      ring
+  | IfLe a b y no iha ihb ihy ihn =>
+    rw [conservation.price_affine]
+    refine spec_mono (bool_and_implies _ _ _ _
+      (price_independent_constant_spec a he.1 env input)
+      (bool_and_implies _ _ _ _ (price_independent_constant_spec b he.2.1 env input)
+        (bool_and_implies _ _ _ _ (ihy he.2.2.1) (ihn he.2.2.2)))) ?_
+    intro result h htrue
+    obtain ⟨ha, hb, ⟨sy, iy, hy⟩, ⟨sn, inn, hn⟩⟩ := h htrue
+    by_cases hle : quotedValue a he.1 env input 0 ≤ quotedValue b he.2.1 env input 0
+    · refine ⟨sy, iy, ?_⟩
+      intro price
+      change (if quotedValue a he.1 env input price ≤ quotedValue b he.2.1 env input price then
+        quotedValue y he.2.2.1 env input price else quotedValue no he.2.2.2 env input price) = _
+      rw [ha, hb, ite_eq_left hle, hy]
+    · refine ⟨sn, inn, ?_⟩
+      intro price
+      change (if quotedValue a he.1 env input price ≤ quotedValue b he.2.1 env input price then
+        quotedValue y he.2.2.1 env input price else quotedValue no he.2.2.2 env input price) = _
+      rw [ha, hb, ite_eq_right hle, hn]
+  | Least a b _ _ | Greatest a b _ _ | Round _ _ a _ =>
+    rw [conservation.price_affine]
+    refine spec_mono (price_independent_constant_spec _ he env input) ?_
+    intro result h htrue
+    exact ⟨0, _, fun price => by simpa using h htrue price⟩
+
+theorem affineQuote_interpolation {f : ℚ → ℚ} (h : AffineQuote f) (price : ℚ) :
+    f price = (f 1 - f 0) * price + f 0 := by
+  obtain ⟨slope, intercept, h⟩ := h
+  rw [h price, h 1, h 0]
+  ring
+
+theorem quoted_occurrence_inputs_refine_on (o : conservation.Occurrence)
+    (e : amount.ScalarExpr Std.Usize) (env : Std.Usize → ℚ)
+    (input : Std.Usize) (price : num.Q) (B : Nat)
+    (hprice : QWF price) (hpriceB : qLimbs price ≤ B)
+    (hinputs : ∀ q ∈ o.inputs.val, QWF q ∧ qLimbs q ≤ B)
+    (henv : ∀ (i : Std.Usize) (hi : i.val < o.inputs.val.length),
+      env i = absQ (o.inputs.val[i.val]'hi))
+    (hcovered : InputsCovered e o.inputs.val.length) :
+    ExprInputsRefines conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize
+      { occurrence := o, price_input := input, price := price }
+      (Function.update env input (absQ price)) B e := by
+  induction e with
+  | Const _ => trivial
+  | Input i =>
+    change i.val < o.inputs.val.length at hcovered
+    change conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize.value
+      { occurrence := o, price_input := input, price := price } i ⦃ q =>
+        absQ q = Function.update env input (absQ price) i ∧ QWF q ∧ qLimbs q ≤ B ⦄
+    unfold conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize.value
+    by_cases hi : i = input
+    · rw [ite_eq_left hi, q_clone_eq, spec_ok]
+      exact ⟨by simp [hi], hprice, hpriceB⟩
+    · rw [ite_eq_right hi, alloc.vec.Vec.index_slice_index]
+      have hlookup : alloc.vec.Vec.index_usize o.inputs i = ok (o.inputs.val[i.val]'hcovered) :=
+        eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec o.inputs i hcovered)
+      rw [hlookup, ok_bind, q_clone_eq, spec_ok]
+      exact ⟨by simpa [Function.update_of_ne hi] using (henv i hcovered).symm,
+        hinputs _ (List.getElem_mem hcovered)⟩
+  | Add a b iha ihb | Mul a b iha ihb | Least a b iha ihb | Greatest a b iha ihb =>
+    exact ⟨iha hcovered.1, ihb hcovered.2⟩
+  | Neg a ih | Round _ _ a ih => exact ih hcovered
+  | DivOr a b o iha ihb iho => exact ⟨iha hcovered.1, ihb hcovered.2.1, iho hcovered.2.2⟩
+  | IfLe a b y no iha ihb ihy ihn =>
+    exact ⟨iha hcovered.1, ihb hcovered.2.1, ihy hcovered.2.2.1, ihn hcovered.2.2.2⟩
+
+def PrincipalClaimSpec (expected : conservation.ClaimPosition) (input : Std.Usize)
+    (posted evaluated : ℚ) (quote : ℚ → ℚ) : certificate.Verdict conservation.ClaimPosition → Prop
+  | .Established checked => checked = expected ∧ posted = evaluated ∧
+      ∀ price, quote price = -World.Conservation.claimValue
+        (absQ expected.quantity) (absQ expected.cash_entitlement) price
+  | .Refuted kind loc violation => kind = .PostingTermMismatch ∧ QWF violation ∧
+      0 < absQ violation ∧
+      (absQ violation = |posted - evaluated| ∨
+        (loc = .Pair input 0#usize ∧ absQ violation = |quote 1 - quote 0 + absQ expected.quantity|) ∨
+        (loc = .Pair input 1#usize ∧ absQ violation = |quote 0 + absQ expected.cash_entitlement|))
+  | .Rejected reason => reason = .InvalidIndex ∨ reason = .InvalidBasis
+
+private theorem principal_expected_clone_eq (expected : conservation.ClaimPosition) :
+    conservation.ClaimPosition.Insts.CoreCloneClone.clone expected = ok expected := by
+  cases expected
+  simp [conservation.ClaimPosition.Insts.CoreCloneClone.clone, q_clone_eq]
+
+/-- The accepted claim is supplied independently from the governing rights. The actual source
+posting is verified, and both coefficients of its principal law agree with that claim for all
+rational quotes. An affine fee in principal is a mismatch, not a new entitlement. -/
+theorem check_principal_claim_spec (posting : conservation.TermPosting)
+    (occurrence : conservation.Occurrence) (term : conservation.PostingTerm)
+    (input : Std.Usize) (expected : conservation.ClaimPosition)
+    (env : Std.Usize → ℚ) (B : Nat)
+    (hpid : posting.occurrence_id = occurrence.id) (htid : posting.term_id = term.id)
+    (harity : occurrence.inputs.val.length = term.input_count.val)
+    (hcovered : InputsCovered term.expression occurrence.inputs.val.length)
+    (hposted : QWF posting.amount) (hterm : ScalarExprWF term.expression)
+    (hquantity : QWF expected.quantity) (hentitlement : QWF expected.cash_entitlement)
+    (hinputs : ∀ q ∈ occurrence.inputs.val, QWF q ∧ qLimbs q ≤ B)
+    (henv : ∀ (i : Std.Usize) (hi : i.val < occurrence.inputs.val.length),
+      env i = absQ (occurrence.inputs.val[i.val]'hi))
+    (hone : 1 ≤ B)
+    (hcap : 2 * (qLimbs posting.amount + 2 * scalarExprLimbCap B term.expression +
+      qLimbs expected.quantity + qLimbs expected.cash_entitlement + 1) + 4 < Usize.max) :
+    conservation.check_principal_claim posting occurrence term input expected ⦃ result =>
+      PrincipalClaimSpec expected input (absQ posting.amount)
+        ((absScalarExpr id term.expression hterm).eval env)
+        (quotedValue term.expression hterm env input) result ⦄ := by
+  unfold conservation.check_principal_claim
+  apply WP.spec_bind (check_posting_term_spec posting occurrence term env B
+    hpid htid harity hcovered hposted hterm hinputs henv (by omega))
+  intro postingResult hposting
+  cases postingResult with
+  | Rejected reason => exact False.elim hposting
+  | Refuted kind loc violation =>
+    rw [spec_ok]
+    exact ⟨hposting.1, hposting.2.1, hposting.2.2.2, Or.inl hposting.2.2.1⟩
+  | Established checked =>
+    by_cases hindex : input >= term.input_count
+    · rw [ite_eq_left hindex, spec_ok]
+      exact Or.inl rfl
+    · rw [ite_eq_right hindex]
+      apply WP.spec_bind (price_affine_spec term.expression hterm env input)
+      intro affine haffine
+      by_cases ha : affine = true
+      · rw [ite_eq_left ha]
+        apply WP.spec_bind q_zero_spec
+        intro zero ⟨hz, hzwf, hzl⟩
+        apply WP.spec_bind q_one_spec
+        intro one ⟨ho, howf, hol⟩
+        apply WP.spec_bind (scalarExpr_eval_on_spec id
+          conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize term.expression
+          { occurrence := occurrence, price_input := input, price := zero }
+          (Function.update env input (absQ zero)) B hterm
+          (quoted_occurrence_inputs_refine_on occurrence term.expression env input zero B
+            hzwf (by omega) hinputs henv hcovered) (by omega))
+        intro atZero ⟨hzeroRaw, hzeroWF, hzeroLimbs⟩
+        have hzero : absQ atZero = quotedValue term.expression hterm env input 0 := by
+          simpa [quotedValue, hz] using hzeroRaw
+        apply WP.spec_bind (scalarExpr_eval_on_spec id
+          conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize term.expression
+          { occurrence := occurrence, price_input := input, price := one }
+          (Function.update env input (absQ one)) B hterm
+          (quoted_occurrence_inputs_refine_on occurrence term.expression env input one B
+            howf (by omega) hinputs henv hcovered) (by omega))
+        intro atOne ⟨honeRaw, honeWF, honeLimbs⟩
+        have honeValue : absQ atOne = quotedValue term.expression hterm env input 1 := by
+          simpa [quotedValue, ho] using honeRaw
+        apply WP.spec_bind (q_sub_spec atOne atZero honeWF hzeroWF (by omega))
+        intro difference ⟨hd, hdwf, hdl⟩
+        apply WP.spec_bind (q_add_spec difference expected.quantity hdwf hquantity (by omega))
+        intro mismatch ⟨hm, hmwf, _⟩
+        apply WP.spec_bind (q_is_zero_spec mismatch hmwf)
+        intro zeroSlope hzeroSlope
+        by_cases hs : zeroSlope = true
+        · rw [ite_eq_left hs]
+          have hslope : quotedValue term.expression hterm env input 1 -
+              quotedValue term.expression hterm env input 0 = -absQ expected.quantity := by
+            have h := hzeroSlope.mp hs
+            rw [hm, hd, honeValue, hzero] at h
+            linarith
+          apply WP.spec_bind (q_add_spec atZero expected.cash_entitlement hzeroWF hentitlement (by omega))
+          intro mismatchCash ⟨hc, hcwf, _⟩
+          apply WP.spec_bind (q_is_zero_spec mismatchCash hcwf)
+          intro zeroCash hzeroCash
+          by_cases he : zeroCash = true
+          · rw [ite_eq_left he, principal_expected_clone_eq, ok_bind, spec_ok]
+            have hintercept : quotedValue term.expression hterm env input 0 =
+                -absQ expected.cash_entitlement := by
+              have h := hzeroCash.mp he
+              rw [hc, hzero] at h
+              linarith
+            refine ⟨rfl, hposting.2.2, ?_⟩
+            intro price
+            rw [affineQuote_interpolation (haffine ha) price, hslope, hintercept]
+            unfold World.Conservation.claimValue
+            ring
+          · rw [ite_eq_right he]
+            apply WP.spec_bind (q_abs_spec mismatchCash hcwf)
+            intro violation ⟨hv, hvwf, _⟩
+            rw [spec_ok]
+            refine ⟨rfl, hvwf, ?_, Or.inr (Or.inr ⟨rfl, ?_⟩)⟩
+            · rw [hv]
+              exact abs_pos.mpr (fun h => he (hzeroCash.mpr h))
+            · rw [hv, hc, hzero]
+        · rw [ite_eq_right hs]
+          apply WP.spec_bind (q_abs_spec mismatch hmwf)
+          intro violation ⟨hv, hvwf, _⟩
+          rw [spec_ok]
+          refine ⟨rfl, hvwf, ?_, Or.inr (Or.inl ⟨rfl, ?_⟩)⟩
+          · rw [hv]
+            exact abs_pos.mpr (fun h => hs (hzeroSlope.mpr h))
+          · rw [hv, hm, hd, honeValue, hzero]
+      · rw [ite_eq_right ha, spec_ok]
+        exact Or.inr rfl
+
+
 /-- Positive admission is proved on the same extracted cash-path function: a representable
 fully funded path returns a checked final balance, rather than merely avoiding a theorem's premise. -/
 theorem check_cash_path_positive (opening : num.Q) (postings maintenance : Slice num.Q) (B : Nat)
@@ -701,5 +1146,358 @@ theorem check_continuation_transition_positive (before debit after : num.Q)
   | Refuted kind loc violation =>
     obtain ⟨_, _, hpositive, hvalue⟩ := hspec
     exact False.elim (by linarith)
+
+/-! ## Native binary execution claims -/
+
+/-- The two independent claim coordinates, interpreted over exact rational amounts. -/
+def NativeClaimRefines (quantity entitlement : ℚ) (claim : conservation.ClaimPosition) : Prop :=
+  QWF claim.quantity ∧ QWF claim.cash_entitlement ∧
+    absQ claim.quantity = quantity ∧ absQ claim.cash_entitlement = entitlement
+
+def FundedBinaryClaimSpec (side : schema.Side) (quantity payout : ℚ) :
+    certificate.Verdict conservation.ClaimPosition → Prop
+  | .Established claim => 0 ≤ quantity ∧ 0 < payout ∧
+      NativeClaimRefines (match side with | .Buy => quantity | .Sell => -quantity)
+        (match side with | .Buy => 0 | .Sell => quantity * payout) claim
+  | .Rejected reason => (reason = .NegativeQuantity ∧ quantity < 0) ∨
+      (reason = .InvalidBasis ∧ 0 ≤ quantity ∧ payout ≤ 0)
+  | .Refuted _ _ _ => False
+
+/-- The extracted funded-order operator rejects negative quantity and nonpositive payout;
+on its financial domain it retains the complementary contract's fixed cash entitlement. -/
+theorem funded_binary_claim_spec (side : schema.Side) (quantity payout : num.Q)
+    (hq : QWF quantity) (hp : QWF payout)
+    (hcap : 2 * (qLimbs quantity + qLimbs payout) + 2 < Usize.max) :
+    conservation.funded_binary_claim side quantity payout ⦃ result =>
+      FundedBinaryClaimSpec side (absQ quantity) (absQ payout) result ⦄ := by
+  unfold conservation.funded_binary_claim
+  apply WP.spec_bind (q_is_negative_spec quantity hq)
+  intro negative hn
+  by_cases hnegative : negative = true
+  · rw [ite_eq_left hnegative, spec_ok]
+    exact Or.inl ⟨rfl, hn.mp hnegative⟩
+  · rw [ite_eq_right hnegative]
+    have hquantity : 0 ≤ absQ quantity :=
+      le_of_not_gt (fun h => hnegative (hn.mpr h))
+    apply WP.spec_bind (q_is_positive_spec payout hp)
+    intro positive hpos
+    by_cases hpositive : positive = true
+    · rw [ite_eq_left hpositive]
+      have hpayout : 0 < absQ payout := hpos.mp hpositive
+      cases side with
+      | Buy =>
+        rw [q_clone_eq]; simp only [ok_bind]
+        apply WP.spec_bind q_zero_spec
+        intro zero ⟨hz, hzwf, _⟩
+        rw [spec_ok]
+        exact ⟨hquantity, hpayout, hq, hzwf, rfl, hz⟩
+      | Sell =>
+        apply WP.spec_bind (q_neg_spec quantity hq)
+        intro signed ⟨hs, hswf, _⟩
+        apply WP.spec_bind (q_mul_spec quantity payout hq hp hcap)
+        intro entitlement ⟨he, hewf, _⟩
+        rw [spec_ok]
+        exact ⟨hquantity, hpayout, hswf, hewf, hs, he⟩
+    · rw [ite_eq_right hpositive, spec_ok]
+      exact Or.inr ⟨rfl, hquantity,
+        le_of_not_gt (fun h => hpositive (hpos.mpr h))⟩
+
+/-- These are independently decoded native intent roles, not conclusions of a cash check.
+YES acquisition/disposal reverses the cash direction; the complementary NO coordinate has
+the same direction as cash. The indicator is exactly zero or one. -/
+def BinaryClaimRoles (cashDirection positionDirection noContract : ℚ) : Prop :=
+  (cashDirection = -1 ∨ cashDirection = 1) ∧
+  (noContract = 0 ∨ noContract = 1) ∧
+  positionDirection = if noContract = 0 then -cashDirection else cashDirection
+
+private theorem native_compare_equal (a b : num.Q) (ha : QWF a) (hb : QWF b)
+    (hcap : qLimbs a + qLimbs b < Usize.max) (heq : absQ a = absQ b) :
+    num.Q.compare a b = ok .Equal := by
+  apply eq_ok_of_spec_eq
+  refine spec_mono (q_compare_spec a b ha hb hcap) ?_
+  intro comparison hc
+  cases comparison <;> simp_all [cmpRel]
+
+/-- The source-role checks in the extracted function reduce to precisely its independently
+defined funded claim followed by acquisition or disposal. No economic output is assumed. -/
+private theorem binary_execution_claim_normal_form
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hc : QWF cashDirection) (hd : QWF positionDirection) (hn : QWF noContract)
+    (hroles : BinaryClaimRoles (absQ cashDirection) (absQ positionDirection) (absQ noContract))
+    (hcap : 2 * (qLimbs quantity + qLimbs cashDirection + qLimbs positionDirection +
+      qLimbs noContract + qLimbs payout + 1) + 4 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout =
+      (do
+        let result ← conservation.funded_binary_claim
+          (if absQ noContract = 0 then .Buy else .Sell) quantity payout
+        match result with
+        | .Established claim =>
+          if absQ cashDirection < 0 then ok result else
+            let signed ← num.Q.neg claim.quantity
+            let entitlement ← num.Q.neg claim.cash_entitlement
+            ok (.Established { quantity := signed, cash_entitlement := entitlement })
+        | .Refuted _ _ _ => ok result
+        | .Rejected _ => ok result) := by
+  obtain ⟨one, hone, honev, honewf, honel⟩ := exists_ok_of_spec q_one_spec
+  obtain ⟨cashAbs, hca, hcav, hcawf, hcal⟩ := exists_ok_of_spec (q_abs_spec cashDirection hc)
+  obtain ⟨positionAbs, hda, hdav, hdawf, hdal⟩ := exists_ok_of_spec (q_abs_spec positionDirection hd)
+  have hcashunit : |absQ cashDirection| = 1 := by
+    rcases hroles.1 with h | h <;> simp [h]
+  have hpositionunit : |absQ positionDirection| = 1 := by
+    rcases hroles.1 with hcash | hcash <;> rcases hroles.2.1 with hno | hno <;>
+      simp [hroles.2.2, hcash, hno]
+  have hcc := native_compare_equal cashAbs one hcawf honewf (by omega)
+    (by rw [hcav, honev, hcashunit])
+  have hdc := native_compare_equal positionAbs one hdawf honewf (by omega)
+    (by rw [hdav, honev, hpositionunit])
+  obtain ⟨zero, hzero, hzerov⟩ := exists_ok_of_spec (q_is_zero_spec noContract hn)
+  obtain ⟨negative, hnegative, hnegativev⟩ := exists_ok_of_spec (q_is_negative_spec cashDirection hc)
+  by_cases hnzero : absQ noContract = 0
+  · have hz : zero = true := hzerov.mpr hnzero
+    obtain ⟨opposite, hopposite, hoppositev, hoppositewf, hoppositel⟩ :=
+      exists_ok_of_spec (q_neg_spec cashDirection hc)
+    have hdir : absQ positionDirection = absQ opposite := by
+      rw [hroles.2.2, ite_eq_left hnzero, hoppositev]
+    have hdircmp := native_compare_equal positionDirection opposite hd hoppositewf (by omega) hdir
+    by_cases hcnegative : absQ cashDirection < 0
+    · have hneg : negative = true := hnegativev.mpr hcnegative
+      simp [conservation.binary_execution_claim, hone, hca, hcc, hda, hdc,
+        hzero, hz, hopposite, hdircmp, hnegative, hneg, hnzero, hcnegative]
+      congr 1
+    · have hneg : negative = false := by
+        cases negative <;> simp_all
+        linarith
+      simp [conservation.binary_execution_claim, hone, hca, hcc, hda, hdc,
+        hzero, hz, hopposite, hdircmp, hnegative, hneg, hnzero, hcnegative]
+      congr 1
+  · have hnone : absQ noContract = 1 := hroles.2.1.resolve_left hnzero
+    have hz : zero = false := by cases zero <;> simp_all
+    have hnc := native_compare_equal noContract one hn honewf (by omega)
+      (by rw [hnone, honev])
+    have hdir : absQ positionDirection = absQ cashDirection := by
+      rw [hroles.2.2, ite_eq_right hnzero]
+    have hdircmp := native_compare_equal positionDirection cashDirection hd hc (by omega) hdir
+    by_cases hcnegative : absQ cashDirection < 0
+    · have hneg : negative = true := hnegativev.mpr hcnegative
+      simp [conservation.binary_execution_claim, hone, hca, hcc, hda, hdc,
+        hzero, hz, hnc, q_clone_eq, hdircmp, hnegative, hneg, hnzero, hcnegative]
+      congr 1
+    · have hneg : negative = false := by
+        cases negative <;> simp_all
+        linarith
+      simp [conservation.binary_execution_claim, hone, hca, hcc, hda, hdc,
+        hzero, hz, hnc, q_clone_eq, hdircmp, hnegative, hneg, hnzero, hcnegative]
+      congr 1
+
+def BinaryExecutionClaimSpec (quantity cashDirection positionDirection noContract payout : ℚ) :
+    certificate.Verdict conservation.ClaimPosition → Prop
+  | .Established claim => 0 ≤ quantity ∧ 0 < payout ∧
+      NativeClaimRefines (quantity * positionDirection)
+        (-quantity * cashDirection * noContract * payout) claim
+  | .Rejected reason => (reason = .NegativeQuantity ∧ quantity < 0) ∨
+      (reason = .InvalidBasis ∧ 0 ≤ quantity ∧ payout ≤ 0)
+  | .Refuted _ _ _ => False
+
+/-- For all four independent native intent combinations, the extracted operator produces the
+signed YES quantity and fixed complementary entitlement. The theorem covers rejection of
+negative native quantity and nonpositive payout as well as positive admission. -/
+theorem binary_execution_claim_spec
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hq : QWF quantity) (hc : QWF cashDirection) (hd : QWF positionDirection)
+    (hn : QWF noContract) (hp : QWF payout)
+    (hroles : BinaryClaimRoles (absQ cashDirection) (absQ positionDirection) (absQ noContract))
+    (hcap : 2 * (qLimbs quantity + qLimbs cashDirection + qLimbs positionDirection +
+      qLimbs noContract + qLimbs payout + 1) + 4 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout
+      ⦃ result => BinaryExecutionClaimSpec (absQ quantity) (absQ cashDirection)
+        (absQ positionDirection) (absQ noContract) (absQ payout) result ⦄ := by
+  rw [binary_execution_claim_normal_form quantity cashDirection positionDirection noContract payout
+    hc hd hn hroles hcap]
+  apply WP.spec_bind (funded_binary_claim_spec
+    (if absQ noContract = 0 then .Buy else .Sell) quantity payout hq hp (by omega))
+  intro result hresult
+  cases result with
+  | Rejected reason =>
+    rw [spec_ok]
+    exact hresult
+  | Refuted kind loc violation => exact False.elim hresult
+  | Established claim =>
+    obtain ⟨hquantity, hpayout, hqwf, hewf, hquantityv, hentitlementv⟩ := hresult
+    dsimp only
+    by_cases hnegative : absQ cashDirection < 0
+    · rw [ite_eq_left hnegative, spec_ok]
+      refine ⟨hquantity, hpayout, hqwf, hewf, ?_, ?_⟩
+      · rcases hroles.1 with hcash | hcash <;> rcases hroles.2.1 with hno | hno <;>
+          simp_all [hroles.2.2] <;> linarith
+      · rcases hroles.1 with hcash | hcash <;> rcases hroles.2.1 with hno | hno <;>
+          simp_all [hroles.2.2]
+        linarith
+    · rw [ite_eq_right hnegative]
+      apply WP.spec_bind (q_neg_spec claim.quantity hqwf)
+      intro signed ⟨hs, hswf, _⟩
+      apply WP.spec_bind (q_neg_spec claim.cash_entitlement hewf)
+      intro entitlement ⟨he, hewf', _⟩
+      rw [spec_ok]
+      refine ⟨hquantity, hpayout, hswf, hewf', ?_, ?_⟩
+      · rcases hroles.1 with hcash | hcash <;> rcases hroles.2.1 with hno | hno <;>
+          simp_all [hroles.2.2]
+      · rcases hroles.1 with hcash | hcash <;> rcases hroles.2.1 with hno | hno <;>
+          simp_all [hroles.2.2]
+
+/-- A value outside the original acquisition/disposal directions is rejected before any
+principal, payout, or position arithmetic can confer an entitlement. -/
+theorem binary_execution_claim_invalid_cash_direction
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hc : QWF cashDirection) (hbad : |absQ cashDirection| ≠ 1)
+    (hcap : qLimbs cashDirection + 1 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout =
+      ok (.Rejected .InvalidBasis) := by
+  obtain ⟨one, hone, honev, honewf, honel⟩ := exists_ok_of_spec q_one_spec
+  obtain ⟨cashAbs, hca, hcav, hcawf, hcal⟩ := exists_ok_of_spec (q_abs_spec cashDirection hc)
+  obtain ⟨comparison, hcmp, hcmpv⟩ := exists_ok_of_spec
+    (q_compare_spec cashAbs one hcawf honewf (by omega))
+  cases comparison with
+  | Less => simp [conservation.binary_execution_claim, hone, hca, hcmp]
+  | Greater => simp [conservation.binary_execution_claim, hone, hca, hcmp]
+  | Equal => exact False.elim (hbad (by simpa [cmpRel, hcav, honev] using hcmpv))
+
+theorem binary_execution_claim_invalid_position_direction
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hc : QWF cashDirection) (hd : QWF positionDirection)
+    (hcash : |absQ cashDirection| = 1) (hbad : |absQ positionDirection| ≠ 1)
+    (hcap : qLimbs cashDirection + qLimbs positionDirection + 1 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout =
+      ok (.Rejected .InvalidBasis) := by
+  obtain ⟨one, hone, honev, honewf, honel⟩ := exists_ok_of_spec q_one_spec
+  obtain ⟨cashAbs, hca, hcav, hcawf, hcal⟩ := exists_ok_of_spec (q_abs_spec cashDirection hc)
+  have hcc := native_compare_equal cashAbs one hcawf honewf (by omega)
+    (by rw [hcav, honev, hcash])
+  obtain ⟨positionAbs, hpa, hpav, hpawf, hpal⟩ := exists_ok_of_spec (q_abs_spec positionDirection hd)
+  obtain ⟨comparison, hcmp, hcmpv⟩ := exists_ok_of_spec
+    (q_compare_spec positionAbs one hpawf honewf (by omega))
+  cases comparison with
+  | Less => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hcmp]
+  | Greater => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hcmp]
+  | Equal => exact False.elim (hbad (by simpa [cmpRel, hpav, honev] using hcmpv))
+
+/-- Fractional and out-of-domain complement indicators cannot manufacture extra fixed cash. -/
+theorem binary_execution_claim_invalid_complement
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hc : QWF cashDirection) (hd : QWF positionDirection) (hn : QWF noContract)
+    (hcash : |absQ cashDirection| = 1) (hposition : |absQ positionDirection| = 1)
+    (hbadzero : absQ noContract ≠ 0) (hbadone : absQ noContract ≠ 1)
+    (hcap : qLimbs cashDirection + qLimbs positionDirection + qLimbs noContract + 1 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout =
+      ok (.Rejected .InvalidBasis) := by
+  obtain ⟨one, hone, honev, honewf, honel⟩ := exists_ok_of_spec q_one_spec
+  obtain ⟨cashAbs, hca, hcav, hcawf, hcal⟩ := exists_ok_of_spec (q_abs_spec cashDirection hc)
+  obtain ⟨positionAbs, hpa, hpav, hpawf, hpal⟩ := exists_ok_of_spec (q_abs_spec positionDirection hd)
+  have hcc := native_compare_equal cashAbs one hcawf honewf (by omega)
+    (by rw [hcav, honev, hcash])
+  have hpc := native_compare_equal positionAbs one hpawf honewf (by omega)
+    (by rw [hpav, honev, hposition])
+  obtain ⟨zero, hzero, hzerov⟩ := exists_ok_of_spec (q_is_zero_spec noContract hn)
+  have hz : zero = false := by cases zero <;> simp_all
+  obtain ⟨comparison, hcmp, hcmpv⟩ := exists_ok_of_spec
+    (q_compare_spec noContract one hn honewf (by omega))
+  cases comparison with
+  | Less => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hpc, hzero, hz, hcmp]
+  | Greater => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hpc, hzero, hz, hcmp]
+  | Equal => exact False.elim (hbadone (by simpa [cmpRel, honev] using hcmpv))
+
+/-- Even individually valid sign and indicator fields must describe the same native right. -/
+theorem binary_execution_claim_inconsistent_direction
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hc : QWF cashDirection) (hd : QWF positionDirection) (hn : QWF noContract)
+    (hcash : |absQ cashDirection| = 1) (hposition : |absQ positionDirection| = 1)
+    (hno : absQ noContract = 0 ∨ absQ noContract = 1)
+    (hbad : absQ positionDirection ≠
+      if absQ noContract = 0 then -absQ cashDirection else absQ cashDirection)
+    (hcap : qLimbs cashDirection + qLimbs positionDirection + qLimbs noContract + 1 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout =
+      ok (.Rejected .InvalidBasis) := by
+  obtain ⟨one, hone, honev, honewf, honel⟩ := exists_ok_of_spec q_one_spec
+  obtain ⟨cashAbs, hca, hcav, hcawf, hcal⟩ := exists_ok_of_spec (q_abs_spec cashDirection hc)
+  obtain ⟨positionAbs, hpa, hpav, hpawf, hpal⟩ := exists_ok_of_spec (q_abs_spec positionDirection hd)
+  have hcc := native_compare_equal cashAbs one hcawf honewf (by omega)
+    (by rw [hcav, honev, hcash])
+  have hpc := native_compare_equal positionAbs one hpawf honewf (by omega)
+    (by rw [hpav, honev, hposition])
+  obtain ⟨zero, hzero, hzerov⟩ := exists_ok_of_spec (q_is_zero_spec noContract hn)
+  by_cases hnzero : absQ noContract = 0
+  · have hz : zero = true := hzerov.mpr hnzero
+    obtain ⟨opposite, hopposite, hoppositev, hoppositewf, hoppositel⟩ :=
+      exists_ok_of_spec (q_neg_spec cashDirection hc)
+    obtain ⟨comparison, hcmp, hcmpv⟩ := exists_ok_of_spec
+      (q_compare_spec positionDirection opposite hd hoppositewf (by omega))
+    cases comparison with
+    | Less => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hpc, hzero, hz, hopposite, hcmp]
+    | Greater => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hpc, hzero, hz, hopposite, hcmp]
+    | Equal => exact False.elim (hbad (by simpa [cmpRel, hoppositev, hnzero] using hcmpv))
+  · have hnone : absQ noContract = 1 := hno.resolve_left hnzero
+    have hz : zero = false := by cases zero <;> simp_all
+    have hnc := native_compare_equal noContract one hn honewf (by omega)
+      (by rw [hnone, honev])
+    obtain ⟨comparison, hcmp, hcmpv⟩ := exists_ok_of_spec
+      (q_compare_spec positionDirection cashDirection hd hc (by omega))
+    cases comparison with
+    | Less => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hpc, hzero, hz, hnc, q_clone_eq, hcmp]
+    | Greater => simp [conservation.binary_execution_claim, hone, hca, hcc, hpa, hpc, hzero, hz, hnc, q_clone_eq, hcmp]
+    | Equal => exact False.elim (hbad (by simpa [cmpRel, hnzero] using hcmpv))
+
+theorem binary_execution_claim_invalid_roles
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hc : QWF cashDirection) (hd : QWF positionDirection) (hn : QWF noContract)
+    (hbad : ¬ BinaryClaimRoles (absQ cashDirection) (absQ positionDirection) (absQ noContract))
+    (hcap : qLimbs cashDirection + qLimbs positionDirection + qLimbs noContract + 1 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout =
+      ok (.Rejected .InvalidBasis) := by
+  by_cases hcash : |absQ cashDirection| = 1
+  · by_cases hposition : |absQ positionDirection| = 1
+    · by_cases hno : absQ noContract = 0 ∨ absQ noContract = 1
+      · have hcashrole : absQ cashDirection = -1 ∨ absQ cashDirection = 1 := by
+          by_cases hnegative : absQ cashDirection < 0
+          · left
+            rw [abs_of_neg hnegative] at hcash
+            linarith
+          · right
+            simpa [abs_of_nonneg (le_of_not_gt hnegative)] using hcash
+        have hdir : absQ positionDirection ≠
+            if absQ noContract = 0 then -absQ cashDirection else absQ cashDirection :=
+          fun h => hbad ⟨hcashrole, hno, h⟩
+        exact binary_execution_claim_inconsistent_direction quantity cashDirection positionDirection
+          noContract payout hc hd hn hcash hposition hno hdir hcap
+      · exact binary_execution_claim_invalid_complement quantity cashDirection positionDirection
+          noContract payout hc hd hn hcash hposition
+          (fun h => hno (Or.inl h)) (fun h => hno (Or.inr h)) hcap
+    · exact binary_execution_claim_invalid_position_direction quantity cashDirection positionDirection
+        noContract payout hc hd hcash hposition (by omega)
+  · exact binary_execution_claim_invalid_cash_direction quantity cashDirection positionDirection
+      noContract payout hc hcash (by omega)
+
+/-- Total extracted refinement: every ill-formed native role combination is rejected, and
+every valid combination obeys the independently specified four-intent claim table. Only
+representation validity and machine arithmetic capacity are premises. -/
+theorem binary_execution_claim_total_spec
+    (quantity cashDirection positionDirection noContract payout : num.Q)
+    (hq : QWF quantity) (hc : QWF cashDirection) (hd : QWF positionDirection)
+    (hn : QWF noContract) (hp : QWF payout)
+    (hcap : 2 * (qLimbs quantity + qLimbs cashDirection + qLimbs positionDirection +
+      qLimbs noContract + qLimbs payout + 1) + 4 < Usize.max) :
+    conservation.binary_execution_claim quantity cashDirection positionDirection noContract payout
+      ⦃ result =>
+        (BinaryClaimRoles (absQ cashDirection) (absQ positionDirection) (absQ noContract) ∧
+          BinaryExecutionClaimSpec (absQ quantity) (absQ cashDirection)
+            (absQ positionDirection) (absQ noContract) (absQ payout) result) ∨
+        (¬ BinaryClaimRoles (absQ cashDirection) (absQ positionDirection) (absQ noContract) ∧
+          result = .Rejected .InvalidBasis) ⦄ := by
+  by_cases hroles : BinaryClaimRoles (absQ cashDirection) (absQ positionDirection) (absQ noContract)
+  · exact spec_mono (binary_execution_claim_spec quantity cashDirection positionDirection noContract
+      payout hq hc hd hn hp hroles hcap) (fun _ hr => Or.inl ⟨hroles, hr⟩)
+  · rw [binary_execution_claim_invalid_roles quantity cashDirection positionDirection noContract
+      payout hc hd hn hroles (by omega), spec_ok]
+    exact Or.inr ⟨hroles, rfl⟩
+
+/-! End native binary execution claims. -/
 
 end SemArb.Realization.Conservation

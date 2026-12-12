@@ -7,9 +7,11 @@ use std::path::Path;
 use exact::amount::ScalarExpr;
 use exact::certificate::{RejectReason, Verdict, WitnessKind};
 use exact::conservation::{
-    check_cash_path, check_conservation, check_continuation_transition, check_inception_coverage,
-    check_posting_term, compare_amounts, releasable_after_reconciliation, sum_postings, Coordinate,
-    CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm, TermPosting,
+    binary_execution_claim, check_cash_path, check_conservation, check_continuation_transition,
+    check_inception_coverage, check_posting_term, check_principal_claim, claim_after, claim_value,
+    compare_amounts, releasable_after_reconciliation, remaining_commitment, sum_postings,
+    unsettled_cash, ClaimPosition, Coordinate, CoverageRequirement, HistoryCoverage, Occurrence,
+    PostingTerm, TermPosting,
 };
 use exact::decimal::{read, Exponents};
 use exact::num::Q;
@@ -73,6 +75,7 @@ fn principal_term(id: u64, intent: &str) -> PostingTerm {
 #[test]
 fn real_pmus_execution_principals_are_reproduced_from_quantity_and_price() {
     let mut count = 0;
+    let mut separate_fees = 0;
     for a in records() {
         if a["type"] != "ACTIVITY_TYPE_TRADE" {
             continue;
@@ -110,6 +113,111 @@ fn real_pmus_execution_principals_are_reproduced_from_quantity_and_price() {
             "execution {}",
             execution["id"]
         );
+        let native_quantity = value(&t["qtyDecimal"]);
+        let (cash_direction, position_direction, no_contract, signed_quantity, entitlement) =
+            match intent {
+                "ORDER_INTENT_BUY_LONG" => (
+                    q("-1"),
+                    Q::one(),
+                    Q::zero(),
+                    native_quantity.clone(),
+                    Q::zero(),
+                ),
+                "ORDER_INTENT_SELL_LONG" => (
+                    Q::one(),
+                    q("-1"),
+                    Q::zero(),
+                    native_quantity.neg(),
+                    Q::zero(),
+                ),
+                "ORDER_INTENT_BUY_SHORT" => (
+                    q("-1"),
+                    q("-1"),
+                    Q::one(),
+                    native_quantity.neg(),
+                    native_quantity.clone(),
+                ),
+                "ORDER_INTENT_SELL_SHORT" => (
+                    Q::one(),
+                    Q::one(),
+                    Q::one(),
+                    native_quantity.clone(),
+                    native_quantity.neg(),
+                ),
+                _ => panic!("undeclared intent"),
+            };
+        let expected = match binary_execution_claim(
+            &native_quantity,
+            &cash_direction,
+            &position_direction,
+            &no_contract,
+            &Q::one(),
+        ) {
+            Verdict::Established { checked } => checked,
+            Verdict::Refuted { .. } | Verdict::Rejected { .. } => {
+                panic!("native execution roles must define their claim")
+            }
+        };
+        assert!(expected.quantity == signed_quantity && expected.cash_entitlement == entitlement);
+        assert!(matches!(
+            check_principal_claim(&posting, &occurrence, &term, 1, &expected),
+            Verdict::Established { checked }
+                if checked.quantity == signed_quantity && checked.cash_entitlement == entitlement
+        ));
+        // The position quantity is a separate native coordinate, not a fitted coefficient.
+        let wrong_quantity = ClaimPosition {
+            quantity: signed_quantity.add(&q("0.0001")),
+            cash_entitlement: entitlement.clone(),
+        };
+        assert!(matches!(
+            check_principal_claim(&posting, &occurrence, &term, 1, &wrong_quantity),
+            Verdict::Refuted { kind: WitnessKind::PostingTermMismatch, violation, .. }
+                if violation == q("0.0001")
+        ));
+        for (occurrence_id, term_id) in [(8, term.id), (occurrence.id, 12)] {
+            let changed_identity = TermPosting {
+                occurrence_id,
+                term_id,
+                amount: posted.clone(),
+            };
+            assert!(matches!(
+                check_principal_claim(&changed_identity, &occurrence, &term, 1, &expected),
+                Verdict::Rejected {
+                    reason: RejectReason::PostingTermMissing
+                }
+            ));
+        }
+        if !fee.is_zero() {
+            assert!(
+                !fee.is_negative(),
+                "these retained executions have charges, not fee rebates"
+            );
+            // Deliberately misclassify the actual fee as principal. The corrupted affine law
+            // fits the actual total cash debit/credit and its quote slope still fits quantity.
+            // It must not turn the fee into a contract entitlement, even with matching cash.
+            let total_cost_law = PostingTerm {
+                id: term.id,
+                input_count: term.input_count,
+                expression: ScalarExpr::Add {
+                    a: Box::new(term.expression.clone()),
+                    b: Box::new(ScalarExpr::Const { value: fee.neg() }),
+                },
+            };
+            let total_cash = TermPosting {
+                amount: posted.sub(&fee),
+                ..posting.clone()
+            };
+            assert!(matches!(
+                check_posting_term(&total_cash, &occurrence, &total_cost_law),
+                Verdict::Established { .. }
+            ));
+            assert!(
+                matches!(check_principal_claim(&total_cash, &occurrence, &total_cost_law, 1, &expected),
+                Verdict::Refuted { kind: WitnessKind::PostingTermMismatch, violation, .. }
+                    if violation == fee)
+            );
+            separate_fees += 1;
+        }
         // Known no: either sign of a one-ten-thousandth error must fail, even if cash remains positive.
         for delta in [q("0.0001"), q("-0.0001")] {
             let changed = TermPosting {
@@ -133,6 +241,451 @@ fn real_pmus_execution_principals_are_reproduced_from_quantity_and_price() {
         count += 1;
     }
     assert_eq!(count, 1258);
+    assert_eq!(separate_fees, 239);
+}
+
+#[test]
+fn nonlinear_principal_cannot_be_established_by_two_endpoint_prices() {
+    let a = records()
+        .into_iter()
+        .find(|a| {
+            if a["type"] != "ACTIVITY_TYPE_TRADE" {
+                return false;
+            }
+            let t = &a["trade"];
+            let side = if t["isAggressor"].as_bool().expect("aggressor") {
+                "aggressor"
+            } else {
+                "passive"
+            };
+            t[side]["intent"] == "ORDER_INTENT_BUY_LONG"
+        })
+        .expect("retained long execution");
+    let t = &a["trade"];
+    let quantity = value(&t["qtyDecimal"]);
+    let price = value(&t["price"]["value"]);
+    let expected = ClaimPosition {
+        quantity: quantity.clone(),
+        cash_entitlement: Q::zero(),
+    };
+    let linear = principal_term(11, "ORDER_INTENT_BUY_LONG");
+    // Deliberately corrupt the governing principal by p(p-1). It agrees at both endpoints,
+    // including the fitted quantity, but is not the price of that linear contract claim.
+    let nonlinear = PostingTerm {
+        id: linear.id,
+        input_count: 2,
+        expression: ScalarExpr::Add {
+            a: Box::new(linear.expression.clone()),
+            b: Box::new(ScalarExpr::Mul {
+                a: input(1),
+                b: Box::new(ScalarExpr::Add {
+                    a: input(1),
+                    b: Box::new(ScalarExpr::Const { value: q("-1") }),
+                }),
+            }),
+        },
+    };
+    for endpoint in [Q::zero(), Q::one()] {
+        let occurrence = Occurrence {
+            id: 7,
+            inputs: vec![quantity.clone(), endpoint.clone()],
+        };
+        let posting = TermPosting {
+            occurrence_id: occurrence.id,
+            term_id: linear.id,
+            amount: quantity.mul(&endpoint).neg(),
+        };
+        assert!(matches!(
+            check_posting_term(&posting, &occurrence, &linear),
+            Verdict::Established { .. }
+        ));
+        assert!(matches!(
+            check_posting_term(&posting, &occurrence, &nonlinear),
+            Verdict::Established { .. }
+        ));
+        assert!(matches!(
+            check_principal_claim(&posting, &occurrence, &nonlinear, 1, &expected),
+            Verdict::Rejected {
+                reason: RejectReason::InvalidBasis
+            }
+        ));
+    }
+    let curvature = price.mul(&price.sub(&Q::one()));
+    assert!(
+        !curvature.is_zero(),
+        "the retained quote must distinguish the two laws"
+    );
+    let occurrence = Occurrence {
+        id: 7,
+        inputs: vec![quantity.clone(), price.clone()],
+    };
+    let changed = TermPosting {
+        occurrence_id: occurrence.id,
+        term_id: nonlinear.id,
+        amount: quantity.mul(&price).neg().add(&curvature),
+    };
+    assert!(matches!(
+        check_posting_term(&changed, &occurrence, &nonlinear),
+        Verdict::Established { .. }
+    ));
+    assert!(matches!(
+        check_principal_claim(&changed, &occurrence, &nonlinear, 1, &expected),
+        Verdict::Rejected {
+            reason: RejectReason::InvalidBasis
+        }
+    ));
+}
+
+#[test]
+fn binary_claim_roles_reject_undeclared_domains_and_inconsistent_directions() {
+    let a = records()
+        .into_iter()
+        .find(|a| a["type"] == "ACTIVITY_TYPE_TRADE")
+        .expect("retained native quantity");
+    let quantity = value(&a["trade"]["qtyDecimal"]);
+    assert!(!quantity.is_zero() && !quantity.is_negative());
+    // These are invalid interpretations of a retained quantity, not new exchange observations.
+    // A flag is an exhaustive native role, not an arbitrary multiplier or a sign heuristic.
+    for (native_quantity, cash_direction, position_direction, no_contract, payout) in [
+        (quantity.neg(), q("-1"), Q::one(), Q::zero(), Q::one()),
+        (quantity.clone(), Q::zero(), Q::one(), Q::zero(), Q::one()),
+        (quantity.clone(), q("-2"), Q::one(), Q::zero(), Q::one()),
+        (quantity.clone(), q("-1"), Q::zero(), Q::zero(), Q::one()),
+        (quantity.clone(), q("-1"), q("2"), Q::zero(), Q::one()),
+        (quantity.clone(), q("-1"), Q::one(), q("-1"), Q::one()),
+        (quantity.clone(), q("-1"), Q::one(), q("2"), Q::one()),
+        (quantity.clone(), q("-1"), q("-1"), Q::zero(), Q::one()),
+        (quantity.clone(), q("-1"), Q::one(), Q::one(), Q::one()),
+        (quantity.clone(), q("-1"), Q::one(), Q::zero(), Q::zero()),
+        (quantity, q("-1"), Q::one(), Q::zero(), q("-1")),
+    ] {
+        assert!(matches!(
+            binary_execution_claim(
+                &native_quantity,
+                &cash_direction,
+                &position_direction,
+                &no_contract,
+                &payout
+            ),
+            Verdict::Rejected { .. }
+        ));
+    }
+}
+
+#[test]
+fn native_claim_payoffs_and_recorded_principal_cash_agree() {
+    let mut counts = [0; 4];
+    for a in records() {
+        if a["type"] != "ACTIVITY_TYPE_TRADE" {
+            continue;
+        }
+        let t = &a["trade"];
+        let side = if t["isAggressor"].as_bool().expect("aggressor") {
+            "aggressor"
+        } else {
+            "passive"
+        };
+        let execution = &t[format!("{side}Execution")];
+        let quantity = value(&t["qtyDecimal"]);
+        let price = value(&t["price"]["value"]);
+        let cost = value(&t["cost"]["value"]);
+        let fee = value(&execution["commissionNotionalCollected"]["value"]);
+        let (index, buy, short) = match t[side]["intent"].as_str().expect("intent") {
+            "ORDER_INTENT_BUY_LONG" => (0, true, false),
+            "ORDER_INTENT_SELL_LONG" => (1, false, false),
+            "ORDER_INTENT_BUY_SHORT" => (2, true, true),
+            "ORDER_INTENT_SELL_SHORT" => (3, false, true),
+            _ => panic!("undeclared native intent"),
+        };
+        let signed_quantity = if buy {
+            quantity.clone()
+        } else {
+            quantity.neg()
+        };
+        let change = if short {
+            ClaimPosition {
+                quantity: signed_quantity.neg(),
+                cash_entitlement: signed_quantity,
+            }
+        } else {
+            ClaimPosition {
+                quantity: signed_quantity,
+                cash_entitlement: Q::zero(),
+            }
+        };
+        let principal_cash = if buy {
+            cost.sub(&fee).neg()
+        } else {
+            cost.add(&fee)
+        };
+        assert!(claim_value(&change, &price).add(&principal_cash).is_zero());
+
+        // Independently evaluate the exchange's long/NO payout at both resolution outcomes.
+        // The observed principal above also checks an interior price, not just the endpoints.
+        for payoff in [Q::zero(), Q::one()] {
+            let native_unit = if short {
+                Q::one().sub(&payoff)
+            } else {
+                payoff.clone()
+            };
+            let native_value = quantity.mul(&native_unit);
+            let expected = if buy {
+                native_value
+            } else {
+                native_value.neg()
+            };
+            assert!(claim_value(&change, &payoff) == expected);
+            if short {
+                let lost_entitlement = ClaimPosition {
+                    quantity: change.quantity.clone(),
+                    cash_entitlement: Q::zero(),
+                };
+                assert!(matches!(
+                    compare_amounts(Coordinate::Cash, &claim_value(&lost_entitlement, &payoff), &expected),
+                    Verdict::Refuted { kind: WitnessKind::CashResidual, violation, .. }
+                        if violation == quantity
+                ));
+            }
+        }
+        counts[index] += 1;
+    }
+    assert_eq!(counts, [642, 607, 5, 4]);
+}
+
+#[test]
+fn complementary_claims_keep_their_cash_entitlement_at_zero_net_quantity() {
+    let mut controls = 0;
+    for a in records() {
+        if a["type"] != "ACTIVITY_TYPE_TRADE" {
+            continue;
+        }
+        let t = &a["trade"];
+        let side = if t["isAggressor"].as_bool().expect("aggressor") {
+            "aggressor"
+        } else {
+            "passive"
+        };
+        if t[side]["intent"] != "ORDER_INTENT_BUY_SHORT" {
+            continue;
+        }
+        let quantity = value(&t["qtyDecimal"]);
+        // A controlled matching long allocation, not a claim that this pair was traded.
+        // The native NO quantity and complementary payout are retained exchange evidence.
+        let long = ClaimPosition {
+            quantity: quantity.clone(),
+            cash_entitlement: Q::zero(),
+        };
+        let no = ClaimPosition {
+            quantity: quantity.neg(),
+            cash_entitlement: quantity.clone(),
+        };
+        let pair = claim_after(&long, &no);
+        assert!(pair.quantity.is_zero());
+        assert!(pair.cash_entitlement == quantity);
+        for payoff in [Q::zero(), value(&t["price"]["value"]), Q::one()] {
+            assert!(claim_value(&pair, &payoff) == quantity);
+            assert!(matches!(
+                compare_amounts(Coordinate::Cash, &Q::zero(), &claim_value(&pair, &payoff)),
+                Verdict::Refuted { kind: WitnessKind::CashResidual, violation, .. }
+                    if violation == quantity
+            ));
+        }
+        controls += 1;
+    }
+    assert_eq!(controls, 5);
+}
+
+#[test]
+fn native_resolutions_move_claim_value_to_cash_without_counting_it_twice() {
+    let mut resolutions = 0;
+    let mut positive_payouts = 0;
+    for a in records() {
+        if a["type"] != "ACTIVITY_TYPE_POSITION_RESOLUTION" {
+            continue;
+        }
+        let p = &a["positionResolution"];
+        let quantity = value(&p["beforePosition"]["netPositionDecimal"]);
+        let long_wins = match p["side"].as_str().expect("resolution side") {
+            "POSITION_RESOLUTION_SIDE_LONG" => true,
+            "POSITION_RESOLUTION_SIDE_SHORT" => false,
+            _ => panic!("undeclared resolution"),
+        };
+        let payoff = if long_wins { Q::one() } else { Q::zero() };
+        let before = ClaimPosition {
+            quantity: quantity.clone(),
+            cash_entitlement: if quantity.is_negative() {
+                quantity.neg()
+            } else {
+                Q::zero()
+            },
+        };
+        let expected = if long_wins != quantity.is_negative() {
+            quantity.abs()
+        } else {
+            Q::zero()
+        };
+        assert!(claim_value(&before, &payoff) == expected);
+        let retired = claim_after(
+            &before,
+            &ClaimPosition {
+                quantity: before.quantity.neg(),
+                cash_entitlement: before.cash_entitlement.neg(),
+            },
+        );
+        assert!(retired.quantity == value(&p["afterPosition"]["netPositionDecimal"]));
+        assert!(claim_value(&retired, &payoff).is_zero());
+
+        // Cash application timing is a control, not reconstructed from realized P&L.
+        // The resolution fixes the entitlement; payment must retire that same entitlement.
+        assert!(unsettled_cash(&expected, &[]) == expected);
+        let applications = [expected.clone()];
+        let settled = sum_postings(&applications);
+        let pending = unsettled_cash(&expected, &applications);
+        assert!(pending.is_zero());
+        assert!(settled.add(&pending) == claim_value(&before, &payoff));
+        if !expected.is_zero() {
+            for incorrectly_counted in [Q::zero(), settled.add(&expected)] {
+                assert!(matches!(
+                    compare_amounts(Coordinate::Cash, &incorrectly_counted, &expected),
+                    Verdict::Refuted { kind: WitnessKind::CashResidual, violation, .. }
+                        if violation == expected
+                ));
+            }
+            positive_payouts += 1;
+        }
+        resolutions += 1;
+    }
+    assert_eq!((resolutions, positive_payouts), (154, 41));
+}
+
+#[test]
+fn filled_executions_still_require_cash_for_unposted_fees() {
+    let mut buys = 0;
+    let mut filled_with_fee = 0;
+    for a in records() {
+        if a["type"] != "ACTIVITY_TYPE_TRADE" {
+            continue;
+        }
+        let t = &a["trade"];
+        let side = if t["isAggressor"].as_bool().expect("aggressor") {
+            "aggressor"
+        } else {
+            "passive"
+        };
+        if !matches!(
+            t[side]["intent"].as_str(),
+            Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT")
+        ) {
+            continue;
+        }
+        let cost = value(&t["cost"]["value"]);
+        let fee = value(&t[format!("{side}Execution")]["commissionNotionalCollected"]["value"]);
+        let principal = cost.sub(&fee);
+        // A controlled separation of this execution's actual principal and fee postings.
+        // Its cost is not asserted to cap other fills or the entire source order.
+        assert!(matches!(remaining_commitment(&cost, &Q::zero()),
+            Verdict::Established { checked } if checked == cost));
+        assert!(matches!(remaining_commitment(&cost, &principal),
+            Verdict::Established { checked } if checked == fee));
+        assert!(matches!(remaining_commitment(&cost, &cost),
+            Verdict::Established { checked } if checked.is_zero()));
+        assert!(
+            matches!(check_cash_path(&cost, &[principal.neg(), fee.neg()], &[cost.clone(), fee.clone(), Q::zero()]),
+            Verdict::Established { checked } if checked.is_zero())
+        );
+        if !fee.is_zero() {
+            // Known no: a principal-only cap is disproved by the recorded total debit.
+            assert!(matches!(remaining_commitment(&principal, &cost),
+                Verdict::Refuted { kind: WitnessKind::ReserveTransition, violation, .. }
+                    if violation == fee));
+            if t[side]["state"] == "ORDER_STATE_FILLED" {
+                assert!(matches!(
+                    releasable_after_reconciliation(&cost, &principal, &Q::zero(), false, true),
+                    Verdict::Rejected {
+                        reason: RejectReason::IncompleteHistory
+                    }
+                ));
+                filled_with_fee += 1;
+            }
+        }
+        buys += 1;
+    }
+    assert_eq!((buys, filled_with_fee), (647, 84));
+}
+
+#[test]
+fn a_recorded_fee_rebate_does_not_discharge_unconfirmed_future_debits() {
+    let mut cost = Q::zero();
+    let mut fees = Q::zero();
+    let mut rebate = Q::zero();
+    let mut rebates = 0;
+    for a in records() {
+        if a["type"] == "ACTIVITY_TYPE_TRADE" {
+            let t = &a["trade"];
+            let side = if t["isAggressor"].as_bool().expect("aggressor") {
+                "aggressor"
+            } else {
+                "passive"
+            };
+            if matches!(
+                t[side]["intent"].as_str(),
+                Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT")
+            ) {
+                cost = cost.add(&value(&t["cost"]["value"]));
+                fees = fees.add(&value(
+                    &t[format!("{side}Execution")]["commissionNotionalCollected"]["value"],
+                ));
+            }
+        } else if a["type"] == "ACTIVITY_TYPE_TAKER_FEE_REBATE" {
+            let credit = &a["accountBalanceChange"];
+            assert_eq!(credit["status"], "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED");
+            rebate = rebate.add(&value(&credit["amount"]["value"]));
+            rebates += 1;
+        }
+    }
+    assert_eq!(rebates, 1);
+    assert!(cost == q("1828.2809") && fees == q("13.64") && rebate == q("21.5"));
+    // Counterfactual posting order on retained amounts, without attributing the account rebate
+    // to any particular fill: principal, credit, then fees. The original cap stays in force
+    // until a separately verified source closure can justify a smaller one.
+    let principal = cost.sub(&fees);
+    let posted_after_credit = principal.sub(&rebate);
+    let reserve_after_credit = fees.add(&rebate);
+    assert!(matches!(remaining_commitment(&cost, &posted_after_credit),
+        Verdict::Established { checked } if checked == reserve_after_credit));
+    assert!(
+        matches!(check_continuation_transition(&fees, &rebate.neg(), &reserve_after_credit),
+        Verdict::Established { checked } if checked.is_zero())
+    );
+    let final_posted = posted_after_credit.add(&fees);
+    assert!(matches!(remaining_commitment(&cost, &final_posted),
+        Verdict::Established { checked } if checked == rebate));
+
+    // A reduced cap is a controlled source premise here. Neither the rebate nor terminal
+    // execution status supplies the required posting-completion and reconciliation evidence.
+    let confirmed_cap = cost.sub(&rebate);
+    assert!(
+        matches!(remaining_commitment(&confirmed_cap, &final_posted),
+        Verdict::Established { checked } if checked.is_zero())
+    );
+    for (complete, reconciled) in [(false, true), (true, false)] {
+        assert!(matches!(
+            releasable_after_reconciliation(&rebate, &Q::zero(), &Q::zero(), complete, reconciled),
+            Verdict::Rejected {
+                reason: RejectReason::IncompleteHistory
+            }
+        ));
+    }
+    assert!(
+        matches!(releasable_after_reconciliation(&rebate, &Q::zero(), &Q::zero(), true, true),
+        Verdict::Established { checked } if checked == rebate)
+    );
+    // A genuine extra debit beyond that cap has an exact witness, not a reserve clamped to zero.
+    assert!(
+        matches!(remaining_commitment(&confirmed_cap, &final_posted.add(&fees)),
+        Verdict::Refuted { kind: WitnessKind::ReserveTransition, violation, .. }
+            if violation == fees)
+    );
 }
 
 fn record_position_change(changes: &mut Vec<(Vec<u8>, Vec<Q>)>, slug: &[u8], change: Q) {

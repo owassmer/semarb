@@ -12,6 +12,7 @@ use std::sync::Arc;
 use exact::certificate::{
     check_partial_fill_exposure, check_pool_funding, CertPoolBalance, CertPoolEntry, Verdict,
 };
+use exact::conservation::{claim_after, claim_value, funded_binary_claim, ClaimPosition};
 use exact::fees::{
     eval_accumulator_order_fees, eval_cumulative_cap_order_fees, eval_rebate, fill_fee,
     FeeSchedule, FillTerm,
@@ -38,6 +39,8 @@ use view::{scoped_key, Listing, OrderFeeFoldSpec, ResolvedVenueTerms, View};
 
 #[path = "economic_identity.rs"]
 mod identity;
+#[path = "economic_positions.rs"]
+mod positions;
 
 type NameKey = (Vec<u8>, Vec<u8>);
 
@@ -393,7 +396,7 @@ pub struct PayoffFactor {
     pub asset: Asset,
     pub claims: Vec<Agreement>,
     pub outcomes: Vec<Vec<Q>>,
-    pub holdings: Vec<Q>,
+    pub holdings: Vec<ClaimPosition>,
     pub authority: Vec<Value>,
 }
 
@@ -727,17 +730,25 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
         .iter()
         .map(|l| (scoped_key(l.agreement.id()), l.clone()))
         .collect();
-    let positions = view.positions();
-    let mut holdings_by_listing: BTreeMap<(String, NameKey), Q> = BTreeMap::new();
+    let positions = positions::compile(view);
+    let mut holdings_by_listing: BTreeMap<(String, NameKey), ClaimPosition> = BTreeMap::new();
+    let mut holding_sources: BTreeMap<(String, NameKey), Vec<Value>> = BTreeMap::new();
     let mut unresolved_holding_bases: BTreeMap<(String, NameKey), Vec<Value>> = BTreeMap::new();
-    for position in positions.values() {
-        if position.qty.is_negative() {
-            // A signed keeper quantity identifies direction. It does not establish whether
-            // cash has already paid for a complementary claim or still includes collateral
-            // against an algebraic short. Keep the coordinate and expose that correspondence.
+    for position in &positions {
+        let claim = if let Ok((claim, source)) = &position.claim {
+            holding_sources.entry((position.origin.clone(), scoped_key(position.listing.id())))
+                .or_default().push(json!({"origin":position.origin,"account":position.account,
+                    "listing":name(position.listing.id()),"asset":position.asset.as_ref().map(|asset|name(asset.id())),
+                    "quantity":qs(&claim.quantity),"cash_entitlement":qs(&claim.cash_entitlement),"source":source}));
+            claim.clone()
+        } else {
+            let Err(reason) = &position.claim else {
+                unreachable!()
+            };
             let evidence = json!({"origin":position.origin,"account":position.account,
-                "listing":name(position.listing.id()),"quantity":qs(&position.qty),"attestation_cut":position.cut,
+                "listing":name(position.listing.id()),"quantity":qs(&position.quantity),"attestation_cut":position.cut,
                 "asset":position.asset.as_ref().map(|asset|name(asset.id())),
+                "reason":reason,
                 "required_record":"governing position payout and collateral cash basis, with its keeper cash coordinate and any prepaid complement offset",
                 "conditional_model":"signed native quantity times the declared claim payout, with no inferred collateral or complement offset"});
             obligation(
@@ -755,11 +766,18 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
                 .entry((position.origin.clone(), scoped_key(position.listing.id())))
                 .or_default()
                 .push(evidence);
-        }
+            ClaimPosition {
+                quantity: position.quantity.clone(),
+                cash_entitlement: Q::zero(),
+            }
+        };
         let entry = holdings_by_listing
             .entry((position.origin.clone(), scoped_key(position.listing.id())))
-            .or_insert_with(Q::zero);
-        *entry = entry.add(&position.qty);
+            .or_insert_with(|| ClaimPosition {
+                quantity: Q::zero(),
+                cash_entitlement: Q::zero(),
+            });
+        *entry = claim_after(entry, &claim);
     }
     let mut groups: BTreeMap<String, Vec<(String, Agreement, Q, Asset)>> = BTreeMap::new();
     let mut resolved: Vec<(String, Agreement, ResolvedVenueTerms, u64)> = Vec::new();
@@ -774,7 +792,13 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
         .collect();
     // Existing exposure survives a halted, closed or empty book. It must reach the support
     // compiler even when no new order can use that listing's depth.
-    for position in positions.values().filter(|p| !p.qty.is_zero()) {
+    for position in positions.iter().filter(|p| {
+        !p.quantity.is_zero()
+            || match &p.claim {
+                Ok((claim, _)) => !claim.cash_entitlement.is_zero(),
+                Err(_) => true,
+            }
+    }) {
         native_listings.insert(
             (position.origin.clone(), scoped_key(position.listing.id())),
             position.listing.clone(),
@@ -882,16 +906,20 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
             .iter()
             .map(|(origin, listing, _, _)| {
                 match holdings_by_listing.get(&(origin.clone(), scoped_key(listing.id()))) {
-                    Some(quantity) => quantity.clone(),
+                    Some(position) => position.clone(),
                     // An absent held coordinate is the zero in the supplied inventory;
                     // whole-inventory completeness is separately required for admission.
-                    None => Q::zero(),
+                    None => ClaimPosition {
+                        quantity: Q::zero(),
+                        cash_entitlement: Q::zero(),
+                    },
                 }
             })
             .collect();
         let asset = members[0].3.clone();
         input.factors.push(PayoffFactor{id,asset,claims:members.iter().map(|(_,l,_,_)|l.clone()).collect(),outcomes,holdings,
             authority:members.iter().map(|(o,l,_,a)|json!({"origin":o,"listing":name(l.id()),"asset":name(a.id()),"support":"complete declared native payout interval; no ordinary-case relation promoted to every basis",
+                "holding_sources":holding_sources.get(&(o.clone(),scoped_key(l.id()))),
                 "unresolved_holding_basis":unresolved_holding_bases.get(&(o.clone(),scoped_key(l.id())))})).collect()});
     }
     for missing in &inventory.obligations {
@@ -1048,7 +1076,7 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
         "reservation_coverage_complete":input.reservation_coverage_complete,
         "unresolved_holding_bases":unresolved_holding_bases.into_values().flatten().collect::<Vec<_>>(),
         "authorized_loss_room":input.authorized_loss_room.as_ref().map(qs),
-        "support":input.factors.iter().map(|f|json!({"id":f.id,"asset":name(f.asset.id()),"authority":f.authority,"holdings":f.holdings.iter().map(qs).collect::<Vec<_>>(),"outcomes":f.outcomes.iter().map(|r|r.iter().map(qs).collect::<Vec<_>>()).collect::<Vec<_>>() })).collect::<Vec<_>>()});
+        "support":input.factors.iter().map(|f|json!({"id":f.id,"asset":name(f.asset.id()),"authority":f.authority,"holdings":f.holdings.iter().map(|position|json!({"quantity":qs(&position.quantity),"cash_entitlement":qs(&position.cash_entitlement)})).collect::<Vec<_>>(),"outcomes":f.outcomes.iter().map(|r|r.iter().map(qs).collect::<Vec<_>>()).collect::<Vec<_>>() })).collect::<Vec<_>>()});
     // Inserting owned Values avoids serde_json's macro serializing an existing Value into a
     // second complete copy of the large, immutable source tables.
     input.identity["liquidity"] = liquidity_identity;
@@ -1493,7 +1521,7 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
                 Some(f) => f
                     .outcomes
                     .iter()
-                    .map(|world| sum(f.holdings.iter().zip(world).map(|(h, p)| h.mul(p))))
+                    .map(|world| sum(f.holdings.iter().zip(world).map(|(h, p)| claim_value(h, p))))
                     .reduce(|a, b| a.min(&b))
                     .ok_or_else(|| "native payout factor has no structural outcome".to_owned()),
                 // A newly declared action factor carries no pre-existing native position.
@@ -1530,17 +1558,18 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
                     .holdings
                     .iter()
                     .zip(&f.outcomes[world])
-                    .map(|(h, p)| h.mul(p)));
+                    .map(|(h, p)| claim_value(h, p)));
                 r.bound = r.bound.sub(&factor_baseline[factor_index]);
                 for &order_index in &orders_by_factor[factor_index] {
                     let order = &input.orders[order_index];
                     let columns = &order_columns[order_index];
                     let payoff = &f.outcomes[world][order.claim];
-                    let coefficient = if matches!(order.side, Side::Buy) {
-                        payoff.neg()
-                    } else {
-                        payoff.clone()
-                    };
+                    let change = checked(funded_binary_claim(
+                        order.side,
+                        &Q::one(),
+                        &order.terms.full_payout,
+                    ))?;
+                    let coefficient = claim_value(&change, payoff).neg();
                     for &column in &columns.levels {
                         r.coefficients[column] = coefficient.clone();
                     }
@@ -1586,12 +1615,13 @@ fn compile_problem(input: &EconomicInput) -> Result<CompiledProblem, String> {
     };
     let mut cash_flow = vec![Q::zero(); columns];
     for (order, columns) in input.orders.iter().zip(&order_columns) {
+        let change = checked(funded_binary_claim(
+            order.side,
+            &Q::one(),
+            &order.terms.full_payout,
+        ))?;
         for (level, &column) in order.levels.iter().zip(&columns.levels) {
-            cash_flow[column] = if matches!(order.side, Side::Buy) {
-                level.price.neg()
-            } else {
-                level.price.clone()
-            };
+            cash_flow[column] = claim_value(&change, &level.price).neg();
         }
         cash_flow[columns.fee] = Q::one().neg();
         cash_flow[columns.rebate] = Q::one();
@@ -1832,16 +1862,16 @@ fn executable_candidate(
                     .holdings
                     .iter()
                     .zip(&f.outcomes[world])
-                    .map(|(h, p)| h.mul(p)));
+                    .map(|(h, p)| claim_value(h, p)));
                 for &i in &problem.orders_by_factor[factor_index] {
                     let order = &input.orders[i];
                     {
-                        let delta = quantities[i].mul(&f.outcomes[world][order.claim]);
-                        payoff = if matches!(order.side, Side::Buy) {
-                            payoff.add(&delta)
-                        } else {
-                            payoff.sub(&delta)
-                        };
+                        let change = checked(funded_binary_claim(
+                            order.side,
+                            &quantities[i],
+                            &order.terms.full_payout,
+                        ))?;
+                        payoff = payoff.add(&claim_value(&change, &f.outcomes[world][order.claim]));
                     }
                 }
             }
@@ -2086,14 +2116,16 @@ pub fn decide_input_owned(mut input: EconomicInput) -> EconomicDecision {
 }
 
 fn initial_decision(input: &EconomicInput) -> EconomicDecision {
-    let holding_basis_conditional = input.factors.iter().any(|factor| {
-        factor.holdings.iter().any(Q::is_negative)
-            || factor.authority.iter().any(|source| {
+    let holding_basis_conditional = input.identity["unresolved_holding_bases"]
+        .as_array()
+        .is_some_and(|records| !records.is_empty())
+        || input.factors.iter().any(|factor| {
+            factor.authority.iter().any(|source| {
                 source.get("unresolved_holding_basis").is_some_and(|basis| {
                     basis.as_array().is_some_and(|records| !records.is_empty())
                 })
             })
-    });
+        });
     let mut decision = EconomicDecision {
         cut: input.cut,
         input_identity: input.identity.clone(),
@@ -2120,7 +2152,7 @@ fn initial_decision(input: &EconomicInput) -> EconomicDecision {
         decision.admission_reasons.push("recorded account attestations lack source-bound capital-environment correspondence; they are not an established live bankroll".to_owned());
     }
     if holding_basis_conditional {
-        decision.admission_reasons.push("the static bracket is conditional on algebraic signed-claim holdings; native negative-position payout and collateral cash correspondence is unestablished".to_owned());
+        decision.admission_reasons.push("the static bracket is conditional on holdings whose source-bound payoff and fixed cash entitlement are unestablished".to_owned());
     }
     decision.input_identity["declared_actions"] = json!(input.declarations.iter().map(|a|json!({
         "id":a.id,"kind":a.kind,"factor_id":a.factor_id,
@@ -2138,7 +2170,7 @@ fn initial_decision(input: &EconomicInput) -> EconomicDecision {
         "declared_actions":input.declarations.len(),"probability_family":"full simplex on declared native support", "normalization":"current keeper total cash in this native currency; no net-liquidation proxy",
         "capital_domain":"recorded account attestations; no production/simulation identity or live-bankroll aggregate is inferred",
         "holding_basis_conditional":holding_basis_conditional,
-        "holding_interpretation":"signed claim quantities; a missing prepaid-complement or collateral offset remains an explicit source correspondence obligation"});
+        "holding_interpretation":"source-bound quantity times the declared unit payoff plus its fixed cash entitlement; any missing native correspondence remains an explicit obligation"});
     if let Some(pool) = input.pools.first() {
         if input.pools.iter().all(|p| p.asset == pool.asset) {
             decision.input_identity["native_currency"] = name(pool.asset.id());
@@ -2748,9 +2780,13 @@ mod tests {
         let bases = input.identity["unresolved_holding_bases"]
             .as_array()
             .expect("basis identities");
-        assert_eq!(bases.len(), 1);
-        assert_eq!(bases[0]["account"], "negative");
-        assert_eq!(bases[0]["quantity"], "-2");
+        assert_eq!(bases.len(), 2);
+        assert!(bases
+            .iter()
+            .any(|basis| basis["account"] == "negative" && basis["quantity"] == "-2"));
+        assert!(bases
+            .iter()
+            .any(|basis| basis["account"] == "positive" && basis["quantity"] == "2"));
         assert!(input
             .obligations
             .iter()
@@ -2763,7 +2799,10 @@ mod tests {
             asset,
             claims: vec![listing],
             outcomes: vec![vec![Q::zero()], vec![Q::one()]],
-            holdings: vec![Q::zero()],
+            holdings: vec![ClaimPosition {
+                quantity: Q::zero(),
+                cash_entitlement: Q::zero(),
+            }],
             authority: vec![json!({"unresolved_holding_basis":bases})],
         });
         assert_eq!(
@@ -2847,7 +2886,10 @@ mod tests {
             asset: input.pools[0].asset.clone(),
             claims: vec![order.listing.clone()],
             outcomes: vec![vec![Q::zero()], vec![Q::one()]],
-            holdings: vec![Q::zero()],
+            holdings: vec![ClaimPosition {
+                quantity: Q::zero(),
+                cash_entitlement: Q::zero(),
+            }],
             authority: vec![json!({"control":"complete unit claim support"})],
         });
         input.orders.push(order);
@@ -2878,6 +2920,75 @@ mod tests {
             &forged,
         ))
         .is_err());
+    }
+
+    #[test]
+    fn prepaid_sell_keeps_native_cash_and_claim_without_changing_terminal_wealth() {
+        let mut input = constant_capacity_input(Q::zero());
+        let order = off_tick_order(Side::Sell);
+        input.factors.push(PayoffFactor {
+            id: "prepaid-complement".to_owned(),
+            asset: input.pools[0].asset.clone(),
+            claims: vec![order.listing.clone()],
+            outcomes: vec![vec![Q::zero()], vec![Q::one()]],
+            holdings: vec![ClaimPosition {
+                quantity: Q::zero(),
+                cash_entitlement: Q::zero(),
+            }],
+            authority: vec![json!({"control":"fully paid binary claim algebra"})],
+        });
+        input.orders.push(order);
+        let problem = compile_problem(&input).expect("native complement input");
+        let (candidate, selected) =
+            executable_candidate(&input, &problem, &[Q::one()], &[]).expect("native sweep");
+        let column = problem.order_columns[0].levels[0];
+        // The observed YES quote is .199, so opening its NO complement pays .801.
+        // Its legal .19 SELL limit reserves .81; the .009 difference remains funded.
+        assert_eq!(qs(&problem.growth.cash_flow[0][column]), "-801/1000");
+        assert_eq!(qs(&selected[0].worst_debit), "81/100");
+        assert_eq!(qs(&candidate[problem.order_columns[0].fee]), "9/1000");
+        let native = checked(funded_binary_claim(Side::Sell, &Q::one(), &Q::one()))
+            .expect("prepaid complement");
+        for (payoff, expected) in [(Q::zero(), "119/100"), (Q::one(), "19/100")] {
+            let wealth = Q::one()
+                .add(&problem.growth.cash_flow[0][column])
+                .sub(&candidate[problem.order_columns[0].fee])
+                .add(&claim_value(&native, &payoff));
+            // Independent signed-YES representation: opening cash 1 + proceeds .199
+            // - funded limit slack .009 - YES payoff gives exactly the same result.
+            let previous = Q::one()
+                .add(&input.orders[0].levels[0].price)
+                .sub(&candidate[problem.order_columns[0].fee])
+                .sub(&payoff);
+            assert_eq!(qs(&wealth), expected);
+            assert!(wealth == previous);
+        }
+    }
+
+    #[test]
+    fn zero_net_quantity_does_not_erase_prepaid_claim_value() {
+        let mut input = constant_capacity_input(Q::zero());
+        let listing = Agreement::of(exact::name::Scoped::of(b"unit", b"claim"));
+        let yes = checked(funded_binary_claim(Side::Buy, &Q::one(), &Q::one())).expect("YES claim");
+        let no = checked(funded_binary_claim(Side::Sell, &Q::one(), &Q::one())).expect("NO claim");
+        let paired = claim_after(&yes, &no);
+        assert!(paired.quantity.is_zero());
+        assert!(paired.cash_entitlement == Q::one());
+        input.factors.push(PayoffFactor {
+            id: "paired-rights".to_owned(),
+            asset: input.pools[0].asset.clone(),
+            claims: vec![listing],
+            outcomes: vec![vec![Q::zero()], vec![Q::one()]],
+            holdings: vec![paired],
+            authority: vec![json!({"control":"one YES and one NO retain their dollar claim"})],
+        });
+        let problem = compile_problem(&input).expect("complete paired payoff");
+        assert!(problem.factor_baseline[0] == Q::one());
+        assert!(problem.growth.base_cash[0] == Q::from_u64(2));
+        input.factors[0].holdings[0].cash_entitlement = Q::zero();
+        let discarded = compile_problem(&input).expect("deliberately discarded entitlement");
+        assert!(discarded.factor_baseline[0].is_zero());
+        assert!(discarded.growth.base_cash[0] == Q::one());
     }
 
     #[test]

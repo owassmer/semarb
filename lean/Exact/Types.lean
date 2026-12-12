@@ -798,7 +798,7 @@ inductive certificate.CertLpWitness where
   certificate.CertLpWitness
 
 /-- [exact::conservation::Coordinate]
-    Source: 'exact/src/conservation.rs', lines 23:0-26:1
+    Source: 'exact/src/conservation.rs', lines 24:0-27:1
     Visibility: public -/
 @[discriminant isize]
 inductive conservation.Coordinate where
@@ -806,14 +806,14 @@ inductive conservation.Coordinate where
 | Position : conservation.Coordinate
 
 /-- [exact::conservation::CoverageRequirement]
-    Source: 'exact/src/conservation.rs', lines 31:0-34:1
+    Source: 'exact/src/conservation.rs', lines 32:0-35:1
     Visibility: public -/
 structure conservation.CoverageRequirement where
   stream : Std.U64
   through : Std.U64
 
 /-- [exact::conservation::HistoryCoverage]
-    Source: 'exact/src/conservation.rs', lines 40:0-44:1
+    Source: 'exact/src/conservation.rs', lines 41:0-45:1
     Visibility: public -/
 structure conservation.HistoryCoverage where
   stream : Std.U64
@@ -821,14 +821,14 @@ structure conservation.HistoryCoverage where
   through : Std.U64
 
 /-- [exact::conservation::Occurrence]
-    Source: 'exact/src/conservation.rs', lines 48:0-51:1
+    Source: 'exact/src/conservation.rs', lines 49:0-52:1
     Visibility: public -/
 structure conservation.Occurrence where
   id : Std.U64
   inputs : alloc.vec.Vec num.Q
 
 /-- [exact::conservation::PostingTerm]
-    Source: 'exact/src/conservation.rs', lines 56:0-60:1
+    Source: 'exact/src/conservation.rs', lines 57:0-61:1
     Visibility: public -/
 structure conservation.PostingTerm where
   id : Std.U64
@@ -836,7 +836,7 @@ structure conservation.PostingTerm where
   expression : amount.ScalarExpr Std.Usize
 
 /-- [exact::conservation::TermPosting]
-    Source: 'exact/src/conservation.rs', lines 64:0-68:1
+    Source: 'exact/src/conservation.rs', lines 65:0-69:1
     Visibility: public -/
 structure conservation.TermPosting where
   occurrence_id : Std.U64
@@ -844,17 +844,39 @@ structure conservation.TermPosting where
   amount : num.Q
 
 /-- [exact::conservation::PostingKey]
-    Source: 'exact/src/conservation.rs', lines 72:0-75:1
+    Source: 'exact/src/conservation.rs', lines 73:0-76:1
     Visibility: public -/
 structure conservation.PostingKey where
   occurrence_id : Std.U64
   term_id : Std.U64
 
 /-- [exact::conservation::PositionChange]
-    Source: 'exact/src/conservation.rs', lines 110:0-112:1
+    Source: 'exact/src/conservation.rs', lines 111:0-113:1
     Visibility: public -/
 structure conservation.PositionChange where
   quantity : num.Q
+
+/-- [exact::conservation::ClaimPosition]
+    Source: 'exact/src/conservation.rs', lines 122:0-125:1
+    Visibility: public -/
+structure conservation.ClaimPosition where
+  quantity : num.Q
+  cash_entitlement : num.Q
+
+/-- [exact::schema::Side]
+    Source: 'exact/src/schema.rs', lines 317:0-320:1
+    Visibility: public -/
+@[discriminant isize]
+inductive schema.Side where
+| Buy : schema.Side
+| Sell : schema.Side
+
+/-- [exact::conservation::QuotedOccurrence]
+    Source: 'exact/src/conservation.rs', lines 564:0-568:1 -/
+structure conservation.QuotedOccurrence where
+  occurrence : conservation.Occurrence
+  price_input : Std.Usize
+  price : num.Q
 
 /-- [exact::cumulative::Cumulative]
     Source: 'exact/src/cumulative.rs', lines 18:0-27:1
@@ -924,14 +946,6 @@ inductive fees.CashCheck where
 | Unestablished : opt.Opt num.Q → Std.Usize → fees.CashCheck
 | Reconciled : num.Q → Std.Usize → fees.CashCheck
 | Residual : num.Q → num.Q → num.Q → Std.Usize → fees.CashCheck
-
-/-- [exact::schema::Side]
-    Source: 'exact/src/schema.rs', lines 317:0-320:1
-    Visibility: public -/
-@[discriminant isize]
-inductive schema.Side where
-| Buy : schema.Side
-| Sell : schema.Side
 
 /-- [exact::funding::OrderSpec]
     Source: 'exact/src/funding.rs', lines 29:0-35:1

@@ -12706,14 +12706,14 @@ def certificate.check_lp_solution
   | certificate.Check.Err reason => ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::Coordinate}::clone]:
-    Source: 'exact/src/conservation.rs', lines 22:9-22:14
+    Source: 'exact/src/conservation.rs', lines 23:9-23:14
     Visibility: public -/
 def conservation.Coordinate.Insts.CoreCloneClone.clone
   (self : conservation.Coordinate) : Result conservation.Coordinate := do
   ok self
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 22:9-22:14 -/
+    Source: 'exact/src/conservation.rs', lines 23:9-23:14 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreCloneClone : core.clone.Clone
   conservation.Coordinate := {
@@ -12721,7 +12721,7 @@ def conservation.Coordinate.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::Copy for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 22:16-22:20 -/
+    Source: 'exact/src/conservation.rs', lines 23:16-23:20 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreMarkerCopy : core.marker.Copy
   conservation.Coordinate := {
@@ -12729,7 +12729,7 @@ def conservation.Coordinate.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Coordinate> for exact::conservation::Coordinate}::eq]:
-    Source: 'exact/src/conservation.rs', lines 22:22-22:31
+    Source: 'exact/src/conservation.rs', lines 23:22-23:31
     Visibility: public -/
 def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate.eq
   (self : conservation.Coordinate) (other : conservation.Coordinate) :
@@ -12740,7 +12740,7 @@ def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Coordinate> for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 22:22-22:31 -/
+    Source: 'exact/src/conservation.rs', lines 23:22-23:31 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate :
   core.cmp.PartialEq conservation.Coordinate conservation.Coordinate := {
@@ -12748,14 +12748,14 @@ def conservation.Coordinate.Insts.CoreCmpPartialEqCoordinate :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 22:22-22:31 -/
+    Source: 'exact/src/conservation.rs', lines 23:22-23:31 -/
 @[reducible]
 def conservation.Coordinate.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.Coordinate := {
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::Coordinate}]
-    Source: 'exact/src/conservation.rs', lines 22:33-22:35 -/
+    Source: 'exact/src/conservation.rs', lines 23:33-23:35 -/
 @[reducible]
 impl_def conservation.Coordinate.Insts.CoreCmpEq : core.cmp.Eq
   conservation.Coordinate := {
@@ -12765,7 +12765,7 @@ impl_def conservation.Coordinate.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::CoverageRequirement}::clone]:
-    Source: 'exact/src/conservation.rs', lines 30:9-30:14
+    Source: 'exact/src/conservation.rs', lines 31:9-31:14
     Visibility: public -/
 def conservation.CoverageRequirement.Insts.CoreCloneClone.clone
   (self : conservation.CoverageRequirement) :
@@ -12776,7 +12776,7 @@ def conservation.CoverageRequirement.Insts.CoreCloneClone.clone
   ok { stream := i, through := i1 }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 30:9-30:14 -/
+    Source: 'exact/src/conservation.rs', lines 31:9-31:14 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreCloneClone : core.clone.Clone
   conservation.CoverageRequirement := {
@@ -12784,7 +12784,7 @@ def conservation.CoverageRequirement.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::CoverageRequirement> for exact::conservation::CoverageRequirement}::eq]:
-    Source: 'exact/src/conservation.rs', lines 30:16-30:25
+    Source: 'exact/src/conservation.rs', lines 31:16-31:25
     Visibility: public -/
 def
   conservation.CoverageRequirement.Insts.CoreCmpPartialEqCoverageRequirement.eq
@@ -12797,7 +12797,7 @@ def
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::CoverageRequirement> for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 30:16-30:25 -/
+    Source: 'exact/src/conservation.rs', lines 31:16-31:25 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreCmpPartialEqCoverageRequirement
   : core.cmp.PartialEq conservation.CoverageRequirement
@@ -12807,21 +12807,21 @@ def conservation.CoverageRequirement.Insts.CoreCmpPartialEqCoverageRequirement
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 30:16-30:25 -/
+    Source: 'exact/src/conservation.rs', lines 31:16-31:25 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.CoverageRequirement := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::CoverageRequirement}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 30:27-30:29
+    Source: 'exact/src/conservation.rs', lines 31:27-31:29
     Visibility: public -/
 def conservation.CoverageRequirement.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.CoverageRequirement) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::CoverageRequirement}]
-    Source: 'exact/src/conservation.rs', lines 30:27-30:29 -/
+    Source: 'exact/src/conservation.rs', lines 31:27-31:29 -/
 @[reducible]
 def conservation.CoverageRequirement.Insts.CoreCmpEq : core.cmp.Eq
   conservation.CoverageRequirement := {
@@ -12832,7 +12832,7 @@ def conservation.CoverageRequirement.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::HistoryCoverage}::clone]:
-    Source: 'exact/src/conservation.rs', lines 39:9-39:14
+    Source: 'exact/src/conservation.rs', lines 40:9-40:14
     Visibility: public -/
 def conservation.HistoryCoverage.Insts.CoreCloneClone.clone
   (self : conservation.HistoryCoverage) :
@@ -12844,7 +12844,7 @@ def conservation.HistoryCoverage.Insts.CoreCloneClone.clone
   ok { stream := i, from_inception := b, through := i1 }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 39:9-39:14 -/
+    Source: 'exact/src/conservation.rs', lines 40:9-40:14 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreCloneClone : core.clone.Clone
   conservation.HistoryCoverage := {
@@ -12852,7 +12852,7 @@ def conservation.HistoryCoverage.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::HistoryCoverage> for exact::conservation::HistoryCoverage}::eq]:
-    Source: 'exact/src/conservation.rs', lines 39:16-39:25
+    Source: 'exact/src/conservation.rs', lines 40:16-40:25
     Visibility: public -/
 def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage.eq
   (self : conservation.HistoryCoverage) (other : conservation.HistoryCoverage)
@@ -12867,7 +12867,7 @@ def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::HistoryCoverage> for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 39:16-39:25 -/
+    Source: 'exact/src/conservation.rs', lines 40:16-40:25 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage :
   core.cmp.PartialEq conservation.HistoryCoverage conservation.HistoryCoverage
@@ -12876,21 +12876,21 @@ def conservation.HistoryCoverage.Insts.CoreCmpPartialEqHistoryCoverage :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 39:16-39:25 -/
+    Source: 'exact/src/conservation.rs', lines 40:16-40:25 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.HistoryCoverage := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::HistoryCoverage}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 39:27-39:29
+    Source: 'exact/src/conservation.rs', lines 40:27-40:29
     Visibility: public -/
 def conservation.HistoryCoverage.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.HistoryCoverage) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::HistoryCoverage}]
-    Source: 'exact/src/conservation.rs', lines 39:27-39:29 -/
+    Source: 'exact/src/conservation.rs', lines 40:27-40:29 -/
 @[reducible]
 def conservation.HistoryCoverage.Insts.CoreCmpEq : core.cmp.Eq
   conservation.HistoryCoverage := {
@@ -12901,7 +12901,7 @@ def conservation.HistoryCoverage.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::Occurrence}::clone]:
-    Source: 'exact/src/conservation.rs', lines 47:9-47:14
+    Source: 'exact/src/conservation.rs', lines 48:9-48:14
     Visibility: public -/
 def conservation.Occurrence.Insts.CoreCloneClone.clone
   (self : conservation.Occurrence) : Result conservation.Occurrence := do
@@ -12910,7 +12910,7 @@ def conservation.Occurrence.Insts.CoreCloneClone.clone
   ok { id := i, inputs := v }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 47:9-47:14 -/
+    Source: 'exact/src/conservation.rs', lines 48:9-48:14 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreCloneClone : core.clone.Clone
   conservation.Occurrence := {
@@ -12918,7 +12918,7 @@ def conservation.Occurrence.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Occurrence> for exact::conservation::Occurrence}::eq]:
-    Source: 'exact/src/conservation.rs', lines 47:16-47:25
+    Source: 'exact/src/conservation.rs', lines 48:16-48:25
     Visibility: public -/
 def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   (self : conservation.Occurrence) (other : conservation.Occurrence) :
@@ -12931,7 +12931,7 @@ def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::Occurrence> for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 47:16-47:25 -/
+    Source: 'exact/src/conservation.rs', lines 48:16-48:25 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence :
   core.cmp.PartialEq conservation.Occurrence conservation.Occurrence := {
@@ -12939,21 +12939,21 @@ def conservation.Occurrence.Insts.CoreCmpPartialEqOccurrence :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 47:16-47:25 -/
+    Source: 'exact/src/conservation.rs', lines 48:16-48:25 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.Occurrence := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::Occurrence}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 47:27-47:29
+    Source: 'exact/src/conservation.rs', lines 48:27-48:29
     Visibility: public -/
 def conservation.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.Occurrence) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 47:27-47:29 -/
+    Source: 'exact/src/conservation.rs', lines 48:27-48:29 -/
 @[reducible]
 def conservation.Occurrence.Insts.CoreCmpEq : core.cmp.Eq
   conservation.Occurrence := {
@@ -12963,7 +12963,7 @@ def conservation.Occurrence.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingTerm}::clone]:
-    Source: 'exact/src/conservation.rs', lines 55:9-55:14
+    Source: 'exact/src/conservation.rs', lines 56:9-56:14
     Visibility: public -/
 def conservation.PostingTerm.Insts.CoreCloneClone.clone
   (self : conservation.PostingTerm) : Result conservation.PostingTerm := do
@@ -12975,7 +12975,7 @@ def conservation.PostingTerm.Insts.CoreCloneClone.clone
   ok { id := i, input_count := i1, expression := se }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 55:9-55:14 -/
+    Source: 'exact/src/conservation.rs', lines 56:9-56:14 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreCloneClone : core.clone.Clone
   conservation.PostingTerm := {
@@ -12983,7 +12983,7 @@ def conservation.PostingTerm.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingTerm> for exact::conservation::PostingTerm}::eq]:
-    Source: 'exact/src/conservation.rs', lines 55:16-55:25
+    Source: 'exact/src/conservation.rs', lines 56:16-56:25
     Visibility: public -/
 def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm.eq
   (self : conservation.PostingTerm) (other : conservation.PostingTerm) :
@@ -12999,7 +12999,7 @@ def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingTerm> for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 55:16-55:25 -/
+    Source: 'exact/src/conservation.rs', lines 56:16-56:25 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm :
   core.cmp.PartialEq conservation.PostingTerm conservation.PostingTerm := {
@@ -13007,21 +13007,21 @@ def conservation.PostingTerm.Insts.CoreCmpPartialEqPostingTerm :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 55:16-55:25 -/
+    Source: 'exact/src/conservation.rs', lines 56:16-56:25 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.PostingTerm := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingTerm}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 55:27-55:29
+    Source: 'exact/src/conservation.rs', lines 56:27-56:29
     Visibility: public -/
 def conservation.PostingTerm.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.PostingTerm) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingTerm}]
-    Source: 'exact/src/conservation.rs', lines 55:27-55:29 -/
+    Source: 'exact/src/conservation.rs', lines 56:27-56:29 -/
 @[reducible]
 def conservation.PostingTerm.Insts.CoreCmpEq : core.cmp.Eq
   conservation.PostingTerm := {
@@ -13031,7 +13031,7 @@ def conservation.PostingTerm.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::TermPosting}::clone]:
-    Source: 'exact/src/conservation.rs', lines 63:9-63:14
+    Source: 'exact/src/conservation.rs', lines 64:9-64:14
     Visibility: public -/
 def conservation.TermPosting.Insts.CoreCloneClone.clone
   (self : conservation.TermPosting) : Result conservation.TermPosting := do
@@ -13041,7 +13041,7 @@ def conservation.TermPosting.Insts.CoreCloneClone.clone
   ok { occurrence_id := i, term_id := i1, amount := q }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 63:9-63:14 -/
+    Source: 'exact/src/conservation.rs', lines 64:9-64:14 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreCloneClone : core.clone.Clone
   conservation.TermPosting := {
@@ -13049,7 +13049,7 @@ def conservation.TermPosting.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::TermPosting> for exact::conservation::TermPosting}::eq]:
-    Source: 'exact/src/conservation.rs', lines 63:16-63:25
+    Source: 'exact/src/conservation.rs', lines 64:16-64:25
     Visibility: public -/
 def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting.eq
   (self : conservation.TermPosting) (other : conservation.TermPosting) :
@@ -13063,7 +13063,7 @@ def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::TermPosting> for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 63:16-63:25 -/
+    Source: 'exact/src/conservation.rs', lines 64:16-64:25 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting :
   core.cmp.PartialEq conservation.TermPosting conservation.TermPosting := {
@@ -13071,21 +13071,21 @@ def conservation.TermPosting.Insts.CoreCmpPartialEqTermPosting :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 63:16-63:25 -/
+    Source: 'exact/src/conservation.rs', lines 64:16-64:25 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.TermPosting := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::TermPosting}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 63:27-63:29
+    Source: 'exact/src/conservation.rs', lines 64:27-64:29
     Visibility: public -/
 def conservation.TermPosting.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.TermPosting) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::TermPosting}]
-    Source: 'exact/src/conservation.rs', lines 63:27-63:29 -/
+    Source: 'exact/src/conservation.rs', lines 64:27-64:29 -/
 @[reducible]
 def conservation.TermPosting.Insts.CoreCmpEq : core.cmp.Eq
   conservation.TermPosting := {
@@ -13095,14 +13095,14 @@ def conservation.TermPosting.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingKey}::clone]:
-    Source: 'exact/src/conservation.rs', lines 71:9-71:14
+    Source: 'exact/src/conservation.rs', lines 72:9-72:14
     Visibility: public -/
 def conservation.PostingKey.Insts.CoreCloneClone.clone
   (self : conservation.PostingKey) : Result conservation.PostingKey := do
   ok self
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 71:9-71:14 -/
+    Source: 'exact/src/conservation.rs', lines 72:9-72:14 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreCloneClone : core.clone.Clone
   conservation.PostingKey := {
@@ -13110,7 +13110,7 @@ def conservation.PostingKey.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::Copy for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 71:16-71:20 -/
+    Source: 'exact/src/conservation.rs', lines 72:16-72:20 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreMarkerCopy : core.marker.Copy
   conservation.PostingKey := {
@@ -13118,7 +13118,7 @@ def conservation.PostingKey.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingKey> for exact::conservation::PostingKey}::eq]:
-    Source: 'exact/src/conservation.rs', lines 71:22-71:31
+    Source: 'exact/src/conservation.rs', lines 72:22-72:31
     Visibility: public -/
 def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey.eq
   (self : conservation.PostingKey) (other : conservation.PostingKey) :
@@ -13129,7 +13129,7 @@ def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey.eq
   else ok false
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PostingKey> for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 71:22-71:31 -/
+    Source: 'exact/src/conservation.rs', lines 72:22-72:31 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey :
   core.cmp.PartialEq conservation.PostingKey conservation.PostingKey := {
@@ -13137,21 +13137,21 @@ def conservation.PostingKey.Insts.CoreCmpPartialEqPostingKey :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 71:22-71:31 -/
+    Source: 'exact/src/conservation.rs', lines 72:22-72:31 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.PostingKey := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingKey}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 71:33-71:35
+    Source: 'exact/src/conservation.rs', lines 72:33-72:35
     Visibility: public -/
 def conservation.PostingKey.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.PostingKey) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::PostingKey}]
-    Source: 'exact/src/conservation.rs', lines 71:33-71:35 -/
+    Source: 'exact/src/conservation.rs', lines 72:33-72:35 -/
 @[reducible]
 def conservation.PostingKey.Insts.CoreCmpEq : core.cmp.Eq
   conservation.PostingKey := {
@@ -13161,7 +13161,7 @@ def conservation.PostingKey.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::conservation::posting_key_is_new]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 79:4-88:1 -/
+    Source: 'exact/src/conservation.rs', lines 80:4-89:1 -/
 @[rust_loop_body]
 def conservation.posting_key_is_new_loop.body
   (keys : Slice conservation.PostingKey) (index : Std.Usize) (i : Std.Usize) :
@@ -13182,7 +13182,7 @@ def conservation.posting_key_is_new_loop.body
   else ok (done true)
 
 /-- [exact::conservation::posting_key_is_new]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 79:4-88:1 -/
+    Source: 'exact/src/conservation.rs', lines 80:4-89:1 -/
 @[rust_loop]
 def conservation.posting_key_is_new_loop
   (keys : Slice conservation.PostingKey) (index : Std.Usize) (i : Std.Usize) :
@@ -13193,7 +13193,7 @@ def conservation.posting_key_is_new_loop
     i
 
 /-- [exact::conservation::posting_key_is_new]:
-    Source: 'exact/src/conservation.rs', lines 77:0-88:1 -/
+    Source: 'exact/src/conservation.rs', lines 78:0-89:1 -/
 @[reducible]
 def conservation.posting_key_is_new
   (keys : Slice conservation.PostingKey) (index : Std.Usize) :
@@ -13202,7 +13202,7 @@ def conservation.posting_key_is_new
   conservation.posting_key_is_new_loop keys index 0#usize
 
 /-- [exact::conservation::check_posting_uniqueness]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 94:4-105:1
+    Source: 'exact/src/conservation.rs', lines 95:4-106:1
     Visibility: public -/
 @[rust_loop_body]
 def conservation.check_posting_uniqueness_loop.body
@@ -13223,7 +13223,7 @@ def conservation.check_posting_uniqueness_loop.body
        ok (done (certificate.Verdict.Established i2))
 
 /-- [exact::conservation::check_posting_uniqueness]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 94:4-105:1
+    Source: 'exact/src/conservation.rs', lines 95:4-106:1
     Visibility: public -/
 @[rust_loop]
 def conservation.check_posting_uniqueness_loop
@@ -13235,7 +13235,7 @@ def conservation.check_posting_uniqueness_loop
     i
 
 /-- [exact::conservation::check_posting_uniqueness]:
-    Source: 'exact/src/conservation.rs', lines 92:0-105:1
+    Source: 'exact/src/conservation.rs', lines 93:0-106:1
     Visibility: public -/
 @[reducible]
 def conservation.check_posting_uniqueness
@@ -13245,7 +13245,7 @@ def conservation.check_posting_uniqueness
   conservation.check_posting_uniqueness_loop keys 0#usize
 
 /-- [exact::conservation::{impl core::clone::Clone for exact::conservation::PositionChange}::clone]:
-    Source: 'exact/src/conservation.rs', lines 109:9-109:14
+    Source: 'exact/src/conservation.rs', lines 110:9-110:14
     Visibility: public -/
 def conservation.PositionChange.Insts.CoreCloneClone.clone
   (self : conservation.PositionChange) :
@@ -13255,7 +13255,7 @@ def conservation.PositionChange.Insts.CoreCloneClone.clone
   ok { quantity := q }
 
 /-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 109:9-109:14 -/
+    Source: 'exact/src/conservation.rs', lines 110:9-110:14 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreCloneClone : core.clone.Clone
   conservation.PositionChange := {
@@ -13263,7 +13263,7 @@ def conservation.PositionChange.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PositionChange> for exact::conservation::PositionChange}::eq]:
-    Source: 'exact/src/conservation.rs', lines 109:16-109:25
+    Source: 'exact/src/conservation.rs', lines 110:16-110:25
     Visibility: public -/
 def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange.eq
   (self : conservation.PositionChange) (other : conservation.PositionChange) :
@@ -13272,7 +13272,7 @@ def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange.eq
   num.Q.Insts.CoreCmpPartialEqQ.eq self.quantity other.quantity
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::PositionChange> for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 109:16-109:25 -/
+    Source: 'exact/src/conservation.rs', lines 110:16-110:25 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange :
   core.cmp.PartialEq conservation.PositionChange conservation.PositionChange
@@ -13281,21 +13281,21 @@ def conservation.PositionChange.Insts.CoreCmpPartialEqPositionChange :
 }
 
 /-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 109:16-109:25 -/
+    Source: 'exact/src/conservation.rs', lines 110:16-110:25 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq conservation.PositionChange := {
 }
 
 /-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::PositionChange}::assert_fields_are_eq]:
-    Source: 'exact/src/conservation.rs', lines 109:27-109:29
+    Source: 'exact/src/conservation.rs', lines 110:27-110:29
     Visibility: public -/
 def conservation.PositionChange.Insts.CoreCmpEq.assert_fields_are_eq
   (self : conservation.PositionChange) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::PositionChange}]
-    Source: 'exact/src/conservation.rs', lines 109:27-109:29 -/
+    Source: 'exact/src/conservation.rs', lines 110:27-110:29 -/
 @[reducible]
 def conservation.PositionChange.Insts.CoreCmpEq : core.cmp.Eq
   conservation.PositionChange := {
@@ -13305,8 +13305,300 @@ def conservation.PositionChange.Insts.CoreCmpEq : core.cmp.Eq
     conservation.PositionChange.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
+/-- [exact::conservation::{impl core::clone::Clone for exact::conservation::ClaimPosition}::clone]:
+    Source: 'exact/src/conservation.rs', lines 121:9-121:14
+    Visibility: public -/
+def conservation.ClaimPosition.Insts.CoreCloneClone.clone
+  (self : conservation.ClaimPosition) : Result conservation.ClaimPosition := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.quantity
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.cash_entitlement
+  ok { quantity := q, cash_entitlement := q1 }
+
+/-- Trait implementation: [exact::conservation::{impl core::clone::Clone for exact::conservation::ClaimPosition}]
+    Source: 'exact/src/conservation.rs', lines 121:9-121:14 -/
+@[reducible]
+def conservation.ClaimPosition.Insts.CoreCloneClone : core.clone.Clone
+  conservation.ClaimPosition := {
+  clone := conservation.ClaimPosition.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::ClaimPosition> for exact::conservation::ClaimPosition}::eq]:
+    Source: 'exact/src/conservation.rs', lines 121:16-121:25
+    Visibility: public -/
+def conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition.eq
+  (self : conservation.ClaimPosition) (other : conservation.ClaimPosition) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.quantity other.quantity
+  if b
+  then
+    num.Q.Insts.CoreCmpPartialEqQ.eq self.cash_entitlement
+      other.cash_entitlement
+  else ok false
+
+/-- Trait implementation: [exact::conservation::{impl core::cmp::PartialEq<exact::conservation::ClaimPosition> for exact::conservation::ClaimPosition}]
+    Source: 'exact/src/conservation.rs', lines 121:16-121:25 -/
+@[reducible]
+def conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition :
+  core.cmp.PartialEq conservation.ClaimPosition conservation.ClaimPosition := {
+  eq := conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition.eq
+}
+
+/-- Trait implementation: [exact::conservation::{impl core::marker::StructuralPartialEq for exact::conservation::ClaimPosition}]
+    Source: 'exact/src/conservation.rs', lines 121:16-121:25 -/
+@[reducible]
+def conservation.ClaimPosition.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq conservation.ClaimPosition := {
+}
+
+/-- [exact::conservation::{impl core::cmp::Eq for exact::conservation::ClaimPosition}::assert_fields_are_eq]:
+    Source: 'exact/src/conservation.rs', lines 121:27-121:29
+    Visibility: public -/
+def conservation.ClaimPosition.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : conservation.ClaimPosition) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::conservation::{impl core::cmp::Eq for exact::conservation::ClaimPosition}]
+    Source: 'exact/src/conservation.rs', lines 121:27-121:29 -/
+@[reducible]
+def conservation.ClaimPosition.Insts.CoreCmpEq : core.cmp.Eq
+  conservation.ClaimPosition := {
+  partialEqInst :=
+    conservation.ClaimPosition.Insts.CoreCmpPartialEqClaimPosition
+  assert_fields_are_eq :=
+    conservation.ClaimPosition.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::conservation::claim_value]:
+    Source: 'exact/src/conservation.rs', lines 130:0-135:1
+    Visibility: public -/
+def conservation.claim_value
+  (position : conservation.ClaimPosition) (unit_payoff : num.Q) :
+  Result num.Q
+  := do
+  let q ← num.Q.mul position.quantity unit_payoff
+  num.Q.add q position.cash_entitlement
+
+/-- [exact::conservation::claim_after]:
+    Source: 'exact/src/conservation.rs', lines 139:0-144:1
+    Visibility: public -/
+def conservation.claim_after
+  (position : conservation.ClaimPosition) (change : conservation.ClaimPosition)
+  :
+  Result conservation.ClaimPosition
+  := do
+  let q ← num.Q.add position.quantity change.quantity
+  let q1 ← num.Q.add position.cash_entitlement change.cash_entitlement
+  ok { quantity := q, cash_entitlement := q1 }
+
+/-- [exact::conservation::funded_binary_claim]:
+    Source: 'exact/src/conservation.rs', lines 150:0-172:1
+    Visibility: public -/
+def conservation.funded_binary_claim
+  (side : schema.Side) (quantity : num.Q) (full_payout : num.Q) :
+  Result (certificate.Verdict conservation.ClaimPosition)
+  := do
+  let b ← num.Q.is_negative quantity
+  if b
+  then
+    ok (certificate.Verdict.Rejected certificate.RejectReason.NegativeQuantity)
+  else
+    let b1 ← num.Q.is_positive full_payout
+    if b1
+    then
+      match side with
+      | schema.Side.Buy =>
+        let q ← num.Q.Insts.CoreCloneClone.clone quantity
+        let q1 ← num.Q.zero
+        ok (certificate.Verdict.Established
+          { quantity := q, cash_entitlement := q1 })
+      | schema.Side.Sell =>
+        let q ← num.Q.neg quantity
+        let q1 ← num.Q.mul quantity full_payout
+        ok (certificate.Verdict.Established
+          { quantity := q, cash_entitlement := q1 })
+    else
+      ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+
+/-- [exact::conservation::binary_execution_claim]:
+    Source: 'exact/src/conservation.rs', lines 182:0-234:1
+    Visibility: public -/
+def conservation.binary_execution_claim
+  (native_quantity : num.Q) (cash_direction : num.Q)
+  (position_direction : num.Q) (no_contract : num.Q) (full_payout : num.Q) :
+  Result (certificate.Verdict conservation.ClaimPosition)
+  := do
+  let one ← num.Q.one
+  let q ← num.Q.abs cash_direction
+  let c ← num.Q.compare q one
+  let b ←
+    match c with
+    | num.Cmp.Less => ok false
+    | num.Cmp.Equal => ok true
+    | num.Cmp.Greater => ok false
+  if b
+  then
+    let q1 ← num.Q.abs position_direction
+    let c1 ← num.Q.compare q1 one
+    let b1 ←
+      match c1 with
+      | num.Cmp.Less => ok false
+      | num.Cmp.Equal => ok true
+      | num.Cmp.Greater => ok false
+    if b1
+    then
+      let b2 ← num.Q.is_zero no_contract
+      if b2
+      then
+        let expected_direction ←
+          if ¬ b2
+          then num.Q.Insts.CoreCloneClone.clone cash_direction
+          else num.Q.neg cash_direction
+        let c2 ← num.Q.compare position_direction expected_direction
+        let b3 ←
+          match c2 with
+          | num.Cmp.Less => ok false
+          | num.Cmp.Equal => ok true
+          | num.Cmp.Greater => ok false
+        if b3
+        then
+          let side ←
+            if ¬ b2
+            then ok schema.Side.Sell
+            else ok schema.Side.Buy
+          let v ←
+            conservation.funded_binary_claim side native_quantity full_payout
+          match v with
+          | certificate.Verdict.Established checked =>
+            let b4 ← num.Q.is_negative cash_direction
+            if b4
+            then ok v
+            else
+              let q2 ← num.Q.neg checked.quantity
+              let q3 ← num.Q.neg checked.cash_entitlement
+              ok (certificate.Verdict.Established
+                { quantity := q2, cash_entitlement := q3 })
+          | certificate.Verdict.Refuted _ _ _ => ok v
+          | certificate.Verdict.Rejected _ => ok v
+        else
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.InvalidBasis)
+      else
+        let c2 ← num.Q.compare no_contract one
+        let b3 ←
+          match c2 with
+          | num.Cmp.Less => ok false
+          | num.Cmp.Equal => ok true
+          | num.Cmp.Greater => ok false
+        if b3
+        then
+          let expected_direction ←
+            if ¬ b2
+            then num.Q.Insts.CoreCloneClone.clone cash_direction
+            else num.Q.neg cash_direction
+          let c3 ← num.Q.compare position_direction expected_direction
+          let b4 ←
+            match c3 with
+            | num.Cmp.Less => ok false
+            | num.Cmp.Equal => ok true
+            | num.Cmp.Greater => ok false
+          if b4
+          then
+            let side ←
+              if ¬ b2
+              then ok schema.Side.Sell
+              else ok schema.Side.Buy
+            let v ←
+              conservation.funded_binary_claim side native_quantity full_payout
+            match v with
+            | certificate.Verdict.Established checked =>
+              let b5 ← num.Q.is_negative cash_direction
+              if b5
+              then ok v
+              else
+                let q2 ← num.Q.neg checked.quantity
+                let q3 ← num.Q.neg checked.cash_entitlement
+                ok (certificate.Verdict.Established
+                  { quantity := q2, cash_entitlement := q3 })
+            | certificate.Verdict.Refuted _ _ _ => ok v
+            | certificate.Verdict.Rejected _ => ok v
+          else
+            ok (certificate.Verdict.Rejected
+              certificate.RejectReason.InvalidBasis)
+        else
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.InvalidBasis)
+    else
+      ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+  else ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+
+/-- [exact::conservation::sum_postings]: loop body 0:
+    Source: 'exact/src/conservation.rs', lines 379:4-382:5
+    Visibility: public -/
+@[rust_loop_body]
+def conservation.sum_postings_loop.body
+  (postings : Slice num.Q) (total : num.Q) (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i1 := Slice.len postings
+  if i < i1
+  then
+    let q ← Slice.index_usize postings i
+    let total1 ← num.Q.add total q
+    let i2 ← i + 1#usize
+    ok (cont (total1, i2))
+  else ok (done total)
+
+/-- [exact::conservation::sum_postings]: loop 0:
+    Source: 'exact/src/conservation.rs', lines 379:4-382:5
+    Visibility: public -/
+@[rust_loop]
+def conservation.sum_postings_loop
+  (postings : Slice num.Q) (total : num.Q) (i : Std.Usize) : Result num.Q := do
+  loop
+    (fun (total1, i1) => conservation.sum_postings_loop.body postings total1
+      i1)
+    (total, i)
+
+/-- [exact::conservation::sum_postings]:
+    Source: 'exact/src/conservation.rs', lines 376:0-384:1
+    Visibility: public -/
+def conservation.sum_postings (postings : Slice num.Q) : Result num.Q := do
+  let total ← num.Q.zero
+  conservation.sum_postings_loop postings total 0#usize
+
+/-- [exact::conservation::unsettled_cash]:
+    Source: 'exact/src/conservation.rs', lines 241:0-243:1
+    Visibility: public -/
+def conservation.unsettled_cash
+  (entitlement : num.Q) (applications : Slice num.Q) : Result num.Q := do
+  let q ← conservation.sum_postings applications
+  num.Q.sub entitlement q
+
+/-- [exact::conservation::remaining_commitment]:
+    Source: 'exact/src/conservation.rs', lines 253:0-269:1
+    Visibility: public -/
+def conservation.remaining_commitment
+  (cumulative_debit_cap : num.Q) (posted_signed_debit : num.Q) :
+  Result (certificate.Verdict num.Q)
+  := do
+  let b ← num.Q.is_negative cumulative_debit_cap
+  if b
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.InvalidContinuation)
+  else
+    let remaining ← num.Q.sub cumulative_debit_cap posted_signed_debit
+    let b1 ← num.Q.is_negative remaining
+    if b1
+    then
+      let q ← num.Q.neg remaining
+      ok (certificate.Verdict.Refuted certificate.WitnessKind.ReserveTransition
+        (certificate.WitnessLoc.Index 0#usize) q)
+    else ok (certificate.Verdict.Established remaining)
+
 /-- [exact::conservation::check_attestation_binding]:
-    Source: 'exact/src/conservation.rs', lines 116:0-136:1
+    Source: 'exact/src/conservation.rs', lines 273:0-293:1
     Visibility: public -/
 def conservation.check_attestation_binding
   (covered_cut : opt.Opt Std.U64) (attested_cut : opt.Opt Std.U64) :
@@ -13330,7 +13622,7 @@ def conservation.check_attestation_binding
           certificate.RejectReason.IncompleteHistory)
 
 /-- [exact::conservation::residual_kind]:
-    Source: 'exact/src/conservation.rs', lines 138:0-143:1 -/
+    Source: 'exact/src/conservation.rs', lines 295:0-300:1 -/
 def conservation.residual_kind
   (coordinate : conservation.Coordinate) : Result certificate.WitnessKind := do
   match coordinate with
@@ -13339,7 +13631,7 @@ def conservation.residual_kind
     ok certificate.WitnessKind.PositionResidual
 
 /-- [exact::conservation::compare_amounts]:
-    Source: 'exact/src/conservation.rs', lines 147:0-160:1
+    Source: 'exact/src/conservation.rs', lines 304:0-317:1
     Visibility: public -/
 def conservation.compare_amounts
   (coordinate : conservation.Coordinate) (computed : num.Q) (attested : num.Q)
@@ -13359,7 +13651,7 @@ def conservation.compare_amounts
       q)
 
 /-- [exact::conservation::stream_unique_before]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 164:4-171:1 -/
+    Source: 'exact/src/conservation.rs', lines 321:4-328:1 -/
 @[rust_loop_body]
 def conservation.stream_unique_before_loop.body
   (required : Slice conservation.CoverageRequirement) (index : Std.Usize)
@@ -13377,7 +13669,7 @@ def conservation.stream_unique_before_loop.body
   else ok (done true)
 
 /-- [exact::conservation::stream_unique_before]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 164:4-171:1 -/
+    Source: 'exact/src/conservation.rs', lines 321:4-328:1 -/
 @[rust_loop]
 def conservation.stream_unique_before_loop
   (required : Slice conservation.CoverageRequirement) (index : Std.Usize)
@@ -13390,7 +13682,7 @@ def conservation.stream_unique_before_loop
     earlier
 
 /-- [exact::conservation::stream_unique_before]:
-    Source: 'exact/src/conservation.rs', lines 162:0-171:1 -/
+    Source: 'exact/src/conservation.rs', lines 319:0-328:1 -/
 @[reducible]
 def conservation.stream_unique_before
   (required : Slice conservation.CoverageRequirement) (index : Std.Usize) :
@@ -13399,7 +13691,7 @@ def conservation.stream_unique_before
   conservation.stream_unique_before_loop required index 0#usize
 
 /-- [exact::conservation::observed_covers]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 176:4-186:1 -/
+    Source: 'exact/src/conservation.rs', lines 333:4-343:1 -/
 @[rust_loop_body]
 def conservation.observed_covers_loop.body
   (required : conservation.CoverageRequirement)
@@ -13425,7 +13717,7 @@ def conservation.observed_covers_loop.body
   else ok (done covered)
 
 /-- [exact::conservation::observed_covers]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 176:4-186:1 -/
+    Source: 'exact/src/conservation.rs', lines 333:4-343:1 -/
 @[rust_loop]
 def conservation.observed_covers_loop
   (required : conservation.CoverageRequirement)
@@ -13439,7 +13731,7 @@ def conservation.observed_covers_loop
     (covered, j)
 
 /-- [exact::conservation::observed_covers]:
-    Source: 'exact/src/conservation.rs', lines 173:0-186:1 -/
+    Source: 'exact/src/conservation.rs', lines 330:0-343:1 -/
 @[reducible]
 def conservation.observed_covers
   (required : conservation.CoverageRequirement)
@@ -13449,7 +13741,7 @@ def conservation.observed_covers
   conservation.observed_covers_loop required observed false 0#usize
 
 /-- [exact::conservation::check_inception_coverage]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 200:4-216:1
+    Source: 'exact/src/conservation.rs', lines 357:4-373:1
     Visibility: public -/
 @[rust_loop_body]
 def conservation.check_inception_coverage_loop.body
@@ -13479,7 +13771,7 @@ def conservation.check_inception_coverage_loop.body
     ok (done (certificate.Verdict.Established i2))
 
 /-- [exact::conservation::check_inception_coverage]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 200:4-216:1
+    Source: 'exact/src/conservation.rs', lines 357:4-373:1
     Visibility: public -/
 @[rust_loop]
 def conservation.check_inception_coverage_loop
@@ -13493,7 +13785,7 @@ def conservation.check_inception_coverage_loop
     i
 
 /-- [exact::conservation::check_inception_coverage]:
-    Source: 'exact/src/conservation.rs', lines 190:0-216:1
+    Source: 'exact/src/conservation.rs', lines 347:0-373:1
     Visibility: public -/
 def conservation.check_inception_coverage
   (required : Slice conservation.CoverageRequirement)
@@ -13507,43 +13799,8 @@ def conservation.check_inception_coverage
       certificate.RejectReason.IncompleteHistory)
   else conservation.check_inception_coverage_loop required observed 0#usize
 
-/-- [exact::conservation::sum_postings]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 222:4-225:5
-    Visibility: public -/
-@[rust_loop_body]
-def conservation.sum_postings_loop.body
-  (postings : Slice num.Q) (total : num.Q) (i : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
-  := do
-  let i1 := Slice.len postings
-  if i < i1
-  then
-    let q ← Slice.index_usize postings i
-    let total1 ← num.Q.add total q
-    let i2 ← i + 1#usize
-    ok (cont (total1, i2))
-  else ok (done total)
-
-/-- [exact::conservation::sum_postings]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 222:4-225:5
-    Visibility: public -/
-@[rust_loop]
-def conservation.sum_postings_loop
-  (postings : Slice num.Q) (total : num.Q) (i : Std.Usize) : Result num.Q := do
-  loop
-    (fun (total1, i1) => conservation.sum_postings_loop.body postings total1
-      i1)
-    (total, i)
-
-/-- [exact::conservation::sum_postings]:
-    Source: 'exact/src/conservation.rs', lines 219:0-227:1
-    Visibility: public -/
-def conservation.sum_postings (postings : Slice num.Q) : Result num.Q := do
-  let total ← num.Q.zero
-  conservation.sum_postings_loop postings total 0#usize
-
 /-- [exact::conservation::check_conservation]:
-    Source: 'exact/src/conservation.rs', lines 232:0-266:1
+    Source: 'exact/src/conservation.rs', lines 389:0-423:1
     Visibility: public -/
 def conservation.check_conservation
   (coordinate : conservation.Coordinate)
@@ -13572,7 +13829,7 @@ def conservation.check_conservation
       ok (certificate.Verdict.Rejected reason)
 
 /-- [exact::conservation::inputs_covered]:
-    Source: 'exact/src/conservation.rs', lines 268:0-297:1 -/
+    Source: 'exact/src/conservation.rs', lines 425:0-454:1 -/
 def conservation.inputs_covered
   (expression : amount.ScalarExpr Std.Usize) (count : Std.Usize) :
   Result Bool
@@ -13627,7 +13884,7 @@ def conservation.inputs_covered
 partial_fixpoint
 
 /-- [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::Occurrence}::value]:
-    Source: 'exact/src/conservation.rs', lines 300:4-302:5
+    Source: 'exact/src/conservation.rs', lines 457:4-459:5
     Visibility: public -/
 def conservation.Occurrence.Insts.ExactAmountInputsUsize.value
   (self : conservation.Occurrence) (input : Std.Usize) : Result num.Q := do
@@ -13637,7 +13894,7 @@ def conservation.Occurrence.Insts.ExactAmountInputsUsize.value
   num.Q.Insts.CoreCloneClone.clone q
 
 /-- Trait implementation: [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::Occurrence}]
-    Source: 'exact/src/conservation.rs', lines 299:0-303:1 -/
+    Source: 'exact/src/conservation.rs', lines 456:0-460:1 -/
 @[reducible]
 def conservation.Occurrence.Insts.ExactAmountInputsUsize : amount.Inputs
   conservation.Occurrence Std.Usize := {
@@ -13645,7 +13902,7 @@ def conservation.Occurrence.Insts.ExactAmountInputsUsize : amount.Inputs
 }
 
 /-- [exact::conservation::check_posting_term]:
-    Source: 'exact/src/conservation.rs', lines 308:0-336:1
+    Source: 'exact/src/conservation.rs', lines 465:0-493:1
     Visibility: public -/
 def conservation.check_posting_term
   (posting : conservation.TermPosting) (occurrence : conservation.Occurrence)
@@ -13688,38 +13945,223 @@ def conservation.check_posting_term
           ok (certificate.Verdict.Rejected
             certificate.RejectReason.DimensionMismatch)
 
+/-- [exact::conservation::price_independent]:
+    Source: 'exact/src/conservation.rs', lines 495:0-528:1 -/
+def conservation.price_independent
+  (expression : amount.ScalarExpr Std.Usize) (price_input : Std.Usize) :
+  Result Bool
+  := do
+  match expression with
+  | amount.ScalarExpr.Const _ => ok true
+  | amount.ScalarExpr.Input «name» => ok («name» != price_input)
+  | amount.ScalarExpr.Add a b =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then conservation.price_independent b price_input
+    else ok false
+  | amount.ScalarExpr.Mul a b =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then conservation.price_independent b price_input
+    else ok false
+  | amount.ScalarExpr.Neg a => conservation.price_independent a price_input
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then
+      let b2 ← conservation.price_independent b price_input
+      if b2
+      then conservation.price_independent otherwise price_input
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Least a b =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then conservation.price_independent b price_input
+    else ok false
+  | amount.ScalarExpr.Greatest a b =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then conservation.price_independent b price_input
+    else ok false
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then
+      let b2 ← conservation.price_independent b price_input
+      if b2
+      then
+        let b3 ← conservation.price_independent when_le price_input
+        if b3
+        then conservation.price_independent otherwise price_input
+        else ok false
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Round _ _ a =>
+    conservation.price_independent a price_input
+partial_fixpoint
+
+/-- [exact::conservation::price_affine]:
+    Source: 'exact/src/conservation.rs', lines 533:0-562:1 -/
+def conservation.price_affine
+  (expression : amount.ScalarExpr Std.Usize) (price_input : Std.Usize) :
+  Result Bool
+  := do
+  match expression with
+  | amount.ScalarExpr.Const _ => ok true
+  | amount.ScalarExpr.Input _ => ok true
+  | amount.ScalarExpr.Add a b =>
+    let b1 ← conservation.price_affine a price_input
+    if b1
+    then conservation.price_affine b price_input
+    else ok false
+  | amount.ScalarExpr.Mul a b =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then
+      let b2 ← conservation.price_affine b price_input
+      if b2
+      then ok true
+      else
+        let b3 ← conservation.price_affine a price_input
+        if b3
+        then conservation.price_independent b price_input
+        else ok false
+    else
+      let b2 ← conservation.price_affine a price_input
+      if b2
+      then conservation.price_independent b price_input
+      else ok false
+  | amount.ScalarExpr.Neg a => conservation.price_affine a price_input
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let b1 ← conservation.price_independent b price_input
+    if b1
+    then
+      let b2 ← conservation.price_affine a price_input
+      if b2
+      then conservation.price_affine otherwise price_input
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Least _ _ =>
+    conservation.price_independent expression price_input
+  | amount.ScalarExpr.Greatest _ _ =>
+    conservation.price_independent expression price_input
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let b1 ← conservation.price_independent a price_input
+    if b1
+    then
+      let b2 ← conservation.price_independent b price_input
+      if b2
+      then
+        let b3 ← conservation.price_affine when_le price_input
+        if b3
+        then conservation.price_affine otherwise price_input
+        else ok false
+      else ok false
+    else ok false
+  | amount.ScalarExpr.Round _ _ _ =>
+    conservation.price_independent expression price_input
+partial_fixpoint
+
+/-- [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::QuotedOccurrence<'_0>}::value]:
+    Source: 'exact/src/conservation.rs', lines 571:4-577:5
+    Visibility: public -/
+def conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize.value
+  (self : conservation.QuotedOccurrence) (input : Std.Usize) :
+  Result num.Q
+  := do
+  if input = self.price_input
+  then num.Q.Insts.CoreCloneClone.clone self.price
+  else
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        self.occurrence.inputs input
+    num.Q.Insts.CoreCloneClone.clone q
+
+/-- Trait implementation: [exact::conservation::{impl exact::amount::Inputs<usize> for exact::conservation::QuotedOccurrence<'_0>}]
+    Source: 'exact/src/conservation.rs', lines 570:0-578:1 -/
+@[reducible]
+def conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize : amount.Inputs
+  conservation.QuotedOccurrence Std.Usize := {
+  value := conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize.value
+}
+
+/-- [exact::conservation::check_principal_claim]:
+    Source: 'exact/src/conservation.rs', lines 591:0-660:1
+    Visibility: public -/
+def conservation.check_principal_claim
+  (posting : conservation.TermPosting) (occurrence : conservation.Occurrence)
+  (term : conservation.PostingTerm) (price_input : Std.Usize)
+  (expected : conservation.ClaimPosition) :
+  Result (certificate.Verdict conservation.ClaimPosition)
+  := do
+  let v ← conservation.check_posting_term posting occurrence term
+  match v with
+  | certificate.Verdict.Established _ =>
+    if price_input >= term.input_count
+    then
+      ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidIndex)
+    else
+      let b ← conservation.price_affine term.expression price_input
+      if b
+      then
+        let zero ← num.Q.zero
+        let one ← num.Q.one
+        let at_zero ←
+          amount.ScalarExpr.eval
+            conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize
+            term.expression { occurrence, price_input, price := zero }
+        let at_one ←
+          amount.ScalarExpr.eval
+            conservation.QuotedOccurrence.Insts.ExactAmountInputsUsize
+            term.expression { occurrence, price_input, price := one }
+        let q ← num.Q.sub at_one at_zero
+        let mismatch ← num.Q.add q expected.quantity
+        let b1 ← num.Q.is_zero mismatch
+        if b1
+        then
+          let mismatch1 ← num.Q.add at_zero expected.cash_entitlement
+          let b2 ← num.Q.is_zero mismatch1
+          if b2
+          then
+            let cp ←
+              conservation.ClaimPosition.Insts.CoreCloneClone.clone expected
+            ok (certificate.Verdict.Established cp)
+          else
+            let q1 ← num.Q.abs mismatch1
+            ok (certificate.Verdict.Refuted
+              certificate.WitnessKind.PostingTermMismatch
+              (certificate.WitnessLoc.Pair price_input 1#usize) q1)
+        else
+          let q1 ← num.Q.abs mismatch
+          ok (certificate.Verdict.Refuted
+            certificate.WitnessKind.PostingTermMismatch
+            (certificate.WitnessLoc.Pair price_input 0#usize) q1)
+      else
+        ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
+  | certificate.Verdict.Refuted kind loc violation =>
+    ok (certificate.Verdict.Refuted kind loc violation)
+  | certificate.Verdict.Rejected reason =>
+    ok (certificate.Verdict.Rejected reason)
+
 /-- [exact::conservation::check_continuation_transition]:
-    Source: 'exact/src/conservation.rs', lines 341:0-357:1
+    Source: 'exact/src/conservation.rs', lines 665:0-672:1
     Visibility: public -/
 def conservation.check_continuation_transition
   (before : num.Q) (signed_debit : num.Q) (after : num.Q) :
   Result (certificate.Verdict num.Q)
   := do
-  let b ← num.Q.is_negative before
+  let b ← num.Q.is_negative after
   if b
   then
     ok (certificate.Verdict.Rejected
       certificate.RejectReason.InvalidContinuation)
   else
-    let b1 ← num.Q.is_negative after
-    if b1
-    then
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.InvalidContinuation)
-    else
-      let q ← num.Q.add signed_debit after
-      let slack ← num.Q.sub before q
-      let b2 ← num.Q.is_negative slack
-      if b2
-      then
-        let q1 ← num.Q.neg slack
-        ok (certificate.Verdict.Refuted
-          certificate.WitnessKind.ReserveTransition
-          (certificate.WitnessLoc.Index 0#usize) q1)
-      else ok (certificate.Verdict.Established slack)
+    let q ← num.Q.add signed_debit after
+    conservation.remaining_commitment before q
 
 /-- [exact::conservation::check_cash_path]: loop body 0:
-    Source: 'exact/src/conservation.rs', lines 370:4-389:5
+    Source: 'exact/src/conservation.rs', lines 685:4-704:5
     Visibility: public -/
 @[rust_loop_body]
 def conservation.check_cash_path_loop.body
@@ -13753,7 +14195,7 @@ def conservation.check_cash_path_loop.body
         ok (cont (cash1, i2))
 
 /-- [exact::conservation::check_cash_path]: loop 0:
-    Source: 'exact/src/conservation.rs', lines 370:4-389:5
+    Source: 'exact/src/conservation.rs', lines 685:4-704:5
     Visibility: public -/
 @[rust_loop]
 def conservation.check_cash_path_loop
@@ -13767,7 +14209,7 @@ def conservation.check_cash_path_loop
     (cash, i)
 
 /-- [exact::conservation::check_cash_path]:
-    Source: 'exact/src/conservation.rs', lines 362:0-390:1
+    Source: 'exact/src/conservation.rs', lines 677:0-705:1
     Visibility: public -/
 def conservation.check_cash_path
   (opening : num.Q) (signed_postings : Slice num.Q) (maintenance : Slice num.Q)
@@ -13793,7 +14235,7 @@ def conservation.check_cash_path
         0#usize
 
 /-- [exact::conservation::releasable_after_reconciliation]:
-    Source: 'exact/src/conservation.rs', lines 394:0-407:1
+    Source: 'exact/src/conservation.rs', lines 709:0-722:1
     Visibility: public -/
 def conservation.releasable_after_reconciliation
   (reserved : num.Q) (posted_debit : num.Q) (remaining : num.Q)
@@ -13814,7 +14256,7 @@ def conservation.releasable_after_reconciliation
       certificate.RejectReason.IncompleteHistory)
 
 /-- [exact::conservation::conservation_admits]:
-    Source: 'exact/src/conservation.rs', lines 411:0-421:1
+    Source: 'exact/src/conservation.rs', lines 726:0-736:1
     Visibility: public -/
 def conservation.conservation_admits
   (check : certificate.Verdict num.Q) : Result Bool := do
@@ -13824,14 +14266,14 @@ def conservation.conservation_admits
   | certificate.Verdict.Rejected _ => ok false
 
 /-- [exact::conservation::position_after]:
-    Source: 'exact/src/conservation.rs', lines 425:0-427:1
+    Source: 'exact/src/conservation.rs', lines 740:0-742:1
     Visibility: public -/
 def conservation.position_after
   (current : num.Q) (change : conservation.PositionChange) : Result num.Q := do
   num.Q.add current change.quantity
 
 /-- [exact::conservation::nonincreasing_requirement]:
-    Source: 'exact/src/conservation.rs', lines 430:0-438:1
+    Source: 'exact/src/conservation.rs', lines 745:0-753:1
     Visibility: public -/
 def conservation.nonincreasing_requirement
   (before : num.Q) (after : num.Q) : Result Bool := do
