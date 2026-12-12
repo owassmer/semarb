@@ -388,6 +388,7 @@ fn moved_report(
         | Event::Fill { .. }
         | Event::OrderState { .. }
         | Event::SourceServed { .. }
+        | Event::AccountSourceServed { .. }
         | Event::SourceUnavailable { .. }
         | Event::Maintenance { .. }
         | Event::WordStated { .. }

@@ -94,8 +94,10 @@ pub fn decode(channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> 
     let completion_id =
         crate::accounting::identity(&["loopback-test-issuer", "complete-account", record_id]);
     let mut events = vec![
-        statement.into_event(),
-        instruction_doc.clone().into_event(),
+        statement.into_account_event("kalshi", "drill-key"),
+        instruction_doc
+            .clone()
+            .into_account_event("kalshi", "drill-key"),
         term_doc.clone().into_event(),
         Event::CashPosting {
             origin: "kalshi".to_owned(),

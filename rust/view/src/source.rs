@@ -27,7 +27,8 @@ impl RetainedSourceDocument {
         }
     }
 
-    /// Represent this retained version through the canonical issuer revision event.
+    /// Represent this retained version through the canonical issuer revision event (strictly for
+    /// public governing documents).
     pub fn into_event(self) -> crate::event::Event {
         let body_len = u64::try_from(self.bytes.len()).expect("retained body length fits u64");
         crate::event::Event::SourceServed {
@@ -41,6 +42,25 @@ impl RetainedSourceDocument {
             body: Some(self.bytes),
             body_len: Some(body_len),
             body_stored: false,
+        }
+    }
+
+    /// Represent this retained raw account/history frame through the private account-evidence
+    /// event so it enters `View::account_evidence_lineages()` for conservation without ever
+    /// leaking into public `View::source_lineages()`, `reading::Corpus`, or `rust/latent`.
+    pub fn into_account_event(
+        self,
+        origin: impl Into<String>,
+        account: impl Into<String>,
+    ) -> crate::event::Event {
+        let body_len = u64::try_from(self.bytes.len()).expect("retained body length fits u64");
+        crate::event::Event::AccountSourceServed {
+            origin: origin.into(),
+            account: account.into(),
+            source: self.version.source,
+            digest: self.version.digest,
+            body: Some(self.bytes),
+            body_len: Some(body_len),
         }
     }
 

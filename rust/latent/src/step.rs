@@ -89,6 +89,17 @@ impl Latent {
                 last_round.insert(key, round);
             }
         }
+        if items.is_empty() {
+            // Private/non-predictive events with zero predictive subjects must NEVER mutate
+            // `state.now`, `state.subjects`, or `state.universe` (strict causal isolation).
+            state.cut = Some(view.cut());
+            return Ok(Stepped {
+                what: What::Pass,
+                moved: Vec::new(),
+                taken: 0,
+                widened: 0,
+            });
+        }
 
         // Pre-validate every round's encoding BEFORE mutating any state so `step()` is atomic on
         // encoding overflow errors.

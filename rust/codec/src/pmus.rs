@@ -830,6 +830,21 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
                 b"direction".as_slice(),
                 b"polymarket-us direction".as_slice(),
             ),
+            (
+                "assetName",
+                b"asset_name".as_slice(),
+                b"polymarket-us asset_name".as_slice(),
+            ),
+            (
+                "priceUnit",
+                b"price_unit".as_slice(),
+                b"polymarket-us price_unit".as_slice(),
+            ),
+            (
+                "contractMonth",
+                b"contract_month".as_slice(),
+                b"polymarket-us contract_month".as_slice(),
+            ),
         ] {
             if let Some(val_s) = apt.get(json_key).and_then(Value::as_str).filter(|s| {
                 !s.is_empty()
@@ -847,6 +862,7 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
         for (json_key, param_code) in [
             ("windowStart", b"window_start".as_slice()),
             ("windowEnd", b"window_end".as_slice()),
+            ("nextWindowStart", b"next_window_start".as_slice()),
         ] {
             if let Some(ts_str) = apt
                 .get(json_key)

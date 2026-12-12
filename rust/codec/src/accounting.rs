@@ -125,6 +125,7 @@ pub fn retain_native_sources(
             | Event::Fill { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
             | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
             | Event::WordStated { .. }
@@ -134,7 +135,7 @@ pub fn retain_native_sources(
         }
     }
     if !evidence.is_empty() {
-        events.push(document.into_event());
+        events.push(document.into_account_event(origin, account));
         events.append(&mut evidence);
     }
 }

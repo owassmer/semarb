@@ -25,8 +25,9 @@ pub use state::{
     BookKey, ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
     NormativeConflict, ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix,
     PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve, ReserveKey,
-    RfqRecord, SettlementClaimRecord, SharedResourceKey, SourceArchiveUnavailable, SourceLineage,
-    SourceResolution, SourceRevision, StreamTickKey, StreamTickState, TopQuote, View, WordState,
+    RfqRecord, ScheduledTradingClose, SettlementClaimRecord, SharedResourceKey,
+    SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision, StreamTickKey,
+    StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,

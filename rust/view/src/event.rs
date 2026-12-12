@@ -529,6 +529,19 @@ pub enum Event {
         /// declared `body_len` (false until verified on disk).
         body_stored: bool,
     },
+    /// Private account-scoped documentary evidence (e.g. authenticated raw venue frames or
+    /// private history request/response artifacts) retained strictly for custody & conservation
+    /// provenance. Stored in `View::account_evidence_lineages()`, completely isolated from public
+    /// governing `View::source_lineages()`, `View::source_resolution()`, `reading::Corpus`, and
+    /// `rust/latent` predictive heads (`Subject::of_event = []`).
+    AccountSourceServed {
+        origin: String,
+        account: String,
+        source: Source,
+        digest: Digest,
+        body: Option<Vec<u8>>,
+        body_len: Option<u64>,
+    },
     /// Genuine external-world unavailability explicitly returned by an issuer archive (e.g. HTTP
     /// 404/410), kept strictly distinct from unfetched pipeline obligations.
     SourceUnavailable {
@@ -620,6 +633,7 @@ impl Event {
             | Event::Fill { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
             | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
             | Event::WordStated { .. }

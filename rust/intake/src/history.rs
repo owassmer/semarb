@@ -256,7 +256,7 @@ impl HistoryCompiler {
                 position_inventory,
             },
         );
-        Ok(vec![doc.into_event()])
+        Ok(vec![doc.into_account_event(native_origin, account)])
     }
 
     pub fn response(
@@ -391,7 +391,7 @@ impl HistoryCompiler {
             walk.next_cursor = Some(next);
             self.walks.insert(key, walk);
         }
-        emitted.insert(0, doc.into_event());
+        emitted.insert(0, doc.into_account_event(origin, account));
         Ok(emitted)
     }
 

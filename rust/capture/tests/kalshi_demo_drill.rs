@@ -432,7 +432,12 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
     )
     .expect("cancel evidence")
     .into_iter()
-    .filter(|event| !matches!(event, Event::SourceServed { .. }))
+    .filter(|event| {
+        !matches!(
+            event,
+            Event::SourceServed { .. } | Event::AccountSourceServed { .. }
+        )
+    })
     {
         view.apply(
             3,

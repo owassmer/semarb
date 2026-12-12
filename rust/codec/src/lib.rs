@@ -724,9 +724,15 @@ mod tests {
         assert!(balances == vec![("k", Some(q("22.6911"))), ("k:sub:1", Some(q("5.0000")))]);
         assert_eq!(
             evs.iter()
-                .filter(|event| matches!(event, Event::SourceServed { .. }))
+                .filter(|event| matches!(event, Event::AccountSourceServed { .. }))
                 .count(),
             1
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|event| matches!(event, Event::SourceServed { .. }))
+                .count(),
+            0
         );
         assert_eq!(
             evs.iter()
@@ -831,9 +837,15 @@ mod tests {
         );
         assert_eq!(
             evs.iter()
-                .filter(|event| matches!(event, Event::SourceServed { .. }))
+                .filter(|event| matches!(event, Event::AccountSourceServed { .. }))
                 .count(),
             1
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|event| matches!(event, Event::SourceServed { .. }))
+                .count(),
+            0
         );
         assert_eq!(
             evs.iter()

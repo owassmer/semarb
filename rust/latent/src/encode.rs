@@ -442,7 +442,8 @@ pub(crate) fn event(
         }
         Event::VenueTermDeclared(_)
         | Event::AccountTerms { .. }
-        | Event::AccountLifecycle { .. } => {
+        | Event::AccountLifecycle { .. }
+        | Event::AccountSourceServed { .. } => {
             let b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.finish()
         }

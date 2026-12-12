@@ -7,10 +7,11 @@
 //!   observed_cut`) so models trained on future outcomes can never score retroactively.
 //! - `fit()` marks consumed lessons idempotently so repeated calls never double-train.
 
-use exact::name::{Agreement, Quantity, Scoped};
+use exact::name::Agreement;
 use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
-use exact::schema::{FixBasis, ParamValue};
+use exact::schema::FixBasis;
 use latent::{Fit, IssuedPayout, LatentError, Paid, Payout, PayoutLesson, Refused};
+use view::ScheduledTradingClose;
 
 use crate::{Desk, DeskError};
 
@@ -37,6 +38,7 @@ pub enum IssueFault {
     NoListing,
     AlreadyFixed,
     AfterClose,
+    ConflictingClose,
     Read(Refused),
 }
 
@@ -79,25 +81,24 @@ impl Prospective {
         let Some(state) = self.desk.state() else {
             return Err(IssueFault::NoLatent);
         };
-        let Some(resolved) = self.desk.view().listing(&listing) else {
+        let Some(_resolved) = self.desk.view().listing(&listing) else {
             return Err(IssueFault::NoListing);
         };
         if self.desk.view().payout_fix(&listing).is_some() {
             return Err(IssueFault::AlreadyFixed);
         }
-        // Reject post-close issuance when a `close time` instant is declared on the listing.
-        if let Some(last_stamp) = self.desk.view().last_stamp() {
-            let now_wall = Int::of(Sign::Pos, Mag::from_u64(last_stamp.wall_ns));
-            let close_q = Quantity::of(Scoped::of(b"term", b"close time"));
-            for param in &resolved.params {
-                if param.quantity == close_q {
-                    if let ParamValue::Instant { value } = &param.value {
-                        if !matches!(now_wall.compare(value.ticks_ns()), Cmp::Less) {
-                            return Err(IssueFault::AfterClose);
-                        }
+        // Reject post-close or conflicting-close issuance via canonical scheduled trading close.
+        match self.desk.view().scheduled_trading_close(&listing) {
+            ScheduledTradingClose::Declared(value) => {
+                if let Some(last_stamp) = self.desk.view().last_stamp() {
+                    let now_wall = Int::of(Sign::Pos, Mag::from_u64(last_stamp.wall_ns));
+                    if !matches!(now_wall.compare(value.ticks_ns()), Cmp::Less) {
+                        return Err(IssueFault::AfterClose);
                     }
                 }
             }
+            ScheduledTradingClose::Conflicting(_) => return Err(IssueFault::ConflictingClose),
+            ScheduledTradingClose::Absent => {}
         }
         let question = Payout {
             listing: listing.clone(),

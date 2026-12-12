@@ -1066,6 +1066,7 @@ fn semantic_catalog_event_hash(ev: &view::Event) -> Option<(Vec<u8>, [u8; 32])> 
         | view::Event::OrderState { .. }
         | view::Event::Fill { .. }
         | view::Event::SourceServed { .. }
+        | view::Event::AccountSourceServed { .. }
         | view::Event::SourceUnavailable { .. }
         | view::Event::Maintenance { .. }
         | view::Event::WordStated { .. }
@@ -2458,6 +2459,7 @@ fn publish_ws_lifecycle_symbols(
             | view::Event::Fill { .. }
             | view::Event::OrderState { .. }
             | view::Event::SourceServed { .. }
+            | view::Event::AccountSourceServed { .. }
             | view::Event::SourceUnavailable { .. }
             | view::Event::Maintenance { .. }
             | view::Event::WordStated { .. }

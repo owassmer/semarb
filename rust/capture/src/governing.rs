@@ -387,6 +387,7 @@ impl GoverningQueue {
                 | view::Event::OrderState { .. }
                 | view::Event::Fill { .. }
                 | view::Event::SourceServed { .. }
+                | view::Event::AccountSourceServed { .. }
                 | view::Event::SourceUnavailable { .. }
                 | view::Event::Maintenance { .. }
                 | view::Event::WordStated { .. }

@@ -55,6 +55,7 @@ impl Subject {
             | Event::AccountLifecycle { .. }
             | Event::AccountEvidence { .. }
             | Event::PositionEvidence { .. }
+            | Event::AccountSourceServed { .. }
             | Event::PositionAttested { .. } => Vec::new(),
             Event::StreamTick { party, quantity, .. } | Event::OfficialRelease {
                 party, quantity, ..

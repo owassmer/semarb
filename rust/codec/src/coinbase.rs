@@ -275,18 +275,28 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
             }
         }
     }
-    if let Some(cs) = p
-        .get("future_product_details")
-        .and_then(|f| f.get("contract_size"))
-        .filter(|v| !v.is_null())
-    {
-        let empty_str = matches!(cs, Value::String(s) if s.is_empty());
-        if !empty_str {
-            let q = parse_q_value(ORIGIN, channel, "contract_size", cs)?;
-            if q.is_positive() {
+    if let Some(fpd) = p.get("future_product_details").filter(|v| v.is_object()) {
+        if let Some(cs) = fpd.get("contract_size").filter(|v| !v.is_null()) {
+            let empty_str = matches!(cs, Value::String(s) if s.is_empty());
+            if !empty_str {
+                let q = parse_q_value(ORIGIN, channel, "contract_size", cs)?;
+                if q.is_positive() {
+                    params.push(Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"contract_size")),
+                        value: ParamValue::Scalar { value: q },
+                    });
+                }
+            }
+        }
+        if let Some(exp) = fpd
+            .get("contract_expiry")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(inst) = parse_rfc3339(ORIGIN, exp) {
                 params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"contract_size")),
-                    value: ParamValue::Scalar { value: q },
+                    quantity: Quantity::of(Scoped::of(b"term", b"contract_expiry")),
+                    value: ParamValue::Instant { value: inst },
                 });
             }
         }

@@ -4582,6 +4582,7 @@ mod tests {
                 | Event::PositionAttested { .. }
                 | Event::AccountEvidence { .. }
                 | Event::PositionEvidence { .. }
+                | Event::AccountSourceServed { .. }
                 | Event::Fill { .. }
                 | Event::OrderState { .. }
                 | Event::SourceServed { .. }

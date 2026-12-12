@@ -326,6 +326,7 @@ impl Fold {
                                                     | Event::HistoryWindow { .. }
                                                     | Event::OrderState { .. }
                                                     | Event::SourceServed { .. }
+                                                    | Event::AccountSourceServed { .. }
                                                     | Event::PositionEvidence { .. }
                                                     | Event::SourceUnavailable { .. }
                                                     | Event::Maintenance { .. }
@@ -752,6 +753,7 @@ mod tests {
             | Event::HistoryWindow { .. }
             | Event::OrderState { .. }
             | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
             | Event::SourceUnavailable { .. }
             | Event::Maintenance { .. }
             | Event::WordStated { .. }

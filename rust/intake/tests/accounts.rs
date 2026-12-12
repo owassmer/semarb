@@ -2015,6 +2015,110 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     }
 }
 
+#[test]
+fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_range_close_distinct() {
+    let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load terms");
+    let governing_before: Vec<_> = fold.view().source_lineages().keys().cloned().collect();
+
+    // 1. Fold real private balance frame (`retain_native_sources`) + standalone `history/request`
+    //    frame (`intake::history::document`, emitted WITHOUT AccountEvidence!).
+    let bal_env = tape::record::Envelope {
+        seq: Seq(0),
+        stamp: tape::clock::Stamp {
+            wall_ns: 1_765_000_000_000_000_000,
+            monotonic_ns: 1,
+        },
+        record: Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".to_owned(),
+            channel: "rest/balance".to_owned(),
+            account: "acct-priv".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: br#"{"balance":2269,"portfolio_value":0}"#.to_vec(),
+        },
+    };
+    let out_bal = fold.take(&bal_env);
+    assert!(out_bal.decode_error.is_none());
+
+    let hist_req_env = tape::record::Envelope {
+        seq: Seq(1),
+        stamp: tape::clock::Stamp {
+            wall_ns: 1_765_000_001_000_000_000,
+            monotonic_ns: 2,
+        },
+        record: Record::Frame {
+            stream_id: 2,
+            origin: "capture".to_owned(),
+            channel: "history/request".to_owned(),
+            account: "acct-priv".to_owned(),
+            direction: Direction::Out,
+            kind: 0,
+            payload: br#"{"schema":1,"origin":"polymarket-us","channel":"rest/activities","base_path":"/v1/portfolio/activities","target":"/v1/portfolio/activities?limit=100","walk_id":"walk-priv-1","cursor_param":"cursor","page":1,"limit":100,"cursor":null}"#.to_vec(),
+        },
+    };
+    let out_req = fold.take(&hist_req_env);
+    assert!(out_req.decode_error.is_none(), "err: {:?}", out_req.decode_error);
+
+    // Public `source_lineages()` MUST remain strictly identical (ZERO private venue-frame or
+    // history-request sources leaked into public governing lineages!).
+    let governing_after: Vec<_> = fold.view().source_lineages().keys().cloned().collect();
+    assert_eq!(
+        governing_before, governing_after,
+        "private balance & standalone history/request frames must NEVER enter View::source_lineages()"
+    );
+    assert!(
+        fold.view().account_evidence_lineages().len() >= 2,
+        "both private balance frame and standalone history/request must populate account_evidence_lineages()"
+    );
+
+    // 2. Fold real 28-market PMUS `rest_events_price_range.json` fixture: `windowEnd` (Jan 1 05:00Z)
+    //    vs `endDate` (Jan 15 04:00Z) MUST keep `scheduled_trading_close == Absent` while exposing
+    //    `declared_settlement_window_end == 2027-01-01T05:00:00Z` cleanly!
+    let fixture_bytes = fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"),
+    )
+    .expect("read PMUS price_range fixture");
+    let fixture_json: serde_json::Value =
+        serde_json::from_slice(&fixture_bytes).expect("parse fixture json");
+    let payload_bytes = serde_json::to_vec(&fixture_json["payload"]).expect("serialize payload");
+    let pmus_env = tape::record::Envelope {
+        seq: Seq(2),
+        stamp: tape::clock::Stamp {
+            wall_ns: 1_765_000_002_000_000_000,
+            monotonic_ns: 3,
+        },
+        record: Record::Frame {
+            stream_id: 3,
+            origin: "polymarket-us".to_owned(),
+            channel: "rest/events_open".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: payload_bytes,
+        },
+    };
+    let out_pmus = fold.take(&pmus_env);
+    assert!(out_pmus.decode_error.is_none(), "err: {:?}", out_pmus.decode_error);
+    let mkt = exact::name::Agreement::of(exact::name::Scoped::of(
+        b"polymarket-us market",
+        b"cpc-btc-pricerange-yr-12-31-2026-47500",
+    ));
+    assert!(
+        fold.view().scheduled_trading_close(&mkt) == view::ScheduledTradingClose::Absent,
+        "PMUS market with windowEnd Jan 1 vs endDate Jan 15 must NOT fabricate trading close"
+    );
+    let win_end = fold
+        .view()
+        .declared_settlement_window_end(&mkt)
+        .expect("windowEnd preserved as declared_settlement_window_end");
+    let expected_win_end = codec::num::parse_rfc3339("polymarket-us", "2027-01-01T05:00:00Z")
+        .expect("parse Jan 1 05:00Z");
+    assert!(win_end.ticks_ns() == expected_win_end.ticks_ns());
+}
+
 fn decode_hex(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);

@@ -814,3 +814,98 @@ fn payout_batch_parity_branch_exactness_cut_guards_and_fit_controls_hold() {
         Err(Refused::WeightsAhead { .. })
     ));
 }
+
+#[test]
+fn private_account_source_served_is_causally_isolated_from_predictive_state() {
+    let model = Latent::new(0xA11CE);
+    let mut base_view = View::new();
+    let mut base_state = LatentState::new();
+    let mut priv_view = View::new();
+    let mut priv_state = LatentState::new();
+
+    let m = Agreement::of(Scoped::of(b"kalshi market", b"KX-ISOL-1"));
+    let decl = Event::ListingDeclared {
+        listing: m.clone(),
+        constituting_source: Source::of(Scoped::of(b"source", b"kalshi_rulebook")),
+        params: Vec::new(),
+        legs: Vec::new(),
+    };
+    let book = Event::BookSnapshot {
+        origin: "kalshi".to_owned(),
+        listing: m.clone(),
+        extent: BookExtent::Full,
+        bids: vec![BookLevel {
+            price: q(45, 100),
+            qty: q(10, 1),
+        }],
+        asks: vec![BookLevel {
+            price: q(55, 100),
+            qty: q(10, 1),
+        }],
+        sequence: Some(1),
+        stream_id: 1,
+    };
+
+    for (cut, t, ev) in [(1, 1_000, &decl), (2, 2_000, &book)] {
+        base_view.apply(cut, stamp(t), ev);
+        model
+            .step(
+                &mut base_state,
+                &base_view,
+                stamp(t),
+                Some("kalshi"),
+                std::slice::from_ref(ev),
+            )
+            .expect("base step");
+        priv_view.apply(cut, stamp(t), ev);
+        model
+            .step(
+                &mut priv_state,
+                &priv_view,
+                stamp(t),
+                Some("kalshi"),
+                std::slice::from_ref(ev),
+            )
+            .expect("priv step");
+    }
+
+    // Apply a private AccountSourceServed frame carrying secret account/balance bytes.
+    let private_doc = view::RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(b"venue-frame", b"kalshi/secret-acct/rest/balance/1234")),
+        br#"{"balance":999999,"account":"secret"}"#.to_vec(),
+    );
+    let priv_ev = private_doc.into_account_event("kalshi", "secret-acct");
+    assert!(
+        Subject::of_event(&priv_ev).is_empty(),
+        "Event::AccountSourceServed MUST map to zero predictive subjects"
+    );
+    priv_view.apply(3, stamp(3_000), &priv_ev);
+    model
+        .step(
+            &mut priv_state,
+            &priv_view,
+            stamp(3_000),
+            Some("kalshi"),
+            std::slice::from_ref(&priv_ev),
+        )
+        .expect("priv source step");
+
+    // Advance base_view to matching cut 3 with no predictive change and compare exact forecast bits.
+    base_view.advance(3, stamp(3_000));
+    base_state.pass(&base_view);
+    priv_state.pass(&priv_view);
+    assert!(priv_view.source_lineages().is_empty());
+    assert_eq!(priv_view.account_evidence_lineages().len(), 1);
+
+    let question = Payout {
+        listing: m,
+        whole: PosQ::one(),
+        branch: None,
+    };
+    let base_out = model.payout(&base_state, &base_view, &question).expect("base payout");
+    let priv_out = model.payout(&priv_state, &priv_view, &question).expect("priv payout");
+    assert!(
+        base_out.answer == priv_out.answer,
+        "private AccountSourceServed MUST leave predictive payout law bit-for-bit identical"
+    );
+}

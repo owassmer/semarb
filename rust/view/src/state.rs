@@ -1160,6 +1160,72 @@ pub struct ForecastRecord {
     pub stamp: Stamp,
 }
 
+/// Canonical status of a listing's public scheduled trading close instant, derived strictly from
+/// declared venue trading-close evidence (`term:close time`). Never inferred from observation
+/// wall-clock, settlement measurement `window_end`, or administrative `end_date`/`expiration_time`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ScheduledTradingClose {
+    /// Venue evidence declares one unambiguous scheduled trading close instant.
+    Declared(UtcInstant),
+    /// Resolved declarations contain multiple distinct trading close instants without supersession.
+    Conflicting(Vec<UtcInstant>),
+    /// Venue evidence does not declare a scheduled trading close instant.
+    Absent,
+}
+
+impl Listing {
+    /// Resolve this listing's canonical scheduled trading close instant strictly from explicit
+    /// `term:close time` instant parameters (never falling back to `window_end`, `end_date`,
+    /// `expiration_time`, or wall clock).
+    pub fn scheduled_trading_close(&self) -> ScheduledTradingClose {
+        let close_q = Quantity::of(Scoped::of(b"term", b"close time"));
+        let mut distinct: Vec<UtcInstant> = Vec::new();
+        for param in &self.params {
+            if param.quantity == close_q {
+                if let ParamValue::Instant { value } = &param.value {
+                    if !distinct
+                        .iter()
+                        .any(|prev| prev.ticks_ns() == value.ticks_ns())
+                    {
+                        distinct.push(value.clone());
+                    }
+                }
+            }
+        }
+        match distinct.len() {
+            0 => ScheduledTradingClose::Absent,
+            1 => ScheduledTradingClose::Declared(distinct.remove(0)),
+            _ => {
+                distinct.sort_by(|a, b| match a.ticks_ns().compare(b.ticks_ns()) {
+                    Cmp::Less => std::cmp::Ordering::Less,
+                    Cmp::Equal => std::cmp::Ordering::Equal,
+                    Cmp::Greater => std::cmp::Ordering::Greater,
+                });
+                ScheduledTradingClose::Conflicting(distinct)
+            }
+        }
+    }
+
+    /// Resolve this listing's declared settlement measurement window end (`term:window_end`),
+    /// distinct from scheduled trading close (`term:close time`) and administrative `term:end_date`.
+    pub fn declared_settlement_window_end(&self) -> Option<UtcInstant> {
+        let win_q = Quantity::of(Scoped::of(b"term", b"window_end"));
+        let mut found: Option<UtcInstant> = None;
+        for param in &self.params {
+            if param.quantity == win_q {
+                if let ParamValue::Instant { value } = &param.value {
+                    match &found {
+                        None => found = Some(value.clone()),
+                        Some(prev) if prev.ticks_ns() == value.ticks_ns() => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
 /// One canonical world view folded from events.
 #[derive(Default, Clone)]
 pub struct View {
@@ -1201,6 +1267,9 @@ pub struct View {
     account_positions: BTreeMap<(String, String), AccountPositions>,
     open_rfqs: BTreeMap<(String, String), RfqRecord>,
     source_lineages: BTreeMap<Key, SourceLineage>,
+    /// Private account-scoped documentary evidence (`Event::AccountSourceServed`), completely
+    /// isolated from public governing `source_lineages`, `reading::Corpus`, and `rust/latent`.
+    account_evidence_lineages: BTreeMap<Key, SourceLineage>,
     word: Option<WordState>,
     open_reserves: BTreeMap<ReserveKey, Reserve>,
     order_posting_closures: BTreeMap<ReserveKey, OrderPostingClosure>,
@@ -1331,9 +1400,9 @@ impl View {
         self.trade_prints
     }
 
-    /// Exact governing version retained on this replay, including superseded versions needed
-    /// to evaluate historical postings. A digest-only `SourceServed` event cannot establish it.
-    pub fn retained_source(
+    /// Exact public governing document version retained on this replay (strictly excluding private
+    /// account frames stored in `account_evidence_lineages`).
+    pub fn retained_governing_document(
         &self,
         version: &SourceVersion,
     ) -> Option<&crate::source::RetainedSourceDocument> {
@@ -1344,6 +1413,31 @@ impl View {
             .find(|revision| revision.version == *version)?
             .body
             .as_ref()
+    }
+
+    /// Exact private account documentary evidence version retained on this replay.
+    pub fn retained_account_evidence(
+        &self,
+        version: &SourceVersion,
+    ) -> Option<&crate::source::RetainedSourceDocument> {
+        self.account_evidence_lineages
+            .get(&scoped_key(version.source.id()))?
+            .revisions
+            .iter()
+            .find(|revision| revision.version == *version)?
+            .body
+            .as_ref()
+    }
+
+    /// Exact document version retained on this replay for conservation verification, across both
+    /// public governing documents (posting laws) and private account evidence (raw occurrence,
+    /// attestation, and history-walk frames). A digest-only observation cannot establish it.
+    pub fn retained_source(
+        &self,
+        version: &SourceVersion,
+    ) -> Option<&crate::source::RetainedSourceDocument> {
+        self.retained_governing_document(version)
+            .or_else(|| self.retained_account_evidence(version))
     }
 
     pub fn has_retained_source(&self, version: &SourceVersion) -> bool {
@@ -2407,6 +2501,50 @@ impl View {
                     }
                 }
             }
+            Event::AccountSourceServed {
+                source,
+                digest,
+                body,
+                body_len,
+                ..
+            } => {
+                let key = scoped_key(source.id());
+                let rev = SourceRevision {
+                    version: SourceVersion {
+                        source: source.clone(),
+                        digest: digest.clone(),
+                    },
+                    version_tag: None,
+                    published_at: None,
+                    effective_at: None,
+                    observed_at: stamp,
+                    observed_cut: cut,
+                    record: rec_mag,
+                    supersedes: None,
+                    content_type: None,
+                    body: body.as_ref().and_then(|bytes| {
+                        if body_len.is_some_and(|length| {
+                            !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length)
+                        }) {
+                            return None;
+                        }
+                        let document = crate::source::RetainedSourceDocument::from_bytes(
+                            source.clone(),
+                            bytes.clone(),
+                        );
+                        (document.version().digest == *digest).then_some(document)
+                    }),
+                    body_len: *body_len,
+                    body_stored: false,
+                };
+                match self.account_evidence_lineages.get_mut(&key) {
+                    Some(lineage) => lineage.record_revision(rev),
+                    None => {
+                        self.account_evidence_lineages
+                            .insert(key, SourceLineage::new_with_revision(rev));
+                    }
+                }
+            }
             Event::SourceUnavailable {
                 source,
                 status_code,
@@ -2632,6 +2770,9 @@ impl View {
             origin, account, ..
         }
         | Event::PositionEvidence {
+            origin, account, ..
+        }
+        | Event::AccountSourceServed {
             origin, account, ..
         }
         | Event::OrderSubmitted {
@@ -2903,6 +3044,23 @@ impl View {
         self.listings
             .get(&scoped_key(agreement.id()))
             .map(|l| self.resolved_listing(l))
+    }
+
+    /// Canonical public scheduled trading close instant for `agreement` (`term:close time` on the
+    /// resolved listing), strictly separate from wall observation, settlement measurement
+    /// `window_end`, and administrative `end_date`/`expiration_time`.
+    pub fn scheduled_trading_close(&self, agreement: &Agreement) -> ScheduledTradingClose {
+        match self.listing(agreement) {
+            Some(listing) => listing.scheduled_trading_close(),
+            None => ScheduledTradingClose::Absent,
+        }
+    }
+
+    /// Canonical declared settlement measurement window end (`term:window_end`) for `agreement`,
+    /// distinct from scheduled trading close and administrative `end_date`.
+    pub fn declared_settlement_window_end(&self, agreement: &Agreement) -> Option<UtcInstant> {
+        self.listing(agreement)
+            .and_then(|listing| listing.declared_settlement_window_end())
     }
 
     pub fn books(&self) -> &BTreeMap<BookKey, Book> {
@@ -4080,12 +4238,16 @@ impl View {
             if sources.iter().any(|(existing, _)| existing == &version) {
                 continue;
             }
-            if let Some(revision) = self.source_lineage(&version.source).and_then(|lineage| {
-                lineage
-                    .revisions
-                    .iter()
-                    .find(|revision| revision.version == version)
-            }) {
+            if let Some(revision) = self
+                .source_lineage(&version.source)
+                .or_else(|| self.account_evidence_lineage(&version.source))
+                .and_then(|lineage| {
+                    lineage
+                        .revisions
+                        .iter()
+                        .find(|revision| revision.version == version)
+                })
+            {
                 sources.push((version, revision.observed_cut));
             }
         }
@@ -4106,6 +4268,15 @@ impl View {
 
     pub fn source_lineages(&self) -> &BTreeMap<Key, SourceLineage> {
         &self.source_lineages
+    }
+
+    pub fn account_evidence_lineage(&self, source: &Source) -> Option<&SourceLineage> {
+        self.account_evidence_lineages
+            .get(&scoped_key(source.id()))
+    }
+
+    pub fn account_evidence_lineages(&self) -> &BTreeMap<Key, SourceLineage> {
+        &self.account_evidence_lineages
     }
 
     pub fn source_resolution(&self, source: &Source) -> SourceResolution {
@@ -6984,5 +7155,149 @@ mod tests {
         assert!(ledger.settlement_claims["res:pm-orphan"]
             .applied_cash
             .is_none());
+    }
+
+    #[test]
+    fn account_source_served_isolates_private_frames_from_governing_lineages_and_serves_conservation() {
+        let mut view = View::new();
+        let private_src = Source::of(Scoped::of(
+            b"venue-frame",
+            b"kalshi/acct-1/rest/balance/abcd",
+        ));
+        let private_doc = crate::source::RetainedSourceDocument::from_bytes(
+            private_src.clone(),
+            br#"{"balance":100}"#.to_vec(),
+        );
+        let private_ver = private_doc.version().clone();
+        view.apply(
+            1,
+            stamp(10),
+            &private_doc.into_account_event("kalshi", "acct-1"),
+        );
+
+        // Private documentary frame MUST stay completely absent from public governing lineages.
+        assert!(view.source_lineages().is_empty());
+        assert!(view.source_lineage(&private_src).is_none());
+        assert!(view.source_resolution(&private_src) == SourceResolution::Unacquired);
+        assert!(view.retained_governing_document(&private_ver).is_none());
+
+        // Conservation still verifies the retained bytes via `account_evidence_lineages` & `retained_source`.
+        assert_eq!(view.account_evidence_lineages().len(), 1);
+        assert!(view.account_evidence_lineage(&private_src).is_some());
+        assert!(view.retained_account_evidence(&private_ver).is_some());
+        assert!(view.has_retained_source(&private_ver));
+
+        // Adversarial control: serving a governing-document key via `AccountSourceServed` MUST NOT
+        // satisfy `source_resolution` or `retained_governing_document`!
+        let fake_gov_src = Source::of(Scoped::of(b"governing-document", b"kalshi-fees"));
+        let fake_gov_doc = crate::source::RetainedSourceDocument::from_bytes(
+            fake_gov_src.clone(),
+            b"forged private fee text".to_vec(),
+        );
+        let fake_gov_ver = fake_gov_doc.version().clone();
+        view.apply(
+            2,
+            stamp(20),
+            &fake_gov_doc.into_account_event("kalshi", "acct-1"),
+        );
+        assert!(view.source_resolution(&fake_gov_src) == SourceResolution::Unacquired);
+        assert!(view.retained_governing_document(&fake_gov_ver).is_none());
+    }
+
+    #[test]
+    fn scheduled_trading_close_distinguishes_declared_conflicting_absent_and_window_end() {
+        let mut view = View::new();
+        let t_close_1 = crate::terms::utc_from_wall_ns(1_798_779_600_000_000_000);
+        let t_close_2 = crate::terms::utc_from_wall_ns(1_798_783_200_000_000_000);
+        let t_win_end = crate::terms::utc_from_wall_ns(1_798_779_600_000_000_000);
+        let t_end_date = crate::terms::utc_from_wall_ns(1_799_985_600_000_000_000);
+
+        // 1. PMUS-style listing with `window_end` (Jan 1) and `end_date` (Jan 15) but NO trading
+        //    close declaration MUST report `ScheduledTradingClose::Absent` (never conflating either!).
+        let pmus_mkt = Agreement::of(Scoped::of(b"polymarket-us market", b"btc-pricerange"));
+        view.apply(
+            1,
+            stamp(1),
+            &Event::ListingDeclared {
+                listing: pmus_mkt.clone(),
+                constituting_source: Source::of(Scoped::of(b"source", b"pmus_rulebook")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"window_end")),
+                        value: ParamValue::Instant {
+                            value: t_win_end.clone(),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"end_date")),
+                        value: ParamValue::Instant { value: t_end_date },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+        );
+        assert!(view.scheduled_trading_close(&pmus_mkt) == ScheduledTradingClose::Absent);
+        assert!(view.declared_settlement_window_end(&pmus_mkt) == Some(t_win_end));
+
+        // 2. Kalshi-style listing with explicit `close time` reports `Declared(t_close_1)`,
+        //    and a superseding `ListingDeclared` (`close_date_updated`) cleanly updates it.
+        let k_mkt = Agreement::of(Scoped::of(b"kalshi market", b"KXBTC-TEST"));
+        view.apply(
+            2,
+            stamp(2),
+            &Event::ListingDeclared {
+                listing: k_mkt.clone(),
+                constituting_source: Source::of(Scoped::of(b"source", b"kalshi_rulebook")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"close time")),
+                    value: ParamValue::Instant {
+                        value: t_close_1.clone(),
+                    },
+                }],
+                legs: Vec::new(),
+            },
+        );
+        assert!(
+            view.scheduled_trading_close(&k_mkt)
+                == ScheduledTradingClose::Declared(t_close_1.clone())
+        );
+        view.apply(
+            3,
+            stamp(3),
+            &Event::ListingDeclared {
+                listing: k_mkt.clone(),
+                constituting_source: Source::of(Scoped::of(b"source", b"kalshi_rulebook")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"close time")),
+                    value: ParamValue::Instant {
+                        value: t_close_2.clone(),
+                    },
+                }],
+                legs: Vec::new(),
+            },
+        );
+        assert!(
+            view.scheduled_trading_close(&k_mkt)
+                == ScheduledTradingClose::Declared(t_close_2.clone())
+        );
+
+        // 3. Conflicting same-agreement `AgreementTerms` close time reports `Conflicting([t1, t2])`.
+        view.apply(
+            4,
+            stamp(4),
+            &Event::AgreementTerms {
+                agreement: k_mkt.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"close time")),
+                    value: ParamValue::Instant {
+                        value: t_close_1.clone(),
+                    },
+                }],
+            },
+        );
+        assert!(
+            view.scheduled_trading_close(&k_mkt)
+                == ScheduledTradingClose::Conflicting(vec![t_close_1, t_close_2])
+        );
     }
 }
