@@ -63,7 +63,7 @@ fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^ (z >> 31)
 }
-fn normal(seed: u64, factor: u64, pair: usize) -> f64 {
+pub(super) fn normal(seed: u64, factor: u64, pair: usize) -> f64 {
     let sample = u64::from_le_bytes(pair.to_le_bytes());
     let x = seed
         ^ mix(factor.wrapping_add(0x9e3779b97f4a7c15))

@@ -6,15 +6,21 @@ mod copula;
 mod driver;
 mod fixing;
 mod learn;
+pub mod surface;
+mod underlying;
 pub use driver::{Binding, Source};
 pub use fixing::Average;
+pub use underlying::{Fixing, ProjectionBook, SourceQuote};
 
 use crate::projection::real;
 pub use copula::{Estimate, Exposure, Integration};
 use exact::name::Agreement;
 use exact::num::{Cmp, Q};
 use exact::schema::Side;
-pub use learn::{Action, Execution, Exposure as ExecutionTicket, Scores, WorkingOrders};
+pub use learn::{
+    Action, Execution, Exposure as ExecutionTicket, Intervention, Marked, ResponseModel, Scores,
+    WorkingOrders,
+};
 use learn::{Head, Prediction};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use view::{scoped_key, Book, Event, Key, RfqDetails, Stamp, View};
@@ -57,6 +63,35 @@ pub(crate) fn instrument(leg: &view::RfqLegSelection) -> Option<&Agreement> {
     leg.listing
         .as_ref()
         .filter(|m| !leg.market_id.is_empty() && m.id().code() == leg.market_id.as_bytes())
+}
+
+fn selection<'a>(
+    view: &View,
+    parent: &Agreement,
+    leg: &'a view::RfqLegSelection,
+    seen: &mut BTreeSet<Key>,
+) -> Result<(&'a Agreement, bool), Error> {
+    let claim = instrument(leg).ok_or(Error::MissingSelection)?;
+    if !seen.insert(scoped_key(claim.id())) || claim == parent {
+        return Err(Error::DuplicateLeg);
+    }
+    let selected = leg.side.ok_or(Error::MissingSide)? == Side::Buy;
+    if let Some(other) = view.payout_fix(claim) {
+        if other.disputed
+            || other.preliminary
+            || leg.yes_settlement_value.as_ref() != Some(&other.unit.quantity(&other.value))
+        {
+            return Err(Error::ConflictingGrade);
+        }
+    }
+    if leg
+        .yes_settlement_value
+        .as_ref()
+        .is_some_and(|v| !v.is_zero() && *v != Q::one())
+    {
+        return Err(Error::GradedLeg);
+    }
+    Ok((claim, selected))
 }
 
 #[derive(Clone, Copy)]
@@ -493,24 +528,9 @@ impl Filter {
         let mut source_seqs = BTreeSet::new();
         let mut widths = Vec::new();
         for leg in &details.legs {
-            let claim = instrument(leg).ok_or(Error::MissingSelection)?;
-            if !seen.insert(scoped_key(claim.id())) || claim == parent {
-                return Err(Error::DuplicateLeg);
-            }
-            let select_yes = leg.side.ok_or(Error::MissingSide)? == Side::Buy;
+            let (claim, select_yes) = selection(view, parent, leg, &mut seen)?;
             let mut loadings = BTreeMap::new();
             let yes = if let Some(fix) = &leg.yes_settlement_value {
-                if let Some(other) = view.payout_fix(claim) {
-                    if other.disputed
-                        || other.preliminary
-                        || other.unit.quantity(&other.value) != *fix
-                    {
-                        return Err(Error::ConflictingGrade);
-                    }
-                }
-                if !fix.is_zero() && *fix != Q::one() {
-                    return Err(Error::GradedLeg);
-                }
                 fixed += 1;
                 raw.push(Exposure {
                     yes: unit(fix)?,
@@ -519,9 +539,6 @@ impl Filter {
                 });
                 unit(fix)?
             } else {
-                if view.payout_fix(claim).is_some() {
-                    return Err(Error::ConflictingGrade);
-                }
                 let book = view.book(origin, claim).ok_or(Error::UnknownBook)?;
                 let key = (origin.to_owned(), scoped_key(claim.id()));
                 let m = self.books.get(&key).ok_or(Error::InvalidTouch)?;

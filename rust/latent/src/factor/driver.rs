@@ -33,6 +33,7 @@ struct Point {
 struct Series {
     last: Option<Point>,
     returns: VecDeque<(u64, f64)>,
+    levels: VecDeque<(Stamp, u64, f64)>,
 }
 
 #[derive(Default)]
@@ -118,14 +119,14 @@ impl Drivers {
             {
                 // Do not treat a revised same-time value as a new increment.
                 if time == &prev.source_time && x != prev.value {
-                    s.returns.clear();
-                    s.last = None;
+                    *s = Series::default();
                 }
                 self.stale += 1;
                 return Ok(());
             }
             if now - prev.at.monotonic_ns > window.max_age_ns {
                 s.returns.clear();
+                s.levels.clear();
             } else {
                 let bin = now / window.bucket_ns;
                 while s
@@ -146,6 +147,14 @@ impl Drivers {
                 }
             }
         }
+        while s
+            .levels
+            .front()
+            .is_some_and(|(stamp, _, _)| now - stamp.monotonic_ns > window.lookback_ns)
+        {
+            s.levels.pop_front();
+        }
+        s.levels.push_back((at, seq, x));
         s.last = Some(Point {
             source_time: time.clone(),
             at,
@@ -154,6 +163,17 @@ impl Drivers {
         });
         self.observations += 1;
         Ok(())
+    }
+    pub(super) fn levels(
+        &self,
+        source: &Source,
+    ) -> Result<impl Iterator<Item = &(Stamp, u64, f64)>, Error> {
+        Ok(self
+            .series
+            .get(source)
+            .ok_or(Error::MissingDriver)?
+            .levels
+            .iter())
     }
     pub fn read(&self, key: &Market, at: Stamp, window: Window) -> Result<Reading, Error> {
         let mut out = Reading::default();

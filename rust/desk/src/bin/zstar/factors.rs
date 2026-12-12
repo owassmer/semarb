@@ -24,6 +24,17 @@ struct Driver {
     quantity: (String, String),
     stream: String,
     increasing: bool,
+    fixing: Option<Observation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    rule_sha256: [u8; 32],
+    available_ns: u64,
+    samples_ns: Vec<u64>,
+    lower: Option<f64>,
+    upper: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -123,17 +134,41 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         return Err("delay exceeds follow-up".into());
     }
     let scoped = |(reg, id): (String, String)| (reg.into_bytes(), id.into_bytes());
+    let mut targets = latent::factor::ProjectionBook::default();
     for d in p.drivers {
+        let source = Source {
+            publisher: scoped(d.publisher),
+            quantity: scoped(d.quantity),
+            stream: d.stream,
+        };
+        let listing = scoped(d.listing);
+        if let Some(f) = d.fixing {
+            if f.rule_sha256 == [0; 32] {
+                return Err("missing source rule digest".into());
+            }
+            targets
+                .bind(
+                    d.origin.clone(),
+                    listing.clone(),
+                    latent::factor::Fixing {
+                        measurement: source.clone(),
+                        sample_ns: f.samples_ns,
+                    },
+                    latent::factor::surface::Region {
+                        lower: f.lower,
+                        upper: f.upper,
+                        inside: d.increasing,
+                    },
+                    f.available_ns,
+                )
+                .map_err(factor)?;
+        }
         model
             .bind(Binding {
                 origin: d.origin,
-                listing: scoped(d.listing),
+                listing,
                 increasing: d.increasing,
-                source: Source {
-                    publisher: scoped(d.publisher),
-                    quantity: scoped(d.quantity),
-                    stream: d.stream,
-                },
+                source,
             })
             .map_err(factor)?;
     }
@@ -145,6 +180,9 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     std::fs::create_dir(output).map_err(io)?;
     std::fs::write(output.join("plan.json"), &plan_bytes).map_err(io)?;
     let mut log = BufWriter::new(File::create(output.join("observations.jsonl")).map_err(io)?);
+    let mut source_log = BufWriter::new(File::create(output.join("source.jsonl")).map_err(io)?);
+    let mut measured = 0u64;
+    let mut source_errors = BTreeMap::<String, u64>::new();
     let mut pending = BTreeMap::<Parent, Pending>::new();
     let mut deadlines = VecDeque::<(u64, Parent)>::new();
     let mut seen = BTreeSet::new();
@@ -331,6 +369,11 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             }
             report.requests += 1;
             let Some(d) = details else {
+                if !targets.is_empty() {
+                    *source_errors
+                        .entry(factor(Error::MissingSelection))
+                        .or_default() += 1;
+                }
                 *report
                     .unavailable
                     .entry(Error::MissingSelection)
@@ -340,15 +383,51 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             report.legs += u64::try_from(d.legs.len()).map_err(|_| "leg count")?;
             let parent = (origin.clone(), scoped_key(listing.id()));
             let stamp = v.last_stamp().ok_or("missing clock")?;
+            // Ask both questions, regardless of the answer to either. This
+            // avoids selecting source forecasts by a successful book read.
+            let source = if targets.is_empty() {
+                None
+            } else {
+                Some(model.price_from_sources(v, origin, listing, d, &targets, integration))
+            };
             let start = std::time::Instant::now();
-            let price = match model.price(v, origin, listing, d, stamp, integration) {
+            let book_result = model.price(v, origin, listing, d, stamp, integration);
+            let elapsed = u64::try_from(start.elapsed().as_nanos()).map_err(|_| "elapsed ns")?;
+            if let Some(result) = source {
+                match result {
+                    Err(e) => *source_errors.entry(factor(e)).or_default() += 1,
+                    Ok(q) => {
+                        let legs = d
+                            .legs
+                            .iter()
+                            .map(|l| {
+                                json!([
+                                    l.market_id,
+                                    l.side.map(|s| s == exact::schema::Side::Buy),
+                                    l.yes_settlement_value
+                                        .as_ref()
+                                        .map(proposer::q_to_ratio_string)
+                                ])
+                            })
+                            .collect::<Vec<_>>();
+                        let book = match &book_result {
+                            Ok(p) => {
+                                json!({"midpoints":p.independent_midpoints,"joint":p.law.probability})
+                            }
+                            Err(e) => json!({"refused":factor(*e)}),
+                        };
+                        writeln!(source_log,"{}",json!({"request":seq,"wall_ns":stamp.wall_ns,"parent":parent.1,"legs":legs,"misses":d.allowed_leg_misses,"sources":q.source_seqs,"fixings":q.fixings,"probability":q.probability,"uncoupled":q.uncoupled,"se":q.integration_se,"book":book})).map_err(io)?;
+                        measured += 1;
+                    }
+                }
+            }
+            let price = match book_result {
                 Ok(price) => price,
                 Err(e) => {
                     *report.unavailable.entry(e).or_default() += 1;
                     continue;
                 }
             };
-            let elapsed = u64::try_from(start.elapsed().as_nanos()).map_err(|_| "elapsed ns")?;
             pricing_ns.push(elapsed);
             if price.law.shared_factors > 0 {
                 shared_ns.push(elapsed);
@@ -401,6 +480,10 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         ));
     }
     log.flush().map_err(io)?;
+    source_log.flush().map_err(io)?;
+    if !targets.is_empty() && measured + source_errors.values().sum::<u64>() != report.requests {
+        return Err("source population discrepancy".into());
+    }
     let rejected: BTreeMap<_, _> = report
         .unavailable
         .iter()
@@ -446,6 +529,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         "run":window.run,"exclusive_cut":window.next_cut-1,"peak_mib":peak,
         "channels":channels,"excluded_frames":report.excluded,
         "driver_observations_and_repeats":model.driver_counts(),"with_driver":report.with_driver,
+        "source_priced":measured,"source_rejected":source_errors,
         "prints_before_delay":report.before_delay,"requests":report.requests,
         "duplicate_requests":report.duplicates,"legs":report.legs,"rejected":rejected,
         "priced":report.priced,"with_shared_factors":report.shared,
