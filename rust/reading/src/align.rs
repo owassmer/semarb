@@ -4,7 +4,7 @@
 //! of a declaration and a candidate's lexical context, not a product of probabilities.
 //! No product codes, source names, dates, settlement labels or magnitudes as features.
 use crate::quantity::quantity;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 #[derive(Clone)]
@@ -111,35 +111,34 @@ fn bag(words: &[Token]) -> BTreeSet<String> {
     set
 }
 
-// Features distinguish a direct neighbor from a distant qualifier, retaining
-// qualifiers at arbitrary distance in the same constituent. Repeated evidence
-// and repeated tokens do not change their weight.
-fn attributes(words: &[Token], at: usize) -> Vec<String> {
-    // Learn a null intercept even for a word with no lexical overlap. Zero
-    // features would force every unobserved word to tie every operator.
-    let mut f = vec![String::new()];
-    let a = &words[at].form;
-    let before = if at == 0 { "" } else { &words[at - 1].form };
-    let after = if at + 1 == words.len() {
-        ""
-    } else {
-        &words[at + 1].form
-    };
-    f.extend([
-        format!("={a}"),
-        format!("<{before}"),
-        format!(">{after}"),
-        format!("{before}:{a}"),
-        format!("{a}/{after}"),
-        format!("{before}|{a}|{after}"),
-    ]);
-    if !words[at].numeric {
-        // A shared prefix can introduce different operators. Keep its whole
-        // suffix context; no span length cap is imposed by these features.
-        for (k, word) in words[at + 1..].iter().enumerate() {
-            f.push(format!("prefix:{a}:{after}:{k}:{}", word.form));
-        }
-    }
+// The boundary is a separate symbol. Two unknown words share the class
+// of words absent from training, but neither can ever be a boundary.
+#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+enum Local {
+    Bias,
+    Word(usize),
+    Left(Option<usize>),
+    Right(Option<usize>),
+    Pair(Option<usize>, usize),
+    Next(usize, Option<usize>),
+    Triple(Option<usize>, usize, Option<usize>),
+}
+fn local(ids: &[usize], at: usize) -> [Local; 7] {
+    let word = ids[at];
+    let left = at.checked_sub(1).map(|i| ids[i]);
+    let right = ids.get(at + 1).copied();
+    [
+        Local::Bias,
+        Local::Word(word),
+        Local::Left(left),
+        Local::Right(right),
+        Local::Pair(left, word),
+        Local::Next(word, right),
+        Local::Triple(left, word, right),
+    ]
+}
+fn numeric_attributes(words: &[Token], at: usize) -> Vec<String> {
+    let mut f = Vec::new();
     if words[at].numeric {
         // Include the complete connecting expression between adjacent numbers,
         // independent of the surrounding sentence or their actual values.
@@ -180,41 +179,98 @@ struct Event {
     label: usize,
 }
 
-pub(crate) struct Head<const N: usize> {
-    queries: Vec<BTreeSet<String>>,
-    index: BTreeMap<String, usize>,
-    // Store the query factor in the dual: one coefficient vector per distinct
-    // question, not a dense allocation over every possible feature pair.
-    coefficients: Vec<Vec<[i64; N]>>,
-    numbers: bool,
-    antecedents: bool,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tap {
+    Left {
+        distance: usize,
+        token: usize,
+    },
+    Right {
+        neighbor: usize,
+        distance: usize,
+        token: usize,
+    },
 }
-
-fn contexts(
-    raw: &str,
-    words: &[Token],
-    numbers: bool,
-    antecedents: bool,
-    mut visit: impl FnMut(usize, Vec<String>),
-) {
-    for part in fragments(raw, words) {
-        for i in part.clone() {
-            if words[i].numeric == numbers {
-                let mut attrs = attributes(&words[part.clone()], i - part.start);
-                if antecedents {
-                    // The same conclusion can follow a different antecedent.
-                    // Include the complete left constituent as well as the right.
-                    for (offset, token) in words[part.start..i].iter().rev().enumerate() {
-                        attrs.push(format!(
-                            "antecedent:{}:{offset}:{}",
-                            words[i].form, token.form
-                        ));
-                    }
-                }
-                visit(i, attrs);
+impl Tap {
+    fn fires(self, words: &[usize], i: usize) -> bool {
+        match self {
+            Self::Left { distance, token } => i >= distance && words[i - distance] == token,
+            Self::Right {
+                neighbor,
+                distance,
+                token,
+            } => {
+                distance < words.len() - i
+                    && words[i + 1] == neighbor
+                    && words[i + distance] == token
             }
         }
     }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Feature {
+    Local(Local),
+    Numeric(String),
+    Distant(usize, Tap),
+}
+
+pub(crate) struct Head<const N: usize> {
+    queries: Vec<BTreeSet<String>>,
+    atoms: HashMap<String, usize>,
+    local: HashMap<Local, usize>,
+    numeric: HashMap<String, usize>,
+    taps: Vec<Vec<(Tap, usize)>>,
+    // One vector per distinct question. Rows that vanish identically over
+    // every query are removed only AFTER learning, never by score threshold.
+    coefficients: Vec<Vec<[i64; N]>>,
+    numbers: bool,
+}
+
+fn contexts(raw: &str, words: &[Token], numbers: bool, mut visit: impl FnMut(Range<usize>, usize)) {
+    for part in fragments(raw, words) {
+        for i in part.clone() {
+            if words[i].numeric == numbers {
+                visit(part.clone(), i);
+            }
+        }
+    }
+}
+
+fn training_features(words: &[Token], ids: &[usize], at: usize, antecedents: bool) -> Vec<Feature> {
+    let mut out = local(ids, at)
+        .into_iter()
+        .map(Feature::Local)
+        .collect::<Vec<_>>();
+    out.extend(
+        numeric_attributes(words, at)
+            .into_iter()
+            .map(Feature::Numeric),
+    );
+    if !words[at].numeric {
+        for (offset, &token) in ids[at + 1..].iter().enumerate() {
+            out.push(Feature::Distant(
+                ids[at],
+                Tap::Right {
+                    neighbor: ids[at + 1],
+                    distance: offset + 1,
+                    token,
+                },
+            ));
+        }
+    }
+    if antecedents {
+        for (offset, &token) in ids[..at].iter().rev().enumerate() {
+            out.push(Feature::Distant(
+                ids[at],
+                Tap::Left {
+                    distance: offset + 1,
+                    token,
+                },
+            ));
+        }
+    }
+    out
 }
 
 pub(crate) struct Chart<const N: usize> {
@@ -245,6 +301,7 @@ impl<const N: usize> Head<N> {
         let mut queries = Vec::new();
         let mut events = Vec::new();
         let mut index = BTreeMap::new();
+        let mut atoms = HashMap::new();
         for example in training {
             let words = tokens(example.body);
             let features = bag(&tokens(example.question));
@@ -270,7 +327,20 @@ impl<const N: usize> Head<N> {
                     return Err(format!("invalid role or token {raw:?}"));
                 }
             }
-            contexts(example.body, &words, numbers, antecedents, |i, attrs| {
+            let ids = words
+                .iter()
+                .map(|w| {
+                    let id = atoms.len();
+                    *atoms.entry(w.form.clone()).or_insert(id)
+                })
+                .collect::<Vec<_>>();
+            contexts(example.body, &words, numbers, |part, i| {
+                let attrs = training_features(
+                    &words[part.clone()],
+                    &ids[part.clone()],
+                    i - part.start,
+                    antecedents,
+                );
                 let span = &words[i].span;
                 let label = match marks.remove(&(span.start, span.end)) {
                     Some(channel) => channel,
@@ -332,33 +402,118 @@ impl<const N: usize> Head<N> {
         if mistakes != 0 || epochs == 0 {
             return Err(format!("unseparated training sites: {mistakes}"));
         }
-        Ok(Self {
+        // Differential control on every fitted layer. Preserve *all* scores,
+        // including losing and null channels, before compiling the sparse index.
+        #[cfg(test)]
+        let dense: Vec<_> = events
+            .iter()
+            .map(|event| {
+                std::array::from_fn::<_, N, _>(|k| {
+                    event
+                        .features
+                        .iter()
+                        .map(|i| {
+                            coefficients[*i]
+                                .iter()
+                                .zip(&gram[event.query])
+                                .map(|(v, w)| v[k] * w)
+                                .sum::<i64>()
+                        })
+                        .sum::<i64>()
+                })
+            })
+            .collect();
+        let mut local = HashMap::new();
+        let mut numeric = HashMap::new();
+        let mut taps = vec![Vec::new(); atoms.len()];
+        let mut live = Vec::new();
+        for (feature, i) in index {
+            if coefficients[i].iter().flatten().all(|&x| x == 0) {
+                continue;
+            }
+            let row = live.len();
+            live.push(std::mem::take(&mut coefficients[i]));
+            match feature {
+                Feature::Local(name) => {
+                    local.insert(name, row);
+                }
+                Feature::Numeric(s) => {
+                    numeric.insert(s, row);
+                }
+                Feature::Distant(at, tap) => taps[at].push((tap, row)),
+            }
+        }
+        let model = Self {
             queries,
-            index,
-            coefficients,
+            atoms,
+            local,
+            numeric,
+            taps,
+            coefficients: live,
             numbers,
-            antecedents,
-        })
+        };
+        #[cfg(test)]
+        {
+            let mut expected = dense.into_iter();
+            for e in training {
+                for (_, score) in model.read(e.question, e.body).sites {
+                    assert_eq!(expected.next(), Some(score));
+                }
+            }
+            assert!(expected.next().is_none());
+        }
+        Ok(model)
     }
 
     pub fn read(&self, question: &str, body: &str) -> Chart<N> {
         let features = bag(&tokens(question));
         let weights: Vec<_> = self.queries.iter().map(|q| overlap(q, &features)).collect();
-        let mut cache = vec![None; self.coefficients.len()];
+        let mut cache = HashMap::new();
         let words = tokens(body);
-        let mut sites = Vec::new();
-        contexts(body, &words, self.numbers, self.antecedents, |i, attrs| {
+        // The class outside the learned vocabulary has no learned taps and
+        // never equals a learned word. It still contributes the intercept.
+        let ids = words
+            .iter()
+            .map(|t| match self.atoms.get(&t.form) {
+                Some(&id) => id,
+                None => self.atoms.len(),
+            })
+            .collect::<Vec<_>>();
+        let mut sites = Vec::with_capacity(words.len());
+        contexts(body, &words, self.numbers, |part, i| {
             let mut scores = [0; N];
-            for name in attrs {
-                if let Some(&feat) = self.index.get(&name) {
-                    let v = cache[feat].get_or_insert_with(|| {
-                        let mut acc = [0; N];
-                        for (v, &w) in self.coefficients[feat].iter().zip(&weights) {
-                            add(&mut acc, v, w);
-                        }
-                        acc
-                    });
-                    add(&mut scores, v, 1);
+            let mut apply = |row: usize| {
+                let values = &self.coefficients[row];
+                if let [v] = values.as_slice() {
+                    add(&mut scores, v, weights[0]);
+                    return;
+                }
+                let v = cache.entry(row).or_insert_with(|| {
+                    let mut acc = [0; N];
+                    for (v, &w) in values.iter().zip(&weights) {
+                        add(&mut acc, v, w);
+                    }
+                    acc
+                });
+                add(&mut scores, v, 1);
+            };
+            let at = i - part.start;
+            for key in local(&ids[part.clone()], at) {
+                if let Some(&row) = self.local.get(&key) {
+                    apply(row);
+                }
+            }
+            for key in numeric_attributes(&words[part.clone()], at) {
+                if let Some(&row) = self.numeric.get(&key) {
+                    apply(row);
+                }
+            }
+            if let Some(taps) = self.taps.get(ids[i]) {
+                let local = &ids[part];
+                for &(tap, row) in taps {
+                    if tap.fires(local, at) {
+                        apply(row);
+                    }
                 }
             }
             sites.push((i, scores));
@@ -367,5 +522,77 @@ impl<const N: usize> Head<N> {
             tokens: words,
             sites,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_filters_do_not_cross_constituents_or_infer_unknown_neighbors() {
+        // The two 'day' tokens occur under the same deadline predicate.
+        // Only the following reference distinguishes the two heads.
+        let rows = include_str!("../tests/fixtures/combination/training.jsonl");
+        let text = rows
+            .lines()
+            .map(|s| serde_json::from_str::<String>(s).unwrap())
+            .find(|s| s.split_whitespace().any(|w| w == "conclusively"))
+            .unwrap();
+        let deadline = |base: &str| {
+            let (_, tail) = text.split_once(base).unwrap();
+            let start = text.len() - tail.len() - base.len();
+            &text[start..start + base.len()]
+        };
+        let last = deadline("day after the last");
+        let expiry = deadline("day after the\nExpiration");
+        let examples = [
+            Example {
+                question: "",
+                body: last,
+                marks: vec![(0..3, 1)],
+            },
+            Example {
+                question: "",
+                body: expiry,
+                marks: vec![(0..3, 2)],
+            },
+        ];
+        let head = Head::<3>::fit_scoped(&examples, false, true, 300).unwrap();
+        let scores = |body: &str| head.read("", body).sites[0].1;
+        assert_ne!(scores(last), scores(expiry));
+        assert_eq!(scores("day after the\n\nlast"), scores("day after the"));
+        assert_eq!(
+            scores("day after the Unseen"),
+            scores("day after the Other")
+        );
+        assert_ne!(scores("day after the Unseen"), scores(last));
+    }
+    #[test]
+    fn query_dependent_alignment_keeps_both_endpoints() {
+        // Numerical example from COMBOFLEX; qualify by the argument sought.
+        let body = "$1.00, $0.50, and $0.00";
+        let rows = [
+            Example {
+                question: "highest",
+                body,
+                marks: vec![(1..5, 1)],
+            },
+            Example {
+                question: "lowest",
+                body,
+                marks: vec![(19..23, 1)],
+            },
+        ];
+        let head = Head::<2>::fit_scoped(&rows, true, false, 300).unwrap();
+        let sites = |q: &str| {
+            head.read(q, body)
+                .sites
+                .into_iter()
+                .map(|(_, s)| s[1] > s[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sites("highest"), [true, false, false]);
+        assert_eq!(sites("lowest"), [false, false, true]);
     }
 }
