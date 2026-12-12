@@ -397,7 +397,6 @@ fn live_ibkr_paper_custodian_order_drill() {
 
     use capture::{run, CaptureConfig, StopSignal, TwsConfig};
     use codec::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInForce};
-    use exact::schema::Side;
     use tape::store::{TapeConfig, TapeReader, TapeWriter};
     use tape::submission::{Submitter, SOCKET_NAME};
     use wire::credentials::Credentials;
@@ -674,7 +673,7 @@ fn live_ibkr_paper_custodian_order_drill() {
             account: paper_account.clone(),
             client_order_id: cid_buy.clone(),
             listing_code: listing_code.clone(),
-            side: Side::Buy,
+            intent: view::OrderIntent::BuyLong,
             qty: parse_q("1"),
             limit_price: parse_q("0.01"),
             worst_debit: parse_q("0.02"),

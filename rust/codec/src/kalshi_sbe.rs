@@ -11,7 +11,7 @@
 use exact::name::{Agreement, Party, Quantity, Scoped};
 use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Side};
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind, RfqAction};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction};
 
 use crate::num::{unix_millis_instant, usd_asset, usd_unit};
 use crate::DecodeError;
@@ -598,9 +598,9 @@ pub fn decode_sbe(
             let _client_order_id = cur.utf8_data()?;
 
             let yes_price = q_scaled_i64(yes_price_cc, 10_000);
-            let (side, price) = match purchased_side {
-                1 => (Side::Buy, yes_price),
-                2 => (Side::Sell, Q::one().sub(&yes_price)),
+            let (side, order_intent, price) = match purchased_side {
+                1 => (Side::Buy, OrderIntent::BuyLong, yes_price),
+                2 => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
                 other => return Err(cur.err(format!("sbe fill unknown purchasedSide {other}"))),
             };
             let qty = q_scaled_i64(count_cc, 100);
@@ -639,6 +639,7 @@ pub fn decode_sbe(
                     order_id,
                     trade_id,
                     side,
+                    intent: order_intent,
                     price,
                     qty,
                     fee,
@@ -673,9 +674,9 @@ pub fn decode_sbe(
             let client_order_id = cur.utf8_data()?;
             let _order_group_id = cur.utf8_data()?;
 
-            let (side, limit) = match outcome_side {
-                1 => (Side::Buy, yes_price),
-                2 => (Side::Sell, Q::one().sub(&yes_price)),
+            let (side, order_intent, limit) = match outcome_side {
+                1 => (Side::Buy, OrderIntent::BuyLong, yes_price),
+                2 => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
                 other => return Err(cur.err(format!("sbe user_order unknown outcomeSide {other}"))),
             };
             let (status, terminal) = match status_code {
@@ -693,6 +694,7 @@ pub fn decode_sbe(
                 order_id: format_uuid(&order_uuid),
                 client_order_id: client_order_id.to_owned(),
                 side,
+                intent: order_intent,
                 limit,
                 qty: init_cnt,
                 filled: Some(fill_cnt),
@@ -744,8 +746,9 @@ pub fn decode_sbe(
             } else {
                 None
             };
-            Ok(vec![Event::LifecycleSignal {
+            Ok(vec![Event::AccountLifecycle {
                 origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
                 target: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
                 kind,
                 detail: detail.to_owned(),

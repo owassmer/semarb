@@ -18,7 +18,7 @@ use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind, RfqAction, StatedValue};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, StatedValue};
 
 use crate::num::{
     cents_to_q, parse_q_str, parse_q_value, parse_rfc3339, pure_unit, unix_micros_instant,
@@ -75,7 +75,7 @@ pub fn decode(
         "rest/subaccount_balances" => decode_subaccount_balances(channel, account, &val),
         "rest/subaccount_transfers" => decode_subaccount_transfers(channel, account, &val),
         "rest/account_limits" => decode_account_limits(channel, account, &val),
-        "rest/order_groups" => decode_order_groups(channel, &val),
+        "rest/order_groups" => decode_order_groups(channel, account, &val),
         "rest/markets"
         | "rest/historical_markets"
         | "rest/events"
@@ -158,9 +158,10 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                 entry.get("balance").filter(|v| !v.is_null()),
             ) {
                 let shard_bal = parse_q_value(ORIGIN, channel, "balance_breakdown.balance", b_val)?;
-                let code = format!("{account}:{idx}");
-                events.push(Event::AgreementTerms {
-                    agreement: Agreement::of(Scoped::of(b"kalshi shard", code.as_bytes())),
+                events.push(Event::AccountTerms {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    scope: Agreement::of(Scoped::of(b"shard", idx.to_string().as_bytes())),
                     params: vec![term_param(
                         b"shard_balance",
                         ParamValue::Scalar { value: shard_bal },
@@ -408,11 +409,34 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
     events.extend(positions);
 }
 
-fn resolve_kalshi_side(channel: &str, obj: &Value) -> Result<(Side, &'static str), DecodeError> {
+fn resolve_kalshi_side(
+    channel: &str,
+    obj: &Value,
+) -> Result<(Side, OrderIntent, &'static str), DecodeError> {
+    let action = obj.get("action").and_then(Value::as_str);
+    let side = obj.get("side").and_then(Value::as_str);
+    // On Kalshi V2 fills/orders, `outcome_side` ("yes" | "no") is authoritative for the actual
+    // contract leg acquired and price field (`yes_price_dollars` vs `no_price_dollars`); for
+    // example, an ask on the YES book fills as `action="sell", side="no", outcome_side="no"`
+    // (buying NO at `no_price_dollars`).
     if let Some(outcome) = obj.get("outcome_side").and_then(Value::as_str) {
         return match outcome {
-            "yes" => Ok((Side::Buy, "yes_price_dollars")),
-            "no" => Ok((Side::Sell, "no_price_dollars")),
+            "yes" => {
+                let intent = if matches!((action, side), (Some("sell"), Some("no"))) {
+                    OrderIntent::SellShort
+                } else {
+                    OrderIntent::BuyLong
+                };
+                Ok((Side::Buy, intent, "yes_price_dollars"))
+            }
+            "no" => {
+                let intent = if matches!((action, side), (Some("sell"), Some("yes"))) {
+                    OrderIntent::SellLong
+                } else {
+                    OrderIntent::BuyShort
+                };
+                Ok((Side::Sell, intent, "no_price_dollars"))
+            }
             other => Err(DecodeError::new(
                 ORIGIN,
                 channel,
@@ -420,18 +444,18 @@ fn resolve_kalshi_side(channel: &str, obj: &Value) -> Result<(Side, &'static str
             )),
         };
     }
-    // Derive outcome exposure from (action, side) when `outcome_side` is absent:
+    // Derive outcome exposure and 4-way intent from `(action, side)` when `outcome_side` is absent:
     // buy YES / sell NO -> YES exposure (`yes_price_dollars`);
     // buy NO / sell YES -> NO exposure (`no_price_dollars`).
-    let action = obj.get("action").and_then(Value::as_str);
-    let side = obj.get("side").and_then(Value::as_str);
     match (action, side) {
-        (Some("buy") | None, Some("yes")) | (Some("sell"), Some("no")) => {
-            Ok((Side::Buy, "yes_price_dollars"))
+        (Some("buy") | None, Some("yes")) | (None, Some("bid")) => {
+            Ok((Side::Buy, OrderIntent::BuyLong, "yes_price_dollars"))
         }
-        (Some("buy") | None, Some("no")) | (Some("sell"), Some("yes")) => {
-            Ok((Side::Sell, "no_price_dollars"))
+        (Some("sell"), Some("no")) => Ok((Side::Buy, OrderIntent::SellShort, "yes_price_dollars")),
+        (Some("buy") | None, Some("no")) | (None, Some("ask")) => {
+            Ok((Side::Sell, OrderIntent::BuyShort, "no_price_dollars"))
         }
+        (Some("sell"), Some("yes")) => Ok((Side::Sell, OrderIntent::SellLong, "no_price_dollars")),
         _ => Err(DecodeError::new(
             ORIGIN,
             channel,
@@ -461,7 +485,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             .and_then(Value::as_str)
             .or_else(|| f.get("ticker").and_then(Value::as_str))
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing ticker"))?;
-        let (side, px_field) = resolve_kalshi_side(channel, f)?;
+        let (side, order_intent, px_field) = resolve_kalshi_side(channel, f)?;
         let qty = if let Some(fp) = f.get("count_fp") {
             parse_q_value(ORIGIN, channel, "count_fp", fp)?
         } else if let Some(c) = f.get("count") {
@@ -514,6 +538,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             order_id: order_id.to_owned(),
             trade_id: fill_id.to_owned(),
             side,
+            intent: order_intent,
             price,
             qty,
             fee,
@@ -677,6 +702,7 @@ fn decode_orders(
             order_id: order_id.to_owned(),
             client_order_id,
             side: Side::Buy,
+            intent: OrderIntent::BuyLong,
             limit,
             qty,
             filled: Some(fill_count),
@@ -783,7 +809,7 @@ fn decode_orders(
             .get("ticker")
             .and_then(Value::as_str)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing ticker"))?;
-        let (side, limit_field) = resolve_kalshi_side(channel, o)?;
+        let (side, order_intent, limit_field) = resolve_kalshi_side(channel, o)?;
         let limit = match o.get(limit_field) {
             Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, limit_field, v)?,
             _ => {
@@ -822,6 +848,7 @@ fn decode_orders(
             order_id: order_id.to_owned(),
             client_order_id,
             side,
+            intent: order_intent,
             limit,
             qty,
             filled,
@@ -1739,8 +1766,10 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                 ));
             }
             if !params.is_empty() {
-                events.push(Event::AgreementTerms {
-                    agreement: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
+                events.push(Event::AccountTerms {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    scope: Agreement::of(Scoped::of(b"kalshi event", ev_ticker.as_bytes())),
                     params,
                 });
             }
@@ -2086,13 +2115,19 @@ fn decode_account_limits(
             "account/limits missing read/write limits",
         ));
     }
-    Ok(vec![Event::AgreementTerms {
-        agreement: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
+    Ok(vec![Event::AccountTerms {
+        origin: ORIGIN.to_owned(),
+        account: account.to_owned(),
+        scope: Agreement::of(Scoped::of(b"account", b"limits")),
         params,
     }])
 }
 
-fn decode_order_groups(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_order_groups(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
     let groups = match val.get("order_groups") {
         Some(Value::Array(arr)) => arr.as_slice(),
         Some(Value::Null) | None if val.is_object() => return Ok(Vec::new()),
@@ -2123,8 +2158,10 @@ fn decode_order_groups(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeE
                 ParamValue::Scalar { value: q },
             ));
         }
-        events.push(Event::AgreementTerms {
-            agreement: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
+        events.push(Event::AccountTerms {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            scope: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
             params,
         });
     }
@@ -2871,7 +2908,7 @@ fn decode_ws(
                 .ok_or_else(|| {
                     DecodeError::new(ORIGIN, channel, "ws fill missing market_ticker")
                 })?;
-            let (side, px_field) = resolve_kalshi_side(channel, m)?;
+            let (side, order_intent, px_field) = resolve_kalshi_side(channel, m)?;
             let qty_v = m
                 .get("count_fp")
                 .or_else(|| m.get("count"))
@@ -2924,6 +2961,7 @@ fn decode_ws(
                 order_id: order_id.to_owned(),
                 trade_id: fill_id.to_owned(),
                 side,
+                intent: order_intent,
                 price,
                 qty,
                 fee,
@@ -2978,7 +3016,7 @@ fn decode_ws(
                 .or_else(|| m.get("market_ticker"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "user_order missing ticker"))?;
-            let (side, px_field) = resolve_kalshi_side(channel, m)?;
+            let (side, order_intent, px_field) = resolve_kalshi_side(channel, m)?;
             let limit = match m
                 .get(px_field)
                 .or_else(|| m.get("yes_price_dollars"))
@@ -3033,6 +3071,7 @@ fn decode_ws(
                 order_id: order_id.to_owned(),
                 client_order_id,
                 side,
+                intent: order_intent,
                 limit,
                 qty,
                 filled: fill_cnt,
@@ -3157,8 +3196,9 @@ fn decode_ws(
                     ))
                 }
             };
-            Ok(vec![Event::LifecycleSignal {
+            Ok(vec![Event::AccountLifecycle {
                 origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
                 target: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
                 kind,
                 detail: event_type.to_owned(),

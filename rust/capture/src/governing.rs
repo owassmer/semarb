@@ -368,6 +368,8 @@ impl GoverningQueue {
                 view::Event::ListingDeclared { params, .. }
                 | view::Event::AgreementTerms { params, .. } => params.as_slice(),
                 view::Event::VenueTermDeclared(_)
+                | view::Event::AccountTerms { .. }
+                | view::Event::AccountLifecycle { .. }
                 | view::Event::BookSnapshot { .. }
                 | view::Event::BookUpdates { .. }
                 | view::Event::TradePrint { .. }

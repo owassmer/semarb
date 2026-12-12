@@ -11,12 +11,12 @@
 //!   (marks & exact-rational funding rate from raw IEEE-754 binary64 bits, zero `f64` ops)
 //! - `6`: `MarginFill` (`blockLength = 117`) -> `Event::Fill` + `Event::CashPosting (fill_fee)`
 //! - `7`: `MarginUserOrder` (`blockLength = 129`) -> `Event::OrderState`
-//! - `9`: `MarginOrderGroupUpdates` (`blockLength = 50`) -> `Event::LifecycleSignal`
+//! - `9`: `MarginOrderGroupUpdates` (`blockLength = 50`) -> `Event::AccountLifecycle`
 
 use exact::name::{Agreement, Party, Quantity, Scoped};
 use exact::num::{Mag, PosMag, PosQ, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Side};
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent};
 
 use crate::num::{pure_unit, unix_millis_instant, usd_asset, usd_per_contract};
 use crate::DecodeError;
@@ -606,6 +606,7 @@ pub fn decode_sbe(
                     order_id,
                     trade_id,
                     side,
+                    intent: OrderIntent::from_two_way_side(side),
                     price,
                     qty,
                     fee,
@@ -648,6 +649,7 @@ pub fn decode_sbe(
                 order_id: format_uuid(&order_uuid),
                 client_order_id: client_order_id.to_owned(),
                 side,
+                intent: OrderIntent::from_two_way_side(side),
                 limit,
                 qty: q_scaled_u64(total_raw, 100),
                 filled: Some(q_scaled_u64(fill_raw, 100)),
@@ -672,8 +674,9 @@ pub fn decode_sbe(
                     return Err(cur.err(format!("margin sbe unknown groupUpdateKind {other}")))
                 }
             };
-            Ok(vec![Event::LifecycleSignal {
+            Ok(vec![Event::AccountLifecycle {
                 origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
                 target: Agreement::of(Scoped::of(b"kalshi-margin order_group", gid.as_bytes())),
                 kind,
                 detail: detail.to_owned(),

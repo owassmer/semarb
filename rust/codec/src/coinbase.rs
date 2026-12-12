@@ -12,7 +12,7 @@ use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::{Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind};
+use view::{Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, ReconciliationWindow};
 
 use crate::num::{asset, parse_q_value, parse_rfc3339, usd_asset};
 use crate::DecodeError;
@@ -116,6 +116,57 @@ fn decode_accounts(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
     Ok(events)
 }
 
+fn is_cde_product(product_id: &str) -> bool {
+    product_id
+        .rsplit_once('-')
+        .is_some_and(|(_, suffix)| suffix == "CDE")
+}
+
+fn push_fcm_summary_terms(
+    channel: &str,
+    summary: &Value,
+    nested_value: bool,
+    params: &mut Vec<Param>,
+) -> Result<(), DecodeError> {
+    for (json_key, param_code) in [
+        ("futures_buying_power", b"futures_buying_power".as_slice()),
+        ("total_usd_balance", b"total_usd_balance".as_slice()),
+        ("cbi_usd_balance", b"cbi_usd_balance".as_slice()),
+        ("cfm_usd_balance", b"cfm_usd_balance".as_slice()),
+        (
+            "total_open_orders_hold_amount",
+            b"total_open_orders_hold_amount".as_slice(),
+        ),
+        ("unrealized_pnl", b"unrealized_pnl".as_slice()),
+        ("daily_realized_pnl", b"daily_realized_pnl".as_slice()),
+        ("initial_margin", b"initial_margin".as_slice()),
+        ("available_margin", b"available_margin".as_slice()),
+        ("liquidation_threshold", b"liquidation_threshold".as_slice()),
+        (
+            "liquidation_buffer_amount",
+            b"liquidation_buffer_amount".as_slice(),
+        ),
+        (
+            "liquidation_buffer_percentage",
+            b"liquidation_buffer_percentage".as_slice(),
+        ),
+    ] {
+        let raw = if nested_value && json_key != "liquidation_buffer_percentage" {
+            summary.get(json_key).and_then(|v| v.get("value"))
+        } else {
+            summary.get(json_key)
+        };
+        if let Some(v) = raw.filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty())) {
+            let q = parse_q_value(ORIGIN, channel, json_key, v)?;
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                value: ParamValue::Scalar { value: q },
+            });
+        }
+    }
+    Ok(())
+}
+
 fn decode_fcm_balance(
     channel: &str,
     account: &str,
@@ -128,35 +179,60 @@ fn decode_fcm_balance(
             "missing balance_summary key",
         ));
     };
+    let fcm_account = format!("{account}:fcm");
+    let fcm_scope = Agreement::of(Scoped::of(b"fcm", b"balance_summary"));
     if summary.is_null() {
-        return Ok(Vec::new());
+        return Ok(vec![Event::AccountTerms {
+            origin: ORIGIN.to_owned(),
+            account: fcm_account,
+            scope: fcm_scope,
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"fcm_account_status")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"coinbase fcm_status", b"inactive")),
+                },
+            }],
+        }]);
     }
-    let total_cash = match summary
-        .get("total_usd_balance")
-        .and_then(|v| v.get("value"))
-    {
-        Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "total_usd_balance", v)?),
-        _ => None,
-    };
-    let available = match summary
-        .get("futures_buying_power")
-        .and_then(|v| v.get("value"))
-    {
-        Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "futures_buying_power", v)?),
-        _ => None,
-    };
-    if total_cash.is_none() && available.is_none() {
-        return Ok(Vec::new());
-    }
-    Ok(vec![Event::BalanceAttested {
+    let mut events = Vec::new();
+    let mut params = vec![Param {
+        quantity: Quantity::of(Scoped::of(b"term", b"fcm_account_status")),
+        value: ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"coinbase fcm_status", b"active")),
+        },
+    }];
+    push_fcm_summary_terms(channel, summary, true, &mut params)?;
+    events.push(Event::AccountTerms {
         origin: ORIGIN.to_owned(),
-        account: format!("{account}:fcm"),
-        asset: usd_asset(),
-        total_cash,
-        available,
-        hold: None,
-        net_liquidation: None,
-    }])
+        account: fcm_account.clone(),
+        scope: fcm_scope,
+        params,
+    });
+    // Per Coinbase OpenAPI (`GetFCMBalanceSummaryResponse`):
+    // - `total_usd_balance` = CBI spot USD + CFM USD (combined!)
+    // - `futures_buying_power` = cross-collateralized CBI USD + USDC + CFM USD
+    // - `cfm_usd_balance` = strictly segregated CFTC futures USD NOT in spot wallets.
+    // Attest ONLY `cfm_usd_balance` onto `{account}:fcm` to guarantee zero spot/FCM double-counting.
+    let cfm_cash = match summary
+        .get("cfm_usd_balance")
+        .and_then(|v| v.get("value"))
+        .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
+    {
+        Some(v) => Some(parse_q_value(ORIGIN, channel, "cfm_usd_balance", v)?),
+        None => None,
+    };
+    if cfm_cash.is_some() {
+        events.push(Event::BalanceAttested {
+            origin: ORIGIN.to_owned(),
+            account: fcm_account,
+            asset: usd_asset(),
+            total_cash: cfm_cash,
+            available: None,
+            hold: None,
+            net_liquidation: None,
+        });
+    }
+    Ok(events)
 }
 
 fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(), DecodeError> {
@@ -321,12 +397,20 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("coinbase", t));
 
+        // Route US CFTC `-CDE` futures fills strictly to `{account}:fcm` so futures commissions
+        // and fills never pollute the spot `{account}` ledger.
+        let fill_account = if is_cde_product(product_id) {
+            format!("{account}:fcm")
+        } else {
+            account.to_owned()
+        };
+
         // `keeperQuoteFeeOnce`: Coinbase v2 transactions omit quote-sized fill commissions, so
         // post `-commission` strictly when `size_in_quote == true` in the product's quote asset.
         if size_in_quote && !fee.is_zero() {
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
+                account: fill_account.clone(),
                 asset: quote_asset.clone(),
                 posting_id: format!("cb_fee:{trade_id}"),
                 amount: fee.neg(),
@@ -336,12 +420,13 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         }
         events.push(Event::Fill {
             origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
+            account: fill_account,
             asset: quote_asset,
             listing: listing(product_id),
             order_id: order_id.to_owned(),
             trade_id: trade_id.to_owned(),
             side,
+            intent: OrderIntent::from_two_way_side(side),
             price,
             qty: base_qty,
             fee,
@@ -460,14 +545,20 @@ fn parse_order_object(
             qty = f.clone();
         }
     }
+    let order_account = if is_cde_product(product_id) {
+        format!("{account}:fcm")
+    } else {
+        account.to_owned()
+    };
     Ok(Some(Event::OrderState {
         origin: ORIGIN.to_owned(),
-        account: account.to_owned(),
+        account: order_account,
         asset: asset(&quote_code),
         listing: listing(product_id),
         order_id: order_id.to_owned(),
         client_order_id,
         side,
+        intent: OrderIntent::from_two_way_side(side),
         limit,
         qty,
         filled,
@@ -555,11 +646,10 @@ fn decode_cfm_margin_window(
                 },
             });
         }
-        return Ok(vec![Event::AgreementTerms {
-            agreement: Agreement::of(Scoped::of(
-                b"coinbase fcm",
-                format!("{account}:fcm").as_bytes(),
-            )),
+        return Ok(vec![Event::AccountTerms {
+            origin: ORIGIN.to_owned(),
+            account: format!("{account}:fcm"),
+            scope: Agreement::of(Scoped::of(b"fcm", b"margin_window")),
             params,
         }]);
     }
@@ -576,11 +666,10 @@ fn decode_cfm_margin_window(
                 quantity: Quantity::of(Scoped::of(b"coinbase error", err_str.as_bytes())),
             },
         });
-        return Ok(vec![Event::AgreementTerms {
-            agreement: Agreement::of(Scoped::of(
-                b"coinbase fcm",
-                format!("{account}:fcm").as_bytes(),
-            )),
+        return Ok(vec![Event::AccountTerms {
+            origin: ORIGIN.to_owned(),
+            account: format!("{account}:fcm"),
+            scope: Agreement::of(Scoped::of(b"fcm", b"margin_window")),
             params,
         }]);
     }
@@ -631,14 +720,21 @@ fn decode_cfm_sweeps(
                     value: ParamValue::Scalar { value: q },
                 });
             }
-            events.push(Event::AgreementTerms {
-                agreement: Agreement::of(Scoped::of(
-                    b"coinbase cfm_sweep",
-                    format!("{account}:fcm:{id}").as_bytes(),
-                )),
+            events.push(Event::AccountTerms {
+                origin: ORIGIN.to_owned(),
+                account: format!("{account}:fcm"),
+                scope: Agreement::of(Scoped::of(b"fcm_sweep", id.as_bytes())),
                 params,
             });
         }
+        events.push(Event::HistoryWindow {
+            origin: ORIGIN.to_owned(),
+            account: format!("{account}:fcm"),
+            asset: usd_asset(),
+            stream: channel.to_owned(),
+            required_streams: vec!["rest/cfm_sweeps".to_owned(), "rest/fills".to_owned()],
+            window: ReconciliationWindow::CompleteTraversal,
+        });
         return Ok(events);
     }
     if let Some(err_str) = val
@@ -646,11 +742,10 @@ fn decode_cfm_sweeps(
         .or_else(|| val.get("message"))
         .and_then(Value::as_str)
     {
-        return Ok(vec![Event::AgreementTerms {
-            agreement: Agreement::of(Scoped::of(
-                b"coinbase fcm",
-                format!("{account}:fcm").as_bytes(),
-            )),
+        return Ok(vec![Event::AccountTerms {
+            origin: ORIGIN.to_owned(),
+            account: format!("{account}:fcm"),
+            scope: Agreement::of(Scoped::of(b"fcm", b"sweeps")),
             params: vec![Param {
                 quantity: Quantity::of(Scoped::of(b"term", b"fcm_sweeps_error")),
                 value: ParamValue::Quantity {
@@ -691,8 +786,10 @@ fn decode_transaction_summary(
             });
         }
     }
-    Ok(vec![Event::AgreementTerms {
-        agreement: Agreement::of(Scoped::of(b"coinbase account", account.as_bytes())),
+    Ok(vec![Event::AccountTerms {
+        origin: ORIGIN.to_owned(),
+        account: account.to_owned(),
+        scope: Agreement::of(Scoped::of(b"account", b"terms")),
         params,
     }])
 }
@@ -1147,31 +1244,38 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
             let ev_list = val.get("events").and_then(Value::as_array).ok_or_else(|| {
                 DecodeError::new(ORIGIN, channel, "futures_balance_summary missing events")
             })?;
+            let fcm_account = format!("{account}:fcm");
+            let fcm_scope = Agreement::of(Scoped::of(b"fcm", b"balance_summary"));
             for ev in ev_list {
                 let Some(fcm) = ev.get("fcm_balance_summary").filter(|v| v.is_object()) else {
                     continue;
                 };
-                let total_cash = match fcm
-                    .get("total_usd_balance")
+                let mut params = Vec::new();
+                push_fcm_summary_terms(channel, fcm, false, &mut params)?;
+                if !params.is_empty() {
+                    events.push(Event::AccountTerms {
+                        origin: ORIGIN.to_owned(),
+                        account: fcm_account.clone(),
+                        scope: fcm_scope.clone(),
+                        params,
+                    });
+                }
+                // Attest strictly segregated `cfm_usd_balance` (never combined `total_usd_balance`
+                // or cross-collateralized `futures_buying_power`) to avoid spot/FCM double-counting.
+                let cfm_cash = match fcm
+                    .get("cfm_usd_balance")
                     .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
                 {
-                    Some(v) => Some(parse_q_value(ORIGIN, channel, "total_usd_balance", v)?),
+                    Some(v) => Some(parse_q_value(ORIGIN, channel, "cfm_usd_balance", v)?),
                     None => None,
                 };
-                let available = match fcm
-                    .get("futures_buying_power")
-                    .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
-                {
-                    Some(v) => Some(parse_q_value(ORIGIN, channel, "futures_buying_power", v)?),
-                    None => None,
-                };
-                if total_cash.is_some() || available.is_some() {
+                if cfm_cash.is_some() {
                     events.push(Event::BalanceAttested {
                         origin: ORIGIN.to_owned(),
-                        account: format!("{account}:fcm"),
+                        account: fcm_account.clone(),
                         asset: usd_asset(),
-                        total_cash,
-                        available,
+                        total_cash: cfm_cash,
+                        available: None,
                         hold: None,
                         net_liquidation: None,
                     });
@@ -1195,7 +1299,8 @@ mod tests {
     fn decode_cfm_sweeps_handles_empty_pending_403_and_rejects_malformed() {
         let empty =
             decode("rest/cfm_sweeps", "acct", 0, br#"{"sweeps":[]}"#).expect("empty sweeps");
-        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 1);
+        assert!(matches!(empty[0], Event::HistoryWindow { .. }));
 
         let pending = decode(
             "rest/cfm_sweeps",
@@ -1204,8 +1309,9 @@ mod tests {
             br#"{"sweeps":[{"id":"sw-1","status":"PENDING","requested_amount":{"value":"25.50","currency":"USD"}}]}"#,
         )
         .expect("pending sweep");
-        assert_eq!(pending.len(), 1);
-        assert!(matches!(pending[0], Event::AgreementTerms { .. }));
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(pending[0], Event::AccountTerms { .. }));
+        assert!(matches!(pending[1], Event::HistoryWindow { .. }));
 
         let denied = decode(
             "rest/cfm_sweeps",
@@ -1215,7 +1321,38 @@ mod tests {
         )
         .expect("403 error payload");
         assert_eq!(denied.len(), 1);
+        assert!(matches!(denied[0], Event::AccountTerms { .. }));
 
         assert!(decode("rest/cfm_sweeps", "acct", 0, b"{}").is_err());
+    }
+
+    #[test]
+    fn decode_fcm_balance_prevents_spot_double_counting_and_routes_cde_fills() {
+        // Real post-approval live payload shape (`ledger_00000548.zst`):
+        // CBI spot USD = $0.16, segregated CFM USD = $0, cross-margined futures_buying_power = $104.99.
+        let rest_live = br#"{"balance_summary":{"futures_buying_power":{"value":"104.99","currency":"USD"},"total_usd_balance":{"value":"0.16","currency":"USD"},"cbi_usd_balance":{"value":"0.16","currency":"USD"},"cfm_usd_balance":{"value":"0","currency":"USD"},"available_margin":{"value":"0.16","currency":"USD"}}}"#;
+        let evs = decode("rest/balance_summary", "cb-acct", 0, rest_live).expect("rest fcm");
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            Event::BalanceAttested { account, total_cash: Some(c), available: None, .. }
+                if account == "cb-acct:fcm" && c.is_zero()
+        )));
+        assert!(evs.iter().any(|e| matches!(e, Event::AccountTerms { account, .. } if account == "cb-acct:fcm")));
+
+        let ws_live = br#"{"channel":"futures_balance_summary","events":[{"type":"snapshot","fcm_balance_summary":{"futures_buying_power":"104.99","total_usd_balance":"0.16","cbi_usd_balance":"0.16","cfm_usd_balance":"0"}}]}"#;
+        let ws_evs = decode("ws/user", "cb-acct", 0, ws_live).expect("ws fcm");
+        assert!(ws_evs.iter().any(|e| matches!(
+            e,
+            Event::BalanceAttested { account, total_cash: Some(c), available: None, .. }
+                if account == "cb-acct:fcm" && c.is_zero()
+        )));
+
+        // CDE futures fill MUST route to `{account}:fcm`, not spot `{account}`.
+        let cde_fill = br#"{"fills":[{"entry_id":"e1","order_id":"o1","product_id":"BIT-26DEC26-CDE","side":"BUY","price":"85000","size":"1","size_in_quote":false,"commission":"0.50"}]}"#;
+        let fill_evs = decode("rest/fills", "cb-acct", 0, cde_fill).expect("cde fill");
+        assert!(matches!(
+            &fill_evs[0],
+            Event::Fill { account, intent: OrderIntent::BuyLong, .. } if account == "cb-acct:fcm"
+        ));
     }
 }

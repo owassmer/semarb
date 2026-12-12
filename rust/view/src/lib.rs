@@ -13,19 +13,20 @@ pub mod terms;
 
 pub use event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    PositionFact, ReconciliationWindow, RfqAction, Stamp, StatedValue,
+    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, SettlementClaimInput, Stamp,
+    StatedValue,
 };
 pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
     PostingInputs, RetainedSourceDocument,
 };
 pub use state::{
-    AccountKey, AccountLedger, AcquisitionGapSummary, AcquisitionObligation, Book, BookKey,
-    ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing, NormativeConflict,
-    ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix, PositionKey,
-    PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve, ReserveKey, RfqRecord,
-    SharedResourceKey, SourceArchiveUnavailable, SourceLineage, SourceResolution, SourceRevision,
-    StreamTickKey, StreamTickState, TopQuote, View, WordState,
+    AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation, Book,
+    BookKey, ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
+    NormativeConflict, ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix,
+    PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve, ReserveKey,
+    RfqRecord, SettlementClaimRecord, SharedResourceKey, SourceArchiveUnavailable, SourceLineage,
+    SourceResolution, SourceRevision, StreamTickKey, StreamTickState, TopQuote, View, WordState,
 };
 pub use terms::{
     BrokerageSessionSpec, CashHistorySpec, ContractDiscoveryQuery, ContractSpecRule,

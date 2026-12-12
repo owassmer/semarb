@@ -29,7 +29,8 @@ use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    PositionFact, ReconciliationWindow, RfqAction, Stamp, StatedValue,
+    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, SettlementClaimInput, Stamp,
+    StatedValue,
 };
 use crate::source::{OccurrenceSource, PostingInputs};
 use crate::terms::{
@@ -45,6 +46,9 @@ pub type Key = (Vec<u8>, Vec<u8>);
 
 /// Canonical account-asset key `(origin, account_id, asset_key)`.
 pub type AccountKey = (String, String, Key);
+
+/// Canonical account-private term/lifecycle key `(origin, account_id, scope_key)`.
+pub type AccountTermKey = (String, String, Key);
 
 /// Canonical book key `(origin, listing_key)`.
 pub type BookKey = (String, Key);
@@ -435,6 +439,7 @@ pub struct FillRecord {
     pub order_id: String,
     pub listing: Agreement,
     pub side: Side,
+    pub intent: OrderIntent,
     pub price: Q,
     pub qty: Q,
     pub fee: Q,
@@ -448,6 +453,7 @@ pub struct OrderRecord {
     pub client_order_id: String,
     pub listing: Agreement,
     pub side: Side,
+    pub intent: OrderIntent,
     pub limit: Q,
     pub qty: Q,
     pub filled: Option<Q>,
@@ -457,6 +463,27 @@ pub struct OrderRecord {
     pub terminal: bool,
     pub status: String,
     pub cut: u64,
+}
+
+/// Bound settlement claim discharged by a resolution notice, tracking its exact causal
+/// `(yes_claim, no_claim)` decomposition and resulting cash application.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SettlementClaimRecord {
+    pub occurrence_id: u64,
+    pub record_id: String,
+    pub posting_id: String,
+    pub listing: Agreement,
+    pub before_quantity: Q,
+    pub after_quantity: Q,
+    pub yes_payout: Q,
+    pub no_payout: Q,
+    pub resolution_side: String,
+    pub effective_at: Option<UtcInstant>,
+    pub stated_cash_amount: Option<Q>,
+    pub received_cut: u64,
+    pub bound_yes_claim: Option<Q>,
+    pub bound_no_claim: Option<Q>,
+    pub applied_cash: Option<Q>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -569,6 +596,7 @@ pub struct AccountLedger {
     pub posting_inputs: BTreeMap<String, PostingInputs>,
     pub evidence_cut: u64,
     pub published_posting_terms: BTreeMap<u64, (PostingTerm, SourceVersion)>,
+    pub settlement_claims: BTreeMap<String, SettlementClaimRecord>,
 }
 
 impl AccountLedger {
@@ -600,7 +628,120 @@ impl AccountLedger {
             posting_inputs: BTreeMap::new(),
             evidence_cut: 0,
             published_posting_terms: BTreeMap::new(),
+            settlement_claims: BTreeMap::new(),
         }
+    }
+
+    /// Re-evaluate every settlement claim on `listing_key` against the ledger's recorded four-way
+    /// fills, binding cash application strictly once causal fill intents establish the discharged
+    /// `(yes_claim, no_claim)` decomposition. Returns updated `(posting_id, effective_at, cut,
+    /// applied_cash_opt)` entries so `--word` loss tracking stays exact and order-independent.
+    fn reconcile_settlement_claims_for(
+        &mut self,
+        listing_key: &Key,
+    ) -> Vec<(String, Option<UtcInstant>, u64, Option<Q>)> {
+        let mut yes_claim = Q::zero();
+        let mut no_claim = Q::zero();
+        let mut latest_fill_cut = 0u64;
+        for fill in self.fills.values() {
+            if scoped_key(fill.listing.id()) != *listing_key {
+                continue;
+            }
+            if fill.cut > latest_fill_cut {
+                latest_fill_cut = fill.cut;
+            }
+            match fill.intent {
+                OrderIntent::BuyLong => yes_claim = yes_claim.add(&fill.qty),
+                OrderIntent::SellLong => yes_claim = yes_claim.sub(&fill.qty),
+                OrderIntent::BuyShort => no_claim = no_claim.add(&fill.qty),
+                OrderIntent::SellShort => no_claim = no_claim.sub(&fill.qty),
+            }
+        }
+        let mut updates = Vec::new();
+        for claim in self.settlement_claims.values_mut() {
+            if scoped_key(claim.listing.id()) != *listing_key {
+                continue;
+            }
+            if let Some(explicit) = claim.stated_cash_amount.clone() {
+                match self.postings.get(&claim.posting_id) {
+                    Some(existing) if existing.amount != explicit => {
+                        self.conflicts
+                            .push(format!("conflicting settlement posting {}", claim.posting_id));
+                    }
+                    Some(_) => {
+                        claim.applied_cash = Some(explicit.clone());
+                        updates.push((
+                            claim.posting_id.clone(),
+                            claim.effective_at.clone(),
+                            claim.received_cut,
+                            Some(explicit),
+                        ));
+                    }
+                    None => {
+                        self.postings.insert(
+                            claim.posting_id.clone(),
+                            PostingRecord {
+                                posting_id: claim.posting_id.clone(),
+                                amount: explicit.clone(),
+                                kind: "position_resolution".to_owned(),
+                                effective_at: claim.effective_at.clone(),
+                                cut: claim.received_cut,
+                            },
+                        );
+                        claim.applied_cash = Some(explicit.clone());
+                        updates.push((
+                            claim.posting_id.clone(),
+                            claim.effective_at.clone(),
+                            claim.received_cut,
+                            Some(explicit),
+                        ));
+                    }
+                }
+                continue;
+            }
+            // No keeper-stated cash field on wire (e.g. PMUS PositionResolution): establish the
+            // discharged claim strictly from recorded four-way fill intents (`yes_claim - no_claim
+            // == before_quantity` with `after_quantity == 0`).
+            if claim.after_quantity.is_zero()
+                && yes_claim.sub(&no_claim) == claim.before_quantity
+            {
+                let cash = yes_claim
+                    .mul(&claim.yes_payout)
+                    .add(&no_claim.mul(&claim.no_payout));
+                let posting_cut = claim.received_cut.max(latest_fill_cut);
+                self.postings.insert(
+                    claim.posting_id.clone(),
+                    PostingRecord {
+                        posting_id: claim.posting_id.clone(),
+                        amount: cash.clone(),
+                        kind: "position_resolution".to_owned(),
+                        effective_at: claim.effective_at.clone(),
+                        cut: posting_cut,
+                    },
+                );
+                claim.bound_yes_claim = Some(yes_claim.clone());
+                claim.bound_no_claim = Some(no_claim.clone());
+                claim.applied_cash = Some(cash.clone());
+                updates.push((
+                    claim.posting_id.clone(),
+                    claim.effective_at.clone(),
+                    posting_cut,
+                    Some(cash),
+                ));
+            } else if claim.applied_cash.is_some() {
+                self.postings.remove(&claim.posting_id);
+                claim.bound_yes_claim = None;
+                claim.bound_no_claim = None;
+                claim.applied_cash = None;
+                updates.push((
+                    claim.posting_id.clone(),
+                    claim.effective_at.clone(),
+                    claim.received_cut,
+                    None,
+                ));
+            }
+        }
+        updates
     }
 
     /// Whether every required balance-affecting stream has completed for the active window basis.
@@ -979,7 +1120,7 @@ pub struct WordState {
 }
 
 /// Active worst-case cash & loss reserve held against an open, unproven, or filled-awaiting-balance
-/// submitted order.
+/// submitted order, retaining wire-body provenance and governing term revisions active at submit.
 #[derive(Clone)]
 pub struct Reserve {
     pub client_order_id: String,
@@ -989,6 +1130,11 @@ pub struct Reserve {
     pub worst_debit: Q,
     pub original_debit: Q,
     pub worst_loss: Q,
+    pub order_intent: Option<OrderIntent>,
+    pub listing: Option<Agreement>,
+    pub body_sha256: Option<Digest>,
+    pub body_bytes: u64,
+    pub governing_term_sources: Vec<SourceVersion>,
     /// Last confirmed dispatch outcome (`Accepted` / `WireUncertain`). Prevents duplicate or stale
     /// `PreSendRefused` / `VenueRejected` records from ever wiping an active/in-flight reserve.
     pub dispatch_status: Option<DispatchOutcome>,
@@ -1021,6 +1167,15 @@ pub struct View {
     last_stamp: Option<Stamp>,
     listings: BTreeMap<Key, Listing>,
     agreements: BTreeMap<Key, AgreementEntry>,
+    /// Account-private terms keyed strictly by `(origin, account, scope_key)` — never merged into
+    /// public `agreements` or `resolved_listing()`.
+    account_terms: BTreeMap<AccountTermKey, AgreementEntry>,
+    /// Account-private lifecycle transitions (e.g. order-group updates) keyed strictly by
+    /// `(origin, account, target_key)` — never merged into public `lifecycle_signals`.
+    account_lifecycles: BTreeMap<AccountTermKey, Vec<LifecycleRecord>>,
+    /// Per-settlement realized-loss contribution already reflected in `realized_losses`, so
+    /// order-independent settlement-claim binding never double-counts `--word` exposure.
+    settlement_word_losses: BTreeMap<(String, String, Key, String), Q>,
     /// Source-attributed, effective-dated venue terms loaded from `rows/sources/*.json` or tape,
     /// keyed by `(origin, term_id)`.
     venue_terms: BTreeMap<(String, String), VenueTermRecord>,
@@ -1281,6 +1436,47 @@ impl View {
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
                 }
+            }
+            Event::AccountTerms {
+                origin,
+                account,
+                scope,
+                params,
+            } => {
+                let key = (origin.clone(), account.clone(), scoped_key(scope.id()));
+                let entry = self.account_terms.entry(key).or_default();
+                let changed = params.iter().any(|p| {
+                    !entry
+                        .params
+                        .iter()
+                        .any(|o| o.quantity == p.quantity && o.value == p.value)
+                });
+                upsert_params(&mut entry.params, params);
+                if changed || entry.records.is_empty() {
+                    push_unique_record(&mut entry.records, rec_mag);
+                }
+            }
+            Event::AccountLifecycle {
+                origin,
+                account,
+                target,
+                kind,
+                detail,
+                effective_at,
+            } => {
+                let key = (origin.clone(), account.clone(), scoped_key(target.id()));
+                self.account_lifecycles
+                    .entry(key)
+                    .or_default()
+                    .push(LifecycleRecord {
+                        origin: origin.clone(),
+                        target: target.clone(),
+                        kind: *kind,
+                        detail: detail.clone(),
+                        effective_at: effective_at.clone(),
+                        stamp,
+                        cut,
+                    });
             }
             Event::VenueTermDeclared(record) => {
                 push_unique_record(
@@ -1907,69 +2103,91 @@ impl View {
                 order_id,
                 trade_id,
                 side,
+                intent,
                 price,
                 qty,
                 fee,
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
-                let ledger = self.accounts.entry(key).or_insert_with(|| {
-                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
-                });
-                match ledger.fills.get(trade_id) {
-                    Some(existing) => {
-                        if existing.qty != *qty || existing.price != *price || existing.fee != *fee
-                        {
-                            ledger
-                                .conflicts
-                                .push(format!("conflicting trade_id {trade_id}"));
-                        }
-                    }
-                    None => {
-                        ledger.fills.insert(
-                            trade_id.clone(),
-                            FillRecord {
-                                trade_id: trade_id.clone(),
-                                order_id: order_id.clone(),
-                                listing: listing.clone(),
-                                side: *side,
-                                price: price.clone(),
-                                qty: qty.clone(),
-                                fee: fee.clone(),
-                                cut,
-                            },
-                        );
-                        // Protect against terminal-before-fills out-of-order venue streams (e.g.
-                        // Kalshi) WITHOUT prematurely releasing buying-power reserves on a
-                        // non-terminal partial fill!
-                        // - If the reserve was already released on a `terminal=true, filled=0`
-                        //   status, restore `worst_loss` immediately into `committed_filled_loss`.
-                        // - If the reserve is still open, stamp `terminal_filled_cut` ONLY if the
-                        //   order has ALREADY reached `terminal == true` (zero open quantity left).
-                        if qty.is_positive() {
-                            let okey = (origin.clone(), account.clone(), order_id.clone());
-                            let order_is_terminal =
-                                ledger.orders.get(order_id).is_some_and(|o| o.terminal);
-                            let cid = self.order_id_to_client.get(&okey).cloned().or_else(|| {
+                let listing_key = scoped_key(listing.id());
+                let mut settlement_updates = Vec::new();
+                {
+                    let ledger = self.accounts.entry(key).or_insert_with(|| {
+                        AccountLedger::new(origin.clone(), account.clone(), asset.clone())
+                    });
+                    match ledger.fills.get(trade_id) {
+                        Some(existing) => {
+                            if existing.qty != *qty
+                                || existing.price != *price
+                                || existing.fee != *fee
+                                || existing.intent != *intent
+                            {
                                 ledger
-                                    .orders
-                                    .get(order_id)
-                                    .map(|o| o.client_order_id.clone())
-                                    .filter(|c| !c.is_empty())
-                            });
-                            if let Some(client_id) = cid {
-                                let rkey = (origin.clone(), account.clone(), client_id);
-                                if let Some(res) = self.open_reserves.get_mut(&rkey) {
-                                    if order_is_terminal && res.terminal_filled_cut.is_none() {
-                                        res.terminal_filled_cut = Some(cut);
+                                    .conflicts
+                                    .push(format!("conflicting trade_id {trade_id}"));
+                            }
+                        }
+                        None => {
+                            ledger.fills.insert(
+                                trade_id.clone(),
+                                FillRecord {
+                                    trade_id: trade_id.clone(),
+                                    order_id: order_id.clone(),
+                                    listing: listing.clone(),
+                                    side: *side,
+                                    intent: *intent,
+                                    price: price.clone(),
+                                    qty: qty.clone(),
+                                    fee: fee.clone(),
+                                    cut,
+                                },
+                            );
+                            settlement_updates =
+                                ledger.reconcile_settlement_claims_for(&listing_key);
+                            // Protect against terminal-before-fills out-of-order venue streams (e.g.
+                            // Kalshi) WITHOUT prematurely releasing buying-power reserves on a
+                            // non-terminal partial fill!
+                            // - If the reserve was already released on a `terminal=true, filled=0`
+                            //   status, restore `worst_loss` immediately into `committed_filled_loss`.
+                            // - If the reserve is still open, stamp `terminal_filled_cut` ONLY if the
+                            //   order has ALREADY reached `terminal == true` (zero open quantity left).
+                            if qty.is_positive() {
+                                let okey = (origin.clone(), account.clone(), order_id.clone());
+                                let order_is_terminal =
+                                    ledger.orders.get(order_id).is_some_and(|o| o.terminal);
+                                let cid = self.order_id_to_client.get(&okey).cloned().or_else(|| {
+                                    ledger
+                                        .orders
+                                        .get(order_id)
+                                        .map(|o| o.client_order_id.clone())
+                                        .filter(|c| !c.is_empty())
+                                });
+                                if let Some(client_id) = cid {
+                                    let rkey = (origin.clone(), account.clone(), client_id);
+                                    if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                                        if order_is_terminal && res.terminal_filled_cut.is_none() {
+                                            res.terminal_filled_cut = Some(cut);
+                                        }
+                                    } else if let Some(saved) =
+                                        self.released_zero_fill_reserves.remove(&rkey)
+                                    {
+                                        self.committed_filled_loss.entry(rkey).or_insert(saved);
                                     }
-                                } else if let Some(saved) =
-                                    self.released_zero_fill_reserves.remove(&rkey)
-                                {
-                                    self.committed_filled_loss.entry(rkey).or_insert(saved);
                                 }
                             }
                         }
                     }
+                }
+                for (posting_id, effective_at, post_cut, applied) in settlement_updates {
+                    self.sync_settlement_word_loss(
+                        origin,
+                        account,
+                        asset,
+                        &posting_id,
+                        effective_at.as_ref(),
+                        post_cut,
+                        applied.as_ref(),
+                    );
                 }
             }
             Event::OrderState {
@@ -1980,6 +2198,7 @@ impl View {
                 order_id,
                 client_order_id,
                 side,
+                intent,
                 limit,
                 qty,
                 filled,
@@ -2025,6 +2244,7 @@ impl View {
                     effective_filled,
                     effective_listing,
                     effective_side,
+                    effective_intent,
                     effective_limit,
                     effective_qty,
                 ) = match ledger.orders.get(order_id) {
@@ -2037,6 +2257,7 @@ impl View {
                                 filled.clone(),
                                 listing.clone(),
                                 *side,
+                                *intent,
                                 limit.clone(),
                                 qty.clone(),
                             )
@@ -2046,6 +2267,7 @@ impl View {
                                 None,
                                 prev.listing.clone(),
                                 prev.side,
+                                prev.intent,
                                 prev.limit.clone(),
                                 prev.qty.clone(),
                             )
@@ -2070,6 +2292,7 @@ impl View {
                                 filled.clone(),
                                 eff_listing,
                                 *side,
+                                *intent,
                                 eff_limit,
                                 qty.clone(),
                             )
@@ -2080,6 +2303,7 @@ impl View {
                         filled.clone(),
                         listing.clone(),
                         *side,
+                        *intent,
                         limit.clone(),
                         qty.clone(),
                     ),
@@ -2097,6 +2321,7 @@ impl View {
                             client_order_id: resolved_cid.clone(),
                             listing: effective_listing,
                             side: effective_side,
+                            intent: effective_intent,
                             limit: effective_limit,
                             qty: effective_qty,
                             filled: if cancellation_known {
@@ -2271,6 +2496,11 @@ impl View {
                 asset,
                 worst_debit,
                 worst_loss,
+                order_intent,
+                listing,
+                body_sha256,
+                body_bytes,
+                governing_term_sources,
             } => {
                 if client_order_id.is_empty()
                     || worst_debit.is_negative()
@@ -2293,6 +2523,11 @@ impl View {
                             worst_debit: worst_debit.clone(),
                             original_debit: worst_debit.clone(),
                             worst_loss: worst_loss.clone(),
+                            order_intent: *order_intent,
+                            listing: listing.clone(),
+                            body_sha256: body_sha256.clone(),
+                            body_bytes: *body_bytes,
+                            governing_term_sources: governing_term_sources.clone(),
                             dispatch_status: None,
                             terminal_filled_cut: None,
                         },
@@ -2967,6 +3202,131 @@ impl View {
                     },
                 );
             }
+            AccountFact::SettlementClaim(claim) => {
+                let SettlementClaimInput {
+                    occurrence_id,
+                    record_id,
+                    posting_id,
+                    listing,
+                    before_quantity,
+                    after_quantity,
+                    yes_payout,
+                    no_payout,
+                    resolution_side,
+                    effective_at,
+                    stated_cash_amount,
+                } = claim.as_ref();
+                let listing_key = scoped_key(listing.id());
+                let mut changed_claim = false;
+                match ledger.settlement_claims.get(posting_id) {
+                    Some(existing)
+                        if existing.occurrence_id != *occurrence_id
+                            || existing.record_id != *record_id
+                            || existing.listing != *listing
+                            || existing.before_quantity != *before_quantity
+                            || existing.after_quantity != *after_quantity
+                            || existing.yes_payout != *yes_payout
+                            || existing.no_payout != *no_payout
+                            || existing.resolution_side != *resolution_side
+                            || existing.stated_cash_amount != *stated_cash_amount =>
+                    {
+                        ledger
+                            .conflicts
+                            .push(format!("conflicting settlement claim {posting_id}"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        ledger.settlement_claims.insert(
+                            posting_id.clone(),
+                            SettlementClaimRecord {
+                                occurrence_id: *occurrence_id,
+                                record_id: record_id.clone(),
+                                posting_id: posting_id.clone(),
+                                listing: listing.clone(),
+                                before_quantity: before_quantity.clone(),
+                                after_quantity: after_quantity.clone(),
+                                yes_payout: yes_payout.clone(),
+                                no_payout: no_payout.clone(),
+                                resolution_side: resolution_side.clone(),
+                                effective_at: effective_at.clone(),
+                                stated_cash_amount: stated_cash_amount.clone(),
+                                received_cut: cut,
+                                bound_yes_claim: None,
+                                bound_no_claim: None,
+                                applied_cash: None,
+                            },
+                        );
+                        changed_claim = true;
+                    }
+                }
+                if changed_claim {
+                    let updates = ledger.reconcile_settlement_claims_for(&listing_key);
+                    for (pid, eff_at, post_cut, applied) in updates {
+                        self.sync_settlement_word_loss(
+                            origin,
+                            account,
+                            asset,
+                            &pid,
+                            eff_at.as_ref(),
+                            post_cut,
+                            applied.as_ref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_settlement_word_loss(
+        &mut self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+        posting_id: &str,
+        effective_at: Option<&UtcInstant>,
+        post_cut: u64,
+        applied: Option<&Q>,
+    ) {
+        let Some(ref w) = self.word else {
+            return;
+        };
+        let akey = scoped_key(asset.id());
+        if !w.acting.iter().any(|o| o == origin) || akey != scoped_key(w.bound_asset.id()) {
+            return;
+        }
+        let started_ns = Int::of(Sign::Pos, Mag::from_u64(w.started_stamp.wall_ns));
+        let in_window = match effective_at {
+            Some(ts) => !matches!(ts.ticks_ns().compare(&started_ns), Cmp::Less),
+            None => post_cut >= w.started_cut,
+        };
+        let new_loss = match applied {
+            Some(amt) if in_window && amt.is_negative() => amt.neg(),
+            _ => Q::zero(),
+        };
+        let skey = (
+            origin.to_owned(),
+            account.to_owned(),
+            akey.clone(),
+            posting_id.to_owned(),
+        );
+        let prev_loss = match self.settlement_word_losses.get(&skey) {
+            Some(q) => q.clone(),
+            None => Q::zero(),
+        };
+        if prev_loss == new_loss {
+            return;
+        }
+        let total_prev = match self.realized_losses.get(&akey) {
+            Some(q) => q.clone(),
+            None => Q::zero(),
+        };
+        self.realized_losses
+            .insert(akey, total_prev.sub(&prev_loss).add(&new_loss));
+        if new_loss.is_zero() {
+            self.settlement_word_losses.remove(&skey);
+        } else {
+            self.settlement_word_losses.insert(skey, new_loss);
         }
     }
 
@@ -3532,6 +3892,15 @@ impl View {
                     return check;
                 }
             }
+            if ledger
+                .settlement_claims
+                .values()
+                .any(|claim| claim.applied_cash.is_none())
+            {
+                return Verdict::Rejected {
+                    reason: RejectReason::PostingTermMissing,
+                };
+            }
         }
         if found {
             self.check_account_positions(origin, account)
@@ -3776,9 +4145,8 @@ impl View {
                 sign: Sign::Neg, ..
             } => return true,
         };
-        let shard_reg = format!("{origin} shard");
-        let shard_code = format!("{account}:{idx_str}");
-        match self.agreement_param_scalar(&shard_reg, &shard_code, b"shard_balance") {
+        let scope = Agreement::of(Scoped::of(b"shard", idx_str.as_bytes()));
+        match self.account_term_scalar(origin, account, &scope, b"shard_balance") {
             Some(bal) => !matches!(bal.compare(needed), Cmp::Less),
             None => true,
         }
@@ -3958,8 +4326,7 @@ impl View {
         None
     }
 
-    /// Look up a scalar parameter on an account/venue/series `Agreement` (e.g. Coinbase
-    /// `("coinbase account", account, b"taker_fee_rate")`).
+    /// Look up a scalar parameter on a public agreement (e.g. Kalshi series/event).
     pub fn agreement_param_scalar(
         &self,
         registry: &str,
@@ -3978,17 +4345,72 @@ impl View {
         None
     }
 
-    /// Return the first declared agreement code under `registry` (e.g. `"coinbase account"`),
-    /// enabling read-only shadow valuation to read account fee tiers when an explicit account ID
-    /// is not supplied by the caller.
-    pub fn first_agreement_code(&self, registry: &str) -> Option<String> {
-        let reg_bytes = registry.as_bytes();
-        for (reg, code) in self.agreements.keys() {
-            if reg.as_slice() == reg_bytes {
-                return Some(String::from_utf8_lossy(code).into_owned());
+    /// Return all account-private term keys `(origin, account, scope_key)` stored in `View`.
+    pub fn account_term_keys(&self) -> impl Iterator<Item = &AccountTermKey> {
+        self.account_terms.keys()
+    }
+
+    /// Return the total count of account-private term scopes stored in `View`.
+    pub fn account_terms_len(&self) -> usize {
+        self.account_terms.len()
+    }
+
+    /// Return all account-private lifecycle histories keyed strictly by `(origin, account, target_key)`.
+    pub fn account_lifecycles(&self) -> &BTreeMap<AccountTermKey, Vec<LifecycleRecord>> {
+        &self.account_lifecycles
+    }
+
+    /// Look up all parameters on an account-private scope strictly by `(origin, account, scope)`.
+    pub fn account_term_params(
+        &self,
+        origin: &str,
+        account: &str,
+        scope: &Agreement,
+    ) -> Option<&[Param]> {
+        let key = (origin.to_owned(), account.to_owned(), scoped_key(scope.id()));
+        self.account_terms.get(&key).map(|e| e.params.as_slice())
+    }
+
+    /// Look up a scalar parameter on an account-private scope strictly by `(origin, account, scope)`
+    /// (zero implicit account resolution).
+    pub fn account_term_scalar(
+        &self,
+        origin: &str,
+        account: &str,
+        scope: &Agreement,
+        param_code: &[u8],
+    ) -> Option<Q> {
+        let params = self.account_term_params(origin, account, scope)?;
+        for p in params {
+            if p.quantity.id().code() == param_code {
+                if let ParamValue::Scalar { value } = &p.value {
+                    return Some(value.clone());
+                }
             }
         }
         None
+    }
+
+    /// Collect the immutable retained governing [`SourceVersion`]s backing `term_ids` on `origin`
+    /// (deduplicated in deterministic order) so submitted order reserves retain full provenance.
+    pub fn governing_sources_for_terms(
+        &self,
+        origin: &str,
+        term_ids: &[String],
+    ) -> Vec<SourceVersion> {
+        let mut out = Vec::new();
+        for term_id in term_ids {
+            let Some(rec) = self.venue_terms.get(&(origin.to_owned(), term_id.clone())) else {
+                continue;
+            };
+            let Some(version) = self.retained_governing_source(rec) else {
+                continue;
+            };
+            if !out.contains(&version) {
+                out.push(version);
+            }
+        }
+        out
     }
 
     /// Return the active [`OrderEndpointConfig`] (transport, default host, ack channel,
@@ -4670,12 +5092,7 @@ impl View {
             }
         };
 
-        let acct_reg = format!("{origin} account");
-        let resolved_account = if !account.is_empty() {
-            Some(account.to_owned())
-        } else {
-            self.first_agreement_code(&acct_reg)
-        };
+        let account_scope = Agreement::of(Scoped::of(b"account", b"terms"));
         let resolve_rate = |src: &RateSource| -> Result<Q, &'static str> {
             match src {
                 RateSource::Const(q) => Ok(q.clone()),
@@ -4687,10 +5104,10 @@ impl View {
                     Ok(mult.mul(factor))
                 }
                 RateSource::AccountParam(name) => {
-                    let Some(ref acct_code) = resolved_account else {
+                    if account.is_empty() {
                         return Err("missing_account_fee_tier");
-                    };
-                    self.agreement_param_scalar(&acct_reg, acct_code, name.as_bytes())
+                    }
+                    self.account_term_scalar(origin, account, &account_scope, name.as_bytes())
                         .ok_or("missing_account_fee_tier")
                 }
             }
@@ -5341,6 +5758,11 @@ mod tests {
                 asset: usd(),
                 worst_debit: Q::from_u64(40),
                 worst_loss: Q::from_u64(40),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         // WireUncertain does NOT release reserve
@@ -5371,6 +5793,7 @@ mod tests {
                 order_id: "o1".to_owned(),
                 client_order_id: "c1".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 limit: ratio(50, 100),
                 qty: Q::from_u64(80),
                 filled: Some(Q::from_u64(80)),
@@ -5715,6 +6138,11 @@ mod tests {
                 asset: usd(),
                 worst_debit: Q::from_u64(8),
                 worst_loss: Q::from_u64(8),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.apply(
@@ -5739,6 +6167,11 @@ mod tests {
                 asset: usd(),
                 worst_debit: Q::from_u64(7),
                 worst_loss: Q::from_u64(7),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.apply(
@@ -5783,6 +6216,11 @@ mod tests {
                 asset: usd(),
                 worst_debit: Q::from_u64(6),
                 worst_loss: Q::from_u64(6),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.apply(
@@ -5796,6 +6234,7 @@ mod tests {
                 order_id: "ex-filled".to_owned(),
                 client_order_id: "ord-filled".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 limit: Q::from_u64(1),
                 qty: Q::from_u64(6),
                 filled: Some(Q::from_u64(6)),
@@ -5981,6 +6420,11 @@ mod tests {
                 asset: usd(),
                 worst_debit: Q::from_u64(10),
                 worst_loss: Q::from_u64(10),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.apply(
@@ -5997,6 +6441,7 @@ mod tests {
                 order_id: "ex-late-1".to_owned(),
                 client_order_id: "cid-late-fill".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 limit: Q::from_u64(1),
                 qty: Q::from_u64(10),
                 filled: Some(Q::zero()),
@@ -6019,6 +6464,7 @@ mod tests {
                 order_id: "ex-late-1".to_owned(),
                 trade_id: "tr-late-1".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 price: Q::from_u64(1),
                 qty: Q::from_u64(5),
                 fee: Q::zero(),
@@ -6068,6 +6514,11 @@ mod tests {
                 asset: usd(),
                 worst_debit: Q::from_u64(50),
                 worst_loss: Q::from_u64(50),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.apply(
@@ -6081,6 +6532,7 @@ mod tests {
                 order_id: "ex-100".to_owned(),
                 client_order_id: "cid-100".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 limit: Q::from_u64(1),
                 qty: Q::from_u64(100),
                 filled: Some(Q::zero()),
@@ -6100,6 +6552,7 @@ mod tests {
                 order_id: "ex-100".to_owned(),
                 trade_id: "tr-1".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 price: Q::from_u64(1),
                 qty: Q::from_u64(1),
                 fee: Q::zero(),
@@ -6142,6 +6595,7 @@ mod tests {
                 order_id: "ex-100".to_owned(),
                 client_order_id: "cid-100".to_owned(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 limit: Q::from_u64(1),
                 qty: Q::from_u64(100),
                 filled: Some(Q::from_u64(1)),
@@ -6273,5 +6727,262 @@ mod tests {
             },
         );
         assert_eq!(view.clock_uncertainty_ns(), Some(1_250_000));
+    }
+
+    #[test]
+    fn account_terms_and_account_lifecycle_never_leak_into_public_agreements_or_listings() {
+        let mut view = View::new();
+        let event_ag = Agreement::of(Scoped::of(b"kalshi event", b"KXEV-PRIV"));
+        let market_ag = mkt("KXEV-PRIV-1");
+        view.apply(
+            0,
+            stamp(1),
+            &Event::AgreementTerms {
+                agreement: event_ag.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"fee_multiplier")),
+                    value: ParamValue::Scalar { value: Q::one() },
+                }],
+            },
+        );
+        view.apply(
+            1,
+            stamp(2),
+            &Event::ListingDeclared {
+                listing: market_ag.clone(),
+                constituting_source: Source::of(Scoped::of(b"kalshi", b"rulebook")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"event")),
+                        value: ParamValue::Agreement {
+                            agreement: event_ag.clone(),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"exchange_index")),
+                        value: ParamValue::Scalar {
+                            value: Q::from_u64(2),
+                        },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+        );
+        // Private event exposure & shard balance & order-group lifecycle MUST remain isolated.
+        view.apply(
+            2,
+            stamp(3),
+            &Event::AccountTerms {
+                origin: "kalshi".to_owned(),
+                account: "acct-a".to_owned(),
+                scope: event_ag.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"event_exposure")),
+                    value: ParamValue::Scalar {
+                        value: Q::from_u64(99),
+                    },
+                }],
+            },
+        );
+        let shard_scope = Agreement::of(Scoped::of(b"shard", b"2"));
+        view.apply(
+            3,
+            stamp(4),
+            &Event::AccountTerms {
+                origin: "kalshi".to_owned(),
+                account: "acct-a".to_owned(),
+                scope: shard_scope.clone(),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"shard_balance")),
+                    value: ParamValue::Scalar {
+                        value: Q::from_u64(10),
+                    },
+                }],
+            },
+        );
+        let og_target = Agreement::of(Scoped::of(b"kalshi order_group", b"og-1"));
+        view.apply(
+            4,
+            stamp(5),
+            &Event::AccountLifecycle {
+                origin: "kalshi".to_owned(),
+                account: "acct-a".to_owned(),
+                target: og_target.clone(),
+                kind: LifecycleKind::Halted,
+                detail: "triggered".to_owned(),
+                effective_at: None,
+            },
+        );
+
+        let resolved = view.listing(&market_ag).expect("public listing");
+        assert!(
+            !resolved
+                .params
+                .iter()
+                .any(|p| p.quantity.id().code() == b"event_exposure"),
+            "private AccountTerms must NEVER inherit into public View::listing()"
+        );
+        assert!(
+            view.lifecycle_signals().is_empty(),
+            "private AccountLifecycle must NEVER enter public View::lifecycle_signals()"
+        );
+        assert_eq!(view.account_lifecycles().len(), 1);
+        assert!(
+            view.account_term_scalar("kalshi", "acct-a", &shard_scope, b"shard_balance")
+                == Some(Q::from_u64(10))
+        );
+        assert!(
+            view.account_term_scalar("kalshi", "acct-b", &shard_scope, b"shard_balance")
+                .is_none(),
+            "AccountTerms lookup must never cross accounts implicitly"
+        );
+        assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(10)));
+        assert!(!view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(11)));
+    }
+
+    #[test]
+    fn settlement_claim_separates_buy_short_from_sell_long_and_rejects_standalone_fabrication() {
+        let mut view = View::new();
+        let slug_short_no = Agreement::of(Scoped::of(b"polymarket-us market", b"pm-buy-short"));
+        let slug_sell_yes = Agreement::of(Scoped::of(b"polymarket-us market", b"pm-sell-long"));
+        let slug_orphan = Agreement::of(Scoped::of(b"polymarket-us market", b"pm-orphan"));
+
+        // Case 1: SettlementClaim arrives BEFORE its fills (descending pagination!) for BUY_SHORT 3.
+        view.apply(
+            0,
+            stamp(1),
+            &Event::AccountEvidence {
+                origin: "polymarket-us".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                fact: AccountFact::SettlementClaim(Box::new(SettlementClaimInput {
+                    occurrence_id: 101,
+                    record_id: "res-buy-short".to_owned(),
+                    posting_id: "res:pm-buy-short".to_owned(),
+                    listing: slug_short_no.clone(),
+                    before_quantity: Q::from_u64(3).neg(),
+                    after_quantity: Q::zero(),
+                    yes_payout: Q::zero(),
+                    no_payout: Q::one(),
+                    resolution_side: "POSITION_RESOLUTION_SIDE_SHORT".to_owned(),
+                    effective_at: None,
+                    stated_cash_amount: None,
+                })),
+            },
+        );
+        // Before fills arrive, NO cash posting may be fabricated!
+        let ledger = view
+            .account("polymarket-us", "acct", &usd())
+            .expect("ledger");
+        assert!(!ledger.postings.contains_key("res:pm-buy-short"));
+        assert!(ledger.settlement_claims["res:pm-buy-short"]
+            .applied_cash
+            .is_none());
+
+        // Now BUY_SHORT 3 fill arrives -> NO wins -> MUST credit +$3.00 (not $0.00)!
+        view.apply(
+            1,
+            stamp(2),
+            &Event::Fill {
+                origin: "polymarket-us".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                listing: slug_short_no.clone(),
+                order_id: "o-bs".to_owned(),
+                trade_id: "t-bs".to_owned(),
+                side: Side::Sell,
+                intent: OrderIntent::BuyShort,
+                price: ratio(27, 100),
+                qty: Q::from_u64(3),
+                fee: Q::zero(),
+            },
+        );
+        let ledger = view
+            .account("polymarket-us", "acct", &usd())
+            .expect("ledger");
+        assert!(
+            ledger.postings["res:pm-buy-short"].amount == Q::from_u64(3),
+            "BUY_SHORT 3 winning NO must credit +$3.00"
+        );
+
+        // Case 2: SELL_LONG 3 (short YES, same net=-3!) when NO wins -> MUST credit $0.00!
+        // And when YES wins on SELL_LONG -> MUST debit -$3.00 (testing YES wins here)!
+        view.apply(
+            2,
+            stamp(3),
+            &Event::Fill {
+                origin: "polymarket-us".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                listing: slug_sell_yes.clone(),
+                order_id: "o-sl".to_owned(),
+                trade_id: "t-sl".to_owned(),
+                side: Side::Sell,
+                intent: OrderIntent::SellLong,
+                price: ratio(90, 100),
+                qty: Q::from_u64(3),
+                fee: Q::zero(),
+            },
+        );
+        view.apply(
+            3,
+            stamp(4),
+            &Event::AccountEvidence {
+                origin: "polymarket-us".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                fact: AccountFact::SettlementClaim(Box::new(SettlementClaimInput {
+                    occurrence_id: 102,
+                    record_id: "res-sell-long".to_owned(),
+                    posting_id: "res:pm-sell-long".to_owned(),
+                    listing: slug_sell_yes.clone(),
+                    before_quantity: Q::from_u64(3).neg(),
+                    after_quantity: Q::zero(),
+                    yes_payout: Q::one(),
+                    no_payout: Q::zero(),
+                    resolution_side: "POSITION_RESOLUTION_SIDE_LONG".to_owned(),
+                    effective_at: None,
+                    stated_cash_amount: None,
+                })),
+            },
+        );
+        let ledger = view
+            .account("polymarket-us", "acct", &usd())
+            .expect("ledger");
+        assert!(
+            ledger.postings["res:pm-sell-long"].amount == Q::from_u64(3).neg(),
+            "SELL_LONG 3 losing to YES must debit -$3.00"
+        );
+
+        // Case 3: Orphan resolution without causal fills stays unbound and never fabricates cash.
+        view.apply(
+            4,
+            stamp(5),
+            &Event::AccountEvidence {
+                origin: "polymarket-us".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd(),
+                fact: AccountFact::SettlementClaim(Box::new(SettlementClaimInput {
+                    occurrence_id: 103,
+                    record_id: "res-orphan".to_owned(),
+                    posting_id: "res:pm-orphan".to_owned(),
+                    listing: slug_orphan,
+                    before_quantity: Q::from_u64(5).neg(),
+                    after_quantity: Q::zero(),
+                    yes_payout: Q::one(),
+                    no_payout: Q::zero(),
+                    resolution_side: "POSITION_RESOLUTION_SIDE_LONG".to_owned(),
+                    effective_at: None,
+                    stated_cash_amount: None,
+                })),
+            },
+        );
+        let ledger = view
+            .account("polymarket-us", "acct", &usd())
+            .expect("ledger");
+        assert!(!ledger.postings.contains_key("res:pm-orphan"));
+        assert!(ledger.settlement_claims["res:pm-orphan"]
+            .applied_cash
+            .is_none());
     }
 }

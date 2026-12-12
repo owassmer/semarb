@@ -11,7 +11,7 @@ use exact::instant::UtcInstant;
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::schema::{ParamValue, Side};
 use serde_json::{json, Value};
-use view::View;
+use view::{OrderIntent, View};
 
 /// Order time-in-force policy for venue-agnostic outbound order intents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,13 +23,16 @@ pub enum TimeInForce {
 
 /// Venue-agnostic outbound order intent produced by the decision engine and encoded into a
 /// custodian submission JSON envelope strictly via [`encode_order_submission`].
+///
+/// Preserves original four-way [`OrderIntent`] (`BuyLong`, `SellLong`, `BuyShort`, `SellShort`)
+/// rather than collapsing `BuyShort` (buying NO) and `SellLong` (selling YES) into `Side::Sell`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutboundOrderIntent {
     pub origin: String,
     pub account: String,
     pub client_order_id: String,
     pub listing_code: String,
-    pub side: Side,
+    pub intent: OrderIntent,
     pub qty: Q,
     pub limit_price: Q,
     pub worst_debit: Q,
@@ -37,6 +40,13 @@ pub struct OutboundOrderIntent {
     pub time_in_force: TimeInForce,
     pub post_only: bool,
     pub deadline_monotonic_ns: u64,
+}
+
+impl OutboundOrderIntent {
+    /// YES-normalized book side implied by [`Self::intent`].
+    pub const fn side(&self) -> Side {
+        self.intent.yes_side()
+    }
 }
 
 fn format_mag_ascii(m: &Mag) -> String {
@@ -148,7 +158,9 @@ pub fn encode_order_submission(
             at,
         )
         .map_err(|err| format!("resolve terms for {:?}: {err}", intent.origin))?;
-    if !terms.admits_sell && matches!(intent.side, Side::Sell) {
+    if !terms.admits_sell
+        && matches!(intent.intent, OrderIntent::SellLong | OrderIntent::SellShort)
+    {
         return Err("sell_prohibited_by_contract_terms".to_owned());
     }
 
@@ -178,7 +190,7 @@ pub fn encode_order_submission(
             // Kalshi V2 `FixedPointCount` uses 2dp (`"1.00"`) and `FixedPointDollars` uses 4dp.
             let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp.max(2))?;
             let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp.max(4))?;
-            let side_str = match intent.side {
+            let side_str = match intent.side() {
                 Side::Buy => "bid",
                 Side::Sell => "ask",
             };
@@ -203,9 +215,11 @@ pub fn encode_order_submission(
         "polymarket-us" => {
             let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp.max(2))?;
             let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp.max(2))?;
-            let intent_str = match intent.side {
-                Side::Buy => "ORDER_INTENT_BUY_LONG",
-                Side::Sell => "ORDER_INTENT_SELL_LONG",
+            let intent_str = match intent.intent {
+                OrderIntent::BuyLong => "ORDER_INTENT_BUY_LONG",
+                OrderIntent::SellLong => "ORDER_INTENT_SELL_LONG",
+                OrderIntent::BuyShort => "ORDER_INTENT_BUY_SHORT",
+                OrderIntent::SellShort => "ORDER_INTENT_SELL_SHORT",
             };
             let tif_str = match intent.time_in_force {
                 TimeInForce::ImmediateOrCancel => "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
@@ -226,9 +240,12 @@ pub fn encode_order_submission(
         "coinbase" => {
             let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp)?;
             let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp)?;
-            let side_str = match intent.side {
-                Side::Buy => "BUY",
-                Side::Sell => "SELL",
+            let side_str = match intent.intent {
+                OrderIntent::BuyLong => "BUY",
+                OrderIntent::SellLong => "SELL",
+                OrderIntent::BuyShort | OrderIntent::SellShort => {
+                    return Err("unsupported_short_intent_for_origin".to_owned());
+                }
             };
             let order_cfg = match intent.time_in_force {
                 TimeInForce::ImmediateOrCancel => json!({
@@ -255,9 +272,12 @@ pub fn encode_order_submission(
         "ibkr" => {
             let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp)?;
             let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp)?;
-            let action_str = match intent.side {
-                Side::Buy => "BUY",
-                Side::Sell => "SELL",
+            let action_str = match intent.intent {
+                OrderIntent::BuyLong => "BUY",
+                OrderIntent::SellLong => "SELL",
+                OrderIntent::BuyShort | OrderIntent::SellShort => {
+                    return Err("unsupported_short_intent_for_origin".to_owned());
+                }
             };
             let tif_str = match intent.time_in_force {
                 TimeInForce::ImmediateOrCancel => "IOC",
@@ -368,6 +388,7 @@ pub enum OrderQtyWire {
 pub struct DecodedOrderWire {
     pub listing_code: String,
     pub side: Side,
+    pub intent: OrderIntent,
     pub qty: OrderQtyWire,
     /// Order-channel context tags (e.g. `("order_entry", "api")`).
     pub tags: Vec<(String, String)>,
@@ -443,6 +464,7 @@ pub fn decode_order_wire(
             Ok(DecodedOrderWire {
                 listing_code: ticker.to_owned(),
                 side: exact_side,
+                intent: OrderIntent::from_two_way_side(exact_side),
                 qty: OrderQtyWire::ContractsAtLimit {
                     qty,
                     limit_price,
@@ -458,22 +480,23 @@ pub fn decode_order_wire(
             ) {
                 return Err("market_order_unbounded");
             }
-            // PMUS `order.price` is always the YES (long) price:
-            // - BUY_LONG / SELL_SHORT => Side::Buy (outlay `price`)
-            // - SELL_LONG / BUY_SHORT => Side::Sell (outlay `full_payout - price`)
-            let exact_side = match obj
+            // PMUS `order.price` is always the YES (long) price; preserve exact 4-way intent:
+            // - BUY_LONG  => Side::Buy  (outlay `price`, opens long YES)
+            // - SELL_LONG => Side::Sell (sells YES; short-YES worst debit `full_payout - price`)
+            // - BUY_SHORT => Side::Sell (outlay `full_payout - price`, opens long NO)
+            // - SELL_SHORT => Side::Buy (sells NO)
+            let order_intent = match obj
                 .get("intent")
                 .and_then(Value::as_str)
                 .or_else(|| obj.get("side").and_then(Value::as_str))
             {
-                Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_SELL_SHORT" | "BUY" | "buy") => {
-                    Side::Buy
-                }
-                Some("ORDER_INTENT_SELL_LONG" | "ORDER_INTENT_BUY_SHORT" | "SELL" | "sell") => {
-                    Side::Sell
-                }
+                Some("ORDER_INTENT_BUY_LONG" | "BUY" | "buy") => OrderIntent::BuyLong,
+                Some("ORDER_INTENT_SELL_LONG" | "SELL" | "sell") => OrderIntent::SellLong,
+                Some("ORDER_INTENT_BUY_SHORT") => OrderIntent::BuyShort,
+                Some("ORDER_INTENT_SELL_SHORT") => OrderIntent::SellShort,
                 _ => return Err("invalid_order_body_side"),
             };
+            let exact_side = order_intent.yes_side();
             let slug = obj
                 .get("marketSlug")
                 .and_then(Value::as_str)
@@ -496,6 +519,7 @@ pub fn decode_order_wire(
             Ok(DecodedOrderWire {
                 listing_code: slug.to_owned(),
                 side: exact_side,
+                intent: order_intent,
                 qty: OrderQtyWire::ContractsAtLimit {
                     qty,
                     limit_price,
@@ -532,6 +556,7 @@ pub fn decode_order_wire(
                 return Ok(DecodedOrderWire {
                     listing_code: product_id.to_owned(),
                     side,
+                    intent: OrderIntent::from_two_way_side(side),
                     qty: OrderQtyWire::QuoteBuy { quote_size },
                     tags: api_tags,
                 });
@@ -547,6 +572,7 @@ pub fn decode_order_wire(
                 Ok(DecodedOrderWire {
                     listing_code: product_id.to_owned(),
                     side,
+                    intent: OrderIntent::from_two_way_side(side),
                     qty: OrderQtyWire::ContractsAtLimit {
                         qty: base,
                         limit_price: px,
@@ -561,6 +587,7 @@ pub fn decode_order_wire(
                 Ok(DecodedOrderWire {
                     listing_code: product_id.to_owned(),
                     side,
+                    intent: OrderIntent::from_two_way_side(side),
                     qty: OrderQtyWire::QuoteBuy { quote_size },
                     tags: api_tags,
                 })
@@ -643,6 +670,7 @@ pub fn decode_order_wire(
             Ok(DecodedOrderWire {
                 listing_code: listing_code.to_owned(),
                 side,
+                intent: OrderIntent::from_two_way_side(side),
                 qty: OrderQtyWire::ContractsAtLimit {
                     qty,
                     limit_price,
@@ -755,9 +783,11 @@ mod tests {
                 ],
                 legs: Vec::new(),
             },
-            // Coinbase
-            Event::AgreementTerms {
-                agreement: Agreement::of(Scoped::of(b"coinbase account", b"cb-acct")),
+            // Coinbase private account fee tier (stored strictly in AccountTerms)
+            Event::AccountTerms {
+                origin: "coinbase".to_owned(),
+                account: "cb-acct".to_owned(),
+                scope: Agreement::of(Scoped::of(b"account", b"terms")),
                 params: vec![Param {
                     quantity: Quantity::of(Scoped::of(b"term", b"taker_fee_rate")),
                     value: ParamValue::Scalar {
@@ -843,7 +873,7 @@ mod tests {
                 "kalshi",
                 "k-acct",
                 "KXRT-1",
-                Side::Sell,
+                OrderIntent::SellLong,
                 "2.00",
                 "0.45",
                 "1.15",
@@ -854,7 +884,7 @@ mod tests {
                 "polymarket-us",
                 "p-acct",
                 "pm-rt-1",
-                Side::Buy,
+                OrderIntent::BuyLong,
                 "5.00",
                 "0.40",
                 "2.10",
@@ -862,10 +892,43 @@ mod tests {
                 "/v1/orders",
             ),
             (
+                "polymarket-us",
+                "p-acct",
+                "pm-rt-1",
+                OrderIntent::BuyShort,
+                "3.00",
+                "0.40",
+                "1.90",
+                "POST",
+                "/v1/orders",
+            ),
+            (
+                "polymarket-us",
+                "p-acct",
+                "pm-rt-1",
+                OrderIntent::SellLong,
+                "3.00",
+                "0.40",
+                "1.90",
+                "POST",
+                "/v1/orders",
+            ),
+            (
+                "polymarket-us",
+                "p-acct",
+                "pm-rt-1",
+                OrderIntent::SellShort,
+                "3.00",
+                "0.40",
+                "1.30",
+                "POST",
+                "/v1/orders",
+            ),
+            (
                 "coinbase",
                 "cb-acct",
                 "BTC-USD",
-                Side::Buy,
+                OrderIntent::BuyLong,
                 "0.0100",
                 "1000.00",
                 "10.09",
@@ -876,7 +939,7 @@ mod tests {
                 "ibkr",
                 "DUR426496",
                 "CFBTC_12102616_46000_YES",
-                Side::Buy,
+                OrderIntent::BuyLong,
                 "1",
                 "0.01",
                 "0.02",
@@ -884,13 +947,13 @@ mod tests {
                 "PlaceOrder",
             ),
         ];
-        for (origin, acct, code, side, qty_s, px_s, debit_s, exp_m, exp_t) in cases {
+        for (origin, acct, code, order_intent, qty_s, px_s, debit_s, exp_m, exp_t) in cases {
             let intent = OutboundOrderIntent {
                 origin: origin.to_owned(),
                 account: acct.to_owned(),
-                client_order_id: format!("rt-{origin}"),
+                client_order_id: format!("rt-{origin}-{order_intent:?}"),
                 listing_code: code.to_owned(),
-                side,
+                intent: order_intent,
                 qty: parse_q(qty_s),
                 limit_price: parse_q(px_s),
                 worst_debit: parse_q(debit_s),
@@ -905,7 +968,20 @@ mod tests {
             assert_eq!(env["target"], exp_t);
             let decoded = decode_order_wire(origin, &env["body"], &view).expect("decode roundtrip");
             assert_eq!(decoded.listing_code, code);
-            assert!(decoded.side == side, "{origin} side round-trip mismatch");
+            assert_eq!(
+                decoded.intent, order_intent,
+                "{origin} 4-way intent round-trip mismatch"
+            );
+            assert!(
+                decoded.side == order_intent.yes_side(),
+                "{origin} side round-trip mismatch"
+            );
+            if origin == "polymarket-us" && order_intent == OrderIntent::BuyShort {
+                assert_eq!(env["body"]["intent"], "ORDER_INTENT_BUY_SHORT");
+            }
+            if origin == "polymarket-us" && order_intent == OrderIntent::SellLong {
+                assert_eq!(env["body"]["intent"], "ORDER_INTENT_SELL_LONG");
+            }
             let OrderQtyWire::ContractsAtLimit {
                 qty, limit_price, ..
             } = decoded.qty
@@ -925,7 +1001,7 @@ mod tests {
             account: "DUR426496".to_owned(),
             client_order_id: "rt-ibkr-sell".to_owned(),
             listing_code: "CFBTC_12102616_46000_YES".to_owned(),
-            side: Side::Sell,
+            intent: OrderIntent::SellLong,
             qty: Q::one(),
             limit_price: parse_q("0.50"),
             worst_debit: parse_q("0.51"),

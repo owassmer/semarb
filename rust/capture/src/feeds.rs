@@ -133,7 +133,10 @@ pub struct SymbolBus {
     symbols: RwLock<Vec<String>>,
     index: RwLock<BTreeSet<String>>,
     sources: Mutex<BTreeMap<String, BTreeSet<String>>>,
-    live_declared: Mutex<BTreeSet<String>>,
+    /// Live WS-declared symbols mapped to optional `close_ts` (Unix seconds) so ephemeral
+    /// contracts (including MVE combinations) enter L2 immediately and retire cleanly on close or
+    /// settlement without arbitrary exclusions or unbounded set growth.
+    live_declared: Mutex<BTreeMap<String, Option<u64>>>,
     version: AtomicU64,
     wakes: Mutex<Vec<WakeHandle>>,
 }
@@ -150,7 +153,7 @@ impl SymbolBus {
             symbols: RwLock::new(Vec::new()),
             index: RwLock::new(BTreeSet::new()),
             sources: Mutex::new(BTreeMap::new()),
-            live_declared: Mutex::new(BTreeSet::new()),
+            live_declared: Mutex::new(BTreeMap::new()),
             version: AtomicU64::new(0),
             wakes: Mutex::new(Vec::new()),
         }
@@ -224,10 +227,16 @@ impl SymbolBus {
             }
         }
         if let Ok(mut live) = self.live_declared.lock() {
-            // Once a REST source adopts a live-declared symbol, retire it from `live_declared` so
-            // its lifecycle is governed by REST reconciliation without unbounded set growth.
-            live.retain(|sym| !union.contains(sym));
-            union.extend(live.iter().cloned());
+            let now_secs = clock::now().wall_ns / 1_000_000_000;
+            // Once a REST source adopts a live-declared symbol, or once its declared `close_ts`
+            // has elapsed, retire it from `live_declared` cleanly without unbounded growth.
+            live.retain(|sym, close_ts| {
+                if union.contains(sym) {
+                    return false;
+                }
+                !matches!(*close_ts, Some(exp) if now_secs > exp)
+            });
+            union.extend(live.keys().cloned());
         }
         if union.is_empty() {
             return;
@@ -263,13 +272,23 @@ impl SymbolBus {
     }
 
     /// Immediately admit a newly declared/activated symbol arriving on a live WebSocket lifecycle
-    /// stream and wake every dynamic/sharded WS worker in sub-millisecond time.
-    pub fn publish_live_declared(&self, symbol: &str) {
+    /// stream (optionally carrying its declared `close_ts` Unix epoch seconds for expiry cleanup)
+    /// and wake every dynamic/sharded WS worker in sub-millisecond time.
+    pub fn publish_live_declared_with_expiry(&self, symbol: &str, close_ts_secs: Option<u64>) {
         if symbol.is_empty() {
             return;
         }
         if let Ok(mut live) = self.live_declared.lock() {
-            live.insert(symbol.to_owned());
+            match live.get_mut(symbol) {
+                Some(existing) => {
+                    if close_ts_secs.is_some() {
+                        *existing = close_ts_secs;
+                    }
+                }
+                None => {
+                    live.insert(symbol.to_owned(), close_ts_secs);
+                }
+            }
         }
         let mut changed = false;
         if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
@@ -284,13 +303,71 @@ impl SymbolBus {
         }
     }
 
+    /// Immediately admit a newly declared/activated symbol arriving on a live WebSocket lifecycle
+    /// stream and wake every dynamic/sharded WS worker in sub-millisecond time.
+    pub fn publish_live_declared(&self, symbol: &str) {
+        self.publish_live_declared_with_expiry(symbol, None);
+    }
+
+    /// Retire every live-declared symbol whose declared `close_ts` has strictly passed
+    /// `now_secs` (and is not held by an active REST discovery source).
+    pub fn prune_expired_live_declared(&self, now_secs: u64) -> usize {
+        let expired: Vec<String> = match self.live_declared.lock() {
+            Ok(mut live) => {
+                let mut out = Vec::new();
+                live.retain(|sym, close_ts| match *close_ts {
+                    Some(exp) if now_secs > exp => {
+                        out.push(sym.clone());
+                        false
+                    }
+                    _ => true,
+                });
+                out
+            }
+            Err(_) => return 0,
+        };
+        if expired.is_empty() {
+            return 0;
+        }
+        let rest_held: BTreeSet<String> = match self.sources.lock() {
+            Ok(sources) => sources
+                .values()
+                .flat_map(|s| s.iter().cloned())
+                .collect(),
+            Err(_) => BTreeSet::new(),
+        };
+        let to_remove: BTreeSet<String> = expired
+            .into_iter()
+            .filter(|s| !rest_held.contains(s))
+            .collect();
+        if to_remove.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        if let (Ok(mut syms), Ok(mut idx)) = (self.symbols.write(), self.index.write()) {
+            let before = syms.len();
+            syms.retain(|s| !to_remove.contains(s));
+            removed = before - syms.len();
+            if removed > 0 {
+                for s in &to_remove {
+                    idx.remove(s);
+                }
+            }
+        }
+        if removed > 0 {
+            self.version.fetch_add(1, Ordering::Release);
+            self.wake_all();
+        }
+        removed
+    }
+
     /// Retire a closed/finalized symbol from `live_declared` (if no active REST source holds it).
     pub fn retire_live_declared(&self, symbol: &str) {
         if symbol.is_empty() {
             return;
         }
         let removed_live = match self.live_declared.lock() {
-            Ok(mut live) => live.remove(symbol),
+            Ok(mut live) => live.remove(symbol).is_some(),
             Err(_) => false,
         };
         if !removed_live {
@@ -972,6 +1049,8 @@ fn semantic_catalog_event_hash(ev: &view::Event) -> Option<(Vec<u8>, [u8; 32])> 
             Some((entity_key(b'S', target.id()), h.finalize()))
         }
         view::Event::VenueTermDeclared(_)
+        | view::Event::AccountTerms { .. }
+        | view::Event::AccountLifecycle { .. }
         | view::Event::BookSnapshot { .. }
         | view::Event::BookUpdates { .. }
         | view::Event::TradePrint { .. }
@@ -2285,12 +2364,38 @@ enum WsFrameAction {
     Stop,
 }
 
-/// Feed newly declared or activated listings directly from live non-rolling WebSocket lifecycle
-/// frames into the origin's [`SymbolBus`] so dynamic/sharded orderbook pools subscribe in
-/// sub-millisecond time instead of waiting for the next full REST catalog walk.
-///
-/// Synthetic ephemeral multi-leg RFQ combo chatter (`multivariate_market_lifecycle`, 100k+/hr
-/// zero-depth RFQ legs) is excluded so orderbook pools stay focused on active orderbook listings.
+/// Extract a Unix epoch second close timestamp (`close time`) from listing declaration params.
+fn extract_close_ts_secs(params: &[exact::schema::Param]) -> Option<u64> {
+    let bill = exact::num::PosMag::from_u64(1_000_000_000).expect("1e9 != 0");
+    for p in params {
+        if p.quantity.id().code() == b"close time" {
+            if let exact::schema::ParamValue::Instant { value } = &p.value {
+                match value.ticks_ns() {
+                    exact::num::Int::Zero => return Some(0),
+                    exact::num::Int::Of {
+                        sign: exact::num::Sign::Pos,
+                        mag,
+                    } => {
+                        let secs = mag.as_mag().div_rem(&bill).quot;
+                        if let exact::num::Mag::Small { value: s } = secs {
+                            return Some(s);
+                        }
+                    }
+                    exact::num::Int::Of {
+                        sign: exact::num::Sign::Neg,
+                        ..
+                    } => return None,
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Feed EVERY newly declared or activated listing directly from live non-rolling WebSocket
+/// lifecycle frames (including multi-leg `multivariate_market_lifecycle` combinations, which carry
+/// live SBE L2 orderbook snapshots and deltas) into the origin's [`SymbolBus`] so dynamic/sharded
+/// orderbook pools subscribe in sub-millisecond time and retire cleanly on close/settlement/expiry.
 fn publish_ws_lifecycle_symbols(
     origin: &str,
     channel: &str,
@@ -2299,20 +2404,17 @@ fn publish_ws_lifecycle_symbols(
     payload: &[u8],
     symbol_bus: &SymbolBus,
 ) {
-    if payload
-        .windows(31)
-        .any(|w| w == b"\"multivariate_market_lifecycle\"")
-    {
-        return;
-    }
     let Ok(events) = codec::decode_frame(origin, channel, account, stream_id, payload) else {
         return;
     };
     for ev in &events {
         match ev {
-            view::Event::ListingDeclared { listing, .. } => {
+            view::Event::ListingDeclared {
+                listing, params, ..
+            } => {
                 if let Ok(code) = std::str::from_utf8(listing.id().code()) {
-                    symbol_bus.publish_live_declared(code);
+                    let close_ts = extract_close_ts_secs(params);
+                    symbol_bus.publish_live_declared_with_expiry(code, close_ts);
                 }
             }
             view::Event::LifecycleSignal { target, kind, .. } => {
@@ -2336,6 +2438,8 @@ fn publish_ws_lifecycle_symbols(
                 }
             }
             view::Event::AgreementTerms { .. }
+            | view::Event::AccountTerms { .. }
+            | view::Event::AccountLifecycle { .. }
             | view::Event::VenueTermDeclared(_)
             | view::Event::BookSnapshot { .. }
             | view::Event::BookUpdates { .. }
@@ -4087,15 +4191,25 @@ mod tests {
         });
         assert!(after_ws.contains("KXBTC15M-LIVE-NEW"));
 
-        // 4. Adversarial control: ephemeral synthetic MVE combo `multivariate_market_lifecycle`
-        //    MUST NOT pollute orderbook SymbolBus!
-        let mve_frame = br#"{"type":"multivariate_market_lifecycle","sid":2,"seq":14,"msg":{"market_ticker":"KXMVECROSSCATEGORY-EPHEMERAL","event_type":"created","open_ts":1797016334}}"#;
+        // 4. Positive control: multi-leg `multivariate_market_lifecycle` combinations carry live
+        //    SBE L2 depth and MUST be admitted immediately with clean `close_ts` expiry retirement.
+        let mve_frame = br#"{"type":"multivariate_market_lifecycle","sid":2,"seq":14,"msg":{"market_ticker":"KXMVECROSSCATEGORY-LIVE-1","event_type":"created","open_ts":1797016334,"close_ts":1797020000}}"#;
         super::publish_ws_lifecycle_symbols("kalshi", "ws/v2", "", 2, mve_frame, &bus);
         let after_mve = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
             slot_idx: 0,
             capacity: 100,
         });
-        assert!(!after_mve.contains("KXMVECROSSCATEGORY-EPHEMERAL"));
+        assert!(after_mve.contains("KXMVECROSSCATEGORY-LIVE-1"));
+
+        // Passing `close_ts` retires the expired MVE combo without retiring non-expired live symbols.
+        assert_eq!(bus.prune_expired_live_declared(1_797_020_000), 0);
+        assert_eq!(bus.prune_expired_live_declared(1_797_020_001), 1);
+        let after_expire = bus.snapshot_for(super::WsSlotAssignment::RangeSlot {
+            slot_idx: 0,
+            capacity: 100,
+        });
+        assert!(!after_expire.contains("KXMVECROSSCATEGORY-LIVE-1"));
+        assert!(after_expire.contains("KXBTC15M-LIVE-NEW"));
 
         // 5. Settlement/finalization retires a live-only symbol cleanly.
         let settled_frame = br#"{"type":"market_lifecycle_v2","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-LIVE-NEW","event_type":"settled"}}"#;

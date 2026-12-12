@@ -16,7 +16,10 @@ use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{AccountFact, Event, LifecycleKind, PositionFact, PostingInputs, RfqAction};
+use view::{
+    AccountFact, Event, LifecycleKind, OrderIntent, PositionFact, PostingInputs, RfqAction,
+    SettlementClaimInput,
+};
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
 use crate::DecodeError;
@@ -182,14 +185,14 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     .and_then(Value::as_str)
                     .and_then(|t| parse_rfc3339("polymarket-us", t));
                 // BUY_LONG -> long YES (Side::Buy), debits -(cost - fee);
-                // BUY_SHORT -> short YES / long NO (Side::Sell), debits -(cost - fee);
+                // BUY_SHORT -> long NO / short YES (Side::Sell), debits -(cost - fee);
                 // SELL_LONG -> sell YES (Side::Sell), credits +(cost + fee);
-                // SELL_SHORT -> cover short YES (Side::Buy), credits +(cost + fee).
-                let (side, principal_post) = match intent {
-                    "ORDER_INTENT_BUY_LONG" => (Side::Buy, cost.sub(&fee).neg()),
-                    "ORDER_INTENT_BUY_SHORT" => (Side::Sell, cost.sub(&fee).neg()),
-                    "ORDER_INTENT_SELL_LONG" => (Side::Sell, cost.add(&fee)),
-                    "ORDER_INTENT_SELL_SHORT" => (Side::Buy, cost.add(&fee)),
+                // SELL_SHORT -> sell NO / cover short (Side::Buy), credits +(cost + fee).
+                let (order_intent, principal_post) = match intent {
+                    "ORDER_INTENT_BUY_LONG" => (OrderIntent::BuyLong, cost.sub(&fee).neg()),
+                    "ORDER_INTENT_BUY_SHORT" => (OrderIntent::BuyShort, cost.sub(&fee).neg()),
+                    "ORDER_INTENT_SELL_LONG" => (OrderIntent::SellLong, cost.add(&fee)),
+                    "ORDER_INTENT_SELL_SHORT" => (OrderIntent::SellShort, cost.add(&fee)),
                     other => {
                         return Err(DecodeError::new(
                             ORIGIN,
@@ -198,6 +201,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         ))
                     }
                 };
+                let side = order_intent.yes_side();
                 let cash_direction =
                     if matches!(intent, "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT") {
                         Q::one().neg()
@@ -281,6 +285,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     order_id: order_id.to_owned(),
                     trade_id: ex_id.to_owned(),
                     side,
+                    intent: order_intent,
                     price,
                     qty: qty.clone(),
                     fee,
@@ -379,22 +384,88 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     .iter()
                     .find(|s| s.get("long").and_then(Value::as_bool) == Some(true))
                     .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing long marketSide"))?;
+                let short_side = sides
+                    .iter()
+                    .find(|s| s.get("long").and_then(Value::as_bool) == Some(false))
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing short marketSide"))?;
                 let yes_px = parse_q_value(
                     ORIGIN,
                     channel,
-                    "marketSides.price",
+                    "marketSides.long.price",
                     long_side
                         .get("price")
-                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing side price"))?,
+                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing long side price"))?,
                 )?;
-                events.push(Event::CashPosting {
+                let no_px = parse_q_value(
+                    ORIGIN,
+                    channel,
+                    "marketSides.short.price",
+                    short_side
+                        .get("price")
+                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing short side price"))?,
+                )?;
+                let resolution_side = pr
+                    .get("side")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "resolution missing side")
+                    })?;
+                match resolution_side {
+                    "POSITION_RESOLUTION_SIDE_LONG" => {
+                        if yes_px != Q::one() || !no_px.is_zero() {
+                            return Err(DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                "POSITION_RESOLUTION_SIDE_LONG contradicts marketSides payout prices",
+                            ));
+                        }
+                    }
+                    "POSITION_RESOLUTION_SIDE_SHORT" => {
+                        if !yes_px.is_zero() || no_px != Q::one() {
+                            return Err(DecodeError::new(
+                                ORIGIN,
+                                channel,
+                                "POSITION_RESOLUTION_SIDE_SHORT contradicts marketSides payout prices",
+                            ));
+                        }
+                    }
+                    "POSITION_RESOLUTION_SIDE_NEUTRAL" => {}
+                    other => {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            format!("unexpected PMUS resolution side {other:?}"),
+                        ))
+                    }
+                }
+                let claim_occurrence_id = crate::accounting::identity(&[
+                    ORIGIN,
+                    account,
+                    "position-resolution-claim",
+                    &record_id,
+                ]);
+                // PositionResolution publishes no keeper cash amount; emit a source-bound
+                // `SettlementClaim` (retaining before/after quantities, both YES and NO unit
+                // payouts, resolution side, and raw frame identity) rather than fabricating
+                // `net * yes_px` independently of the discharged claim's four-way fill history.
+                events.push(Event::AccountEvidence {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
                     asset: usd_asset(),
-                    posting_id: format!("res:{slug}"),
-                    amount: net.mul(&yes_px),
-                    kind: "position_resolution".to_owned(),
-                    effective_at: effective_at.clone(),
+                    fact: AccountFact::SettlementClaim(Box::new(SettlementClaimInput {
+                        occurrence_id: claim_occurrence_id,
+                        record_id: record_id.clone(),
+                        posting_id: format!("res:{slug}"),
+                        listing: listing(slug),
+                        before_quantity: net.clone(),
+                        after_quantity: after_qty.clone(),
+                        yes_payout: yes_px.clone(),
+                        no_payout: no_px,
+                        resolution_side: resolution_side.to_owned(),
+                        effective_at: effective_at.clone(),
+                        stated_cash_amount: None,
+                    })),
                 });
                 events.push(Event::Determination {
                     listing: listing(slug),
@@ -764,9 +835,11 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
             .get("marketSlug")
             .and_then(Value::as_str)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing marketSlug"))?;
-        let side = match o.get("intent").and_then(Value::as_str) {
-            Some("ORDER_INTENT_BUY_LONG") | Some("ORDER_INTENT_SELL_SHORT") => Side::Buy,
-            Some("ORDER_INTENT_SELL_LONG") | Some("ORDER_INTENT_BUY_SHORT") => Side::Sell,
+        let order_intent = match o.get("intent").and_then(Value::as_str) {
+            Some("ORDER_INTENT_BUY_LONG") => OrderIntent::BuyLong,
+            Some("ORDER_INTENT_SELL_LONG") => OrderIntent::SellLong,
+            Some("ORDER_INTENT_BUY_SHORT") => OrderIntent::BuyShort,
+            Some("ORDER_INTENT_SELL_SHORT") => OrderIntent::SellShort,
             Some(other) => {
                 return Err(DecodeError::new(
                     ORIGIN,
@@ -775,8 +848,8 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
                 ))
             }
             None => match o.get("side").and_then(Value::as_str) {
-                Some("ORDER_SIDE_BUY") => Side::Buy,
-                Some("ORDER_SIDE_SELL") => Side::Sell,
+                Some("ORDER_SIDE_BUY") => OrderIntent::BuyLong,
+                Some("ORDER_SIDE_SELL") => OrderIntent::SellLong,
                 other => {
                     return Err(DecodeError::new(
                         ORIGIN,
@@ -786,6 +859,7 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
                 }
             },
         };
+        let side = order_intent.yes_side();
         let limit = parse_q_value(
             ORIGIN,
             channel,
@@ -839,6 +913,7 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
             order_id: order_id.to_owned(),
             client_order_id,
             side,
+            intent: order_intent,
             limit,
             qty,
             filled,
@@ -1172,9 +1247,11 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             .or_else(|| exec.get("lastPx"))
                             .filter(|v| !v.is_null()),
                     ) {
-                        let side = match ord.get("intent").and_then(Value::as_str) {
-                            Some("ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_SELL_SHORT") => Side::Buy,
-                            Some("ORDER_INTENT_SELL_LONG" | "ORDER_INTENT_BUY_SHORT") => Side::Sell,
+                        let order_intent = match ord.get("intent").and_then(Value::as_str) {
+                            Some("ORDER_INTENT_BUY_LONG") => OrderIntent::BuyLong,
+                            Some("ORDER_INTENT_SELL_LONG") => OrderIntent::SellLong,
+                            Some("ORDER_INTENT_BUY_SHORT") => OrderIntent::BuyShort,
+                            Some("ORDER_INTENT_SELL_SHORT") => OrderIntent::SellShort,
                             other => {
                                 return Err(DecodeError::new(
                                     ORIGIN,
@@ -1183,6 +1260,7 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                                 ))
                             }
                         };
+                        let side = order_intent.yes_side();
                         let qty = parse_q_value(ORIGIN, channel, "lastShares", sh_v)?;
                         let price = parse_q_value(ORIGIN, channel, "lastPx", px_v)?;
                         let fee = match exec
@@ -1201,6 +1279,7 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             order_id: oid.to_owned(),
                             trade_id: ex_id.to_owned(),
                             side,
+                            intent: order_intent,
                             price,
                             qty,
                             fee,

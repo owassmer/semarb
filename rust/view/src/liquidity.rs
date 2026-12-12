@@ -1185,6 +1185,11 @@ mod tests {
                 asset: Asset::of(Scoped::of(b"asset", b"USD")),
                 worst_debit: q("1"),
                 worst_loss: q("1"),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.record_liquidity_reservation(
@@ -1265,6 +1270,11 @@ mod tests {
                 asset: Asset::of(Scoped::of(b"asset", b"USD")),
                 worst_debit: q("1"),
                 worst_loss: q("1"),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         assert!(matches!(
@@ -1297,6 +1307,11 @@ mod tests {
                 asset: Asset::of(Scoped::of(b"asset", b"USD")),
                 worst_debit: Q::zero(),
                 worst_loss: Q::zero(),
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
         );
         view.record_liquidity_reservation(

@@ -1406,24 +1406,13 @@ fn resolve_target_dir(rust_dir: &Path, cargo_target_dir: Option<&std::ffi::OsStr
 }
 
 fn build_release_binaries(paths: &Paths) -> Result<(String, String), String> {
+    // Use `--workspace --bins` so Cargo resolves the exact same unified feature graph already
+    // compiled by `cargo test --workspace --release` (zero duplicate `burn-flex` recompilation).
     let mut cmd = Command::new(&paths.cargo_bin);
     cmd.current_dir(&paths.rust_dir)
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "--release",
-            "-p",
-            "capture",
-            "--bin",
-            "capture",
-            "-p",
-            "desk",
-            "--bin",
-            "desk",
-        ]);
+        .args(["build", "--workspace", "--bins", "--locked", "--offline", "--release"]);
     run_checked(&mut cmd, "release build capture & desk")?;
     let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = target_dir.join("release");

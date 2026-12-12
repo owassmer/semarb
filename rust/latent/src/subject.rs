@@ -50,8 +50,12 @@ impl Subject {
                 vec![Subject::Agreement(listing.clone())]
             }
             Event::AgreementTerms { agreement, .. } => vec![Subject::Agreement(agreement.clone())],
-            Event::VenueTermDeclared(_) | Event::AccountEvidence { .. }
-            | Event::PositionEvidence { .. } | Event::PositionAttested { .. } => Vec::new(),
+            Event::VenueTermDeclared(_)
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::PositionAttested { .. } => Vec::new(),
             Event::StreamTick { party, quantity, .. } | Event::OfficialRelease {
                 party, quantity, ..
             } => vec![Subject::Reported {

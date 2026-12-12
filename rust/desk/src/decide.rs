@@ -180,11 +180,23 @@ fn resolve_listing_terms(
     let Some(l) = listing else {
         return Err("missing_listing");
     };
-    let acct = match pool_ctx.usd_by_origin.get(origin) {
-        Some((a, _, _, _)) => a.as_str(),
-        None => "",
+    let acct: String = match pool_ctx.usd_by_origin.get(origin) {
+        Some((a, _, _, _)) => a.clone(),
+        None => {
+            let terms_scope = view::scoped_key(
+                exact::name::Agreement::of(exact::name::Scoped::of(b"account", b"terms")).id(),
+            );
+            let mut accts = view
+                .account_term_keys()
+                .filter(|(o, _, sk)| o == origin && *sk == terms_scope)
+                .map(|(_, a, _)| a.as_str());
+            match (accts.next(), accts.next()) {
+                (Some(only), None) => only.to_owned(),
+                _ => String::new(),
+            }
+        }
     };
-    venue_terms_at(view, origin, acct, l, at)
+    venue_terms_at(view, origin, &acct, l, at)
 }
 
 /// Count one active book that could not be priced, under its reason.
@@ -1564,7 +1576,7 @@ pub fn build_order_submissions(
             account: leg.account.clone(),
             client_order_id: format!("{id_prefix}-{seq_idx}"),
             listing_code: leg.listing_code.clone(),
-            side: leg.side,
+            intent: view::OrderIntent::from_two_way_side(leg.side),
             qty: leg.qty.clone(),
             limit_price: leg.limit_price.clone(),
             worst_debit: leg.worst_debit.clone(),
@@ -1606,7 +1618,7 @@ pub fn build_economic_order_submissions(
                 account: order.account.clone(),
                 client_order_id: format!("{id_prefix}-{index}"),
                 listing_code: String::from_utf8_lossy(order.listing.id().code()).into_owned(),
-                side: order.side,
+                intent: view::OrderIntent::from_two_way_side(order.side),
                 qty: order.quantity.clone(),
                 limit_price: order.limit_price.clone(),
                 worst_debit: order.worst_debit.clone(),

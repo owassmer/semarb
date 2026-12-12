@@ -814,11 +814,14 @@ mod tests {
             1,
             cb_tr
         ));
-        let cb_ufcm = br#"{"channel":"futures_balance_summary","events":[{"fcm_balance_summary":{"total_usd_balance":"100.00","futures_buying_power":"80.00"}}]}"#;
+        let cb_ufcm = br#"{"channel":"futures_balance_summary","events":[{"fcm_balance_summary":{"total_usd_balance":"100.00","cbi_usd_balance":"75.00","cfm_usd_balance":"25.00","futures_buying_power":"80.00"}}]}"#;
         let evs = decode_frame("coinbase", "ws/user", "cb", 1, cb_ufcm).expect("cb user fcm");
         assert!(evs.iter().any(|event| matches!(event,
-            Event::BalanceAttested { account, total_cash: Some(total), available: Some(available), .. }
-                if account == "cb:fcm" && *total == q("100.00") && *available == q("80.00")
+            Event::BalanceAttested { account, total_cash: Some(total), available: None, .. }
+                if account == "cb:fcm" && *total == q("25.00")
+        )));
+        assert!(evs.iter().any(|event| matches!(event,
+            Event::AccountTerms { origin, account, .. } if origin == "coinbase" && account == "cb:fcm"
         )));
         assert_eq!(
             evs.iter()
@@ -911,7 +914,7 @@ mod tests {
             decode_frame("kalshi", "rest/account_limits", "k", 0, limits).expect("live limits");
         assert!(matches!(
             limit_evs.as_slice(),
-            [Event::AgreementTerms { params, .. }] if params.len() >= 4
+            [Event::AccountTerms { account, params, .. }] if account == "k" && params.len() >= 4
         ));
     }
 

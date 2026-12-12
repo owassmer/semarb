@@ -1906,6 +1906,112 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_into_reserve() {
+    let dir = scratch("reserve-provenance");
+    let sources_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let mut seed_view = view::View::new();
+    let zero_stamp = view::Stamp {
+        wall_ns: 1_796_880_000_000_000_000,
+        monotonic_ns: 1,
+    };
+    let mut term_events =
+        codec::terms::load_venue_terms_dir(&sources_dir).expect("load venue terms");
+    let archived = codec::accounting::archived_documents(&sources_dir, &term_events);
+    term_events.extend(archived);
+    for ev in &term_events {
+        seed_view.apply(0, zero_stamp, ev);
+    }
+    let pmus_market = br#"{"markets":[{"slug":"pm-prov-1","description":"Test market","minimumTradeQty":0.01,"orderPriceMinTickSize":0.01,"bestBidQuote":{"value":"0.40","currency":"USD"}}]}"#;
+    let mkt_evs = codec::decode_frame("polymarket-us", "rest/markets", "", 1, pmus_market)
+        .expect("decode market");
+    for ev in &mkt_evs {
+        seed_view.apply(1, zero_stamp, ev);
+    }
+    let at = view::terms::utc_from_wall_ns(zero_stamp.wall_ns);
+    let outbound = codec::order_wire::OutboundOrderIntent {
+        origin: "polymarket-us".to_owned(),
+        account: "pmus-acct".to_owned(),
+        client_order_id: "cid-buy-short-prov".to_owned(),
+        listing_code: "pm-prov-1".to_owned(),
+        intent: view::OrderIntent::BuyShort,
+        qty: q(3, 1),
+        limit_price: q(40, 100),
+        worst_debit: q(190, 100),
+        worst_loss: q(190, 100),
+        time_in_force: codec::order_wire::TimeInForce::ImmediateOrCancel,
+        post_only: false,
+        deadline_monotonic_ns: 9_999_999,
+    };
+    let payload = codec::order_wire::encode_order_submission(&seed_view, &outbound, &at)
+        .expect("encode BUY_SHORT order");
+    let expected_digest = view::source::sha256_digest(&payload);
+    let expected_len = u64::try_from(payload.len()).expect("len fits u64");
+
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+    writer
+        .append(Record::Frame {
+            stream_id: 1,
+            origin: "polymarket-us".to_owned(),
+            channel: "rest/markets".to_owned(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: pmus_market.to_vec(),
+        })
+        .expect("append market");
+    writer
+        .append_durable(Record::OrderIntent {
+            client_order_id: outbound.client_order_id.clone(),
+            origin: outbound.origin.clone(),
+            account: outbound.account.clone(),
+            asset: "USD".to_owned(),
+            worst_debit: "1.90".to_owned(),
+            worst_loss: "1.90".to_owned(),
+            deadline_monotonic_ns: outbound.deadline_monotonic_ns,
+            payload: payload.clone(),
+        })
+        .expect("append durable intent");
+    writer.close("done").expect("close");
+
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load terms");
+    while let Some(env) = reader.read_next().expect("read") {
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none(), "err: {:?}", out.decode_error);
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let rkey = (
+        "polymarket-us".to_owned(),
+        "pmus-acct".to_owned(),
+        "cid-buy-short-prov".to_owned(),
+    );
+    let reserve = fold
+        .view()
+        .open_reserves()
+        .get(&rkey)
+        .expect("reserve recorded");
+    assert_eq!(reserve.order_intent, Some(view::OrderIntent::BuyShort));
+    assert_eq!(
+        reserve.listing.as_ref().map(|a| a.id().code()),
+        Some(b"pm-prov-1".as_slice())
+    );
+    assert!(reserve.body_sha256.as_ref() == Some(&expected_digest));
+    assert_eq!(reserve.body_bytes, expected_len);
+    assert!(
+        !reserve.governing_term_sources.is_empty(),
+        "reserve must carry retained governing term revisions active at submission"
+    );
+    for source in &reserve.governing_term_sources {
+        assert!(
+            fold.view().has_retained_source(source),
+            "every reserve governing term source must be retained in View"
+        );
+    }
+}
+
 fn decode_hex(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);

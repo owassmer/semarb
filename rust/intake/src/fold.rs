@@ -308,6 +308,8 @@ impl Fold {
                                                     }
                                                     Event::ListingDeclared { .. }
                                                     | Event::AgreementTerms { .. }
+                                                    | Event::AccountTerms { .. }
+                                                    | Event::AccountLifecycle { .. }
                                                     | Event::VenueTermDeclared(_)
                                                     | Event::BookSnapshot { .. }
                                                     | Event::BookUpdates { .. }
@@ -353,6 +355,28 @@ impl Fold {
                                                     required_streams: required_streams.clone(),
                                                     window: ReconciliationWindow::CompleteTraversal,
                                                 });
+                                            }
+                                            // Coinbase's `/orders/historical/fills` returns both spot and
+                                            // US CFTC `-CDE` futures fills, so completing `rest/fills`
+                                            // also closes fill traversal for the segregated `{account}:fcm` ledger.
+                                            if origin == "coinbase" && channel == "rest/fills" {
+                                                let fcm_acct = format!("{account}:fcm");
+                                                if self.view.accounts().values().any(|l| {
+                                                    l.origin == "coinbase" && l.account == fcm_acct
+                                                }) {
+                                                    decoded.push(Event::HistoryWindow {
+                                                        origin: origin.clone(),
+                                                        account: fcm_acct,
+                                                        asset: codec::num::usd_asset(),
+                                                        stream: channel.clone(),
+                                                        required_streams: vec![
+                                                            "rest/cfm_sweeps".to_owned(),
+                                                            "rest/fills".to_owned(),
+                                                        ],
+                                                        window:
+                                                            ReconciliationWindow::CompleteTraversal,
+                                                    });
+                                                }
                                             }
                                         }
                                         Err(err) => {
@@ -466,6 +490,56 @@ impl Fold {
                     codec::num::parse_q_str(origin, "order_intent", "worst_loss", worst_loss);
                 match (parsed_debit, parsed_loss) {
                     (Ok(debit_q), Ok(loss_q)) => {
+                        let body_sha256 = if payload.is_empty() {
+                            None
+                        } else {
+                            Some(view::source::sha256_digest(payload))
+                        };
+                        let body_bytes = u64::try_from(payload.len()).expect("len fits u64");
+                        let mut order_intent = None;
+                        let mut listing = None;
+                        let mut governing_term_sources = Vec::new();
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
+                            let body_val = match val.get("body") {
+                                Some(b) if b.is_object() => b,
+                                _ => &val,
+                            };
+                            if let Ok(wire) =
+                                codec::order_wire::decode_order_wire(origin, body_val, &self.view)
+                            {
+                                order_intent = Some(wire.intent);
+                                listing = self
+                                    .view
+                                    .resolved_listing_by_code(origin, &wire.listing_code)
+                                    .map(|l| l.agreement);
+                                let at = utc_from_wall_ns(stamp.wall_ns);
+                                if let Ok(terms) = self.view.resolve_venue_terms(
+                                    origin,
+                                    account,
+                                    &wire.listing_code,
+                                    None,
+                                    &wire.tags,
+                                    &at,
+                                ) {
+                                    governing_term_sources = self
+                                        .view
+                                        .governing_sources_for_terms(origin, &terms.term_ids_used);
+                                }
+                            }
+                        }
+                        let reservation_res =
+                            codec::liquidity::reservation_from_intent(payload, &self.view, cut);
+                        if let Ok(Some(ref reservation)) = reservation_res {
+                            for used in &reservation.uses {
+                                if let Some(ref mterm) = used.mirror_term {
+                                    if let Some(ver) = self.view.retained_governing_source(mterm) {
+                                        if !governing_term_sources.contains(&ver) {
+                                            governing_term_sources.push(ver);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let ev = Event::OrderSubmitted {
                             client_order_id: client_order_id.clone(),
                             origin: origin.clone(),
@@ -473,6 +547,11 @@ impl Fold {
                             asset: Asset::of(Scoped::of(b"asset", asset.as_bytes())),
                             worst_debit: debit_q,
                             worst_loss: loss_q,
+                            order_intent,
+                            listing,
+                            body_sha256,
+                            body_bytes,
+                            governing_term_sources,
                         };
                         if keep(&ev) {
                             self.view.apply(cut, stamp, &ev);
@@ -480,7 +559,7 @@ impl Fold {
                             self.view.advance(cut, stamp);
                         }
                         events.push(ev);
-                        match codec::liquidity::reservation_from_intent(payload, &self.view, cut) {
+                        match reservation_res {
                             Ok(Some(reservation)) => {
                                 if self
                                     .view
@@ -655,6 +734,8 @@ mod tests {
         let out_p0 = proj.take_projected(&e0, |ev| match ev {
             Event::ListingDeclared { listing, .. } => listing.id().code() == b"KXBTC15M-1-A",
             Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)
             | Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }

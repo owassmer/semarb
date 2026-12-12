@@ -70,6 +70,23 @@ pub fn retain_native_sources(
                     },
                 });
             }
+            Event::AccountEvidence {
+                origin,
+                account,
+                asset,
+                fact: AccountFact::SettlementClaim(claim),
+            } => {
+                evidence.push(Event::AccountEvidence {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    asset: asset.clone(),
+                    fact: AccountFact::OccurrenceSource {
+                        occurrence_id: claim.occurrence_id,
+                        source: source.clone(),
+                        record_id: claim.record_id.clone(),
+                    },
+                });
+            }
             Event::PositionEvidence {
                 origin,
                 account,
@@ -87,6 +104,8 @@ pub fn retain_native_sources(
             }
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)
             | Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }

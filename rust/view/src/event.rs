@@ -16,6 +16,49 @@ pub struct Stamp {
     pub monotonic_ns: u64,
 }
 
+/// Original four-way order intent distinguishing long-side vs. short-side open/close actions
+/// (`BUY_LONG`, `SELL_LONG`, `BUY_SHORT`, `SELL_SHORT`) rather than collapsing buying NO
+/// (`BuyShort`) and selling existing YES (`SellLong`) into two-way `Side::Sell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OrderIntent {
+    /// Buy long (YES / base) exposure; cash debit.
+    BuyLong,
+    /// Sell long (YES / base) exposure (close long or open short YES); cash credit.
+    SellLong,
+    /// Buy short (NO / inverse) exposure; cash debit of NO price (`F - yes_price`).
+    BuyShort,
+    /// Sell short (NO / inverse) exposure (close long NO); cash credit of NO price (`F - yes_price`).
+    SellShort,
+}
+
+impl OrderIntent {
+    /// YES-normalized order-book / net-position direction corresponding to this intent.
+    pub const fn yes_side(self) -> Side {
+        match self {
+            OrderIntent::BuyLong | OrderIntent::SellShort => Side::Buy,
+            OrderIntent::SellLong | OrderIntent::BuyShort => Side::Sell,
+        }
+    }
+
+    /// Map a two-way spot/single-contract side (`Buy` / `Sell`) into its native long-side intent.
+    pub const fn from_two_way_side(side: Side) -> Self {
+        match side {
+            Side::Buy => OrderIntent::BuyLong,
+            Side::Sell => OrderIntent::SellLong,
+        }
+    }
+
+    /// True when the intent acts on the short (NO / inverse) claim leg.
+    pub const fn is_short_leg(self) -> bool {
+        matches!(self, OrderIntent::BuyShort | OrderIntent::SellShort)
+    }
+
+    /// True when the intent opens/increases exposure via a purchase (`BuyLong` or `BuyShort`).
+    pub const fn is_buy(self) -> bool {
+        matches!(self, OrderIntent::BuyLong | OrderIntent::BuyShort)
+    }
+}
+
 /// Positive MECE level mutation semantics for an order-book update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelOp {
@@ -99,6 +142,22 @@ pub struct StatedValue {
     pub value: Option<Q>,
 }
 
+/// Boxed payload for [`AccountFact::SettlementClaim`] keeping `AccountFact` and `Event` small.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SettlementClaimInput {
+    pub occurrence_id: u64,
+    pub record_id: String,
+    pub posting_id: String,
+    pub listing: Agreement,
+    pub before_quantity: Q,
+    pub after_quantity: Q,
+    pub yes_payout: Q,
+    pub no_payout: Q,
+    pub resolution_side: String,
+    pub effective_at: Option<UtcInstant>,
+    pub stated_cash_amount: Option<Q>,
+}
+
 /// Positive account evidence consumed by the exact conservation kernel. Acquisition progress is
 /// not a world fact: only the completed, source-supported coverage assertion enters here.
 #[derive(Clone, PartialEq, Eq)]
@@ -160,6 +219,12 @@ pub enum AccountFact {
         posting_ids: Vec<String>,
         remaining_debit: Q,
     },
+    /// Authoritative settlement/resolution notice binding a discharged claim (`before_quantity ->
+    /// after_quantity`), its YES/NO payout rates, and retained occurrence identity to its cash
+    /// application. When `stated_cash_amount` is `None` (e.g. PMUS `PositionResolution`, which
+    /// states only position discharge and no cash field), cash is applied strictly once the
+    /// account's causal fill intents establish the exact `(yes_claim, no_claim)` discharged.
+    SettlementClaim(Box<SettlementClaimInput>),
 }
 
 /// Native instrument quantities belong to an account and instrument, independent of cash currency.
@@ -227,9 +292,33 @@ pub enum Event {
         legs: Vec<Leg>,
     },
     /// Shared governing terms on a parent agreement (e.g. Kalshi series or event) above listings.
+    /// Strictly public market/contract metadata; private account quantities MUST use
+    /// [`Event::AccountTerms`].
     AgreementTerms {
         agreement: Agreement,
         params: Vec<Param>,
+    },
+    /// Account-private terms or keeper metadata (per-account fee tiers, shard balances, rate
+    /// allowances, order-group limits, margin windows/sweeps, hypothetical margin previews, and
+    /// per-account event exposures). Stored strictly in private `View::account_terms` keyed by
+    /// `(origin, account, scope)` — NEVER merged into public `View::agreements` or
+    /// `View::resolved_listing()`, and carrying zero predictive subjects in `latent`.
+    AccountTerms {
+        origin: String,
+        account: String,
+        scope: Agreement,
+        params: Vec<Param>,
+    },
+    /// Account-private lifecycle transition (e.g. Kalshi / Kalshi Margin `order_group_updates`).
+    /// Stored strictly in private `View::account_lifecycles`, NEVER in public
+    /// `View::lifecycle_signals`, and carrying zero predictive subjects in `latent`.
+    AccountLifecycle {
+        origin: String,
+        account: String,
+        target: Agreement,
+        kind: LifecycleKind,
+        detail: String,
+        effective_at: Option<UtcInstant>,
     },
     /// Document-stated venue term record (fee formula, order fold, rebate, balance precision,
     /// least fill, contract spec, or order endpoints) carrying archived document SHA-256,
@@ -401,6 +490,7 @@ pub enum Event {
         order_id: String,
         trade_id: String,
         side: Side,
+        intent: OrderIntent,
         price: Q,
         qty: Q,
         fee: Q,
@@ -414,6 +504,7 @@ pub enum Event {
         order_id: String,
         client_order_id: String,
         side: Side,
+        intent: OrderIntent,
         limit: Q,
         qty: Q,
         filled: Option<Q>,
@@ -455,7 +546,9 @@ pub enum Event {
         bound_loss: Q,
         acting: Vec<String>,
     },
-    /// Durable order intent recorded (`F_FULLFSYNC`) before leaving the wire.
+    /// Durable order intent recorded (`F_FULLFSYNC`) before leaving the wire, carrying exact
+    /// original order intent, listing, wire-body digest/length, and retained governing term
+    /// revisions so the projected reserve preserves its full cumulative debit cap provenance.
     OrderSubmitted {
         client_order_id: String,
         origin: String,
@@ -463,6 +556,11 @@ pub enum Event {
         asset: Asset,
         worst_debit: Q,
         worst_loss: Q,
+        order_intent: Option<OrderIntent>,
+        listing: Option<Agreement>,
+        body_sha256: Option<Digest>,
+        body_bytes: u64,
+        governing_term_sources: Vec<SourceVersion>,
     },
     /// Outcome recorded after attempting or withholding an `OrderSubmitted`.
     OrderDispatched {
@@ -504,6 +602,8 @@ impl Event {
             }
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }

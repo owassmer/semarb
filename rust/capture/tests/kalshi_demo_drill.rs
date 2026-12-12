@@ -243,6 +243,11 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
                     asset: usd(),
                     worst_debit: parse_q("1"),
                     worst_loss: parse_q("1"),
+                    order_intent: None,
+                    listing: None,
+                    body_sha256: None,
+                    body_bytes: 0,
+                    governing_term_sources: Vec::new(),
                 },
                 Event::OrderDispatched {
                     client_order_id: client.to_owned(),
@@ -330,6 +335,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
                 order_id: order_id.to_owned(),
                 trade_id: "late-fill-control".to_owned(),
                 side: exact::schema::Side::Buy,
+                intent: view::OrderIntent::BuyLong,
                 price: parse_q("0.01"),
                 qty: parse_q("0.25"),
                 fee: Q::zero(),
@@ -404,6 +410,7 @@ fn cancellation_evidence_preserves_partial_unknown_and_late_execution_exposure()
             order_id: order_id.to_owned(),
             client_order_id: client.to_owned(),
             side: exact::schema::Side::Buy,
+            intent: view::OrderIntent::BuyLong,
             limit: Q::zero(),
             qty: parse_q("0.50"),
             filled: None,
@@ -511,12 +518,20 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
         codec::kalshi::decode("rest/balance", account, 1, &bal_01).expect("decode #01 balance"),
     );
     assert!(
-        view.agreement_param_scalar("kalshi shard", "kalshi-demo:0", b"shard_balance")
-            == Some(parse_q("100.0000"))
+        view.account_term_scalar(
+            "kalshi",
+            account,
+            &exact::name::Agreement::of(Scoped::of(b"shard", b"0")),
+            b"shard_balance"
+        ) == Some(parse_q("100.0000"))
     );
     assert!(
-        view.agreement_param_scalar("kalshi shard", "kalshi-demo:2", b"shard_balance")
-            == Some(parse_q("0.0000"))
+        view.account_term_scalar(
+            "kalshi",
+            account,
+            &exact::name::Agreement::of(Scoped::of(b"shard", b"2")),
+            b"shard_balance"
+        ) == Some(parse_q("0.0000"))
     );
 
     // #02: Markets (KXUSDZAR15M-26DEC100200-30, exchange_index=0) + parent series/event link
@@ -593,6 +608,11 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
                 asset: usd(),
                 worst_debit: b04.clone(),
                 worst_loss: b04,
+                order_intent: None,
+                listing: None,
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
             },
             Event::OrderDispatched {
                 client_order_id: cid_04.clone(),
@@ -909,6 +929,11 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
                     asset: usd(),
                     worst_debit: bound.clone(),
                     worst_loss: bound,
+                    order_intent: None,
+                    listing: None,
+                    body_sha256: None,
+                    body_bytes: 0,
+                    governing_term_sources: Vec::new(),
                 },
                 Event::OrderDispatched {
                     client_order_id: cid.clone(),
@@ -941,6 +966,11 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
                     asset: usd(),
                     worst_debit: Q::zero(),
                     worst_loss: Q::zero(),
+                    order_intent: None,
+                    listing: None,
+                    body_sha256: None,
+                    body_bytes: 0,
+                    governing_term_sources: Vec::new(),
                 },
                 Event::OrderDispatched {
                     client_order_id: cxl_cid.clone(),

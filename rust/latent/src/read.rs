@@ -369,6 +369,8 @@ fn moved_report(
         }
         Event::ListingDeclared { .. }
         | Event::AgreementTerms { .. }
+        | Event::AccountTerms { .. }
+        | Event::AccountLifecycle { .. }
         | Event::VenueTermDeclared(_)
         | Event::BookSnapshot { .. }
         | Event::BookUpdates { .. }

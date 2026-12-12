@@ -19,7 +19,7 @@ use exact::instant::UtcInstant;
 use exact::name::{Agreement, Party, Quantity, Scoped, Source};
 use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
-use view::Event;
+use view::{Event, OrderIntent};
 
 use crate::num::{
     asset, parse_q_str, parse_rfc3339, unix_millis_instant, unix_secs_instant, usd_asset, usd_unit,
@@ -2783,8 +2783,14 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                         }
                     }
                     if !margin_params.is_empty() {
-                        evs.push(Event::AgreementTerms {
-                            agreement: listing_agreement(&code),
+                        let whatif_acct = match order.account.as_deref() {
+                            Some(a) if !a.is_empty() => a.to_owned(),
+                            _ => account.to_owned(),
+                        };
+                        evs.push(Event::AccountTerms {
+                            origin: ORIGIN.to_owned(),
+                            account: whatif_acct,
+                            scope: listing_agreement(&code),
                             params: margin_params,
                         });
                     }
@@ -2850,6 +2856,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 order_id: oid,
                 client_order_id,
                 side,
+                intent: OrderIntent::from_two_way_side(side),
                 limit,
                 qty,
                 filled: initial_filled,
@@ -2907,6 +2914,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 order_id: oid,
                 client_order_id: String::new(),
                 side: Side::Buy,
+                intent: OrderIntent::BuyLong,
                 limit,
                 qty,
                 filled: filled_q,
@@ -2962,6 +2970,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 order_id,
                 trade_id: exec_id,
                 side,
+                intent: OrderIntent::from_two_way_side(side),
                 price,
                 qty,
                 fee: Q::zero(),
@@ -4380,10 +4389,10 @@ mod tests {
                     assert_eq!(
                         evs.len(),
                         2,
-                        "whatIf emits ListingDeclared + keeper margin AgreementTerms without live OrderState"
+                        "whatIf emits ListingDeclared + private keeper margin AccountTerms without live OrderState"
                     );
                     assert!(matches!(evs[0], Event::ListingDeclared { .. }));
-                    assert!(matches!(evs[1], Event::AgreementTerms { .. }));
+                    assert!(matches!(evs[1], Event::AccountTerms { .. }));
                 }
                 "tws_v228_mkt_depth.json" => {
                     let TwsMessage::MarketDepth {
@@ -4556,6 +4565,8 @@ mod tests {
                 }
                 Event::ListingDeclared { .. }
                 | Event::AgreementTerms { .. }
+                | Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
                 | Event::VenueTermDeclared(_)
                 | Event::BookSnapshot { .. }
                 | Event::BookUpdates { .. }

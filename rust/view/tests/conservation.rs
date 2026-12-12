@@ -442,6 +442,11 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
             asset: usd(),
             worst_debit: q("2.61"),
             worst_loss: q("2.61"),
+            order_intent: None,
+            listing: None,
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
         },
     );
     posting(&mut view, "principal", 2, q("-2.58"), Some("order"));
@@ -598,6 +603,11 @@ fn a_refuted_continuation_transition_halts_affected_admission_without_releasing_
             asset: usd(),
             worst_debit: q("2.60"),
             worst_loss: q("2.60"),
+            order_intent: None,
+            listing: None,
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
         },
     );
     posting(&mut view, "principal", 2, q("-2.58"), Some("underreserved"));
