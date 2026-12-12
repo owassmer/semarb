@@ -29,8 +29,8 @@ use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, SettlementClaimInput, Stamp,
-    StatedValue,
+    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, RfqDetails, SettlementClaimInput,
+    Stamp, StatedValue,
 };
 use crate::source::{OccurrenceSource, OrderFeeInputs, PostingInputs};
 use crate::terms::{
@@ -94,6 +94,7 @@ pub struct RfqRecord {
     pub side: Option<Side>,
     pub qty: Option<Q>,
     pub price: Option<Q>,
+    pub details: RfqDetails,
     pub cut: u64,
     pub stamp: Stamp,
 }
@@ -1793,6 +1794,7 @@ impl View {
                 side,
                 qty,
                 price,
+                details,
             } => {
                 let rkey = (origin.clone(), rfq_id.clone());
                 match action {
@@ -1800,6 +1802,30 @@ impl View {
                         self.open_rfqs.remove(&rkey);
                     }
                     RfqAction::Created | RfqAction::QuoteCreated | RfqAction::QuoteAccepted => {
+                        let mut merged = match details {
+                            Some(d) => (**d).clone(),
+                            None => RfqDetails::default(),
+                        };
+                        if let Some(prev) = self.open_rfqs.get(&rkey) {
+                            if merged.legs.is_empty() && !prev.details.legs.is_empty() {
+                                merged.legs = prev.details.legs.clone();
+                            }
+                            if merged.collection_id.is_none() {
+                                merged.collection_id = prev.details.collection_id.clone();
+                            }
+                            if merged.allowed_leg_misses.is_none() {
+                                merged.allowed_leg_misses = prev.details.allowed_leg_misses;
+                            }
+                            if merged.batch_id.is_none() {
+                                merged.batch_id = prev.details.batch_id.clone();
+                            }
+                            if merged.batch_child_index.is_none() {
+                                merged.batch_child_index = prev.details.batch_child_index;
+                            }
+                            if merged.target_cost.is_none() {
+                                merged.target_cost = prev.details.target_cost.clone();
+                            }
+                        }
                         self.open_rfqs.insert(
                             rkey,
                             RfqRecord {
@@ -1810,6 +1836,7 @@ impl View {
                                 side: *side,
                                 qty: qty.clone(),
                                 price: price.clone(),
+                                details: merged,
                                 cut,
                                 stamp,
                             },
@@ -2012,12 +2039,19 @@ impl View {
                     kind,
                     LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
                 ) {
-                    self.socket_books
-                        .retain(|(o, lk, _), _| !(o == origin && lk == &key));
-                    self.full_books
-                        .retain(|(o, lk), _| !(o == origin && lk == &key));
-                    self.top_quotes
-                        .retain(|(o, lk), _| !(o == origin && lk == &key));
+                    let book_key = (origin.clone(), key.clone());
+                    self.full_books.remove(&book_key);
+                    self.top_quotes.remove(&book_key);
+                    let start = (origin.clone(), key.clone(), 0u64);
+                    let end = (origin.clone(), key, u64::MAX);
+                    let socket_keys: Vec<SocketBookKey> = self
+                        .socket_books
+                        .range(start..=end)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for sk in socket_keys {
+                        self.socket_books.remove(&sk);
+                    }
                 }
             }
             Event::ClockReading {
@@ -7144,6 +7178,113 @@ mod tests {
             },
         );
         assert_eq!(view.clock_uncertainty_ns(), Some(1_250_000));
+    }
+
+    #[test]
+    fn lifecycle_invalidation_removes_all_stream_endpoints_and_preserves_siblings() {
+        let mut view = View::new();
+        let target = mkt("KX-TARGET");
+        let sibling = mkt("KX-SIBLING");
+        let lv = vec![BookLevel {
+            price: Q::from_u64_ratio(
+                exact::num::Sign::Pos,
+                50,
+                exact::num::PosMag::from_u64(100).expect("100"),
+            ),
+            qty: Q::from_u64(10),
+        }];
+        // Populate target across BOTH inclusive range endpoints (`0` and `u64::MAX`) plus a middle
+        // stream, plus top quote, plus a sibling on the same origin AND the same listing on another origin.
+        for sid in [0u64, 42u64, u64::MAX] {
+            view.apply(
+                1,
+                stamp(1),
+                &Event::BookSnapshot {
+                    origin: "kalshi".to_owned(),
+                    listing: target.clone(),
+                    extent: BookExtent::Full,
+                    bids: lv.clone(),
+                    asks: Vec::new(),
+                    stream_id: sid,
+                    sequence: Some(1),
+                },
+            );
+        }
+        view.apply(
+            2,
+            stamp(2),
+            &Event::BookSnapshot {
+                origin: "kalshi".to_owned(),
+                listing: target.clone(),
+                extent: BookExtent::Top,
+                bids: lv.clone(),
+                asks: Vec::new(),
+                stream_id: 7,
+                sequence: None,
+            },
+        );
+        view.apply(
+            3,
+            stamp(3),
+            &Event::BookSnapshot {
+                origin: "kalshi".to_owned(),
+                listing: sibling.clone(),
+                extent: BookExtent::Full,
+                bids: lv.clone(),
+                asks: Vec::new(),
+                stream_id: 0,
+                sequence: Some(1),
+            },
+        );
+        view.apply(
+            4,
+            stamp(4),
+            &Event::BookSnapshot {
+                origin: "polymarket-us".to_owned(),
+                listing: target.clone(),
+                extent: BookExtent::Full,
+                bids: lv.clone(),
+                asks: Vec::new(),
+                stream_id: u64::MAX,
+                sequence: Some(1),
+            },
+        );
+        view.apply(
+            5,
+            stamp(5),
+            &Event::BookSnapshot {
+                origin: "polymarket-us".to_owned(),
+                listing: target.clone(),
+                extent: BookExtent::Top,
+                bids: lv,
+                asks: Vec::new(),
+                stream_id: 9,
+                sequence: None,
+            },
+        );
+        assert_eq!(view.socket_books.len(), 5);
+        assert!(view.book("kalshi", &target).is_some());
+        assert!(view.top_quote("kalshi", &target).is_some());
+
+        view.apply(
+            6,
+            stamp(6),
+            &Event::LifecycleSignal {
+                origin: "kalshi".to_owned(),
+                target: target.clone(),
+                kind: LifecycleKind::Finalized,
+                detail: "settled".to_owned(),
+                effective_at: None,
+            },
+        );
+        // Every stream endpoint (`0`, `42`, `u64::MAX`) plus `full_books` and `top_quotes` for
+        // `("kalshi", target)` must be removed, while sibling listing and other origin stay intact!
+        assert!(view.book("kalshi", &target).is_none());
+        assert!(view.top_quote("kalshi", &target).is_none());
+        assert_eq!(view.socket_books.len(), 2);
+        assert!(view.book("kalshi", &sibling).is_some());
+        assert!(view.book("polymarket-us", &target).is_some());
+        assert!(view.top_quote("polymarket-us", &target).is_some());
     }
 
     #[test]

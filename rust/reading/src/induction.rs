@@ -134,6 +134,11 @@ fn implementation_digest() -> [u8; 32] {
         include_str!("safetensors.rs"),
         include_str!("program.rs"),
         include_str!("program/forest.rs"),
+        include_str!("program/ordering.rs"),
+        include_str!("program/terminal.rs"),
+        include_str!("measurement/align.rs"),
+        include_str!("../training/multi-train.jsonl"),
+        include_str!("../training/interventions.json"),
         include_str!("clause.rs"),
         include_str!("measurement.rs"),
         include_str!("notation.rs"),
@@ -180,6 +185,8 @@ impl Parser {
         weights: &Path,
         device: Device,
     ) -> Result<Self, String> {
+        // Initialize learned lexical factors before the first clause can arrive.
+        crate::program::terminal::model()?;
         let file = Tensors::open(weights).map_err(|e| e.to_string())?;
         let field = |name: &str| {
             file.metadata()

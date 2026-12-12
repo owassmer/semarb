@@ -79,5 +79,9 @@ required-features = ["encoder"]
 name = "transfer"
 required-features = ["encoder"]
 
+[[example]]
+name = "definitions"
+required-features = ["encoder"]
+
 [lints]
 workspace = true

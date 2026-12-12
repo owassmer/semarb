@@ -223,6 +223,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn grades_before(&self, cut: u64) -> impl Iterator<Item = Option<&(u64, Q)>> {
+        self.resolved
+            .iter()
+            .map(move |s| s.as_ref().filter(|(seq, _)| *seq < cut))
+    }
+
     pub fn grades(&self) -> Option<Vec<Q>> {
         self.resolved
             .iter()
@@ -502,7 +508,7 @@ impl Journal {
                     // A socket can deliver a determination before our write but
                     // enqueue it afterwards. Increasing tape sequence alone is
                     // insufficient to establish prospective receipt order.
-                    if entry.first_usable.is_none() && fix.stamp.wall_ns <= entry.issue.wall_ns {
+                    if fix.stamp.wall_ns <= entry.issue.wall_ns {
                         return Err(format!("outcome received before physical issue at {seq}"));
                     }
                     entry.first_usable.get_or_insert(seq);
@@ -553,6 +559,9 @@ impl Journal {
             .as_ref()
             .ok_or("uncalibrated issue")?
             .protocol;
+        // A late auditor can see both the future and records received while
+        // the current issue was queued. Neither belongs to its information set.
+        let cut = current.manifest.cut;
         let mut history = Vec::new();
         for entry in &self.entries[..index] {
             if entry
@@ -564,13 +573,11 @@ impl Journal {
             {
                 history.push(CalibrationStep {
                     issue: entry.issue.clone(),
-                    first_usable: entry.first_usable.ok_or("unresolved bet")?,
+                    first_usable: entry.first_usable.filter(|&seq| seq < cut),
                     resolved: entry
-                        .resolved
-                        .clone()
-                        .into_iter()
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or("missing final grade")?,
+                        .grades_before(cut)
+                        .map(|grade| grade.cloned())
+                        .collect(),
                 });
             }
         }
@@ -643,9 +650,6 @@ impl Journal {
             return Err("different physical issue chain".into());
         }
         let witness = audit.assessment(i)?;
-        if witness.history.is_empty() {
-            return Err("no prior resolved calibration evidence".into());
-        }
         if witness
             .history
             .iter()
@@ -663,6 +667,9 @@ impl Journal {
             return Err("unbound public authority".into());
         }
         let survivors = witness.invert_with_reading(compiled, evidence_cut, reading)?;
+        if survivors.iter().any(|s| s.settled_stakes == 0) {
+            return Err("no prior resolved calibration evidence".into());
+        }
         // Every prior settlement must come from the recorded prefix, even when
         // the auditor has subsequently observed additional determinations.
         for step in &witness.history {
@@ -671,12 +678,10 @@ impl Journal {
                 .binary_search_by_key(&step.issue.seq, |e| e.issue.seq)
                 .map_err(|_| "unrecorded calibration issue")?;
             let stored = &self.entries[original];
-            if stored.first_usable != Some(step.first_usable)
+            if stored.first_usable.filter(|&seq| seq < evidence_cut) != step.first_usable
                 || !stored
-                    .resolved
-                    .iter()
-                    .map(Option::as_ref)
-                    .eq(step.resolved.iter().map(Some))
+                    .grades_before(evidence_cut)
+                    .eq(step.resolved.iter().map(Option::as_ref))
             {
                 return Err("calibration outcome changed on replay".into());
             }

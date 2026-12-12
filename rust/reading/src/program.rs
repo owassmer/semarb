@@ -15,6 +15,8 @@ use crate::induction::{Chart, Parser, Role};
 use crate::source_text::{PassageText, SourceText};
 
 pub mod forest;
+pub mod ordering;
+pub(crate) mod terminal;
 #[cfg(test)]
 mod tests;
 
@@ -320,6 +322,19 @@ impl Chart<'_> {
         roster: &BTreeSet<&str>,
         mut visit: impl FnMut(Result<Program, Fault>),
     ) -> Result<(), Fault> {
+        if roster.is_empty() {
+            if let Some(orders) = self.order_questions()? {
+                let mut ranked = orders.into_iter().filter(|o| o.terminal_agrees).peekable();
+                let best = ranked.peek().ok_or(Fault::Empty)?.score;
+                if best <= 0.0 {
+                    return Err(Fault::Empty);
+                }
+                for order in ranked.take_while(|o| o.score == best) {
+                    visit(Ok(order.program));
+                }
+                return Ok(());
+            }
+        }
         let mut kinds = BTreeMap::<usize, Vec<Node>>::new();
         let mut arcs = BTreeMap::<(usize, &str), Vec<usize>>::new();
         let mut ends = BTreeMap::<(usize, &str), Vec<usize>>::new();

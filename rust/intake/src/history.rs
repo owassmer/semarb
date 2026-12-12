@@ -279,14 +279,23 @@ impl HistoryCompiler {
         else {
             return Ok(Vec::new());
         };
-        let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
-        let Some(request) = self.pending.remove(&key) else {
+        let pending_req = if self.pending.is_empty() {
+            None
+        } else {
+            let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
+            self.pending.remove(&key).map(|req| (key, req))
+        };
+        let Some((key, request)) = pending_req else {
             // Single-frame keeper-signed inception statements (e.g., IBKR Flex Activity XML with
             // `fromDate <= dateOpened` or `period=Inception`): record completion strictly when an
             // active, retained `cash_history_streams` declaration licenses this stream and bind
             // ONLY attestations/positions carried inside the same keeper-signed statement frame
             // (never fabricating coverage for later external attestations past `toDate`).
-            if !decoded {
+            if !decoded
+                || !events
+                    .iter()
+                    .any(|ev| matches!(ev, Event::HistoryWindow { .. }))
+            {
                 return Ok(Vec::new());
             }
             let at = utc_from_wall_ns(env.stamp.wall_ns);

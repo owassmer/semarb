@@ -18,7 +18,7 @@ use exact::text::Text;
 use serde_json::Value;
 use view::{
     AccountFact, Event, LifecycleKind, OrderFeeInputs, OrderIntent, PositionFact, PostingInputs,
-    RfqAction, SettlementClaimInput, StatedValue, TermRole,
+    RfqAction, RfqDetails, SettlementClaimInput, StatedValue, TermRole,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
@@ -1974,6 +1974,18 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.price", v)?),
                     None => None,
                 };
+                let quote_id = inner
+                    .get("quoteId")
+                    .or_else(|| obj.get("quoteId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let details = quote_id.map(|qid| {
+                    Box::new(RfqDetails {
+                        quote_id: Some(qid),
+                        ..RfqDetails::default()
+                    })
+                });
                 return Ok(vec![Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(slug),
@@ -1982,6 +1994,7 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     side: None,
                     qty,
                     price,
+                    details,
                 }]);
             }
         }

@@ -197,6 +197,13 @@
           "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
           "from": "/portfolio/events/orders:",
           "through": "/portfolio/order_groups/{order_group_id}/limit:"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "/communications/rfqs/{rfq_id}/quotes/{quote_id}:",
+          "through": "/communications/quotes:"
         }
       ],
       "why": "Published Kalshi V2 event-market order creation, amend, decrease, batch, cancellation, and order-group endpoints (legacy /portfolio/orders write endpoints return 410 Gone deprecated_v1_order_endpoint; DELETE requires market_ticker query parameter for shard auto-routing).",
@@ -269,6 +276,24 @@
             "method": "PUT",
             "path": "/trade-api/v2/portfolio/order_groups/{id}/limit",
             "is_cancel": true,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "POST",
+            "path": "/trade-api/v2/communications/quotes",
+            "is_cancel": false,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "DELETE",
+            "path": "/trade-api/v2/communications/rfqs/{rfq_id}/quotes/{quote_id}",
+            "is_cancel": true,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "PUT",
+            "path": "/trade-api/v2/communications/rfqs/{rfq_id}/quotes/{quote_id}/confirm",
+            "is_cancel": false,
             "allowed_query_keys": []
           }
         ]
@@ -662,6 +687,7 @@
             "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_genesis": false },
             "every_n_cycles": 30,
             "phase_offset": 0,
+            "extract_governing_urls": true,
             "dedup_unchanged": true
           },
           {

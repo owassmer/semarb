@@ -18,7 +18,10 @@ use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
-use view::{Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, StatedValue};
+use view::{
+    Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, RfqDetails,
+    RfqLegSelection, StatedValue,
+};
 
 use crate::num::{
     cents_to_q, parse_q_str, parse_q_value, parse_rfc3339, pure_unit, unix_micros_instant,
@@ -2125,7 +2128,7 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
             Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.contracts", v)?),
             None => None,
         };
-        let price = match r.get("target_cost_dollars").filter(|v| !v.is_null()) {
+        let target_cost = match r.get("target_cost_dollars").filter(|v| !v.is_null()) {
             Some(v) => Some(parse_q_value(
                 ORIGIN,
                 channel,
@@ -2134,6 +2137,48 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
             )?),
             None => None,
         };
+        let allowed_leg_misses = r
+            .get("allowed_leg_misses")
+            .and_then(Value::as_u64)
+            .filter(|&v| v <= u64::from(u8::MAX))
+            .map(|v| u8::try_from(v).expect("bounded by u8::MAX"));
+        let mut legs = Vec::new();
+        if let Some(arr) = r.get("mve_selected_legs").and_then(Value::as_array) {
+            for leg in arr {
+                let mut mk = "";
+                if let Some(s) = leg.get("market_ticker").and_then(Value::as_str) {
+                    mk = s;
+                }
+                let ev = leg
+                    .get("event_ticker")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let side = match leg.get("side").and_then(Value::as_str) {
+                    Some("yes") => Some(Side::Buy),
+                    Some("no") => Some(Side::Sell),
+                    _ => None,
+                };
+                let yes_settlement_value = match leg
+                    .get("yes_settlement_value_dollars")
+                    .filter(|v| !v.is_null())
+                {
+                    Some(v) => Some(parse_q_value(
+                        ORIGIN,
+                        channel,
+                        "rfq.leg.yes_settlement_value_dollars",
+                        v,
+                    )?),
+                    None => None,
+                };
+                legs.push(RfqLegSelection {
+                    event_id: ev,
+                    market_id: mk.to_owned(),
+                    side,
+                    yes_settlement_value,
+                });
+            }
+        }
         let action = match r.get("status").and_then(Value::as_str) {
             Some("open") | None => RfqAction::Created,
             Some("closed" | "deleted" | "canceled" | "cancelled" | "expired") => RfqAction::Deleted,
@@ -2154,7 +2199,23 @@ fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
             action,
             side: None,
             qty,
-            price,
+            price: None,
+            details: Some(Box::new(RfqDetails {
+                batch_id: r
+                    .get("rfq_batch_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                collection_id: r
+                    .get("mve_collection_ticker")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                allowed_leg_misses,
+                legs,
+                target_cost,
+                ..RfqDetails::default()
+            })),
         });
     }
     Ok(events)
@@ -3368,14 +3429,72 @@ fn decode_ws(
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.contracts", v)?),
                 None => None,
             };
-            let price = match m
-                .get("yes_bid_dollars")
-                .or_else(|| m.get("target_cost_dollars"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.price", v)?),
+            let yes_bid = match m.get("yes_bid_dollars").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.yes_bid_dollars", v)?),
                 None => None,
             };
+            let no_bid = match m.get("no_bid_dollars").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.no_bid_dollars", v)?),
+                None => None,
+            };
+            let yes_qty = match m.get("yes_contracts_offered_fp").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.yes_qty", v)?),
+                None => None,
+            };
+            let no_qty = match m.get("no_contracts_offered_fp").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.no_qty", v)?),
+                None => None,
+            };
+            let target_cost = match m
+                .get("target_cost_dollars")
+                .or_else(|| m.get("rfq_target_cost_dollars"))
+                .filter(|v| !v.is_null())
+            {
+                Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.target_cost", v)?),
+                None => None,
+            };
+            let allowed_leg_misses = m
+                .get("allowed_leg_misses")
+                .and_then(Value::as_u64)
+                .filter(|&v| v <= u64::from(u8::MAX))
+                .map(|v| u8::try_from(v).expect("bounded by u8::MAX"));
+            let mut legs = Vec::new();
+            if let Some(arr) = m.get("mve_selected_legs").and_then(Value::as_array) {
+                for leg in arr {
+                    let mut mk = "";
+                    if let Some(s) = leg.get("market_ticker").and_then(Value::as_str) {
+                        mk = s;
+                    }
+                    let ev = leg
+                        .get("event_ticker")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let leg_side = match leg.get("side").and_then(Value::as_str) {
+                        Some("yes") => Some(Side::Buy),
+                        Some("no") => Some(Side::Sell),
+                        _ => None,
+                    };
+                    let yes_settlement_value = match leg
+                        .get("yes_settlement_value_dollars")
+                        .filter(|v| !v.is_null())
+                    {
+                        Some(v) => Some(parse_q_value(
+                            ORIGIN,
+                            channel,
+                            "rfq.leg.yes_settlement_value_dollars",
+                            v,
+                        )?),
+                        None => None,
+                    };
+                    legs.push(RfqLegSelection {
+                        event_id: ev,
+                        market_id: mk.to_owned(),
+                        side: leg_side,
+                        yes_settlement_value,
+                    });
+                }
+            }
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
@@ -3383,7 +3502,42 @@ fn decode_ws(
                 action,
                 side,
                 qty,
-                price,
+                price: yes_bid.clone(),
+                details: Some(Box::new(RfqDetails {
+                    quote_id: m
+                        .get("quote_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    batch_id: m
+                        .get("rfq_batch_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    collection_id: m
+                        .get("mve_collection_ticker")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    allowed_leg_misses,
+                    legs,
+                    target_cost,
+                    yes_bid,
+                    yes_qty,
+                    no_bid,
+                    no_qty,
+                    order_id: m
+                        .get("order_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    client_order_id: m
+                        .get("client_order_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    ..RfqDetails::default()
+                })),
             }])
         }
         "order_group_updates" => {
@@ -3556,9 +3710,43 @@ fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
                 ));
             }
         }
+        let mut seen_assoc_events = std::collections::BTreeSet::new();
+        if let Some(assoc_objs) = item.get("associated_events").and_then(Value::as_array) {
+            for ev_obj in assoc_objs {
+                let Some(ev_t) = ev_obj
+                    .get("ticker")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if seen_assoc_events.insert(ev_t.to_owned()) {
+                    params.push(term_param(
+                        b"associated_event",
+                        ParamValue::Agreement {
+                            agreement: Agreement::of(Scoped::of(b"kalshi event", ev_t.as_bytes())),
+                        },
+                    ));
+                }
+                if let Some(yes_only) = ev_obj.get("is_yes_only").and_then(Value::as_bool) {
+                    let k = format!("associated_event:{ev_t}:is_yes_only");
+                    params.push(term_param(k.as_bytes(), ParamValue::Flag { value: yes_only }));
+                }
+                if let Some(sz_max) = ev_obj.get("size_max").filter(|v| !v.is_null()) {
+                    let q = parse_q_value(ORIGIN, channel, "associated_event.size_max", sz_max)?;
+                    let k = format!("associated_event:{ev_t}:size_max");
+                    params.push(term_param(k.as_bytes(), ParamValue::Scalar { value: q }));
+                }
+                if let Some(sz_min) = ev_obj.get("size_min").filter(|v| !v.is_null()) {
+                    let q = parse_q_value(ORIGIN, channel, "associated_event.size_min", sz_min)?;
+                    let k = format!("associated_event:{ev_t}:size_min");
+                    params.push(term_param(k.as_bytes(), ParamValue::Scalar { value: q }));
+                }
+            }
+        }
         if let Some(assoc) = item.get("associated_event_tickers").and_then(Value::as_array) {
             for ev_t in assoc.iter().filter_map(Value::as_str) {
-                if !ev_t.is_empty() {
+                if !ev_t.is_empty() && seen_assoc_events.insert(ev_t.to_owned()) {
                     params.push(term_param(
                         b"associated_event",
                         ParamValue::Agreement {
@@ -3567,6 +3755,27 @@ fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
                     ));
                 }
             }
+        }
+        if let Some(is_all_yes) = item.get("is_all_yes").and_then(Value::as_bool) {
+            params.push(term_param(
+                b"is_all_yes",
+                ParamValue::Flag { value: is_all_yes },
+            ));
+        }
+        if let Some(is_ord) = item.get("is_ordered").and_then(Value::as_bool) {
+            params.push(term_param(
+                b"is_ordered",
+                ParamValue::Flag { value: is_ord },
+            ));
+        }
+        if let Some(is_single) = item
+            .get("is_single_market_per_event")
+            .and_then(Value::as_bool)
+        {
+            params.push(term_param(
+                b"is_single_market_per_event",
+                ParamValue::Flag { value: is_single },
+            ));
         }
         if let Some(is_unord) = item.get("is_unordered").and_then(Value::as_bool) {
             params.push(term_param(
@@ -3581,6 +3790,32 @@ fn decode_mve_collections(channel: &str, val: &Value) -> Result<Vec<Event>, Deco
         if let Some(sz_max) = item.get("size_max").filter(|v| !v.is_null()) {
             let q = parse_q_value(ORIGIN, channel, "size_max", sz_max)?;
             params.push(term_param(b"size_max", ParamValue::Scalar { value: q }));
+        }
+        if let Some(st) = item.get("series_ticker").and_then(Value::as_str) {
+            if !st.is_empty() {
+                params.push(term_param(
+                    b"series",
+                    ParamValue::Agreement {
+                        agreement: Agreement::of(Scoped::of(b"kalshi series", st.as_bytes())),
+                    },
+                ));
+            }
+        }
+        if let Some(open_s) = item.get("open_date").and_then(Value::as_str) {
+            if let Some(inst) = parse_rfc3339(ORIGIN, open_s) {
+                params.push(term_param(
+                    b"open time",
+                    ParamValue::Instant { value: inst },
+                ));
+            }
+        }
+        if let Some(close_s) = item.get("close_date").and_then(Value::as_str) {
+            if let Some(inst) = parse_rfc3339(ORIGIN, close_s) {
+                params.push(term_param(
+                    b"close time",
+                    ParamValue::Instant { value: inst },
+                ));
+            }
         }
         events.push(Event::AgreementTerms {
             agreement: Agreement::of(Scoped::of(b"kalshi mve_collection", ticker.as_bytes())),

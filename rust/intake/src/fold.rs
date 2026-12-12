@@ -415,6 +415,24 @@ impl Fold {
                                     decode_error = Some(err);
                                 }
                             }
+                        } else if origin == "capture" && channel == "runtime/latency" {
+                            match serde_json::from_slice::<Value>(payload) {
+                                Ok(v)
+                                    if v.get("schema").and_then(Value::as_u64) == Some(1)
+                                        && v.get("series").and_then(Value::as_array).is_some() =>
+                                {
+                                    self.view.advance(cut, stamp);
+                                }
+                                _ => {
+                                    stats.errors += 1;
+                                    self.view.advance(cut, stamp);
+                                    decode_error = Some(DecodeError::new(
+                                        "capture",
+                                        "runtime/latency",
+                                        "invalid capture runtime/latency schema-1 JSON",
+                                    ));
+                                }
+                            }
                         } else if origin == "capture" && channel == "session/environment" {
                             match decode_capture_session_environment(&self.view, stamp, payload) {
                                 Ok(env_events) => {

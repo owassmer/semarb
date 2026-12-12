@@ -22,6 +22,7 @@ pub mod decisions;
 pub mod feeds;
 pub mod governing;
 pub mod governor;
+pub mod latency;
 pub mod liquidity;
 pub mod orders;
 
@@ -253,7 +254,8 @@ fn current_exe_sha256() -> [u8; 32] {
 /// [`TapeWriter::append_batch_stamped`]. On clean stop, all feed workers join before the sender
 /// drops, guaranteeing 100% flush of buffered records with zero drops.
 pub struct AsyncTapeSink {
-    tx: SyncSender<(clock::Stamp, Record, StorageClass)>,
+    tx: SyncSender<(clock::Stamp, u64, Record, StorageClass)>,
+    latency: Arc<latency::LatencyRegistry>,
 }
 
 const ASYNC_TAPE_CAPACITY: usize = 262_144;
@@ -262,14 +264,18 @@ const ASYNC_TAPE_MAX_BATCH: usize = 2048;
 impl AsyncTapeSink {
     pub fn spawn(
         writer: Arc<TapeWriter>,
+        latency: Arc<latency::LatencyRegistry>,
         stop: StopSignal,
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
         let (tx, rx) =
-            mpsc::sync_channel::<(clock::Stamp, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
+            mpsc::sync_channel::<(clock::Stamp, u64, Record, StorageClass)>(ASYNC_TAPE_CAPACITY);
+        let writer_latency = Arc::clone(&latency);
         let jh = thread::Builder::new()
             .name("tape-writer".to_owned())
             .spawn(move || {
                 let mut batch: Vec<(clock::Stamp, Record, StorageClass)> =
+                    Vec::with_capacity(ASYNC_TAPE_MAX_BATCH);
+                let mut queue_marks: Vec<(String, u64)> =
                     Vec::with_capacity(ASYNC_TAPE_MAX_BATCH);
                 let mut market_unflushed = false;
                 loop {
@@ -277,10 +283,14 @@ impl AsyncTapeSink {
                         match rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(item) => item,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let t_flush = clock::now().monotonic_ns;
                                 if let Err(err) = writer.flush() {
                                     eprintln!("capture: fatal tape flush error: {err}");
                                     stop.trigger("tape_write_error");
                                     break;
+                                }
+                                if let Some(dt) = clock::now().monotonic_ns.checked_sub(t_flush) {
+                                    writer_latency.record_ns("tape", "flush_rotate", dt);
                                 }
                                 market_unflushed = false;
                                 continue;
@@ -293,21 +303,47 @@ impl AsyncTapeSink {
                             Err(mpsc::RecvError) => break,
                         }
                     };
-                    if first.2 == StorageClass::Rolling {
-                        market_unflushed = true;
-                    }
-                    batch.push(first);
+                    queue_marks.clear();
+                    let push_item = |item: (clock::Stamp, u64, Record, StorageClass),
+                                     batch: &mut Vec<(clock::Stamp, Record, StorageClass)>,
+                                     queue_marks: &mut Vec<(String, u64)>,
+                                     market_unflushed: &mut bool| {
+                        let (stamp, enq_mono, rec, class) = item;
+                        if class == StorageClass::Rolling {
+                            *market_unflushed = true;
+                        }
+                        if let Record::Frame {
+                            ref origin,
+                            direction: Direction::In,
+                            ..
+                        } = rec
+                        {
+                            if origin != "capture" {
+                                queue_marks.push((origin.clone(), enq_mono));
+                            }
+                        }
+                        batch.push((stamp, rec, class));
+                    };
+                    push_item(first, &mut batch, &mut queue_marks, &mut market_unflushed);
                     while batch.len() < ASYNC_TAPE_MAX_BATCH {
                         match rx.try_recv() {
                             Ok(item) => {
-                                if item.2 == StorageClass::Rolling {
-                                    market_unflushed = true;
-                                }
-                                batch.push(item);
+                                push_item(
+                                    item,
+                                    &mut batch,
+                                    &mut queue_marks,
+                                    &mut market_unflushed,
+                                );
                             }
                             Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
                                 break;
                             }
+                        }
+                    }
+                    let dequeued_mono = clock::now().monotonic_ns;
+                    for (origin, enq_mono) in queue_marks.drain(..) {
+                        if let Some(q_ns) = dequeued_mono.checked_sub(enq_mono) {
+                            writer_latency.record_ns(&origin, "enqueue_to_dequeue", q_ns);
                         }
                     }
                     let drained = std::mem::take(&mut batch);
@@ -316,17 +352,33 @@ impl AsyncTapeSink {
                         stop.trigger("tape_write_error");
                         break;
                     }
+                    if let Some(svc_ns) = clock::now().monotonic_ns.checked_sub(dequeued_mono) {
+                        writer_latency.record_ns("tape", "writer_service", svc_ns);
+                    }
                     batch.reserve(ASYNC_TAPE_MAX_BATCH);
                 }
             })
             .map_err(|err| format!("spawn tape-writer: {err}"))?;
-        Ok((Arc::new(Self { tx }), jh))
+        Ok((Arc::new(Self { tx, latency }), jh))
     }
 
-    /// Enqueue a pre-stamped record onto the dedicated `tape-writer` thread. Returns `false` if
-    /// the writer thread exited after a fatal tape error.
+    /// Enqueue a pre-stamped record onto the dedicated `tape-writer` thread, recording exact
+    /// pre-queue `wire_to_enqueue` latency separately from downstream queueing and disk service.
     pub fn enqueue(&self, stamp: clock::Stamp, record: Record, class: StorageClass) -> bool {
-        self.tx.send((stamp, record, class)).is_ok()
+        let enq_mono = clock::now().monotonic_ns;
+        if let Record::Frame {
+            ref origin,
+            direction: Direction::In,
+            ..
+        } = record
+        {
+            if origin != "capture" {
+                if let Some(dt) = enq_mono.checked_sub(stamp.monotonic_ns) {
+                    self.latency.record_ns(origin, "wire_to_enqueue", dt);
+                }
+            }
+        }
+        self.tx.send((stamp, enq_mono, record, class)).is_ok()
     }
 }
 
@@ -433,7 +485,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    let (tape_sink, sink_handle) = AsyncTapeSink::spawn(Arc::clone(&writer), stop.clone())?;
+    let latency_registry = Arc::new(latency::LatencyRegistry::new());
+    let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
+        Arc::clone(&writer),
+        Arc::clone(&latency_registry),
+        stop.clone(),
+    )?;
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
@@ -1240,14 +1297,34 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     }
 
-    // Watchdog loop on main thread: checks stop file every 100ms, disk floor every 2s.
+    // Watchdog loop on main thread: checks stop file every 25ms, disk floor every 2s, and emits
+    // permanent `B3` lock-free latency histograms every 60s.
     let mut last_disk_check: Option<Instant> = None;
+    let mut last_latency_emit = Instant::now();
     let mut statvfs_errors: u32 = 0;
     while !stop.is_stopped() {
         if let Some(path) = &config.stop_file {
             if path.exists() {
                 stop.trigger("stop_file");
                 break;
+            }
+        }
+        if last_latency_emit.elapsed() >= Duration::from_secs(60) {
+            last_latency_emit = Instant::now();
+            if let Some(payload) = latency_registry.drain_report_json() {
+                let _ = tape_sink.enqueue(
+                    clock::now(),
+                    Record::Frame {
+                        stream_id: 0,
+                        origin: "capture".to_owned(),
+                        channel: "runtime/latency".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload,
+                    },
+                    StorageClass::Permanent,
+                );
             }
         }
         let check_disk = match last_disk_check {
@@ -1284,6 +1361,20 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     // thread drains 100% of remaining buffered frames cleanly before closing the tape.
     drop(tape_sink);
     let _ = sink_handle.join();
+    if let Some(payload) = latency_registry.drain_report_json() {
+        let _ = writer.append_with_class(
+            Record::Frame {
+                stream_id: 0,
+                origin: "capture".to_owned(),
+                channel: "runtime/latency".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload,
+            },
+            StorageClass::Permanent,
+        );
+    }
 
     let reason = match stop.reason() {
         Some(r) => r,

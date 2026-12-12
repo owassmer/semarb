@@ -588,13 +588,40 @@ fn equal_length_public_clause_reversal_moves_the_predictive_state() {
 /// the injected diagnostic bets are synthetic; no credit for these as live bets.
 #[test]
 fn economic_handoff_rewinds_the_physical_receipt_and_refuses_stale_witnesses() {
+    check_handoff(Trial::Serial);
+}
+
+#[test]
+fn overlapping_forecasts_of_the_same_fix_cannot_spend_the_same_evidence_twice() {
+    check_handoff(Trial::SameFix);
+}
+
+#[test]
+fn a_late_joint_grade_arriving_while_the_next_issue_is_queued_cannot_fund_it() {
+    check_handoff(Trial::LateLeg);
+}
+
+enum Trial {
+    Serial,
+    SameFix,
+    LateLeg,
+}
+
+fn check_handoff(trial: Trial) {
+    let overlap = !matches!(trial, Trial::Serial);
+    let late = matches!(trial, Trial::LateLeg);
     use desk::settlement::journal::{archive_model, Journal};
     use intake::forecast::{Hypothesis, NativeDomain, NativeFactor, SourceVersion, TestFamily};
     use tape::blob::{digest_hex, sha256_bytes};
     use tape::retention::StorageClass;
     use tape::store::{TapeConfig, TapeWriter};
-    let rows: Vec<serde_json::Value> =
+    let mut rows: Vec<serde_json::Value> =
         serde_json::from_slice(include_bytes!("btc_pair.json")).unwrap();
+    if late {
+        let eth: Vec<serde_json::Value> =
+            serde_json::from_slice(include_bytes!("eth_leg.json")).unwrap();
+        rows.extend(eth);
+    }
     let dir = std::env::temp_dir().join(format!(
         "shadow-cut-{}-{}",
         std::process::id(),
@@ -628,83 +655,177 @@ fn economic_handoff_rewinds_the_physical_receipt_and_refuses_stale_witnesses() {
     };
     let mut previous = None;
     let mut issues = Vec::new();
-    for (index, seq) in [(0, 0), (2, 4)] {
+    let second = if overlap { 5 } else { 4 };
+    for (index, seq) in [(0, 0), (2, second)] {
         let (wall, active) = raw(index);
         append(wall, active);
         let mut journal = Journal::open(&dir, Latent::new(33), None).unwrap();
         journal.catch_up().unwrap();
-        let listing = journal
-            .desk()
-            .view()
-            .listings()
-            .into_iter()
-            .find(|l| l.records.contains(&Mag::from_u64(seq)))
-            .unwrap();
-        let source = listing
-            .params
-            .iter()
-            .find_map(|p| {
-                if let exact::schema::ParamValue::Inline { source, text } = &p.value {
-                    if p.quantity.id().code() == b"primary rules" {
-                        return Some(SourceVersion {
-                            registry: source.id().registry().to_vec(),
-                            code: source.id().code().to_vec(),
-                            sha256: sha256_bytes(text.bytes()),
-                            seq,
-                        });
+        let factor = |journal: &Journal, seq| {
+            let listing = journal
+                .desk()
+                .view()
+                .listings()
+                .into_iter()
+                .find(|l| l.records.contains(&Mag::from_u64(seq)))
+                .unwrap();
+            let source = listing
+                .params
+                .iter()
+                .find_map(|p| {
+                    if let exact::schema::ParamValue::Inline { source, text } = &p.value {
+                        if p.quantity.id().code() == b"primary rules" {
+                            return Some(SourceVersion {
+                                registry: source.id().registry().to_vec(),
+                                code: source.id().code().to_vec(),
+                                sha256: sha256_bytes(text.bytes()),
+                                seq,
+                            });
+                        }
                     }
-                }
-                None
-            })
-            .unwrap();
-        let domain = NativeDomain {
-            factors: vec![NativeFactor {
-                id: "nominal".into(),
+                    None
+                })
+                .unwrap();
+            NativeFactor {
+                id: format!("nominal:{seq}"),
                 asset: (b"asset".to_vec(), b"USD".to_vec()),
                 claims: vec![view::scoped_key(listing.agreement.id())],
                 outcomes: vec![vec!["0".into()], vec!["1".into()]],
                 authority: vec![source],
-            }],
+            }
+        };
+        let single = NativeDomain {
+            factors: vec![factor(&journal, seq)],
             rows: vec![vec![0], vec![1]],
         };
-        let family = TestFamily {
-            protocol: [7; 32],
-            risk: "1/10".into(),
-            previous,
-            hypotheses: vec![Hypothesis {
-                id: [1; 32],
-                vertices: vec![vec!["1/2".into(), "1/2".into()]],
-                e: vec!["1/2".into(), "3/2".into()],
-                floor: "0".into(),
-            }],
+        let mut publish = |journal: &Journal, receipt, domain: &NativeDomain| {
+            let (vertices, e) = if domain.factors.len() == 2 {
+                (
+                    vec![vec!["1/4".into(); 4]],
+                    ["0", "2", "0", "2"].map(String::from).to_vec(),
+                )
+            } else {
+                (
+                    vec![vec!["1/2".into(); 2]],
+                    if overlap {
+                        vec!["0".into(), "2".into()]
+                    } else {
+                        vec!["1/2".into(), "3/2".into()]
+                    },
+                )
+            };
+            let family = TestFamily {
+                protocol: [7; 32],
+                risk: if overlap { "1/2" } else { "1/10" }.into(),
+                previous,
+                hypotheses: vec![Hypothesis {
+                    id: [1; 32],
+                    vertices,
+                    e,
+                    floor: if overlap { "1/2" } else { "0" }.into(),
+                }],
+            };
+            let m =
+                archive_model(journal.desk(), domain.clone(), Some(family), None, None).unwrap();
+            let bytes = serde_json::to_vec(&m).unwrap();
+            let hash = writer.blob_store().put(&bytes).unwrap();
+            previous = Some(hash);
+            append(
+                receipt,
+                m.record((hash, u64::try_from(bytes.len()).unwrap())),
+            );
+            issues.push(m);
         };
-        let m = archive_model(journal.desk(), domain, Some(family), None, None).unwrap();
-        let bytes = serde_json::to_vec(&m).unwrap();
-        let hash = writer.blob_store().put(&bytes).unwrap();
-        previous = Some(hash);
-        // This real private frame must not leak into the economic state at c.
-        append(
-            wall + 1,
-            frame("account/rest_portfolio_balance.json", "rest/balance"),
-        );
-        append(
-            wall + 2,
-            m.record((hash, u64::try_from(bytes.len()).unwrap())),
-        );
+        // Interleave a second recorded claim and delay its final receipt
+        // into the next issue's queue gap. Only delivery times are simulated.
+        let mut wall = wall;
+        if late && index == 0 {
+            let (when, declaration) = raw(4);
+            append(when, declaration);
+            journal.catch_up().unwrap();
+            wall = when;
+            let joint = NativeDomain {
+                factors: vec![single.factors[0].clone(), factor(&journal, 1)],
+                rows: vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]],
+            };
+            publish(&journal, wall + 2, &joint);
+        } else {
+            let intervening = if late {
+                raw(5).1
+            } else {
+                frame("account/rest_portfolio_balance.json", "rest/balance")
+            };
+            append(wall + 1, intervening);
+            publish(&journal, wall + 2, &single);
+        }
+        if overlap {
+            journal.catch_up().unwrap();
+            publish(&journal, wall + 3, &single);
+        }
         let (at, settled) = raw(index + 1);
         append(at, settled);
-        issues.push(m);
     }
     writer.close("test").unwrap();
     let mut journal = Journal::audit(&dir, None).unwrap();
     journal.catch_up().unwrap();
     let tape = journal.tape_identity();
-    let query = &issues[1];
-    let checked = journal.at_economic_cut(tape, 5, 6, &query.domain).unwrap();
-    assert_eq!(checked.desk.view().cut_u64(), 5);
-    assert_eq!(checked.issue.seq, 6);
+    let cut = second + 1;
+    let seq = second + 2;
+    let query = &issues[if overlap { 2 } else { 1 }];
+    let checked = journal
+        .at_economic_cut(tape, cut, seq, &query.domain)
+        .unwrap();
+    assert_eq!(checked.desk.view().cut_u64(), cut);
+    assert_eq!(checked.issue.seq, seq);
     assert_eq!(checked.survivors.len(), 1);
-    assert!(checked.survivors[0].wealth == intake::forecast::number("3/2").unwrap());
+    let survivor = &checked.survivors[0];
+    let q = |x| intake::forecast::number(x).unwrap();
+    if overlap {
+        if late {
+            // BTC resolves first. Credit only its single-claim stake, even
+            // though the auditor has both finals at the issue's physical seq.
+            assert!(survivor.wealth == q("3/4"));
+            assert!(survivor.pending_stake == q("1/2"));
+            assert_eq!(survivor.settled_stakes, 1);
+            let mut witness = journal.assessment(2).unwrap();
+            assert!(witness.history[0].resolved == [Some((4, Q::one())), None]);
+            assert!(journal.entries()[0].resolved[1] == Some((6, Q::one())));
+            witness.history[0].resolved[1] = Some((6, Q::one()));
+            assert!(witness.invert(&query.domain, 6).is_err());
+            witness.history[0].resolved[1] = None;
+            witness.history[0].resolved[0] = Some((4, q("1/2")));
+            assert!(witness.invert(&query.domain, 6).is_err());
+        } else {
+            // Two wins on the SAME determination at seq 4. Multiplying 3/2 twice
+            // would falsely reject at 2. Stakes 1/2 and 1/4 actually return 7/4
+            // including the uncommitted 1/4.
+            assert!(survivor.wealth == q("7/4"));
+            assert!(survivor.pending_stake.is_zero());
+            assert_eq!(survivor.settled_stakes, 2);
+            overlap_controls(journal.assessment(3).unwrap());
+        }
+        let outstanding = journal.assessment(1).unwrap();
+        assert!(outstanding.history[0].first_usable.is_none());
+        assert!(outstanding.history[0].resolved[0].is_none());
+        assert!(journal
+            .at_economic_cut(tape, 3, 3, &issues[1].domain)
+            .is_err());
+        let pending = journal
+            .at_economic_cut(tape, 8, 8, &issues[3].domain)
+            .unwrap();
+        let current = &pending.survivors[0];
+        // The late first bet pays 1 at seq 6, after the third stake (3/8)
+        // was determined. Its return cannot retroactively double that stake.
+        assert!(current.wealth == q(if late { "11/8" } else { "7/8" }));
+        assert!(current.pending_stake == q(if late { "3/8" } else { "7/8" }));
+        assert_eq!(current.settled_stakes, 2);
+        assert!(journal.assessment(3).unwrap().history[2].resolved[0].is_none());
+        assert!(journal.entries()[2].resolved[0] == Some((9, Q::one())));
+    } else {
+        assert_eq!(survivor.settled_stakes, 1);
+        assert!(survivor.pending_stake.is_zero());
+        assert!(survivor.wealth == q("3/2"));
+    }
     let claim = query.domain.claims().next().unwrap();
     assert!(checked.desk.view().payout_fix(&claim).is_none());
     assert!(journal.desk().view().payout_fix(&claim).is_some());
@@ -712,19 +833,93 @@ fn economic_handoff_rewinds_the_physical_receipt_and_refuses_stale_witnesses() {
     assert!(journal
         .at_economic_cut(tape, 1, 2, &issues[0].domain)
         .is_err());
-    assert!(journal.at_economic_cut(tape, 6, 6, &query.domain).is_err());
-    assert!(journal.at_economic_cut(tape, 5, 7, &query.domain).is_err());
+    assert!(journal
+        .at_economic_cut(tape, cut + 1, seq, &query.domain)
+        .is_err());
+    assert!(journal
+        .at_economic_cut(tape, cut, seq + 1, &query.domain)
+        .is_err());
     let mut foreign = tape;
     foreign[0] ^= 1;
     assert!(journal
-        .at_economic_cut(foreign, 5, 6, &query.domain)
+        .at_economic_cut(foreign, cut, seq, &query.domain)
         .is_err());
     let mut wrong = query.domain.clone();
     wrong.factors[0].authority[0].sha256[0] ^= 1;
-    assert!(journal.at_economic_cut(tape, 5, 6, &wrong).is_err());
+    assert!(journal.at_economic_cut(tape, cut, seq, &wrong).is_err());
     std::fs::remove_file(writer.blob_store().path_for(&query.model_sha256)).unwrap();
-    assert!(journal.at_economic_cut(tape, 5, 6, &query.domain).is_err());
+    assert!(journal
+        .at_economic_cut(tape, cut, seq, &query.domain)
+        .is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Adversarial calibration schedules on the replayed issues above. These are
+/// arithmetic controls only, not authentic replacements for their receipts.
+fn overlap_controls(mut witness: desk::settlement::calibration::ShadowAssessment) {
+    let domain = witness.current.manifest.domain.clone();
+    let cut = witness.current.manifest.cut;
+    let reseal = |s: &mut desk::settlement::calibration::ShadowAssessment, risk: &str| {
+        let mut previous = None;
+        for issue in s
+            .history
+            .iter_mut()
+            .map(|step| &mut step.issue)
+            .chain(std::iter::once(&mut s.current))
+        {
+            let family = issue.manifest.calibration.as_mut().unwrap();
+            family.previous = previous;
+            family.risk = risk.into();
+            issue.manifest_sha256 =
+                tape::blob::sha256_bytes(&serde_json::to_vec(&issue.manifest).unwrap());
+            previous = Some(issue.manifest_sha256);
+        }
+    };
+    // Before the first fix the entire test balance is already committed.
+    // The second issue still has to be valid but cannot multiply the result.
+    witness.history[0]
+        .issue
+        .manifest
+        .calibration
+        .as_mut()
+        .unwrap()
+        .hypotheses[0]
+        .floor = "0".into();
+    reseal(&mut witness, "1/10");
+    let k = witness.invert(&domain, cut).unwrap();
+    assert_eq!(k[0].settled_stakes, 1);
+    assert!(k[0].pending_stake == Q::one() && k[0].wealth == Q::one());
+    // With threshold 2 the exact same return excludes the hypothesis BEFORE
+    // the next opening can reserve half the balance and mask the crossing.
+    reseal(&mut witness, "1/2");
+    assert!(
+        matches!(witness.invert(&domain, cut), Err(s) if s == "all conditional hypotheses refuted")
+    );
+    for i in [1, 2] {
+        let bet = &mut witness.history[i]
+            .issue
+            .manifest
+            .calibration
+            .as_mut()
+            .unwrap()
+            .hypotheses[0];
+        bet.e[1] = "3".into();
+        reseal(&mut witness, "1/10");
+        assert!(
+            matches!(witness.invert(&domain, cut), Err(s) if s == "refuted calibration e-factor")
+        );
+        witness.history[i]
+            .issue
+            .manifest
+            .calibration
+            .as_mut()
+            .unwrap()
+            .hypotheses[0]
+            .e[1] = "2".into();
+    }
+    reseal(&mut witness, "1/10");
+    witness.history[1].issue.seq = witness.history[0].issue.seq;
+    assert!(witness.invert(&domain, cut).is_err());
 }
 
 #[test]
@@ -790,8 +985,8 @@ fn calibration_controls(issue: &desk::settlement::calibration::IssuedLaw) {
         current,
         history: vec![CalibrationStep {
             issue: first,
-            first_usable: 4,
-            resolved: vec![(4, Q::one())],
+            first_usable: Some(4),
+            resolved: vec![Some((4, Q::one()))],
         }],
     };
     let k = shadow.invert(&domain, 5).unwrap();
@@ -801,9 +996,12 @@ fn calibration_controls(issue: &desk::settlement::calibration::IssuedLaw) {
     let mut different = domain.clone();
     different.rows.swap(0, 1);
     assert!(shadow.invert(&different, 5).is_err());
-    shadow.history[0].resolved[0].0 = 5;
+    shadow.history[0].resolved[0] = Some((5, Q::one()));
     assert!(shadow.invert(&domain, 5).is_err());
-    shadow.history[0].resolved[0].0 = 4;
+    shadow.history[0].resolved[0] = Some((4, Q::one()));
+    shadow.history[0].first_usable = None;
+    assert!(shadow.invert(&domain, 5).is_err());
+    shadow.history[0].first_usable = Some(4);
     for (first, second) in [("11", "1"), ("10", "10")] {
         let old = &mut shadow.history[0].issue;
         let hs = &mut old.manifest.calibration.as_mut().unwrap().hypotheses;

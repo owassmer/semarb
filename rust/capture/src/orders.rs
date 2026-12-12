@@ -319,6 +319,70 @@ pub fn recompute_wire_order_bounds_at(
                 Opt::None => Err("invalid_order_body_bounds"),
             }
         }
+        OrderQtyWire::RfqQuote {
+            qty,
+            target_cost,
+            yes_bid,
+            no_bid,
+        } => {
+            if !terms.is_binary {
+                return Err("invalid_order_body_bounds");
+            }
+            let mut schedules = vec![terms.taker_fee];
+            if let Some(mf) = terms.maker_fee {
+                schedules.push(mf);
+            }
+            let mut worst: Option<Q> = None;
+            for bid in [yes_bid, no_bid] {
+                if !bid.is_positive() {
+                    continue;
+                }
+                let taker_px = terms.full_payout.sub(&bid);
+                let Q::Of {
+                    sign: Sign::Pos,
+                    size: taker_pos,
+                } = taker_px
+                else {
+                    return Err("invalid_quote_bid_price");
+                };
+                // Conservative contract quantity on the listing's exact `least_fill` grid:
+                // contract-count RFQ uses `qty`; target-cost RFQ computes `ceil_grid(tc / (F - bid))`
+                // so maker leverage (e.g. `$10` at `$0.90` NO bid => `100` contracts = `$90+` outlay)
+                // and non-integer quotients (e.g. `$10 / $0.45 => 23` contracts on 1-lot grid) are
+                // always strictly upper-bounded and accepted by `#![no_std]` `binary_order_debit`.
+                let contracts = if let Some(ref q) = qty {
+                    q.clone()
+                } else if let Some(ref tc) = target_cost {
+                    let raw = tc.over(Sign::Pos, &taker_pos);
+                    exact::amount::Rounding::Up.apply(&terms.least_fill, &raw)
+                } else {
+                    return Err("unbounded_rfq_exposure");
+                };
+                let spec = OrderSpec {
+                    side: Side::Buy,
+                    quantity: contracts,
+                    limit: bid,
+                    least_fill: terms.least_fill.clone(),
+                    price_tick: terms.price_tick.clone(),
+                };
+                let Opt::Some { value } = binary_order_debit(
+                    &spec,
+                    &terms.full_payout,
+                    &schedules,
+                    &terms.balance_grid,
+                ) else {
+                    return Err("invalid_order_body_bounds");
+                };
+                worst = Some(match worst {
+                    None => value,
+                    Some(cur) => cur.max(&value),
+                });
+            }
+            match worst {
+                Some(w) => Ok((w.clone(), w)),
+                None => Err("quote_bids_both_zero"),
+            }
+        }
         OrderQtyWire::ContractsAtLimit {
             qty,
             limit_price,
@@ -1902,4 +1966,179 @@ fn handle_order(
     }
     let _ = catch_up_tape(reader, fold);
     let _ = pending.reply(accepted, &detail);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec::order_wire::encode_kalshi_rfq_quote;
+    use exact::name::{Agreement, Scoped, Source};
+    use exact::schema::{Param, ParamValue};
+    use view::{Event, RfqAction, RfqDetails, RfqLegSelection, Stamp};
+
+    fn parse_q(s: &str) -> Q {
+        read_decimal(s.as_bytes(), Exponents::None).expect("valid Q")
+    }
+
+    #[test]
+    fn kalshi_rfq_quote_bounds_handle_target_cost_leverage_and_non_integer_lots() {
+        let mut view = View::new();
+        let st = Stamp {
+            wall_ns: 1_797_060_000_000_000_000,
+            monotonic_ns: 1,
+        };
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sources_dir = manifest_dir.join("../../rows/sources");
+        for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load rows/sources") {
+            view.apply(1, st, &ev);
+        }
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXMVECROSS-TC-1"));
+        let source = Source::of(Scoped::of(b"kalshi", b"KXMVECROSS-TC-1"));
+        view.apply(
+            2,
+            st,
+            &Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: source,
+                params: vec![
+                    Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
+                        value: ParamValue::Scalar {
+                            value: parse_q("0.01"),
+                        },
+                    },
+                    Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"least_fill")),
+                        value: ParamValue::Scalar { value: Q::one() },
+                    },
+                    Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_type")),
+                        value: ParamValue::Quantity {
+                            quantity: exact::name::Quantity::of(Scoped::of(
+                                b"fee_type",
+                                b"quadratic",
+                            )),
+                        },
+                    },
+                    Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"full_payout")),
+                        value: ParamValue::Scalar { value: Q::one() },
+                    },
+                    Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_multiplier")),
+                        value: ParamValue::Scalar { value: Q::one() },
+                    },
+                    Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"quote_currency")),
+                        value: ParamValue::Asset {
+                            asset: exact::name::Asset::of(Scoped::of(b"asset", b"USD")),
+                        },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+        );
+        view.apply(
+            3,
+            st,
+            &Event::RfqSignal {
+                origin: "kalshi".to_owned(),
+                listing,
+                rfq_id: "rfq-tc-bound".to_owned(),
+                action: RfqAction::Created,
+                side: None,
+                qty: None,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    allowed_leg_misses: Some(1),
+                    legs: vec![RfqLegSelection {
+                        event_id: Some("EV-1".to_owned()),
+                        market_id: "MK-1".to_owned(),
+                        side: Some(Side::Buy),
+                        yes_settlement_value: None,
+                    }],
+                    target_cost: Some(parse_q("10")),
+                    ..RfqDetails::default()
+                })),
+            },
+        );
+        let at = utc_from_wall_ns(st.wall_ns);
+
+        // 1. Exact integer target-cost leverage: $10 @ no_bid=$0.90 => 100 contracts => $90+ outlay.
+        let (method, path, body_90) = encode_kalshi_rfq_quote(
+            "rfq-tc-bound",
+            &parse_q("0.08"),
+            &parse_q("0.90"),
+            false,
+            true,
+            Some(0),
+            Some(1),
+        )
+        .expect("encode 90c quote");
+        let (debit_90, loss_90) = recompute_wire_order_bounds_at(
+            Some(&view),
+            "kalshi",
+            "primary",
+            &method,
+            &path,
+            Some(&body_90),
+            &at,
+        )
+        .expect("90c target-cost quote must bound cleanly");
+        assert!(
+            matches!(debit_90.compare(&parse_q("90")), Cmp::Greater),
+            "100 contracts @ $0.90 + fee must strictly exceed $90"
+        );
+        assert!(debit_90 == loss_90);
+
+        // 2. Non-integer quotient: $10 / (1 - $0.55) = 22.222... => ceil_grid(1) = 23 contracts
+        //    => >= 23 * $0.55 = $12.65 + fee, accepted cleanly by `#![no_std]` binary_order_debit!
+        let (method2, path2, body_55) = encode_kalshi_rfq_quote(
+            "rfq-tc-bound",
+            &parse_q("0.40"),
+            &parse_q("0.55"),
+            false,
+            true,
+            None,
+            Some(1),
+        )
+        .expect("encode 55c quote");
+        let (debit_55, _) = recompute_wire_order_bounds_at(
+            Some(&view),
+            "kalshi",
+            "primary",
+            &method2,
+            &path2,
+            Some(&body_55),
+            &at,
+        )
+        .expect("non-integer target-cost quotient must round up to lot grid and bound cleanly");
+        assert!(
+            matches!(debit_55.compare(&parse_q("12.65")), Cmp::Greater),
+            "23 contracts @ $0.55 + fee must strictly exceed $12.65"
+        );
+
+        // 3. Non-deprecated RFQ quote cancel path is allowlisted with (0, 0) debit/loss.
+        let (cm, cp) =
+            codec::order_wire::encode_kalshi_rfq_quote_cancel("rfq-tc-bound", "quote-42")
+                .expect("encode cancel");
+        let (cd, cl) =
+            recompute_wire_order_bounds_at(Some(&view), "kalshi", "primary", &cm, &cp, None, &at)
+                .expect("RFQ quote cancel must be allowlisted");
+        assert!(cd.is_zero() && cl.is_zero());
+
+        // 4. Confirm endpoint without order body fails closed until confirm-to-quote reserve binding lands.
+        assert!(matches!(
+            recompute_wire_order_bounds_at(
+                Some(&view),
+                "kalshi",
+                "primary",
+                "PUT",
+                "/trade-api/v2/communications/rfqs/rfq-tc-bound/quotes/quote-42/confirm",
+                None,
+                &at,
+            ),
+            Err("missing_order_body")
+        ));
+    }
 }

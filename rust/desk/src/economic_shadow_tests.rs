@@ -146,6 +146,8 @@ fn diagnostic_survivor(id: u8, probabilities: &[Q]) -> Survivor {
     Survivor {
         id: [id; 32],
         wealth: Q::one(),
+        pending_stake: Q::zero(),
+        settled_stakes: 0,
         domain: ProjectedCredalDomain {
             a: vec![vec![Q::one()]],
             b: vec![Q::one()],
