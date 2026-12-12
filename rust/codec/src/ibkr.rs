@@ -3900,10 +3900,43 @@ fn parse_flex_datetime(raw: &str) -> Option<UtcInstant> {
     parse_rfc3339("ibkr", &rfc)
 }
 
+/// Parse an IBKR Flex calendar date (`YYYYMMDD` or `YYYY-MM-DD`) into `(year, month, day)`.
+fn parse_flex_yyyymmdd(raw: &str) -> Option<(u32, u8, u8)> {
+    let trimmed = raw.trim();
+    let (y_s, m_s, d_s) = if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        (&trimmed[0..4], &trimmed[4..6], &trimmed[6..8])
+    } else if trimmed.len() == 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+    {
+        (&trimmed[0..4], &trimmed[5..7], &trimmed[8..10])
+    } else {
+        return None;
+    };
+    let y: u32 = match y_s.parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let m: u8 = match m_s.parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let d: u8 = match d_s.parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if y < 1900 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
 /// Zero-dependency structural XML decoder for IBKR Flex Web Service Activity Statements
-/// (`channel == "flex/statement"`). Emits exact `CashPosting`s, `Fill`s, and a truthful
-/// `HistoryWindow` (`CompleteFromGenesis` strictly when `period == "Inception"`, else
-/// `CompleteTraversal` so bounded YTD/365d statements never fabricate inception coverage).
+/// (`channel == "flex/statement"`). Emits exact `CashPosting`s, `Fill`s, `PositionAttested` /
+/// `PositionFact::Inventory`, and a truthful `HistoryWindow` (`CompleteFromGenesis` strictly when
+/// `period == "Inception"` OR keeper-signed `<AccountInformation dateOpened="..."/>` proves
+/// `fromDate <= dateOpened`; else `CompleteTraversal` so bounded YTD/365d statements never
+/// fabricate inception coverage).
 fn decode_flex_statement(
     channel: &str,
     default_account: &str,
@@ -3924,8 +3957,51 @@ fn decode_flex_statement(
     let mut saw_statement = false;
     let mut cur_account = default_account.to_owned();
     let mut cur_period = String::new();
+    let mut cur_from_date: Option<(u32, u8, u8)> = None;
+    let mut cur_date_opened: Option<(u32, u8, u8)> = None;
     let mut cur_currencies: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cur_saw_open_positions = false;
+    let mut cur_open_position_count: usize = 0;
     let mut row_seq: u64 = 0;
+
+    let flush_statement = |events: &mut Vec<Event>,
+                           account: &str,
+                           period: &str,
+                           from_date: Option<(u32, u8, u8)>,
+                           date_opened: Option<(u32, u8, u8)>,
+                           currencies: &mut std::collections::BTreeSet<String>,
+                           saw_open_positions: bool,
+                           open_position_count: usize| {
+        if currencies.is_empty() {
+            currencies.insert("USD".to_owned());
+        }
+        let covers_inception = period.eq_ignore_ascii_case("Inception")
+            || matches!((from_date, date_opened), (Some(from_d), Some(opened_d)) if from_d <= opened_d);
+        let window = if covers_inception {
+            view::ReconciliationWindow::CompleteFromGenesis
+        } else {
+            view::ReconciliationWindow::CompleteTraversal
+        };
+        for ccy in currencies.iter() {
+            events.push(Event::HistoryWindow {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: asset(ccy),
+                stream: "flex/statement".to_owned(),
+                required_streams: vec!["flex/statement".to_owned()],
+                window: window.clone(),
+            });
+        }
+        if saw_open_positions && open_position_count == 0 {
+            events.push(Event::PositionEvidence {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                fact: view::PositionFact::Inventory {
+                    attestations: Vec::new(),
+                },
+            });
+        }
+    };
 
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
@@ -3991,21 +4067,100 @@ fn decode_flex_statement(
                 }
             }
             "FlexStatement" => {
+                if saw_statement {
+                    flush_statement(
+                        &mut events,
+                        &cur_account,
+                        &cur_period,
+                        cur_from_date,
+                        cur_date_opened,
+                        &mut cur_currencies,
+                        cur_saw_open_positions,
+                        cur_open_position_count,
+                    );
+                }
                 saw_statement = true;
                 let attrs = parse_xml_attrs(attr_body);
                 if let Some(acct) = attrs.get("accountId").filter(|s| !s.is_empty()) {
                     cur_account = acct.clone();
+                } else {
+                    cur_account = default_account.to_owned();
                 }
                 cur_period = match attrs.get("period") {
                     Some(p) => p.clone(),
                     None => String::new(),
                 };
+                cur_from_date = attrs
+                    .get("fromDate")
+                    .and_then(|s| parse_flex_yyyymmdd(s));
+                cur_date_opened = None;
                 cur_currencies.clear();
+                cur_saw_open_positions = false;
+                cur_open_position_count = 0;
             }
             "AccountInformation" => {
                 let attrs = parse_xml_attrs(attr_body);
                 if let Some(ccy) = attrs.get("currency").filter(|s| !s.is_empty()) {
                     cur_currencies.insert(ccy.clone());
+                }
+                if let Some(opened) = attrs
+                    .get("dateOpened")
+                    .and_then(|s| parse_flex_yyyymmdd(s))
+                {
+                    cur_date_opened = Some(opened);
+                }
+            }
+            "OpenPositions" => {
+                cur_saw_open_positions = true;
+            }
+            "OpenPosition" => {
+                cur_saw_open_positions = true;
+                let attrs = parse_xml_attrs(attr_body);
+                if attrs
+                    .get("levelOfDetail")
+                    .is_some_and(|l| !l.is_empty() && l.eq_ignore_ascii_case("LOT"))
+                {
+                    continue;
+                }
+                let acct = match attrs.get("accountId").filter(|s| !s.is_empty()) {
+                    Some(a) => a.as_str(),
+                    None => &cur_account,
+                };
+                let code = attrs
+                    .get("symbol")
+                    .or_else(|| attrs.get("conid"))
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str);
+                let pos_s = attrs.get("position").filter(|s| !s.is_empty());
+                if let (Some(code), Some(pos_s)) = (code, pos_s) {
+                    let qty = parse_q_str(ORIGIN, channel, "OpenPosition.position", pos_s)?;
+                    let ccy = match attrs.get("currency").filter(|s| !s.is_empty()) {
+                        Some(c) => {
+                            cur_currencies.insert(c.clone());
+                            Some(asset(c))
+                        }
+                        None => None,
+                    };
+                    let cost_basis = match attrs.get("costBasisPrice").filter(|s| !s.is_empty()) {
+                        Some(cb) => Some(parse_q_str(
+                            ORIGIN,
+                            channel,
+                            "OpenPosition.costBasisPrice",
+                            cb,
+                        )?),
+                        None => None,
+                    };
+                    events.push(Event::PositionAttested {
+                        origin: ORIGIN.to_owned(),
+                        account: acct.to_owned(),
+                        asset: ccy,
+                        listing: listing_agreement(code),
+                        qty,
+                        cost_basis,
+                        realized_pnl: None,
+                        unrealized_pnl: None,
+                    });
+                    cur_open_position_count += 1;
                 }
             }
             "CashTransaction" => {
@@ -4370,24 +4525,16 @@ fn decode_flex_statement(
         ));
     }
 
-    if cur_currencies.is_empty() {
-        cur_currencies.insert("USD".to_owned());
-    }
-    let window = if cur_period.eq_ignore_ascii_case("Inception") {
-        view::ReconciliationWindow::CompleteFromGenesis
-    } else {
-        view::ReconciliationWindow::CompleteTraversal
-    };
-    for ccy in cur_currencies {
-        events.push(Event::HistoryWindow {
-            origin: ORIGIN.to_owned(),
-            account: cur_account.clone(),
-            asset: asset(&ccy),
-            stream: "flex/statement".to_owned(),
-            required_streams: vec!["flex/statement".to_owned()],
-            window: window.clone(),
-        });
-    }
+    flush_statement(
+        &mut events,
+        &cur_account,
+        &cur_period,
+        cur_from_date,
+        cur_date_opened,
+        &mut cur_currencies,
+        cur_saw_open_positions,
+        cur_open_position_count,
+    );
     Ok(events)
 }
 
@@ -4743,5 +4890,70 @@ mod tests {
         )
         .is_err());
         assert!(decode("flex/statement", "", b"<OtherXml />").is_err());
+
+        // Positive inception proof: keeper-signed `AccountInformation dateOpened="20261204"` with
+        // `fromDate="20260101" <= dateOpened` proves full history from account inception AND empty
+        // `<OpenPositions>` proves complete empty position inventory.
+        let with_date_opened = br#"<FlexQueryResponse queryName="Ledger" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate" whenGenerated="20261211;233704">
+<AccountInformation dateOpened="20261204" />
+<OpenPositions>
+</OpenPositions><Trades>
+</Trades><CashTransactions>
+<CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" description="ADJUSTMENT: PROMOTION" symbol="" amount="10" currency="USD" accountId="U30490765" transactionID="44698300649" />
+<CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" description="CASH RECEIPTS / ELECTRONIC FUND TRANSFERS" symbol="" amount="49" currency="USD" accountId="U30490765" transactionID="44700162376" />
+</CashTransactions><InterestAccruals>
+</InterestAccruals>
+<Transfers>
+</Transfers>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>"#;
+        let evs_inc = decode("flex/statement", "", with_date_opened).expect("decode inception xml");
+        assert!(
+            evs_inc.iter().any(|ev| matches!(
+                ev,
+                Event::HistoryWindow {
+                    account,
+                    window: view::ReconciliationWindow::CompleteFromGenesis,
+                    ..
+                } if account == "U30490765"
+            )),
+            "fromDate <= dateOpened MUST prove CompleteFromGenesis"
+        );
+        assert!(
+            evs_inc.iter().any(|ev| matches!(
+                ev,
+                Event::PositionEvidence {
+                    account,
+                    fact: view::PositionFact::Inventory { attestations },
+                    ..
+                } if account == "U30490765" && attestations.is_empty()
+            )),
+            "empty <OpenPositions> MUST emit complete empty PositionFact::Inventory"
+        );
+
+        // Adversarial control: account opened BEFORE `fromDate` MUST NOT claim CompleteFromGenesis!
+        let older_account = br#"<FlexQueryResponse queryName="Ledger" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate">
+<AccountInformation dateOpened="20251231" />
+<OpenPositions />
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>"#;
+        let evs_old = decode("flex/statement", "", older_account).expect("decode older acct xml");
+        assert!(
+            evs_old.iter().any(|ev| matches!(
+                ev,
+                Event::HistoryWindow {
+                    account,
+                    window: view::ReconciliationWindow::CompleteTraversal,
+                    ..
+                } if account == "U30490765"
+            )),
+            "fromDate > dateOpened MUST stay CompleteTraversal"
+        );
     }
 }

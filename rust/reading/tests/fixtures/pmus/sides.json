@@ -1,0 +1,214 @@
+[
+  {
+    "page": "d20261013_p0022.json.gz",
+    "row": 264,
+    "sha256": "63f30ae6f0ef1044529a0ecd610a31ce66c4789195a4eef19c6139dfcd960f30",
+    "fields": {
+      "id": "1406666",
+      "slug": "cpc-btc-above-hr-2026-10-13-0400z-77400",
+      "status": "MARKET_STATUS_RESOLVED",
+      "closed": true,
+      "marketSides": [
+        {
+          "id": "2812810",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-above-hr-2026-10-13-0400z-77400",
+          "createdAt": "2026-10-13T00:34:04Z",
+          "updatedAt": "2026-10-13T00:34:04Z",
+          "description": "Yes",
+          "price": "1",
+          "marketId": 1406666,
+          "long": true,
+          "tradable": true
+        },
+        {
+          "id": "2812811",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-above-hr-2026-10-13-0400z-77400",
+          "createdAt": "2026-10-13T00:34:04Z",
+          "updatedAt": "2026-10-13T00:34:04Z",
+          "description": "No",
+          "price": "0",
+          "marketId": 1406666,
+          "long": false,
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"No\",\"Yes\"]",
+      "outcomePrices": "[\"1\",\"0\"]",
+      "description": "This market will settle to Yes if the price of Bitcoin is at or above $77,400 at 12:00AM ET on Oct 13, 2026. Otherwise, this market will settle to No. Outcome sourced from CF Benchmarks' Bitcoin Real-Time Index (BRTI), available at https://www.cfbenchmarks.com/data/indices/BRTI. The settlement value is determined as follows: in the last minute before 12:00AM ET on Oct 13, 2026, 60 BRTI prices are collected. The official and final value is the simple average of these prices, rounded to the nearest 2 decimal places. The market settles to Yes if the settlement value is greater than or equal to $77,400. A settlement value exactly equal to $77,400 settles to Yes. Please note that this market is about the price according to CF Benchmarks' BRTI, not according to other sources or spot markets.",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "btc"
+        },
+        "indexSymbol": "BRTI",
+        "horizon": "hourly",
+        "windowStart": null,
+        "windowEnd": "2026-10-13T04:00:00Z",
+        "priceToBeat": null,
+        "strike": {
+          "value": "77400",
+          "currency": "USD"
+        },
+        "rangeLower": null,
+        "rangeUpper": null,
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+        "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+        "settlementPrice": {
+          "value": "83217.47",
+          "currency": "USD"
+        },
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "30s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "3600s",
+              "bucket": "ASSET_PRICE_BUCKET_5S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "86400s",
+              "bucket": "ASSET_PRICE_BUCKET_1M"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "3600s",
+            "bucket": "ASSET_PRICE_BUCKET_5S"
+          },
+          "color": {
+            "light": "#F7931A",
+            "dark": "#F7931A"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": null,
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      }
+    }
+  },
+  {
+    "page": "d20261017_p0033.json.gz",
+    "row": 110,
+    "sha256": "5d8a50bac3056bc8cac1a2afa14813eb2484aa56fcae33ddd5671de113a0c625",
+    "fields": {
+      "id": "1496149",
+      "slug": "cpcsol-sol-updown-15m-2026-10-17-0700z",
+      "status": "MARKET_STATUS_RESOLVED",
+      "closed": true,
+      "marketSides": [
+        {
+          "id": "2991776",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-updown-15m-2026-10-17-0700z",
+          "createdAt": "2026-10-16T19:32:03Z",
+          "updatedAt": "2026-10-16T19:32:03Z",
+          "description": "Yes",
+          "price": "1",
+          "marketId": 1496149,
+          "long": true,
+          "tradable": true
+        },
+        {
+          "id": "2991777",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-updown-15m-2026-10-17-0700z",
+          "createdAt": "2026-10-16T19:32:03Z",
+          "updatedAt": "2026-10-16T19:32:03Z",
+          "description": "No",
+          "price": "0",
+          "marketId": 1496149,
+          "long": false,
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"1\",\"0\"]",
+      "description": "This market will settle to Up if the Solana price at 3:15AM ET on Oct 17, 2026 is greater than or equal to the price at 3:00AM ET on Oct 17, 2026. Otherwise, this market will settle to Down. Outcome sourced from CF Benchmarks' Solana-Dollar Real-Time Index (SOLUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/SOLUSD_RTI. The price at the beginning and at the end of the time range is determined the same way: in the last minute before each of those two times, 60 SOLUSD_RTI prices are collected. The official value for that time is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' SOLUSD_RTI, not according to other sources or spot markets.",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "sol"
+        },
+        "indexSymbol": "SOLUSD_RTI",
+        "horizon": "15m",
+        "windowStart": "2026-10-17T07:00:00Z",
+        "windowEnd": "2026-10-17T07:15:00Z",
+        "priceToBeat": {
+          "value": "104.80",
+          "currency": "USD"
+        },
+        "strike": null,
+        "rangeLower": null,
+        "rangeUpper": null,
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+        "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+        "settlementPrice": {
+          "value": "104.80",
+          "currency": "USD"
+        },
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "30s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "900s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "3600s",
+              "bucket": "ASSET_PRICE_BUCKET_5S"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "900s",
+            "bucket": "ASSET_PRICE_BUCKET_1S"
+          },
+          "color": {
+            "light": "#9945FF",
+            "dark": "#9945FF"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": "2026-10-17T07:15:00Z",
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      }
+    }
+  }
+]

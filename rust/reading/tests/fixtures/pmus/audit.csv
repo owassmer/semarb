@@ -1,0 +1,2 @@
+group,slug,expected,status,observed,verdict,received,sha256,url
+window,cpcsol-sol-updown-15m-2026-10-17-0700z,1,200,1,match,2026-12-12T00:54:44.216510+00:00,bf3214a2a3930d1cfd3bd0302c2879c561c4a36808302385abdf4805fe3f7f13,https://gateway.polymarket.us/v1/markets/cpcsol-sol-updown-15m-2026-10-17-0700z/settlement

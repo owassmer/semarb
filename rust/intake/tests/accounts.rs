@@ -2190,9 +2190,11 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         .expect("parse Jan 1 05:00Z");
     assert!(win_end.ticks_ns() == expected_win_end.ticks_ns());
 
-    // 3. IBKR Flex XML ($59.00 inception deposits) compiles `ibkr.flex_cash_posting` through
-    //    `exact::conservation::check_posting_term` and refutes +$0.01 tampering.
-    let flex_xml = br#"<FlexQueryResponse queryName="SemArb" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765" fromDate="20261201" toDate="20261211" period="Inception" whenGenerated="20261211;043000"><CashTransactions><CashTransaction accountId="U30490765" currency="USD" type="Deposits/Withdrawals" transactionID="44698300649" dateTime="20261201;120000" amount="50.00"/><CashTransaction accountId="U30490765" currency="USD" type="Deposits/Withdrawals" transactionID="44700162376" dateTime="20261202;120000" amount="9.00"/></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+    // 3. Real live IBKR Flex XML (`fromDate="20260101" <= dateOpened="20261204"`,
+    //    empty `<OpenPositions>`, `$10 + $49 = $59.00` deposits) proves `CompleteFromGenesis`,
+    //    compiles `ibkr.flex_cash_posting` through `exact::conservation::check_posting_term`,
+    //    and refutes +$0.01 tampering.
+    let flex_xml = br#"<FlexQueryResponse queryName="Ledger" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765" fromDate="20260101" toDate="20261210" period="YearToDate" whenGenerated="20261211;233704"><AccountInformation dateOpened="20261204" /><OpenPositions></OpenPositions><Trades></Trades><CashTransactions><CashTransaction dateTime="20261204;230919" type="Deposits/Withdrawals" description="ADJUSTMENT: PROMOTION" symbol="" amount="10" currency="USD" accountId="U30490765" transactionID="44698300649" /><CashTransaction dateTime="20261204;232056" type="Deposits/Withdrawals" description="CASH RECEIPTS / ELECTRONIC FUND TRANSFERS" symbol="" amount="49" currency="USD" accountId="U30490765" transactionID="44700162376" /></CashTransactions><InterestAccruals></InterestAccruals><Transfers></Transfers></FlexStatement></FlexStatements></FlexQueryResponse>"#;
     let flex_env = tape::record::Envelope {
         seq: Seq(3),
         stamp: tape::clock::Stamp {
@@ -2215,6 +2217,16 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
         .view()
         .account("ibkr", "U30490765", &codec::num::usd_asset())
         .expect("ibkr ledger");
+    assert!(ibkr_ledger.window_complete());
+    assert!(matches!(
+        ibkr_ledger.window,
+        view::ReconciliationWindow::CompleteFromGenesis
+    ));
+    let ibkr_pos = fold
+        .view()
+        .account_positions("ibkr", "U30490765")
+        .expect("ibkr empty position inventory");
+    assert!(ibkr_pos.inventory.as_ref().is_some_and(|m| m.is_empty()));
     assert_eq!(ibkr_ledger.posting_terms.len(), 2);
     for (id, cause) in &ibkr_ledger.posting_terms {
         let occ = &ibkr_ledger.occurrences[&cause.occurrence_id];
