@@ -69,6 +69,7 @@ struct Report {
     no_touch: u64,
     excluded: u64,
     noncausal: u64,
+    unknown_clock: u64,
     before_delay: u64,
     with_driver: u64,
     unavailable: BTreeMap<Error, u64>,
@@ -261,6 +262,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                         || now <= t.at
                         || out.stamp.wall_ns <= t.price.issued_at.wall_ns
                     {
+                        pending.remove(&key);
                         report.noncausal += 1;
                     } else if now - t.at <= p.observation_delay_ns {
                         // No looking past an early print to select a more convenient price.
@@ -269,9 +271,24 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                     } else {
                         let t = pending.remove(&key).ok_or("missing print exposure")?;
                         let trial = t.price.issued_seq;
-                        model
-                            .observe_print(t.price, out.stamp, seq, event)
-                            .map_err(factor)?;
+                        match model.observe_print(
+                            t.price,
+                            out.stamp,
+                            seq,
+                            event,
+                            p.observation_delay_ns,
+                        ) {
+                            Ok(()) => (),
+                            Err(Error::MissingClock) => {
+                                report.unknown_clock += 1;
+                                continue;
+                            }
+                            Err(Error::Chronology) => {
+                                report.noncausal += 1;
+                                continue;
+                            }
+                            Err(e) => return Err(factor(e)),
+                        }
                         writeln!(log,"{}",json!({"print":seq,"trial":trial,"origin":origin,"parent":key.1,"trade_id":trade_id,"price":proposer::q_to_ratio_string(price),"qty":proposer::q_to_ratio_string(qty),"lag_ns":now-t.at})).map_err(io)?;
                         report.matched += 1;
                     }
@@ -390,7 +407,13 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         .map(|(k, n)| (format!("{k:?}"), n))
         .collect();
     if report.priced + rejected.values().copied().sum::<u64>() != report.requests
-        || report.matched + report.waiting + report.expired + report.before_delay != report.priced
+        || report.matched
+            + report.waiting
+            + report.expired
+            + report.before_delay
+            + report.noncausal
+            + report.unknown_clock
+            != report.priced
     {
         return Err("request reconciliation".into());
     }
@@ -429,7 +452,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         "fixed_legs_in_priced":report.fixed,"parent_already_exposed":report.waiting,
         "no_print_by_deadline":report.expired,"matched":report.matched,"prints":report.prints,
         "duplicate_prints":report.repeated_prints,"unnamed_prints":report.unnamed_prints,
-        "noncausal":report.noncausal,"invalid_touch_updates":report.no_touch,
+        "noncausal":report.noncausal,"unknown_clock":report.unknown_clock,"invalid_touch_updates":report.no_touch,
         "reprice":score(heads[0]),"print_before_reprice":score(heads[1]),
         "conditional_trade_price":score(heads[2]),"conditional_combo_print":score(heads[3]),
         "post_trade_reprice":score(heads[4]),"price_wall_ns":timing(pricing_ns),

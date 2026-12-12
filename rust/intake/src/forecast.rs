@@ -180,6 +180,17 @@ pub struct MarketProjection {
     pub empirical: Vec<String>,
 }
 
+/// Immutable public observation program. Its deadline may precede trading
+/// close (e.g. the first constituent of a time-averaged fixing).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Observation {
+    pub plan_sha256: [u8; 32],
+    pub plan_bytes: u64,
+    pub role: String,
+    pub before_ns: u64,
+}
+
 /// The primary law and every prospective bet share the identical native row order.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -200,6 +211,8 @@ pub struct Manifest {
     pub reading: Option<Reading>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market: Option<MarketProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Observation>,
 }
 
 /// Plain decimals and exact integer ratios. In particular the denominator need not
@@ -271,6 +284,17 @@ impl Manifest {
                 .any(|s| self.evidence_seqs.binary_search(&s.seq).is_err())
         {
             return Err("invalid evidence dependencies".into());
+        }
+        if let Some(o) = &self.observation {
+            if o.plan_bytes == 0
+                || o.role.is_empty()
+                || o.before_ns > self.close_wall_ns
+                || wall_ns >= o.before_ns
+                || self.market.is_some()
+                || self.calibration.is_none()
+            {
+                return Err("invalid observation plan or late issue".into());
+            }
         }
         if let Some(m) = &self.market {
             if m.prior.bytes == 0
@@ -351,6 +375,11 @@ impl Manifest {
         store
             .verify_blob(&m.model_sha256, Some(m.model_bytes))
             .map_err(|e| e.to_string())?;
+        if let Some(o) = &m.observation {
+            store
+                .verify_blob(&o.plan_sha256, Some(o.plan_bytes))
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(fit) = &m.market {
             store
                 .verify_blob(&fit.prior.sha256, Some(fit.prior.bytes))

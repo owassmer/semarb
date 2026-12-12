@@ -47,7 +47,7 @@ pub(crate) fn real(q: &Q) -> Result<f64, LatentError> {
     Ok(x)
 }
 
-fn dyadic(x: f64) -> Result<Q, LatentError> {
+pub(crate) fn dyadic(x: f64) -> Result<Q, LatentError> {
     if x == 0.0 {
         return Ok(Q::zero());
     }

@@ -19,6 +19,7 @@ use crate::{Desk, DeskError};
 pub mod calibration;
 pub mod journal;
 mod market;
+pub mod observation;
 pub mod reader;
 pub mod score;
 

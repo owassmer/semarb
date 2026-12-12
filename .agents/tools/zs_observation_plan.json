@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "operator": "Continuous levels, drift zero. Variance per second = (sum squared observed Kraken midpoint increments over the trailing 60s + last full spot spread squared) / elapsed receipt seconds. Project the arithmetic average of equally spaced fixings beginning average_s before close, spacing average_s/samples, using independent Gaussian increments of that variance. Compare to the declared floor strike; actual source basis and ties are not assumed. Source probability smoothed by a 1/2 pseudocount per million. Two-sided Kalshi midpoints and half-sum are separate forecasts. Each role has its own ordered sequence; no multiplication across roles.",
+  "lookback_s": 60,
+  "start_s": 1797093900,
+  "period_s": 900,
+  "lead_s": 180,
+  "issue_grace_s": 60,
+  "max_age_s": 20,
+  "min_span_s": 30,
+  "average_s": 60,
+  "samples": 60,
+  "risk": "1/420",
+  "floor": "1/2",
+  "roles": [
+    {
+      "id": "BTC",
+      "series": "KXBTC15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "XXBTZUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    },
+    {
+      "id": "ETH",
+      "series": "KXETH15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "XETHZUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    },
+    {
+      "id": "SOL",
+      "series": "KXSOL15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "SOLUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    },
+    {
+      "id": "XRP",
+      "series": "KXXRP15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "XXRPZUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    },
+    {
+      "id": "DOGE",
+      "series": "KXDOGE15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "XDGUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    },
+    {
+      "id": "HYPE",
+      "series": "KXHYPE15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "HYPEUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    },
+    {
+      "id": "BNB",
+      "series": "KXBNB15M",
+      "venue": "kalshi",
+      "registry": "kalshi market",
+      "publisher": "kraken",
+      "source": [
+        "kraken",
+        "BNBUSD"
+      ],
+      "strike": [
+        "term",
+        "floor strike"
+      ]
+    }
+  ],
+  "target": "First issue per role per scheduled close. Nominal binary final, shared calendar blocks. Compare physical Brownian average forecast, full-depth midpoint, and their 50/50 mixture. Closed hypotheses: each conditional point vs equal mix of other two, floor=1/2. Do not impute missing issues, fills, or graded outcomes. No money or deployment authority."
+}

@@ -554,7 +554,6 @@ pub(crate) fn event(
         }
         Event::RfqSignal {
             origin,
-            listing,
             side,
             qty,
             price,
@@ -590,6 +589,8 @@ pub(crate) fn event(
                 }
                 b.opt_instant(d.native_ts.as_ref(), &wall);
                 b.opt_instant(d.sending_ts.as_ref(), &wall);
+                b.flag(d.target_cost_excludes_fees.is_some());
+                b.flag(d.target_cost_excludes_fees == Some(true));
                 let mut groups = std::collections::BTreeMap::new();
                 for name in d.legs.iter().filter_map(|l| l.event_id.as_ref()) {
                     *groups.entry(name).or_insert(0usize) += 1;
@@ -603,8 +604,9 @@ pub(crate) fn event(
                         row[2] = 1.0;
                         row[3..6].copy_from_slice(&rational(grade));
                     }
-                    let claim = crate::factor::instrument(listing, leg);
-                    if let Some(book) = view.book(origin, &claim) {
+                    if let Some(book) =
+                        crate::factor::instrument(leg).and_then(|claim| view.book(origin, claim))
+                    {
                         for (i, level) in [(6, book.bids.first()), (13, book.asks.first())] {
                             if let Some(level) = level {
                                 row[i] = 1.0;

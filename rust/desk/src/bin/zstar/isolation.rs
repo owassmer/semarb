@@ -516,6 +516,22 @@ fn replay_checks_the_issued_law_at_its_original_cut_before_grading() {
     append(first + 3, m.record(reference));
     append(second, settled);
     writer.close("end").unwrap();
+    let mut cursor = Journal::audit(&dir, Some(dir.join("blobs"))).unwrap();
+    assert_eq!(cursor.advance_before(2).unwrap(), 0..0);
+    assert!(cursor.binding(0).is_err());
+    assert_eq!(cursor.advance_before(3).unwrap(), 0..1);
+    assert_eq!(cursor.binding(0).unwrap().seq, 2);
+    assert!(cursor.entries()[0].first_usable.is_none());
+    assert_eq!(cursor.advance_before(3).unwrap(), 1..1);
+    assert!(cursor.advance_before(2).is_err());
+    assert_eq!(cursor.advance_before(4).unwrap(), 1..1);
+    assert_eq!(cursor.duplicates(), 1);
+    assert!(cursor.entries()[0].grades().is_none());
+    assert_eq!(cursor.advance_before(5).unwrap(), 1..1);
+    assert!(cursor.entries()[0].grades() == Some(vec![Q::one()]));
+    let mut short = Journal::audit(&dir, Some(dir.join("blobs"))).unwrap();
+    assert!(short.advance_before(7).is_err());
+    assert_eq!(short.advance_before(6).unwrap(), 0..1);
     let mut replay = Journal::audit(&dir, Some(dir.join("blobs"))).unwrap();
     for observer in [&mut issuer, &mut replay] {
         observer.catch_up().unwrap();

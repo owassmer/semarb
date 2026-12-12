@@ -83,6 +83,40 @@ fn seven_legs_are_bound_to_their_own_books_and_stated_grade() {
     assert!(matches!(price(&other), Err(Error::GradedLeg)));
     other.legs[1] = other.legs[0].clone();
     assert!(matches!(price(&other), Err(Error::DuplicateLeg)));
+    other = d.as_ref().clone();
+    other.legs[0].listing = None;
+    assert!(matches!(price(&other), Err(Error::MissingSelection)));
+    let mut learner = latent::factor::Filter::new(latent::factor::Window::default()).unwrap();
+    let mut trade = decode(0, frame("trade_print.json", "ws/v2"))
+        .into_iter()
+        .find(|e| matches!(e, Event::TradePrint { .. }))
+        .unwrap();
+    let later = Stamp {
+        monotonic_ns: at.monotonic_ns + 100,
+        wall_ns: at.wall_ns + 100,
+    };
+    for (timestamp, expected) in [
+        (None, Err(Error::MissingClock)),
+        (Some(at.wall_ns + 15), Err(Error::Chronology)),
+        (Some(at.wall_ns + 16), Ok(())),
+    ] {
+        if let Event::TradePrint {
+            listing: parent,
+            event_ts,
+            sending_ts,
+            ..
+        } = &mut trade
+        {
+            *parent = listing.clone();
+            *event_ts = timestamp.map(view::terms::utc_from_wall_ns);
+            *sending_ts = Some(view::terms::utc_from_wall_ns(later.wall_ns));
+        }
+        assert_eq!(
+            learner.observe_print(price(d).unwrap(), later, v.cut_u64(), &trade, 15),
+            expected
+        );
+    }
+    assert_eq!(learner.parameters().scores()[3].labels, 1);
     let mut private = request[0].clone();
     if let Event::RfqSignal {
         action,

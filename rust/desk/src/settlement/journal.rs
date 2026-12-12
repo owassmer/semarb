@@ -100,6 +100,7 @@ fn prepare(
     calibration: Option<TestFamily>,
     reading: Option<intake::forecast::Reading>,
     prior: Option<intake::forecast::MarketPrior>,
+    observation: Option<intake::forecast::Observation>,
 ) -> Result<(Manifest, JointLaw, Vec<u8>), String> {
     if desk.counts().decode_errors != 0 {
         return Err("broken issuer prefix".into());
@@ -118,9 +119,36 @@ fn prepare(
         }
         None => (None, None),
     };
-    let forecast = model
+    let mut forecast = model
         .conditioned(desk.state().ok_or("no state")?, view, query, profile)
         .map_err(|e| e.to_string())?;
+    if let Some(o) = &observation {
+        let program = desk
+            .blob_store()
+            .get_verified(&o.plan_sha256)
+            .map_err(|e| e.to_string())?;
+        if u64::try_from(program.len()).map_err(|_| "program length")? != o.plan_bytes
+            || market.is_some()
+        {
+            return Err("observation program mismatch".into());
+        }
+        let claim = domain.claims().next().ok_or("empty observation domain")?;
+        let expected = super::observation::Program::parse(&program)?.derive(
+            desk,
+            (o.plan_sha256, o.plan_bytes),
+            &o.role,
+            claim.id().code(),
+            calibration.as_ref().and_then(|t| t.previous),
+        )?;
+        if expected.domain != domain
+            || &expected.observation != o
+            || Some(&expected.calibration) != calibration.as_ref()
+        {
+            return Err("forecast differs from registered program".into());
+        }
+        book_seqs.extend(expected.evidence);
+        forecast.probabilities = expected.probabilities;
+    }
     let mut seqs = forecast
         .term_records
         .iter()
@@ -182,6 +210,7 @@ fn prepare(
         sources,
         reading,
         market,
+        observation,
     };
     m.at_receipt(
         view,
@@ -198,7 +227,7 @@ pub fn archive_model(
     reading: Option<intake::forecast::Reading>,
     prior: Option<intake::forecast::MarketPrior>,
 ) -> Result<Manifest, String> {
-    let (manifest, _, bytes) = prepare(desk, domain, calibration, reading, prior)?;
+    let (manifest, _, bytes) = prepare(desk, domain, calibration, reading, prior, None)?;
     if desk.blob_store().put(&bytes).map_err(|e| e.to_string())? != manifest.model_sha256 {
         return Err("model digest".into());
     }
@@ -271,6 +300,30 @@ impl Issuer {
     pub fn desk(&self) -> &Desk {
         &self.desk
     }
+    pub fn submit_observation(
+        &self,
+        f: super::observation::Forecast,
+    ) -> Result<(u64, Manifest), String> {
+        let (manifest, _, bytes) = prepare(
+            &self.desk,
+            f.domain,
+            Some(f.calibration),
+            None,
+            None,
+            Some(f.observation),
+        )?;
+        if self
+            .desk
+            .blob_store()
+            .put(&bytes)
+            .map_err(|e| e.to_string())?
+            != manifest.model_sha256
+        {
+            return Err("model digest".into());
+        }
+        let seq = self.persist(&manifest)?;
+        Ok((seq, manifest))
+    }
     /// No live trade or custody capability. The acknowledgement is a locator,
     /// not evidence of eligibility: admission is decided at the recorded cut.
     pub fn submit(
@@ -281,14 +334,17 @@ impl Issuer {
         prior: Option<intake::forecast::MarketPrior>,
     ) -> Result<u64, String> {
         let m = archive_model(&self.desk, domain, calibration, reading, prior)?;
-        let bytes = serde_json::to_vec(&m).map_err(|e| e.to_string())?;
+        self.persist(&m)
+    }
+    fn persist(&self, m: &Manifest) -> Result<u64, String> {
+        let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
         let digest = self
             .desk
             .blob_store()
             .put(&bytes)
             .map_err(|e| e.to_string())?;
         let locator = intake::forecast::Submission {
-            kind: m.kind,
+            kind: m.kind.clone(),
             schema: m.schema,
             sha256: digest,
             bytes: u64::try_from(bytes.len()).map_err(|_| "manifest length")?,
@@ -327,6 +383,8 @@ pub struct Journal {
     entries: Vec<Entry>,
     ready: BTreeSet<usize>,
     duplicates: u64,
+    delivered: usize,
+    failed: bool,
 }
 
 impl Journal {
@@ -366,6 +424,8 @@ impl Journal {
             entries: Vec::new(),
             ready: BTreeSet::new(),
             duplicates: 0,
+            delivered: 0,
+            failed: false,
         })
     }
     pub fn desk(&self) -> &Desk {
@@ -413,6 +473,7 @@ impl Journal {
             m.calibration.clone(),
             m.reading.clone(),
             m.market.as_ref().map(|p| p.prior.clone()),
+            m.observation.clone(),
         )?;
         if expected != *m {
             return Err("issued manifest differs from replay".into());
@@ -449,7 +510,43 @@ impl Journal {
         })
     }
 
+    /// Deliver each verified issue once in receipt order. A short tail can be
+    /// retried after the writer advances, with no consumed-but-unreported range.
+    pub fn advance_before(
+        &mut self,
+        exclusive_tail: u64,
+    ) -> Result<std::ops::Range<usize>, String> {
+        if self.failed || self.desk.view().cut_u64() > exclusive_tail {
+            return Err("invalid or backwards assessment prefix".into());
+        }
+        while self.desk.view().cut_u64() < exclusive_tail {
+            self.step()?.ok_or("incomplete assessment prefix")?;
+        }
+        let range = self.delivered..self.entries.len();
+        self.delivered = range.end;
+        Ok(range)
+    }
+
+    pub fn binding(&self, index: usize) -> Result<&IssuedLaw, String> {
+        if self.failed {
+            return Err("invalid assessment prefix".into());
+        }
+        self.entries
+            .get(index)
+            .map(|x| &x.issue)
+            .ok_or_else(|| "no such physical issue".into())
+    }
+
     pub fn step(&mut self) -> Result<Option<u64>, String> {
+        if self.failed {
+            return Err("invalid assessment prefix".into());
+        }
+        self.failed = true;
+        let result = self.step_checked();
+        self.failed = result.is_err();
+        result
+    }
+    fn step_checked(&mut self) -> Result<Option<u64>, String> {
         let expected = self.desk.view().cut_u64();
         let Some(out) = self.desk.step_with_events().map_err(|e| e.to_string())? else {
             return Ok(None);
@@ -475,6 +572,28 @@ impl Journal {
                 manifest_sha256: reference.0,
                 manifest: m,
             };
+            if issue.manifest.observation.is_some() {
+                let test = issue
+                    .manifest
+                    .calibration
+                    .as_ref()
+                    .ok_or("missing observation family")?;
+                let prev = self.entries.iter().rev().find(|x| {
+                    x.issue
+                        .manifest
+                        .calibration
+                        .as_ref()
+                        .is_some_and(|h| h.protocol == test.protocol)
+                });
+                if test.previous != prev.map(|x| x.issue.manifest_sha256)
+                    || prev.is_some_and(|x| {
+                        x.issue.seq >= issue.manifest.cut
+                            || x.issue.manifest.close_wall_ns >= issue.manifest.close_wall_ns
+                    })
+                {
+                    return Err("repeated window or disconnected observation protocol".into());
+                }
+            }
             let entry = self.verify(issue)?;
             let i = self.entries.len();
             for (j, c) in entry.forecast.domain.claims.iter().enumerate() {
@@ -539,7 +658,10 @@ impl Journal {
                             return Err("settlement denomination mismatch".into());
                         }
                         entry.resolved[j] = Some((seq, fix.unit.quantity(&fix.value)));
-                        if entry.resolved.iter().all(Option::is_some) {
+                        // Do not optimize an unrelated neural score for a source model.
+                        if entry.issue.manifest.observation.is_none()
+                            && entry.resolved.iter().all(Option::is_some)
+                        {
                             self.ready.insert(i);
                         }
                     }
@@ -552,7 +674,7 @@ impl Journal {
     /// Reconstruct the full pre-issue sequence from actual receipts, not a
     /// user-supplied selection of favorable labels or bets.
     pub fn assessment(&self, index: usize) -> Result<ShadowAssessment, String> {
-        let current = self.entries.get(index).ok_or("no issue")?.issue.clone();
+        let current = self.binding(index)?.clone();
         let protocol = current
             .manifest
             .calibration
@@ -611,7 +733,7 @@ impl Journal {
         compiled: &NativeDomain,
         reading: Option<&intake::forecast::Reading>,
     ) -> Result<CheckedAssessment, String> {
-        if tape != self.tape || evidence_cut == 0 || evidence_cut > issue_seq {
+        if self.failed || tape != self.tape || evidence_cut == 0 || evidence_cut > issue_seq {
             return Err("foreign tape or acausal receipt".into());
         }
         let i = self
@@ -650,6 +772,14 @@ impl Journal {
             return Err("different physical issue chain".into());
         }
         let witness = audit.assessment(i)?;
+        if let Some(o) = &witness.current.manifest.observation {
+            let bytes = self
+                .desk
+                .blob_store()
+                .get_verified(&o.plan_sha256)
+                .map_err(|e| e.to_string())?;
+            super::observation::Program::parse(&bytes)?.check_population(&witness)?;
+        }
         if witness
             .history
             .iter()

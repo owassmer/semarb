@@ -4,12 +4,14 @@
 //! observable. Independent noise includes the spread and unshared innovations.
 mod copula;
 mod driver;
+mod fixing;
 mod learn;
 pub use driver::{Binding, Source};
+pub use fixing::Average;
 
 use crate::projection::real;
 pub use copula::{Estimate, Exposure, Integration};
-use exact::name::{Agreement, Scoped};
+use exact::name::Agreement;
 use exact::num::{Cmp, Q};
 use exact::schema::Side;
 pub use learn::{Action, Execution, Exposure as ExecutionTicket, Scores, WorkingOrders};
@@ -32,6 +34,7 @@ pub enum Error {
     StaleBook,
     ConflictingGrade,
     GradedLeg,
+    MissingClock,
 }
 
 fn count(n: usize) -> f64 {
@@ -49,10 +52,11 @@ fn unit(q: &Q) -> Result<f64, Error> {
 
 type Market = (String, Key);
 
-// Both settlement and the recurrent encoder join a leg to its current public
-// book through the parent's registry; no ticker parsing or venue dispatch.
-pub(crate) fn instrument(parent: &Agreement, leg: &view::RfqLegSelection) -> Agreement {
-    Agreement::of(Scoped::of(parent.id().registry(), leg.market_id.as_bytes()))
+/// The venue adapter, not the statistical model, resolves leg identities.
+pub(crate) fn instrument(leg: &view::RfqLegSelection) -> Option<&Agreement> {
+    leg.listing
+        .as_ref()
+        .filter(|m| !leg.market_id.is_empty() && m.id().code() == leg.market_id.as_bytes())
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +177,7 @@ pub struct Filter {
     first_sequence: u64,
     parameters: Parameters,
     drivers: driver::Drivers,
+    quotes: fixing::Quotes,
     books: BTreeMap<Market, Mark>,
     last_seq: Option<u64>,
 }
@@ -188,6 +193,7 @@ impl Filter {
             first_sequence: 0,
             parameters: Parameters::default(),
             drivers: driver::Drivers::default(),
+            quotes: fixing::Quotes::default(),
             books: BTreeMap::new(),
             last_seq: None,
         })
@@ -242,6 +248,7 @@ impl Filter {
     pub fn reset_session(&mut self) {
         self.books.clear();
         self.drivers.reset();
+        self.quotes = fixing::Quotes::default();
     }
 
     fn mark(&mut self, book: &Book, snapshot: bool) -> Result<(), Error> {
@@ -369,6 +376,21 @@ impl Filter {
         if let Event::BookSnapshot {
             origin,
             listing,
+            extent: exact::schema::BookExtent::Top,
+            ..
+        } = event
+        {
+            if let Some(q) = view.top_quote(origin, listing).filter(|q| q.cut == seq) {
+                self.quotes.update(
+                    (origin.clone(), scoped_key(listing.id())),
+                    q,
+                    self.window.lookback_ns,
+                )?;
+            }
+        }
+        if let Event::BookSnapshot {
+            origin,
+            listing,
             extent: exact::schema::BookExtent::Full,
             ..
         }
@@ -471,20 +493,14 @@ impl Filter {
         let mut source_seqs = BTreeSet::new();
         let mut widths = Vec::new();
         for leg in &details.legs {
-            if leg.market_id.is_empty() {
-                return Err(Error::MissingSelection);
-            }
-            if !seen.insert(&leg.market_id) {
-                return Err(Error::DuplicateLeg);
-            }
-            let claim = instrument(parent, leg);
-            if claim == *parent {
+            let claim = instrument(leg).ok_or(Error::MissingSelection)?;
+            if !seen.insert(scoped_key(claim.id())) || claim == parent {
                 return Err(Error::DuplicateLeg);
             }
             let select_yes = leg.side.ok_or(Error::MissingSide)? == Side::Buy;
             let mut loadings = BTreeMap::new();
             let yes = if let Some(fix) = &leg.yes_settlement_value {
-                if let Some(other) = view.payout_fix(&claim) {
+                if let Some(other) = view.payout_fix(claim) {
                     if other.disputed
                         || other.preliminary
                         || other.unit.quantity(&other.value) != *fix
@@ -503,10 +519,10 @@ impl Filter {
                 });
                 unit(fix)?
             } else {
-                if view.payout_fix(&claim).is_some() {
+                if view.payout_fix(claim).is_some() {
                     return Err(Error::ConflictingGrade);
                 }
-                let book = view.book(origin, &claim).ok_or(Error::UnknownBook)?;
+                let book = view.book(origin, claim).ok_or(Error::UnknownBook)?;
                 let key = (origin.to_owned(), scoped_key(claim.id()));
                 let m = self.books.get(&key).ok_or(Error::InvalidTouch)?;
                 let age = now
@@ -607,6 +623,7 @@ impl Filter {
         stamp: Stamp,
         seq: u64,
         event: &Event,
+        delay_ns: u64,
     ) -> Result<(), Error> {
         let Event::TradePrint {
             origin,
@@ -614,6 +631,8 @@ impl Filter {
             price,
             trade_id,
             qty,
+            event_ts,
+            sending_ts,
             ..
         } = event
         else {
@@ -625,9 +644,24 @@ impl Filter {
         {
             return Err(Error::MissingSelection);
         }
+        // The print may have entered the network BEFORE the observation.
+        // Compare the entire native timestamp interval, not just tape order.
+        let when = event_ts.as_ref().ok_or(Error::MissingClock)?;
+        let eligible = prediction
+            .issued_at
+            .wall_ns
+            .checked_add(delay_ns)
+            .ok_or(Error::Chronology)?;
         if prediction.issued.at < self.first_sequence
-            || stamp.monotonic_ns <= prediction.issued_at.monotonic_ns
-            || stamp.wall_ns <= prediction.issued_at.wall_ns
+            || stamp
+                .monotonic_ns
+                .checked_sub(prediction.issued_at.monotonic_ns)
+                .is_none_or(|elapsed| elapsed <= delay_ns)
+            || stamp.wall_ns <= eligible
+            || !view::terms::utc_from_wall_ns(eligible).strictly_before(when)
+            || sending_ts
+                .as_ref()
+                .is_some_and(|sent| sent.strictly_before(when))
             || self.last_seq.is_some_and(|s| s > seq)
         {
             return Err(Error::Chronology);
