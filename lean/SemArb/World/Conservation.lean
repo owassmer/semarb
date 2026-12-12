@@ -38,6 +38,51 @@ theorem reconstruction_append (before after : List ℚ) :
 theorem position_transition (position change : ℚ) :
     position + change - position = change := by ring
 
+/-- A claim is a quantity of the source-defined unit payoff plus its fixed cash entitlement.
+The latter is neither settled cash nor acquisition cost. -/
+def claimValue (quantity cashEntitlement unitPayoff : ℚ) : ℚ :=
+  quantity * unitPayoff + cashEntitlement
+
+theorem claim_value_add (quantity cashEntitlement changeQuantity changeEntitlement unitPayoff : ℚ) :
+    claimValue (quantity + changeQuantity) (cashEntitlement + changeEntitlement) unitPayoff =
+      claimValue quantity cashEntitlement unitPayoff +
+        claimValue changeQuantity changeEntitlement unitPayoff := by
+  unfold claimValue
+  ring
+
+/-- Opposite quantities do not dispose of the claim's fixed cash entitlement. -/
+theorem claim_value_zero_quantity (cashEntitlement unitPayoff : ℚ) :
+    claimValue 0 cashEntitlement unitPayoff = cashEntitlement := by simp [claimValue]
+
+/-- Prepaying the complement's collateral and retaining that fixed payoff gives the same
+surplus as the signed sale. The full payout is present once in the claim and once in its cost. -/
+theorem complementary_claim_surplus (quantity fullPayout price payoff : ℚ) :
+    claimValue (-quantity) (quantity * fullPayout) payoff -
+        quantity * (fullPayout - price) = quantity * (price - payoff) := by
+  unfold claimValue
+  ring
+
+/-- Each application is a signed, uniquely identified cash credit to this entitlement. -/
+def unsettledCash (entitlement : ℚ) (applications : List ℚ) : ℚ :=
+  entitlement - applications.sum
+
+theorem cash_applications_conserve (cash entitlement : ℚ) (applications : List ℚ) :
+    cash + applications.sum + unsettledCash entitlement applications = cash + entitlement := by
+  unfold unsettledCash
+  ring
+
+/-- At the governing settlement payoff, disposing of a claim creates the corresponding cash
+entitlement. Its receipt moves value from pending cash to settled cash exactly once. Applying
+this identity to an ordinary market-price change would require a source entitlement that the
+price change itself does not create. -/
+theorem claim_settlement_conserves (cash pending applied unitPayoff : ℚ)
+    (quantity entitlement nextQuantity nextEntitlement : ℚ) :
+    (cash + applied) +
+        (pending + claimValue quantity entitlement unitPayoff -
+          claimValue nextQuantity nextEntitlement unitPayoff - applied) +
+        claimValue nextQuantity nextEntitlement unitPayoff =
+      cash + pending + claimValue quantity entitlement unitPayoff := by ring
+
 /-- A complete source stream must begin at account inception and cover the requested cut. -/
 structure Coverage where
   stream : Nat

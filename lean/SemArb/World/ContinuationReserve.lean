@@ -305,6 +305,70 @@ theorem cumulative_cap_step (cap paid paid' : ℚ) (hpaid : paid ≤ cap)
     max_eq_right (by linarith : 0 ≤ cap - paid)]
   ring
 
+/-- A source-confirmed reduction of the cumulative cap releases only its decrease. Executed
+but unposted principal and fees remain in `cap' - paid'`; a terminal status is not a payment. -/
+theorem cumulative_cap_shrink_step (cap cap' paid paid' : ℚ)
+    (hcap : cap' ≤ cap) (hpaid : paid ≤ cap) (hpaid' : paid' ≤ cap') :
+    (paid' - paid) + max 0 (cap' - paid') ≤ max 0 (cap - paid) := by
+  rw [max_eq_right (sub_nonneg.mpr hpaid'), max_eq_right (sub_nonneg.mpr hpaid)]
+  linarith
+
+/-- A fill transfers its incurred debit into the unposted obligation. Only actual cash posting
+removes that obligation. The debit bound comes from the original posting law, including its
+price-improvement and rounding conditions, rather than from the observed payment. -/
+theorem fixed_lot_delayed_step (remaining filled : ℕ)
+    (atomic pending incurred posted : ℚ) (hfill : filled ≤ remaining)
+    (hincurred : incurred ≤ (filled : ℚ) * atomic) :
+    posted + ((remaining - filled : ℕ) : ℚ) * atomic +
+        (pending + incurred - posted) ≤ (remaining : ℚ) * atomic + pending := by
+  rw [Nat.cast_sub hfill]
+  nlinarith
+
+/-- The keeper's actual rounded fill law discharges the incurred-debit premise. Existing
+price-improvement lemmas may first bound a better-price fill by this limit-price debit. -/
+theorem keeper_delayed_step (law : KeeperPostingLaw) (outlay price : ℚ)
+    (remaining filled : ℕ) (pending posted : ℚ) (hfill : filled ≤ remaining) :
+    posted + ((remaining - filled : ℕ) : ℚ) * law.atomicFillDebit outlay price +
+        (pending + law.fillAlignedDebit outlay price ((filled : ℚ) * law.minFillQty) - posted) ≤
+      (remaining : ℚ) * law.atomicFillDebit outlay price + pending :=
+  fixed_lot_delayed_step remaining filled _ pending _ posted hfill
+    (law.fillAlignedDebit_le_mul_atomic outlay price filled)
+
+/-- Composition is coordinatewise in one pool and accounting unit. The same component list
+must own both the actual debit and each reserve; this is not cross-currency netting. -/
+theorem component_step {I : Type*} (components : List I) (before debit after : I → ℚ)
+    (hstep : ∀ i ∈ components, debit i + after i ≤ before i) :
+    (components.map debit).sum + (components.map after).sum ≤
+      (components.map before).sum := by
+  induction components with
+  | nil => simp
+  | cons i rest ih =>
+    have hi := hstep i (List.mem_cons_self ..)
+    have hr := ih (fun j hj => hstep j (List.mem_cons_of_mem i hj))
+    simp only [List.map_cons, List.sum_cons]
+    linarith
+
+/-- Unchanged obligations cancel from the local transition inequality, however many unrelated
+orders or positions exist. Their aggregate is retained, not recomputed from a smaller universe. -/
+theorem frame_step (before debit after frame : ℚ) (hstep : debit + after ≤ before) :
+    debit + (frame + after) ≤ frame + before := by linarith
+
+/-- Source-derived cumulative posting caps supply a reserve on the original transition
+relation. `hbound` concerns every source-admissible state, including every future posting prefix;
+checking only observed payments does not establish it. `hposting` binds actual cash evolution,
+and `hcap` permits a smaller cap only when the source continuation has genuinely contracted. -/
+theorem reserve_of_cumulative_cap {edge : S → Cash P → S → Prop}
+    (cap paid : S → Cash P) (hbound : ∀ s p, paid s p ≤ cap s p)
+    (hposting : ∀ s d t, edge s d t → ∀ p, paid t p = paid s p + d p)
+    (hcap : ∀ s d t, edge s d t → ∀ p, cap t p ≤ cap s p) :
+    Reserve edge (fun s p => cap s p - paid s p) where
+  nonneg := fun s p => sub_nonneg.mpr (hbound s p)
+  step := by
+    intro s d t he p
+    have hp := hposting s d t he p
+    have hc := hcap s d t he p
+    linarith
+
 /-- At the greatest affordable release, a worst remaining prefix leaves exactly zero cash. -/
 theorem maximal_release (next : Successors S P) (n : ℕ) (s : S) (p : P)
     (cash released : ℚ) :

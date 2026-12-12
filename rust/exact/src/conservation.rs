@@ -17,6 +17,7 @@ use crate::amount::{Inputs, ScalarExpr};
 use crate::certificate::{RejectReason, Verdict, WitnessKind, WitnessLoc};
 use crate::num::{Cmp, Q};
 use crate::opt::Opt;
+use crate::schema::Side;
 
 /// The accounting coordinate being checked. All arithmetic stays in that coordinate's unit.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,162 @@ pub fn check_posting_uniqueness(keys: &[PostingKey]) -> Verdict<usize> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PositionChange {
     pub quantity: Q,
+}
+
+/// A position in a declared unit payoff, together with its fixed cash entitlement.
+///
+/// The entitlement is part of the contract claim, not settled cash or acquisition cost. For
+/// example, a prepaid complementary claim can have negative `quantity` and a positive fixed
+/// entitlement. Equal and opposite quantities do not erase that entitlement. Both coordinates
+/// must come from the governing position law and its recorded occurrences.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClaimPosition {
+    pub quantity: Q,
+    pub cash_entitlement: Q,
+}
+
+/// Evaluate the position at a source-defined unit payoff or mark. There is no independently
+/// stored marked-value coordinate which can disagree with the position being valued. The unit
+/// payoff may itself be nonlinear, signed, path dependent, or a graded settlement amount.
+pub fn claim_value(position: &ClaimPosition, unit_payoff: &Q) -> Q {
+    position
+        .quantity
+        .mul(unit_payoff)
+        .add(&position.cash_entitlement)
+}
+
+/// Apply a source-defined change to the same claim coordinates. In particular, a zero net
+/// quantity does not silently dispose of the position's fixed cash entitlement.
+pub fn claim_after(position: &ClaimPosition, change: &ClaimPosition) -> ClaimPosition {
+    ClaimPosition {
+        quantity: position.quantity.add(&change.quantity),
+        cash_entitlement: position.cash_entitlement.add(&change.cash_entitlement),
+    }
+}
+
+/// The claim purchased by a fully collateralized binary order. This is the same contract
+/// convention as `funding::binary_unit_outlay`: a sell pays for the complementary claim.
+/// Its fixed entitlement must accompany the negative unit-payoff quantity. It is not a cash
+/// credit available to fund another order before the governing release permits that credit.
+pub fn funded_binary_claim(side: Side, quantity: &Q, full_payout: &Q) -> Verdict<ClaimPosition> {
+    if quantity.is_negative() {
+        return Verdict::Rejected {
+            reason: RejectReason::NegativeQuantity,
+        };
+    }
+    if !full_payout.is_positive() {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        };
+    }
+    let checked = match side {
+        Side::Buy => ClaimPosition {
+            quantity: quantity.clone(),
+            cash_entitlement: Q::zero(),
+        },
+        Side::Sell => ClaimPosition {
+            quantity: quantity.neg(),
+            cash_entitlement: quantity.mul(full_payout),
+        },
+    };
+    Verdict::Established { checked }
+}
+
+/// Interpret the original execution's declared YES/NO rights independently of its cash cost.
+/// `cash_direction` is -1 for acquisition and +1 for disposal. `position_direction` is the
+/// keeper's signed change in YES units; `no_contract` is the declared complementary-contract
+/// indicator. These are semantic fields bound to the original native intent, not values
+/// inferred from a posted amount or a current signed position.
+///
+/// The source compiler must establish the fully funded binary convention and payout unit.
+/// A commission or other acquisition charge never appears in this entitlement construction.
+pub fn binary_execution_claim(
+    native_quantity: &Q,
+    cash_direction: &Q,
+    position_direction: &Q,
+    no_contract: &Q,
+    full_payout: &Q,
+) -> Verdict<ClaimPosition> {
+    let one = Q::one();
+    if !matches!(cash_direction.abs().compare(&one), Cmp::Equal)
+        || !matches!(position_direction.abs().compare(&one), Cmp::Equal)
+        || (!no_contract.is_zero() && !matches!(no_contract.compare(&one), Cmp::Equal))
+    {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        };
+    }
+    let complement = !no_contract.is_zero();
+    let expected_direction = if complement {
+        cash_direction.clone()
+    } else {
+        cash_direction.neg()
+    };
+    if !matches!(position_direction.compare(&expected_direction), Cmp::Equal) {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        };
+    }
+    let side = if complement { Side::Sell } else { Side::Buy };
+    match funded_binary_claim(side, native_quantity, full_payout) {
+        Verdict::Established { checked } => {
+            if cash_direction.is_negative() {
+                Verdict::Established { checked }
+            } else {
+                Verdict::Established {
+                    checked: ClaimPosition {
+                        quantity: checked.quantity.neg(),
+                        cash_entitlement: checked.cash_entitlement.neg(),
+                    },
+                }
+            }
+        }
+        Verdict::Rejected { reason } => Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        },
+    }
+}
+
+/// The part of a source-defined cash entitlement which has not reached the cash ledger.
+/// Applications are signed cash credits, not market values. The caller supplies the unique,
+/// source-bound applications to this entitlement; their identity and posting-law checks are
+/// the same checks used for account conservation. Paying a claim moves value from this result
+/// to cash, rather than making or destroying another asset.
+pub fn unsettled_cash(entitlement: &Q, applications: &[Q]) -> Q {
+    entitlement.sub(&sum_postings(applications))
+}
+
+/// Derive the remaining liability from a checked cumulative debit cap and the actual signed
+/// debit already posted. The cap must cover every admissible cash-posting prefix under the
+/// source terms; a terminal net cost or a caller's desired reserve does not supply that fact.
+///
+/// Executions whose cash has not posted remain inside the cap. Credits decrease the signed
+/// posted debit and therefore do not prematurely discharge later liabilities. Source-confirmed
+/// reductions of the cumulative cap are checked by `check_continuation_transition` before any
+/// resulting slack is released.
+pub fn remaining_commitment(cumulative_debit_cap: &Q, posted_signed_debit: &Q) -> Verdict<Q> {
+    if cumulative_debit_cap.is_negative() {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidContinuation,
+        };
+    }
+    let remaining = cumulative_debit_cap.sub(posted_signed_debit);
+    if remaining.is_negative() {
+        Verdict::Refuted {
+            kind: WitnessKind::ReserveTransition,
+            loc: WitnessLoc::Index { index: 0 },
+            violation: remaining.neg(),
+        }
+    } else {
+        Verdict::Established { checked: remaining }
+    }
 }
 
 /// Bind the coverage witness to the actual keeper attestation being used for admission. A
@@ -335,25 +492,183 @@ pub fn check_posting_term(
     }
 }
 
+fn price_independent(expression: &ScalarExpr<usize>, price_input: usize) -> bool {
+    match expression {
+        ScalarExpr::Const { value: _ } => true,
+        ScalarExpr::Input { name } => *name != price_input,
+        ScalarExpr::Neg { a }
+        | ScalarExpr::Round {
+            mode: _,
+            quantum: _,
+            a,
+        } => price_independent(a, price_input),
+        ScalarExpr::Add { a, b }
+        | ScalarExpr::Mul { a, b }
+        | ScalarExpr::Least { a, b }
+        | ScalarExpr::Greatest { a, b } => {
+            price_independent(a, price_input) && price_independent(b, price_input)
+        }
+        ScalarExpr::DivOr { a, b, otherwise } => {
+            price_independent(a, price_input)
+                && price_independent(b, price_input)
+                && price_independent(otherwise, price_input)
+        }
+        ScalarExpr::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => {
+            price_independent(a, price_input)
+                && price_independent(b, price_input)
+                && price_independent(when_le, price_input)
+                && price_independent(otherwise, price_input)
+        }
+    }
+}
+
+/// A structural affine fragment of the already declared posting-expression language. No
+/// observed price samples establish membership: price-dependent rounding, extrema, divisors
+/// and branch conditions are refused. Source input values other than price remain fixed.
+fn price_affine(expression: &ScalarExpr<usize>, price_input: usize) -> bool {
+    match expression {
+        ScalarExpr::Const { value: _ } | ScalarExpr::Input { name: _ } => true,
+        ScalarExpr::Neg { a } => price_affine(a, price_input),
+        ScalarExpr::Add { a, b } => price_affine(a, price_input) && price_affine(b, price_input),
+        ScalarExpr::Mul { a, b } => {
+            (price_independent(a, price_input) && price_affine(b, price_input))
+                || (price_affine(a, price_input) && price_independent(b, price_input))
+        }
+        ScalarExpr::DivOr { a, b, otherwise } => {
+            price_independent(b, price_input)
+                && price_affine(a, price_input)
+                && price_affine(otherwise, price_input)
+        }
+        ScalarExpr::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => {
+            price_independent(a, price_input)
+                && price_independent(b, price_input)
+                && price_affine(when_le, price_input)
+                && price_affine(otherwise, price_input)
+        }
+        ScalarExpr::Least { .. } | ScalarExpr::Greatest { .. } | ScalarExpr::Round { .. } => {
+            price_independent(expression, price_input)
+        }
+    }
+}
+
+struct QuotedOccurrence<'a> {
+    occurrence: &'a Occurrence,
+    price_input: usize,
+    price: &'a Q,
+}
+
+impl Inputs<usize> for QuotedOccurrence<'_> {
+    fn value(&self, input: &usize) -> Q {
+        if *input == self.price_input {
+            self.price.clone()
+        } else {
+            self.occurrence.inputs[*input].clone()
+        }
+    }
+}
+
+/// Check a governing principal law against an independently established position claim.
+/// The source compiler must establish that the declared quote input prices this unit payoff,
+/// and bind the claim and principal posting to the same native occurrence and asset. The
+/// expected entitlement comes from the governing claim rights, never from the debit's constant
+/// term: a nonrefundable acquisition charge is not an asset.
+///
+/// Structural affinity establishes the identity for every rational quote. Evaluations at zero
+/// and one then extract its coefficients; they are not empirical evidence of that identity.
+/// Both coefficients must match: principal cash is `-quantity * price - cash_entitlement`.
+/// A zero-principal futures posting with a nonzero position, a wrong position quantity,
+/// a fee mixed into principal, or a nonlinear principal cannot masquerade as this funded claim.
+pub fn check_principal_claim(
+    posting: &TermPosting,
+    occurrence: &Occurrence,
+    term: &PostingTerm,
+    price_input: usize,
+    expected: &ClaimPosition,
+) -> Verdict<ClaimPosition> {
+    match check_posting_term(posting, occurrence, term) {
+        Verdict::Established { checked: _ } => {}
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            };
+        }
+    }
+    if price_input >= term.input_count {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidIndex,
+        };
+    }
+    if !price_affine(&term.expression, price_input) {
+        return Verdict::Rejected {
+            reason: RejectReason::InvalidBasis,
+        };
+    }
+    let zero = Q::zero();
+    let one = Q::one();
+    let at_zero = term.expression.eval(&QuotedOccurrence {
+        occurrence,
+        price_input,
+        price: &zero,
+    });
+    let at_one = term.expression.eval(&QuotedOccurrence {
+        occurrence,
+        price_input,
+        price: &one,
+    });
+    let mismatch = at_one.sub(&at_zero).add(&expected.quantity);
+    if !mismatch.is_zero() {
+        return Verdict::Refuted {
+            kind: WitnessKind::PostingTermMismatch,
+            loc: WitnessLoc::Pair {
+                primary: price_input,
+                secondary: 0,
+            },
+            violation: mismatch.abs(),
+        };
+    }
+    let mismatch = at_zero.add(&expected.cash_entitlement);
+    if !mismatch.is_zero() {
+        return Verdict::Refuted {
+            kind: WitnessKind::PostingTermMismatch,
+            loc: WitnessLoc::Pair {
+                primary: price_input,
+                secondary: 1,
+            },
+            violation: mismatch.abs(),
+        };
+    }
+    Verdict::Established {
+        checked: expected.clone(),
+    }
+}
+
 /// Check one declared continuation edge. A positive `signed_debit` consumes cash and a negative
 /// value is a credit. Nonnegative successor reserve and the Bellman inequality are both checked;
 /// success returns precisely the slack that may be released on this edge.
 pub fn check_continuation_transition(before: &Q, signed_debit: &Q, after: &Q) -> Verdict<Q> {
-    if before.is_negative() || after.is_negative() {
+    if after.is_negative() {
         return Verdict::Rejected {
             reason: RejectReason::InvalidContinuation,
         };
     }
-    let slack = before.sub(&signed_debit.add(after));
-    if slack.is_negative() {
-        Verdict::Refuted {
-            kind: WitnessKind::ReserveTransition,
-            loc: WitnessLoc::Index { index: 0 },
-            violation: slack.neg(),
-        }
-    } else {
-        Verdict::Established { checked: slack }
-    }
+    remaining_commitment(before, &signed_debit.add(after))
 }
 
 /// Exact signed cash evolution, checking cash and maintenance after *every* posting prefix.
