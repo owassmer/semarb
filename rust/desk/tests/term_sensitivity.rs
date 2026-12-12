@@ -2343,7 +2343,44 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
     let today = utc("2026-12-10T06:00:00Z");
     let cb_hist_at = utc("2024-12-03T00:17:48Z");
 
-    let pmus_base = eval_pmus(&pmus_fix, &pmus_raw, &today);
+    let (
+        pmus_base,
+        (kalshi_base, kalshi_frac_base),
+        (cb_hist_base, cb_now_btc_base, cb_now_fut_base),
+        (ibkr_base, ibkr_small_room_base),
+        mut tested_ids,
+    ) = std::thread::scope(|s| {
+        let h_pmus = s.spawn(|| eval_pmus(&pmus_fix, &pmus_raw, &today));
+        let h_kalshi = s.spawn(|| {
+            (
+                eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)),
+                eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50")),
+            )
+        });
+        let h_cb = s.spawn(|| {
+            (
+                eval_coinbase(&cb_fix, &cb_raw, "USDT-USD", &cb_hist_at, "0.010012911902881"),
+                eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000"),
+                eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000"),
+            )
+        });
+        let h_ibkr = s.spawn(|| {
+            (
+                eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"),
+                eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, parse_q("2.00"), "0.50"),
+            )
+        });
+        let h_post =
+            s.spawn(|| posting_formula_mutation_controls(&pmus_raw, &kalshi_raw, &cb_raw, &ibkr_raw));
+        (
+            h_pmus.join().expect("pmus baseline"),
+            h_kalshi.join().expect("kalshi baseline"),
+            h_cb.join().expect("coinbase baseline"),
+            h_ibkr.join().expect("ibkr baseline"),
+            h_post.join().expect("posting controls"),
+        )
+    });
+
     pmus_base
         .native_funding
         .as_ref()
@@ -2354,7 +2391,6 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         "pmus baseline: {}",
         pmus_base.replay_detail
     );
-    let kalshi_base = eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500));
     kalshi_base
         .native_funding
         .as_ref()
@@ -2365,32 +2401,14 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         "kalshi baseline: {}",
         kalshi_base.replay_detail
     );
-    let kalshi_frac_base = eval_kalshi(&kalshi_fix, &kalshi_raw, &today, parse_q("0.50"));
     assert_eq!(kalshi_frac_base.replay_failures, 0);
-    let cb_hist_base = eval_coinbase(
-        &cb_fix,
-        &cb_raw,
-        "USDT-USD",
-        &cb_hist_at,
-        "0.010012911902881",
-    );
     assert_eq!(
         cb_hist_base.replay_failures, 0,
         "cb hist baseline: {}",
         cb_hist_base.replay_detail
     );
-    let cb_now_btc_base = eval_coinbase(&cb_fix, &cb_raw, "BTC-USD", &today, "1000");
     assert_eq!(cb_now_btc_base.replay_failures, 0);
-    let cb_now_fut_base = eval_coinbase(&cb_fix, &cb_raw, "BIP-20DEC30-CDE", &today, "50000");
     assert_eq!(cb_now_fut_base.replay_failures, 0);
-    let ibkr_base = eval_ibkr(
-        &ibkr_fix,
-        &ibkr_raw,
-        &kalshi_raw,
-        &today,
-        Q::from_u64(500),
-        "0.50",
-    );
     assert_eq!(
         ibkr_base.replay_failures, 0,
         "ibkr baseline: {}",
@@ -2405,33 +2423,20 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         "IBKR vs Kalshi cross-venue scope must certify surplus via unmodified desk::decide! got: {}",
         ibkr_base.consumer_metric
     );
-    let ibkr_small_room_base = eval_ibkr(
-        &ibkr_fix,
-        &ibkr_raw,
-        &kalshi_raw,
-        &today,
-        parse_q("2.00"),
-        "0.50",
-    );
     assert_eq!(ibkr_small_room_base.replay_failures, 0);
 
-    let mut tested_ids =
-        posting_formula_mutation_controls(&pmus_raw, &kalshi_raw, &cb_raw, &ibkr_raw);
-    println!(
-        "| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Exact term/funding consumer Baseline -> Mutated -> Restored |"
-    );
-    println!("|---|---|---|---|---|");
-
-    let mut record_row = |venue: &str,
-                          term_id: &str,
-                          mutation: &str,
-                          base: &EvalSnapshot,
-                          mutated: &EvalSnapshot,
-                          restored: &EvalSnapshot,
-                          expect_replay_break: bool,
-                          expect_consumer_move: bool| {
-        tested_ids.insert(term_id.to_owned());
-        println!(
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_format_row(
+        venue: &str,
+        term_id: &str,
+        mutation: &str,
+        base: &EvalSnapshot,
+        mutated: &EvalSnapshot,
+        restored: &EvalSnapshot,
+        expect_replay_break: bool,
+        expect_consumer_move: bool,
+    ) -> (String, String) {
+        let line = format!(
             "| {venue} | `{term_id}` | {mutation} | {} -> {} -> {} | {} -> {} -> {} |",
             base.replay_detail,
             mutated.replay_detail,
@@ -2467,7 +2472,31 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
                 mutated.consumer_metric
             );
         }
-    };
+        (term_id.to_owned(), line)
+    }
+
+    let (pmus_rows, kalshi_rows, cb_rows, ibkr_rows, cross_rows) = std::thread::scope(|scope| {
+        let h_pmus = scope.spawn(|| {
+            let mut rows = Vec::new();
+            let mut record_row = |venue: &str,
+                                  term_id: &str,
+                                  mutation: &str,
+                                  base: &EvalSnapshot,
+                                  mutated: &EvalSnapshot,
+                                  restored: &EvalSnapshot,
+                                  expect_replay_break: bool,
+                                  expect_consumer_move: bool| {
+                rows.push(verify_and_format_row(
+                    venue,
+                    term_id,
+                    mutation,
+                    base,
+                    mutated,
+                    restored,
+                    expect_replay_break,
+                    expect_consumer_move,
+                ));
+            };
 
     // --- POLYMARKET US (7 terms, 11 mutations) ---
     {
@@ -2805,6 +2834,31 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         );
     }
 
+            rows
+        });
+
+        let h_kalshi = scope.spawn(|| {
+            let mut rows = Vec::new();
+            let mut record_row = |venue: &str,
+                                  term_id: &str,
+                                  mutation: &str,
+                                  base: &EvalSnapshot,
+                                  mutated: &EvalSnapshot,
+                                  restored: &EvalSnapshot,
+                                  expect_replay_break: bool,
+                                  expect_consumer_move: bool| {
+                rows.push(verify_and_format_row(
+                    venue,
+                    term_id,
+                    mutation,
+                    base,
+                    mutated,
+                    restored,
+                    expect_replay_break,
+                    expect_consumer_move,
+                ));
+            };
+
     // --- KALSHI (7 terms, 8 mutations) ---
     {
         let m = mutate_term(&kalshi_raw, "kalshi.taker_fee_quadratic", |t| {
@@ -3048,6 +3102,31 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         );
     }
 
+            rows
+        });
+
+        let h_cb = scope.spawn(|| {
+            let mut rows = Vec::new();
+            let mut record_row = |venue: &str,
+                                  term_id: &str,
+                                  mutation: &str,
+                                  base: &EvalSnapshot,
+                                  mutated: &EvalSnapshot,
+                                  restored: &EvalSnapshot,
+                                  expect_replay_break: bool,
+                                  expect_consumer_move: bool| {
+                rows.push(verify_and_format_row(
+                    venue,
+                    term_id,
+                    mutation,
+                    base,
+                    mutated,
+                    restored,
+                    expect_replay_break,
+                    expect_consumer_move,
+                ));
+            };
+
     // --- COINBASE (8 terms, 11 mutations) ---
     {
         let m = mutate_term(&cb_raw, "coinbase.taker_fee_stablepair_usdt_usd", |t| {
@@ -3255,6 +3334,31 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         );
     }
 
+            rows
+        });
+
+        let h_ibkr = scope.spawn(|| {
+            let mut rows = Vec::new();
+            let mut record_row = |venue: &str,
+                                  term_id: &str,
+                                  mutation: &str,
+                                  base: &EvalSnapshot,
+                                  mutated: &EvalSnapshot,
+                                  restored: &EvalSnapshot,
+                                  expect_replay_break: bool,
+                                  expect_consumer_move: bool| {
+                rows.push(verify_and_format_row(
+                    venue,
+                    term_id,
+                    mutation,
+                    base,
+                    mutated,
+                    restored,
+                    expect_replay_break,
+                    expect_consumer_move,
+                ));
+            };
+
     // --- IBKR (8 terms, 8 mutations — ZERO edits to gate, scanner, or exact kernel!) ---
     {
         let m = mutate_term(&ibkr_raw, "ibkr.forecastex_taker_fee", |t| {
@@ -3453,6 +3557,31 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             true,
         );
     }
+
+            rows
+        });
+
+        let h_cross = scope.spawn(|| {
+            let mut rows = Vec::new();
+            let mut record_row = |venue: &str,
+                                  term_id: &str,
+                                  mutation: &str,
+                                  base: &EvalSnapshot,
+                                  mutated: &EvalSnapshot,
+                                  restored: &EvalSnapshot,
+                                  expect_replay_break: bool,
+                                  expect_consumer_move: bool| {
+                rows.push(verify_and_format_row(
+                    venue,
+                    term_id,
+                    mutation,
+                    base,
+                    mutated,
+                    restored,
+                    expect_replay_break,
+                    expect_consumer_move,
+                ));
+            };
 
     // --- RATE QUOTAS (4 venues: verify View::rate_quota moves on JSON mutation & restores cleanly) ---
     for (origin, term_id, raw) in [
@@ -3735,6 +3864,32 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
             true,
             true,
         );
+    }
+            rows
+        });
+
+        (
+            h_pmus.join().expect("pmus mutations"),
+            h_kalshi.join().expect("kalshi mutations"),
+            h_cb.join().expect("coinbase mutations"),
+            h_ibkr.join().expect("ibkr mutations"),
+            h_cross.join().expect("cross-venue mutations"),
+        )
+    });
+
+    println!(
+        "| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Exact term/funding consumer Baseline -> Mutated -> Restored |"
+    );
+    println!("|---|---|---|---|---|");
+    for (term_id, line) in pmus_rows
+        .into_iter()
+        .chain(kalshi_rows)
+        .chain(cb_rows)
+        .chain(ibkr_rows)
+        .chain(cross_rows)
+    {
+        tested_ids.insert(term_id);
+        println!("{line}");
     }
 
     // Mechanical completeness guard: EVERY term in rows/sources/{polymarket-us,kalshi,coinbase,ibkr}.json MUST be tested!

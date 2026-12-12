@@ -735,27 +735,31 @@ pub fn export_public_tape(
     let mut roll_paths: Vec<PathBuf> = Vec::new();
     let mut min_orig_seq_exclusive: Option<u64> = None;
 
+    let mut orig_began_env: Option<tape::record::Envelope> = None;
+
     if from_last_began {
-        let mut found_began: Option<(usize, u64)> = None;
+        let mut found_began: Option<(usize, tape::record::Envelope)> = None;
         for (idx, (_, path)) in ledgers.iter().enumerate().rev() {
             let mut sr = SegmentReader::open(path)
                 .map_err(|e| format!("scan ledger {}: {e}", path.display()))?;
-            let mut last_in_file: Option<u64> = None;
+            let mut last_in_file: Option<tape::record::Envelope> = None;
             while let Some(env) = sr
                 .next_envelope()
                 .map_err(|e| format!("read ledger {}: {e}", path.display()))?
             {
                 if matches!(env.record, Record::Began { .. }) {
-                    last_in_file = Some(env.seq.0);
+                    last_in_file = Some(env);
                 }
             }
-            if let Some(bseq) = last_in_file {
-                found_began = Some((idx, bseq));
+            if let Some(benv) = last_in_file {
+                found_began = Some((idx, benv));
                 break;
             }
         }
-        let (began_idx, began_seq) = found_began
+        let (began_idx, benv) = found_began
             .ok_or_else(|| "export-public --from-last-began: no Record::Began found".to_owned())?;
+        let began_seq = benv.seq.0;
+        orig_began_env = Some(benv);
         min_orig_seq_exclusive = Some(began_seq);
         for (_, p) in &ledgers[began_idx..] {
             perm_paths.push(p.clone());
@@ -917,21 +921,49 @@ pub fn export_public_tape(
 
     let writer =
         TapeWriter::open(dst_dir, TapeConfig::unbounded()).map_err(|e| format!("open dst: {e}"))?;
-    let began = writer
-        .append(Record::Began {
-            run_id: 1,
-            monotonic_clock: "projected-public-export".to_owned(),
-            binary_sha256: [0u8; 32],
-        })
-        .map_err(|e| format!("append Began: {e}"))?;
     let map_path = dst_dir.join("source_seq_map.jsonl");
     let map_file =
         std::fs::File::create(&map_path).map_err(|e| format!("create source_seq_map: {e}"))?;
     let mut map_out = std::io::BufWriter::new(map_file);
+    let began_seq_out = match orig_began_env {
+        Some(orig_began) => {
+            let orig_seq = orig_began.seq.0;
+            let orig_stamp = orig_began.stamp;
+            writer
+                .append_batch_stamped(vec![(
+                    orig_stamp,
+                    orig_began.record,
+                    StorageClass::Permanent,
+                )])
+                .map_err(|e| format!("append original Began: {e}"))?;
+            let line = serde_json::json!({
+                "seq": 0u64,
+                "source_tape_id": source_tape_id,
+                "orig_seq": orig_seq,
+                "wall_ns": orig_stamp.wall_ns,
+                "monotonic_ns": orig_stamp.monotonic_ns,
+                "origin": "capture",
+                "channel": "record/began",
+                "storage_class": "permanent",
+            });
+            writeln!(map_out, "{line}").map_err(|e| format!("write Began seq map: {e}"))?;
+            0u64
+        }
+        None => {
+            let began = writer
+                .append(Record::Began {
+                    run_id: 1,
+                    monotonic_clock: "projected-public-export".to_owned(),
+                    binary_sha256: [0u8; 32],
+                })
+                .map_err(|e| format!("append Began: {e}"))?;
+            began.seq.0
+        }
+    };
 
     let mut batch: Vec<(tape::clock::Stamp, Record, StorageClass)> = Vec::with_capacity(2048);
     let mut exported_records = 0u64;
-    let mut next_projected_seq = began.seq.0 + 1;
+    let mut next_projected_seq = began_seq_out + 1;
     let mut first_orig_seq: Option<u64> = None;
     let mut last_orig_seq: Option<u64> = None;
     let mut last_emitted_orig_seq: Option<u64> = None;
@@ -1516,6 +1548,27 @@ mod keeper_projection_tests {
         assert_eq!(sum.exported_records, 1);
         assert_eq!(sum.first_orig_seq, Some(new_trade.seq.0));
         assert!(new_trade.seq.0 > began2.seq.0);
+        // Verify Seq(0) preserved the exact original Record::Began record and stamp (`macondo` #514).
+        let mut rd = TapeReader::open(&dst).expect("open dst");
+        let seq0 = rd.read_next().expect("read seq0").expect("seq0 present");
+        assert_eq!(seq0.seq.0, 0);
+        assert_eq!(seq0.stamp.wall_ns, began2.stamp.wall_ns);
+        assert_eq!(seq0.stamp.monotonic_ns, began2.stamp.monotonic_ns);
+        assert_eq!(
+            seq0.record,
+            Record::Began {
+                run_id: 2,
+                monotonic_clock: "new".to_owned(),
+                binary_sha256: [1u8; 32],
+            }
+        );
+        let map_txt =
+            std::fs::read_to_string(dst.join("source_seq_map.jsonl")).expect("read seq map");
+        assert!(has_bytes(map_txt.as_bytes(), b"\"channel\":\"record/began\""));
+        assert!(has_bytes(
+            map_txt.as_bytes(),
+            format!("\"orig_seq\":{}", began2.seq.0).as_bytes()
+        ));
 
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);

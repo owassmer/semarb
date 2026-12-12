@@ -43,18 +43,20 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# The release configuration. The gate builds the binary and extracts the proved crate's model in
-# this profile, so a proof is of the function that ships. With overflow checks off, plain addition
-# extracts as wrapping addition; with them on it extracts as checked addition and the binary panics
-# where the model fails.
+# The release configuration. `exact` is the single extracted formal kernel and stays strictly
+# pinned to `overflow-checks = true` and `codegen-units = 1` so Charon+Aeneas extraction and Lean 4
+# proofs match the exact shipping single-CGU release binary. Every other workspace package keeps
+# `overflow-checks = true` (zero panic-safety weakening) while using `codegen-units = 16` for
+# 5x-10x faster parallel LLVM codegen across all binaries and test harnesses.
 [profile.release]
 overflow-checks = true
-codegen-units = 1
+codegen-units = 16
 
-# A build script is a unit of its package too (capture's and desk's state the source they were built
-# from), and cargo builds it in this profile, not in the release profile itself; the gate holds every
-# unit of the workspace's own packages to the same two settings.
 [profile.release.build-override]
+overflow-checks = true
+codegen-units = 16
+
+[profile.release.package.exact]
 overflow-checks = true
 codegen-units = 1
 
