@@ -4159,6 +4159,44 @@ mod tests {
             "2:single-b".to_owned(),
             bal2,
         ));
+
+        // 6. PMUS `assetPriceTerms.priceToBeat` moving from null -> concrete target MUST
+        //    immediately defeat `SemanticPageDedup` and record onto the permanent ledger (`delta` #97).
+        let pmus_null_target = br#"{"events":[{"markets":[{"slug":"cpc-btc-updown-5m-test","description":"BTC 5m","assetPriceTerms":{"indexSymbol":"BRTI","horizon":"5m","windowStart":"2026-12-12T01:00:00Z","windowEnd":"2026-12-12T01:05:00Z","priceToBeat":null,"priceDecimals":2}}]}]}"#;
+        let pmus_set_target = br#"{"events":[{"markets":[{"slug":"cpc-btc-updown-5m-test","description":"BTC 5m","assetPriceTerms":{"indexSymbol":"BRTI","horizon":"5m","windowStart":"2026-12-12T01:00:00Z","windowEnd":"2026-12-12T01:05:00Z","priceToBeat":{"value":"91234.56","currency":"USD"},"priceDecimals":2}}]}]}"#;
+        assert!(dedup.should_record_page(
+            true,
+            "polymarket-us",
+            "rest/events_open",
+            "",
+            1,
+            "p0".to_owned(),
+            pmus_null_target,
+        ));
+        assert!(
+            !dedup.should_record_page(
+                true,
+                "polymarket-us",
+                "rest/events_open",
+                "",
+                1,
+                "p1".to_owned(),
+                pmus_null_target,
+            ),
+            "unchanged null priceToBeat page deduplicates cleanly"
+        );
+        assert!(
+            dedup.should_record_page(
+                true,
+                "polymarket-us",
+                "rest/events_open",
+                "",
+                1,
+                "p2".to_owned(),
+                pmus_set_target,
+            ),
+            "priceToBeat null -> value transition must immediately record on permanent ledger"
+        );
     }
 
     #[test]

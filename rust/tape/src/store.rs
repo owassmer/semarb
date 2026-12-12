@@ -306,18 +306,24 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                         ),
                     ));
                 }
-                let mut seg_runs = SeqRuns::new();
+                let mut prev_end: Option<u64> = None;
                 for &run in sealed_runs {
-                    seg_runs.insert_run(run);
-                }
-                if ledger_runs.intersects(&seg_runs) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("duplicate ledger seq in sealed receipt for ledger_{idx:08}.zst"),
-                    ));
-                }
-                for &run in sealed_runs {
+                    if let Some(pe) = prev_end {
+                        if run.start <= pe {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("overlapping seq_runs in sealed receipt for ledger_{idx:08}.zst"),
+                            ));
+                        }
+                    }
+                    if ledger_runs.intersects_run(run) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("duplicate ledger seq in sealed receipt for ledger_{idx:08}.zst"),
+                        ));
+                    }
                     ledger_runs.insert_run(run);
+                    prev_end = Some(run.end_inclusive);
                 }
                 max_ledger_idx = Some(*idx);
                 continue;
@@ -326,6 +332,8 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         let envs = if is_last {
             let recov = recover_envelopes_tail(path)?;
             if !recov.removed_empty {
+                let f = File::open(path)?;
+                flush_process(&f)?;
                 max_ledger_idx = Some(*idx);
             }
             recov.items
@@ -407,21 +415,27 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                         ),
                     ));
                 }
-                let mut seg_runs = SeqRuns::new();
+                let mut prev_end: Option<u64> = None;
                 for &run in sealed_runs {
-                    seg_runs.insert_run(run);
-                }
-                if market_runs.intersects(&seg_runs) || ledger_runs.intersects(&seg_runs) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("duplicate seq in sealed receipt for seg_{idx:08}.zst"),
-                    ));
-                }
-                for &run in sealed_runs {
+                    if let Some(pe) = prev_end {
+                        if run.start <= pe {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("overlapping seq_runs in sealed receipt for seg_{idx:08}.zst"),
+                            ));
+                        }
+                    }
+                    if market_runs.intersects_run(run) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("duplicate market seq in sealed receipt for seg_{idx:08}.zst"),
+                        ));
+                    }
                     market_runs.insert_run(run);
+                    prev_end = Some(run.end_inclusive);
                 }
-                if !seg_runs.is_empty() {
-                    closed_market_runs.insert(*idx, seg_runs);
+                if !sealed_runs.is_empty() {
+                    closed_market_runs.insert(*idx, SeqRuns::from_runs(sealed_runs));
                 }
                 last_surviving_market_idx = Some(*idx);
                 max_market_idx = Some(match max_market_idx {
@@ -438,6 +452,8 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                 market_tail_repaired = Some((*idx, last_surviving_seq));
             }
             if !recov.removed_empty {
+                let f = File::open(path)?;
+                flush_process(&f)?;
                 last_surviving_market_idx = Some(*idx);
                 max_market_idx = Some(match max_market_idx {
                     Some(m) => m.max(*idx),
@@ -507,11 +523,14 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         ));
     }
 
-    // 6. Compute combined sequence coverage and verify zero unaccounted gaps.
-    let mut all_covered = ledger_runs.clone();
-    for run in market_runs.to_vec() {
-        all_covered.insert_run(run);
-    }
+    // 6. Linear two-pointer disjoint merge across ledger and market stores, detecting ANY cross-
+    //    store duplicate seq in O(|ledger_runs| + |market_runs|) without random BTreeMap lookups.
+    let mut all_covered = ledger_runs.merge_disjoint(&market_runs).map_err(|dup| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("duplicate seq {} across ledger and market stores", dup.0),
+        )
+    })?;
     for &seq in retention.promoted.keys() {
         all_covered.insert_seq(seq);
     }
@@ -576,10 +595,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                     Some(s) => min_missing > s.0,
                     None => true,
                 };
-                let any_pinned = retention
-                    .pinned_seqs
-                    .iter()
-                    .any(|&ps| missing_runs.contains(ps));
+                let any_pinned = retention.any_pinned_in_runs(&missing_runs);
                 if after_last_market && !any_pinned {
                     Some(torn_seg_idx)
                 } else {
@@ -643,6 +659,9 @@ struct Inner {
     dir: PathBuf,
     config: TapeConfig,
     next_seq: Seq,
+    /// Highest `Seq` for which EVERY sequence number `<= durable_watermark` across both rolling
+    /// and permanent stores has been durably synced to disk (`None` if no durable record yet).
+    durable_watermark: Option<Seq>,
     stream_id_base: u64,
     ledger_segment_index: u64,
     market_segment_index: u64,
@@ -732,10 +751,16 @@ impl TapeWriter {
         let stream_id_base = (u64::from(stream_epoch) << 32) | 1;
         let enable_compactor = config.compact_rolling;
         let compactor_stop = Arc::new(AtomicBool::new(false));
+        let durable_watermark = if recov.next_seq.0 > 0 {
+            Some(Seq(recov.next_seq.0 - 1))
+        } else {
+            None
+        };
         let inner = Arc::new(Mutex::new(Inner {
             dir: dir.to_path_buf(),
             config,
             next_seq: recov.next_seq,
+            durable_watermark,
             stream_id_base,
             ledger_segment_index: recov.next_ledger_index,
             market_segment_index: recov.next_market_index,
@@ -909,7 +934,7 @@ impl TapeWriter {
                 "only transient Record::Frame records may use StorageClass::Rolling",
             ));
         }
-        self.append_inner(record, class, false, &[])
+        self.append_inner(record, class, false, &[], None)
     }
 
     /// Append a batch of pre-stamped non-durable records under a single mutex acquisition,
@@ -1067,7 +1092,7 @@ impl TapeWriter {
     /// Append a permanent record inside its own `xxHash64`-checksummed zstd frame with causal
     /// market-store barrier and `F_FULLFSYNC` before returning.
     pub fn append_durable(&self, record: Record) -> io::Result<Envelope> {
-        self.append_inner(record, StorageClass::Permanent, true, &[])
+        self.append_inner(record, StorageClass::Permanent, true, &[], None)
     }
 
     /// Append a durable permanent record while atomically pinning `evidence_seqs` so those
@@ -1077,7 +1102,32 @@ impl TapeWriter {
         record: Record,
         evidence_seqs: &[Seq],
     ) -> io::Result<Envelope> {
-        self.append_inner(record, StorageClass::Permanent, true, evidence_seqs)
+        self.append_inner(record, StorageClass::Permanent, true, evidence_seqs, None)
+    }
+
+    /// Append a durable permanent record while atomically flushing & fsyncing the rolling market
+    /// store and committing a compact `O(1)` [`RetentionRecord::EvidenceRangePin`] protecting the
+    /// ENTIRE contiguous prefix `[prefix_start ..= env.seq - 1]` (inclusive of every intervening
+    /// receipt up to physical append under the writer mutex lock).
+    pub fn append_durable_with_prefix(
+        &self,
+        record: Record,
+        prefix_start: Seq,
+    ) -> io::Result<Envelope> {
+        self.append_inner(
+            record,
+            StorageClass::Permanent,
+            true,
+            &[],
+            Some(prefix_start),
+        )
+    }
+
+    /// Highest `Seq` durably committed across BOTH rolling and permanent stores (`None` until
+    /// recovery or the first durable barrier commit succeeds).
+    pub fn durable_contiguous_watermark(&self) -> Option<Seq> {
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.durable_watermark
     }
 
     /// Durably pin `evidence_seqs` on behalf of `dependent_seq` so rolling retention promotes
@@ -1141,6 +1191,7 @@ impl TapeWriter {
         class: StorageClass,
         durable: bool,
         evidence_seqs: &[Seq],
+        prefix_start: Option<Seq>,
     ) -> io::Result<Envelope> {
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
         if guard.closed {
@@ -1157,6 +1208,41 @@ impl TapeWriter {
         if !evidence_seqs.is_empty() {
             Self::validate_evidence_seqs(&guard, evidence_seqs)?;
         }
+        let prefix_range: Option<(Seq, Seq)> = match prefix_start {
+            Some(start) => {
+                if start > guard.next_seq {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "cannot pin future prefix_start {} (next_seq={})",
+                            start.0, guard.next_seq.0
+                        ),
+                    ));
+                }
+                if start < guard.next_seq {
+                    let end = Seq(guard.next_seq.0 - 1);
+                    let run = SeqRun {
+                        start: start.0,
+                        end_inclusive: end.0,
+                    };
+                    if guard.retention.pruned_runs.intersects_run(run)
+                        || guard.retention.torn_runs.intersects_run(run)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "cannot pin prefix {}..={} containing already omitted sequence numbers",
+                                start.0, end.0
+                            ),
+                        ));
+                    }
+                    Some((start, end))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
 
         let env = Envelope {
             seq: guard.next_seq,
@@ -1179,6 +1265,22 @@ impl TapeWriter {
                 let pin_rec = RetentionRecord::EvidencePin {
                     dependent_seq: env.seq,
                     evidence_seqs: evidence_seqs.to_vec(),
+                };
+                let dir = guard.dir.clone();
+                if let Err(err) =
+                    append_retention_durable(&dir, &mut guard.retention_writer, &pin_rec)
+                {
+                    guard.needs_recovery = true;
+                    let _ = guard.retention_writer.take();
+                    return Err(err);
+                }
+                guard.retention.apply(pin_rec)?;
+            }
+            if let Some((start, end_inclusive)) = prefix_range {
+                let pin_rec = RetentionRecord::EvidenceRangePin {
+                    dependent_seq: env.seq,
+                    start,
+                    end_inclusive,
                 };
                 let dir = guard.dir.clone();
                 if let Err(err) =
@@ -1246,6 +1348,9 @@ impl TapeWriter {
 
         // Advance sequence strictly AFTER write/flush/fsync succeeds.
         guard.next_seq = env.seq.next();
+        if durable {
+            guard.durable_watermark = Some(env.seq);
+        }
         match class {
             StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
             StorageClass::Rolling => guard.open_market_runs.insert_seq(env.seq),
@@ -1349,9 +1454,15 @@ impl TapeWriter {
 
         if let Some(keep) = guard.config.retain_closed_segments {
             let segments = list_segments(&guard.dir)?;
+            // Keep any rolling segment protected by a compact `EvidenceRangePin` intact on disk
+            // in O(1) (never copying millions of frames into `retention.zst` one by one); only
+            // unpinned closed segments count toward the rolling retention window.
             let closed: Vec<(u64, PathBuf)> = segments
                 .into_iter()
-                .filter(|(idx, _)| !guard.retention.pruned_segments.contains(idx))
+                .filter(|(idx, _)| {
+                    !guard.retention.pruned_segments.contains(idx)
+                        && !Self::segment_intersects_range_pins(guard, *idx)
+                })
                 .collect();
             if closed.len() > keep {
                 let drop_count = closed.len() - keep;
@@ -1372,11 +1483,24 @@ impl TapeWriter {
         Ok(())
     }
 
+    fn segment_intersects_range_pins(guard: &Inner, seg_idx: u64) -> bool {
+        if guard.retention.pinned_ranges.is_empty() {
+            return false;
+        }
+        match guard.closed_market_runs.get(&seg_idx) {
+            Some(runs) => guard.retention.pinned_ranges.intersects(runs),
+            None => false,
+        }
+    }
+
     fn archive_promote_and_prune_locked(
         guard: &mut Inner,
         seg_idx: u64,
         seg_path: &Path,
     ) -> io::Result<()> {
+        if Self::segment_intersects_range_pins(guard, seg_idx) {
+            return Ok(());
+        }
         let (file_sha256, file_bytes) = hash_file(seg_path)?;
 
         // 1. Optional durable archival with SHA-256 verification before local pruning.
@@ -1408,20 +1532,31 @@ impl TapeWriter {
             None
         };
 
-        // 2. Promote any dependency-pinned envelopes verbatim into retention.zst before unlinking.
+        // 2. Promote any sparse individual `EvidencePin` envelopes verbatim into retention.zst
+        //    before unlinking; if an uncached legacy segment turns out to intersect a compact
+        //    `EvidenceRangePin`, keep the segment intact on disk without bloating retention.zst.
         let cached_runs = guard.closed_market_runs.get(&seg_idx);
         let needs_scan_for_pins = match cached_runs {
-            Some(runs) => guard
-                .retention
-                .pinned_seqs
-                .iter()
-                .any(|&s| runs.contains(s)),
-            None => true,
+            Some(runs) => guard.retention.any_pinned_in_runs(runs),
+            None => !guard.retention.pinned_seqs.is_empty()
+                || !guard.retention.pinned_ranges.is_empty(),
         };
 
         let dir = guard.dir.clone();
         let unpinned_runs = if needs_scan_for_pins {
             let envs = verify_closed_envelopes(seg_path)?;
+            if !guard.retention.pinned_ranges.is_empty()
+                && envs
+                    .iter()
+                    .any(|e| guard.retention.pinned_ranges.contains(e.seq))
+            {
+                let mut runs = SeqRuns::new();
+                for env in &envs {
+                    runs.insert_seq(env.seq);
+                }
+                guard.closed_market_runs.insert(seg_idx, runs);
+                return Ok(());
+            }
             let mut unpinned = SeqRuns::new();
             for env in envs {
                 if guard.retention.pinned_seqs.contains(&env.seq) {
@@ -1552,6 +1687,7 @@ impl TapeWriter {
             lw.append(&env)?;
             lw.finish()?;
             guard.next_seq = env.seq.next();
+            guard.durable_watermark = Some(env.seq);
             guard.open_ledger_runs.insert_seq(env.seq);
             Self::seal_ledger_receipt_locked(&mut guard, closed_idx)?;
             for sub in &guard.subscribers {
@@ -1809,6 +1945,120 @@ impl TapeReader {
     /// transparently verified by SHA-256 and rehydrated into the unpruned timeline.
     pub fn open_with_archive(dir: &Path, archive_dir: &Path) -> io::Result<Self> {
         Self::open_inner(dir, Some(archive_dir.to_path_buf()), None)
+    }
+
+    /// Open a tape directory directly at a specific process run starting at `began_seq`, using
+    /// sealed `seq_runs` receipts to skip earlier segments in `O(1)` without decompressing them.
+    ///
+    /// Rejects any `began_seq` that does not exist or whose record is not `Record::Began`, and
+    /// enforces strict contiguity within the requested run from `began_seq` onward (making zero
+    /// coverage assertions about runs preceding `began_seq`).
+    pub fn open_at_run(dir: &Path, began_seq: Seq) -> io::Result<Self> {
+        let mut reader = Self::open_inner(dir, None, None)?;
+        let target = began_seq.0;
+
+        // 1. Seek permanent ledger cursor via sealed `seq_runs` receipts to the segment containing
+        //    `began_seq` (or the first segment after the last sealed segment strictly below `target`).
+        let mut ledger_start_idx: Option<u64> = None;
+        let mut last_sealed_ledger_below: Option<u64> = None;
+        for (&idx, (_, _, runs)) in &reader.retention.sealed_ledgers {
+            if runs
+                .iter()
+                .any(|r| r.start <= target && target <= r.end_inclusive)
+            {
+                ledger_start_idx = Some(idx);
+                break;
+            }
+            if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                last_sealed_ledger_below = Some(idx);
+            }
+        }
+        let ledger_seek_idx = match (ledger_start_idx, last_sealed_ledger_below) {
+            (Some(idx), _) => Some(idx),
+            (None, Some(prev)) => Some(prev + 1),
+            (None, None) => None,
+        };
+        if let Some(idx) = ledger_seek_idx {
+            if idx > 0 {
+                reader.ledger.current_index = Some(idx - 1);
+            }
+        }
+
+        // 2. Seek rolling market cursor via sealed `seq_runs` receipts ONLY past segments whose
+        //    entire sequence span lies strictly below `target`. Never jump ahead to a higher
+        //    sealed segment over unreceipted earlier segments.
+        let mut last_sealed_market_below: Option<u64> = None;
+        for (&idx, (_, _, runs)) in &reader.retention.sealed_markets {
+            if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                last_sealed_market_below = Some(idx);
+            } else if runs.first().is_some_and(|r| r.start >= target) {
+                break;
+            }
+        }
+        let market_seek_idx = last_sealed_market_below.map(|prev| prev + 1);
+        if let Some(idx) = market_seek_idx {
+            if idx > 0 {
+                reader.market.current_index = Some(idx - 1);
+            }
+        }
+
+        // 3. Advance ledger cursor strictly to `began_seq` and require `Record::Began`.
+        let mut found_began: Option<Envelope> = None;
+        while let Some(env) = reader.ledger.next_envelope(
+            &reader.retention.pruned_segments,
+            &reader.retention.pruned_segment_info,
+            false,
+        )? {
+            if env.seq < began_seq {
+                continue;
+            }
+            if env.seq == began_seq {
+                if !matches!(env.record, Record::Began { .. }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "open_at_run({}) refused: record at seq {} is not Record::Began",
+                            began_seq.0, began_seq.0
+                        ),
+                    ));
+                }
+                found_began = Some(env);
+                break;
+            }
+            break;
+        }
+        let Some(began_env) = found_began else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("open_at_run({}) refused: Record::Began not found", began_seq.0),
+            ));
+        };
+
+        // 4. Advance rolling market cursor past any records `< began_seq` and drop earlier
+        //    promoted records so `read_next()` begins strictly at `began_seq`.
+        while let Some(env) = reader.market.next_envelope(
+            &reader.retention.pruned_segments,
+            &reader.retention.pruned_segment_info,
+            false,
+        )? {
+            if env.seq < began_seq {
+                continue;
+            }
+            reader.peek_market = Some(env);
+            break;
+        }
+        while let Some((&prom_seq, _)) = reader.retention.promoted.first_key_value() {
+            if prom_seq < began_seq {
+                reader.retention.promoted.pop_first();
+            } else {
+                break;
+            }
+        }
+
+        reader.peek_ledger = Some(began_env);
+        reader.started = true;
+        reader.next_expected = began_seq;
+        Ok(reader)
     }
 
     /// Override the content-addressed blob directory used when reading governing bodies.
@@ -2176,6 +2426,7 @@ mod tests {
                     listing_code: "MKT".to_owned(),
                     probabilities: vec!["0.4".to_owned(), "0.6".to_owned()],
                     weights_sha256: [9u8; 32],
+                    manifest_blob: None,
                 },
                 &[Seq(1)],
             )
@@ -3002,6 +3253,7 @@ mod tests {
                         listing_code: "KXBTC15M-26DEC11-B99000".to_owned(),
                         probabilities: vec!["0.52".to_owned(), "0.48".to_owned()],
                         weights_sha256: [3u8; 32],
+                        manifest_blob: None,
                     },
                     &[Seq(2)],
                 )
@@ -3211,6 +3463,394 @@ mod tests {
             assert_eq!(w_leg.stream_id_base(), (1u64 << 32) | 1);
             w_leg.close("stop leg").expect("close leg");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_durable_with_prefix_pins_intervening_receipts_survives_pruning_and_advances_watermark() {
+        let dir = fresh_dir("prefix-pin-watermark");
+        let cfg = TapeConfig {
+            max_segment_bytes: 64 * 1024,
+            rolling_segment_bytes: Some(2048),
+            compact_rolling: false,
+            retain_closed_segments: Some(1),
+            archive_dir: None,
+            blob_dir: None,
+        };
+        let writer = TapeWriter::open(&dir, cfg).expect("open");
+        assert_eq!(writer.durable_contiguous_watermark(), None);
+
+        let began = writer
+            .append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x11; 32],
+            })
+            .expect("began");
+        assert_eq!(began.seq, Seq(0));
+        assert_eq!(writer.durable_contiguous_watermark(), Some(Seq(0)));
+
+        // Intervening rolling frames (Seq 1..=6) before durable forecast at Seq 7.
+        for i in 1u64..=6 {
+            let env = writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"tick\":{i},\"pad\":\"{}\"}}", "x".repeat(160))
+                            .into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("rolling frame");
+            assert_eq!(env.seq, Seq(i));
+        }
+        // Watermark stays at Seq(0) until durable barrier commits.
+        assert_eq!(writer.durable_contiguous_watermark(), Some(Seq(0)));
+
+        let fc = writer
+            .append_durable_with_prefix(
+                Record::Forecast {
+                    cut: Seq(4),
+                    model_training_cut: Seq(0),
+                    listing_registry: "kalshi".to_owned(),
+                    listing_code: "KXBTC-1".to_owned(),
+                    probabilities: vec!["1/3".to_owned(), "2/3".to_owned()],
+                    weights_sha256: [0x55; 32],
+                    manifest_blob: Some(([0xAB; 32], 1234)),
+                },
+                Seq(1),
+            )
+            .expect("durable forecast with O(1) prefix pin");
+        assert_eq!(fc.seq, Seq(7));
+        assert_eq!(writer.durable_contiguous_watermark(), Some(Seq(7)));
+
+        // Stream additional unpinned rolling frames so multiple unpinned segments rotate & prune
+        // while range-pinned `seg_00000000.zst` stays intact on disk with ZERO `retention.zst`
+        // envelope-copy bloat!
+        for i in 8u64..=80 {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"after\":{i},\"pad\":\"{}\"}}", "y".repeat(200))
+                            .into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("post rolling");
+        }
+        writer.close("done").expect("close");
+
+        // Replay MUST contain EVERY single seq in [0..=7] verbatim (including intervening
+        // Seq 5 and Seq 6 after cut=4 up to physical append Seq 7!) kept intact on disk via
+        // segment-level `EvidenceRangePin` (0 promoted envelopes), while later unpinned rolling
+        // segments were pruned cleanly!
+        let mut reader = TapeReader::open(&dir).expect("reopen");
+        let mut seen = BTreeSet::new();
+        let mut saw_manifest = false;
+        while let Some(env) = reader.read_next().expect("read") {
+            seen.insert(env.seq.0);
+            if env.seq == Seq(7) {
+                if let Record::Forecast {
+                    manifest_blob: Some((sha, bytes)),
+                    ..
+                } = env.record
+                {
+                    assert_eq!(sha, [0xAB; 32]);
+                    assert_eq!(bytes, 1234);
+                    saw_manifest = true;
+                }
+            }
+        }
+        assert!(saw_manifest, "manifest_blob must survive durable round-trip");
+        for s in 0u64..=7 {
+            assert!(
+                seen.contains(&s),
+                "range-pinned evidence seq {s} must survive rolling pruning verbatim"
+            );
+        }
+        assert!(
+            dir.join(market_segment_name(0)).exists(),
+            "range-pinned seg_00000000.zst must remain intact on disk in O(1)"
+        );
+        assert_eq!(
+            reader.retention_summary().promoted_envelopes,
+            0,
+            "EvidenceRangePin must NOT bloat retention.zst with per-envelope PromotedEnvelope copies"
+        );
+        assert!(
+            reader.retention_summary().pruned_segments > 0,
+            "unpinned rolling segments after the pinned prefix must still prune cleanly"
+        );
+        // Reopening the tape after non-prefix pruning MUST also succeed cleanly!
+        let w_reopen = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("reopen after range-pin prune");
+        w_reopen.close("reopen done").expect("close reopen");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_between_rolling_sync_and_ledger_commit_preserves_durable_prefix() {
+        let dir = fresh_dir("crash-between-stores");
+        // Write Began (0), rolling frames (1..=3), and durable Forecast with prefix pin (4).
+        {
+            let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+            w.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x22; 32],
+            })
+            .expect("began");
+            for i in 1u64..=3 {
+                w.append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"r\":{i}}}").into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("rolling");
+            }
+            let fc = w
+                .append_durable_with_prefix(
+                    Record::Forecast {
+                        cut: Seq(3),
+                        model_training_cut: Seq(0),
+                        listing_registry: "kalshi".to_owned(),
+                        listing_code: "KX-CRASH".to_owned(),
+                        probabilities: vec!["1/2".to_owned(), "1/2".to_owned()],
+                        weights_sha256: [0x33; 32],
+                        manifest_blob: Some(([0xCD; 32], 512)),
+                    },
+                    Seq(1),
+                )
+                .expect("durable forecast");
+            assert_eq!(fc.seq, Seq(4));
+            assert_eq!(w.durable_contiguous_watermark(), Some(Seq(4)));
+            // Drop writer WITHOUT close() to simulate power loss right after durable forecast!
+            std::mem::drop(w);
+        }
+
+        // Simulate crash AFTER rolling sync on seq 5 (valid rolling) + partial torn garbage
+        // appended to ledger_00000000.zst (interrupted second commit before ledger fsync!).
+        {
+            let ledger_path = dir.join(ledger_segment_name(0));
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&ledger_path)
+                .expect("open ledger");
+            use std::io::Write as _;
+            f.write_all(b"\x28\xb5\x2f\xfdCORRUPT_UNCOMMITTED_FORECAST_TAIL")
+                .expect("append torn ledger tail");
+            f.sync_all().expect("sync");
+        }
+
+        // Reopen MUST cleanly truncate the uncommitted torn ledger tail while preserving the
+        // ENTIRE committed durable prefix [0..=4] across both rolling and permanent stores!
+        {
+            let w2 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("recover after crash");
+            assert_eq!(w2.next_seq(), Seq(5));
+            assert_eq!(w2.durable_contiguous_watermark(), Some(Seq(4)));
+            w2.close("recovered").expect("close");
+        }
+        let mut reader = TapeReader::open(&dir).expect("read recovered");
+        let mut seqs = Vec::new();
+        while let Some(env) = reader.read_next().expect("read") {
+            seqs.push(env.seq.0);
+        }
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5]);
+
+        // Adversarial control: corrupting a RANGE-PINNED rolling frame (Seq 3) MUST NOT be
+        // silently swallowed as TornTailDropped — TapeWriter::open MUST fail closed!
+        let dir_adv = fresh_dir("crash-pinned-refused");
+        {
+            let w = TapeWriter::open(&dir_adv, TapeConfig::unbounded()).expect("open adv");
+            w.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x44; 32],
+            })
+            .expect("began");
+            w.append_with_class(
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: b"{\"pinned\":1}".to_vec(),
+                },
+                StorageClass::Rolling,
+            )
+            .expect("rolling 1");
+            w.append_durable_with_prefix(
+                Record::Forecast {
+                    cut: Seq(1),
+                    model_training_cut: Seq(0),
+                    listing_registry: "kalshi".to_owned(),
+                    listing_code: "KX-PIN".to_owned(),
+                    probabilities: vec!["1/2".to_owned(), "1/2".to_owned()],
+                    weights_sha256: [0x77; 32],
+                    manifest_blob: None,
+                },
+                Seq(1),
+            )
+            .expect("pinned forecast");
+            std::mem::drop(w);
+        }
+        // Truncate seg_00000000.zst to corrupt bytes so pinned Seq(1) is lost on disk.
+        fs::write(dir_adv.join(market_segment_name(0)), b"\x28\xb5\x2f\xfdBAD")
+            .expect("corrupt pinned rolling seg");
+        assert!(
+            TapeWriter::open(&dir_adv, TapeConfig::unbounded()).is_err(),
+            "recovery MUST refuse TornTailDropped when a range-pinned sequence is missing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_adv);
+    }
+
+    #[test]
+    fn open_at_run_seeks_began_across_multiple_runs_and_rejects_non_began_cut() {
+        let dir = fresh_dir("open-at-run");
+        let run1_began_seq;
+        // Run 0: Began (0), rolling (1..=3), Stopped (4) -> sealed!
+        {
+            let w0 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open 0");
+            w0.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x01; 32],
+            })
+            .expect("began 0");
+            for i in 1u64..=3 {
+                w0.append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"run0\":{i}}}").into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("r0");
+            }
+            w0.close("stop 0").expect("close 0");
+        }
+        // Run 1: Began (5), rolling (6..=8), ledger frame (9), Stopped (10) -> sealed!
+        {
+            let w1 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open 1");
+            let b1 = w1
+                .append_durable(Record::Began {
+                    run_id: 2,
+                    monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: [0x02; 32],
+                })
+                .expect("began 1");
+            run1_began_seq = b1.seq;
+            assert_eq!(run1_began_seq, Seq(5));
+            for i in 6u64..=8 {
+                w1.append_with_class(
+                    Record::Frame {
+                        stream_id: w1.stream_id_base(),
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"run1\":{i}}}").into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("r1");
+            }
+            w1.append_with_class(
+                Record::Frame {
+                    stream_id: w1.stream_id_base(),
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/events_open".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: b"{}".to_vec(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("r1 ledger");
+            w1.close("stop 1").expect("close 1");
+        }
+
+        // Positive control: open_at_run(Seq(5)) starts strictly at run 1 Began and reads [5..=10].
+        let mut r1 = TapeReader::open_at_run(&dir, run1_began_seq).expect("open_at_run 5");
+        let mut got = Vec::new();
+        while let Some(env) = r1.read_next().expect("read") {
+            got.push(env.seq.0);
+        }
+        assert_eq!(got, vec![5, 6, 7, 8, 9, 10]);
+
+        // Adversarial controls: non-Began seq (Seq(6) rolling, Seq(9) ledger frame, Seq(4) Stopped)
+        // and missing future seq (Seq(999)) MUST all be rejected!
+        assert!(TapeReader::open_at_run(&dir, Seq(6)).is_err());
+        assert!(TapeReader::open_at_run(&dir, Seq(9)).is_err());
+        assert!(TapeReader::open_at_run(&dir, Seq(4)).is_err());
+        assert!(TapeReader::open_at_run(&dir, Seq(999)).is_err());
+
+        // Partial-receipt safety control: removing `retention.zst` (no sealed receipts at all, or
+        // only later receipts) MUST still find run 1 cleanly without skipping unreceipted segments,
+        // and MUST still reject any unaccounted gap inside run 1!
+        let dir_noreceipt = fresh_dir("open-at-run-no-receipt");
+        fs::create_dir_all(&dir_noreceipt).expect("mkdir");
+        for entry in fs::read_dir(&dir).expect("readdir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            if name != RETENTION_FILE && entry.path().is_file() {
+                fs::copy(entry.path(), dir_noreceipt.join(name)).expect("copy");
+            }
+        }
+        let mut r_noreceipt =
+            TapeReader::open_at_run(&dir_noreceipt, run1_began_seq).expect("open without receipts");
+        let mut got_nr = Vec::new();
+        while let Some(env) = r_noreceipt.read_next().expect("read nr") {
+            got_nr.push(env.seq.0);
+        }
+        assert_eq!(got_nr, vec![5, 6, 7, 8, 9, 10]);
+
+        // Unaccounted gap inside run 1 (remove seg_00000001.zst carrying seq 6..=8) MUST fail!
+        fs::remove_file(dir_noreceipt.join(market_segment_name(1))).expect("remove run1 seg");
+        let mut r_gap = TapeReader::open_at_run(&dir_noreceipt, run1_began_seq).expect("open gap");
+        let mut saw_gap_err = false;
+        while let Some(res) = match r_gap.read_next() {
+            Ok(Some(env)) => Some(Ok(env)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        } {
+            if res.is_err() {
+                saw_gap_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_gap_err,
+            "open_at_run MUST fail closed on an unaccounted gap inside the requested run"
+        );
+        let _ = fs::remove_dir_all(&dir_noreceipt);
         let _ = fs::remove_dir_all(&dir);
     }
 }

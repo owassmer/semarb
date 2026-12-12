@@ -121,7 +121,9 @@ pub enum Record {
         detail: String,
     },
     /// Durable prospective forecast recorded before the outcome's cut, pinning the highest cut
-    /// observed by the model weights at training time (`model_training_cut <= cut`).
+    /// observed by the model weights at training time (`model_training_cut <= cut`) and optionally
+    /// referencing an immutable content-addressed manifest blob `(sha256, bytes)` carrying full
+    /// model/reader/source lineage.
     Forecast {
         cut: Seq,
         model_training_cut: Seq,
@@ -129,6 +131,7 @@ pub enum Record {
         listing_code: String,
         probabilities: Vec<String>,
         weights_sha256: [u8; 32],
+        manifest_blob: Option<([u8; 32], u64)>,
     },
     /// A derived economic decision at an explicitly identified exclusive evidence cut. The payload is
     /// versioned by the decision compiler, contains exact rational witnesses and their source
@@ -168,6 +171,7 @@ const TAG_FORECAST: u8 = 5;
 const TAG_WORD: u8 = 6;
 const TAG_STOPPED: u8 = 7;
 const TAG_ECONOMIC_DECISION: u8 = 8;
+const TAG_FORECAST_V2: u8 = 9;
 
 fn put_u16(out: &mut Vec<u8>, val: u16) {
     out.extend_from_slice(&val.to_le_bytes());
@@ -367,6 +371,7 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             listing_code,
             probabilities,
             weights_sha256,
+            manifest_blob,
         } => {
             if probabilities.len() > MAX_FORECAST_PROBS {
                 return Err(io::Error::new(
@@ -374,7 +379,10 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
                     "forecast probabilities exceed maximum",
                 ));
             }
-            body.push(TAG_FORECAST);
+            match manifest_blob {
+                None => body.push(TAG_FORECAST),
+                Some(_) => body.push(TAG_FORECAST_V2),
+            }
             put_u64(&mut body, cut.0);
             put_u64(&mut body, model_training_cut.0);
             put_str(&mut body, listing_registry)?;
@@ -387,6 +395,10 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
                 put_str(&mut body, p)?;
             }
             body.extend_from_slice(weights_sha256);
+            if let Some((manifest_sha, manifest_bytes)) = manifest_blob {
+                body.extend_from_slice(manifest_sha);
+                put_u64(&mut body, *manifest_bytes);
+            }
         }
         Record::Word {
             said,
@@ -542,7 +554,7 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
                 detail,
             }
         }
-        TAG_FORECAST => {
+        TAG_FORECAST | TAG_FORECAST_V2 => {
             let cut = Seq(cur.u64()?);
             let model_training_cut = Seq(cur.u64()?);
             let listing_registry = cur.string()?;
@@ -550,6 +562,14 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
             let probabilities = cur.string_list(MAX_FORECAST_PROBS)?;
             let mut weights_sha256 = [0u8; 32];
             weights_sha256.copy_from_slice(cur.take(32)?);
+            let manifest_blob = if tag == TAG_FORECAST_V2 {
+                let mut sha = [0u8; 32];
+                sha.copy_from_slice(cur.take(32)?);
+                let bytes = cur.u64()?;
+                Some((sha, bytes))
+            } else {
+                None
+            };
             Record::Forecast {
                 cut,
                 model_training_cut,
@@ -557,6 +577,7 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
                 listing_code,
                 probabilities,
                 weights_sha256,
+                manifest_blob,
             }
         }
         TAG_WORD => {
@@ -678,6 +699,53 @@ mod economic_decision_tests {
         assert_eq!(
             decode_body(&framed[4..]).expect("read complete header"),
             envelope
+        );
+    }
+
+    #[test]
+    fn forecast_legacy_and_manifest_blob_roundtrip_preserve_wire_compatibility() {
+        let legacy = Envelope {
+            seq: Seq(7),
+            stamp: Stamp {
+                wall_ns: 100,
+                monotonic_ns: 200,
+            },
+            record: Record::Forecast {
+                cut: Seq(6),
+                model_training_cut: Seq(3),
+                listing_registry: "kalshi".to_owned(),
+                listing_code: "KXBTC-1".to_owned(),
+                probabilities: vec!["1/3".to_owned(), "2/3".to_owned()],
+                weights_sha256: [0x11; 32],
+                manifest_blob: None,
+            },
+        };
+        let legacy_bytes = encode_envelope(&legacy).expect("encode legacy");
+        // Tag sits at offset 4 (len) + 24 (seq + wall + mono) = 28.
+        assert_eq!(legacy_bytes[28], TAG_FORECAST);
+        assert_eq!(decode_body(&legacy_bytes[4..]).expect("decode legacy"), legacy);
+
+        let with_manifest = Envelope {
+            seq: Seq(8),
+            stamp: Stamp {
+                wall_ns: 101,
+                monotonic_ns: 201,
+            },
+            record: Record::Forecast {
+                cut: Seq(7),
+                model_training_cut: Seq(3),
+                listing_registry: "kalshi".to_owned(),
+                listing_code: "KXBTC-1".to_owned(),
+                probabilities: vec!["1/3".to_owned(), "2/3".to_owned()],
+                weights_sha256: [0x11; 32],
+                manifest_blob: Some(([0xAB; 32], 4096)),
+            },
+        };
+        let v2_bytes = encode_envelope(&with_manifest).expect("encode v2");
+        assert_eq!(v2_bytes[28], TAG_FORECAST_V2);
+        assert_eq!(
+            decode_body(&v2_bytes[4..]).expect("decode v2"),
+            with_manifest
         );
     }
 }

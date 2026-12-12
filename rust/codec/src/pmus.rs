@@ -18,7 +18,7 @@ use exact::text::Text;
 use serde_json::Value;
 use view::{
     AccountFact, Event, LifecycleKind, OrderIntent, PositionFact, PostingInputs, RfqAction,
-    SettlementClaimInput,
+    SettlementClaimInput, StatedValue,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
@@ -649,6 +649,24 @@ fn book_currency_event(channel: &str, book: &Value, slug: &str) -> Result<Vec<Ev
     })
 }
 
+fn parse_money_or_scalar_q(
+    channel: &str,
+    field: &str,
+    val: &Value,
+) -> Result<Option<Q>, DecodeError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = match val.get("value") {
+        Some(v) => v,
+        None => val,
+    };
+    if raw.is_null() || matches!(raw, Value::String(s) if s.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(parse_q_value(ORIGIN, channel, field, raw)?))
+}
+
 fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result<(), DecodeError> {
     let slug = m
         .get("slug")
@@ -710,6 +728,247 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
             value: ParamValue::Scalar { value: q },
         });
     }
+    // Public declaration timestamps (`startDate`, `endDate`).
+    for (json_key, param_code) in [
+        ("startDate", b"start_date".as_slice()),
+        ("endDate", b"end_date".as_slice()),
+    ] {
+        if let Some(ts_str) = m
+            .get(json_key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(inst) = parse_rfc3339(ORIGIN, ts_str) {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                    value: ParamValue::Instant { value: inst },
+                });
+            }
+        }
+    }
+    // Public `assetPriceTerms` declaration fields (window, source index, target/strike/range,
+    // precision). `settlementPrice` is strictly excluded from declaration terms and emitted ONLY
+    // on an orthogonal final `Event::Determination` under documented `MARKET_STATUS_RESOLVED`.
+    let mut settlement_underlying: Option<StatedValue> = None;
+    if let Some(apt) = m.get("assetPriceTerms").filter(|v| v.is_object()) {
+        if let Some(mt) = apt
+            .get("marketType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED")
+        {
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"asset_price_market_type")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(
+                        b"polymarket-us asset_price_market_type",
+                        mt.as_bytes(),
+                    )),
+                },
+            });
+        }
+        if let Some(asset_obj) = apt.get("asset").filter(|v| v.is_object()) {
+            if let Some(sym) = asset_obj
+                .get("symbol")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"asset_symbol")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"polymarket-us asset_symbol",
+                            sym.as_bytes(),
+                        )),
+                    },
+                });
+            }
+            if let Some(cls) = asset_obj
+                .get("assetClass")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "ASSET_CLASS_UNSPECIFIED")
+            {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"asset_class")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"polymarket-us asset_class",
+                            cls.as_bytes(),
+                        )),
+                    },
+                });
+            }
+        }
+        for (json_key, param_code, reg) in [
+            (
+                "indexSymbol",
+                b"index_symbol".as_slice(),
+                b"polymarket-us index_symbol".as_slice(),
+            ),
+            (
+                "horizon",
+                b"horizon".as_slice(),
+                b"polymarket-us horizon".as_slice(),
+            ),
+            (
+                "rangeKind",
+                b"range_kind".as_slice(),
+                b"polymarket-us range_kind".as_slice(),
+            ),
+            (
+                "direction",
+                b"direction".as_slice(),
+                b"polymarket-us direction".as_slice(),
+            ),
+        ] {
+            if let Some(val_s) = apt.get(json_key).and_then(Value::as_str).filter(|s| {
+                !s.is_empty()
+                    && *s != "ASSET_PRICE_RANGE_KIND_UNSPECIFIED"
+                    && *s != "ASSET_PRICE_DIRECTION_UNSPECIFIED"
+            }) {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(reg, val_s.as_bytes())),
+                    },
+                });
+            }
+        }
+        for (json_key, param_code) in [
+            ("windowStart", b"window_start".as_slice()),
+            ("windowEnd", b"window_end".as_slice()),
+        ] {
+            if let Some(ts_str) = apt
+                .get(json_key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(inst) = parse_rfc3339(ORIGIN, ts_str) {
+                    params.push(Param {
+                        quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                        value: ParamValue::Instant { value: inst },
+                    });
+                }
+            }
+        }
+        let mut asset_price_ccy: Option<&str> = None;
+        for (json_key, param_code) in [
+            ("priceToBeat", b"price_to_beat".as_slice()),
+            ("strike", b"strike".as_slice()),
+            ("rangeLower", b"range_lower".as_slice()),
+            ("rangeUpper", b"range_upper".as_slice()),
+            ("priceDecimals", b"price_decimals".as_slice()),
+        ] {
+            if let Some(raw) = apt.get(json_key) {
+                if asset_price_ccy.is_none() {
+                    if let Some(ccy) = raw
+                        .get("currency")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        asset_price_ccy = Some(ccy);
+                    }
+                }
+                if let Some(q) = parse_money_or_scalar_q(channel, json_key, raw)? {
+                    params.push(Param {
+                        quantity: Quantity::of(Scoped::of(b"term", param_code)),
+                        value: ParamValue::Scalar { value: q },
+                    });
+                }
+            }
+        }
+        if let Some(ccy) = asset_price_ccy {
+            params.push(Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"asset_price_currency")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(
+                        b"polymarket-us asset_price_currency",
+                        ccy.as_bytes(),
+                    )),
+                },
+            });
+        }
+        if let Some(sp) = apt.get("settlementPrice").filter(|v| !v.is_null()) {
+            let raw_val = match sp.get("value") {
+                Some(v) => v,
+                None => sp,
+            };
+            let exponents = exact::decimal::Exponents::UpTo { greatest: 64 };
+            match raw_val {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        settlement_underlying = Some(StatedValue {
+                            text: s.clone(),
+                            value: exact::decimal::read(trimmed.as_bytes(), exponents),
+                        });
+                    }
+                }
+                Value::Number(n) => {
+                    let text = n.to_string();
+                    let value = exact::decimal::read(text.as_bytes(), exponents);
+                    settlement_underlying = Some(StatedValue { text, value });
+                }
+                Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {}
+            }
+        }
+    }
+    // Named `marketSides` declarative side identities (strictly descriptive labels, never prices).
+    let mut long_side: Option<&Value> = None;
+    let mut short_side: Option<&Value> = None;
+    let mut sides_unique = true;
+    if let Some(sides) = m.get("marketSides").and_then(Value::as_array) {
+        for side in sides {
+            match side.get("long").and_then(Value::as_bool) {
+                Some(true) => {
+                    if long_side.is_some() {
+                        sides_unique = false;
+                    } else {
+                        long_side = Some(side);
+                    }
+                }
+                Some(false) => {
+                    if short_side.is_some() {
+                        sides_unique = false;
+                    } else {
+                        short_side = Some(side);
+                    }
+                }
+                None => {}
+            }
+        }
+        if sides_unique {
+            if let Some(desc) = long_side
+                .and_then(|s| s.get("description"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"long_side_description")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"polymarket-us side_description",
+                            desc.as_bytes(),
+                        )),
+                    },
+                });
+            }
+            if let Some(desc) = short_side
+                .and_then(|s| s.get("description"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"short_side_description")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"polymarket-us side_description",
+                            desc.as_bytes(),
+                        )),
+                    },
+                });
+            }
+        }
+    }
     let is_combo = m
         .get("legs")
         .and_then(Value::as_array)
@@ -727,6 +986,60 @@ fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result
         params,
         legs: Vec::new(),
     });
+
+    // Orthogonal final determination: assert finality ONLY when the issuer explicitly reports
+    // `status == "MARKET_STATUS_RESOLVED"` AND `closed == true`, reading payouts strictly from
+    // unique complementary named `marketSides` (`long=true` / `long=false`), NEVER from
+    // positional `outcomes[i]` / `outcomePrices[i]` arrays.
+    let issuer_resolved = m.get("status").and_then(Value::as_str) == Some("MARKET_STATUS_RESOLVED")
+        && m.get("closed").and_then(Value::as_bool) == Some(true);
+    if issuer_resolved && sides_unique {
+        if let (Some(ls), Some(ss)) = (long_side, short_side) {
+            let ids_ok = match (
+                ls.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                ss.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            ) {
+                (Some(lid), Some(sid)) => lid != sid,
+                _ => true,
+            };
+            if ids_ok {
+                if let (Some(lp_raw), Some(sp_raw)) = (
+                    ls.get("price").filter(|v| !v.is_null()),
+                    ss.get("price").filter(|v| !v.is_null()),
+                ) {
+                    let yes_px = parse_q_value(ORIGIN, channel, "marketSides.long.price", lp_raw)?;
+                    let no_px = parse_q_value(ORIGIN, channel, "marketSides.short.price", sp_raw)?;
+                    if !yes_px.is_negative()
+                        && !no_px.is_negative()
+                        && yes_px.add(&no_px) == Q::one()
+                    {
+                        let label = if yes_px == Q::one() {
+                            match ls.get("description").and_then(Value::as_str) {
+                                Some(s) if !s.is_empty() => s.to_owned(),
+                                _ => "Yes".to_owned(),
+                            }
+                        } else if no_px == Q::one() {
+                            match ss.get("description").and_then(Value::as_str) {
+                                Some(s) if !s.is_empty() => s.to_owned(),
+                                _ => "No".to_owned(),
+                            }
+                        } else {
+                            "resolved".to_owned()
+                        };
+                        events.push(Event::Determination {
+                            listing: listing(slug),
+                            value: yes_px,
+                            unit: usd_per_contract(),
+                            basis: None,
+                            label,
+                            preliminary: false,
+                            stated_underlying: settlement_underlying,
+                        });
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1461,4 +1774,130 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
         channel,
         format!("unhandled PMUS private WS message: {val}"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::num::{PosMag, Sign};
+
+    fn ratio(n: u64, d: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).expect("nonzero"))
+    }
+
+    #[test]
+    fn push_pmus_market_preserves_asset_price_terms_separates_settlement_and_refuses_positional_inversion() {
+        // Control 1 (`macondo` #100/#103 real inversion shape): outcomes=["No","Yes"],
+        // outcomePrices=["1","0"], while named marketSides has long=true Yes price="1"!
+        let inverted_resolved = br#"{"markets":[{
+            "slug":"cpc-btc-above-hr-2026-10-13-0400z-77400",
+            "closed":true,
+            "status":"MARKET_STATUS_RESOLVED",
+            "outcomes":"[\"No\",\"Yes\"]",
+            "outcomePrices":"[\"1\",\"0\"]",
+            "marketSides":[
+                {"id":"2812810","description":"Yes","price":"1","long":true},
+                {"id":"2812811","description":"No","price":"0","long":false}
+            ],
+            "assetPriceTerms":{
+                "marketType":"ASSET_PRICE_MARKET_TYPE_ABOVE",
+                "asset":{"assetClass":"ASSET_CLASS_CRYPTO","symbol":"btc"},
+                "indexSymbol":"BRTI",
+                "horizon":"1h",
+                "windowStart":"2026-10-13T03:00:00Z",
+                "windowEnd":"2026-10-13T04:00:00Z",
+                "priceToBeat":null,
+                "strike":{"value":"77400","currency":"USD"},
+                "settlementPrice":{"value":"83217.47","currency":"USD"},
+                "priceDecimals":2
+            }
+        }]}"#;
+        let evs = decode("rest/markets", "", 1, inverted_resolved).expect("decode resolved");
+        assert_eq!(evs.len(), 2, "must emit ListingDeclared + orthogonal Determination");
+        let Event::ListingDeclared { params, .. } = &evs[0] else {
+            panic!("expected ListingDeclared first");
+        };
+        assert!(params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"strike" && p.value == ParamValue::Scalar { value: Q::from_u64(77_400) }));
+        assert!(params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"price_decimals" && p.value == ParamValue::Scalar { value: Q::from_u64(2) }));
+        assert!(params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"window_start"));
+        assert!(params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"window_end"));
+        // Null `priceToBeat` MUST stay absent (never coerced to 0), and `settlementPrice` MUST
+        // NEVER enter declaration params!
+        assert!(!params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"price_to_beat"));
+        assert!(!params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"settlement_price"));
+
+        // Final Determination MUST follow named `marketSides[long=true]`, NOT positional outcomes!
+        let Event::Determination {
+            value,
+            label,
+            preliminary,
+            stated_underlying,
+            ..
+        } = &evs[1]
+        else {
+            panic!("expected Determination second");
+        };
+        assert!(*value == Q::one(), "named long=true Yes=1 must NOT invert to 0");
+        assert_eq!(label, "Yes");
+        assert!(!preliminary);
+        let sv = stated_underlying
+            .as_ref()
+            .expect("settlementPrice preserved on Determination");
+        assert_eq!(sv.text, "83217.47");
+        assert!(sv.value == Some(ratio(8_321_747, 100)));
+
+        // Control 2: closed market WITHOUT MARKET_STATUS_RESOLVED MUST NOT assert finality!
+        let closed_unresolved = br#"{"markets":[{
+            "slug":"cpcxrp-xrp-updown-15m-2026-12-07-0015z",
+            "closed":true,
+            "status":"MARKET_STATUS_CLOSED",
+            "marketSides":[
+                {"id":"1","description":"Up","price":"0.51","long":true},
+                {"id":"2","description":"Down","price":"0.49","long":false}
+            ],
+            "assetPriceTerms":{
+                "marketType":"ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+                "indexSymbol":"XRPUSD_RTI",
+                "horizon":"15m",
+                "priceToBeat":null,
+                "priceDecimals":5
+            }
+        }]}"#;
+        let evs2 = decode("rest/markets", "", 1, closed_unresolved).expect("decode unresolved");
+        assert_eq!(
+            evs2.len(),
+            1,
+            "closed-but-unresolved market must emit zero Determination"
+        );
+        assert!(matches!(evs2[0], Event::ListingDeclared { .. }));
+
+        // Control 3: resolved market with ONLY positional outcomes/outcomePrices (no named
+        // marketSides) MUST NOT emit a positional Determination!
+        let positional_only = br#"{"markets":[{
+            "slug":"cpc-btc-positional-only",
+            "closed":true,
+            "status":"MARKET_STATUS_RESOLVED",
+            "outcomes":"[\"No\",\"Yes\"]",
+            "outcomePrices":"[\"1\",\"0\"]"
+        }]}"#;
+        let evs3 = decode("rest/markets", "", 1, positional_only).expect("decode positional only");
+        assert_eq!(
+            evs3.len(),
+            1,
+            "positional outcomes/outcomePrices without named marketSides must NEVER emit Determination"
+        );
+        assert!(matches!(evs3[0], Event::ListingDeclared { .. }));
+    }
 }

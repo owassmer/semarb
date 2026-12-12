@@ -60,8 +60,24 @@ impl SeqRuns {
     }
 
     /// Insert an inclusive sequence run, merging any overlapping or adjacent runs.
+    ///
+    /// Includes an `O(1)` zero-allocation tail fast-path for monotonic appends (eliminating
+    /// millions of temporary `Vec` allocations when replaying large `retention.zst` manifests).
     pub fn insert_run(&mut self, run: SeqRun) {
         if run.start > run.end_inclusive {
+            return;
+        }
+        if let Some((&last_start, &last_end)) = self.runs.last_key_value() {
+            if last_end < run.start {
+                if last_end.checked_add(1) == Some(run.start) {
+                    self.runs.insert(last_start, run.end_inclusive);
+                } else {
+                    self.runs.insert(run.start, run.end_inclusive);
+                }
+                return;
+            }
+        } else {
+            self.runs.insert(run.start, run.end_inclusive);
             return;
         }
         let mut new_start = run.start;
@@ -97,6 +113,21 @@ impl SeqRuns {
             new_end = new_end.max(e);
         }
         self.runs.insert(new_start, new_end);
+    }
+
+    /// Construct a `SeqRuns` set directly from a slice of runs (using the `O(1)` tail fast-path
+    /// when already ascending).
+    pub fn from_runs(runs: &[SeqRun]) -> Self {
+        let mut out = Self::new();
+        for &r in runs {
+            out.insert_run(r);
+        }
+        out
+    }
+
+    /// Lowest sequence number contained in this run set, if any.
+    pub fn min_seq(&self) -> Option<Seq> {
+        self.runs.keys().next().map(|&s| Seq(s))
     }
 
     /// Whether `seq` is contained in this run set.
@@ -137,21 +168,105 @@ impl SeqRuns {
         total
     }
 
-    /// Whether any sequence number in `other` overlaps this run set.
-    pub fn intersects(&self, other: &SeqRuns) -> bool {
-        for (&s, &e) in &other.runs {
-            if let Some((_, &prev_end)) = self.runs.range(..=s).next_back() {
-                if prev_end >= s {
-                    return true;
-                }
+    /// Whether a single inclusive `run` intersects this run set (`O(1)` bounding-box reject).
+    pub fn intersects_run(&self, run: SeqRun) -> bool {
+        if run.start > run.end_inclusive {
+            return false;
+        }
+        let (Some(min_s), Some(max_s)) = (self.min_seq(), self.max_seq()) else {
+            return false;
+        };
+        if run.end_inclusive < min_s.0 || run.start > max_s.0 {
+            return false;
+        }
+        if let Some((_, &prev_end)) = self.runs.range(..=run.start).next_back() {
+            if prev_end >= run.start {
+                return true;
             }
-            if let Some((&next_start, _)) = self.runs.range(s..=e).next() {
-                if next_start <= e {
-                    return true;
-                }
+        }
+        if let Some((&next_start, _)) = self.runs.range(run.start..=run.end_inclusive).next() {
+            if next_start <= run.end_inclusive {
+                return true;
             }
         }
         false
+    }
+
+    /// Whether any sequence number in `other` overlaps this run set.
+    pub fn intersects(&self, other: &SeqRuns) -> bool {
+        let (Some(a_min), Some(a_max)) = (self.min_seq(), self.max_seq()) else {
+            return false;
+        };
+        let (Some(b_min), Some(b_max)) = (other.min_seq(), other.max_seq()) else {
+            return false;
+        };
+        if a_max.0 < b_min.0 || b_max.0 < a_min.0 {
+            return false;
+        }
+        let (small, large) = if self.runs.len() <= other.runs.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        for (&s, &e) in &small.runs {
+            if large.intersects_run(SeqRun {
+                start: s,
+                end_inclusive: e,
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Linear `O(|self| + |other|)` two-pointer merge of two sorted `SeqRuns`, returning
+    /// `Err(dup_seq)` if any sequence number appears in both sets, and otherwise returning their
+    /// exact coalesced union without intermediate `Vec` allocations or map removals.
+    pub fn merge_disjoint(&self, other: &SeqRuns) -> Result<SeqRuns, Seq> {
+        let mut out = SeqRuns::new();
+        let mut a = self.runs.iter().peekable();
+        let mut b = other.runs.iter().peekable();
+        let mut cur: Option<(u64, u64)> = None;
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some((&as_, &ae)), Some((&bs, &be))) => {
+                    if as_ <= bs {
+                        a.next();
+                        (as_, ae)
+                    } else {
+                        b.next();
+                        (bs, be)
+                    }
+                }
+                (Some((&as_, &ae)), None) => {
+                    a.next();
+                    (as_, ae)
+                }
+                (None, Some((&bs, &be))) => {
+                    b.next();
+                    (bs, be)
+                }
+                (None, None) => break,
+            };
+            match cur {
+                None => cur = Some(next),
+                Some((cs, ce)) => {
+                    if next.0 <= ce {
+                        return Err(Seq(next.0));
+                    }
+                    if ce.checked_add(1) == Some(next.0) {
+                        cur = Some((cs, next.1));
+                    } else {
+                        out.runs.insert(cs, ce);
+                        cur = Some(next);
+                    }
+                }
+            }
+        }
+        if let Some((cs, ce)) = cur {
+            out.runs.insert(cs, ce);
+        }
+        Ok(out)
     }
 
     /// Export all coalesced runs in ascending order.
@@ -174,6 +289,13 @@ pub enum RetentionRecord {
     EvidencePin {
         dependent_seq: Seq,
         evidence_seqs: Vec<Seq>,
+    },
+    /// Compact `O(1)` contiguous-prefix evidence pin protecting every sequence number in
+    /// `[start..=end_inclusive]` on behalf of `dependent_seq` without enumerating every `Seq`.
+    EvidenceRangePin {
+        dependent_seq: Seq,
+        start: Seq,
+        end_inclusive: Seq,
     },
     /// Exact original envelope (preserving original `Seq`, `Stamp`, and raw bytes) promoted out
     /// of a rolling market segment before that segment is pruned.
@@ -219,7 +341,9 @@ pub enum RetentionRecord {
 #[derive(Debug, Clone, Default)]
 pub struct RetentionState {
     pub pinned_seqs: BTreeSet<Seq>,
+    pub pinned_ranges: SeqRuns,
     pub pins_by_dependent: BTreeMap<Seq, Vec<Seq>>,
+    pub range_pins_by_dependent: BTreeMap<Seq, Vec<SeqRun>>,
     pub promoted: BTreeMap<Seq, Envelope>,
     pub pruned_segments: BTreeSet<u64>,
     pub pruned_segment_info: BTreeMap<u64, ([u8; 32], u64, Option<String>)>,
@@ -245,6 +369,30 @@ impl RetentionState {
                     .entry(dependent_seq)
                     .or_default()
                     .extend(evidence_seqs);
+            }
+            RetentionRecord::EvidenceRangePin {
+                dependent_seq,
+                start,
+                end_inclusive,
+            } => {
+                if start > end_inclusive {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "invalid EvidenceRangePin {}..={} for dependent {}",
+                            start.0, end_inclusive.0, dependent_seq.0
+                        ),
+                    ));
+                }
+                let run = SeqRun {
+                    start: start.0,
+                    end_inclusive: end_inclusive.0,
+                };
+                self.pinned_ranges.insert_run(run);
+                self.range_pins_by_dependent
+                    .entry(dependent_seq)
+                    .or_default()
+                    .push(run);
             }
             RetentionRecord::PromotedEnvelope(env) => {
                 let env = *env;
@@ -400,6 +548,18 @@ impl RetentionState {
         combined.covers_range(start, end_inclusive)
     }
 
+    /// Whether `seq` is pinned by either an individual `EvidencePin` or a compact
+    /// `EvidenceRangePin`.
+    pub fn is_seq_pinned(&self, seq: Seq) -> bool {
+        self.pinned_seqs.contains(&seq) || self.pinned_ranges.contains(seq)
+    }
+
+    /// Whether ANY sequence number in `runs` is protected by an individual or range pin.
+    pub fn any_pinned_in_runs(&self, runs: &SeqRuns) -> bool {
+        self.pinned_ranges.intersects(runs)
+            || self.pinned_seqs.iter().any(|&s| runs.contains(s))
+    }
+
     /// Maximum sequence number referenced anywhere in retention state.
     pub fn max_seq(&self) -> Option<Seq> {
         let a = self.promoted.keys().next_back().copied();
@@ -415,6 +575,52 @@ const RTAG_SEGMENT_PRUNED: u8 = 3;
 const RTAG_TORN_TAIL_DROPPED: u8 = 4;
 const RTAG_LEDGER_SEGMENT_SEALED: u8 = 5;
 const RTAG_MARKET_SEGMENT_SEALED: u8 = 6;
+const RTAG_EVIDENCE_RANGE_PIN: u8 = 7;
+const RTAG_LEDGER_SEGMENT_SEALED_V2: u8 = 8;
+const RTAG_MARKET_SEGMENT_SEALED_V2: u8 = 9;
+
+fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let low = u8::try_from(v & 0x7F).expect("7 bits fit u8");
+        v >>= 7;
+        if v == 0 {
+            out.push(low);
+            break;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+fn encode_runs_delta_varint(out: &mut Vec<u8>, runs: &[SeqRun]) -> io::Result<()> {
+    let n = u32::try_from(runs.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seq_runs count overflow"))?;
+    put_u32(out, n);
+    let mut prev_end: Option<u64> = None;
+    for run in runs {
+        if run.start > run.end_inclusive {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seq run start > end",
+            ));
+        }
+        let delta = match prev_end {
+            None => run.start,
+            Some(pe) => {
+                if run.start <= pe {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unsorted or overlapping seq_runs for delta-varint encoding",
+                    ));
+                }
+                run.start - pe
+            }
+        };
+        put_uvarint(out, delta);
+        put_uvarint(out, run.end_inclusive - run.start);
+        prev_end = Some(run.end_inclusive);
+    }
+    Ok(())
+}
 
 const MAX_PIN_SEQS: usize = 1_048_576;
 const MAX_SEQ_RUNS: usize = 1_048_576;
@@ -458,6 +664,22 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             for s in evidence_seqs {
                 put_u64(&mut body, s.0);
             }
+        }
+        RetentionRecord::EvidenceRangePin {
+            dependent_seq,
+            start,
+            end_inclusive,
+        } => {
+            if start > end_inclusive {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "EvidenceRangePin start > end_inclusive",
+                ));
+            }
+            body.push(RTAG_EVIDENCE_RANGE_PIN);
+            put_u64(&mut body, dependent_seq.0);
+            put_u64(&mut body, start.0);
+            put_u64(&mut body, end_inclusive.0);
         }
         RetentionRecord::PromotedEnvelope(env) => {
             let framed = encode_envelope(env)?;
@@ -546,9 +768,10 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
                 ));
             }
             let rtag = match rec {
-                RetentionRecord::LedgerSegmentSealed { .. } => RTAG_LEDGER_SEGMENT_SEALED,
-                RetentionRecord::MarketSegmentSealed { .. } => RTAG_MARKET_SEGMENT_SEALED,
+                RetentionRecord::LedgerSegmentSealed { .. } => RTAG_LEDGER_SEGMENT_SEALED_V2,
+                RetentionRecord::MarketSegmentSealed { .. } => RTAG_MARKET_SEGMENT_SEALED_V2,
                 RetentionRecord::EvidencePin { .. }
+                | RetentionRecord::EvidenceRangePin { .. }
                 | RetentionRecord::PromotedEnvelope(_)
                 | RetentionRecord::SegmentPruned { .. }
                 | RetentionRecord::TornTailDropped { .. } => unreachable!(),
@@ -557,14 +780,7 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             put_u64(&mut body, *segment_index);
             body.extend_from_slice(file_sha256);
             put_u64(&mut body, *file_bytes);
-            let n = u32::try_from(seq_runs.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "seq_runs count overflow")
-            })?;
-            put_u32(&mut body, n);
-            for run in seq_runs {
-                put_u64(&mut body, run.start);
-                put_u64(&mut body, run.end_inclusive);
-            }
+            encode_runs_delta_varint(&mut body, seq_runs)?;
         }
     }
     if body.len() > MAX_ENVELOPE_BYTES {
@@ -612,6 +828,30 @@ impl<'a> Cursor<'a> {
         let mut b = [0u8; 8];
         b.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(b))
+    }
+
+    fn uvarint(&mut self) -> io::Result<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let byte = self.u8()?;
+            let low = u64::from(byte & 0x7F);
+            if shift == 63 && low > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "uvarint overflow in retention record",
+                ));
+            }
+            val |= low << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated uvarint in retention record",
+        ))
     }
 
     fn bytes(&mut self) -> io::Result<&'a [u8]> {
@@ -667,6 +907,22 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
             RetentionRecord::EvidencePin {
                 dependent_seq,
                 evidence_seqs,
+            }
+        }
+        RTAG_EVIDENCE_RANGE_PIN => {
+            let dependent_seq = Seq(cur.u64()?);
+            let start = Seq(cur.u64()?);
+            let end_inclusive = Seq(cur.u64()?);
+            if start > end_inclusive {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "EvidenceRangePin start > end_inclusive",
+                ));
+            }
+            RetentionRecord::EvidenceRangePin {
+                dependent_seq,
+                start,
+                end_inclusive,
             }
         }
         RTAG_PROMOTED_ENVELOPE => {
@@ -820,6 +1076,73 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                 }
             }
         }
+        RTAG_LEDGER_SEGMENT_SEALED_V2 | RTAG_MARKET_SEGMENT_SEALED_V2 => {
+            let segment_index = cur.u64()?;
+            let mut file_sha256 = [0u8; 32];
+            file_sha256.copy_from_slice(cur.take(32)?);
+            let file_bytes = cur.u64()?;
+            let count = usize::try_from(cur.u32()?)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "run count overflow"))?;
+            if count > MAX_SEQ_RUNS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "run count exceeds MAX_SEQ_RUNS",
+                ));
+            }
+            // Each delta-varint run takes at least 2 bytes.
+            let min_bytes = count.checked_mul(2).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "run byte bound overflow")
+            })?;
+            if min_bytes > cur.remaining() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "run count exceeds remaining bytes",
+                ));
+            }
+            let mut seq_runs = Vec::with_capacity(count);
+            let mut prev_end: Option<u64> = None;
+            for _ in 0..count {
+                let delta = cur.uvarint()?;
+                let span = cur.uvarint()?;
+                let start = match prev_end {
+                    None => delta,
+                    Some(pe) => {
+                        if delta == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "overlapping delta-varint seq_run (delta == 0)",
+                            ));
+                        }
+                        pe.checked_add(delta).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "delta-varint start overflow")
+                        })?
+                    }
+                };
+                let end_inclusive = start.checked_add(span).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "delta-varint end overflow")
+                })?;
+                seq_runs.push(SeqRun {
+                    start,
+                    end_inclusive,
+                });
+                prev_end = Some(end_inclusive);
+            }
+            if tag == RTAG_LEDGER_SEGMENT_SEALED_V2 {
+                RetentionRecord::LedgerSegmentSealed {
+                    segment_index,
+                    file_sha256,
+                    file_bytes,
+                    seq_runs,
+                }
+            } else {
+                RetentionRecord::MarketSegmentSealed {
+                    segment_index,
+                    file_sha256,
+                    file_bytes,
+                    seq_runs,
+                }
+            }
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -834,4 +1157,168 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
         ));
     }
     Ok(rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_runs_tail_fast_path_out_of_order_merge_and_merge_disjoint_controls() {
+        let mut a = SeqRuns::new();
+        for s in [0u64, 2, 4, 6, 7, 10] {
+            a.insert_seq(Seq(s));
+        }
+        let mut b = SeqRuns::new();
+        for r in [
+            SeqRun {
+                start: 8,
+                end_inclusive: 9,
+            },
+            SeqRun {
+                start: 1,
+                end_inclusive: 1,
+            },
+            SeqRun {
+                start: 3,
+                end_inclusive: 3,
+            },
+            SeqRun {
+                start: 5,
+                end_inclusive: 5,
+            },
+        ] {
+            b.insert_run(r);
+        }
+        let merged = a.merge_disjoint(&b).expect("disjoint merge");
+        assert_eq!(
+            merged.to_vec(),
+            vec![SeqRun {
+                start: 0,
+                end_inclusive: 10
+            }]
+        );
+        assert!(merged.covers_range(0, 10));
+        assert!(!merged.intersects_run(SeqRun {
+            start: 11,
+            end_inclusive: 20
+        }));
+
+        // Adversarial control: single overlapping seq MUST fail with Err(Seq(dup)).
+        let mut c = SeqRuns::new();
+        c.insert_seq(Seq(6));
+        assert_eq!(a.merge_disjoint(&c), Err(Seq(6)));
+    }
+
+    #[test]
+    fn retention_range_pin_and_sealed_v2_v1_wire_compatibility_and_rejections() {
+        // 1. EvidenceRangePin round-trip and invalid range rejection.
+        let pin = RetentionRecord::EvidenceRangePin {
+            dependent_seq: Seq(500),
+            start: Seq(10),
+            end_inclusive: Seq(499),
+        };
+        let enc = encode_retention_body(&pin).expect("encode range pin");
+        assert_eq!(enc.len(), 1 + 8 + 8 + 8);
+        assert_eq!(decode_retention_body(&enc).expect("decode range pin"), pin);
+        let mut st = RetentionState::default();
+        st.apply(pin).expect("apply range pin");
+        assert!(st.is_seq_pinned(Seq(10)));
+        assert!(st.is_seq_pinned(Seq(499)));
+        assert!(!st.is_seq_pinned(Seq(9)));
+        assert!(!st.is_seq_pinned(Seq(500)));
+        assert!(encode_retention_body(&RetentionRecord::EvidenceRangePin {
+            dependent_seq: Seq(500),
+            start: Seq(20),
+            end_inclusive: Seq(19),
+        })
+        .is_err());
+
+        // 2. Delta-varint V2 sealed receipts round-trip compactly and reject overlapping runs.
+        let runs = vec![
+            SeqRun {
+                start: 100,
+                end_inclusive: 100,
+            },
+            SeqRun {
+                start: 102,
+                end_inclusive: 105,
+            },
+            SeqRun {
+                start: 110,
+                end_inclusive: 110,
+            },
+        ];
+        let sealed_m = RetentionRecord::MarketSegmentSealed {
+            segment_index: 7,
+            file_sha256: [0xAB; 32],
+            file_bytes: 99_999,
+            seq_runs: runs.clone(),
+        };
+        let enc_v2 = encode_retention_body(&sealed_m).expect("encode v2");
+        assert_eq!(enc_v2[0], RTAG_MARKET_SEGMENT_SEALED_V2);
+        // Header = 1 + 8 + 32 + 8 + 4 = 53 bytes; 3 runs in V1 would be 48 bytes (total 101),
+        // while V2 delta-varint uses only 6 bytes (total 59 bytes).
+        assert!(enc_v2.len() < 70, "V2 delta-varint must be compact");
+        assert_eq!(
+            decode_retention_body(&enc_v2).expect("decode v2"),
+            sealed_m
+        );
+
+        // 3. Legacy V1 (tag 5 & tag 6) raw bytes still decode identically to the same enum variant.
+        let mut raw_v1 = Vec::new();
+        raw_v1.push(RTAG_LEDGER_SEGMENT_SEALED);
+        raw_v1.extend_from_slice(&3u64.to_le_bytes());
+        raw_v1.extend_from_slice(&[0xCD; 32]);
+        raw_v1.extend_from_slice(&4096u64.to_le_bytes());
+        raw_v1.extend_from_slice(&2u32.to_le_bytes());
+        raw_v1.extend_from_slice(&0u64.to_le_bytes());
+        raw_v1.extend_from_slice(&10u64.to_le_bytes());
+        raw_v1.extend_from_slice(&20u64.to_le_bytes());
+        raw_v1.extend_from_slice(&25u64.to_le_bytes());
+        assert_eq!(
+            decode_retention_body(&raw_v1).expect("decode legacy v1"),
+            RetentionRecord::LedgerSegmentSealed {
+                segment_index: 3,
+                file_sha256: [0xCD; 32],
+                file_bytes: 4096,
+                seq_runs: vec![
+                    SeqRun {
+                        start: 0,
+                        end_inclusive: 10
+                    },
+                    SeqRun {
+                        start: 20,
+                        end_inclusive: 25
+                    },
+                ],
+            }
+        );
+
+        // 4. Overlapping runs in V2 MUST fail closed on encode AND decode (delta == 0).
+        assert!(encode_retention_body(&RetentionRecord::MarketSegmentSealed {
+            segment_index: 8,
+            file_sha256: [0; 32],
+            file_bytes: 10,
+            seq_runs: vec![
+                SeqRun {
+                    start: 5,
+                    end_inclusive: 10
+                },
+                SeqRun {
+                    start: 10,
+                    end_inclusive: 12
+                },
+            ],
+        })
+        .is_err());
+        let mut corrupt_v2 = Vec::new();
+        corrupt_v2.push(RTAG_MARKET_SEGMENT_SEALED_V2);
+        corrupt_v2.extend_from_slice(&8u64.to_le_bytes());
+        corrupt_v2.extend_from_slice(&[0u8; 32]);
+        corrupt_v2.extend_from_slice(&10u64.to_le_bytes());
+        corrupt_v2.extend_from_slice(&2u32.to_le_bytes());
+        corrupt_v2.extend_from_slice(&[5, 5, 0, 2]); // second run has delta=0 -> overlap at 10!
+        assert!(decode_retention_body(&corrupt_v2).is_err());
+    }
 }

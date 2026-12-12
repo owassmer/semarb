@@ -554,6 +554,7 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
             listing_code: "MKT".to_owned(),
             probabilities: vec!["0.25".to_owned(), "0.75".to_owned()],
             weights_sha256: [3u8; 32],
+            manifest_blob: None,
         })
         .expect("forecast");
     // Future-trained forecast (model_training_cut=9 > cut=4) must be ignored by View::apply.
@@ -565,6 +566,7 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
             listing_code: "MKT".to_owned(),
             probabilities: vec!["0.90".to_owned(), "0.10".to_owned()],
             weights_sha256: [4u8; 32],
+            manifest_blob: None,
         })
         .expect("leaked forecast");
     writer.close("done").expect("close");
@@ -1166,6 +1168,7 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
                     listing_code: "KXBTC-PINNED".to_owned(),
                     probabilities: vec!["0.45".to_owned(), "0.55".to_owned()],
                     weights_sha256: [0x22u8; 32],
+                    manifest_blob: None,
                 },
                 &[pinned_book_seq],
             )
