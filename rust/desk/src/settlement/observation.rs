@@ -46,6 +46,8 @@ pub struct Program {
     operator: String,
     target: String,
     pub(super) responses: Option<super::response::Design>,
+    /// Explicit, precommitted comparator per point hypothesis.
+    opponents: Option<Vec<usize>>,
 }
 
 pub struct Forecast {
@@ -92,6 +94,9 @@ impl Program {
         let p: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         if p.schema != 1
+            || p.opponents.as_ref().is_some_and(|ids| {
+                ids.len() != 3 || ids.iter().enumerate().any(|(i, j)| *j >= 3 || i == *j)
+            })
             || p.period_s == 0
             || p.roles.is_empty()
             || p.operator.is_empty()
@@ -278,7 +283,10 @@ impl Program {
         let points = [market, physical, mixture.clone()];
         let mut hypotheses = Vec::new();
         for (i, p) in points.iter().enumerate() {
-            let alternative = half(&points[(i + 1) % 3].add(&points[(i + 2) % 3]));
+            let alternative = match &self.opponents {
+                Some(ids) => points[ids[i]].clone(),
+                None => half(&points[(i + 1) % 3].add(&points[(i + 2) % 3])),
+            };
             let vector = law(p);
             let e = law(&alternative)
                 .iter()

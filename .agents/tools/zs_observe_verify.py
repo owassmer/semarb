@@ -97,7 +97,9 @@ def main():
             assert laws[2]==[(x+y)/2 for x,y in zip(*laws[:2])]==list(map(Q,m['probabilities']))
             for j,a in enumerate(fam['hypotheses']):
                 assert Q(a['floor'])==Q(plan['floor']) and a['id']==[j+1]*32 and fam['risk']==plan['risk']
-                assert all(Q(f)*laws[j][i]==(laws[(j+1)%3][i]+laws[(j+2)%3][i])/2 for i,f in enumerate(a['e']))
+                alternative=(laws[plan['opponents'][j]] if 'opponents' in plan else
+                             [(x+y)/2 for x,y in zip(laws[(j+1)%3],laws[(j+2)%3])])
+                assert all(Q(f)*laws[j][i]==alternative[i] for i,f in enumerate(a['e']))
             fixes=terminal(ticker);assert all(s>seq and receipts[s]['recorded']>t for s,_ in fixes)
             result=[(s,m) for s,m in fixes if m['status'] in ('settled','finalized')]
             y=None

@@ -4,6 +4,7 @@ Run from an empty experiment directory with a precommitted plan.json and
 receiver. The issuer consumes only the canonical tape. Calls without a timely
 receipt count as failures, never predictions. STOP requests a clean seal.
 """
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import json
@@ -40,7 +41,11 @@ assert time.time()<start
 receiver=subprocess.Popen(['./receiver','tape'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 assert receiver.stdout.readline().strip()=='ready'
 ledger=open('gets.jsonl','x')
-worker=None
+# The issuing lane never computes historical exact logarithms or waits for
+# grading/upload. Each reader owns its cursor; only the receiver writes tape.
+workers={}
+grading=ThreadPoolExecutor(max_workers=1)
+backlog=[]
 
 def get(url,origin,channel):
     sent=time.time_ns()
@@ -60,9 +65,13 @@ def get(url,origin,channel):
     return doc
 
 def request(cmd):
-    global worker
-    if worker is None or worker.poll() is not None:
+    lane='grade' if cmd['kind']=='advance' else 'issue'
+    worker=workers.get(lane)
+    if worker is None:
         worker=subprocess.Popen(['./observation-issuer','observe','tape','plan.json'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        workers[lane]=worker
+    elif worker.poll() is not None:
+        raise RuntimeError('cursor exited: '+lane)
     print(json.dumps(cmd),file=worker.stdin,flush=True)
     line=worker.stdout.readline()
     if not line:raise RuntimeError('observer exited')
@@ -89,14 +98,15 @@ def collect(role,close):
     return found[0]['ticker']
 
 def batch(close):
-    global worker
     result=dict(close=close,scheduled=close-plan['lead_s'],roles={})
     symbols={}
     for r in roles:
         symbols[r['id']]=collect(r,close)
     # Trigger cold catchup before reading any book, not on the issuance path.
     if Path('observation-issuer').is_file():
-        print('preflight',request({'kind':'advance'}),flush=True)
+        ready=request({'kind':'sync'})
+        if 'error' in ready:raise ValueError(ready['error'])
+        print('preflight',ready,flush=True)
     while time.time()<close-plan['lead_s']:
         if close-plan['lead_s']-time.time()>4:source()
         time.sleep(max(0,min(5,close-plan['lead_s']-time.time())))
@@ -115,7 +125,8 @@ def batch(close):
             except (OSError,RuntimeError,ValueError) as e:entry=dict(error=str(e))
         result['roles'][role]=entry
         print('receipt',close,role,entry.get('seq'),entry.get('error'),time.time_ns(),flush=True)
-    path=Path(f'issue-{close}.json');save(path,result);upload(path)
+    path=Path(f'issue-{close}.json');save(path,result)
+    backlog.append(publishing.submit(upload,path))
     return {x for x in symbols.values() if x is not None}
 
 def grade(pending):
@@ -124,6 +135,13 @@ def grade(pending):
         if m and m['market']['status'] in ('finalized','settled'):
             pending.remove(ticker)
 
+def publish_grades(close):
+    scores=request(dict(kind='advance'))
+    if 'error' in scores:raise RuntimeError(scores['error'])
+    print('graded',close,scores['cut'],len(scores['grades']),flush=True)
+    path=Path(f'grades-{close}.json');save(path,scores);upload(path)
+
+publishing=ThreadPoolExecutor(max_workers=1)
 close=start+step
 next_settlement=close+2
 pending=set()
@@ -132,18 +150,23 @@ sample=0
 try:
     while not Path('STOP').exists():
         if shutil.disk_usage('.').free<16*1024**3:raise RuntimeError('disk reserve')
+        for result in backlog[:]:
+            if result.done():
+                result.result();backlog.remove(result)
         now=time.time()
         if now>=close-plan['lead_s']-45:
             pending.update(batch(close));next_settlement=close+2;close+=step;continue
         if now>=next_settlement and pending and now>=last_grade+5:
             grade(pending);last_grade=time.time()
-            if not pending and worker is not None:
-                scores=request(dict(kind='advance'));print('grades',scores,flush=True)
-                path=Path(f'grades-{close-step}.json');save(path,scores);upload(path)
+            if not pending and 'issue' in workers:
+                backlog.append(grading.submit(publish_grades,close-step))
             continue
         if now>=sample:
             source();sample=time.time()+5
         time.sleep(.2)
 finally:
-    if worker is not None and worker.poll() is None:worker.stdin.close();worker.wait(timeout=30)
+    publishing.shutdown(wait=True);grading.shutdown(wait=True)
+    for worker in workers.values():
+        if worker.poll() is None:worker.stdin.close();worker.wait(timeout=30)
     ledger.close();receiver.stdin.close();receiver.wait(timeout=30)
+    for result in backlog:result.result()
