@@ -1,12 +1,19 @@
 //! Invert predictable, conditional tests on the very same native rows as valuation.
-//! Under a persistent true h, its capital is a nonnegative supermartingale; by
-//! Ville, the probability of ever discarding h is at most risk. This is conditional
-//! on the protocol containing such an h. New domains do not inherit that premise.
+//! The null for h is conditional on all information at each commitment. Test
+//! only the available part of its unit e-process, never the same stake twice.
+//! Under h, available evidence plus the conditional values of outstanding
+//! returns is a nonnegative supermartingale: opening adds at most its stake
+//! in conditional expectation; revelation transfers value without creating it.
+//! Available evidence alone is a lower bound, NOT itself a supermartingale.
+//! Ville therefore controls its first crossing too, even with dependent labels,
+//! delays and overlapping horizons. This requires a true persistent h and a
+//! precommitted sampling protocol; new domains do not inherit those premises.
 use exact::certificate::{check_grow_step, Verdict};
 use exact::growth_certificate::ProjectedCredalDomain;
 use exact::num::{Cmp, Q};
 pub use intake::forecast::NativeDomain;
 use intake::forecast::{number, Hypothesis, Manifest};
+use std::collections::BTreeMap;
 use tape::record::Seq;
 
 /// Sequence numbers are relative to one immutable tape origin, not UTC or market time.
@@ -19,13 +26,51 @@ pub struct IssuedLaw {
     pub manifest: Manifest,
 }
 
-/// Complete observable settlement vector in factor/claim order. First usable
-/// evidence (including provisional determinations) need not be the final receipt.
+/// What has actually been determined by the exclusive economic cut. A
+/// preliminary determination starts the clock but does not earn a return.
 #[derive(Clone)]
 pub struct CalibrationStep {
     pub issue: IssuedLaw,
-    pub first_usable: u64,
-    pub resolved: Vec<(u64, Q)>,
+    pub first_usable: Option<u64>,
+    pub resolved: Vec<Option<(u64, Q)>>,
+}
+
+impl CalibrationStep {
+    /// An observed component can already refute the support. Do not infer a
+    /// settlement for any other component, even if just one row remains.
+    fn observation(&self, cut: u64) -> Result<(Vec<usize>, Option<u64>), String> {
+        let domain = &self.issue.manifest.domain;
+        if self
+            .first_usable
+            .is_some_and(|s| s <= self.issue.seq || s >= cut)
+            || self.resolved.len() != domain.claims().count()
+            || self
+                .resolved
+                .iter()
+                .flatten()
+                .any(|(s, _)| *s >= cut || self.first_usable.is_none_or(|first| *s < first))
+        {
+            return Err("missing grade coordinate or lookahead".into());
+        }
+        let rows = domain.payouts()?;
+        let compatible: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                row.iter()
+                    .zip(&self.resolved)
+                    .all(|(q, grade)| grade.as_ref().is_none_or(|(_, value)| q == value))
+                    .then_some(i)
+            })
+            .collect();
+        if compatible.is_empty() {
+            return Err("settlement outside native domain".into());
+        }
+        let release = self.resolved.iter().try_fold(0, |last, grade| {
+            grade.as_ref().map(|(seq, _)| last.max(*seq))
+        });
+        Ok((compatible, release))
+    }
 }
 
 /// A replay witness, not an admission capability. The consumer must bind the
@@ -37,8 +82,84 @@ pub struct ShadowAssessment {
 
 pub struct Survivor {
     pub id: [u8; 32],
+    /// Available test wealth at the cut. No unsettled principal or return.
     pub wealth: Q,
+    pub pending_stake: Q,
+    /// Completed positive stakes, not an independent sample count.
+    pub settled_stakes: usize,
     pub domain: ProjectedCredalDomain,
+}
+
+/// Dimensionless statistical evidence only. This has no funding or order
+/// authority. In serial use each release exactly recovers check_grow_step.
+struct Evidence {
+    available: Q,
+    pending_stake: Q,
+    settled_stakes: usize,
+    releases: BTreeMap<u64, Q>,
+}
+
+impl Evidence {
+    fn new() -> Self {
+        Self {
+            available: Q::one(),
+            pending_stake: Q::zero(),
+            settled_stakes: 0,
+            releases: BTreeMap::new(),
+        }
+    }
+
+    /// Release in observation order, not forecast order. The balance can
+    /// increase only on releases. After crossing we never place another bet,
+    /// so an exclusion cannot be reversed by a late losing observation.
+    fn survives_at(&mut self, cut: u64, risk: &Q) -> bool {
+        while self
+            .releases
+            .first_key_value()
+            .is_some_and(|(&s, _)| s < cut)
+        {
+            if let Some((_, credit)) = self.releases.pop_first() {
+                self.available = self.available.add(&credit);
+            }
+        }
+        self.available.mul(risk).compare(&Q::one()) == Cmp::Less
+    }
+
+    fn commit(
+        &mut self,
+        test: &Test,
+        compatible: &[usize],
+        release: Option<u64>,
+    ) -> Result<(), String> {
+        let retained = self.available.mul(&test.floor);
+        let stake = self.available.sub(&retained);
+        if stake.is_zero() {
+            return Ok(());
+        }
+        if let Some(seq) = release {
+            // Indistinguishable worlds may only lower the factor. Compute the
+            // eventual return in replay, but make it inaccessible until seq.
+            let row = compatible
+                .iter()
+                .copied()
+                .reduce(|a, b| {
+                    if test.e[b].compare(&test.e[a]) == Cmp::Less {
+                        b
+                    } else {
+                        a
+                    }
+                })
+                .ok_or("settlement outside native domain")?;
+            let credit = test.update(&self.available, row)?.sub(&retained);
+            let due = self.releases.entry(seq).or_insert_with(Q::zero);
+            *due = due.add(&credit);
+            self.settled_stakes += 1;
+        } else {
+            self.pending_stake = self.pending_stake.add(&stake);
+        }
+        self.available = retained;
+        Ok(())
+    }
 }
 
 fn parse(v: &[String]) -> Result<Vec<Q>, String> {
@@ -70,9 +191,6 @@ impl Test {
     fn update(&self, prior: &Q, row: usize) -> Result<Q, String> {
         let multiplier = self.floor.add(&Q::one().sub(&self.floor).mul(&self.e[row]));
         let next = prior.mul(&multiplier);
-        if prior.is_zero() {
-            return Ok(next);
-        }
         match check_grow_step(&self.vertices, &self.e, &self.floor, row, prior, &next) {
             Verdict::Established { checked } => Ok(checked.next_wealth),
             Verdict::Refuted { .. } => Err("refuted calibration e-factor".into()),
@@ -137,9 +255,9 @@ impl ShadowAssessment {
         if ids.is_empty() || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("noncanonical hypothesis family".into());
         }
-        let mut wealth = vec![Q::one(); ids.len()];
+        let mut evidence: Vec<_> = ids.iter().map(|_| Evidence::new()).collect();
         let mut previous = None;
-        let mut latest = None;
+        let mut last_issue = None;
         for step in &self.history {
             let issue = &step.issue;
             issue.check_identity()?;
@@ -156,54 +274,32 @@ impl ShadowAssessment {
             {
                 return Err("disconnected test family".into());
             }
-            if latest.is_some_and(|s| s >= m.cut)
-                || issue.seq >= step.first_usable
-                || step.resolved.len() != m.domain.claims().count()
-                || step
-                    .resolved
-                    .iter()
-                    .any(|(seq, _)| *seq < step.first_usable || *seq >= cut)
-            {
-                return Err("overlap, missing grade or lookahead".into());
+            if issue.seq >= cut || last_issue.is_some_and(|(s, c)| s >= issue.seq || c > m.cut) {
+                return Err("noncausal calibration issue order".into());
             }
-            let outcomes = m.domain.payouts()?;
-            let compatible: Vec<_> = outcomes
-                .iter()
-                .enumerate()
-                .filter_map(|(i, row)| {
-                    row.iter()
-                        .eq(step.resolved.iter().map(|(_, q)| q))
-                        .then_some(i)
-                })
-                .collect();
-            for (h, w) in test.hypotheses.iter().zip(&mut wealth) {
-                let bet = Test::read(h, outcomes.len())?;
-                // A coarsened observation can only reduce the e-factor. Never pick
-                // the most profitable explanation of an ambiguous observed payout.
-                let mut worst = None;
-                for &i in &compatible {
-                    if worst.is_none_or(|j| bet.e[i].compare(&bet.e[j]) == Cmp::Less) {
-                        worst = Some(i);
-                    }
-                }
-                let row = worst.ok_or("settlement outside native domain")?;
-                if w.mul(&risk).compare(&Q::one()) == Cmp::Less {
-                    *w = bet.update(w, row)?;
+            let (compatible, release) = step.observation(cut)?;
+            for (h, process) in test.hypotheses.iter().zip(&mut evidence) {
+                // Validate even pending bets, zero stakes and excluded hypotheses.
+                let bet = Test::read(h, m.domain.rows.len())?;
+                if process.survives_at(m.cut, &risk) {
+                    process.commit(&bet, &compatible, release)?;
                 }
             }
-            latest = step.resolved.iter().map(|(seq, _)| *seq).max();
+            last_issue = Some((issue.seq, m.cut));
             previous = Some(issue.manifest_sha256);
         }
         if previous != target.previous {
             return Err("missing calibration prefix".into());
         }
         let mut out = Vec::new();
-        for (h, w) in target.hypotheses.iter().zip(wealth) {
+        for (h, mut process) in target.hypotheses.iter().zip(evidence) {
             let bet = Test::read(h, compiled.rows.len())?;
-            if w.mul(&risk).compare(&Q::one()) == Cmp::Less {
+            if process.survives_at(cut, &risk) {
                 out.push(Survivor {
                     id: h.id,
-                    wealth: w,
+                    wealth: process.available,
+                    pending_stake: process.pending_stake,
+                    settled_stakes: process.settled_stakes,
                     domain: bet.domain(),
                 });
             }
