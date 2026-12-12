@@ -4989,11 +4989,65 @@ mod tests {
                     assert_eq!(size.as_deref(), Some("900"));
                 }
                 "account/tws_v228_execution_details.json" => {
-                    assert_eq!(
-                        evs.len(),
-                        2,
-                        "ExecutionDetails emits ListingDeclared + Fill"
-                    );
+                    let [Event::ListingDeclared { .. }, Event::AccountEvidence {
+                        fact:
+                            view::AccountFact::SeparateCommission {
+                                trade_id,
+                                posting_id,
+                            },
+                        ..
+                    }, Event::Fill {
+                        origin,
+                        account,
+                        asset,
+                        trade_id: id,
+                        order_id,
+                        ..
+                    }] = evs.as_slice()
+                    else {
+                        panic!("ExecutionDetails must identify its separate commission and fill");
+                    };
+                    assert_eq!(trade_id, id);
+                    assert_eq!(posting_id, &format!("comm:{id}"));
+                    // Counterfactual commission and receipt ordering around the
+                    // original execution. No report must not mean zero fee.
+                    let post = Event::CashPosting {
+                        origin: origin.clone(),
+                        account: account.clone(),
+                        asset: asset.clone(),
+                        posting_id: posting_id.clone(),
+                        amount: Q::one().neg(),
+                        kind: "commission".into(),
+                        effective_at: None,
+                    };
+                    for early in [false, true] {
+                        let stamp = view::Stamp {
+                            monotonic_ns: 1,
+                            wall_ns: 1,
+                        };
+                        let mut v = view::View::new();
+                        if early {
+                            v.apply(1, stamp, &post);
+                        }
+                        for event in &evs {
+                            v.apply(2, stamp, event);
+                        }
+                        if !early {
+                            assert!(v
+                                .account(origin, account, asset)
+                                .unwrap()
+                                .reported_commission(id)
+                                .is_none());
+                        }
+                        v.apply(3, stamp, &post);
+                        let ledger = v.account(origin, account, asset).unwrap();
+                        assert!(ledger.reported_commission(id) == Some(Q::one()));
+                        assert_eq!(
+                            ledger.execution_postings.get(posting_id),
+                            Some(&(order_id.clone(), id.clone()))
+                        );
+                        assert_eq!(ledger.postings.len(), 1);
+                    }
                 }
                 "account/tws_v228_position.json" => {
                     let TwsMessage::Position {
