@@ -13,6 +13,9 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use view::{scoped_key, Key, TermRole, View};
 
+mod trajectory;
+pub use trajectory::{Step, Transition};
+
 /// All prices are native book coordinates (not complementary outlay). Times
 /// are nanoseconds since the physical issuance receipt, not since a book tick.
 pub struct Fill {
@@ -32,6 +35,9 @@ pub struct Leg {
     pub book_seq: Option<u64>,
 }
 pub struct Path {
+    /// None means no event history was committed. Some(empty) commits to no
+    /// transitions; it cannot stand for a filled or canceled instruction.
+    pub trajectory: Option<Vec<Step>>,
     /// One sequence per leg. An empty inner sequence explicitly means no fill.
     pub fills: Vec<Vec<Fill>>,
     pub settlement_row: usize,
@@ -98,6 +104,7 @@ struct Order {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scenario {
+    trajectory: Option<Vec<Step>>,
     fills: Vec<Vec<Execution>>,
     settlement_row: usize,
     elapsed_ns: u64,
@@ -271,6 +278,7 @@ impl Design {
                         .map(|(leg, f)| sequence(leg, f, s.elapsed_ns))
                         .collect::<Result<_, _>>()?;
                     outcomes.push(Path {
+                        trajectory: s.trajectory.clone(),
                         fills,
                         settlement_row: s.settlement_row,
                         elapsed_ns: s.elapsed_ns,
@@ -278,6 +286,7 @@ impl Design {
                         successor: s.successor.clone(),
                     });
                 }
+                trajectory::validate(&outcomes)?;
                 if totals.iter().any(|t| !t.is_positive()) {
                     return Err("response omits a conditional distribution".into());
                 }

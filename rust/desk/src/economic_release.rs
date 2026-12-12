@@ -163,7 +163,7 @@ pub(super) fn intervention(
     let paths = json!({
         "actions":r.actions().iter().map(|a|json!({"tag":a.tag,
             "legs":a.legs.iter().map(|l|json!({"origin":l.origin,"listing":l.listing,"side":super::side_string(l.side),"limit":qs(&l.limit),"quantity":qs(&l.quantity),"condition":l.condition,"book_cut":l.book_seq})).collect::<Vec<_>>(),
-            "outcomes":a.outcomes.iter().map(|o|json!({"row":o.settlement_row,"successor":o.successor,"elapsed_ns":o.elapsed_ns,"released":o.released,
+            "outcomes":a.outcomes.iter().map(|o|json!({"row":o.settlement_row,"successor":o.successor,"elapsed_ns":o.elapsed_ns,"released":o.released,"trajectory":o.trajectory,
                 "fills":o.fills.iter().map(|leg|leg.iter().map(|f|json!({"role":format!("{:?}",f.role),"quantity":qs(&f.quantity),"price":qs(&f.price),"elapsed_ns":f.elapsed_ns})).collect::<Vec<_>>()).collect::<Vec<_>>()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "laws":r.laws().iter().map(|law|json!({"id":law.id,"vertex":law.vertex,"action_path_probabilities":super::identity::rows(&law.probabilities)})).collect::<Vec<_>>()});
     let gap = proposer::q_ratio_u64(1, 1_000_000_000).map_err(|e| e.to_string())?;

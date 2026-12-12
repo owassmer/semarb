@@ -286,6 +286,7 @@ fn retained_pmus_release_values_joint_toxicity_and_rejects_censoring() {
         book_seq: Some(native.provenance.cut),
     };
     let path = |settlement_row, fills| Path {
+        trajectory: None,
         settlement_row,
         fills,
         elapsed_ns: 60_000_000_000,
