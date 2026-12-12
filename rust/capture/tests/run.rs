@@ -732,6 +732,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     let port = listener.local_addr().expect("addr").port();
     let http_requests_received = Arc::new(AtomicUsize::new(0));
     let req_counter = Arc::clone(&http_requests_received);
+    let (received_tx, received_rx) = std::sync::mpsc::channel();
     let server_done = Arc::new(AtomicBool::new(false));
     let server_stop = Arc::clone(&server_done);
 
@@ -768,6 +769,9 @@ fn loopback_order_boundary_fault_injection_drill() {
                 continue;
             };
             req_counter.fetch_add(1, Ordering::SeqCst);
+            received_tx
+                .send(tape::clock::now().monotonic_ns)
+                .expect("peer receive clock");
             let client_order_id = match serde_json::from_slice::<serde_json::Value>(&body) {
                 Ok(doc) => doc["client_order_id"].as_str().map(str::to_owned),
                 Err(_) => None,
@@ -1091,6 +1095,104 @@ fn loopback_order_boundary_fault_injection_drill() {
     let _ = fs::remove_file(&stop_file);
     server_done.store(true, Ordering::SeqCst);
     server.join().expect("mock venue thread");
+
+    // Check the actual TLS peer's observations against WAL, durable outcome and
+    // private timing frames. Neither deadline refusal may have a write receipt.
+    let mut reader = TapeReader::open(&dir).expect("read drill");
+    let mut fold = intake::Fold::new();
+    let mut active_run = None;
+    let mut intents = BTreeMap::new();
+    let mut outcomes = BTreeMap::new();
+    let mut received = received_rx.into_iter();
+    let mut writes = Vec::new();
+    while let Some(env) = reader.read_next().expect("read") {
+        assert!(fold.take(&env).decode_error.is_none());
+        if let Record::Began { run_id, .. } = &env.record {
+            active_run = Some(*run_id);
+        }
+        if let Record::OrderIntent {
+            client_order_id,
+            origin,
+            account,
+            deadline_monotonic_ns,
+            ..
+        } = &env.record
+        {
+            intents.insert(
+                env.seq.0,
+                (
+                    client_order_id.clone(),
+                    origin.clone(),
+                    account.clone(),
+                    env.stamp.monotonic_ns,
+                    *deadline_monotonic_ns,
+                ),
+            );
+        }
+        if let Record::OrderOutcome {
+            client_order_id,
+            status,
+            ..
+        } = &env.record
+        {
+            outcomes.insert(client_order_id.clone(), (*status, env.stamp.monotonic_ns));
+        }
+        if matches!(&env.record, Record::Frame {origin,channel,..} if origin == "capture" && channel == intake::transport::CHANNEL)
+        {
+            let receipt = intake::transport::decode(&env).expect("transport");
+            let (id, origin, account, wal, deadline) = intents
+                .remove(&receipt.intent_seq)
+                .expect("one WAL identity per write");
+            assert_eq!(
+                (id.as_str(), origin, account),
+                (
+                    receipt.client_order_id.as_str(),
+                    receipt.origin,
+                    receipt.account
+                )
+            );
+            assert_eq!(Some(receipt.run_id), active_run);
+            assert_eq!(
+                receipt.write_outcome,
+                intake::transport::WriteOutcome::Flushed
+            );
+            let (status, outcome) = outcomes[&id];
+            let peer_ns = received.next().expect("matching local peer request");
+            assert!(
+                wal <= receipt.write_start_monotonic_ns
+                    && receipt.write_start_monotonic_ns < deadline
+            );
+            assert!(
+                receipt.write_start_monotonic_ns <= peer_ns
+                    && receipt.write_end_monotonic_ns <= outcome
+            );
+            if id == "ord-drop" {
+                assert_eq!(receipt.response_monotonic_ns, None);
+            } else {
+                let response = receipt.response_monotonic_ns.expect("complete HTTP reply");
+                assert!(peer_ns <= response && response <= outcome);
+            }
+            println!(
+                "{id} ns WAL-to-write={} write+flush={} flush-to-response={:?}",
+                receipt.write_start_monotonic_ns - wal,
+                receipt.write_end_monotonic_ns - receipt.write_start_monotonic_ns,
+                receipt
+                    .response_monotonic_ns
+                    .map(|t| t - receipt.write_end_monotonic_ns)
+            );
+            writes.push((id, status));
+        }
+    }
+    assert_eq!(received.next(), None);
+    assert_eq!(
+        writes,
+        [
+            ("ord-accept".into(), DispatchStatus::Accepted),
+            ("ord-reject".into(), DispatchStatus::VenueRejected),
+            ("ord-drop".into(), DispatchStatus::WireUncertain),
+            ("ord-cancel-1".into(), DispatchStatus::Accepted),
+        ]
+    );
 
     // 5. Append terminal partial-fill OrderState for `ord-accept` (filled=5, terminal=true) AND
     //    then a STALE out-of-order OrderState (filled=0, terminal=true) directly to the tape:

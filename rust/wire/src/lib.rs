@@ -18,4 +18,5 @@ pub mod poll;
 pub mod sign;
 pub mod tls;
 pub mod tws;
+pub mod write;
 pub mod ws;

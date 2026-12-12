@@ -17,6 +17,7 @@ use view::ScheduledTradingClose;
 use crate::{Desk, DeskError};
 
 pub mod calibration;
+pub mod continuation;
 pub mod journal;
 mod market;
 pub mod observation;

@@ -53,8 +53,6 @@ pub const DEFAULT_ROLLING_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 
 const RETENTION_FILE: &str = "retention.zst";
 const STREAM_EPOCH_FILE: &str = ".stream_epoch";
-const ROLLING_FLUSH_BYTES: usize = 512 * 1024;
-const ROLLING_FLUSH_MAX_AGE: Duration = Duration::from_millis(250);
 
 /// Configuration for opening a [`TapeWriter`].
 #[derive(Debug, Clone)]
@@ -748,6 +746,23 @@ struct Inner {
     lock: Option<DirLock>,
 }
 
+impl Inner {
+    fn ensure_writable(&self) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tape writer is closed",
+            ));
+        }
+        if self.needs_recovery {
+            return Err(io::Error::other(
+                "tape writer requires explicit recover() after uncertain write/sync",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
         self.compactor_stop.store(true, Ordering::Release);
@@ -977,7 +992,8 @@ impl TapeWriter {
         guard.dir.clone()
     }
 
-    /// Subscribe to a live stream of newly appended envelopes in exact ascending `Seq` order.
+    /// Subscribe in ascending sequence order. A full channel disconnects rather than
+    /// skipping a record: resume on tape at the next expected sequence.
     pub fn subscribe(&self, capacity: usize) -> mpsc::Receiver<Envelope> {
         let (tx, rx) = mpsc::sync_channel(capacity);
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
@@ -1004,12 +1020,10 @@ impl TapeWriter {
         self.append_inner(record, class, false, &[], None)
     }
 
-    /// Append a batch of pre-stamped non-durable records under a single mutex acquisition,
-    /// compressing the entire batch into one zstd block per touched store before flushing once.
-    ///
-    /// Preserves exact wire-receipt timestamps (`Stamp`), strict monotonic `Seq` ordering,
-    /// permanent vs rolling storage routing, automatic segment rotation/archival/pruning, and
-    /// live subscriber delivery while eliminating per-frame mutex and `flush()` syscall overhead.
+    /// Append in receipt sequence with one lock. Publish each contiguous run before
+    /// touching the opposite store: even an ordinary zstd write may emit a full
+    /// block, and rotation publishes the whole segment. A successful return makes
+    /// the entire batch visible; durability still requires a separate WAL barrier.
     pub fn append_batch_stamped(
         &self,
         batch: Vec<(crate::clock::Stamp, Record, StorageClass)>,
@@ -1026,31 +1040,21 @@ impl TapeWriter {
             }
         }
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
-        if guard.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tape writer is closed",
-            ));
-        }
-        if guard.needs_recovery {
-            return Err(io::Error::other(
-                "tape writer requires explicit recover() after uncertain write/sync",
-            ));
-        }
+        guard.ensure_writable()?;
 
         let max_segment_bytes = guard.config.max_segment_bytes;
         let rolling_max_bytes = guard.config.rolling_max_bytes();
-        let mut ledger_dirty = false;
-        let mut market_dirty = false;
-        let mut written_count: usize = 0;
-
-        for (stamp, record, class) in batch {
+        let mut pending = Vec::new();
+        let count = batch.len();
+        let mut rows = batch.into_iter().peekable();
+        while let Some((stamp, record, class)) = rows.next() {
             let env = Envelope {
                 seq: guard.next_seq,
                 stamp,
                 record,
             };
-            let write_res: io::Result<bool> = match class {
+            let end_run = rows.peek().is_none_or(|next| next.2 != class);
+            let (writer, limit) = match class {
                 StorageClass::Permanent => {
                     if guard.ledger_writer.is_none() {
                         let path = guard
@@ -1058,13 +1062,7 @@ impl TapeWriter {
                             .join(ledger_segment_name(guard.ledger_segment_index));
                         guard.ledger_writer = Some(SegmentWriter::create(&path)?);
                     }
-                    let writer = guard.ledger_writer.as_mut().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "no open ledger segment")
-                    })?;
-                    ledger_dirty = true;
-                    writer
-                        .append(&env)
-                        .map(|_| writer.uncompressed_bytes() >= max_segment_bytes)
+                    (&mut guard.ledger_writer, max_segment_bytes)
                 }
                 StorageClass::Rolling => {
                     if guard.market_writer.is_none() {
@@ -1074,27 +1072,21 @@ impl TapeWriter {
                         guard.market_writer =
                             Some(SegmentWriter::create_with_level(&path, ZSTD_LEVEL_ROLLING)?);
                     }
-                    let writer = guard.market_writer.as_mut().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "no open market segment")
-                    })?;
-                    market_dirty = true;
-                    writer
-                        .append(&env)
-                        .map(|_| writer.uncompressed_bytes() >= rolling_max_bytes)
+                    (&mut guard.market_writer, rolling_max_bytes)
                 }
             };
-            let should_rotate = match write_res {
-                Ok(rot) => rot,
+            let segment = writer.as_mut().expect("segment opened above");
+            let rotate = match segment.append(&env).and_then(|_| {
+                let full = segment.uncompressed_bytes() >= limit;
+                if end_run && !full {
+                    segment.flush()?;
+                }
+                Ok(full)
+            }) {
+                Ok(full) => full,
                 Err(err) => {
+                    writer.take();
                     guard.needs_recovery = true;
-                    match class {
-                        StorageClass::Permanent => {
-                            let _ = guard.ledger_writer.take();
-                        }
-                        StorageClass::Rolling => {
-                            let _ = guard.market_writer.take();
-                        }
-                    }
                     return Err(err);
                 }
             };
@@ -1103,57 +1095,34 @@ impl TapeWriter {
                 StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
                 StorageClass::Rolling => guard.open_market_runs.insert_seq(env.seq),
             }
-            written_count += 1;
-
-            if should_rotate {
-                let rot_res = match class {
-                    StorageClass::Permanent => {
-                        ledger_dirty = false;
-                        Self::rotate_ledger_locked(&mut guard)
-                    }
-                    StorageClass::Rolling => {
-                        market_dirty = false;
-                        Self::rotate_market_locked(&mut guard)
-                    }
+            if rotate {
+                let result = match class {
+                    StorageClass::Permanent => Self::rotate_ledger_locked(&mut guard),
+                    StorageClass::Rolling => Self::rotate_market_locked(&mut guard),
                 };
-                if let Err(err) = rot_res {
+                if let Err(err) = result {
                     guard.needs_recovery = true;
                     let _ = guard.ledger_writer.take();
                     let _ = guard.market_writer.take();
                     return Err(err);
                 }
             }
-
             if !guard.subscribers.is_empty() {
-                guard
-                    .subscribers
-                    .retain(|sub| match sub.try_send(env.clone()) {
-                        Ok(()) => true,
-                        Err(mpsc::TrySendError::Full(_)) => true,
-                        Err(mpsc::TrySendError::Disconnected(_)) => false,
-                    });
+                pending.push(env);
+                if end_run || rotate {
+                    for published in pending.drain(..) {
+                        Self::notify(&mut guard, &published);
+                    }
+                }
             }
         }
+        Ok(count)
+    }
 
-        if ledger_dirty {
-            if let Some(lw) = guard.ledger_writer.as_mut() {
-                if let Err(err) = lw.flush() {
-                    guard.needs_recovery = true;
-                    let _ = guard.ledger_writer.take();
-                    return Err(err);
-                }
-            }
-        }
-        if market_dirty {
-            if let Some(mw) = guard.market_writer.as_mut() {
-                if let Err(err) = mw.flush_if_due(ROLLING_FLUSH_BYTES, ROLLING_FLUSH_MAX_AGE) {
-                    guard.needs_recovery = true;
-                    let _ = guard.market_writer.take();
-                    return Err(err);
-                }
-            }
-        }
-        Ok(written_count)
+    fn notify(guard: &mut Inner, env: &Envelope) {
+        guard
+            .subscribers
+            .retain(|sub| sub.try_send(env.clone()).is_ok());
     }
 
     /// Append a permanent record inside its own `xxHash64`-checksummed zstd frame with causal
@@ -1205,17 +1174,7 @@ impl TapeWriter {
             return Ok(());
         }
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
-        if guard.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tape writer is closed",
-            ));
-        }
-        if guard.needs_recovery {
-            return Err(io::Error::other(
-                "tape writer requires explicit recover() after uncertain write/sync",
-            ));
-        }
+        guard.ensure_writable()?;
         Self::validate_evidence_seqs(&guard, evidence_seqs)?;
         let rec = RetentionRecord::EvidencePin {
             dependent_seq,
@@ -1261,17 +1220,7 @@ impl TapeWriter {
         prefix_start: Option<Seq>,
     ) -> io::Result<Envelope> {
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
-        if guard.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tape writer is closed",
-            ));
-        }
-        if guard.needs_recovery {
-            return Err(io::Error::other(
-                "tape writer requires explicit recover() after uncertain write/sync",
-            ));
-        }
+        guard.ensure_writable()?;
         if !evidence_seqs.is_empty() {
             Self::validate_evidence_seqs(&guard, evidence_seqs)?;
         }
@@ -1436,13 +1385,7 @@ impl TapeWriter {
             }
         }
 
-        guard
-            .subscribers
-            .retain(|sub| match sub.try_send(env.clone()) {
-                Ok(()) => true,
-                Err(mpsc::TrySendError::Full(_)) => true,
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
-            });
+        Self::notify(&mut guard, &env);
 
         Ok(env)
     }
@@ -1702,6 +1645,15 @@ impl TapeWriter {
         Ok(())
     }
 
+    /// Exclusive end of the published live prefix, sampled under the append lock.
+    /// A reader still has to verify continuity through this cut. Visibility does
+    /// not imply durability or coverage of records removed by retention.
+    pub fn published_cut(&self) -> io::Result<Seq> {
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.ensure_writable()?;
+        Ok(guard.next_seq)
+    }
+
     /// Next sequence number to be assigned.
     pub fn next_seq(&self) -> Seq {
         let guard = self.inner.lock().expect("tape mutex poisoned");
@@ -1785,9 +1737,7 @@ impl TapeWriter {
             guard.durable_watermark = Some(env.seq);
             guard.open_ledger_runs.insert_seq(env.seq);
             Self::seal_ledger_receipt_locked(&mut guard, closed_idx)?;
-            for sub in &guard.subscribers {
-                let _ = sub.try_send(env.clone());
-            }
+            Self::notify(&mut guard, &env);
         }
         if let Some(rw) = guard.retention_writer.take() {
             rw.finish()?;
@@ -3060,6 +3010,7 @@ mod tests {
             let _ = guard.ledger_writer.take();
         }
         assert!(writer.needs_recovery());
+        assert!(writer.published_cut().is_err());
         assert!(writer
             .append_durable(Record::Stopped {
                 reason: "blocked".to_owned()
@@ -3279,6 +3230,135 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Use the recorded payload bytes, not a reserialized approximation. Neither
+    // a filesystem flush by the test nor a clean shutdown may make the test pass.
+    fn recorded_frame(class: StorageClass) -> Record {
+        let fixture = match class {
+            StorageClass::Rolling => include_str!(
+                "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+            ),
+            StorageClass::Permanent => {
+                include_str!("../../../rows/evidence/fixtures/kalshi/lifecycle_settled.json")
+            }
+        };
+        let (_, rest) = fixture.split_once("\"payload\": ").expect("payload");
+        let (payload, _) = rest.split_once(",\n  \"payload_sha256\"").expect("digest");
+        Record::Frame {
+            stream_id: 1,
+            origin: "kalshi".into(),
+            channel: "ws/v2".into(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload: payload.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn publication_matches_every_returned_cut_without_a_later_write() {
+        use StorageClass::{Permanent as P, Rolling as R};
+        for classes in [&[R, P][..], &[R], &[P, R, R, P, R]] {
+            let dir = fresh_dir("visible-prefix");
+            let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+            let mut live = TapeReader::open(&dir).expect("reader");
+            let seed = writer.append(recorded_frame(P)).expect("seed");
+            assert_eq!(live.read_next().expect("seed"), Some(seed));
+            assert_eq!(live.read_next().expect("open tail"), None);
+            let batch: Vec<_> = classes
+                .iter()
+                .map(|&k| (now(), recorded_frame(k), k))
+                .collect();
+            writer.append_batch_stamped(batch.clone()).expect("batch");
+            for (seq, (stamp, record, _)) in (1..).zip(batch) {
+                let expected = Envelope {
+                    seq: Seq(seq),
+                    stamp,
+                    record,
+                };
+                assert_eq!(live.read_next().expect("published prefix"), Some(expected));
+            }
+            assert_eq!(live.next_seq(), writer.published_cut().expect("published"));
+            assert_eq!(live.read_next().expect("exact end"), None);
+            writer.close("done").expect("close");
+            assert!(writer.published_cut().is_err());
+            fs::remove_dir_all(dir).expect("remove");
+        }
+    }
+
+    #[test]
+    fn publication_stops_at_subscriber_overrun_but_tape_remains_complete() {
+        use StorageClass::{Permanent, Rolling};
+        let dir = fresh_dir("subscriber-overrun");
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+        let sub = writer.subscribe(1);
+        writer
+            .append_batch_stamped(vec![
+                (now(), recorded_frame(Rolling), Rolling),
+                (now(), recorded_frame(Permanent), Permanent),
+            ])
+            .expect("mixed");
+        let first = sub.recv().expect("first");
+        let third = writer.append(recorded_frame(Permanent)).expect("third");
+        assert_eq!(sub.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let mut live = TapeReader::open(&dir).expect("reader");
+        assert_eq!(live.read_next().expect("first"), Some(first));
+        assert_eq!(
+            live.read_next().expect("second").expect("present").seq,
+            Seq(1)
+        );
+        assert_eq!(live.read_next().expect("third"), Some(third));
+        writer.close("done").expect("close");
+        fs::remove_dir_all(dir).expect("remove");
+    }
+
+    #[test]
+    fn publication_never_overtakes_another_store_during_rotation() {
+        use StorageClass::{Permanent as P, Rolling as R};
+        let dir = fresh_dir("rotation-prefix");
+        let mut config = TapeConfig::unbounded();
+        config.max_segment_bytes = 16 * 1024;
+        config.rolling_segment_bytes = Some(192 * 1024);
+        let writer = TapeWriter::open(&dir, config).expect("open");
+        let mut live = TapeReader::open(&dir).expect("live");
+        let batch: Vec<_> = [R, P, R, P, P, R]
+            .into_iter()
+            .cycle()
+            .take(192)
+            .map(|k| (now(), recorded_frame(k), k))
+            .collect();
+        let expected: Vec<_> = (0..)
+            .zip(&batch)
+            .map(|(seq, (stamp, record, _))| Envelope {
+                seq: Seq(seq),
+                stamp: *stamp,
+                record: record.clone(),
+            })
+            .collect();
+        let subscriber = writer.subscribe(batch.len());
+        thread::scope(|s| {
+            let append = s.spawn(|| writer.append_batch_stamped(batch).expect("append"));
+            for env in &expected {
+                assert_eq!(
+                    &subscriber
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("notification"),
+                    env
+                );
+                assert_eq!(live.read_next().expect("live").as_ref(), Some(env));
+            }
+            assert_eq!(append.join().expect("writer"), expected.len());
+        });
+        assert!(writer.ledger_segment_index() > 0 && writer.market_segment_index() > 0);
+        let last = writer.append_durable(recorded_frame(P)).expect("barrier");
+        assert_eq!(live.read_next().expect("after batch"), Some(last.clone()));
+        writer.close("done").expect("close");
+        let mut cold = TapeReader::open(&dir).expect("cold");
+        for env in expected.into_iter().chain([last]) {
+            assert_eq!(cold.read_next().expect("cold"), Some(env));
+        }
+        fs::remove_dir_all(dir).expect("remove");
     }
 
     #[test]

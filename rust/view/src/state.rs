@@ -612,6 +612,7 @@ pub struct AccountLedger {
     pub order_fee_inputs: BTreeMap<String, OrderFeeInputs>,
     /// Posting ID -> (keeper order ID, execution ID), scoped to this ledger.
     pub execution_postings: BTreeMap<String, (String, String)>,
+    pub separate_commissions: BTreeMap<String, String>,
 }
 
 impl AccountLedger {
@@ -652,6 +653,7 @@ impl AccountLedger {
             settlement_claims: BTreeMap::new(),
             order_fee_inputs: BTreeMap::new(),
             execution_postings: BTreeMap::new(),
+            separate_commissions: BTreeMap::new(),
         }
     }
 
@@ -2341,6 +2343,11 @@ impl View {
                                     cut,
                                 },
                             );
+                            if let Some(id) = ledger.separate_commissions.get(trade_id) {
+                                ledger
+                                    .execution_postings
+                                    .insert(id.clone(), (order_id.clone(), trade_id.clone()));
+                            }
                             settlement_updates =
                                 ledger.reconcile_settlement_claims_for(&listing_key);
                             // Protect against terminal-before-fills out-of-order venue streams (e.g.
@@ -3311,6 +3318,32 @@ impl View {
                         ledger
                             .posting_inputs
                             .insert(posting.posting_id.clone(), posting.clone());
+                    }
+                }
+            }
+            AccountFact::SeparateCommission {
+                trade_id,
+                posting_id,
+            } => {
+                if trade_id.is_empty()
+                    || posting_id.is_empty()
+                    || ledger
+                        .separate_commissions
+                        .iter()
+                        .any(|(t, p)| (t == trade_id) != (p == posting_id))
+                {
+                    ledger
+                        .conflicts
+                        .push(format!("conflicting commission identity {trade_id}"));
+                } else {
+                    ledger
+                        .separate_commissions
+                        .insert(trade_id.clone(), posting_id.clone());
+                    if let Some(fill) = ledger.fills.get(trade_id) {
+                        ledger.execution_postings.insert(
+                            posting_id.clone(),
+                            (fill.order_id.clone(), trade_id.clone()),
+                        );
                     }
                 }
             }

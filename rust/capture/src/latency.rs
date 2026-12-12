@@ -1,7 +1,7 @@
 //! Lock-free, zero-allocation live latency histograms (`B3`).
 //!
-//! Records exact monotonic nanosecond durations across four strictly orthogonal capture stages
-//! (`wire_to_enqueue`, `enqueue_to_dequeue`, `writer_service`, `flush_rotate`) and execution
+//! Records monotonic nanosecond durations for capture (`wire_to_enqueue`,
+//! `enqueue_to_dequeue`, `writer_service` including publication and rotation) and execution
 //! paths using fixed-size atomic sub-logarithmic buckets (`16` linear sub-bins per power-of-two
 //! doubling = `512` buckets = `4 KiB` per series, `~6.25%` resolution from `100 ns` to `~100 s`),
 //! emitting compact periodic `capture:runtime/latency` receipts carrying exact `p50`, `p99`,

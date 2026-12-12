@@ -399,6 +399,19 @@ impl Fold {
                     .or_default();
                 stats.bytes += u64::try_from(payload.len()).expect("len fits u64");
                 match direction {
+                    Direction::In | Direction::Out
+                        if origin == "capture" && channel == crate::transport::CHANNEL =>
+                    {
+                        match direction {
+                            Direction::In => stats.frames_in += 1,
+                            Direction::Out => stats.frames_out += 1,
+                        }
+                        self.view.advance(cut, stamp);
+                        if let Err(err) = crate::transport::decode(env) {
+                            stats.errors += 1;
+                            decode_error = Some(DecodeError::new(origin, channel, err));
+                        }
+                    }
                     Direction::Out => {
                         stats.frames_out += 1;
                         self.decoder
@@ -687,6 +700,7 @@ impl Fold {
                         };
                         let body_bytes = u64::try_from(payload.len()).expect("len fits u64");
                         let mut order_intent = None;
+                        let mut limit_shape = None;
                         let mut listing = None;
                         let mut governing_term_sources = Vec::new();
                         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
@@ -698,6 +712,14 @@ impl Fold {
                                 codec::order_wire::decode_order_wire(origin, body_val, &self.view)
                             {
                                 order_intent = Some(wire.intent);
+                                if let codec::order_wire::OrderQtyWire::ContractsAtLimit {
+                                    qty,
+                                    limit_price,
+                                    ..
+                                } = wire.qty
+                                {
+                                    limit_shape = Some((qty, limit_price));
+                                }
                                 listing = self
                                     .view
                                     .resolved_listing_by_code(origin, &wire.listing_code)
@@ -745,6 +767,16 @@ impl Fold {
                         };
                         if keep(&ev) {
                             self.view.apply(cut, stamp, &ev);
+                            if let Some((qty, price)) = limit_shape {
+                                let key =
+                                    (origin.clone(), account.clone(), client_order_id.clone());
+                                if let Err(detail) =
+                                    self.view.record_order_limit(key, cut, qty, price)
+                                {
+                                    decode_error =
+                                        Some(DecodeError::new(origin, "order_intent", detail));
+                                }
+                            }
                         } else {
                             self.view.advance(cut, stamp);
                         }

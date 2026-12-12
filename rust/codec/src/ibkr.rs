@@ -2971,6 +2971,15 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 Some(c) if !c.is_empty() => asset(c),
                 _ => usd_asset(),
             };
+            evs.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: acct.clone(),
+                asset: ccy.clone(),
+                fact: view::AccountFact::SeparateCommission {
+                    trade_id: exec_id.clone(),
+                    posting_id: format!("comm:{exec_id}"),
+                },
+            });
             evs.push(Event::Fill {
                 origin: ORIGIN.to_owned(),
                 account: acct,
@@ -3012,15 +3021,26 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 Some(c) if !c.is_empty() => asset(c),
                 _ => usd_asset(),
             };
-            Ok(vec![Event::CashPosting {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: ccy,
-                posting_id: format!("comm:{eid}"),
-                amount: comm.neg(),
-                kind: "commission".to_owned(),
-                effective_at: None,
-            }])
+            Ok(vec![
+                Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    asset: ccy.clone(),
+                    fact: view::AccountFact::SeparateCommission {
+                        trade_id: eid.clone(),
+                        posting_id: format!("comm:{eid}"),
+                    },
+                },
+                Event::CashPosting {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    asset: ccy,
+                    posting_id: format!("comm:{eid}"),
+                    amount: comm.neg(),
+                    kind: "commission".to_owned(),
+                    effective_at: None,
+                },
+            ])
         }
         TwsMessage::Position {
             account: msg_acct,

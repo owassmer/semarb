@@ -10,6 +10,7 @@ use rustls::{ClientConnection, StreamOwned};
 
 use crate::sign::Header;
 use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
+use crate::write::WriteProbe;
 
 /// Maximum HTTP response head size (256 KiB).
 const MAX_HTTP_HEAD_BYTES: usize = 256 * 1024;
@@ -191,8 +192,8 @@ impl HttpConnection {
         res
     }
 
-    /// Like [`request`], additionally returning `true` if request bytes were written to the TLS
-    /// socket before any error (critical for distinguishing `PreSendRefused` vs `WireUncertain`).
+    /// Like [`request`], additionally returning `true` if a write was attempted, even if
+    /// it failed (critical for distinguishing `PreSendRefused` vs `WireUncertain`).
     pub fn request_tracked(
         &mut self,
         method: &str,
@@ -214,7 +215,7 @@ impl HttpConnection {
         headers: &[Header],
         body: Option<&[u8]>,
         stop: &AtomicBool,
-        deadline: Option<Instant>,
+        probe: Option<&mut WriteProbe>,
     ) -> (bool, io::Result<Response>) {
         if stop.load(Ordering::Acquire) {
             return (
@@ -269,10 +270,12 @@ impl HttpConnection {
                 Err(io::Error::new(io::ErrorKind::Interrupted, "stopped")),
             );
         }
-        if let Some(dl) = deadline {
-            match dl.checked_duration_since(Instant::now()) {
+        if let Some(p) = probe.as_ref() {
+            match p.deadline.checked_duration_since(Instant::now()) {
                 Some(rem) if !rem.is_zero() => {
-                    let _ = self.tls.sock.set_write_timeout(Some(rem));
+                    if let Err(err) = self.tls.sock.set_write_timeout(Some(rem)) {
+                        return (false, Err(err));
+                    }
                 }
                 _ => {
                     return (
@@ -286,10 +289,20 @@ impl HttpConnection {
             }
         }
 
-        if let Err(err) = self.tls.write_all(&req).and_then(|()| self.tls.flush()) {
-            // Partial write may have reached the peer; treat write failure as wire-uncertain.
-            self.closed = true;
-            return (true, Err(err));
+        let (attempted, write) = match probe {
+            Some(p) => {
+                let result = p.send(&mut self.tls, &req, stop);
+                (p.attempt().is_some(), result)
+            }
+            None => (
+                true,
+                self.tls.write_all(&req).and_then(|()| self.tls.flush()),
+            ),
+        };
+        if let Err(err) = write {
+            // Partial writes are uncertain. A failed final time/stop check isn't a write.
+            self.closed |= attempted;
+            return (attempted, Err(err));
         }
 
         match self.read_response(method, stop) {

@@ -24,8 +24,12 @@ pub enum Transition {
     Acknowledged,
     CancelRequested,
     CancelAcknowledged,
+    /// Remainder canceled. Prior executions can still be reported.
     Canceled,
     Expired,
+    FinalCount {
+        quantity: String,
+    },
     Rejected,
     Execution {
         index: usize,
@@ -136,11 +140,20 @@ fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
             *price = ratio(&number(price)?);
             *quantity = ratio(&q);
         }
+        if let Transition::FinalCount { quantity } = &mut event {
+            let q = number(quantity)?;
+            if q.is_negative() {
+                return Err("negative terminal cumulative".into());
+            }
+            *quantity = ratio(&q);
+        }
         result.entry(clock).or_default().push((s.leg, event));
     }
     let mut sent = BTreeSet::new();
     let mut cancel = BTreeSet::new();
-    let mut closed = BTreeSet::new();
+    let mut stopped = BTreeSet::new();
+    let mut final_counts = BTreeMap::new();
+    let mut rejected = BTreeSet::new();
     let mut next = vec![0usize; path.fills.len()];
     for ((time, _), marks) in &mut result {
         // Canonicalize unordered groups, never decide a race by the order of
@@ -161,7 +174,14 @@ fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
                 }
                 continue;
             }
-            if !sent.contains(&leg) || closed.contains(&leg) {
+            if !sent.contains(&leg)
+                || rejected.contains(&leg)
+                || (stopped.contains(&leg)
+                    && !matches!(
+                        event,
+                        Transition::Execution { .. } | Transition::FinalCount { .. }
+                    ))
+            {
                 return Err("transition outside executable lifetime".into());
             }
             match event {
@@ -173,14 +193,23 @@ fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
                         return Err("unrequested cancel reply".into());
                     }
                     if matches!(event, Transition::Canceled) {
-                        closed.insert(leg);
+                        stopped.insert(leg);
                     }
                 }
                 Transition::Rejected | Transition::Expired => {
                     if matches!(event, Transition::Rejected) && next[leg] != 0 {
                         return Err("rejection after execution".into());
                     }
-                    closed.insert(leg);
+                    if matches!(event, Transition::Rejected) {
+                        rejected.insert(leg);
+                    }
+                    stopped.insert(leg);
+                }
+                Transition::FinalCount { quantity } => {
+                    if final_counts.insert(leg, number(quantity)?).is_some() {
+                        return Err("repeated terminal cumulative".into());
+                    }
+                    stopped.insert(leg);
                 }
                 Transition::Execution { index } => {
                     if next[leg] != *index
@@ -205,6 +234,16 @@ fn trace(path: &Path, steps: &[Step]) -> Result<Trace, String> {
         .any(|(fills, n)| fills.len() != n)
     {
         return Err("trajectory omits execution".into());
+    }
+    for (leg, count) in final_counts {
+        let amounts = path.fills[leg]
+            .iter()
+            .map(|f| f.quantity.clone())
+            .collect::<Vec<_>>();
+        let total = exact::conservation::sum_postings(&amounts);
+        if total.sub(&count).is_positive() || (path.released && total != count) {
+            return Err("terminal cumulative disagrees with reported executions".into());
+        }
     }
     Ok(result)
 }
@@ -275,6 +314,7 @@ pub(crate) fn compile(paths: &[Path]) -> Result<Option<Strategy>, String> {
                     | Transition::CancelAcknowledged
                     | Transition::Canceled
                     | Transition::Expired
+                    | Transition::FinalCount { .. }
                     | Transition::Rejected
                     | Transition::Depth { .. } => facts.push(Report {
                         leg: *leg,
@@ -402,7 +442,18 @@ mod tests {
         assert!(before().advance((3, None), &[wrong]).is_err());
         assert!(before().advance((4, None), &[]).is_err());
         let mut late = path(true);
-        late.trajectory.as_mut().unwrap()[2].event = Canceled;
+        let steps = late.trajectory.as_mut().unwrap();
+        steps[2].event = Canceled;
+        steps[6].event = FinalCount {
+            quantity: "1".into(),
+        };
+        assert!(
+            validate(std::slice::from_ref(&late)).is_ok(),
+            "the report, not necessarily the match, followed cancellation"
+        );
+        late.trajectory.as_mut().unwrap()[6].event = FinalCount {
+            quantity: "0".into(),
+        };
         assert!(validate(&[late]).is_err());
         let mut ex_post = path(false);
         ex_post

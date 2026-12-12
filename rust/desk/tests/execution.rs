@@ -334,6 +334,83 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
 }
 
 #[test]
+fn transport_needs_the_scoped_intent_and_same_run_clock() {
+    use intake::transport::{Receipt, WriteOutcome};
+    use tape::record::DispatchStatus;
+    let begin = || Record::Began {
+        run_id: 42,
+        monotonic_clock: "test".into(),
+        binary_sha256: [2; 32],
+    };
+    for fault in 0..8 {
+        let (t, w) = tape();
+        w.append_durable(begin()).unwrap();
+        let client = "transport-test";
+        let at = w
+            .append_durable(Record::OrderIntent {
+                client_order_id: client.into(),
+                origin: "kalshi".into(),
+                account: "keeper".into(),
+                asset: "USD".into(),
+                worst_loss: "1".into(),
+                worst_debit: "1".into(),
+                deadline_monotonic_ns: u64::MAX,
+                payload: br#"{"body":{}}"#.to_vec(),
+            })
+            .unwrap();
+        let now = tape::clock::now().monotonic_ns;
+        w.append_durable(Record::OrderOutcome {
+            client_order_id: client.into(),
+            origin: "kalshi".into(),
+            account: "keeper".into(),
+            status: if fault == 6 {
+                DispatchStatus::PreSendRefused
+            } else {
+                DispatchStatus::WireUncertain
+            },
+            detail: "lost response".into(),
+        })
+        .unwrap();
+        let mut write = Receipt {
+            schema: 1,
+            intent_seq: at.seq.0,
+            run_id: 42,
+            origin: "kalshi".into(),
+            account: "keeper".into(),
+            client_order_id: client.into(),
+            write_start_monotonic_ns: now,
+            write_end_monotonic_ns: now,
+            write_outcome: WriteOutcome::Flushed,
+            response_monotonic_ns: None,
+        };
+        match fault {
+            1 => write.intent_seq -= 1,
+            2 => write.account = "foreign".into(),
+            3 => write.run_id = 43,
+            4 => write.write_start_monotonic_ns = 0,
+            5 => {
+                w.append_durable(begin()).unwrap();
+            }
+            7 => {
+                w.append_durable(write.clone().into_frame().unwrap())
+                    .unwrap();
+            }
+            _ => {}
+        }
+        w.append_durable(write.into_frame().unwrap()).unwrap();
+        let mut j = ExecutionJournal::open(&t.0, None, None).unwrap();
+        if fault == 0 {
+            j.catch_up().unwrap();
+            assert_eq!(j.publish(None).unwrap()["write_attempts"], 1);
+            assert_eq!(j.receipt().unwrap(), receipt(&t));
+        } else {
+            assert!(j.catch_up().is_err(), "foreign receipt {fault}");
+            assert!(j.receipt().is_err());
+        }
+    }
+}
+
+#[test]
 fn repeated_fill_identity_is_scoped_by_account_and_cannot_switch_orders() {
     let (t, w) = tape();
     let bytes = raw("portfolio_fills_p1");

@@ -101,6 +101,8 @@ struct Instruction {
     depth: Vec<Depth>,
     order: Option<Native>,
     wal: Option<[u8; 32]>,
+    deadline: Option<u64>,
+    transport: Option<(ReceiptTime, intake::transport::Receipt)>,
 }
 
 /// Decoded native order and execution occurrences stay in View. This index
@@ -112,10 +114,54 @@ struct Index {
     trades: BTreeMap<(AccountKey, String), String>,
     stamps: BTreeMap<u64, ReceiptTime>,
     run: Option<u64>,
+    run_id: Option<u64>,
     last: Option<ReceiptTime>,
 }
 
 impl Index {
+    /// The capture stamp identifies an observation, not exchange arrival.
+    /// A missing write receipt after a crash is uncertainty, not a refusal.
+    fn transport(&mut self, env: &tape::record::Envelope, t: ReceiptTime) -> Result<(), String> {
+        let r = intake::transport::decode(env)?;
+        let key = (
+            r.origin.clone(),
+            r.account.clone(),
+            r.client_order_id.clone(),
+        );
+        let i = self
+            .clients
+            .get_mut(&key)
+            .ok_or("transport lacks scoped order")?;
+        let submit = i.submit.ok_or("transport lacks durable intent")?;
+        if r.intent_seq != submit.seq
+            || t.run.is_none()
+            || t.run != submit.run
+            || Some(r.run_id) != self.run_id
+            || r.write_start_monotonic_ns < submit.monotonic_ns
+            || i.deadline.is_none_or(|d| r.write_start_monotonic_ns >= d)
+            || i.transport.is_some()
+            || i.wal.is_none()
+        {
+            return Err("stale, duplicate or foreign transport receipt".into());
+        }
+        let [(dispatch, status)] = i.dispatch.as_slice() else {
+            return Err("transport needs unique dispatch".into());
+        };
+        if dispatch.run != t.run
+            || dispatch.seq <= submit.seq
+            || dispatch.seq >= t.seq
+            || dispatch.monotonic_ns < r.write_end_monotonic_ns
+            || r.response_monotonic_ns
+                .is_some_and(|ns| ns > dispatch.monotonic_ns)
+            || *status == DispatchOutcome::PreSendRefused
+            || (*status != DispatchOutcome::WireUncertain && r.response_monotonic_ns.is_none())
+        {
+            return Err("dispatch contradicts transport".into());
+        }
+        i.transport = Some((t, r));
+        Ok(())
+    }
+
     fn requests(&self, instruction: Option<&Instruction>) -> Vec<ReceiptTime> {
         let Some(i) = instruction else {
             return Vec::new();
@@ -402,8 +448,9 @@ impl ExecutionJournal {
                 self.audit.observe(e).map_err(|why| {
                     DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
                 })?;
-                if let Record::Began { .. } = &e.record {
+                if let Record::Began {run_id,..} = &e.record {
                     self.index.run = Some(e.seq.0);
+                    self.index.run_id=Some(*run_id);
                     self.index.last = None;
                 }
                 let mut prefix_monotonic_ns = e.stamp.monotonic_ns;
@@ -418,7 +465,11 @@ impl ExecutionJournal {
                     prefix_monotonic_ns,
                 };
                 self.index.last = Some(t);
+                if matches!(&e.record,Record::Frame{origin,channel,..} if origin=="capture" && channel==intake::transport::CHANNEL){
+                    self.index.transport(e,t).map_err(|why|DeskError::Tape(std::io::Error::new(std::io::ErrorKind::InvalidData,why)))?;
+                }
                 if let Record::OrderIntent {
+                    deadline_monotonic_ns,
                     origin,
                     account,
                     client_order_id,
@@ -428,7 +479,8 @@ impl ExecutionJournal {
                 {
                     let client = (origin.clone(), account.clone(), client_order_id.clone());
                     let link = self.index.clients.entry(client).or_default();
-                    if link.submit.replace(t).is_some() {
+                    link.deadline=Some(*deadline_monotonic_ns);
+                    if link.submit.replace(t).is_some() || link.order.is_some() || !link.dispatch.is_empty() {
                         return Err(DeskError::Tape(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "duplicate intent",
@@ -481,14 +533,7 @@ impl ExecutionJournal {
             .last
             .filter(|t| t.seq == out.cut)
             .ok_or("missing physical receipt")?;
-        if !self.desk.view().capital_releases().is_empty()
-            && self
-                .desk
-                .view()
-                .capital_releases()
-                .iter()
-                .any(|r| r.at == t.seq || r.retracted_at == Some(t.seq))
-        {
+        if self.desk.view().last_capital_change() == Some(t.seq) {
             self.index.stamps.insert(t.seq, t);
         }
         for event in &out.events {
@@ -642,6 +687,18 @@ impl ExecutionJournal {
         Ok(rows)
     }
 
+    /// Whole-basket observations, never reconstructed as independent fills. The
+    /// policy label is supplied by the registering experiment, not a digest of
+    /// private keeper terms. Replay is transactional at the exclusive cut.
+    pub fn update_continuations(
+        &self,
+        population: &mut crate::settlement::continuation::Continuations,
+        policy: impl Fn(u64) -> Result<[u8; 32], String>,
+    ) -> Result<(), String> {
+        let tape = self.audit.tape.ok_or("missing intervention tape origin")?;
+        population.update_by(tape, &self.observations()?, policy)
+    }
+
     /// Publish to a caller-selected private file only. On restart, verify
     /// original bytes rather than replacing the artifact. Stdout is aggregate.
     pub fn publish(&self, file: Option<&Path>) -> Result<Value, String> {
@@ -662,6 +719,9 @@ impl ExecutionJournal {
         Ok(
             json!({"cut":self.audit.next,"sha256":tape::blob::digest_hex(&digest),
             "decisions":self.audit.decisions.len(),"baskets":self.audit.batches.len(),"legs":self.audit.leg_by_client.len(),
+            "write_attempts":self.index.clients.values().filter(|v|v.transport.is_some()).count(),
+            "release_episodes":self.desk.view().capital_releases().len(),
+            "retractions":self.desk.view().capital_releases().iter().filter(|r|r.retracted_at.is_some()).count(),
             "intents":self.audit.clients.len(),"native_orders":self.index.orders.len(),"trades":self.index.trades.len(),
             "order_ids_without_state":self.index.orders.values().filter(|o|o.states.is_empty()).count(),
             "accounts_with_conflicts":self.desk.view().accounts().values().filter(|l|!l.conflicts.is_empty()).count()}),
@@ -718,12 +778,12 @@ impl ExecutionJournal {
                 } else {
                     None
                 };
-                let fills:Vec<_>=row.fills.iter().map(|(trade,f)|json!({"id":trade,"execution":f,"reported_fee":ledger.fills.get(trade).map(|f|ratio(&f.fee))})).collect();
+                let fills:Vec<_>=row.fills.iter().map(|(trade,f)|json!({"id":trade,"execution":f,"reported_fee":ledger.reported_commission(trade).as_ref().map(ratio)})).collect();
                 orders.push(json!({"order":id,"clients":row.clients,"claim":row.listing,"states":row.states,"terminal_quantity":terminal_quantity,"fills":fills,"cancelled":row.cancels}));
             }
             ledgers.push(json!({"pool":key,"claim_cash":cycles,"orders":orders,"postings":posting_rows,"settlements":settlements,"conservation":ledger.conflicts.is_empty() && matches!(self.desk.view().check_account_conservation(&key.0,&key.1),exact::certificate::Verdict::Established{..}),"conflicts":ledger.conflicts.len()}));
         }
-        let clients:Vec<_>=self.index.clients.iter().map(|(k,v)|json!({"key":k,"submitted":v.submit,"wal":v.wal,"order":v.order,
+        let clients:Vec<_>=self.index.clients.iter().map(|(k,v)|json!({"key":k,"submitted":v.submit,"wal":v.wal,"order":v.order,"transport":v.transport,
             "closures":v.closure.iter().map(|(t,posts,debit)|json!([t,posts,ratio(debit)])).collect::<Vec<_>>(),
             "recovery":self.recovery(k,v),"cancel_requests":self.index.requests(Some(v)),"cancel_targets":v.cancel_targets,"dispatch":v.dispatch.iter().map(|(t,d)|json!([t,format!("{d:?}")])).collect::<Vec<_>>() })).collect();
         let decisions:Vec<_>=self.audit.decisions.iter().map(|(seq,s)|json!({"receipt":s.key,"eligible":s.admitted,"legs":s.orders.len(),"basket":self.audit.batches.get(seq).map(|b|json!({"id":b.id,"sent":b.sent}))})).collect();

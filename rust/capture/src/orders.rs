@@ -17,9 +17,10 @@
 //!    `DispatchStatus::{PreSendRefused, Accepted, VenueRejected, WireUncertain}` and explicit
 //!    socket acknowledgement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,14 +42,16 @@ use serde_json::{json, Value};
 use tape::clock;
 use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::store::{TapeReader, TapeWriter};
-use tape::submission::{PendingSubmission, Submissions};
+use tape::submission::{Incoming, PendingSubmission, Progress, Submissions};
 use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
 use view::{EndpointDecision, OrderEndpointConfig, OrderTransport, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
+use wire::poll::WakeablePoll;
 use wire::sign::Header;
 use wire::tls::{ShutdownHandle, TrustStore};
 use wire::tws::TwsConnection;
+use wire::write::WriteProbe;
 
 use crate::governor::{Priority, RateGovernor};
 use crate::{HandleGuard, StopSignal, TwsConfig};
@@ -463,22 +466,50 @@ pub fn recompute_wire_order_bounds_with_view(
     recompute_wire_order_bounds_at(view, origin, account, method, target, body, &at)
 }
 
-fn catch_up_tape(reader: &mut TapeReader, fold: &mut Fold) -> Result<(), String> {
-    loop {
-        match reader.read_next() {
-            Ok(Some(env)) => {
-                let outcome = fold.take(&env);
-                if let Some(error) = outcome.decode_error {
-                    return Err(format!(
-                        "order-boundary source decode failed at {}: {error}",
-                        env.seq.0
-                    ));
-                }
-            }
-            Ok(None) => return Ok(()),
-            Err(err) => return Err(format!("order-boundary tape catch-up failed: {err}")),
+/// Require the producer's healthy published prefix. EOF is not a cut;
+/// later market traffic cannot extend this check or repair a failed writer.
+fn catch_up_tape(
+    writer: &TapeWriter,
+    reader: &mut TapeReader,
+    fold: &mut Fold,
+) -> Result<(), String> {
+    let cut = writer.published_cut()
+        .map_err(|err| format!("order-boundary publication: {err}"))?;
+    while reader.next_seq() < cut {
+        let env = reader
+            .read_next()
+            .map_err(|err| format!("order-boundary tape catch-up failed: {err}"))?
+            .ok_or_else(|| format!("order-boundary EOF at {:?} before {cut:?}", reader.next_seq()))?;
+        if env.seq >= cut {
+            return Err(format!("order-boundary crossed {cut:?} at {:?}", env.seq));
+        }
+        if let Some(error) = fold.take(&env).decode_error {
+            return Err(format!(
+                "order-boundary source decode failed at {}: {error}",
+                env.seq.0
+            ));
         }
     }
+    if reader.next_seq() != cut || fold.view().cut_u64() != cut.0 {
+        return Err(format!("order-boundary reader or fold diverged at {cut:?}"));
+    }
+    Ok(())
+}
+
+/// read_next has advanced even when the decoder rejects a record. Never resume
+/// from the next sequence after a failure, even on an idle or post-dispatch pass.
+fn replay_ready(
+    writer: &TapeWriter,
+    reader: &mut TapeReader,
+    fold: &mut Fold,
+    stop: &StopSignal,
+) -> bool {
+    if let Err(err) = catch_up_tape(writer, reader, fold) {
+        eprintln!("capture: {err}");
+        stop.trigger("order_boundary_replay_failed");
+        return false;
+    }
+    true
 }
 
 /// Persistent length-prefixed TCP protobuf session for `OrderTransport::TwsProto` origins.
@@ -560,7 +591,7 @@ impl TwsOrderSession {
                             );
                         }
                     }
-                    let _ = writer.append(Record::Frame {
+                    if let Err(err) = writer.append(Record::Frame {
                         stream_id: 0,
                         origin: origin.to_owned(),
                         channel: ack_channel.to_owned(),
@@ -568,7 +599,10 @@ impl TwsOrderSession {
                         direction: Direction::In,
                         kind: 0,
                         payload: raw,
-                    });
+                    }) {
+                        stop.trigger("order_boundary_record_failed");
+                        return Err(format!("tws_startup_record_failed: {err}"));
+                    }
                     if !account.is_empty() && next_order_id.is_some() {
                         break;
                     }
@@ -631,6 +665,75 @@ fn extract_endpoint_id_param<'a>(
     None
 }
 
+/// Never let an incomplete local message occupy the sole custody fold. Connections
+/// that are readable together advance in acceptance order; only a complete frame
+/// becomes a request. The tape is rechecked separately before every admission.
+#[derive(Default)]
+struct OrderInbox {
+    partial: Vec<Incoming>,
+    complete: VecDeque<PendingSubmission>,
+}
+
+impl OrderInbox {
+    fn advance(&mut self, incoming: Incoming) {
+        match incoming.advance() {
+            Ok(Progress::Complete(req)) => self.complete.push_back(req),
+            Ok(Progress::Partial(peer)) => self.partial.push(peer),
+            Err(err) => eprintln!("capture: incomplete submission: {err}"),
+        }
+    }
+
+    fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll) -> io::Result<()> {
+        let idle = Duration::from_millis(20);
+        let accept = if self.partial.is_empty() {
+            let ready = poll.wait(listener, Some(idle))?;
+            if ready.socket_hangup_or_err || ready.wake_closed {
+                return Err(io::Error::other("order-boundary poll closed"));
+            }
+            ready.socket_readable
+        } else {
+            let now = Instant::now();
+            let mut wait = idle;
+            let mut fds = Vec::with_capacity(1 + self.partial.len());
+            fds.push(listener.as_fd());
+            for peer in &self.partial {
+                fds.push(peer.as_fd());
+                wait = match peer.expires().checked_duration_since(now) {
+                    Some(rem) => wait.min(rem),
+                    None => Duration::ZERO,
+                };
+            }
+            let (ready, _) = poll.wait_many(&fds, wait)?;
+            let mut ready = ready.into_iter().peekable();
+            let accept = ready.next_if_eq(&0).is_some();
+            let now = Instant::now();
+            for (i, peer) in std::mem::take(&mut self.partial).into_iter().enumerate() {
+                if ready.next_if_eq(&(i + 1)).is_some() || now >= peer.expires() {
+                    self.advance(peer);
+                } else {
+                    self.partial.push(peer);
+                }
+            }
+            accept
+        };
+        if accept {
+            match listener.try_begin() {
+                Ok(Some(peer)) => self.advance(peer),
+                Ok(None) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Serve order submissions on a mode-0600 Unix socket, folding the authoritative tape directly
 /// (replay on startup + catch-up before every decision) and dispatching over each venue's
 /// declarative [`OrderTransport`] (`http1_tls` or `tws_proto`) with zero venue-name branching.
@@ -644,6 +747,7 @@ pub fn serve_order_boundary(
     tws_cfg: Option<TwsConfig>,
     governor: Arc<RateGovernor>,
     stop: StopSignal,
+    run_id: u64,
 ) {
     let mut reader = match TapeReader::open(&writer.dir()) {
         Ok(r) => r,
@@ -654,46 +758,55 @@ pub fn serve_order_boundary(
         }
     };
     let mut fold = Fold::with_blob_store(writer.blob_store());
-    if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
-        eprintln!("capture: {err}");
-        stop.trigger("order_boundary_replay_failed");
+    if !replay_ready(&writer, &mut reader, &mut fold, &stop) {
         return;
     }
+    let (poll, wake) = match WakeablePoll::new() {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("capture: order-boundary poll: {err}");
+            stop.trigger("order_boundary_poll_failed");
+            return;
+        }
+    };
+    let _wake = stop.register_wake(wake);
 
     let mut tws_sessions: BTreeMap<String, TwsOrderSession> = BTreeMap::new();
     let mut http_pool = OrderHttpPool::new();
     http_pool.prewarm(fold.view(), &host_overrides, &trust, &stop);
 
+    let mut inbox = OrderInbox::default();
     while !stop.is_stopped() {
-        match submissions.try_accept() {
-            Ok(Some(pending)) => {
-                if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
-                    eprintln!("capture: {err}");
-                    let _ = pending.reply(false, "tape_catchup_failed");
-                    stop.trigger("order_boundary_replay_failed");
-                    return;
-                }
-                handle_order(
-                    pending,
-                    &mut reader,
-                    &mut fold,
-                    &writer,
-                    &creds,
-                    &trust,
-                    &host_overrides,
-                    tws_cfg.as_ref(),
-                    &mut tws_sessions,
-                    &mut http_pool,
-                    &governor,
-                    &stop,
-                );
+        let Some(pending) = inbox.complete.pop_front() else {
+            if !replay_ready(&writer, &mut reader, &mut fold, &stop) {
+                return;
             }
-            Ok(None) => {
-                let _ = catch_up_tape(&mut reader, &mut fold);
-                stop.sleep_interruptible(Duration::from_millis(20));
+            if let Err(err) = inbox.wait(&submissions, &poll) {
+                eprintln!("capture: order-boundary poll: {err}");
+                stop.trigger("order_boundary_poll_failed");
+                return;
             }
-            Err(_) => stop.sleep_interruptible(Duration::from_millis(50)),
+            continue;
+        };
+        if !replay_ready(&writer, &mut reader, &mut fold, &stop) {
+            let _ = pending.reply(false, "tape_catchup_failed");
+            return;
         }
+        handle_order(
+            pending,
+            &mut reader,
+            &mut fold,
+            &writer,
+            &creds,
+            &trust,
+            &host_overrides,
+            tws_cfg.as_ref(),
+            &mut tws_sessions,
+            &mut http_pool,
+            &governor,
+            &stop,
+            run_id,
+        );
     }
 }
 
@@ -753,6 +866,7 @@ fn handle_order(
     http_pool: &mut OrderHttpPool,
     governor: &RateGovernor,
     stop: &StopSignal,
+    run_id: u64,
 ) {
     let Ok(req) = serde_json::from_slice::<Value>(&pending.payload) else {
         let _ = pending.reply(false, "invalid_json");
@@ -1372,7 +1486,10 @@ fn handle_order(
         if !tws_sessions.contains_key(&resolved_host) {
             match TwsOrderSession::connect(&resolved_host, tws_cfg, writer, origin, ack_ch, stop) {
                 Ok(sess) => {
-                    let _ = catch_up_tape(reader, fold);
+                    if !replay_ready(writer, reader, fold, stop) {
+                        let _ = pending.reply(false, "tape_catchup_failed");
+                        return;
+                    }
                     tws_sessions.insert(resolved_host.clone(), sess);
                 }
                 Err(err) => {
@@ -1522,17 +1639,26 @@ fn handle_order(
         deadline_monotonic_ns: deadline_mono,
         payload: intent_meta,
     };
-    if let Err(err) = writer.append_durable_with_deps(intent, &evidence_seqs) {
-        eprintln!("capture: WAL OrderIntent F_FULLFSYNC failed: {err}");
-        let _ = pending.reply(false, "wal_fsync_failed");
-        stop.trigger("wal_fsync_failed");
-        return;
-    }
+    let intent_seq = match writer.append_durable_with_deps(intent, &evidence_seqs) {
+        Ok(env) => env.seq.0,
+        Err(err) => {
+            eprintln!("capture: WAL OrderIntent F_FULLFSYNC failed: {err}");
+            stop.trigger("wal_fsync_failed");
+            let _ = pending.reply(false, "wal_fsync_failed");
+            return;
+        }
+    };
     // Fold the newly committed intent directly from the tape reader (zero double-fold).
-    if let Err(err) = catch_up_tape(reader, fold) {
-        eprintln!("capture: {err}");
-        let _ = pending.reply(false, "tape_catchup_failed");
-        stop.trigger("order_boundary_replay_failed");
+    if !replay_ready(writer, reader, fold, stop) {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "tape_catchup_failed",
+        );
         return;
     }
 
@@ -1563,6 +1689,12 @@ fn handle_order(
     }
 
     // 3. Dispatch strictly by the venue's declared `OrderTransport` (zero venue-name switches!).
+    let mut probe = WriteProbe::new(
+        || clock::now().monotonic_ns,
+        deadline_mono,
+        deadline_instant,
+    );
+    let mut response_ns = None;
     let (status, accepted, detail, ack_frames): (
         DispatchStatus,
         bool,
@@ -1645,9 +1777,10 @@ fn handle_order(
                 &headers,
                 body_opt,
                 stop.flag(),
-                Some(deadline_instant),
+                Some(&mut probe),
             );
             if resp_res.is_ok() {
+                response_ns = Some(clock::now().monotonic_ns);
                 http_pool.put_back(connect_host, connect_port, conn, handle_guard);
             } else {
                 drop(handle_guard);
@@ -1795,7 +1928,22 @@ fn handle_order(
                 );
                 return;
             }
-            if let Err(err) = sess.conn.send_frame(&wire_payload) {
+            if let Err(err) = sess
+                .conn
+                .send_frame_tracked(&wire_payload, stop.flag(), &mut probe)
+            {
+                if probe.attempt().is_none() {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        &format!("tws_pre_send: {err}"),
+                    );
+                    return;
+                }
                 tws_sessions.remove(&resolved_host);
                 (
                     DispatchStatus::WireUncertain,
@@ -1804,149 +1952,18 @@ fn handle_order(
                     Vec::new(),
                 )
             } else {
-                let mut frames: Vec<(u16, Vec<u8>)> = Vec::new();
-                let mut outcome: Option<(DispatchStatus, bool, String)> = None;
-                let wait_until = deadline_instant.min(Instant::now() + Duration::from_secs(5));
-                while Instant::now() < wait_until && !stop.is_stopped() {
-                    match sess.conn.read_frame(stop.flag()) {
-                        Ok(raw) => {
-                            let decoded = codec::ibkr::decode_v228(&raw);
-                            frames.push((0, raw));
-                            if let Ok(msg) = decoded {
-                                match msg {
-                                    TwsMessage::OpenOrder(oo)
-                                        if !is_cancel
-                                            && oo.order_id == Some(tws_order_id)
-                                            && !oo.order.what_if =>
-                                    {
-                                        outcome = Some((
-                                            DispatchStatus::Accepted,
-                                            true,
-                                            format!("tws accepted order_id={tws_order_id}"),
-                                        ));
-                                        break;
-                                    }
-                                    TwsMessage::OrderStatus {
-                                        order_id: Some(id),
-                                        status: Some(st),
-                                        ..
-                                    } if id == tws_order_id => {
-                                        if is_cancel
-                                            && matches!(
-                                                st.as_str(),
-                                                "Cancelled" | "ApiCancelled" | "Inactive"
-                                            )
-                                        {
-                                            outcome = Some((
-                                                DispatchStatus::Accepted,
-                                                true,
-                                                format!("tws canceled order_id={tws_order_id}"),
-                                            ));
-                                            break;
-                                        }
-                                        if !is_cancel
-                                            && matches!(
-                                                st.as_str(),
-                                                "PreSubmitted" | "Submitted" | "Filled"
-                                            )
-                                        {
-                                            outcome = Some((
-                                                DispatchStatus::Accepted,
-                                                true,
-                                                format!("tws {st} order_id={tws_order_id}"),
-                                            ));
-                                        }
-                                    }
-                                    TwsMessage::ErrorMessage {
-                                        id: Some(id),
-                                        error_code: Some(code),
-                                        error_msg,
-                                        ..
-                                    } if id == tws_order_id => {
-                                        let mut emsg = String::new();
-                                        if let Some(m) = error_msg {
-                                            emsg = m;
-                                        }
-                                        if is_cancel && code == 202 {
-                                            outcome = Some((
-                                                DispatchStatus::Accepted,
-                                                true,
-                                                format!("tws 202 canceled order_id={tws_order_id}"),
-                                            ));
-                                        } else if !(2100..=2199).contains(&code) && code != 399 {
-                                            outcome = Some((
-                                                DispatchStatus::VenueRejected,
-                                                false,
-                                                format!("tws {code} rejected ({emsg})"),
-                                            ));
-                                            break;
-                                        }
-                                    }
-                                    TwsMessage::ManagedAccounts { .. }
-                                    | TwsMessage::NextValidId { .. }
-                                    | TwsMessage::ErrorMessage { .. }
-                                    | TwsMessage::TickPrice { .. }
-                                    | TwsMessage::TickSize { .. }
-                                    | TwsMessage::TickString { .. }
-                                    | TwsMessage::TickGeneric { .. }
-                                    | TwsMessage::TickSnapshotEnd { .. }
-                                    | TwsMessage::MarketDataType { .. }
-                                    | TwsMessage::MarketDepth { .. }
-                                    | TwsMessage::OrderStatus { .. }
-                                    | TwsMessage::OpenOrder(_)
-                                    | TwsMessage::AccountValue { .. }
-                                    | TwsMessage::PortfolioValue { .. }
-                                    | TwsMessage::AccountUpdateTime { .. }
-                                    | TwsMessage::AccountDataEnd { .. }
-                                    | TwsMessage::ContractData { .. }
-                                    | TwsMessage::ContractDataEnd { .. }
-                                    | TwsMessage::ExecutionDetails(_)
-                                    | TwsMessage::ExecutionDetailsEnd { .. }
-                                    | TwsMessage::CommissionReport { .. }
-                                    | TwsMessage::Position { .. }
-                                    | TwsMessage::PositionEnd
-                                    | TwsMessage::OpenOrdersEnd
-                                    | TwsMessage::CompletedOrdersEnd
-                                    | TwsMessage::AccountSummary { .. }
-                                    | TwsMessage::AccountSummaryEnd { .. }
-                                    | TwsMessage::SecDefOptParameter { .. }
-                                    | TwsMessage::SecDefOptParameterEnd { .. }
-                                    | TwsMessage::CurrentTime { .. }
-                                    | TwsMessage::CurrentTimeInMillis { .. }
-                                    | TwsMessage::ConfigResponse { .. }
-                                    | TwsMessage::OtherDocumented { .. } => {}
-                                }
-                            }
-                        }
-                        Err(err)
-                            if err.kind() == std::io::ErrorKind::WouldBlock
-                                || err.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            if outcome.is_some() {
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(err) => {
-                            tws_sessions.remove(&resolved_host);
-                            outcome = Some((
-                                DispatchStatus::WireUncertain,
-                                true,
-                                format!("wire_uncertain: tws_read: {err}"),
-                            ));
-                            break;
-                        }
-                    }
+                let reply = read_tws_response(
+                    &mut sess.conn,
+                    tws_order_id,
+                    is_cancel,
+                    deadline_instant,
+                    stop,
+                );
+                response_ns = reply.response_ns;
+                if reply.disconnected {
+                    tws_sessions.remove(&resolved_host);
                 }
-                match outcome {
-                    Some((st, acc, det)) => (st, acc, det, frames),
-                    None => (
-                        DispatchStatus::WireUncertain,
-                        true,
-                        "wire_uncertain: tws_ack_timeout".to_owned(),
-                        frames,
-                    ),
-                }
+                (reply.status, reply.accepted, reply.detail, reply.frames)
             }
         }
     };
@@ -1962,7 +1979,7 @@ fn handle_order(
     );
     if let Some(ack_ch) = ep_cfg.ack_channel.as_deref() {
         for (frame_kind, ack_body) in ack_frames {
-            let _ = writer.append(Record::Frame {
+            if let Err(err) = writer.append(Record::Frame {
                 stream_id: 0,
                 origin: origin.to_owned(),
                 channel: ack_ch.to_owned(),
@@ -1970,11 +1987,214 @@ fn handle_order(
                 direction: Direction::In,
                 kind: frame_kind,
                 payload: ack_body,
-            });
+            }) {
+                eprintln!("capture: record order response: {err}");
+                stop.trigger("order_boundary_record_failed");
+            }
         }
     }
-    let _ = catch_up_tape(reader, fold);
+    if let Some(attempt) = probe.attempt() {
+        use intake::transport::{Receipt, WriteOutcome};
+        let receipt = Receipt {
+            schema: 1,
+            intent_seq,
+            run_id,
+            origin: origin.to_owned(),
+            account: account.to_owned(),
+            client_order_id: client_order_id.to_owned(),
+            write_start_monotonic_ns: attempt.start_ns,
+            write_end_monotonic_ns: attempt.end_ns,
+            write_outcome: if attempt.flushed {
+                WriteOutcome::Flushed
+            } else {
+                WriteOutcome::Error
+            },
+            response_monotonic_ns: response_ns,
+        };
+        if let Err(err) = receipt
+            .into_frame()
+            .and_then(|r| writer.append_durable(r).map_err(|e| e.to_string()))
+        {
+            eprintln!("capture: order transport receipt: {err}");
+            stop.trigger("order_boundary_record_failed");
+        }
+    }
+    // A post-write failure stops all subsequent admissions; it must never turn an
+    // already dispatched order into a pre-send refusal or free its reserve.
+    replay_ready(writer, reader, fold, stop);
     let _ = pending.reply(accepted, &detail);
+}
+
+struct TwsReply {
+    status: DispatchStatus,
+    accepted: bool,
+    detail: String,
+    frames: Vec<(u16, Vec<u8>)>,
+    response_ns: Option<u64>,
+    disconnected: bool,
+}
+
+// A session also carries unrelated status, warning and market-data frames. Timestamp
+// each return before decoding, retaining only the first decisive match for this act.
+fn read_tws_response(
+    conn: &mut TwsConnection,
+    tws_order_id: i32,
+    is_cancel: bool,
+    deadline_instant: Instant,
+    stop: &StopSignal,
+) -> TwsReply {
+    let mut response_ns = None;
+    let mut disconnected = false;
+    let mut frames: Vec<(u16, Vec<u8>)> = Vec::new();
+    let mut outcome: Option<(DispatchStatus, bool, String)> = None;
+    let wait_until = deadline_instant.min(Instant::now() + Duration::from_secs(5));
+    while Instant::now() < wait_until && !stop.is_stopped() {
+        match conn.read_frame(stop.flag()) {
+            Ok(raw) => {
+                let received = clock::now().monotonic_ns;
+                let decoded = codec::ibkr::decode_v228(&raw);
+                frames.push((0, raw));
+                if let Ok(msg) = decoded {
+                    match msg {
+                        TwsMessage::OpenOrder(oo)
+                            if !is_cancel
+                                && oo.order_id == Some(tws_order_id)
+                                && !oo.order.what_if =>
+                        {
+                            response_ns.get_or_insert(received);
+                            outcome = Some((
+                                DispatchStatus::Accepted,
+                                true,
+                                format!("tws accepted order_id={tws_order_id}"),
+                            ));
+                            break;
+                        }
+                        TwsMessage::OrderStatus {
+                            order_id: Some(id),
+                            status: Some(st),
+                            ..
+                        } if id == tws_order_id => {
+                            if is_cancel
+                                && matches!(st.as_str(), "Cancelled" | "ApiCancelled" | "Inactive")
+                            {
+                                response_ns.get_or_insert(received);
+                                outcome = Some((
+                                    DispatchStatus::Accepted,
+                                    true,
+                                    format!("tws canceled order_id={tws_order_id}"),
+                                ));
+                                break;
+                            }
+                            if !is_cancel
+                                && matches!(st.as_str(), "PreSubmitted" | "Submitted" | "Filled")
+                            {
+                                response_ns.get_or_insert(received);
+                                outcome = Some((
+                                    DispatchStatus::Accepted,
+                                    true,
+                                    format!("tws {st} order_id={tws_order_id}"),
+                                ));
+                            }
+                        }
+                        TwsMessage::ErrorMessage {
+                            id: Some(id),
+                            error_code: Some(code),
+                            error_msg,
+                            ..
+                        } if id == tws_order_id => {
+                            let mut emsg = String::new();
+                            if let Some(m) = error_msg {
+                                emsg = m;
+                            }
+                            if is_cancel && code == 202 {
+                                response_ns.get_or_insert(received);
+                                outcome = Some((
+                                    DispatchStatus::Accepted,
+                                    true,
+                                    format!("tws 202 canceled order_id={tws_order_id}"),
+                                ));
+                            } else if !(2100..=2199).contains(&code) && code != 399 {
+                                response_ns.get_or_insert(received);
+                                outcome = Some((
+                                    DispatchStatus::VenueRejected,
+                                    false,
+                                    format!("tws {code} rejected ({emsg})"),
+                                ));
+                                break;
+                            }
+                        }
+                        TwsMessage::ManagedAccounts { .. }
+                        | TwsMessage::NextValidId { .. }
+                        | TwsMessage::ErrorMessage { .. }
+                        | TwsMessage::TickPrice { .. }
+                        | TwsMessage::TickSize { .. }
+                        | TwsMessage::TickString { .. }
+                        | TwsMessage::TickGeneric { .. }
+                        | TwsMessage::TickSnapshotEnd { .. }
+                        | TwsMessage::MarketDataType { .. }
+                        | TwsMessage::MarketDepth { .. }
+                        | TwsMessage::OrderStatus { .. }
+                        | TwsMessage::OpenOrder(_)
+                        | TwsMessage::AccountValue { .. }
+                        | TwsMessage::PortfolioValue { .. }
+                        | TwsMessage::AccountUpdateTime { .. }
+                        | TwsMessage::AccountDataEnd { .. }
+                        | TwsMessage::ContractData { .. }
+                        | TwsMessage::ContractDataEnd { .. }
+                        | TwsMessage::ExecutionDetails(_)
+                        | TwsMessage::ExecutionDetailsEnd { .. }
+                        | TwsMessage::CommissionReport { .. }
+                        | TwsMessage::Position { .. }
+                        | TwsMessage::PositionEnd
+                        | TwsMessage::OpenOrdersEnd
+                        | TwsMessage::CompletedOrdersEnd
+                        | TwsMessage::AccountSummary { .. }
+                        | TwsMessage::AccountSummaryEnd { .. }
+                        | TwsMessage::SecDefOptParameter { .. }
+                        | TwsMessage::SecDefOptParameterEnd { .. }
+                        | TwsMessage::CurrentTime { .. }
+                        | TwsMessage::CurrentTimeInMillis { .. }
+                        | TwsMessage::ConfigResponse { .. }
+                        | TwsMessage::OtherDocumented { .. } => {}
+                    }
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if outcome.is_some() {
+                    break;
+                }
+                continue;
+            }
+            Err(err) => {
+                disconnected = true;
+                outcome = Some((
+                    DispatchStatus::WireUncertain,
+                    true,
+                    format!("wire_uncertain: tws_read: {err}"),
+                ));
+                break;
+            }
+        }
+    }
+    let (status, accepted, detail) = match outcome {
+        Some(result) => result,
+        None => (
+            DispatchStatus::WireUncertain,
+            true,
+            "wire_uncertain: tws_ack_timeout".to_owned(),
+        ),
+    };
+    TwsReply {
+        status,
+        accepted,
+        detail,
+        frames,
+        response_ns,
+        disconnected,
+    }
 }
 
 #[cfg(test)]
@@ -1984,6 +2204,104 @@ mod tests {
     use exact::name::{Agreement, Scoped, Source};
     use exact::schema::{Param, ParamValue};
     use view::{Event, RfqAction, RfqDetails, RfqLegSelection, Stamp};
+
+    #[test]
+    fn tws_transport_matches_only_decisive_order_frames() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        fn read(stream: &mut TcpStream) -> Vec<u8> {
+            let mut size = [0; 4];
+            stream.read_exact(&mut size).expect("frame size");
+            let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(size)).expect("length")];
+            stream.read_exact(&mut bytes).expect("frame");
+            bytes
+        }
+        fn send(stream: &mut TcpStream, bytes: &[u8]) {
+            stream
+                .write_all(&u32::try_from(bytes.len()).expect("length").to_be_bytes())
+                .expect("length");
+            stream.write_all(bytes).expect("payload");
+        }
+        // Exact OrderStatus(101, Submitted), checked against the archived v228 frame.
+        let submitted = b"\x00\x00\x00\xcb\x08\x65\x12\x09Submitted\x1a\x01\x30\x22\x01\x35\x29\x00\x00\x00\x00\x00\x00\x00\x00\x30\x85\xf8\x36";
+        let fixture: Value = serde_json::from_slice(include_bytes!(
+            "../../../rows/evidence/fixtures/ibkr/account/tws_v228_order_status.json"
+        ))
+        .expect("fixture");
+        assert_eq!(
+            fixture["payload_sha256"],
+            String::from_utf8(view::source::sha256_digest(submitted).lower_hex()).expect("hex")
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let addr = listener.local_addr().expect("address").to_string();
+        let cancel = TwsRequest::CancelOrder { order_id: 101 }
+            .to_v228_payload()
+            .expect("cancel");
+        let expected = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("peer");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            let mut hello = [0; 4];
+            stream.read_exact(&mut hello).expect("hello");
+            assert_eq!(&hello, b"API\0");
+            assert_eq!(read(&mut stream), b"v228..228 +PACEAPI");
+            send(&mut stream, b"228\x0020261206 22:22:33 EST\x00");
+            let _start = read(&mut stream);
+            assert_eq!(read(&mut stream), expected);
+            send(&mut stream, submitted); // right ID, not a cancellation
+            send(&mut stream, b"\x00\x00\x00\xcb\x08\x66\x12\x09Cancelled"); // wrong ID
+            let t = clock::now().monotonic_ns;
+            send(&mut stream, b"\x00\x00\x00\xcb\x08\x65\x12\x09Cancelled");
+            assert_eq!(read(&mut stream), expected);
+            send(&mut stream, submitted);
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("test completed");
+            t
+        });
+        let stop = StopSignal::new();
+        let mut conn = TwsConnection::connect(
+            &addr,
+            "v228..228 +PACEAPI",
+            228,
+            42,
+            Duration::from_secs(2),
+            Some(Duration::from_millis(25)),
+        )
+        .expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut expired = WriteProbe::new(|| clock::now().monotonic_ns, 0, deadline);
+        assert!(conn
+            .send_frame_tracked(&cancel, stop.flag(), &mut expired)
+            .is_err());
+        assert!(expired.attempt().is_none());
+        let mut probe = WriteProbe::new(|| clock::now().monotonic_ns, u64::MAX, deadline);
+        conn.send_frame_tracked(&cancel, stop.flag(), &mut probe)
+            .expect("write");
+        let reply = read_tws_response(&mut conn, 101, true, deadline, &stop);
+        assert_eq!(reply.status, DispatchStatus::Accepted);
+        assert_eq!(reply.frames.len(), 3);
+        let response = reply.response_ns.expect("decisive response");
+        let attempt = probe.attempt().expect("write clock");
+        assert!(
+            attempt.flushed && attempt.start_ns <= attempt.end_ns && attempt.end_ns <= response
+        );
+        conn.send_frame(&cancel).expect("second request");
+        let timeout = read_tws_response(
+            &mut conn,
+            101,
+            true,
+            Instant::now() + Duration::from_millis(150),
+            &stop,
+        );
+        assert_eq!(timeout.frames.len(), 1);
+        assert_eq!(timeout.status, DispatchStatus::WireUncertain);
+        assert!(timeout.response_ns.is_none());
+        tx.send(()).expect("release peer");
+        assert!(peer.join().expect("join") <= response);
+    }
 
     fn parse_q(s: &str) -> Q {
         read_decimal(s.as_bytes(), Exponents::None).expect("valid Q")

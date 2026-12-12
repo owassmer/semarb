@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use zstd::stream::raw::{Decoder as RawDecoder, InBuffer, Operation, OutBuffer};
 
@@ -79,8 +79,6 @@ pub struct SegmentWriter {
     encoder: Option<zstd::stream::write::Encoder<'static, File>>,
     level: i32,
     uncompressed_bytes: u64,
-    unflushed_bytes: usize,
-    last_flush: Instant,
     dirty_unsealed: bool,
 }
 
@@ -107,8 +105,6 @@ impl SegmentWriter {
             encoder: Some(encoder),
             level,
             uncompressed_bytes: 0,
-            unflushed_bytes: 0,
-            last_flush: Instant::now(),
             dirty_unsealed: false,
         })
     }
@@ -126,8 +122,6 @@ impl SegmentWriter {
             encoder: Some(encoder),
             level: ZSTD_LEVEL,
             uncompressed_bytes: 0,
-            unflushed_bytes: 0,
-            last_flush: Instant::now(),
             dirty_unsealed: false,
         })
     }
@@ -154,10 +148,6 @@ impl SegmentWriter {
             .uncompressed_bytes
             .checked_add(written)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "segment byte overflow"))?;
-        self.unflushed_bytes = self
-            .unflushed_bytes
-            .checked_add(bytes.len())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unflushed byte overflow"))?;
         self.dirty_unsealed = true;
         Ok(bytes.len())
     }
@@ -167,21 +157,7 @@ impl SegmentWriter {
             .encoder
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "segment encoder closed"))?;
-        enc.flush()?;
-        self.unflushed_bytes = 0;
-        self.last_flush = Instant::now();
-        Ok(())
-    }
-
-    /// Coalesced flush for high-rate rolling segments: avoids fragmenting zstd blocks on tiny
-    /// per-recv batches while guaranteeing bounded visibility latency for cold tailing readers.
-    pub fn flush_if_due(&mut self, min_bytes: usize, max_age: Duration) -> io::Result<()> {
-        if self.unflushed_bytes >= min_bytes
-            || (self.unflushed_bytes > 0 && self.last_flush.elapsed() >= max_age)
-        {
-            self.flush()?;
-        }
-        Ok(())
+        enc.flush()
     }
 
     /// Seal the active zstd frame (`xxHash64` trailer), `fsync` to OS storage, and open a fresh
@@ -199,8 +175,6 @@ impl SegmentWriter {
         let file = enc.finish()?;
         flush_process(&file)?;
         self.encoder = Some(new_encoder(file, self.level)?);
-        self.unflushed_bytes = 0;
-        self.last_flush = Instant::now();
         self.dirty_unsealed = false;
         Ok(())
     }
@@ -229,8 +203,6 @@ impl SegmentWriter {
         let file = enc.finish()?;
         flush_drive(&file)?;
         self.encoder = Some(new_encoder(file, self.level)?);
-        self.unflushed_bytes = 0;
-        self.last_flush = Instant::now();
         self.dirty_unsealed = false;
         Ok(())
     }

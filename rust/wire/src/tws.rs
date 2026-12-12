@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::tls::{connect_tcp_interruptible, ShutdownHandle};
+use crate::write::WriteProbe;
 
 const MAX_TWS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -94,7 +95,7 @@ impl TwsConnection {
         start_api.extend_from_slice(&271u32.to_be_bytes());
         start_api.push(0x08); // field 1, varint
         encode_varint(u64::from(client_id), &mut start_api);
-        write_framed(&mut tcp, &start_api)?;
+        write_framed(&mut tcp, &start_api, None)?;
 
         tcp.set_read_timeout(read_timeout)?;
         Ok(Self {
@@ -133,7 +134,17 @@ impl TwsConnection {
     }
 
     pub fn send_frame(&mut self, payload: &[u8]) -> io::Result<()> {
-        write_framed(&mut self.tcp, payload)
+        write_framed(&mut self.tcp, payload, None)
+    }
+
+    /// Length-prefix encoding precedes both the deadline check and the write clock.
+    pub fn send_frame_tracked(
+        &mut self,
+        payload: &[u8],
+        stop: &AtomicBool,
+        probe: &mut WriteProbe,
+    ) -> io::Result<()> {
+        write_framed(&mut self.tcp, payload, Some((probe, stop)))
     }
 
     /// Read one complete length-prefixed TWS frame, preserving partial bytes in `self.rx_buf`
@@ -143,12 +154,19 @@ impl TwsConnection {
     }
 }
 
-fn write_framed(tcp: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
+fn write_framed(
+    tcp: &mut TcpStream,
+    payload: &[u8],
+    timed: Option<(&mut WriteProbe, &AtomicBool)>,
+) -> io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "TWS frame exceeds u32"))?;
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(payload);
+    if let Some((probe, stop)) = timed {
+        return probe.send(tcp, &out, stop);
+    }
     tcp.write_all(&out)?;
     tcp.flush()
 }

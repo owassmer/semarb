@@ -23,6 +23,15 @@ impl ClaimCash {
 }
 
 impl AccountLedger {
+    /// An independent execution report cannot supply a zero commission by
+    /// omission. This is the keeper figure, not verification of its formula.
+    pub fn reported_commission(&self, trade_id: &str) -> Option<Q> {
+        let fill = self.fills.get(trade_id)?;
+        match self.separate_commissions.get(trade_id) {
+            Some(id) => self.postings.get(id).map(|p| p.amount.neg()),
+            None => Some(fill.fee.clone()),
+        }
+    }
     /// The principal must identify the actual trade. Commission needs its own
     /// posting edge; an execution adapter's zero placeholder is not evidence.
     pub fn claim_cash(&self) -> Result<BTreeMap<Key, ClaimCash>, &'static str> {
@@ -111,9 +120,9 @@ impl AccountLedger {
         groups.retain(|_, row| {
             row.trades.iter().all(|t| {
                 principal.contains(t)
-                    && commissions
-                        .get(t)
-                        .is_some_and(|amounts| sum_postings(amounts).neg() == self.fills[t].fee)
+                    && commissions.get(t).is_some_and(|amounts| {
+                        Some(sum_postings(amounts).neg()) == self.reported_commission(t)
+                    })
             })
         });
         Ok(groups)
@@ -139,13 +148,73 @@ pub struct CapitalRelease {
 pub(super) struct Recoveries {
     // An index by client, not a copy of the payment per client.
     active: BTreeMap<ReserveKey, usize>,
+    last_change: Option<u64>,
     history: Vec<CapitalRelease>,
     submitted: BTreeMap<ReserveKey, (u64, Reserve)>,
+    limits: BTreeMap<ReserveKey, (Q, Q)>,
     // Identity of each loss already accrued from a negative fee/carry posting.
     pub(super) charges: BTreeMap<(AccountKey, String), Q>,
 }
 
 impl View {
+    /// Only the decoded body of this exact WAL event can provide the limit.
+    pub fn record_order_limit(
+        &mut self,
+        key: ReserveKey,
+        cut: u64,
+        qty: Q,
+        price: Q,
+    ) -> Result<(), &'static str> {
+        if !qty.is_positive()
+            || self
+                .recoveries
+                .submitted
+                .get(&key)
+                .is_none_or(|(at, r)| *at != cut || r.body_sha256.is_none())
+            || self.recoveries.limits.contains_key(&key)
+        {
+            return Err("duplicate or unbound native order limit");
+        }
+        self.recoveries.limits.insert(key, (qty, price));
+        Ok(())
+    }
+
+    fn matches_limit(&self, key: &ReserveKey, ledger: &AccountLedger, id: &str) -> bool {
+        let Some(order) = ledger.orders.get(id) else {
+            return false;
+        };
+        let Some((qty, price)) = self.recoveries.limits.get(key) else {
+            return false;
+        };
+        let Some((_, r)) = self.recoveries.submitted.get(key) else {
+            return false;
+        };
+        if order.client_order_id != key.2
+            || order.qty != *qty
+            || order.limit != *price
+            || r.listing.as_ref() != Some(&order.listing)
+            || r.order_intent != Some(order.intent)
+            || order.filled.as_ref().is_none_or(|filled| {
+                filled.is_negative() || !conservation_admits(&remaining_commitment(qty, filled))
+            })
+        {
+            return false;
+        }
+        ledger.fills.values().filter(|f| f.order_id == id).all(|f| {
+            let (cap, actual) = match order.side {
+                Side::Buy => (price, &f.price),
+                Side::Sell => (&f.price, price),
+            };
+            f.side == order.side
+                && f.intent == order.intent
+                && f.listing == order.listing
+                && f.qty.is_positive()
+                && conservation_admits(&remaining_commitment(cap, actual))
+        })
+    }
+    pub fn last_capital_change(&self) -> Option<u64> {
+        self.recoveries.last_change
+    }
     pub fn capital_releases(&self) -> &[CapitalRelease] {
         &self.recoveries.history
     }
@@ -211,6 +280,10 @@ impl View {
         if available != total
             || !ledger.attestation_sources.contains_key(&available)
             || ledger.attested_available.as_ref()?.is_negative()
+            || ledger.attested_available != ledger.attested_total_cash
+            || ledger.hold_cut.is_some_and(|at| {
+                at != available || ledger.attested_hold.as_ref().is_none_or(|v| !v.is_zero())
+            })
         {
             return None;
         }
@@ -237,6 +310,7 @@ impl View {
                 || reserve.asset != ledger.asset
                 || reserve.listing.as_ref()? != &order.listing
                 || reserve.order_intent.is_some_and(|i| i != order.intent)
+                || !self.matches_limit(&key, ledger, order_id)
                 || order.cut <= *sent
                 || self.posting_order(&key)? != order_id
                 || !matches!(
@@ -415,10 +489,11 @@ impl View {
                         && !matches!(&groups, Ok(g) if g.get(&r.listing)==Some(&r.cash)))
                     || r.clients.iter().any(|k| {
                         self.posting_order(k).is_none_or(|o| {
-                            !matches!(
-                                ledger.check_order_cumulative(o),
-                                Some(Cumulative::Agrees { .. })
-                            )
+                            !self.matches_limit(k, ledger, o)
+                                || !matches!(
+                                    ledger.check_order_cumulative(o),
+                                    Some(Cumulative::Agrees { .. })
+                                )
                         })
                     })
                 {
@@ -451,6 +526,9 @@ impl View {
                     }
                 }
             }
+        }
+        if !new.is_empty() || !revoked.is_empty() {
+            self.recoveries.last_change = Some(cut);
         }
         for i in revoked {
             self.recoveries.history[i].retracted_at = Some(cut);

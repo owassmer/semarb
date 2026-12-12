@@ -2,10 +2,11 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Socket filename inside a tape directory.
 pub const SOCKET_NAME: &str = "submissions";
@@ -54,6 +55,12 @@ pub struct Submissions {
     max_bytes: usize,
 }
 
+impl AsFd for Submissions {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+}
+
 impl Submissions {
     pub fn bind(tape_dir: &Path) -> io::Result<Self> {
         Self::bind_at(tape_dir, SOCKET_NAME, MAX_SUBMISSION_BYTES)
@@ -80,32 +87,118 @@ impl Submissions {
         })
     }
 
-    /// Non-blocking accept of one length-prefixed submission payload. The caller MUST validate
-    /// and WAL-commit before calling [`PendingSubmission::reply`].
-    pub fn try_accept(&self) -> io::Result<Option<PendingSubmission>> {
+    /// Accept one connection without waiting for its header or body.
+    pub fn try_begin(&self) -> io::Result<Option<Incoming>> {
         match self.listener.accept() {
-            Ok((mut stream, _)) => {
-                stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true)?;
                 stream.set_write_timeout(Some(IO_TIMEOUT))?;
-                let mut len_buf = [0u8; 4];
-                stream.read_exact(&mut len_buf)?;
-                let len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "submission length overflow")
-                })?;
-                if len > self.max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "submission exceeds maximum size",
-                    ));
-                }
-                let mut payload = vec![0u8; len];
-                stream.read_exact(&mut payload)?;
-                Ok(Some(PendingSubmission { payload, stream }))
+                Ok(Some(Incoming {
+                    stream,
+                    expires: Instant::now() + IO_TIMEOUT,
+                    max_bytes: self.max_bytes,
+                    header: [0; 4],
+                    used: 0,
+                    payload: Vec::new(),
+                }))
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(err) => Err(err),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
         }
+    }
+
+    /// The separate decision recorder accepts without blocking and then reads
+    /// one frame synchronously. Order custody instead polls every partial frame.
+    pub fn try_accept(&self) -> io::Result<Option<PendingSubmission>> {
+        let Some(incoming) = self.try_begin()? else {
+            return Ok(None);
+        };
+        incoming.stream.set_nonblocking(false)?;
+        incoming.stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        match incoming.advance()? {
+            Progress::Complete(request) => Ok(Some(request)),
+            Progress::Partial(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "submission timed out",
+            )),
+        }
+    }
+}
+
+/// The header and payload belong to one socket. No allocation of the declared
+/// frame size just because a client has sent four bytes.
+pub struct Incoming {
+    stream: UnixStream,
+    expires: Instant,
+    max_bytes: usize,
+    header: [u8; 4],
+    used: usize,
+    payload: Vec<u8>,
+}
+
+pub enum Progress {
+    Partial(Incoming),
+    Complete(PendingSubmission),
+}
+
+impl AsFd for Incoming {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+impl Incoming {
+    pub fn expires(&self) -> Instant {
+        self.expires
+    }
+
+    /// Read only this length-prefixed message. WouldBlock retains the exact
+    /// bytes and the original deadline. EOF cannot promote a truncated frame.
+    pub fn advance(mut self) -> io::Result<Progress> {
+        let eof = || io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete submission");
+        let expired = || io::Error::new(io::ErrorKind::TimedOut, "submission timed out");
+        if Instant::now() >= self.expires {
+            return Err(expired());
+        }
+        while self.used < self.header.len() {
+            match self.stream.read(&mut self.header[self.used..]) {
+                Ok(0) => return Err(eof()),
+                Ok(n) => self.used += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(Progress::Partial(self))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let len = u32::from_le_bytes(self.header);
+        let size = usize::try_from(len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "submission length overflow")
+        })?;
+        if size > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "submission exceeds maximum size",
+            ));
+        }
+        let remaining = u64::try_from(size - self.payload.len()).expect("bounded by frame length");
+        match (&mut self.stream)
+            .take(remaining)
+            .read_to_end(&mut self.payload)
+        {
+            Ok(_) if self.payload.len() != size => return Err(eof()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Progress::Partial(self)),
+            Err(e) => return Err(e),
+        }
+        if Instant::now() >= self.expires {
+            return Err(expired());
+        }
+        self.stream.set_nonblocking(false)?;
+        Ok(Progress::Complete(PendingSubmission {
+            payload: self.payload,
+            stream: self.stream,
+        }))
     }
 }
 
@@ -180,6 +273,30 @@ impl Submitter {
 mod tests {
     use super::*;
     use crate::clock::now;
+
+    #[test]
+    fn incomplete_read_keeps_deadline_and_payload() {
+        let (stream, mut sender) = UnixStream::pair().expect("pair");
+        stream.set_nonblocking(true).expect("nonblocking");
+        let expires = Instant::now() + IO_TIMEOUT;
+        let incoming = Incoming {
+            stream,
+            expires,
+            max_bytes: MAX_SUBMISSION_BYTES,
+            header: [0; 4],
+            used: 0,
+            payload: Vec::new(),
+        };
+        sender.write_all(&[3, 0, 0, 0, 42]).expect("prefix");
+        let Progress::Partial(mut partial) = incoming.advance().expect("read") else {
+            panic!("early completion")
+        };
+        assert_eq!(partial.expires(), expires);
+        assert_eq!(partial.payload, [42]);
+        partial.expires = Instant::now();
+        sender.write_all(&[11, 12]).expect("suffix");
+        assert!(matches!(partial.advance(),Err(e) if e.kind()==io::ErrorKind::TimedOut));
+    }
 
     #[test]
     fn submission_roundtrip_waits_for_explicit_reply() {

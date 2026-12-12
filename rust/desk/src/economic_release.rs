@@ -587,22 +587,22 @@ fn final_executions(action: &Basket, path: &crate::settlement::response::Path) -
         .zip(&path.fills)
         .enumerate()
         .all(|(i, (leg, fills))| {
-            if exact::conservation::sum_postings(
+            let total = exact::conservation::sum_postings(
                 &fills.iter().map(|f| f.quantity.clone()).collect::<Vec<_>>(),
-            ) == leg.quantity
-            {
-                return true;
-            }
+            );
             let Some(steps) = &path.trajectory else {
-                return false;
+                return total == leg.quantity;
             };
             let mut open = false;
+            let mut final_count = None;
             for step in steps.iter().filter(|s| s.leg == i) {
                 match step.event {
                     Transition::Submit => open = true,
-                    Transition::Canceled | Transition::Expired | Transition::Rejected => {
-                        open = false
+                    Transition::Rejected => open = false,
+                    Transition::FinalCount { ref quantity } => {
+                        final_count = Some(quantity);
                     }
+                    Transition::Canceled | Transition::Expired => {}
                     Transition::Acknowledged
                     | Transition::CancelRequested
                     | Transition::CancelAcknowledged
@@ -610,7 +610,10 @@ fn final_executions(action: &Basket, path: &crate::settlement::response::Path) -
                     | Transition::Depth { .. } => {}
                 }
             }
-            !open
+            match final_count {
+                Some(q) => matches!(intake::forecast::number(q),Ok(v) if v==total),
+                None => !open || total == leg.quantity,
+            }
         })
 }
 

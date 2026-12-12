@@ -6,6 +6,7 @@
 pub mod fold;
 pub mod forecast;
 mod history;
+pub mod transport;
 
 pub use codec::order_wire;
 pub use codec::provenance;
