@@ -336,7 +336,17 @@ fn book_observation_json(source: &view::liquidity::BookObservation) -> Value {
 pub struct EvidenceObligation {
     pub subject: String,
     pub required: String,
-    pub acquisition: Value,
+    // The acquisition is a receipt, not a solver coordinate. Retaining a JSON DOM here
+    // makes each byte of each referenced contract name a separately tagged Value. Only
+    // the constructor below can put bytes on the streaming path.
+    acquisition_json: Arc<[u8]>,
+}
+
+impl EvidenceObligation {
+    /// Materialize a single receipt on demand for inspection, not the full universe.
+    pub fn acquisition(&self) -> Value {
+        serde_json::from_slice(&self.acquisition_json).expect("internally serialized receipt")
+    }
 }
 
 #[derive(Clone)]
@@ -511,7 +521,9 @@ fn obligation(
     obligations.push(EvidenceObligation {
         subject: subject.into(),
         required: required.to_owned(),
-        acquisition,
+        acquisition_json: serde_json::to_vec(&acquisition)
+            .expect("economic acquisition is a JSON value")
+            .into(),
     });
 }
 
@@ -786,11 +798,6 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
             );
         }
     }
-    let listings: BTreeMap<NameKey, Listing> = view
-        .listings()
-        .iter()
-        .map(|l| (scoped_key(l.agreement.id()), l.clone()))
-        .collect();
     let positions = positions::compile(view);
     let mut holdings_by_listing: BTreeMap<(String, NameKey), ClaimPosition> = BTreeMap::new();
     let mut holding_sources: BTreeMap<(String, NameKey), Vec<Value>> = BTreeMap::new();
@@ -865,9 +872,11 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
             position.listing.clone(),
         );
     }
+    // Governing closure was checked across the full catalog above. Only the union of
+    // live routes and held claims needs resolved native terms for this portfolio.
     for ((origin, key), agreement) in &native_listings {
         let acquisition = json!({"origin":origin,"listing":name(agreement.id())});
-        let Some(listing) = listings.get(key) else {
+        let Some(ref listing) = view.listing(agreement) else {
             obligation(
                 &mut input.obligations,
                 origin,
@@ -952,6 +961,8 @@ pub fn compile_view(view: &View, corpus: &Corpus, at: &UtcInstant) -> EconomicIn
             );
         }
     }
+    drop(native_listings);
+    drop(positions);
     let mut claim_factor: BTreeMap<(String, NameKey), (usize, usize)> = BTreeMap::new();
     profile.mark(&format!("native_terms_resolved_{}", resolved.len()));
     for (id, members) in groups {
@@ -2674,7 +2685,7 @@ impl EconomicDecision {
                     let mut value = serde_json::Map::new();
                     value.insert("subject".to_owned(), json!(obligation.subject));
                     value.insert("required".to_owned(), json!(obligation.required));
-                    value.insert("acquisition".to_owned(), obligation.acquisition.clone());
+                    value.insert("acquisition".to_owned(), obligation.acquisition());
                     Value::Object(value)
                 })
                 .collect(),
@@ -2791,7 +2802,8 @@ impl EconomicDecision {
                         writer
                             .write_all(b"{\"acquisition\":")
                             .map_err(|e| e.to_string())?;
-                        serde_json::to_writer(&mut *writer, &obligation.acquisition)
+                        writer
+                            .write_all(&obligation.acquisition_json)
                             .map_err(|e| e.to_string())?;
                         writer
                             .write_all(b",\"required\":")
@@ -3170,6 +3182,10 @@ mod tests {
         let copy = input.clone();
         assert!(Arc::ptr_eq(&input.resources, &copy.resources));
         assert!(Arc::ptr_eq(&input.routes, &copy.routes));
+        assert!(Arc::ptr_eq(
+            &input.obligations[0].acquisition_json,
+            &copy.obligations[0].acquisition_json
+        ));
         let immutable = decide_input(&input).to_json();
         let consumed = decide_input_owned(input).to_json();
         assert_eq!(immutable, consumed);
@@ -3209,6 +3225,16 @@ mod tests {
             .write_json(&mut complete_bytes)
             .expect("complete source export");
         let complete: Value = serde_json::from_slice(&complete_bytes).expect("JSON reader");
+        assert_eq!(
+            complete_bytes,
+            serde_json::to_vec(&decision.to_json()).unwrap()
+        );
+        assert_eq!(
+            complete["obligations"][0]["acquisition"],
+            json!({
+                "bytes":[0,255,10], "raw":"unchanged\nsource\"bytes"
+            })
+        );
         for result in complete["native_currency_results"]
             .as_array()
             .expect("two native currencies")

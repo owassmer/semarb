@@ -2992,8 +2992,7 @@ impl View {
     /// account in `View` (preserving exact target, issuer/URL, stage, and dependent entities).
     pub fn acquisition_obligations(&self) -> Vec<AcquisitionObligation> {
         let mut by_key: BTreeMap<ObligationKey, AcquisitionObligation> = BTreeMap::new();
-        for raw in self.listings.values() {
-            let resolved = self.resolved_listing(raw);
+        for resolved in self.resolved_listings() {
             let dep = format!(
                 "{}:{}",
                 String::from_utf8_lossy(resolved.agreement.id().registry()),
@@ -3121,11 +3120,18 @@ impl View {
         summary
     }
 
+    /// Resolve each listing, including inherited records and acquisition obligations, in
+    /// scoped-key order. Scans need not retain a second complete listing catalog.
+    pub fn resolved_listings(&self) -> impl ExactSizeIterator<Item = Listing> + '_ {
+        self.listings.values().map(|raw| self.resolved_listing(raw))
+    }
+
     pub fn listings(&self) -> Vec<Listing> {
-        self.listings
-            .values()
-            .map(|l| self.resolved_listing(l))
-            .collect()
+        self.resolved_listings().collect()
+    }
+
+    pub(crate) fn has_listing_key(&self, key: &Key) -> bool {
+        self.listings.contains_key(key)
     }
 
     pub fn listing(&self, agreement: &Agreement) -> Option<Listing> {

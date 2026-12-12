@@ -297,8 +297,7 @@ impl<'view> Rulebook<'view> {
     }
 
     pub fn listings(view: &'view View) -> impl Iterator<Item = Rulebook<'view>> {
-        view.listings()
-            .into_iter()
+        view.resolved_listings()
             .map(move |listing| Self::of(view, listing))
     }
 
