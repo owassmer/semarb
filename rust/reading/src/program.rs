@@ -356,7 +356,7 @@ impl Chart<'_> {
         if !roster.is_empty() {
             self.bind_names(roster, &mut kinds, &mut arcs, &mut ends)?;
         }
-        self.complete_mentions(&mut kinds, &arcs)?;
+        self.complete_mentions(&mut kinds, &arcs, &ends)?;
         // Three independently addressed factors form a triangle: mention (i,j),
         // argument start (h,i), argument end (h,j). Two sides locate the third.
         // Several compatible triangles coexist; we do not multiply their scores.
@@ -424,6 +424,7 @@ impl Chart<'_> {
                 }
             }
         }
+        self.scope_mentions(&mut kinds, &arcs)?;
         // A directed attachment licenses an operand site even when the span and arc heads
         // disagree. The decimal grammar independently supplies *all complete literal tokens*
         // at argument sites. Dates, periods and identifiers are not searched for substrings.
@@ -520,15 +521,160 @@ impl Chart<'_> {
     }
 }
 
+/// Return the exclusive end of a balanced qualifier immediately adjoining a
+/// cited head. A competing attachment in the qualifier blocks the contraction.
+/// The intervening connector must itself be licensed by the learned frame.
+fn qualifier_end(
+    body: &str,
+    end: usize,
+    connectors: &[(usize, &str)],
+    attached: &BTreeSet<usize>,
+) -> Option<usize> {
+    let tail = body.get(end..)?.trim_start();
+    let start = body.len() - tail.len();
+    let mut iter = tail.char_indices();
+    let (0, '(') = iter.next()? else {
+        return None;
+    };
+    let mut depth = 1usize;
+    for (at, c) in iter {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            let stop = start + at + 1;
+            if attached.range(start..stop).next().is_some() {
+                return None;
+            }
+            return connectors
+                .iter()
+                .any(|&(next, gap)| {
+                    body.get(stop..next)
+                        .is_some_and(|text| text.split_whitespace().eq(gap.split_whitespace()))
+                })
+                .then_some(stop);
+        }
+    }
+    None
+}
+
 impl Chart<'_> {
+    /// A noun inside a longer operand is a mention, not another required
+    /// argument. Preserve the score in the chart. Only subsume a proper subspan
+    /// if it has no incoming or outgoing attachment of its own. A parenthesized
+    /// qualifier between a named operand and its learned connector belongs to the
+    /// occurrence: otherwise a publisher or a qualifier can vanish on transport.
+    fn scope_mentions(
+        &self,
+        kinds: &mut BTreeMap<usize, Vec<Node>>,
+        arcs: &BTreeMap<(usize, &str), Vec<usize>>,
+    ) -> Result<(), Fault> {
+        let body = self
+            .source()
+            .text_at(self.clause())
+            .map_err(|e| Fault::Citation(e.to_string()))?;
+        let addressed: BTreeSet<_> = arcs
+            .values()
+            .flatten()
+            .copied()
+            .chain(arcs.keys().map(|x| x.0))
+            .collect();
+        let attached = addressed
+            .iter()
+            .map(|&i| self.words()[i].bytes.start)
+            .collect();
+        let mut containers = Vec::new();
+        let mut connectors = BTreeMap::<usize, Vec<(usize, &str)>>::new();
+        for (&(parent, role), children) in arcs {
+            let Some(heads) = kinds.get(&parent) else {
+                continue;
+            };
+            for &child in children {
+                if child >= parent {
+                    continue;
+                }
+                for (op, port, kind, neighbor, gap) in self.adjacencies {
+                    if role == port
+                        && kind == "observation"
+                        && op == neighbor
+                        && heads.iter().any(|h| &h.kind == op)
+                    {
+                        connectors
+                            .entry(child)
+                            .or_default()
+                            .push((self.words()[parent].bytes.start, gap));
+                    }
+                }
+            }
+        }
+        for (&anchor, choices) in kinds.iter_mut() {
+            if !addressed.contains(&anchor) {
+                continue;
+            }
+            for node in choices.iter_mut().filter(|n| n.kind == "observation") {
+                let mut range = self
+                    .source()
+                    .relative_range(self.clause(), &node.span)
+                    .map_err(|e| Fault::Citation(e.to_string()))?;
+                if let Some(stop) = connectors
+                    .get(&anchor)
+                    .and_then(|c| qualifier_end(body, range.end, c, &attached))
+                {
+                    range.end = stop;
+                    node.span = self
+                        .source()
+                        .subpassage(self.clause(), range.clone())
+                        .map_err(|e| Fault::Citation(e.to_string()))?;
+                }
+                containers.push(range);
+            }
+            let mut unique = Vec::new();
+            for node in choices.drain(..) {
+                if !unique
+                    .iter()
+                    .any(|other: &Node| other.kind == node.kind && other.span == node.span)
+                {
+                    unique.push(node);
+                }
+            }
+            *choices = unique;
+        }
+        let mut subsumed = Vec::new();
+        for (&anchor, choices) in kinds.iter() {
+            if addressed.contains(&anchor) || !choices.iter().all(|n| n.kind == "observation") {
+                continue;
+            }
+            let mut contained = true;
+            for node in choices {
+                let r = self
+                    .source()
+                    .relative_range(self.clause(), &node.span)
+                    .map_err(|e| Fault::Citation(e.to_string()))?;
+                contained &= containers
+                    .iter()
+                    .any(|outer| outer.start < r.start && r.end <= outer.end);
+            }
+            if contained {
+                subsumed.push(anchor);
+            }
+        }
+        for at in subsumed {
+            kinds.remove(&at);
+        }
+        Ok(())
+    }
+
     /// Complete a missing endpoint only at a directed argument site, by aligning
     /// the learned gap to its next anchored neighbor. An empty separator is an
-    /// alternative only where there is no lexical separator at all. All nonempty
-    /// matches survive. Grammar proposals are conditional on these anchors.
+    /// alternative only where there is no lexical separator at all. Competing
+    /// separators join on the directed dependent endpoint when it is present.
     fn complete_mentions(
         &self,
         kinds: &mut BTreeMap<usize, Vec<Node>>,
         arcs: &BTreeMap<(usize, &str), Vec<usize>>,
+        ends: &BTreeMap<(usize, &str), Vec<usize>>,
     ) -> Result<(), Fault> {
         let body = self
             .source()
@@ -581,10 +727,22 @@ impl Chart<'_> {
                         }
                     }
                 }
-                if !marked.is_empty() {
-                    proposals.entry(start).or_default().extend(marked);
-                } else if !empty.is_empty() {
-                    proposals.entry(start).or_default().extend(empty);
+                let mut sites = if marked.is_empty() { empty } else { marked };
+                // A connector may have another connector as a suffix. When the
+                // dependent-end channel locates the boundary, join on that
+                // endpoint instead of assigning a separator to the operand.
+                if let Some(terminals) = ends.get(&(parent, role)) {
+                    let shared = sites
+                        .iter()
+                        .filter(|(_, end)| terminals.contains(&(end - 1)))
+                        .copied()
+                        .collect::<BTreeSet<_>>();
+                    if !shared.is_empty() {
+                        sites = shared;
+                    }
+                }
+                if !sites.is_empty() {
+                    proposals.entry(start).or_default().extend(sites);
                 }
             }
         }

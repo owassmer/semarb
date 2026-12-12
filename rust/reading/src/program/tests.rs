@@ -674,6 +674,43 @@ fn learned_symbolic_predicates_rebind_exactly_and_preserve_conflicts() {
 }
 
 #[test]
+fn source_qualifiers_cannot_disappear_or_absorb_an_attached_operand() {
+    let record = records()
+        .find(|r| r["identity"] == "ECUNE")
+        .expect("held-out unemployment clause");
+    let (doc, nodes) = annotation(&record);
+    let source = SourceText::read(&doc).expect("source");
+    let whole = source.cite(1, 0..doc.bytes().len()).expect("clause");
+    let text = source.text_at(&whole).expect("text");
+    let observed = source
+        .relative_range(&whole, &nodes[&1].span)
+        .expect("measured quantity");
+    let op = source
+        .relative_range(&whole, &nodes[&2].span)
+        .expect("operator");
+    let qualifier = " (as reported by BLS)";
+    let head = observed.end - qualifier.len();
+    assert_eq!(&text[head..observed.end], qualifier);
+    let links = [(op.start, "that")];
+    assert_eq!(
+        qualifier_end(text, head, &links, &BTreeSet::new()),
+        Some(observed.end)
+    );
+    assert_eq!(
+        qualifier_end(text, head, &links, &BTreeSet::from([head + 2])),
+        None
+    );
+    assert_eq!(
+        qualifier_end(text, head, &[(op.start, "or")], &BTreeSet::new()),
+        None
+    );
+    assert_eq!(
+        qualifier_end(&text[..observed.end - 1], head, &links, &BTreeSet::new()),
+        None
+    );
+}
+
+#[test]
 fn declaration_parameters_and_measurements_cannot_swap() {
     for row in records().filter(|r| r["issuer"] == "ForecastEx" || r["issuer"] == "CME") {
         let (doc, nodes) = annotation(&row);
@@ -699,9 +736,20 @@ fn declaration_parameters_and_measurements_cannot_swap() {
                 .expect("test")[0]
                 .1
         };
-        assert!(!holds(Q::zero()));
-        assert!(holds(Q::from_u64(2)));
-        assert_eq!(holds(Q::one()), row["nodes"][2][0] == "ge");
+        let expected = match row["nodes"][2][0].as_str().expect("order") {
+            "lt" => [true, false, false],
+            "le" => [true, true, false],
+            "eq" => [false, true, false],
+            "ge" => [false, true, true],
+            "gt" => [false, false, true],
+            other => panic!("missing truth table for {other}"),
+        };
+        assert_eq!(
+            [holds(Q::zero()), holds(Q::one()), holds(Q::from_u64(2))],
+            expected,
+            "{}",
+            row["text"]
+        );
     }
 }
 

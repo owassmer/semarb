@@ -1,0 +1,182 @@
+[
+  {
+    "construction": "finite verb following the subject of a modal question",
+    "sites": [
+      {
+        "page": "forecastex/objects/regulatory/CACPITermsandConditions.pdf.gz",
+        "sha256": "6e5f00fa18fc13facf321286645017698cfba286e610c60e32e0a028197620d3",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CAGDPTermsandConditions.pdf.gz",
+        "sha256": "d7cb05dcca318e697c54e64b4930b4c35990ff4aa0295fac8fa1a6e97ea5c528",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CPIYTermsandConditions.pdf.gz",
+        "sha256": "61fbbafd89a5e556cd16162e4b53f1d716c923fca472b9b4e6dc4e00f3ef4779",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/RGDPTermsandConditions.pdf.gz",
+        "sha256": "e5176aa6fc59257ddea16d7b8fbc0e120e10b32403234b9107005bbeb629d572",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CPCEYTermsandConditions.pdf.gz",
+        "sha256": "f7fe25ea6cfbfd820b860868426f38ee75890d322d51e4eed323be49df9a8a0a",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/URTermsandConditions.pdf.gz",
+        "sha256": "2d650fe35749438af8e18bc7eaf988e18e23ad15c1f35d2e434a82d04bb8f8cf",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/AETermsandConditions.pdf.gz",
+        "sha256": "416cfb154b47328fc9431643ebd8e4ce620a8d219fd5aa63cc3c145cfb8486f9",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CARBTermsandConditions.pdf.gz",
+        "sha256": "8f0e99d27a067447f3509444f41223e78a7abe130bfaa2b818770dcc05e5bb38",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CPICTermsandConditions.pdf.gz",
+        "sha256": "67f84f16278f864c242667700a826d4a148d66f1311f7a86324a617fccf7e4de",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CAUNRTermsandConditions.pdf.gz",
+        "sha256": "174f25d6606d275f1eaf090f8de620a427a04aadbb2f823dadea98f81ee6071f",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/AWTermsandConditions.pdf.gz",
+        "sha256": "7025e97f0313a2c91a0357b72df1fb064c6ed14ce25a2610bed99d73109e0d1a",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/COMCOTermsandConditions.pdf.gz",
+        "sha256": "84085a1ab6882ae6e2deba3d676e93956f0b3ac64095cf6fc372ebc720faafe1",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/AIRTTermsandConditions.pdf.gz",
+        "sha256": "24adafaebee4de221d942cb1ae7b3c1000eb6a36bfb9819c0e668ad18f775ac5",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/AMOCWTermsandConditions.pdf.gz",
+        "sha256": "4f876cb363927e2a82211f9a52297cd5cb43fe77202c0c5e04b74afcb2d97283",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/APTermsandConditions.pdf.gz",
+        "sha256": "9c3799bf762138b86a31ddc5fe4667a71798f3bc6a7bcc5f48e6d7a9dc548505",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/CFTermsandConditions.pdf.gz",
+        "sha256": "8458b11ea89b8905b299cb8f3e33cef7e0385f1d2a12e269b3e6c4f334b2c675",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/ECBFXRateTermsandConditions.pdf.gz",
+        "sha256": "3a869dc93f89ca46b8f2e24ac8e874331d8edc8108d620427c772a71322539ea",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/ETFTOTermsandConditions.pdf.gz",
+        "sha256": "333a844d227dad8c7ccb94aa0def0748f11e1f58f6d4e5cb30d4f452c02ce339",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/FRERTTermsandConditions.pdf.gz",
+        "sha256": "145cb2dde484f7ae529e987f5a99d83cec26c0e0194097f6030bcc5f08eae355",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/GCYTermsandConditions.pdf.gz",
+        "sha256": "2b4ad2196d0eeec5faf5bbf8ce41006bfef8c3997e492d7411ac17c1dc20b5d9",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/HORUSTermsandConditions.pdf.gz",
+        "sha256": "4dd6b60bc608f7466d0985b6598663f20aa013407f5ec9d8ff4996ad85c4cd41",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/LCTermsandConditions.pdf.gz",
+        "sha256": "47b117a1a0b11e3c54496da68f111073b554311a153afb58a4c9fcfc33e9a5a5",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/LOFTermsandConditions.pdf.gz",
+        "sha256": "8b86e966083a5429c6cddcff34f3d0d21a7234bf708f03ee6ef65d1e708fc1e4",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/MHSPTermsandConditions.pdf.gz",
+        "sha256": "762ab2f5223d82c5f0b608882270e1a4af41afbaac72180009d1e8a60e641a94",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/PMKTVTermsandConditions.pdf.gz",
+        "sha256": "0fca7a49dec527359530573efc3033a141dd5cebdb1d6c9ea39bc94783aff50c",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/PREMPTermsandConditions.pdf.gz",
+        "sha256": "5eb705a6eda1bcbcc8f62079a1e4571768878f9f727f9003e6eebc9083918dd1",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/RPTermsandConditions.pdf.gz",
+        "sha256": "72d0ec00479f46f79f95ae8daae7b5301fdda3e2d1db68f6dd0eb28cee39cdc7",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/TSATermsandConditions.pdf.gz",
+        "sha256": "4b47e38ae541e0e46557137713255512418214f456b469d090cc1996bc0fcfb7",
+        "node": 2
+      },
+      {
+        "page": "forecastex/objects/regulatory/UTTermsandConditions.pdf.gz",
+        "sha256": "f62ea7c94e06ab0e622d617ab9c5d35e9e80e3673b3d285f69efa9d4b82ec5c1",
+        "node": 2
+      }
+    ],
+    "substitutions": [
+      [
+        "gt",
+        "exceed"
+      ],
+      [
+        "ge",
+        "be at least"
+      ],
+      [
+        "lt",
+        "fall below"
+      ],
+      [
+        "le",
+        "be no higher than"
+      ],
+      [
+        "eq",
+        "be exactly"
+      ],
+      [
+        "ge",
+        "meet or exceed"
+      ],
+      [
+        "eq",
+        "equal"
+      ]
+    ]
+  }
+]

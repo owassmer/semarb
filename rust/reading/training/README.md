@@ -20,6 +20,19 @@ cargo run --locked --release -p reading --example window_check -- "$CHECKPOINT" 
 
 A clause-local graph is not a full settlement relation. Source identity, external definitions, amendments, discretion, cross-claim dependencies and calibrated effect laws require their own evidence. None of these diagnostics is a live reader or a D4 promotion gate.
 
+## Generalization by operator and operand
+
+Each order annotation encodes the condition below, at and above the strike (in that order). The operator training term contrasts nodes sharing the same argument ports. The actual training text and the intervention policies are hashed separately. The latter change only the annotated operator and translate following offsets; they are offline examples, never evidence that an issuer wrote the changed sentence. Never put an observed payout on an intervention.
+
+The transfer cohort in ordering.jsonl records 236 ForecastEx questions first reviewed after the 44-graph regression suite. The preparation step verifies the regulatory PDF and extracted text digests, removes already used and duplicate question texts, and emits all three order cells per applicable question. An additional contrast set varies the relation on held-out subjects. Score a contrast set correct only when all three cells agree for all four wordings. The treatment and control share the same text split. Use the issuer's extracted regulatory directory as REGULATORY_DIR.
+
+    python reading/training/test_intervene.py
+    python reading/training/ordering.py prepare "$REGULATORY_DIR" "$OUT/ordering"
+    cargo run --release --locked -p reading --example transfer -- "$CHECKPOINT" "$OUT" "$OUT/ordering/declarations.jsonl" "$OUT/ordering/observations.jsonl" "$OUT/ordering/verdicts.jsonl"
+    python reading/training/ordering.py score "$OUT/ordering" "$OUT/ordering/verdicts.jsonl"
+
+The result is operator transfer under supplied scalar measurements. Qualification, economic coordinate identity, source precedence and actual cash require the archive tests as well. Each new fit must rerun the archive tests so improvements on contrast questions cannot hide regressions on issuer language.
+
 ## Cross-issuer replay
 
 Run these commands from rust/ with a fresh output directory. Use the same head throughout. The audit requires pdftotext and the pinned text layer of the [CME specifications](https://www.cmegroup.com/content/dam/cmegroup/markets/prediction-markets/files/event-contract-specifications.pdf) with its source URL manifest under data/reading/evidence. The observation builder uses the DuckDB CLI and the event-contract warehouse export of GLBX.MDP3 definition and statistics records.

@@ -8,9 +8,10 @@ The separate test set is scored after the fixed training run, never for early st
 """
 from __future__ import annotations
 
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
+from runpy import run_path
 import sys
 
 import torch
@@ -20,6 +21,8 @@ from safetensors.torch import save_file
 from gliner2.auto import AutoExtractor
 
 HERE = Path(__file__).resolve().parent
+# drive.py launches Python in isolated mode. Do not extend the import path.
+intervene = run_path(str(HERE/'intervene.py'))['intervene']
 
 
 def digest(path):
@@ -35,8 +38,7 @@ def partition(split):
     examples = [json.loads(row) for row in data.splitlines()]
     if not examples or len({x['text'] for x in examples}) != len(examples):
         raise ValueError(f'{split}: empty or repeated text')
-    import hashlib
-    return examples, hashlib.sha256(data).hexdigest()
+    return examples, sha256(data).hexdigest()
 
 
 def group(row):
@@ -131,12 +133,42 @@ def measure(model, examples):
     return dict(examples=len(examples), exact_graphs=graphs, correct=correct, missing=missing, extra=extra)
 
 
+def operator_examples(training, batches, labels):
+    # Infer interchangeable head channels from the argument signature. A shared
+    # (left,right) operator competes with all observed alternatives for those
+    # ports, regardless of document, syntax or number of words in its spelling.
+    signatures = {}
+    for record in training:
+        for at,(kind,_,_) in enumerate(record['nodes']):
+            ports = tuple(sorted(role for parent,role,_ in record['edges'] if parent == at))
+            if signatures.setdefault(kind, ports) != ports:
+                raise ValueError(f'inconsistent signature {kind}')
+    groups = {}
+    for kind, ports in signatures.items():
+        if ports:
+            groups.setdefault(ports, []).append(labels.index('span:'+kind))
+    domains = [sorted(g) for g in groups.values() if len(g)>1]
+    examples = []
+    for _,truth,_ in batches:
+        items=[]
+        for group in domains:
+            row,category,start,end = truth[:,group].nonzero(as_tuple=True)
+            if len(row):
+                items.append((torch.tensor(group),row,category,start,end))
+        examples.append(items)
+    return examples
+
+
 def main(checkpoint, out):
     torch.set_num_threads(1)
     torch.manual_seed(20261211)
     torch.use_deterministic_algorithms(True)
     out.mkdir(parents=True, exist_ok=True)
     training, train_digest = partition('train')
+    policy = (HERE/'interventions.json').read_bytes()
+    interventions = intervene(training,json.loads(policy))
+    print(len(training),'published,',len(interventions),'counterfactual',flush=True)
+    training += interventions
     labels = sorted({'span:'+kind for record in training for kind, _, _ in record['nodes']} |
                     {kind+role for record in training for _, role, _ in record['edges']
                      for kind in ('arc:', 'end:')})
@@ -173,17 +205,31 @@ def main(checkpoint, out):
         zeros = rivals.new_zeros(len(scores), len(labels), 1)
         return torch.logsumexp(torch.cat((rivals, zeros), dim=2), dim=2).sum()
 
-    for epoch in range(240):
+    # Supervise operator identity conditional on the correct endpoints as a
+    # distinct task, not as another class of negative span proposals.
+    operators = operator_examples(training,batches,labels)
+    # One term per operator decision, on the same scale as one span/edge channel.
+    # Independently averaging the two losses gave each operator ~30 times the
+    # weight of a structural channel and degraded even training fit.
+    decisions = sum(len(row) for group in operators for _,row,_,_,_ in group)
+    terms = len(train)*len(labels) + decisions
+    epochs = 480
+    for epoch in range(epochs):
         optimizer.zero_grad()
-        for words, truth, valid in batches:
+        for (words, truth, valid),sites in zip(batches,operators,strict=True):
             logits = head(words)
             loss = compete(logits, valid & ~truth.bool()) + compete(-logits, valid & truth.bool())
-            (loss / (len(train) * len(labels))).backward()
+            for channels,row,category,start,end in sites:
+                scores = logits[row[:,None],channels[None,:],start[:,None],end[:,None]]
+                loss = loss + F.cross_entropy(scores,category,reduction='sum')
+            (loss/terms).backward()
         optimizer.step()
         if epoch % 30 == 29:
             print(epoch + 1, measure(head, train), flush=True)
     head.eval()
     meta = {'rank': str(rank), 'roles': json.dumps(labels), 'train': train_digest,
+            'interventions':sha256(policy).hexdigest(), 'epochs':str(epochs),
+            'trainer':digest(Path(__file__)), 'transform':digest(HERE/'intervene.py'),
             'adjacencies': json.dumps(adjacencies(training), ensure_ascii=False),
             'encoder': digest(checkpoint / 'model.safetensors'), 'tokenizer': digest(checkpoint / 'tokenizer.json'),
             'schema': digest(spans), 'torch': str(torch.__version__), 'seed': '20261211'}
