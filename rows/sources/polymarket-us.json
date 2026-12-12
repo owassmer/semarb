@@ -591,6 +591,129 @@
           ]
         }
       }
+    },
+    {
+      "id": "pmus.settlement_cash",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_collateral_and_margin",
+          "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+          "file": "sources/a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md",
+          "from": "## Settlement and Payout",
+          "through": "Losers receive **\\$0**"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "At settlement Polymarket Clearing releases $1.00 per winning contract and $0 per losing contract automatically against the discharged YES and NO claims established by four-way execution history.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_cash",
+        "inputs": [
+          "yes_claim",
+          "yes_payout",
+          "no_claim",
+          "no_payout"
+        ],
+        "expression": {
+          "add": [
+            {
+              "mul": [
+                {
+                  "input": "yes_claim"
+                },
+                {
+                  "input": "yes_payout"
+                }
+              ]
+            },
+            {
+              "mul": [
+                {
+                  "input": "no_claim"
+                },
+                {
+                  "input": "no_payout"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.execution_maker_fee",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_fees",
+          "sha256": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+          "file": "sources/22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c.md",
+          "from": "#### Maker rebate tiers",
+          "through": "| Tier 1 | Below \\$10,000,000 | No maker rebate | 0% |"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Tier 1 resting maker executions below $10M 30-day maker volume carry $0 commission and 0% maker rebate.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_maker_fee",
+        "inputs": [
+          "quantity",
+          "yes_price",
+          "cash_direction",
+          "position_direction",
+          "no_contract"
+        ],
+        "expression": {
+          "const": "0"
+        }
+      }
+    },
+    {
+      "id": "pmus.account_balance_change",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_portfolio_overview",
+          "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138",
+          "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md",
+          "from": "### Account Balance Change Object",
+          "through": "Amount of the balance change"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Completed deposits, taker-fee rebates, and referral bonuses credit their stated amount (+1); withdrawals debit their stated amount (-1); pending deposits credit only their advanced amount; rejected entries post 0.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "account_balance_change",
+        "inputs": [
+          "instructed_amount",
+          "direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "instructed_amount"
+            },
+            {
+              "input": "direction"
+            }
+          ]
+        }
+      }
     }
   ]
 }

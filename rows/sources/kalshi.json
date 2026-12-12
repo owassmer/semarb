@@ -1004,6 +1004,227 @@
           ]
         }
       }
+    },
+    {
+      "id": "kalshi.execution_principal",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome side this fill positioned the user for. buy-yes and sell-no produce 'yes'; buy-no and sell-yes produce 'no'.",
+          "through": "String representation of the number of contracts bought or sold in this fill"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Each Kalshi fill debits count_fp times the executed side's published dollar price (yes_price_dollars or no_price_dollars), independently of fees and settlements.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_principal",
+        "inputs": [
+          "quantity",
+          "execution_price"
+        ],
+        "expression": {
+          "neg": {
+            "mul": [
+              {
+                "input": "quantity"
+              },
+              {
+                "input": "execution_price"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "kalshi.settlement_revenue",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome of the market settlement. 'yes' = market resolved to YES, 'no' = market resolved to NO, 'scalar' = scalar market settled at a specific value.",
+          "through": "Timestamp when the market was settled and payouts were processed."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Kalshi settlement revenue equals total contract payout (yes_count * yes_payout + no_count * no_payout) net of the complementary pair redemption min(yes_count, no_count) already credited at fill pairing.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_revenue",
+        "inputs": [
+          "yes_count",
+          "yes_payout",
+          "no_count",
+          "no_payout"
+        ],
+        "expression": {
+          "add": [
+            {
+              "add": [
+                {
+                  "mul": [
+                    {
+                      "input": "yes_count"
+                    },
+                    {
+                      "input": "yes_payout"
+                    }
+                  ]
+                },
+                {
+                  "mul": [
+                    {
+                      "input": "no_count"
+                    },
+                    {
+                      "input": "no_payout"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "neg": {
+                "least": [
+                  {
+                    "input": "yes_count"
+                  },
+                  {
+                    "input": "no_count"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.pair_redemption",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome of the market settlement. 'yes' = market resolved to YES, 'no' = market resolved to NO, 'scalar' = scalar market settled at a specific value.",
+          "through": "Timestamp when the market was settled and payouts were processed."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Matching complementary YES and NO contracts in the same Kalshi market redeem min(yes_count, no_count) * $1.00.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "pair_redemption",
+        "inputs": [
+          "yes_count",
+          "no_count"
+        ],
+        "expression": {
+          "least": [
+            {
+              "input": "yes_count"
+            },
+            {
+              "input": "no_count"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.settlement_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The outcome of the market settlement. 'yes' = market resolved to YES, 'no' = market resolved to NO, 'scalar' = scalar market settled at a specific value.",
+          "through": "Timestamp when the market was settled and payouts were processed."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Settlement discharges net YES exposure (yes_count - no_count) back to zero, posting delta no_count - yes_count.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "settlement_position",
+        "inputs": [
+          "yes_count",
+          "no_count"
+        ],
+        "expression": {
+          "add": [
+            {
+              "input": "no_count"
+            },
+            {
+              "neg": {
+                "input": "yes_count"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kalshi.cash_transfer",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Endpoint for getting the member''s deposit history.",
+          "through": "Endpoint for getting the member''s withdrawal history."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Applied deposits and credits post +instructed_amount (+1); applied withdrawals and deposit fees post -instructed_amount (-1).",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "cash_transfer",
+        "inputs": [
+          "instructed_amount",
+          "direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "instructed_amount"
+            },
+            {
+              "input": "direction"
+            }
+          ]
+        }
+      }
     }
   ]
 }

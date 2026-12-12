@@ -179,8 +179,8 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     assert!(total == q(1_554_499, 10_000));
     assert_eq!(
         ledger.posting_terms.len(),
-        1_258,
-        "every native execution principal acquired a published source-bound cause"
+        2_432,
+        "every PMUS execution principal (1258), maker fee (1014), settlement claim (154), and balance change (6) acquired a published source-bound cause"
     );
     for (id, cause) in &ledger.posting_terms {
         let occurrence = &ledger.occurrences[&cause.occurrence_id];
@@ -264,6 +264,7 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
 
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
@@ -354,6 +355,36 @@ fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_orde
                 fills: 2
             })
     );
+    assert!(
+        ledger.posting_terms.len() >= 380,
+        "Kalshi fills, 89/89 settlements, 89/89 pair redemptions, and deposits must acquire source-bound causes (got {})",
+        ledger.posting_terms.len()
+    );
+    for (id, cause) in &ledger.posting_terms {
+        let occurrence = &ledger.occurrences[&cause.occurrence_id];
+        let (term, source) = &ledger.published_posting_terms[&cause.term_id];
+        assert!(fold.view().has_retained_source(source));
+        assert!(ledger.occurrence_sources[&cause.occurrence_id]
+            .iter()
+            .any(|s| fold.view().has_retained_source(&s.source)));
+        let posting = exact::conservation::TermPosting {
+            occurrence_id: cause.occurrence_id,
+            term_id: cause.term_id,
+            amount: ledger.postings[id].amount.clone(),
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&posting, occurrence, term),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        let wrong = exact::conservation::TermPosting {
+            amount: posting.amount.add(&q(1, 100)),
+            ..posting
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&wrong, occurrence, term),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+    }
 }
 
 #[test]
@@ -450,6 +481,45 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
         total == q(16_029, 100_000),
         "21 native transactions and two quote-sized commissions have zero arithmetic residual"
     );
+    assert_eq!(
+        ledger.posting_terms.len(),
+        21,
+        "all 21 completed Coinbase USD transactions must acquire published source-bound causes"
+    );
+    for (id, cause) in &ledger.posting_terms {
+        let occurrence = &ledger.occurrences[&cause.occurrence_id];
+        let (term, source) = &ledger.published_posting_terms[&cause.term_id];
+        assert!(fold.view().has_retained_source(source));
+        assert!(ledger.occurrence_sources[&cause.occurrence_id]
+            .iter()
+            .any(|s| fold.view().has_retained_source(&s.source)));
+        let posting = exact::conservation::TermPosting {
+            occurrence_id: cause.occurrence_id,
+            term_id: cause.term_id,
+            amount: ledger.postings[id].amount.clone(),
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&posting, occurrence, term),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        let wrong = exact::conservation::TermPosting {
+            amount: posting.amount.add(&q(1, 100)),
+            ..posting
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&wrong, occurrence, term),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+    }
+    let cb_pos = fold
+        .view()
+        .account_positions("coinbase", "cb-retail")
+        .expect("coinbase position ledger");
+    assert_eq!(
+        cb_pos.posting_terms.len(),
+        2,
+        "both Coinbase fills must acquire published execution_position causes"
+    );
     assert!(!exact::conservation::conservation_admits(
         &fold
             .view()
@@ -490,6 +560,7 @@ fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
 
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
@@ -573,6 +644,7 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
 
     let mut reader = TapeReader::open(&dir).expect("reader");
     let mut fold = Fold::new();
+    fold.load_default_venue_terms().expect("load venue terms");
     while let Some(env) = reader.read_next().expect("read") {
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
@@ -2117,6 +2189,55 @@ fn private_documentary_evidence_isolated_from_governing_lineages_and_pmus_price_
     let expected_win_end = codec::num::parse_rfc3339("polymarket-us", "2027-01-01T05:00:00Z")
         .expect("parse Jan 1 05:00Z");
     assert!(win_end.ticks_ns() == expected_win_end.ticks_ns());
+
+    // 3. IBKR Flex XML ($59.00 inception deposits) compiles `ibkr.flex_cash_posting` through
+    //    `exact::conservation::check_posting_term` and refutes +$0.01 tampering.
+    let flex_xml = br#"<FlexQueryResponse queryName="SemArb" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765" fromDate="20261201" toDate="20261211" period="Inception" whenGenerated="20261211;043000"><CashTransactions><CashTransaction accountId="U30490765" currency="USD" type="Deposits/Withdrawals" transactionID="44698300649" dateTime="20261201;120000" amount="50.00"/><CashTransaction accountId="U30490765" currency="USD" type="Deposits/Withdrawals" transactionID="44700162376" dateTime="20261202;120000" amount="9.00"/></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+    let flex_env = tape::record::Envelope {
+        seq: Seq(3),
+        stamp: tape::clock::Stamp {
+            wall_ns: 1_765_000_003_000_000_000,
+            monotonic_ns: 4,
+        },
+        record: Record::Frame {
+            stream_id: 4,
+            origin: "ibkr".to_owned(),
+            channel: "flex/statement".to_owned(),
+            account: "U30490765".to_owned(),
+            direction: Direction::In,
+            kind: 200,
+            payload: flex_xml.to_vec(),
+        },
+    };
+    let out_flex = fold.take(&flex_env);
+    assert!(out_flex.decode_error.is_none(), "err: {:?}", out_flex.decode_error);
+    let ibkr_ledger = fold
+        .view()
+        .account("ibkr", "U30490765", &codec::num::usd_asset())
+        .expect("ibkr ledger");
+    assert_eq!(ibkr_ledger.posting_terms.len(), 2);
+    for (id, cause) in &ibkr_ledger.posting_terms {
+        let occ = &ibkr_ledger.occurrences[&cause.occurrence_id];
+        let (term, src) = &ibkr_ledger.published_posting_terms[&cause.term_id];
+        assert!(fold.view().has_retained_source(src));
+        let p = exact::conservation::TermPosting {
+            occurrence_id: cause.occurrence_id,
+            term_id: cause.term_id,
+            amount: ibkr_ledger.postings[id].amount.clone(),
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&p, occ, term),
+            exact::certificate::Verdict::Established { .. }
+        ));
+        let wrong = exact::conservation::TermPosting {
+            amount: p.amount.add(&q(1, 100)),
+            ..p
+        };
+        assert!(matches!(
+            exact::conservation::check_posting_term(&wrong, occ, term),
+            exact::certificate::Verdict::Refuted { .. }
+        ));
+    }
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

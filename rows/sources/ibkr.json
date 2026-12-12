@@ -496,6 +496,35 @@
           ]
         }
       }
+    },
+    {
+      "id": "ibkr.flex_cash_posting",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_accounts_summary",
+          "sha256": "775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e",
+          "file": "sources/775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e.md",
+          "from": "Total cash balance recognized at the time of trade + futures PNL",
+          "through": "Cash recognized at the time of settlement"
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Each IBKR Flex statement cash transaction, execution cash flow, transfer, or interest accrual posts its signed currency amount.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "flex_cash_posting",
+        "inputs": [
+          "instructed_amount"
+        ],
+        "expression": {
+          "input": "instructed_amount"
+        }
+      }
     }
   ]
 }

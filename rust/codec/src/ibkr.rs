@@ -4061,10 +4061,32 @@ fn decode_flex_statement(
                     origin: ORIGIN.to_owned(),
                     account: acct.to_owned(),
                     asset: asset(ccy),
-                    posting_id,
-                    amount,
+                    posting_id: posting_id.clone(),
+                    amount: amount.clone(),
                     kind,
-                    effective_at,
+                    effective_at: effective_at.clone(),
+                });
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    fact: view::AccountFact::PostingInputs {
+                        posting: view::PostingInputs {
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                acct,
+                                "flex-cash",
+                                &posting_id,
+                            ]),
+                            record_id: posting_id.clone(),
+                            posting_id,
+                            kind: "flex_cash_posting".to_owned(),
+                            listing: Agreement::of(Scoped::of(b"ibkr account", acct.as_bytes())),
+                            inputs: vec![("instructed_amount".to_owned(), amount)],
+                            effective_at,
+                            order_id: None,
+                        },
+                    },
                 });
             }
             "Trade" => {
@@ -4106,40 +4128,109 @@ fn decode_flex_statement(
                 if ccy == comm_ccy {
                     if let Some(nc) = attrs.get("netCash").filter(|s| !s.is_empty()) {
                         let amount = parse_q_str(ORIGIN, channel, "netCash", nc)?;
+                        let pid = format!("flex:trade:{id_stem}");
                         events.push(Event::CashPosting {
                             origin: ORIGIN.to_owned(),
                             account: acct.to_owned(),
                             asset: asset(ccy),
-                            posting_id: format!("flex:trade:{id_stem}"),
-                            amount,
+                            posting_id: pid.clone(),
+                            amount: amount.clone(),
                             kind: "trade_net_cash".to_owned(),
-                            effective_at,
+                            effective_at: effective_at.clone(),
+                        });
+                        events.push(Event::AccountEvidence {
+                            origin: ORIGIN.to_owned(),
+                            account: acct.to_owned(),
+                            asset: asset(ccy),
+                            fact: view::AccountFact::PostingInputs {
+                                posting: view::PostingInputs {
+                                    occurrence_id: crate::accounting::identity(&[
+                                        ORIGIN, acct, "flex-trade", &pid,
+                                    ]),
+                                    record_id: pid.clone(),
+                                    posting_id: pid,
+                                    kind: "flex_cash_posting".to_owned(),
+                                    listing: Agreement::of(Scoped::of(
+                                        b"ibkr account",
+                                        acct.as_bytes(),
+                                    )),
+                                    inputs: vec![("instructed_amount".to_owned(), amount)],
+                                    effective_at,
+                                    order_id: None,
+                                },
+                            },
                         });
                     }
                 } else {
                     if let Some(pr) = attrs.get("proceeds").filter(|s| !s.is_empty()) {
                         let amount = parse_q_str(ORIGIN, channel, "proceeds", pr)?;
+                        let pid = format!("flex:trade_proceeds:{id_stem}");
                         events.push(Event::CashPosting {
                             origin: ORIGIN.to_owned(),
                             account: acct.to_owned(),
                             asset: asset(ccy),
-                            posting_id: format!("flex:trade_proceeds:{id_stem}"),
-                            amount,
+                            posting_id: pid.clone(),
+                            amount: amount.clone(),
                             kind: "trade_proceeds".to_owned(),
                             effective_at: effective_at.clone(),
+                        });
+                        events.push(Event::AccountEvidence {
+                            origin: ORIGIN.to_owned(),
+                            account: acct.to_owned(),
+                            asset: asset(ccy),
+                            fact: view::AccountFact::PostingInputs {
+                                posting: view::PostingInputs {
+                                    occurrence_id: crate::accounting::identity(&[
+                                        ORIGIN, acct, "flex-trade", &pid,
+                                    ]),
+                                    record_id: pid.clone(),
+                                    posting_id: pid,
+                                    kind: "flex_cash_posting".to_owned(),
+                                    listing: Agreement::of(Scoped::of(
+                                        b"ibkr account",
+                                        acct.as_bytes(),
+                                    )),
+                                    inputs: vec![("instructed_amount".to_owned(), amount)],
+                                    effective_at: effective_at.clone(),
+                                    order_id: None,
+                                },
+                            },
                         });
                     }
                     if let Some(cm) = attrs.get("ibCommission").filter(|s| !s.is_empty()) {
                         let amount = parse_q_str(ORIGIN, channel, "ibCommission", cm)?;
                         if !amount.is_zero() {
+                            let pid = format!("flex:trade_comm:{id_stem}");
                             events.push(Event::CashPosting {
                                 origin: ORIGIN.to_owned(),
                                 account: acct.to_owned(),
                                 asset: asset(comm_ccy),
-                                posting_id: format!("flex:trade_comm:{id_stem}"),
-                                amount,
+                                posting_id: pid.clone(),
+                                amount: amount.clone(),
                                 kind: "trade_commission".to_owned(),
-                                effective_at,
+                                effective_at: effective_at.clone(),
+                            });
+                            events.push(Event::AccountEvidence {
+                                origin: ORIGIN.to_owned(),
+                                account: acct.to_owned(),
+                                asset: asset(comm_ccy),
+                                fact: view::AccountFact::PostingInputs {
+                                    posting: view::PostingInputs {
+                                        occurrence_id: crate::accounting::identity(&[
+                                            ORIGIN, acct, "flex-trade", &pid,
+                                        ]),
+                                        record_id: pid.clone(),
+                                        posting_id: pid,
+                                        kind: "flex_cash_posting".to_owned(),
+                                        listing: Agreement::of(Scoped::of(
+                                            b"ibkr account",
+                                            acct.as_bytes(),
+                                        )),
+                                        inputs: vec![("instructed_amount".to_owned(), amount)],
+                                        effective_at,
+                                        order_id: None,
+                                    },
+                                },
                             });
                         }
                     }
@@ -4172,17 +4263,40 @@ fn decode_flex_statement(
                     None => format!("flex:transfer:row-{row_seq}"),
                 };
                 cur_currencies.insert(ccy.to_owned());
+                let xfer_at = attrs
+                    .get("dateTime")
+                    .or_else(|| attrs.get("date"))
+                    .and_then(|s| parse_flex_datetime(s));
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: acct.to_owned(),
                     asset: asset(ccy),
-                    posting_id,
-                    amount,
+                    posting_id: posting_id.clone(),
+                    amount: amount.clone(),
                     kind: "transfer".to_owned(),
-                    effective_at: attrs
-                        .get("dateTime")
-                        .or_else(|| attrs.get("date"))
-                        .and_then(|s| parse_flex_datetime(s)),
+                    effective_at: xfer_at.clone(),
+                });
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    fact: view::AccountFact::PostingInputs {
+                        posting: view::PostingInputs {
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                acct,
+                                "flex-transfer",
+                                &posting_id,
+                            ]),
+                            record_id: posting_id.clone(),
+                            posting_id,
+                            kind: "flex_cash_posting".to_owned(),
+                            listing: Agreement::of(Scoped::of(b"ibkr account", acct.as_bytes())),
+                            inputs: vec![("instructed_amount".to_owned(), amount)],
+                            effective_at: xfer_at,
+                            order_id: None,
+                        },
+                    },
                 });
             }
             "InterestAccrual" => {
@@ -4210,14 +4324,38 @@ fn decode_flex_statement(
                         DecodeError::new(ORIGIN, channel, "InterestAccrual missing currency")
                     })?;
                 cur_currencies.insert(ccy.to_owned());
+                let int_pid = format!("flex:interest:{row_seq}");
+                let int_at = attrs.get("toDate").and_then(|s| parse_flex_datetime(s));
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: acct.to_owned(),
                     asset: asset(ccy),
-                    posting_id: format!("flex:interest:{row_seq}"),
-                    amount,
+                    posting_id: int_pid.clone(),
+                    amount: amount.clone(),
                     kind: "interest_accrual".to_owned(),
-                    effective_at: attrs.get("toDate").and_then(|s| parse_flex_datetime(s)),
+                    effective_at: int_at.clone(),
+                });
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: acct.to_owned(),
+                    asset: asset(ccy),
+                    fact: view::AccountFact::PostingInputs {
+                        posting: view::PostingInputs {
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                acct,
+                                "flex-interest",
+                                &int_pid,
+                            ]),
+                            record_id: int_pid.clone(),
+                            posting_id: int_pid,
+                            kind: "flex_cash_posting".to_owned(),
+                            listing: Agreement::of(Scoped::of(b"ibkr account", acct.as_bytes())),
+                            inputs: vec![("instructed_amount".to_owned(), amount)],
+                            effective_at: int_at,
+                            order_id: None,
+                        },
+                    },
                 });
             }
             _ => {}

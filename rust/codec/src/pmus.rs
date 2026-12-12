@@ -275,7 +275,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     posting_id: format!("trade_f:{ex_id}"),
                     amount: fee.neg(),
                     kind: "trade_fee".to_owned(),
-                    effective_at,
+                    effective_at: effective_at.clone(),
                 });
                 events.push(Event::Fill {
                     origin: ORIGIN.to_owned(),
@@ -286,7 +286,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     trade_id: ex_id.to_owned(),
                     side,
                     intent: order_intent,
-                    price,
+                    price: price.clone(),
                     qty: qty.clone(),
                     fee,
                 });
@@ -297,11 +297,14 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         listing: listing(slug),
                         posting_id: format!("position:{ex_id}"),
                         quantity: match side {
-                            Side::Buy => qty,
+                            Side::Buy => qty.clone(),
                             Side::Sell => qty.neg(),
                         },
                     },
                 });
+                let mut maker_fee_inputs = principal_inputs.clone();
+                maker_fee_inputs.posting_id = format!("trade_f:{ex_id}");
+                maker_fee_inputs.kind = "execution_maker_fee".to_owned();
                 events.push(Event::AccountEvidence {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -310,6 +313,16 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         posting: principal_inputs,
                     },
                 });
+                if !is_agg {
+                    events.push(Event::AccountEvidence {
+                        origin: ORIGIN.to_owned(),
+                        account: account.to_owned(),
+                        asset: usd_asset(),
+                        fact: AccountFact::PostingInputs {
+                            posting: maker_fee_inputs,
+                        },
+                    });
+                }
                 events.push(Event::PositionEvidence {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -567,19 +580,49 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         ))
                     }
                 };
-                let amount = if kind == "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL" {
-                    raw_amount.neg()
+                let direction = if kind == "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL" {
+                    Q::one().neg()
                 } else {
-                    raw_amount
+                    Q::one()
                 };
+                let amount = raw_amount.mul(&direction);
+                let posting_id = format!("abc:{tx_id}");
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
                     asset: usd_asset(),
-                    posting_id: format!("abc:{tx_id}"),
+                    posting_id: posting_id.clone(),
                     amount,
                     kind: kind.to_owned(),
-                    effective_at,
+                    effective_at: effective_at.clone(),
+                });
+                events.push(Event::AccountEvidence {
+                    origin: ORIGIN.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd_asset(),
+                    fact: AccountFact::PostingInputs {
+                        posting: PostingInputs {
+                            occurrence_id: crate::accounting::identity(&[
+                                ORIGIN,
+                                account,
+                                "account-balance-change",
+                                tx_id,
+                            ]),
+                            record_id: tx_id.to_owned(),
+                            posting_id,
+                            kind: "account_balance_change".to_owned(),
+                            listing: Agreement::of(Scoped::of(
+                                b"polymarket-us account",
+                                account.as_bytes(),
+                            )),
+                            inputs: vec![
+                                ("instructed_amount".to_owned(), raw_amount),
+                                ("direction".to_owned(), direction),
+                            ],
+                            effective_at,
+                            order_id: None,
+                        },
+                    },
                 });
             }
             other => {

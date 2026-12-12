@@ -30,7 +30,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|bench-compact> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-economic|compact|compact-retention|bench-compact> TAPE [--with-latent] [--max-scopes N] [--max-records N] [--max-rolling N] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -170,6 +170,15 @@ fn run() -> Result<(), String> {
     }
     let tape_dir = Path::new(&tape_arg);
 
+    if cmd == "compact-retention" {
+        let sum = tape::store::compact_retention_manifest(tape_dir)
+            .map_err(|err| format!("compact-retention {}: {err}", tape_dir.display()))?;
+        println!(
+            "orig_bytes={} compact_bytes={} records_before={} records_after={}",
+            sum.orig_bytes, sum.compact_bytes, sum.records_before, sum.records_after
+        );
+        return Ok(());
+    }
     if cmd == "compact" {
         let sum = tape::store::compact_tape_dir(tape_dir, level_arg)
             .map_err(|err| format!("compact {}: {err}", tape_dir.display()))?;

@@ -338,7 +338,7 @@ pub enum RetentionRecord {
 }
 
 /// Reconstructed in-memory view of `retention.zst`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetentionState {
     pub pinned_seqs: BTreeSet<Seq>,
     pub pinned_ranges: SeqRuns,

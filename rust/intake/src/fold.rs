@@ -390,12 +390,14 @@ impl Fold {
                                     matches!(
                                         event,
                                         Event::AccountEvidence {
-                                            fact: view::AccountFact::PostingInputs { .. },
+                                            fact: view::AccountFact::PostingInputs { .. }
+                                                | view::AccountFact::SettlementClaim(_),
                                             ..
                                         } | Event::PositionEvidence {
                                             fact: view::PositionFact::PostingInputs { .. },
                                             ..
-                                        } | Event::VenueTermDeclared(_)
+                                        } | Event::Fill { .. }
+                                            | Event::VenueTermDeclared(_)
                                             | Event::SourceServed { .. }
                                     )
                                 });

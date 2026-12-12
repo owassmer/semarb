@@ -198,24 +198,73 @@ fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             .get("finalized_ts")
             .and_then(Value::as_i64)
             .map(|ts| unix_secs_instant("kalshi", ts));
+        let dep_amount = cents_to_q(cents);
+        let dep_posting_id = format!("dep:{id}");
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: usd_asset(),
-            posting_id: format!("dep:{id}"),
-            amount: cents_to_q(cents),
+            posting_id: dep_posting_id.clone(),
+            amount: dep_amount.clone(),
             kind: "deposit".to_owned(),
             effective_at: effective_at.clone(),
         });
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: usd_asset(),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "deposit", id]),
+                    record_id: id.to_owned(),
+                    posting_id: dep_posting_id,
+                    kind: "cash_transfer".to_owned(),
+                    listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
+                    inputs: vec![
+                        ("instructed_amount".to_owned(), dep_amount),
+                        ("direction".to_owned(), Q::one()),
+                    ],
+                    effective_at: effective_at.clone(),
+                    order_id: None,
+                },
+            },
+        });
         if fee_cents != 0 {
+            let fee_amount = cents_to_q(fee_cents);
+            let fee_posting_id = format!("dep_fee:{id}");
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
                 asset: usd_asset(),
-                posting_id: format!("dep_fee:{id}"),
-                amount: cents_to_q(fee_cents).neg(),
+                posting_id: fee_posting_id.clone(),
+                amount: fee_amount.neg(),
                 kind: "deposit_fee".to_owned(),
-                effective_at,
+                effective_at: effective_at.clone(),
+            });
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                fact: view::AccountFact::PostingInputs {
+                    posting: view::PostingInputs {
+                        occurrence_id: crate::accounting::identity(&[
+                            ORIGIN,
+                            account,
+                            "deposit_fee",
+                            id,
+                        ]),
+                        record_id: id.to_owned(),
+                        posting_id: fee_posting_id,
+                        kind: "cash_transfer".to_owned(),
+                        listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
+                        inputs: vec![
+                            ("instructed_amount".to_owned(), fee_amount),
+                            ("direction".to_owned(), Q::one().neg()),
+                        ],
+                        effective_at,
+                        order_id: None,
+                    },
+                },
             });
         }
     }
@@ -259,14 +308,41 @@ fn decode_withdrawals(
             .and_then(Value::as_i64)
             .or_else(|| wd.get("created_ts").and_then(Value::as_i64))
             .map(|ts| unix_secs_instant("kalshi", ts));
+        let wd_amount = cents_to_q(total_cents);
+        let wd_posting_id = format!("wd:{id}");
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: usd_asset(),
-            posting_id: format!("wd:{id}"),
-            amount: cents_to_q(total_cents).neg(),
+            posting_id: wd_posting_id.clone(),
+            amount: wd_amount.neg(),
             kind: "withdrawal".to_owned(),
-            effective_at,
+            effective_at: effective_at.clone(),
+        });
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: usd_asset(),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[
+                        ORIGIN,
+                        account,
+                        "withdrawal",
+                        id,
+                    ]),
+                    record_id: id.to_owned(),
+                    posting_id: wd_posting_id,
+                    kind: "cash_transfer".to_owned(),
+                    listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
+                    inputs: vec![
+                        ("instructed_amount".to_owned(), wd_amount),
+                        ("direction".to_owned(), Q::one().neg()),
+                    ],
+                    effective_at,
+                    order_id: None,
+                },
+            },
         });
     }
     Ok(events)
@@ -297,14 +373,35 @@ fn decode_credit_history(
             .get("created_time")
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("kalshi", t));
+        let cr_posting_id = format!("credit:{id}");
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: usd_asset(),
-            posting_id: format!("credit:{id}"),
-            amount,
+            posting_id: cr_posting_id.clone(),
+            amount: amount.clone(),
             kind: "credit".to_owned(),
-            effective_at,
+            effective_at: effective_at.clone(),
+        });
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: usd_asset(),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[ORIGIN, account, "credit", id]),
+                    record_id: id.to_owned(),
+                    posting_id: cr_posting_id,
+                    kind: "cash_transfer".to_owned(),
+                    listing: Agreement::of(Scoped::of(b"kalshi account", account.as_bytes())),
+                    inputs: vec![
+                        ("instructed_amount".to_owned(), amount),
+                        ("direction".to_owned(), Q::one()),
+                    ],
+                    effective_at,
+                    order_id: None,
+                },
+            },
         });
     }
     Ok(events)
@@ -345,9 +442,11 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
         let Event::Fill {
             origin,
             account,
+            asset,
             listing,
             trade_id,
             order_id,
+            price,
             qty,
             side,
             ..
@@ -375,6 +474,27 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
                 None
             }
         });
+        let occurrence_id = crate::accounting::identity(&[origin, account, "fill", trade_id]);
+        positions.push(Event::AccountEvidence {
+            origin: origin.clone(),
+            account: account.clone(),
+            asset: asset.clone(),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id,
+                    record_id: trade_id.clone(),
+                    posting_id: format!("fill_p:{trade_id}"),
+                    kind: "execution_principal".to_owned(),
+                    listing: listing.clone(),
+                    inputs: vec![
+                        ("quantity".to_owned(), qty.clone()),
+                        ("execution_price".to_owned(), price.clone()),
+                    ],
+                    effective_at: effective_at.clone(),
+                    order_id: Some(order_id.clone()),
+                },
+            },
+        });
         positions.push(Event::PositionEvidence {
             origin: origin.clone(),
             account: account.clone(),
@@ -389,9 +509,7 @@ pub(crate) fn record_fill_positions(events: &mut Vec<Event>) {
             account: account.clone(),
             fact: view::PositionFact::PostingInputs {
                 posting: view::PostingInputs {
-                    occurrence_id: crate::accounting::identity(&[
-                        origin, account, "fill", trade_id,
-                    ]),
+                    occurrence_id,
                     record_id: trade_id.clone(),
                     posting_id,
                     kind: "execution_position".to_owned(),
@@ -603,11 +721,20 @@ fn decode_settlements(
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("kalshi", t));
 
+        let settle_posting_id = format!("settle:{ticker}");
+        let pair_posting_id = format!("pair:{ticker}");
+        let res_pos_id = format!("resolution:{ticker}");
+        let settle_rev_occ_id =
+            crate::accounting::identity(&[ORIGIN, account, "settlement-revenue", ticker]);
+        let settle_pair_occ_id =
+            crate::accounting::identity(&[ORIGIN, account, "settlement-pair", ticker]);
+        let settle_pos_occ_id =
+            crate::accounting::identity(&[ORIGIN, account, "settlement-position", ticker]);
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: usd_asset(),
-            posting_id: format!("settle:{ticker}"),
+            posting_id: settle_posting_id.clone(),
             amount: revenue,
             kind: "settlement_revenue".to_owned(),
             effective_at: effective_at.clone(),
@@ -616,10 +743,98 @@ fn decode_settlements(
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: usd_asset(),
-            posting_id: format!("pair:{ticker}"),
+            posting_id: pair_posting_id.clone(),
             amount: yes_cnt.min(&no_cnt),
             kind: "pair_redemption".to_owned(),
-            effective_at,
+            effective_at: effective_at.clone(),
+        });
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: usd_asset(),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: settle_pair_occ_id,
+                    record_id: ticker.to_owned(),
+                    posting_id: pair_posting_id,
+                    kind: "pair_redemption".to_owned(),
+                    listing: listing(ticker),
+                    inputs: vec![
+                        ("yes_count".to_owned(), yes_cnt.clone()),
+                        ("no_count".to_owned(), no_cnt.clone()),
+                    ],
+                    effective_at: effective_at.clone(),
+                    order_id: None,
+                },
+            },
+        });
+        let payouts: Option<(Q, Q)> = match s.get("market_result").and_then(Value::as_str) {
+            Some("yes") => Some((Q::one(), Q::zero())),
+            Some("no") => Some((Q::zero(), Q::one())),
+            Some("scalar") => {
+                if let Some(vd) = s.get("value_dollars").filter(|v| !v.is_null()) {
+                    let yp = parse_q_value(ORIGIN, channel, "value_dollars", vd)?;
+                    Some((yp.clone(), Q::one().sub(&yp)))
+                } else if let Some(vc) = s.get("value").and_then(Value::as_i64) {
+                    let yp = cents_to_q(vc);
+                    Some((yp.clone(), Q::one().sub(&yp)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((yp, np)) = payouts {
+            events.push(Event::AccountEvidence {
+                origin: ORIGIN.to_owned(),
+                account: account.to_owned(),
+                asset: usd_asset(),
+                fact: view::AccountFact::PostingInputs {
+                    posting: view::PostingInputs {
+                        occurrence_id: settle_rev_occ_id,
+                        record_id: ticker.to_owned(),
+                        posting_id: settle_posting_id,
+                        kind: "settlement_revenue".to_owned(),
+                        listing: listing(ticker),
+                        inputs: vec![
+                            ("yes_count".to_owned(), yes_cnt.clone()),
+                            ("yes_payout".to_owned(), yp),
+                            ("no_count".to_owned(), no_cnt.clone()),
+                            ("no_payout".to_owned(), np),
+                        ],
+                        effective_at: effective_at.clone(),
+                        order_id: None,
+                    },
+                },
+            });
+        }
+        events.push(Event::PositionEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            fact: view::PositionFact::Posting {
+                listing: listing(ticker),
+                posting_id: res_pos_id.clone(),
+                quantity: no_cnt.sub(&yes_cnt),
+            },
+        });
+        events.push(Event::PositionEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            fact: view::PositionFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: settle_pos_occ_id,
+                    record_id: ticker.to_owned(),
+                    posting_id: res_pos_id,
+                    kind: "settlement_position".to_owned(),
+                    listing: listing(ticker),
+                    inputs: vec![
+                        ("yes_count".to_owned(), yes_cnt),
+                        ("no_count".to_owned(), no_cnt),
+                    ],
+                    effective_at,
+                    order_id: None,
+                },
+            },
         });
 
         if let Some(val_dollars) = s.get("value_dollars").or_else(|| s.get("value")) {

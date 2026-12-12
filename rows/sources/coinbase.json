@@ -277,7 +277,12 @@
       "rule": {
         "kind": "cash_history_streams",
         "supports_genesis_from_api": true,
-        "required_streams": ["rest/transactions", "rest/fills"]
+        "required_streams": ["rest/transactions", "rest/fills"],
+        "unfiltered_paths": {
+          "rest/fills": "/api/v3/brokerage/orders/historical/fills",
+          "rest/accounts": "/api/v3/brokerage/accounts"
+        },
+        "position_inventory_stream": "rest/accounts"
       }
     },
     {
@@ -510,6 +515,72 @@
           }
         ],
         "brokerage_session": null
+      }
+    },
+    {
+      "id": "coinbase.cash_transaction",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_usd_order_settlement",
+          "sha256": "9245f9e8e27870a21d169d8b65b9cdef0aad7cf822a5942cc5ff84b770302511",
+          "file": "fixtures/coinbase/account/usd_order_settlement.json",
+          "from": "Coinbase HTTPS. USD account, one FILLED Advanced Trade order, two fills, and all three USD transaction pages in their published scope.",
+          "through": "Amounts, transaction types, timestamps and cursor boundaries are retained."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Each completed Coinbase v2 wallet transaction posts its signed amount in the wallet's native currency.",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "cash_transaction",
+        "inputs": [
+          "instructed_amount"
+        ],
+        "expression": {
+          "input": "instructed_amount"
+        }
+      }
+    },
+    {
+      "id": "coinbase.execution_position",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_list_fills",
+          "sha256": "44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8",
+          "file": "sources/44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8.md",
+          "from": "Amount of order that was transacted at this fill.",
+          "through": "Fee amount for fill."
+        }
+      ],
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "why": "Each Coinbase fill changes the product's base-asset position by signed base quantity (+1 BUY, -1 SELL).",
+      "rule": {
+        "kind": "posting_formula",
+        "posting_kind": "execution_position",
+        "inputs": [
+          "quantity",
+          "position_direction"
+        ],
+        "expression": {
+          "mul": [
+            {
+              "input": "quantity"
+            },
+            {
+              "input": "position_direction"
+            }
+          ]
+        }
       }
     }
   ]

@@ -291,43 +291,41 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             ));
         }
         let is_last = Some(pos) == ledger_last_pos;
-        if !is_last {
-            if let Some((_sha256, expected_bytes, sealed_runs)) =
-                retention.sealed_ledgers.get(idx)
-            {
-                let meta = fs::metadata(path)?;
-                if !meta.is_file() || meta.len() != *expected_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "sealed permanent ledger_{idx:08}.zst size mismatch: expected {} bytes, found {}",
-                            expected_bytes,
-                            meta.len()
-                        ),
-                    ));
-                }
-                let mut prev_end: Option<u64> = None;
-                for &run in sealed_runs {
-                    if let Some(pe) = prev_end {
-                        if run.start <= pe {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("overlapping seq_runs in sealed receipt for ledger_{idx:08}.zst"),
-                            ));
-                        }
-                    }
-                    if ledger_runs.intersects_run(run) {
+        if let Some((_sha256, expected_bytes, sealed_runs)) = retention.sealed_ledgers.get(idx) {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() || meta.len() != *expected_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "sealed permanent ledger_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                        expected_bytes,
+                        meta.len()
+                    ),
+                ));
+            }
+            let mut prev_end: Option<u64> = None;
+            for &run in sealed_runs {
+                if let Some(pe) = prev_end {
+                    if run.start <= pe {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("duplicate ledger seq in sealed receipt for ledger_{idx:08}.zst"),
+                            format!(
+                                "overlapping seq_runs in sealed receipt for ledger_{idx:08}.zst"
+                            ),
                         ));
                     }
-                    ledger_runs.insert_run(run);
-                    prev_end = Some(run.end_inclusive);
                 }
-                max_ledger_idx = Some(*idx);
-                continue;
+                if ledger_runs.intersects_run(run) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate ledger seq in sealed receipt for ledger_{idx:08}.zst"),
+                    ));
+                }
+                ledger_runs.insert_run(run);
+                prev_end = Some(run.end_inclusive);
             }
+            max_ledger_idx = Some(*idx);
+            continue;
         }
         let envs = if is_last {
             let recov = recover_envelopes_tail(path)?;
@@ -400,50 +398,43 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             }
         }
         let is_last = Some(pos) == market_last_pos;
-        if !is_last {
-            if let Some((_sha256, expected_bytes, sealed_runs)) =
-                retention.sealed_markets.get(idx)
-            {
-                let meta = fs::metadata(path)?;
-                if !meta.is_file() || meta.len() != *expected_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "sealed rolling seg_{idx:08}.zst size mismatch: expected {} bytes, found {}",
-                            expected_bytes,
-                            meta.len()
-                        ),
-                    ));
-                }
-                let mut prev_end: Option<u64> = None;
-                for &run in sealed_runs {
-                    if let Some(pe) = prev_end {
-                        if run.start <= pe {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("overlapping seq_runs in sealed receipt for seg_{idx:08}.zst"),
-                            ));
-                        }
-                    }
-                    if market_runs.intersects_run(run) {
+        if let Some((_sha256, expected_bytes, sealed_runs)) = retention.sealed_markets.get(idx) {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() || meta.len() != *expected_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "sealed rolling seg_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                        expected_bytes,
+                        meta.len()
+                    ),
+                ));
+            }
+            let mut prev_end: Option<u64> = None;
+            for &run in sealed_runs {
+                if let Some(pe) = prev_end {
+                    if run.start <= pe {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("duplicate market seq in sealed receipt for seg_{idx:08}.zst"),
+                            format!("overlapping seq_runs in sealed receipt for seg_{idx:08}.zst"),
                         ));
                     }
-                    market_runs.insert_run(run);
-                    prev_end = Some(run.end_inclusive);
                 }
-                if !sealed_runs.is_empty() {
-                    closed_market_runs.insert(*idx, SeqRuns::from_runs(sealed_runs));
+                if market_runs.intersects_run(run) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate market seq in sealed receipt for seg_{idx:08}.zst"),
+                    ));
                 }
-                last_surviving_market_idx = Some(*idx);
-                max_market_idx = Some(match max_market_idx {
-                    Some(m) => m.max(*idx),
-                    None => *idx,
-                });
-                continue;
+                market_runs.insert_run(run);
+                prev_end = Some(run.end_inclusive);
             }
+            last_surviving_market_idx = Some(*idx);
+            max_market_idx = Some(match max_market_idx {
+                Some(m) => m.max(*idx),
+                None => *idx,
+            });
+            continue;
         }
         let envs = if is_last {
             let recov = recover_envelopes_tail(path)?;
@@ -1487,10 +1478,15 @@ impl TapeWriter {
         if guard.retention.pinned_ranges.is_empty() {
             return false;
         }
-        match guard.closed_market_runs.get(&seg_idx) {
-            Some(runs) => guard.retention.pinned_ranges.intersects(runs),
-            None => false,
+        if let Some(runs) = guard.closed_market_runs.get(&seg_idx) {
+            return guard.retention.pinned_ranges.intersects(runs);
         }
+        if let Some((_, _, sealed_runs)) = guard.retention.sealed_markets.get(&seg_idx) {
+            return sealed_runs
+                .iter()
+                .any(|&r| guard.retention.pinned_ranges.intersects_run(r));
+        }
+        false
     }
 
     fn archive_promote_and_prune_locked(
@@ -1535,8 +1531,18 @@ impl TapeWriter {
         // 2. Promote any sparse individual `EvidencePin` envelopes verbatim into retention.zst
         //    before unlinking; if an uncached legacy segment turns out to intersect a compact
         //    `EvidenceRangePin`, keep the segment intact on disk without bloating retention.zst.
-        let cached_runs = guard.closed_market_runs.get(&seg_idx);
-        let needs_scan_for_pins = match cached_runs {
+        let cached_runs: Option<SeqRuns> = guard
+            .closed_market_runs
+            .get(&seg_idx)
+            .cloned()
+            .or_else(|| {
+                guard
+                    .retention
+                    .sealed_markets
+                    .get(&seg_idx)
+                    .map(|(_, _, runs)| SeqRuns::from_runs(runs))
+            });
+        let needs_scan_for_pins = match &cached_runs {
             Some(runs) => guard.retention.any_pinned_in_runs(runs),
             None => !guard.retention.pinned_seqs.is_empty()
                 || !guard.retention.pinned_ranges.is_empty(),
@@ -1572,8 +1578,15 @@ impl TapeWriter {
             unpinned
         } else {
             match cached_runs {
-                Some(runs) => runs.clone(),
-                None => SeqRuns::new(),
+                Some(runs) => runs,
+                None => {
+                    let envs = verify_closed_envelopes(seg_path)?;
+                    let mut unpinned = SeqRuns::new();
+                    for env in envs {
+                        unpinned.insert_seq(env.seq);
+                    }
+                    unpinned
+                }
             }
         };
 
@@ -1702,6 +1715,106 @@ impl TapeWriter {
         guard.lock = None;
         Ok(env.seq)
     }
+}
+
+/// Summary of losslessly compacting `retention.zst` (deduplicating superseded pre-compaction
+/// sealed receipts and rewriting historical V1 receipts into compact V2 delta-varint form).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionCompactionSummary {
+    pub orig_bytes: u64,
+    pub compact_bytes: u64,
+    pub records_before: usize,
+    pub records_after: usize,
+}
+
+/// Losslessly compact `retention.zst` in a closed tape directory under `DirLock`:
+/// - Replays every existing record into `orig_state: RetentionState`,
+/// - Emits a minimal V2 delta-varint manifest preserving all pins, range pins, promoted envelopes,
+///   pruned/torn receipts, and the latest sealed receipt per segment,
+/// - Re-decodes the temporary file and verifies **`check_state == orig_state`** bit-for-bit before
+///   `F_FULLFSYNC` + atomic rename over `retention.zst`.
+pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionSummary> {
+    let _lock = DirLock::acquire(dir)?;
+    let path = dir.join(RETENTION_FILE);
+    if !path.exists() {
+        return Ok(RetentionCompactionSummary::default());
+    }
+    let orig_bytes = fs::metadata(&path)?.len();
+    let recov = recover_raw_segment_tail(&path, decode_retention_body)?;
+    let records_before = recov.items.len();
+
+    let mut orig_state = RetentionState::default();
+    let mut kept_non_sealed: Vec<RetentionRecord> = Vec::new();
+    for rec in recov.items {
+        orig_state.apply(rec.clone())?;
+        match rec {
+            RetentionRecord::LedgerSegmentSealed { .. }
+            | RetentionRecord::MarketSegmentSealed { .. } => {}
+            other => kept_non_sealed.push(other),
+        }
+    }
+
+    let tmp_path = dir.join(format!("{RETENTION_FILE}.compact.tmp"));
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    let mut records_after = 0usize;
+    {
+        let mut w = SegmentWriter::create(&tmp_path)?;
+        for rec in &kept_non_sealed {
+            let body = encode_retention_body(rec)?;
+            w.append_raw(&body)?;
+            records_after += 1;
+        }
+        for (&segment_index, (file_sha256, file_bytes, seq_runs)) in &orig_state.sealed_ledgers {
+            let rec = RetentionRecord::LedgerSegmentSealed {
+                segment_index,
+                file_sha256: *file_sha256,
+                file_bytes: *file_bytes,
+                seq_runs: seq_runs.clone(),
+            };
+            let body = encode_retention_body(&rec)?;
+            w.append_raw(&body)?;
+            records_after += 1;
+        }
+        for (&segment_index, (file_sha256, file_bytes, seq_runs)) in &orig_state.sealed_markets {
+            let rec = RetentionRecord::MarketSegmentSealed {
+                segment_index,
+                file_sha256: *file_sha256,
+                file_bytes: *file_bytes,
+                seq_runs: seq_runs.clone(),
+            };
+            let body = encode_retention_body(&rec)?;
+            w.append_raw(&body)?;
+            records_after += 1;
+        }
+        w.finish()?;
+    }
+
+    // Re-read and verify 100% EXACT `RetentionState` structural equality before atomic swap.
+    let mut check_state = RetentionState::default();
+    {
+        let mut r = SegmentReader::open(&tmp_path)?;
+        while let Some(body) = r.next_raw_body()? {
+            check_state.apply(decode_retention_body(&body)?)?;
+        }
+    }
+    if check_state != orig_state {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "retention.zst compaction state verification mismatch",
+        ));
+    }
+    let compact_bytes = fs::metadata(&tmp_path)?.len();
+    fs::rename(&tmp_path, &path)?;
+    sync_parent_dir(&path)?;
+    Ok(RetentionCompactionSummary {
+        orig_bytes,
+        compact_bytes,
+        records_before,
+        records_after,
+    })
 }
 
 /// Summary of compacting all uncompacted rolling segments in a closed tape directory.
@@ -3851,6 +3964,67 @@ mod tests {
             "open_at_run MUST fail closed on an unaccounted gap inside the requested run"
         );
         let _ = fs::remove_dir_all(&dir_noreceipt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_retention_manifest_deduplicates_sealed_receipts_and_preserves_exact_reopen() {
+        let dir = fresh_dir("compact-retention");
+        {
+            let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+            w.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0x11; 32],
+            })
+            .expect("began");
+            for i in 1u64..=10 {
+                w.append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 1,
+                        payload: format!("{{\"k\":{i}}}").into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("rolling");
+            }
+            w.append_durable_with_prefix(
+                Record::Forecast {
+                    cut: Seq(10),
+                    model_training_cut: Seq(0),
+                    listing_registry: "kalshi".to_owned(),
+                    listing_code: "KX-RET".to_owned(),
+                    probabilities: Vec::new(),
+                    weights_sha256: [0x22; 32],
+                    manifest_blob: Some(([0x33; 32], 64)),
+                },
+                Seq(1),
+            )
+            .expect("forecast");
+            w.close("done").expect("close");
+        }
+        // Compact rolling segment (adds a second MarketSegmentSealed receipt for seg_0) then
+        // compact retention.zst and verify record count drops while TapeWriter::open + TapeReader
+        // remain 100% exact (including sealed `is_last` O(1) reopen!).
+        let _ = compact_tape_dir(&dir, 3).expect("compact rolling");
+        let sum = compact_retention_manifest(&dir).expect("compact retention");
+        assert!(sum.records_after < sum.records_before);
+        let w2 = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("o1 reopen after compact");
+        assert_eq!(w2.next_seq(), Seq(13));
+        w2.close("done2").expect("close2");
+
+        let mut reader = TapeReader::open(&dir).expect("read");
+        let mut count = 0u64;
+        while let Some(env) = reader.read_next().expect("next") {
+            assert_eq!(env.seq.0, count);
+            count += 1;
+        }
+        assert_eq!(count, 14);
         let _ = fs::remove_dir_all(&dir);
     }
 }

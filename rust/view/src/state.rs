@@ -719,6 +719,27 @@ impl AccountLedger {
                         cut: posting_cut,
                     },
                 );
+                let next_inputs = crate::source::PostingInputs {
+                    occurrence_id: claim.occurrence_id,
+                    record_id: claim.record_id.clone(),
+                    posting_id: claim.posting_id.clone(),
+                    kind: "settlement_cash".to_owned(),
+                    listing: claim.listing.clone(),
+                    inputs: vec![
+                        ("yes_claim".to_owned(), yes_claim.clone()),
+                        ("yes_payout".to_owned(), claim.yes_payout.clone()),
+                        ("no_claim".to_owned(), no_claim.clone()),
+                        ("no_payout".to_owned(), claim.no_payout.clone()),
+                    ],
+                    effective_at: claim.effective_at.clone(),
+                    order_id: None,
+                };
+                if self.posting_inputs.get(&claim.posting_id) != Some(&next_inputs) {
+                    self.posting_inputs
+                        .insert(claim.posting_id.clone(), next_inputs);
+                    self.occurrences.remove(&claim.occurrence_id);
+                    self.posting_terms.remove(&claim.posting_id);
+                }
                 claim.bound_yes_claim = Some(yes_claim.clone());
                 claim.bound_no_claim = Some(no_claim.clone());
                 claim.applied_cash = Some(cash.clone());
@@ -730,6 +751,9 @@ impl AccountLedger {
                 ));
             } else if claim.applied_cash.is_some() {
                 self.postings.remove(&claim.posting_id);
+                self.posting_inputs.remove(&claim.posting_id);
+                self.occurrences.remove(&claim.occurrence_id);
+                self.posting_terms.remove(&claim.posting_id);
                 claim.bound_yes_claim = None;
                 claim.bound_no_claim = None;
                 claim.applied_cash = None;

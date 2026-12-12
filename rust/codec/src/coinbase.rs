@@ -425,9 +425,47 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
                 posting_id: format!("cb_fee:{trade_id}"),
                 amount: fee.neg(),
                 kind: "commission".to_owned(),
-                effective_at,
+                effective_at: effective_at.clone(),
             });
         }
+        let pos_dir = match side {
+            Side::Buy => Q::one(),
+            Side::Sell => Q::one().neg(),
+        };
+        let pos_id = format!("position:{trade_id}");
+        events.push(Event::PositionEvidence {
+            origin: ORIGIN.to_owned(),
+            account: fill_account.clone(),
+            fact: view::PositionFact::Posting {
+                listing: listing(product_id),
+                posting_id: pos_id.clone(),
+                quantity: base_qty.mul(&pos_dir),
+            },
+        });
+        events.push(Event::PositionEvidence {
+            origin: ORIGIN.to_owned(),
+            account: fill_account.clone(),
+            fact: view::PositionFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[
+                        ORIGIN,
+                        &fill_account,
+                        "fill",
+                        trade_id,
+                    ]),
+                    record_id: trade_id.to_owned(),
+                    posting_id: pos_id,
+                    kind: "execution_position".to_owned(),
+                    listing: listing(product_id),
+                    inputs: vec![
+                        ("quantity".to_owned(), base_qty.clone()),
+                        ("position_direction".to_owned(), pos_dir),
+                    ],
+                    effective_at,
+                    order_id: Some(order_id.to_owned()),
+                },
+            },
+        });
         events.push(Event::Fill {
             origin: ORIGIN.to_owned(),
             account: fill_account,
@@ -844,14 +882,37 @@ fn decode_transactions(
             .get("created_at")
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("coinbase", t));
+        let tx_posting_id = format!("cb_tx:{id}");
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: asset(cur),
-            posting_id: format!("cb_tx:{id}"),
-            amount: amt,
+            posting_id: tx_posting_id.clone(),
+            amount: amt.clone(),
             kind,
-            effective_at,
+            effective_at: effective_at.clone(),
+        });
+        events.push(Event::AccountEvidence {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: asset(cur),
+            fact: view::AccountFact::PostingInputs {
+                posting: view::PostingInputs {
+                    occurrence_id: crate::accounting::identity(&[
+                        ORIGIN,
+                        account,
+                        "transaction",
+                        id,
+                    ]),
+                    record_id: id.to_owned(),
+                    posting_id: tx_posting_id,
+                    kind: "cash_transaction".to_owned(),
+                    listing: Agreement::of(Scoped::of(b"coinbase account", account.as_bytes())),
+                    inputs: vec![("instructed_amount".to_owned(), amt)],
+                    effective_at,
+                    order_id: None,
+                },
+            },
         });
     }
     Ok(events)
