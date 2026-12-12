@@ -828,6 +828,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     let sock = dir.join(SOCKET_NAME);
     for _ in 0..80 {
         if sock.exists() {
+            thread::sleep(Duration::from_millis(50));
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -1156,6 +1157,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     let runner2 = thread::spawn(move || run(cfg2, StopSignal::new()));
     for _ in 0..80 {
         if sock.exists() {
+            thread::sleep(Duration::from_millis(50));
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -1757,6 +1759,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
     let sock = dir.join(SOCKET_NAME);
     for _ in 0..80 {
         if sock.exists() {
+            thread::sleep(Duration::from_millis(50));
             break;
         }
         thread::sleep(Duration::from_millis(25));

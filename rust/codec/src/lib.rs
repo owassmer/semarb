@@ -570,17 +570,23 @@ mod tests {
         assert!(updates[1].qty.is_zero());
 
         // size_in_quote converts quote size / price to base qty and emits -commission posting
+        // alongside position posting/inputs and private documentary provenance.
         let fills = br#"{"fills":[{"trade_id":"t9","order_id":"o9","product_id":"BTC-USD","side":"BUY","price":"100000.00","size":"50.00","size_in_quote":true,"commission":"0.25","trade_time":"2026-12-09T20:00:00Z"}]}"#;
         let fevs = decode_frame("coinbase", "rest/fills", "cb", 0, fills).expect("cb fills");
-        assert_eq!(fevs.len(), 2);
-        assert!(matches!(
-            &fevs[0],
+        assert!(fevs.iter().any(|e| matches!(
+            e,
             Event::CashPosting { amount, .. } if *amount == q("-0.25")
-        ));
-        assert!(matches!(
-            &fevs[1],
+        )));
+        assert!(fevs.iter().any(|e| matches!(
+            e,
             Event::Fill { qty, fee, .. } if *qty == q("0.0005") && *fee == q("0.25")
-        ));
+        )));
+        assert!(fevs.iter().any(|e| matches!(
+            e,
+            Event::PositionEvidence { fact: view::PositionFact::PostingInputs { posting }, .. }
+                if posting.kind == "execution_position"
+        )));
+        assert!(fevs.iter().any(|e| matches!(e, Event::AccountSourceServed { .. })));
 
         // Coinbase ticker emits Top extent with real bid/ask sizes
         let ticker = br#"{"channel":"ticker","sequence_num":43,"events":[{"type":"update","tickers":[{"product_id":"BTC-USD","best_bid":"94000","best_bid_quantity":"0.5","best_ask":"94001","best_ask_quantity":"0.75"}]}]}"#;

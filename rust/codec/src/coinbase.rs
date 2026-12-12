@@ -1421,9 +1421,14 @@ mod tests {
         // CDE futures fill MUST route to `{account}:fcm`, not spot `{account}`.
         let cde_fill = br#"{"fills":[{"entry_id":"e1","order_id":"o1","product_id":"BIT-26DEC26-CDE","side":"BUY","price":"85000","size":"1","size_in_quote":false,"commission":"0.50"}]}"#;
         let fill_evs = decode("rest/fills", "cb-acct", 0, cde_fill).expect("cde fill");
-        assert!(matches!(
-            &fill_evs[0],
+        assert!(fill_evs.iter().any(|e| matches!(
+            e,
             Event::Fill { account, intent: OrderIntent::BuyLong, .. } if account == "cb-acct:fcm"
-        ));
+        )));
+        assert!(fill_evs.iter().any(|e| matches!(
+            e,
+            Event::PositionEvidence { account, fact: view::PositionFact::PostingInputs { .. }, .. }
+                if account == "cb-acct:fcm"
+        )));
     }
 }

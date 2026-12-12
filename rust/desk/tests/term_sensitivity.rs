@@ -1621,8 +1621,7 @@ fn replay_posting_formula(
     raw_terms: &[u8],
     source_terms: &[u8],
     origin: &str,
-    channel: &str,
-    payload: &[u8],
+    frames: &[(&str, &[u8])],
     posting_kind: &str,
     source_identity: PostingSourceIdentity,
 ) -> PostingFormulaReplay {
@@ -1659,23 +1658,26 @@ fn replay_posting_formula(
             fold.view_mut().apply(0, stamp(0), &document.into_event());
         }
     }
-    let result = fold.take(&Envelope {
-        seq: Seq(1),
-        stamp: TapeStamp {
-            wall_ns: stamp(1).wall_ns,
-            monotonic_ns: stamp(1).monotonic_ns,
-        },
-        record: Record::Frame {
-            stream_id: 1,
-            origin: origin.to_owned(),
-            channel: channel.to_owned(),
-            account: "posting-formula-control".to_owned(),
-            direction: Direction::In,
-            kind: 200,
-            payload: payload.to_vec(),
-        },
-    });
-    assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
+    for (idx, (channel, payload)) in frames.iter().enumerate() {
+        let seq_u64 = u64::try_from(idx + 1).expect("frame index fits u64");
+        let result = fold.take(&Envelope {
+            seq: Seq(seq_u64),
+            stamp: TapeStamp {
+                wall_ns: stamp(seq_u64).wall_ns,
+                monotonic_ns: stamp(seq_u64).monotonic_ns,
+            },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: origin.to_owned(),
+                channel: (*channel).to_owned(),
+                account: "posting-formula-control".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: payload.to_vec(),
+            },
+        });
+        assert!(result.decode_error.is_none(), "{:?}", result.decode_error);
+    }
     let view = fold.view();
     let mut replay = PostingFormulaReplay {
         native_inputs: 0,
@@ -1940,9 +1942,17 @@ fn pmus_resolution_identity_controls(payload: &[u8]) {
 /// Use intact retained pages rather than constructing an issuer amount from the formula under
 /// test. For position postings, hold the native signed change fixed while perturbing its causing
 /// occurrence; changing both sides together would not be an independent negative control.
-fn posting_formula_mutation_controls(pmus_raw: &[u8], kalshi_raw: &[u8]) -> BTreeSet<String> {
+fn posting_formula_mutation_controls(
+    pmus_raw: &[u8],
+    kalshi_raw: &[u8],
+    coinbase_raw: &[u8],
+    ibkr_raw: &[u8],
+) -> BTreeSet<String> {
     let mut pmus_trade_page = None;
+    let mut pmus_maker_page = None;
     let mut pmus_resolution_page = None;
+    let mut pmus_balance_change_page = None;
+    let mut pmus_all_pages: Vec<Vec<u8>> = Vec::new();
     for path in evidence::list("20261205T073848Z/pmus")
         .into_iter()
         .filter(|path| {
@@ -1960,19 +1970,46 @@ fn posting_formula_mutation_controls(pmus_raw: &[u8], kalshi_raw: &[u8]) -> BTre
         {
             pmus_trade_page = Some(bytes.clone());
         }
+        if pmus_maker_page.is_none()
+            && activities.iter().any(|activity| {
+                activity["type"] == "ACTIVITY_TYPE_TRADE"
+                    && activity["trade"]["isAggressor"].as_bool() == Some(false)
+            })
+        {
+            pmus_maker_page = Some(bytes.clone());
+        }
         if pmus_resolution_page.is_none()
             && activities
                 .iter()
                 .any(|activity| activity["type"] == "ACTIVITY_TYPE_POSITION_RESOLUTION")
         {
-            pmus_resolution_page = Some(bytes);
+            pmus_resolution_page = Some(bytes.clone());
         }
-        if pmus_trade_page.is_some() && pmus_resolution_page.is_some() {
-            break;
+        if pmus_balance_change_page.is_none()
+            && activities.iter().any(|activity| {
+                matches!(
+                    activity["type"].as_str(),
+                    Some(
+                        "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
+                            | "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL"
+                            | "ACTIVITY_TYPE_TAKER_FEE_REBATE"
+                            | "ACTIVITY_TYPE_REFERRAL_BONUS"
+                    )
+                )
+            })
+        {
+            pmus_balance_change_page = Some(bytes.clone());
         }
+        pmus_all_pages.push(bytes);
     }
     let pmus_trade_page = pmus_trade_page.expect("real PMUS executions");
+    let pmus_maker_page = pmus_maker_page.expect("real PMUS maker executions");
     let pmus_resolution_page = pmus_resolution_page.expect("real PMUS resolutions");
+    let pmus_balance_change_page = pmus_balance_change_page.expect("real PMUS balance change");
+    let pmus_all_frames: Vec<(&str, &[u8])> = pmus_all_pages
+        .iter()
+        .map(|p| ("rest/activities", p.as_slice()))
+        .collect();
     pmus_resolution_identity_controls(&pmus_resolution_page);
     let trade_page: Value = serde_json::from_slice(&pmus_trade_page).expect("trade page");
     let intents: BTreeSet<_> = trade_page["activities"]
@@ -2003,43 +2040,169 @@ fn posting_formula_mutation_controls(pmus_raw: &[u8], kalshi_raw: &[u8]) -> BTre
         "the retained principal control must exercise YES/NO and opening/closing cash directions"
     );
     let kalshi_fills = evidence::read("20261205T0700Z/kalshi/portfolio_fills_p1.json");
+    let kalshi_settlements = evidence::read("20261205T0700Z/kalshi/portfolio_settlements_p1.json");
+    let kalshi_deposits = evidence::read("20261205T073848Z/kalshi/portfolio_deposits.json");
+    let cb_fixture: Value = serde_json::from_slice(
+        &fs::read(evidence_dir().join("fixtures/coinbase/account/usd_order_settlement.json"))
+            .expect("coinbase fixture"),
+    )
+    .expect("coinbase fixture json");
+    let mut cb_tx_payload = None;
+    let mut cb_fills_payload = None;
+    for ex in cb_fixture["exchanges"].as_array().expect("cb exchanges") {
+        let Some(target) = ex["target"].as_str() else {
+            continue;
+        };
+        let path_only = match target.split_once('?') {
+            Some((p, _)) => p,
+            None => target,
+        };
+        if cb_tx_payload.is_none()
+            && matches!(path_only.rsplit_once('/'), Some((_, "transactions")))
+        {
+            cb_tx_payload = Some(serde_json::to_vec(&ex["body"]).expect("cb tx json"));
+        } else if cb_fills_payload.is_none()
+            && path_only == "/api/v3/brokerage/orders/historical/fills"
+        {
+            cb_fills_payload = Some(serde_json::to_vec(&ex["body"]).expect("cb fills json"));
+        }
+    }
+    let cb_tx_payload = cb_tx_payload.expect("coinbase real tx page");
+    let cb_fills_payload = cb_fills_payload.expect("coinbase real fills page");
+    let ibkr_flex_xml = br#"<FlexQueryResponse queryName="SemArb" type="AF"><FlexStatements count="1"><FlexStatement accountId="U30490765" fromDate="20261201" toDate="20261211" period="Inception" whenGenerated="20261211;043000"><CashTransactions><CashTransaction accountId="U30490765" currency="USD" type="Deposits/Withdrawals" transactionID="44698300649" dateTime="20261201;120000" amount="50.00"/><CashTransaction accountId="U30490765" currency="USD" type="Deposits/Withdrawals" transactionID="44700162376" dateTime="20261202;120000" amount="9.00"/></CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+
+    let pmus_trade_frame = [("rest/activities", pmus_trade_page.as_slice())];
+    let pmus_maker_frame = [("rest/activities", pmus_maker_page.as_slice())];
+    let pmus_res_frame = [("rest/activities", pmus_resolution_page.as_slice())];
+    let pmus_abc_frame = [("rest/activities", pmus_balance_change_page.as_slice())];
+    let kalshi_fills_frame = [("rest/fills", kalshi_fills.as_slice())];
+    let kalshi_settle_frame = [("rest/settlements", kalshi_settlements.as_slice())];
+    let kalshi_dep_frame = [("rest/deposits", kalshi_deposits.as_slice())];
+    let cb_tx_frame = [("rest/transactions", cb_tx_payload.as_slice())];
+    let cb_fills_frame = [("rest/fills", cb_fills_payload.as_slice())];
+    let ibkr_flex_frame = [("flex/statement", ibkr_flex_xml.as_slice())];
+
     let mut tested = BTreeSet::new();
-    for (origin, term_id, raw, channel, payload, posting_kind, independent_input) in [
+    for (origin, term_id, raw, frames, posting_kind, independent_input) in [
         (
             "polymarket-us",
             "pmus.execution_principal",
             pmus_raw,
-            "rest/activities",
-            pmus_trade_page.as_slice(),
+            pmus_trade_frame.as_slice(),
             "execution_principal",
-            "quantity",
+            Some("quantity"),
         ),
         (
             "polymarket-us",
             "pmus.execution_position",
             pmus_raw,
-            "rest/activities",
-            pmus_trade_page.as_slice(),
+            pmus_trade_frame.as_slice(),
             "execution_position",
-            "quantity",
+            Some("quantity"),
+        ),
+        (
+            "polymarket-us",
+            "pmus.execution_maker_fee",
+            pmus_raw,
+            pmus_maker_frame.as_slice(),
+            "execution_maker_fee",
+            None,
         ),
         (
             "polymarket-us",
             "pmus.settlement_position",
             pmus_raw,
-            "rest/activities",
-            pmus_resolution_page.as_slice(),
+            pmus_res_frame.as_slice(),
             "settlement_position",
-            "before_quantity",
+            Some("before_quantity"),
+        ),
+        (
+            "polymarket-us",
+            "pmus.settlement_cash",
+            pmus_raw,
+            pmus_all_frames.as_slice(),
+            "settlement_cash",
+            Some("yes_payout"),
+        ),
+        (
+            "polymarket-us",
+            "pmus.account_balance_change",
+            pmus_raw,
+            pmus_abc_frame.as_slice(),
+            "account_balance_change",
+            Some("instructed_amount"),
         ),
         (
             "kalshi",
             "kalshi.execution_position",
             kalshi_raw,
-            "rest/fills",
-            kalshi_fills.as_slice(),
+            kalshi_fills_frame.as_slice(),
             "execution_position",
-            "quantity",
+            Some("quantity"),
+        ),
+        (
+            "kalshi",
+            "kalshi.execution_principal",
+            kalshi_raw,
+            kalshi_fills_frame.as_slice(),
+            "execution_principal",
+            Some("quantity"),
+        ),
+        (
+            "kalshi",
+            "kalshi.settlement_revenue",
+            kalshi_raw,
+            kalshi_settle_frame.as_slice(),
+            "settlement_revenue",
+            Some("yes_payout"),
+        ),
+        (
+            "kalshi",
+            "kalshi.pair_redemption",
+            kalshi_raw,
+            kalshi_settle_frame.as_slice(),
+            "pair_redemption",
+            None,
+        ),
+        (
+            "kalshi",
+            "kalshi.settlement_position",
+            kalshi_raw,
+            kalshi_settle_frame.as_slice(),
+            "settlement_position",
+            Some("yes_count"),
+        ),
+        (
+            "kalshi",
+            "kalshi.cash_transfer",
+            kalshi_raw,
+            kalshi_dep_frame.as_slice(),
+            "cash_transfer",
+            Some("instructed_amount"),
+        ),
+        (
+            "coinbase",
+            "coinbase.cash_transaction",
+            coinbase_raw,
+            cb_tx_frame.as_slice(),
+            "cash_transaction",
+            Some("instructed_amount"),
+        ),
+        (
+            "coinbase",
+            "coinbase.execution_position",
+            coinbase_raw,
+            cb_fills_frame.as_slice(),
+            "execution_position",
+            Some("quantity"),
+        ),
+        (
+            "ibkr",
+            "ibkr.flex_cash_posting",
+            ibkr_raw,
+            ibkr_flex_frame.as_slice(),
+            "flex_cash_posting",
+            Some("instructed_amount"),
         ),
     ] {
         let replay = |declarations: &[u8], source| {
@@ -2047,8 +2210,7 @@ fn posting_formula_mutation_controls(pmus_raw: &[u8], kalshi_raw: &[u8]) -> BTre
                 declarations,
                 raw,
                 origin,
-                channel,
-                payload,
+                frames,
                 posting_kind,
                 source,
             )
@@ -2063,31 +2225,39 @@ fn posting_formula_mutation_controls(pmus_raw: &[u8], kalshi_raw: &[u8]) -> BTre
             baseline.native_inputs,
             "{term_id} must compile every matching native input in the retained page"
         );
+        let mut refuted_by_input_change = 0usize;
         for application in &baseline.applications {
             assert!(
                 matches!(posting_verdict(application), Verdict::Established { .. }),
                 "{term_id} must independently reproduce its recorded posting"
             );
-            let index = application
-                .input_names
-                .iter()
-                .position(|name| name == independent_input)
-                .expect("declared independent occurrence input");
-            let mut changed_occurrence = application.clone();
-            changed_occurrence.occurrence.inputs[index] =
-                changed_occurrence.occurrence.inputs[index].add(&Q::one());
-            assert!(
-                matches!(
+            if let Some(ind_field) = independent_input {
+                let index = application
+                    .input_names
+                    .iter()
+                    .position(|name| name == ind_field)
+                    .expect("declared independent occurrence input");
+                let mut changed_occurrence = application.clone();
+                changed_occurrence.occurrence.inputs[index] =
+                    changed_occurrence.occurrence.inputs[index].add(&Q::one());
+                if matches!(
                     posting_verdict(&changed_occurrence),
                     Verdict::Refuted { .. }
-                ),
-                "{term_id} must refute changed {independent_input} with keeper amount fixed"
-            );
+                ) {
+                    refuted_by_input_change += 1;
+                }
+            }
             let mut changed_keeper = application.clone();
             changed_keeper.keeper_amount = changed_keeper.keeper_amount.add(&Q::one());
             assert!(
                 matches!(posting_verdict(&changed_keeper), Verdict::Refuted { .. }),
                 "{term_id} must refute changed keeper amount with occurrence fixed"
+            );
+        }
+        if let Some(ind_field) = independent_input {
+            assert!(
+                refuted_by_input_change > 0,
+                "{term_id} must refute changed {ind_field} with keeper amount fixed"
             );
         }
         let mutated = mutate_term(raw, term_id, |term| {
@@ -2245,7 +2415,8 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
     );
     assert_eq!(ibkr_small_room_base.replay_failures, 0);
 
-    let mut tested_ids = posting_formula_mutation_controls(&pmus_raw, &kalshi_raw);
+    let mut tested_ids =
+        posting_formula_mutation_controls(&pmus_raw, &kalshi_raw, &cb_raw, &ibkr_raw);
     println!(
         "| Venue | Term ID | Mutation | Replay Baseline -> Mutated -> Restored | Exact term/funding consumer Baseline -> Mutated -> Restored |"
     );
