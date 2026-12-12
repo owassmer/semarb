@@ -217,6 +217,69 @@ fn crossed_laws_mix_complete_decisions_not_positions_or_marginal_returns() {
 }
 
 #[test]
+fn native_release_separates_clock_uncertainty_from_compounding() {
+    use proposer::growth::{solve_release, verify_release};
+    let mut high = state(2);
+    high.pools[0].opening_cash = q(2, 1);
+    let mut low = state(3);
+    low.pools[0].opening_cash = q(3, 4);
+    let choices = |id, win, lose| PolicyAction {
+        from_state: 0,
+        decision_id: id,
+        outcomes: vec![
+            outcome(1, q(win, 1), vec![Q::one()]),
+            outcome(2, q(lose, 1), vec![q(1, 4).neg()]),
+            outcome(0, Q::one(), vec![]),
+        ],
+    };
+    let up = vec![Q::one(), Q::zero(), Q::zero()];
+    let down = vec![Q::zero(), Q::one(), Q::zero()];
+    let mut model = PolicyModel {
+        coordinates: PolicyCoordinates::NativeBalances,
+        states: vec![state(1), high, low],
+        actions: vec![
+            choices(1, 1, 3),
+            choices(2, 4, 2),
+            PolicyAction {
+                from_state: 0,
+                decision_id: 3,
+                outcomes: vec![outcome(0, Q::one(), vec![])],
+            },
+        ],
+        laws: vec![
+            PolicyLaw {
+                law_id: 1,
+                probabilities: vec![up.clone(), down.clone(), vec![Q::one()]],
+            },
+            PolicyLaw {
+                law_id: 2,
+                probabilities: vec![down, up, vec![Q::one()]],
+            },
+        ],
+    };
+    let gap = q(1, 10000);
+    let mut solution = solve_release(&model, 6, &gap).unwrap();
+    verify_release(&model, &solution, &gap).unwrap();
+    assert!(solution.lower.sub(&q(57, 1000)).is_positive());
+    assert!(solution.upper.sub(&q(14, 100)).is_negative());
+    assert!(solution.action_probability[0].sub(&q(1, 2)).is_negative());
+    assert!(solution.action_probability[2].is_zero());
+    solution.upper_weights.swap(0, 1);
+    assert!(verify_release(&model, &solution, &gap).is_err());
+    solution.upper_weights.swap(0, 1);
+    solution.action_probability = vec![Q::one(), Q::zero(), Q::zero()];
+    assert!(verify_release(&model, &solution, &gap).is_err());
+    model.actions[1].outcomes[2] = outcome(0, Q::one(), vec![q(2, 1).neg(), q(2, 1)]);
+    assert!(matches!(
+        solve_release(&model, 6, &gap),
+        Err(ProposerError::Refuted {
+            kind: WitnessKind::PoolShortfall,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn proposer_evaluates_one_candidate_under_both_whole_laws() {
     let positive = outcome(0, Q::one(), vec![Q::one()]);
     let negative = outcome(0, Q::one(), vec![q(1, 2).neg()]);
