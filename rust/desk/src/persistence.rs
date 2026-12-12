@@ -571,6 +571,28 @@ impl DecisionCursor {
         }
     }
 
+    pub(crate) fn assessment(
+        &self,
+        seq: u64,
+        cut: u64,
+    ) -> Result<crate::decide::ShadowAssessment, String> {
+        if seq >= cut {
+            return Err("forecast is not in the decision prefix".into());
+        }
+        let desk = self.desk.as_ref().ok_or("no economic evidence cursor")?;
+        let mut audit = crate::settlement::journal::Journal::comparison_audit(
+            &self.tape,
+            desk.blob_store().root().to_owned(),
+            self.archive.as_deref(),
+        )?;
+        audit.advance_before(cut)?;
+        let index = audit
+            .entries()
+            .binary_search_by_key(&seq, |entry| entry.issue.seq)
+            .map_err(|_| "no original forecast at cited receipt")?;
+        crate::shadow::assessment_at(&audit, index)
+    }
+
     pub(crate) fn at(&mut self, cut: u64) -> Result<&View, String> {
         if self.desk.as_ref().is_none_or(|d| d.counts().records > cut) {
             self.desk = Some(open_desk(

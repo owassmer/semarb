@@ -3,6 +3,8 @@
 //! Both live following and offline replay step through [`Fold::take`], guaranteeing bit-exact
 //! equivalence across every record.
 
+pub mod admission;
+pub mod execution;
 pub mod fold;
 pub mod forecast;
 mod history;

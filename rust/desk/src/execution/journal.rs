@@ -431,6 +431,54 @@ impl ExecutionJournal {
         })
     }
 
+    /// Only a physical, independently recomputed citation can label a
+    /// prospective cohort. An uncited receipt cannot be joined by economics.
+    pub fn public_arm(
+        &self,
+        decision_seq: u64,
+    ) -> Result<Option<&crate::settlement::arm::PublicArm>, String> {
+        if self.failed {
+            return Err("invalid execution cursor".into());
+        }
+        let selection = self
+            .audit
+            .decisions
+            .get(&decision_seq)
+            .ok_or("not an economic decision")?;
+        Ok(selection.approval.as_ref().map(|a| &a.arm))
+    }
+
+    pub(super) fn verify_request(
+        &mut self,
+        key: &intake::execution::DecisionKey,
+    ) -> Result<Value, String> {
+        if self.failed || self.audit.next > key.seq {
+            return Err("reused or regressing decision receipt".into());
+        }
+        while self.audit.next <= key.seq {
+            self.step()?.ok_or("decision outside published prefix")?;
+        }
+        let selected = self
+            .audit
+            .decisions
+            .get(&key.seq)
+            .filter(|s| s.key == *key)
+            .ok_or("different physical decision")?;
+        let refused = || json!({"decision":key,"refused":true});
+        let Some(a) = &selected.approval else {
+            return Ok(refused());
+        };
+        if !selected.admitted
+            || self.index.run_id != a.certificate["run_id"].as_u64()
+            || self.index.run != a.certificate["run_seq"].as_u64()
+            || intake::admission::verify(self.desk.view(), key, &a.manifest, &a.certificate, 0)
+                .is_err()
+        {
+            return Ok(refused());
+        }
+        Ok(json!({"decision":key,"execution":a.manifest,"certificate":a.certificate}))
+    }
+
     pub fn step(&mut self) -> Result<Option<u64>, String> {
         if self.failed {
             return Err("execution cursor invalidated".into());

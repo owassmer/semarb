@@ -15,7 +15,7 @@ use exact::name::{Scoped, Source};
 use exact::schema::{Digest, SourceVersion};
 use intake::Fold;
 use serde_json::{json, Value};
-use tape::blob::{digest_hex, BlobStore};
+use tape::blob::{digest_hex, sha256_bytes, BlobStore};
 use tape::clock::Stamp;
 use tape::record::{Direction, EconomicBlobRef, Record, ECONOMIC_BLOB_SCHEMA};
 use tape::retention::StorageClass;
@@ -133,6 +133,61 @@ fn recorded_native_decision_replays_exactly_and_rejects_changed_sources_and_clai
     );
     let report = verify_tape(&directory, None).expect("cold independent production replay");
     assert_eq!((report.decisions, report.matched), (1, 1));
+    // The cold worker obtains exactly one locator, not caller-supplied bytes or
+    // an alleged approval. Verify the private protocol against the actual tape.
+    use std::io::Write;
+    use std::process::Stdio;
+    let first = TapeReader::open(&directory)
+        .unwrap()
+        .read_next()
+        .unwrap()
+        .unwrap();
+    let Record::EconomicDecision { payload, .. } = &receipt.record else {
+        unreachable!()
+    };
+    let key = intake::execution::DecisionKey {
+        tape: sha256_bytes(&tape::record::encode_envelope(&first).unwrap()),
+        seq: receipt.seq.0,
+        cut: decision.cut,
+        sha256: sha256_bytes(payload),
+    };
+    let child = |request: &intake::execution::DecisionKey| {
+        let binary = env!("CARGO_BIN_EXE_desk");
+        let mut proc = Command::new(binary)
+            .arg("verify-admission")
+            .arg(&directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            proc.stdin.take().unwrap(),
+            "{}",
+            serde_json::to_string(request).unwrap()
+        )
+        .unwrap();
+        let out = proc.wait_with_output().unwrap();
+        let lines = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines[0],
+            json!({"ready":intake::admission::PROTOCOL,"binary_sha256":tape::sha256::hash_file(Path::new(binary)).unwrap().0})
+        );
+        (out.status.success(), lines)
+    };
+    let (ok, lines) = child(&key);
+    assert!(ok);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1], json!({"decision":key,"refused":true}));
+    let mut bad = key;
+    bad.sha256[0] ^= 1;
+    let (ok, lines) = child(&bad);
+    assert!(!ok);
+    assert_eq!(lines.len(), 1);
 
     for field in ["input_sha256", "admitted"] {
         let mut forged = prepared.record.clone();

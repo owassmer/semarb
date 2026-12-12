@@ -1,0 +1,118 @@
+//! Private binding between an economic receipt and its ordered native writes.
+//! No capability follows from a digest alone: the compiler verifies the economic
+//! solution and the custodian independently admits each native wire on current facts.
+use serde::{Deserialize, Serialize};
+use tape::blob::sha256_bytes;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionKey {
+    pub tape: [u8; 32],
+    pub seq: u64,
+    pub cut: u64,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub schema: u32,
+    pub decision: DecisionKey,
+    pub basket: [u8; 32],
+    pub prefix: String,
+    pub leg: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leg {
+    pub id: String,
+    pub origin: String,
+    pub account: String,
+    /// SHA256 of the canonical submission before adding the decision citation
+    /// and the physical evidence pin (which would be self-referential).
+    pub wire_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub schema: u32,
+    pub prefix: String,
+    pub deadline_monotonic_ns: u64,
+    pub legs: Vec<Leg>,
+}
+
+impl Manifest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != 1
+            || self.prefix.is_empty()
+            || self.deadline_monotonic_ns == 0
+            || self.legs.is_empty()
+            || self
+                .legs
+                .iter()
+                .any(|l| l.id.is_empty() || l.origin.is_empty() || l.account.is_empty())
+        {
+            return Err("invalid execution manifest".into());
+        }
+        Ok(())
+    }
+
+    /// The deadline and client ID are inside each wire. The solution hash
+    /// commits the whole economic payload, including this manifest.
+    pub fn basket_id(&self, key: &DecisionKey) -> Result<[u8; 32], String> {
+        self.validate()?;
+        let roster: Vec<_> = self
+            .legs
+            .iter()
+            .map(|l| (&l.origin, &l.account, &l.id, l.wire_sha256))
+            .collect();
+        Ok(sha256_bytes(
+            &serde_json::to_vec(&("economic-basket-v1", key, &self.prefix, roster))
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_identity_binds_solution_roster_and_position() {
+        let key = DecisionKey {
+            tape: [1; 32],
+            seq: 42,
+            cut: 41,
+            sha256: [2; 32],
+        };
+        let mut m = Manifest {
+            schema: 1,
+            prefix: "batch".into(),
+            deadline_monotonic_ns: 200,
+            legs: ["a", "b"]
+                .map(|id| Leg {
+                    id: id.into(),
+                    origin: "source".into(),
+                    account: "acct".into(),
+                    wire_sha256: sha256_bytes(id.as_bytes()),
+                })
+                .into(),
+        };
+        let digest = m.basket_id(&key).expect("basket");
+        let mut changed = key.clone();
+        changed.sha256[0] ^= 1;
+        assert_ne!(m.basket_id(&changed).expect("changed decision"), digest);
+        changed = key.clone();
+        changed.tape[0] ^= 1;
+        assert_ne!(m.basket_id(&changed).expect("other tape"), digest);
+        m.legs.swap(0, 1);
+        assert_ne!(m.basket_id(&key).expect("reordered"), digest);
+        m.legs.swap(0, 1);
+        m.legs[1].wire_sha256[1] ^= 1;
+        assert_ne!(m.basket_id(&key).expect("different wire"), digest);
+        m.legs[1].account.clear();
+        assert!(m.basket_id(&key).is_err());
+    }
+}

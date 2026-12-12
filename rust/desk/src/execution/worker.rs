@@ -1,0 +1,173 @@
+//! Pinned, read-only verifier worker. Input is a locator, never a policy or a
+//! caller's verdict. A corrupt prefix ends the process instead of being skipped.
+use super::ExecutionJournal;
+use crate::economic::EconomicDecision;
+use intake::admission::{Certificate, PROTOCOL};
+use intake::execution::{DecisionKey, Manifest};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, Write},
+    path::Path,
+};
+
+pub(super) struct Approval {
+    pub(super) arm: crate::settlement::arm::PublicArm,
+    pub(super) manifest: Manifest,
+    pub(super) certificate: Value,
+}
+
+/// Called only after byte equality with the independently rebuilt decision.
+/// This is not a decoder for an untrusted client's claimed decision JSON.
+pub(super) fn checked(
+    d: &EconomicDecision,
+    key: &DecisionKey,
+    cursor: &crate::persistence::DecisionCursor,
+) -> Result<Option<Approval>, String> {
+    if !d.admitted {
+        return Ok(None);
+    }
+    if d.cut != key.cut
+        || d.selected.is_empty()
+        || !d.selected_declarations.is_empty()
+        || d.failure.is_some()
+        || !d.admission_reasons.is_empty()
+    {
+        return Err("inconsistent admission".into());
+    }
+    let value = d.outcome_json();
+    let m: Manifest =
+        serde_json::from_value(value["execution"].clone()).map_err(|e| e.to_string())?;
+    m.validate()?;
+    let c: Certificate =
+        serde_json::from_value(value["certificate"].clone()).map_err(|e| e.to_string())?;
+    if m.legs.len() != d.selected.len()
+        || c.wires.len() != m.legs.len()
+        || m.legs
+            .iter()
+            .zip(&d.selected)
+            .any(|(l, o)| l.id != o.id || l.origin != o.origin || l.account != o.account)
+    {
+        return Err("unbound executable roster".into());
+    }
+    let p = d
+        .intervention
+        .as_ref()
+        .ok_or("no replayed intervention")?
+        .release
+        .as_ref()
+        .map_err(Clone::clone)?;
+    proposer::growth::verify_recovery(
+        &p.policy.model,
+        &p.solution.right_censored,
+        &p.solution,
+        &p.policy.maximum_gap,
+    )
+    .map_err(|e| e.to_string())?;
+    if !p.beats_hold()
+        || intake::forecast::number(&c.lower)? != p.solution.lower
+        || p.solution
+            .action_probability
+            .iter()
+            .filter(|p| p.is_positive())
+            .count()
+            != 1
+    {
+        return Err("missing strict pure-action improvement over hold".into());
+    }
+    use crate::settlement::{
+        arm::{Citation, Instruction, PublicArm},
+        response,
+    };
+    let assessment = cursor.assessment(c.issue_seq, key.cut)?;
+    let responses = response::issued(&assessment)?;
+    let citation = Citation {
+        issue_seq: c.issue_seq,
+        issue_sha256: c.issue_sha256,
+        tag: c.arm_tag,
+    };
+    let arm = PublicArm::bind_at(&responses, &citation, key.cut, key.seq, key.tape)?;
+    let choice = p.choose(&exact::num::Q::zero())?;
+    if choice.instructions.len() != d.selected.len()
+        || choice.instructions.iter().zip(&d.selected).any(|(i, o)| {
+            i.native_id != o.id
+                || i.origin != o.origin
+                || i.account != o.account
+                || i.listing != view::scoped_key(o.listing.id())
+                || i.buy != (o.side == exact::schema::Side::Buy)
+                || i.quantity != o.quantity
+                || i.maximum_debit != o.worst_debit
+                || i.limit != o.limit_price
+        })
+    {
+        return Err("policy and actual economic selection differ".into());
+    }
+    let public = choice
+        .instructions
+        .iter()
+        .map(|i| Instruction {
+            origin: i.origin.clone(),
+            listing: i.listing.clone(),
+            buy: i.buy,
+            quantity: i.quantity.clone(),
+            limit: i.limit.clone(),
+            condition: i.condition.clone(),
+            reduce_only: i.reduce_only,
+            book_seq: i.book_seq,
+        })
+        .collect::<Vec<_>>();
+    if !arm.matches(&public)
+        || responses
+            .actions()
+            .get(choice.action)
+            .is_none_or(|a| a.tag != citation.tag)
+    {
+        return Err("different public arm".into());
+    }
+    let hashes = p.wire_commitments(
+        assessment.view(),
+        &exact::num::Q::zero(),
+        &m.prefix,
+        m.deadline_monotonic_ns,
+    )?;
+    if !hashes.iter().eq(m.legs.iter().map(|l| &l.wire_sha256)) {
+        return Err("arm wire mismatch".into());
+    }
+    Ok(Some(Approval {
+        arm,
+        manifest: m,
+        certificate: value["certificate"].clone(),
+    }))
+}
+
+fn line(writer: &mut impl Write, value: &Value) -> Result<(), String> {
+    serde_json::to_writer(&mut *writer, value).map_err(|e| e.to_string())?;
+    writer
+        .write_all(b"\n")
+        .and_then(|_| writer.flush())
+        .map_err(|e| e.to_string())
+}
+
+pub fn serve(tape: &Path, archive: Option<&Path>, blobs: Option<&Path>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (hash, _) = tape::sha256::hash_file(&exe).map_err(|e| e.to_string())?;
+    let mut journal = ExecutionJournal::open(tape, archive, blobs)?;
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    line(&mut output, &json!({"ready":PROTOCOL,"binary_sha256":hash}))?;
+    let mut request = Vec::new();
+    loop {
+        request.clear();
+        if input
+            .read_until(b'\n', &mut request)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Ok(());
+        }
+        if request.pop() != Some(b'\n') {
+            return Err("truncated admission request".into());
+        }
+        let key: DecisionKey = serde_json::from_slice(&request).map_err(|e| e.to_string())?;
+        line(&mut output, &journal.verify_request(&key)?)?;
+    }
+}

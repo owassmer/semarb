@@ -13,6 +13,8 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use view::{scoped_key, Key, TermRole, View};
 
+mod completion;
+pub use completion::HoldCompletion;
 mod trajectory;
 pub(crate) use trajectory::compile as compile_strategy;
 pub use trajectory::{Clock, Cursor, Mark, Report, Step, Strategy, Transition};

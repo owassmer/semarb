@@ -13,6 +13,7 @@
 //! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
 //! desk verify-shadow TAPE --shadow-output DIRECTORY
 //! desk verify-economic TAPE [--archive PATH]
+//! desk verify-admission TAPE [--blob-dir PATH] [--archive PATH]
 //! desk execution TAPE [--out PRIVATE_RECEIPT] [--archive PATH] [--blob-dir PATH]
 //! ```
 
@@ -34,7 +35,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|execution|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -237,6 +238,12 @@ fn run() -> Result<(), String> {
     }
     let tape_dir = Path::new(&tape_arg);
 
+    if cmd == "verify-admission" {
+        if max_records.is_some() || max_rolling.is_some() || persist_economic || keeper_only || from_last_began || economic_output.is_some() || shadow_output.is_some() || shadow_issue.is_some() || out_dir.is_some() || min_wall_ns.is_some() || segments_arg.is_some() {
+            return Err("verify-admission requires a complete, read-only evidence prefix".into());
+        }
+        return desk::execution::worker::serve(tape_dir,archive.as_deref().map(Path::new),blob_dir.as_deref());
+    }
     if cmd == "export-public" {
         let dst = out_dir.ok_or_else(|| "export-public requires --out PATH".to_owned())?;
         let sum = desk::export_public_tape(

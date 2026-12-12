@@ -8,7 +8,7 @@ use crate::economic::{
     SelectedOrder,
 };
 use crate::persistence::{DecisionCursor, ReplayReport};
-use serde::{Deserialize, Serialize};
+use intake::execution::{DecisionKey, Leg, Link, Manifest};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -20,35 +20,16 @@ use tape::record::{
 use view::{ReserveKey, View};
 
 mod journal;
+pub mod worker;
 pub use journal::{
     Boundary, Depth, Execution, ExecutionJournal, FillReceipt, Observation, ReceiptTime, Recovery,
 };
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DecisionKey {
-    tape: [u8; 32],
-    seq: u64,
-    cut: u64,
-    sha256: [u8; 32],
-}
-
-/// Digest of the entire basket *before* adding the self-referential links.
-/// Order of legs, account, deadline, native body and reserve bounds all matter.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Link {
-    schema: u32,
-    decision: DecisionKey,
-    basket: [u8; 32],
-    prefix: String,
-    leg: usize,
-}
 
 struct Selection {
     key: DecisionKey,
     orders: Vec<SelectedOrder>,
     admitted: bool,
+    approval: Option<worker::Approval>,
 }
 
 struct BasketWires {
@@ -65,15 +46,25 @@ fn basket_id(
     if prefix.is_empty() || orders.is_empty() || orders.len() != wires.len() {
         return Err("empty or incomplete execution basket".into());
     }
-    let roster: Vec<_> = orders
-        .iter()
-        .zip(wires)
-        .map(|(o, w)| (&o.origin, &o.account, &o.id, sha256_bytes(w)))
-        .collect();
-    Ok(sha256_bytes(
-        &serde_json::to_vec(&("economic-basket-v1", key, prefix, roster))
-            .map_err(|e| e.to_string())?,
-    ))
+    let first: Value = serde_json::from_slice(&wires[0]).map_err(|e| e.to_string())?;
+    Manifest {
+        schema: 1,
+        prefix: prefix.to_owned(),
+        deadline_monotonic_ns: first["deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or("unbound wire deadline")?,
+        legs: orders
+            .iter()
+            .zip(wires)
+            .map(|(o, w)| Leg {
+                id: o.id.clone(),
+                origin: o.origin.clone(),
+                account: o.account.clone(),
+                wire_sha256: sha256_bytes(w),
+            })
+            .collect(),
+    }
+    .basket_id(key)
 }
 
 impl Selection {
@@ -202,6 +193,7 @@ pub(crate) fn check_basket_identity(view: &View, orders: Vec<SelectedOrder>) {
         },
         orders,
         admitted: true,
+        approval: None,
     };
     let b = Basket {
         orders: &s.orders,
@@ -334,12 +326,14 @@ impl DecisionAudit {
                     && d.failure.is_none()
                     && d.admission_reasons.is_empty()
                     && d.selected_declarations.is_empty();
+                let approval = worker::checked(&d, &key, &self.cursor)?;
                 self.decisions.insert(
                     seq,
                     Selection {
                         key,
                         orders: d.selected,
                         admitted,
+                        approval,
                     },
                 );
                 self.current = Some(seq);

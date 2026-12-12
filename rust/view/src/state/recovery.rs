@@ -218,6 +218,11 @@ impl View {
                 && conservation_admits(&remaining_commitment(cap, actual))
         })
     }
+    /// Sequence of the durable intent itself, not the observation cut of
+    /// any liquidity it referenced. Retained through release and restart.
+    pub fn submission_cut(&self, key: &ReserveKey) -> Option<u64> {
+        self.recoveries.submitted.get(key).map(|(at, _)| *at)
+    }
     pub fn last_capital_change(&self) -> Option<u64> {
         self.recoveries.last_change
     }
