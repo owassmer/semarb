@@ -21,6 +21,7 @@ pub mod journal;
 mod market;
 pub mod observation;
 pub mod reader;
+pub mod response;
 pub mod score;
 
 /// A prospectively issued payout forecast and its subsequently observed settlement, if any.

@@ -45,6 +45,7 @@ pub struct Program {
     roles: Vec<Role>,
     operator: String,
     target: String,
+    pub(super) responses: Option<super::response::Design>,
 }
 
 pub struct Forecast {
@@ -309,6 +310,9 @@ impl Program {
         };
         let domain =
             crate::economic::shadow::native_domain(view, &Corpus::from_view(view), &proposal)?;
+        if let Some(design) = &self.responses {
+            design.check(view, &domain)?;
+        }
         let observation = Observation {
             plan_sha256: reference.0,
             plan_bytes: reference.1,

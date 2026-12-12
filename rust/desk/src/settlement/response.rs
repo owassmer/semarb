@@ -1,0 +1,369 @@
+//! Action-conditional path forecasts. A forecast plan commits the entire design
+//! (including the conditional measure) before the recorder timestamps the issue.
+//! Recover the plan from the checked assessment, never from a caller at valuation.
+//! A settlement test licenses **neither** this execution model nor its support.
+//! Completeness, fee rules, reserve paths, successor correspondence and admission
+//! belong to the economic compiler. No account coordinate enters this read.
+use super::observation::Program;
+use crate::decide::ShadowAssessment;
+use exact::num::{Sign, Q};
+use exact::schema::Side;
+use intake::forecast::{number, NativeDomain};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use view::{scoped_key, Key, TermRole, View};
+
+/// All prices are native book coordinates (not complementary outlay). Times
+/// are nanoseconds since the physical issuance receipt, not since a book tick.
+pub struct Fill {
+    pub quantity: Q,
+    pub price: Q,
+    pub elapsed_ns: u64,
+    pub role: TermRole,
+}
+pub struct Leg {
+    pub origin: String,
+    pub listing: Key,
+    pub side: Side,
+    pub limit: Q,
+    pub quantity: Q,
+    pub condition: String,
+    /// Native book.cut at the exclusive evidence cut, not the issue number.
+    pub book_seq: Option<u64>,
+}
+pub struct Path {
+    /// One sequence per leg. An empty inner sequence explicitly means no fill.
+    pub fills: Vec<Vec<Fill>>,
+    pub settlement_row: usize,
+    pub elapsed_ns: u64,
+    /// Forecast of release, not an attestation. False means right-censoring;
+    /// the observation horizon must NOT be used as capital recovery time.
+    pub released: bool,
+    pub successor: String,
+}
+pub struct Basket {
+    pub tag: String,
+    pub legs: Vec<Leg>,
+    pub outcomes: Vec<Path>,
+}
+pub struct Law {
+    pub id: [u8; 32],
+    pub vertex: usize,
+    /// Basket, then whole path; including structural zeroes. The same (id,
+    /// vertex) indexes every action. Do not re-mix per leg or per action.
+    pub probabilities: Vec<Vec<Q>>,
+}
+pub struct Responses<'a> {
+    assessment: &'a ShadowAssessment,
+    actions: Vec<Basket>,
+    laws: Vec<Law>,
+}
+impl<'a> Responses<'a> {
+    pub fn assessment(&self) -> &'a ShadowAssessment {
+        self.assessment
+    }
+    pub fn actions(&self) -> &[Basket] {
+        &self.actions
+    }
+    pub fn laws(&self) -> &[Law] {
+        &self.laws
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Design {
+    /// Historical estimation provenance; not itself a license to act.
+    estimator_sha256: [u8; 32],
+    horizon_ns: u64,
+    baskets: Vec<Offer>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offer {
+    tag: String,
+    legs: Vec<Order>,
+    outcomes: Vec<Scenario>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Order {
+    origin: String,
+    claim: usize,
+    buy: bool,
+    limit: String,
+    quantity: String,
+    condition: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scenario {
+    fills: Vec<Vec<Execution>>,
+    settlement_row: usize,
+    elapsed_ns: u64,
+    released: bool,
+    successor: String,
+    /// Nonnegative measure, normalized *within* each (basket, settlement row).
+    weight: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Execution {
+    quantity: String,
+    price: String,
+    elapsed_ns: u64,
+    maker: bool,
+}
+
+struct Kernel {
+    action: Basket,
+    given_row: Vec<Q>,
+}
+impl Kernel {
+    fn joint(&self, vertex: &[Q]) -> Vec<Q> {
+        self.action
+            .outcomes
+            .iter()
+            .zip(&self.given_row)
+            .map(|(p, q)| q.mul(&vertex[p.settlement_row]))
+            .collect()
+    }
+}
+
+impl Order {
+    fn at(&self, view: &View, domain: &NativeDomain) -> Result<Leg, String> {
+        let listing = domain
+            .claims()
+            .nth(self.claim)
+            .ok_or("foreign response leg")?;
+        let quantity = number(&self.quantity)?;
+        if self.origin.is_empty()
+            || self.condition.is_empty()
+            || !quantity.is_positive()
+            || view.is_in_maintenance(&self.origin)
+            || view.payout_fix(&listing).is_some()
+        {
+            return Err("invalid response action".into());
+        }
+        let book = view.book(&self.origin, &listing);
+        let (limit, book_seq) = match self.limit.as_str() {
+            "bid" | "ask" => {
+                let b = book.ok_or("no response book")?;
+                let bid = b.bids.first().ok_or("no bid")?;
+                let ask = b.asks.first().ok_or("no ask")?;
+                if !bid.qty.is_positive()
+                    || !ask.qty.is_positive()
+                    || !ask.price.sub(&bid.price).is_positive()
+                    || b.cut >= view.cut_u64()
+                {
+                    return Err("unusable response book".into());
+                }
+                (
+                    if self.limit == "bid" {
+                        &bid.price
+                    } else {
+                        &ask.price
+                    }
+                    .clone(),
+                    Some(b.cut),
+                )
+            }
+            fixed => (number(fixed)?, None),
+        };
+        Ok(Leg {
+            origin: self.origin.clone(),
+            listing: scoped_key(listing.id()),
+            side: if self.buy { Side::Buy } else { Side::Sell },
+            limit,
+            quantity,
+            condition: self.condition.clone(),
+            book_seq,
+        })
+    }
+}
+
+fn sequence(leg: &Leg, fills: &[Execution], end: u64) -> Result<Vec<Fill>, String> {
+    let mut at = 0;
+    let mut left = leg.quantity.clone();
+    fills
+        .iter()
+        .map(|f| {
+            let price = if f.price == "limit" {
+                leg.limit.clone()
+            } else {
+                number(&f.price)?
+            };
+            let quantity = number(&f.quantity)?;
+            let improvement = match leg.side {
+                Side::Buy => leg.limit.sub(&price),
+                Side::Sell => price.sub(&leg.limit),
+            };
+            left = left.sub(&quantity);
+            if f.elapsed_ns < at
+                || f.elapsed_ns > end
+                || !quantity.is_positive()
+                || left.is_negative()
+                || improvement.is_negative()
+            {
+                return Err("invalid response execution path".into());
+            }
+            at = f.elapsed_ns;
+            Ok(Fill {
+                quantity,
+                price,
+                elapsed_ns: at,
+                role: if f.maker {
+                    TermRole::Maker
+                } else {
+                    TermRole::Taker
+                },
+            })
+        })
+        .collect()
+}
+
+impl Design {
+    fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Vec<Kernel>, String> {
+        let mut tags = BTreeSet::new();
+        if self.estimator_sha256 == [0; 32]
+            || self.horizon_ns == 0
+            || self.baskets.iter().filter(|a| a.legs.is_empty()).count() != 1
+            || self.baskets.len() < 2
+            || domain.rows.is_empty()
+        {
+            return Err(
+                "response requires provenance, a horizon, alternatives and one hold".into(),
+            );
+        }
+        self.baskets
+            .iter()
+            .map(|offer| {
+                if offer.tag.is_empty() || !tags.insert(&offer.tag) {
+                    return Err("ambiguous action tag".into());
+                }
+                let legs = offer
+                    .legs
+                    .iter()
+                    .map(|l| l.at(view, domain))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut totals = vec![Q::zero(); domain.rows.len()];
+                let mut weights = Vec::new();
+                let mut outcomes = Vec::new();
+                for s in &offer.outcomes {
+                    let weight = number(&s.weight)?;
+                    if weight.is_negative()
+                        || s.fills.len() != legs.len()
+                        || s.successor.is_empty()
+                        || s.elapsed_ns == 0
+                        || s.elapsed_ns > self.horizon_ns
+                        || ((!s.released || legs.is_empty()) && s.elapsed_ns != self.horizon_ns)
+                    {
+                        return Err("invalid response outcome".into());
+                    }
+                    let total = totals
+                        .get_mut(s.settlement_row)
+                        .ok_or("foreign response outcome")?;
+                    *total = total.add(&weight);
+                    weights.push(weight);
+                    let fills = legs
+                        .iter()
+                        .zip(&s.fills)
+                        .map(|(leg, f)| sequence(leg, f, s.elapsed_ns))
+                        .collect::<Result<_, _>>()?;
+                    outcomes.push(Path {
+                        fills,
+                        settlement_row: s.settlement_row,
+                        elapsed_ns: s.elapsed_ns,
+                        released: s.released,
+                        successor: s.successor.clone(),
+                    });
+                }
+                if totals.iter().any(|t| !t.is_positive()) {
+                    return Err("response omits a conditional distribution".into());
+                }
+                let given_row = weights
+                    .iter()
+                    .zip(&outcomes)
+                    .map(|(q, s)| {
+                        let Q::Of {
+                            sign: Sign::Pos,
+                            size,
+                        } = &totals[s.settlement_row]
+                        else {
+                            return Err("invalid response mass".to_owned());
+                        };
+                        Ok(q.over(Sign::Pos, size))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(Kernel {
+                    action: Basket {
+                        tag: offer.tag.clone(),
+                        legs,
+                        outcomes,
+                    },
+                    given_row,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn check(&self, view: &View, domain: &NativeDomain) -> Result<(), String> {
+        self.compile(view, domain).map(|_| ())
+    }
+}
+
+/// Lift each surviving settlement vertex with the precommitted conditional
+/// measure on *whole* action paths. Marginalizing back recovers the exact
+/// vertex. Assumes the action does not change the fixing law; self-impact on
+/// the fixing itself requires a separately issued interventional hypothesis.
+pub fn issued(assessment: &ShadowAssessment) -> Result<Responses<'_>, String> {
+    let m = &assessment.issue().manifest;
+    let obs = m.observation.as_ref().ok_or("no observation plan")?;
+    let bytes = assessment
+        .desk()
+        .blob_store()
+        .get_verified(&obs.plan_sha256)
+        .map_err(|e| e.to_string())?;
+    let design = Program::parse(&bytes)?
+        .responses
+        .ok_or("no precommitted response")?;
+    let kernels = design.compile(assessment.view(), &m.domain)?;
+    if kernels
+        .iter()
+        .flat_map(|k| &k.action.legs)
+        .filter_map(|l| l.book_seq)
+        .any(|s| m.evidence_seqs.binary_search(&s).is_err())
+    {
+        return Err("response book not bound by issue".into());
+    }
+    let mut laws = Vec::new();
+    for h in assessment.survivors() {
+        let projection = &h.domain.projection;
+        let n = projection.first().ok_or("empty response projection")?.len();
+        if n == 0
+            || projection.len() != m.domain.rows.len()
+            || projection.iter().any(|r| r.len() != n)
+        {
+            return Err("invalid response projection".into());
+        }
+        for vertex in 0..n {
+            let p = projection
+                .iter()
+                .map(|row| row[vertex].clone())
+                .collect::<Vec<_>>();
+            laws.push(Law {
+                id: h.id,
+                vertex,
+                probabilities: kernels.iter().map(|k| k.joint(&p)).collect(),
+            });
+        }
+    }
+    if laws.is_empty() {
+        return Err("no surviving response law".into());
+    }
+    Ok(Responses {
+        assessment,
+        actions: kernels.into_iter().map(|k| k.action).collect(),
+        laws,
+    })
+}
