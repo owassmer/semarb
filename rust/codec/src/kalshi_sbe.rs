@@ -749,6 +749,7 @@ pub(crate) fn decode_delivery(
                     amount: qty.mul(&price).neg(),
                     kind: "fill_principal".to_owned(),
                     effective_at: effective_at.clone(),
+                    order: None,
                 },
                 Event::CashPosting {
                     origin: ORIGIN.to_owned(),
@@ -758,6 +759,7 @@ pub(crate) fn decode_delivery(
                     amount: fee.neg(),
                     kind: "fill_fee".to_owned(),
                     effective_at,
+                    order: None,
                 },
                 Event::Fill {
                     origin: ORIGIN.to_owned(),

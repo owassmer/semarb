@@ -163,6 +163,21 @@ fn decode_accounts(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             _ => None,
         };
         let total_cash = hold.as_ref().map(|h| avail.add(h));
+        // Account.updated_at, "Time at which this account was updated" (coinbase_advanced_openapi
+        // e1edecbc): the last change, RFC 3339.
+        let as_of = match acc.get("updated_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(parse_rfc3339(ORIGIN, t).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, format!("invalid updated_at {t:?}"))
+            })?),
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("updated_at is not a time: {other}"),
+                ))
+            }
+        };
         events.push(Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
@@ -171,6 +186,9 @@ fn decode_accounts(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             available: Some(avail),
             hold,
             net_liquidation: None,
+            as_of,
+            includes: None,
+            params: Vec::new(),
         });
     }
     Ok(events)
@@ -309,6 +327,9 @@ fn decode_fcm_balance(
             available: None,
             hold: None,
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         });
     }
     Ok(events)
@@ -681,6 +702,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
                 amount: fee.neg(),
                 kind: "commission".to_owned(),
                 effective_at: effective_at.clone(),
+                order: None,
             });
         }
         // A delivered balance is held in the base wallet. Posting a second
@@ -1217,6 +1239,7 @@ fn decode_transactions(
             amount: amt.clone(),
             kind,
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::AccountEvidence {
             origin: ORIGIN.to_owned(),
@@ -1372,6 +1395,9 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                         available: None,
                         hold: None,
                         net_liquidation: None,
+                        as_of: None,
+                        includes: None,
+                        params: Vec::new(),
                     });
                 }
             }

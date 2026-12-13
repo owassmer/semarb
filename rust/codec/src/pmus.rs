@@ -120,6 +120,21 @@ fn decode_balances(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             b.get("currentBalance")
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing currentBalance"))?,
         )?;
+        // Balance.lastUpdated (pmus_portfolio_overview 57d60cb3), RFC 3339; the venue writes null
+        // where it states no instant.
+        let as_of = match b.get("lastUpdated") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(parse_rfc3339(ORIGIN, t).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, format!("invalid lastUpdated {t:?}"))
+            })?),
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("lastUpdated is not a time: {other}"),
+                ))
+            }
+        };
         let (available, hold) = match b.get("buyingPower") {
             Some(v) if !v.is_null() => {
                 let bp = parse_q_value(ORIGIN, channel, "buyingPower", v)?;
@@ -136,6 +151,9 @@ fn decode_balances(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             available,
             hold,
             net_liquidation: None,
+            as_of,
+            includes: None,
+            params: Vec::new(),
         });
     }
     Ok(events)
@@ -308,6 +326,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     amount: principal_post,
                     kind: "trade_principal".to_owned(),
                     effective_at: effective_at.clone(),
+                    order: None,
                 });
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
@@ -317,6 +336,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     amount: fee.neg(),
                     kind: "trade_fee".to_owned(),
                     effective_at: effective_at.clone(),
+                    order: None,
                 });
                 events.push(Event::Fill {
                     origin: ORIGIN.to_owned(),
@@ -753,6 +773,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     amount,
                     kind: kind.to_owned(),
                     effective_at: effective_at.clone(),
+                    order: None,
                 });
                 events.push(Event::AccountEvidence {
                     origin: ORIGIN.to_owned(),

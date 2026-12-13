@@ -107,6 +107,7 @@ pub fn decode(channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> 
             amount: posted,
             kind: "test_completed_transfer".to_owned(),
             effective_at: None,
+            order: None,
         },
     ];
     for fact in [

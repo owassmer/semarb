@@ -39,6 +39,7 @@ impl Rows {
                     amount,
                     kind,
                     effective_at,
+                    ..
                 } if o == origin && a == account => (
                     asset,
                     posting_id,

@@ -38,6 +38,7 @@ use crate::event::LevelUpdate;
 use crate::event::LifecycleKind;
 use crate::event::OrderIntent;
 use crate::event::PositionFact;
+use crate::event::PostingOrder;
 use crate::event::ReconciliationWindow;
 use crate::event::RfqAction;
 use crate::event::RfqDetails;
@@ -865,9 +866,9 @@ choice!(Event {
     12 => OfficialRelease { party, quantity, period, value, unit, revision_seq, published_at, valid_at },
     13 => LifecycleSignal { origin, target, kind, detail, effective_at },
     14 => ClockReading { authority, server_utc, offset_ns, uncertainty_ns },
-    15 => BalanceAttested { origin, account, asset, total_cash, available, hold, net_liquidation },
+    15 => BalanceAttested { origin, account, asset, total_cash, available, hold, net_liquidation, as_of, includes, params },
     16 => PositionAttested { origin, account, asset, listing, qty, cost_basis, realized_pnl, unrealized_pnl },
-    17 => CashPosting { origin, account, asset, posting_id, amount, kind, effective_at },
+    17 => CashPosting { origin, account, asset, posting_id, amount, kind, effective_at, order },
     18 => AccountEvidence { origin, account, asset, fact },
     19 => PositionEvidence { origin, account, fact },
     20 => HistoryWindow { origin, account, asset, stream, required_streams, window },
@@ -896,6 +897,10 @@ record!(SourceVersion { source, digest });
 record!(Delivery { origin, account, report });
 record!(Param { quantity, value });
 record!(Leg { instrument, sign, ratio });
+choice!(PostingOrder {
+    0 => Numbered { stream, number },
+    1 => Chained { before, after },
+});
 choice!(LifecycleKind {
     0 => Created,
     1 => Activated,

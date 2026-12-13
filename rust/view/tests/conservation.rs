@@ -126,6 +126,9 @@ fn balance_at(view: &mut View, cut: u64, amount: Q) {
             available: Some(amount),
             hold: Some(Q::zero()),
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         },
     );
 }
@@ -161,6 +164,7 @@ fn posting_at(
             amount,
             kind: "payment".to_owned(),
             effective_at: None,
+            order: None,
         },
     );
     fact_at(
@@ -318,6 +322,9 @@ fn source_bytes_and_the_same_attestation_cut_are_required_without_erasing_old_ve
             available: Some(q("10")),
             hold: Some(Q::zero()),
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         },
     );
     assert!(
@@ -428,6 +435,7 @@ fn positive_admission_needs_every_evidence_coordinate_and_detects_both_residual_
             amount: q("1"),
             kind: "payment".to_owned(),
             effective_at: None,
+            order: None,
         },
     );
     balance_at(&mut wrong_cause, 3, q("11"));

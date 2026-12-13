@@ -290,6 +290,16 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
     } else {
         return Err(DecodeError::new(ORIGIN, channel, "missing balance"));
     };
+    // GetBalanceResponse.updated_ts: "Unix timestamp of the last update to the balance", whole
+    // seconds (kalshi_openapi c0d6c41f).
+    let as_of = match val.get("updated_ts") {
+        None | Some(Value::Null) => None,
+        Some(ts) => Some(unix_secs_instant(
+            ORIGIN,
+            ts.as_i64()
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid updated_ts"))?,
+        )),
+    };
     let mut events = vec![Event::BalanceAttested {
         origin: ORIGIN.to_owned(),
         account: account.to_owned(),
@@ -298,6 +308,9 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
         available: Some(bal),
         hold: Some(Q::zero()),
         net_liquidation: None,
+        as_of,
+        includes: None,
+        params: Vec::new(),
     }];
     if let Some(breakdown) = val.get("balance_breakdown").and_then(Value::as_array) {
         for entry in breakdown {
@@ -357,6 +370,7 @@ fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             amount: dep_amount.clone(),
             kind: "deposit".to_owned(),
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::AccountEvidence {
             origin: ORIGIN.to_owned(),
@@ -389,6 +403,7 @@ fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
                 amount: fee_amount.neg(),
                 kind: "deposit_fee".to_owned(),
                 effective_at: effective_at.clone(),
+                order: None,
             });
             events.push(Event::AccountEvidence {
                 origin: ORIGIN.to_owned(),
@@ -467,6 +482,7 @@ fn decode_withdrawals(
             amount: wd_amount.neg(),
             kind: "withdrawal".to_owned(),
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::AccountEvidence {
             origin: ORIGIN.to_owned(),
@@ -531,6 +547,7 @@ fn decode_credit_history(
             amount: amount.clone(),
             kind: "credit".to_owned(),
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::AccountEvidence {
             origin: ORIGIN.to_owned(),
@@ -791,6 +808,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             amount: qty.mul(&price).neg(),
             kind: "fill_principal".to_owned(),
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
@@ -800,6 +818,7 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             amount: fee.neg(),
             kind: "fill_fee".to_owned(),
             effective_at,
+            order: None,
         });
         events.push(Event::Fill {
             origin: ORIGIN.to_owned(),
@@ -891,6 +910,7 @@ fn decode_settlements(
             amount: revenue,
             kind: "settlement_revenue".to_owned(),
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::CashPosting {
             origin: ORIGIN.to_owned(),
@@ -900,6 +920,7 @@ fn decode_settlements(
             amount: yes_cnt.min(&no_cnt),
             kind: "pair_redemption".to_owned(),
             effective_at: effective_at.clone(),
+            order: None,
         });
         events.push(Event::AccountEvidence {
             origin: ORIGIN.to_owned(),
@@ -2467,6 +2488,9 @@ fn decode_subaccount_balances(
             available: Some(bal),
             hold: None,
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         });
     }
     Ok(events)
@@ -2514,6 +2538,7 @@ fn decode_subaccount_transfers(
                 amount: amt.neg(),
                 kind: "subaccount_transfer_out".to_owned(),
                 effective_at: effective_at.clone(),
+                order: None,
             });
         }
         if let Some(to_n) = to_sub {
@@ -2530,6 +2555,7 @@ fn decode_subaccount_transfers(
                 amount: amt,
                 kind: "subaccount_transfer_in".to_owned(),
                 effective_at,
+                order: None,
             });
         }
     }
@@ -3402,6 +3428,7 @@ fn decode_ws(
                     amount: qty.mul(&price).neg(),
                     kind: "fill_principal".to_owned(),
                     effective_at: effective_at.clone(),
+                    order: None,
                 });
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
@@ -3411,6 +3438,7 @@ fn decode_ws(
                     amount: fee.neg(),
                     kind: "fill_fee".to_owned(),
                     effective_at,
+                    order: None,
                 });
             }
             events.push(Event::Fill {

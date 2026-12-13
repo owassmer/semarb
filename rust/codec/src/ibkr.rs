@@ -2808,6 +2808,9 @@ fn decode_balance_tag(
             available: Some(amount),
             hold: None,
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         }]),
         "TotalCashValue" => Ok(vec![Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
@@ -2817,6 +2820,9 @@ fn decode_balance_tag(
             available: None,
             hold: None,
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         }]),
         "NetLiquidation" => Ok(vec![Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
@@ -2826,6 +2832,9 @@ fn decode_balance_tag(
             available: None,
             hold: None,
             net_liquidation: Some(amount),
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         }]),
         // These are distinct keeper quantities, neither a public measurement nor
         // another TotalCashValue attestation. BASE remains the keeper's BASE.
@@ -3369,6 +3378,7 @@ fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     amount: comm.neg(),
                     kind: "commission".to_owned(),
                     effective_at: None,
+                    order: None,
                 },
             ])
         }
@@ -4535,6 +4545,9 @@ fn decode_flex_statement(
                         available: None,
                         hold: None,
                         net_liquidation: None,
+                        as_of: None,
+                        includes: None,
+                        params: Vec::new(),
                     });
                 }
             }
@@ -4742,6 +4755,9 @@ fn decode_flex_statement(
                     available: None,
                     hold: None,
                     net_liquidation: None,
+                    as_of: None,
+                    includes: None,
+                    params: Vec::new(),
                 });
             }
             "OpenPosition" => {
@@ -4851,6 +4867,7 @@ fn decode_flex_statement(
                     amount: amount.clone(),
                     kind,
                     effective_at: effective_at.clone(),
+                    order: None,
                 });
                 events.push(Event::AccountEvidence {
                     origin: ORIGIN.to_owned(),
@@ -4923,6 +4940,7 @@ fn decode_flex_statement(
                             amount: amount.clone(),
                             kind: "trade_net_cash".to_owned(),
                             effective_at: effective_at.clone(),
+                            order: None,
                         });
                         events.push(Event::AccountEvidence {
                             origin: ORIGIN.to_owned(),
@@ -4962,6 +4980,7 @@ fn decode_flex_statement(
                             amount: amount.clone(),
                             kind: "trade_proceeds".to_owned(),
                             effective_at: effective_at.clone(),
+                            order: None,
                         });
                         events.push(Event::AccountEvidence {
                             origin: ORIGIN.to_owned(),
@@ -5001,6 +5020,7 @@ fn decode_flex_statement(
                                 amount: amount.clone(),
                                 kind: "trade_commission".to_owned(),
                                 effective_at: effective_at.clone(),
+                                order: None,
                             });
                             events.push(Event::AccountEvidence {
                                 origin: ORIGIN.to_owned(),
@@ -5072,6 +5092,7 @@ fn decode_flex_statement(
                     amount: amount.clone(),
                     kind: "transfer".to_owned(),
                     effective_at: xfer_at.clone(),
+                    order: None,
                 });
                 events.push(Event::AccountEvidence {
                     origin: ORIGIN.to_owned(),
@@ -5131,6 +5152,7 @@ fn decode_flex_statement(
                     amount: amount.clone(),
                     kind: "interest_accrual".to_owned(),
                     effective_at: int_at.clone(),
+                    order: None,
                 });
                 events.push(Event::AccountEvidence {
                     origin: ORIGIN.to_owned(),
@@ -5728,6 +5750,7 @@ mod tests {
                         amount: Q::one().neg(),
                         kind: "commission".into(),
                         effective_at: None,
+                        order: None,
                     };
                     for early in [false, true] {
                         let stamp = view::Stamp {

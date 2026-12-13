@@ -16,8 +16,8 @@ pub mod transition;
 
 pub use event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
-    OrderIntent, PositionFact, ReconciliationWindow, RfqAction, RfqDetails, RfqLegSelection,
-    SettlementClaimInput, Stamp, StatedValue,
+    OrderIntent, PositionFact, PostingOrder, ReconciliationWindow, RfqAction, RfqDetails,
+    RfqLegSelection, SettlementClaimInput, Stamp, StatedValue,
 };
 pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,

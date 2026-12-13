@@ -2235,6 +2235,7 @@ impl View {
                 available,
                 hold,
                 net_liquidation,
+                ..
             } => {
                 let asset_key = scoped_key(asset.id());
                 let key = (origin.clone(), account.clone(), asset_key.clone());
@@ -2302,6 +2303,7 @@ impl View {
                 amount,
                 kind,
                 effective_at,
+                ..
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
@@ -6486,6 +6488,9 @@ mod tests {
                 available: Some(Q::from_u64(20)),
                 hold: Some(Q::zero()),
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
         view.apply(
@@ -6499,6 +6504,7 @@ mod tests {
                 amount: Q::from_u64(5).neg(),
                 kind: "fill".to_owned(),
                 effective_at: None,
+                order: None,
             },
         );
         let ledger = view.account("kalshi", "a", &usd()).expect("ledger");
@@ -6863,6 +6869,9 @@ mod tests {
                 available: Some(Q::from_u64(60)),
                 hold: Some(Q::zero()),
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
         view.apply(
@@ -6935,6 +6944,9 @@ mod tests {
                 available: Some(Q::from_u64(20)),
                 hold: Some(Q::zero()),
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
         assert!(
@@ -7361,6 +7373,9 @@ mod tests {
                 available: Some(Q::from_u64(15)),
                 hold: Some(Q::zero()),
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
 
@@ -7376,6 +7391,7 @@ mod tests {
                 amount: Q::from_u64(4).neg(),
                 kind: "variation_margin".to_owned(),
                 effective_at: None,
+                order: None,
             },
         );
 
@@ -7506,6 +7522,9 @@ mod tests {
                 available: Some(Q::from_u64(100)),
                 hold: None,
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
         // Submit 100-contract order reserving $50.
@@ -7576,6 +7595,9 @@ mod tests {
                 available: Some(Q::from_u64(99)),
                 hold: None,
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
         assert_eq!(
@@ -7620,6 +7642,9 @@ mod tests {
                 available: Some(Q::from_u64(99)),
                 hold: None,
                 net_liquidation: None,
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
             },
         );
         assert_eq!(view.open_reserves().len(), 1);

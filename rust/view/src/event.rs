@@ -3,7 +3,7 @@
 use exact::conservation::{CoverageRequirement, HistoryCoverage, Occurrence, PostingTerm};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
-use exact::num::Q;
+use exact::num::{Mag, Q};
 use exact::schema::{BookExtent, BookLevel, Digest, FixBasis, Leg, Param, Side, SourceVersion};
 use exact::unit::UnitSpec;
 
@@ -373,6 +373,16 @@ pub enum PositionFact {
     },
 }
 
+/// A posting's place in the order a venue states for the postings of one stream.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PostingOrder {
+    /// The venue numbers the stream's postings.
+    Numbered { stream: String, number: Mag },
+    /// The venue states the balance before and after each posting, so a posting follows the
+    /// one whose after is its before.
+    Chained { before: Q, after: Q },
+}
+
 /// One typed domain occurrence across every connected venue, external primary source, and desk act.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Event {
@@ -523,7 +533,10 @@ pub enum Event {
         uncertainty_ns: Option<u64>,
     },
     /// Keeper balance attestation on explicit orthogonal accounting coordinates.
-    /// Each venue populates only the coordinates it actually states (`None` = unstated).
+    /// Each venue populates only the coordinates it actually states (`None` = unstated):
+    /// `total_cash` is the cash before anything the venue holds against it, `available` what the
+    /// venue says may be used after its holds, and `hold` what the venue says it holds. A figure
+    /// the venue states net of its holds is `available`, never `total_cash`.
     BalanceAttested {
         origin: String,
         account: String,
@@ -532,6 +545,13 @@ pub enum Event {
         available: Option<Q>,
         hold: Option<Q>,
         net_liquidation: Option<Q>,
+        /// The venue's instant for these figures, at the resolution it states it: when it read
+        /// them, or when they last changed. `None` where the venue states no instant.
+        as_of: Option<UtcInstant>,
+        /// The last posting these figures include, by its `posting_id`, where the venue names it.
+        includes: Option<String>,
+        /// Every other figure the venue states with these, by name.
+        params: Vec<Param>,
     },
     /// Keeper instrument position attestation for `(origin, account, listing)` at exact rational
     /// quantity, optional valuation currency, cost basis, and separate realized/unrealized PnL.
@@ -546,6 +566,8 @@ pub enum Event {
         unrealized_pnl: Option<Q>,
     },
     /// One signed cash posting (fill debit/credit, fee, settlement, rebate, deposit, withdrawal).
+    /// `effective_at` is when the posting changed the balance (its booking instant), as the
+    /// venue states it.
     CashPosting {
         origin: String,
         account: String,
@@ -554,6 +576,9 @@ pub enum Event {
         amount: Q,
         kind: String,
         effective_at: Option<UtcInstant>,
+        /// Where the venue orders the postings of a stream, this posting's place in that order.
+        /// `None` where the stream states no order.
+        order: Option<PostingOrder>,
     },
     /// Account evidence retained on the same logical timeline as postings and attestations.
     AccountEvidence {

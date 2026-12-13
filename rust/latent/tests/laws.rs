@@ -398,6 +398,9 @@ fn private_balances_stay_in_view_and_missing_public_time_differs_from_zero() {
         available: Some(q(16, 100)),
         hold: Some(Q::zero()),
         net_liquidation: None,
+        as_of: None,
+        includes: None,
+        params: Vec::new(),
     };
     let ev_usdc = Event::BalanceAttested {
         origin: "coinbase".to_owned(),
@@ -407,6 +410,9 @@ fn private_balances_stay_in_view_and_missing_public_time_differs_from_zero() {
         available: Some(q(482, 100)),
         hold: Some(Q::zero()),
         net_liquidation: None,
+        as_of: None,
+        includes: None,
+        params: Vec::new(),
     };
 
     // Both wire orders preserve custody facts in the view and neither creates predictive state.
@@ -462,6 +468,9 @@ fn private_balances_stay_in_view_and_missing_public_time_differs_from_zero() {
             available: Some(q(16, 100)),
             hold: None,
             net_liquidation: None,
+            as_of: None,
+            includes: None,
+            params: Vec::new(),
         }],
     );
     assert!(vh_none

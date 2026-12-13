@@ -609,6 +609,7 @@ pub fn decode_sbe(
                     amount: fee.neg(),
                     kind: "fill_fee".to_owned(),
                     effective_at,
+                    order: None,
                 },
                 Event::Fill {
                     origin: ORIGIN.to_owned(),
