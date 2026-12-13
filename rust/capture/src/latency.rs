@@ -148,7 +148,8 @@ pub struct LatencySummary {
 /// Process-wide registry of lock-free latency histograms keyed by `(origin, path)`.
 #[derive(Default)]
 pub struct LatencyRegistry {
-    series: RwLock<BTreeMap<(String, String), Arc<LatencySeries>>>,
+    /// By origin, then by path: a lookup by two borrowed names allocates nothing.
+    series: RwLock<BTreeMap<String, BTreeMap<String, Arc<LatencySeries>>>>,
 }
 
 impl LatencyRegistry {
@@ -160,27 +161,22 @@ impl LatencyRegistry {
     /// so hot paths never touch the registry lock).
     pub fn series(&self, origin: &str, path: &str) -> Arc<LatencySeries> {
         if let Ok(map) = self.series.read() {
-            if let Some(existing) = map.get(&(origin.to_owned(), path.to_owned())) {
+            if let Some(existing) = map.get(origin).and_then(|paths| paths.get(path)) {
                 return Arc::clone(existing);
             }
         }
         let mut map = self.series.write().expect("latency registry write lock");
         Arc::clone(
-            map.entry((origin.to_owned(), path.to_owned()))
+            map.entry(origin.to_owned())
+                .or_default()
+                .entry(path.to_owned())
                 .or_insert_with(|| Arc::new(LatencySeries::new())),
         )
     }
 
     /// Record one sample directly by `(origin, path)`.
     pub fn record_ns(&self, origin: &str, path: &str, ns: u64) {
-        if let Ok(map) = self.series.read() {
-            if let Some(existing) = map.get(&(origin.to_owned(), path.to_owned())) {
-                existing.record_ns(ns);
-                return;
-            }
-        }
-        let handle = self.series(origin, path);
-        handle.record_ns(ns);
+        self.series(origin, path).record_ns(ns);
     }
 
     /// Drain all active series into one canonical `capture:runtime/latency` schema-1 JSON payload.
@@ -191,7 +187,11 @@ impl LatencyRegistry {
                 return None;
             };
             map.iter()
-                .map(|((o, p), s)| (o.clone(), p.clone(), Arc::clone(s)))
+                .flat_map(|(o, paths)| {
+                    paths
+                        .iter()
+                        .map(move |(p, s)| (o.clone(), p.clone(), Arc::clone(s)))
+                })
                 .collect()
         };
         let mut entries: Vec<Value> = Vec::new();

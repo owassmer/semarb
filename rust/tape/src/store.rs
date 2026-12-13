@@ -1079,6 +1079,10 @@ impl TapeWriter {
         self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class).map(drop)
     }
     pub fn live_failed(&self)->bool{self.live.as_ref().is_some_and(|live|live.failed())}
+    /// How far the disk is behind this writer's sequencer; `None` where no sequencer runs.
+    pub fn archive_lag(&self)->Option<crate::live::ArchiveLag>{
+        self.live.as_ref().map(|live|live.archive_lag())
+    }
     /// Every receipt this writer sequences from now on, in order, for a holder in this process.
     pub fn tap(&self)->io::Result<crate::live::Tap>{
         self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.tap()
@@ -3190,6 +3194,38 @@ mod tests {
         assert_eq!(writer.published_cut()?,Seq(1));
         writer.close("done")?;
         assert_eq!(TapeReader::open(&dir)?.read_next()?,Some(env));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn a_stalled_disk_delays_the_archive_and_refuses_no_receipt()->io::Result<()>{
+        let dir=fresh_dir("stalled-archive");
+        let writer=TapeWriter::open_live(&dir,TapeConfig::unbounded())?;
+        // The disk takes nothing while this is held.
+        let held=writer.inner.lock().expect("archive");
+        // More receipts than the fixed queue this replaced could hold (262,144) before it
+        // revoked the feed and ended the process.
+        let frames=300_000u64;
+        let frame=rolling_frame("stalled",8);
+        for i in 0..frames {
+            let stamp=crate::clock::Stamp{wall_ns:i,monotonic_ns:1_000+i};
+            writer.ingest(stamp,frame.clone(),StorageClass::Rolling)?;
+        }
+        assert!(!writer.live_failed());
+        // Every one of them is behind, by the span of their own stamps, and that is readable.
+        assert_eq!(writer.archive_lag(),Some(crate::live::ArchiveLag{frames,ns:frames-1}));
+        assert_eq!(held.next_seq,Seq(0));
+        drop(held);
+        // Released, the disk takes all of it in order and is level.
+        assert_eq!(writer.published_cut()?,Seq(frames));
+        assert_eq!(writer.archive_lag(),Some(crate::live::ArchiveLag{frames:0,ns:0}));
+        writer.close("done")?;
+        let mut reader=TapeReader::open(&dir)?;
+        for i in 0..frames {
+            let env=reader.read_next()?.expect("a receipt the disk was behind on");
+            assert_eq!((env.seq,env.stamp.monotonic_ns),(Seq(i),1_000+i));
+        }
+        assert!(matches!(reader.read_next()?.map(|env|env.record),Some(Record::Stopped{..})));
         fs::remove_dir_all(dir)
     }
 
