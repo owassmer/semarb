@@ -522,7 +522,6 @@ fn live_ibkr_paper_custodian_order_drill() {
             "said": "Authorized IBKR Paper TWS V228 custodian order drill ($1.00 cap)",
             "at": "2026-12-10T07:45:00Z",
             "given_in": "ibkr_paper_custodian_order_drill",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "1.00" },
             "acting": ["ibkr"]
         }))
         .expect("word json"),

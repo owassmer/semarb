@@ -142,14 +142,16 @@ pub enum Record {
         schema: u16,
         payload: Vec<u8>,
     },
-    /// Operator authorization word binding the worst-case loss cap for a live run.
+    /// Operator mandate for a live run: what was said, when, where, and the origins it acts on.
+    /// The bankroll is every acting account's venue-reported balance, so a word states no amount.
+    /// `withdrawn_bound` is the `(asset, loss)` pair that words recorded before 2026-12-13 carried.
+    /// It is kept so those records re-encode to their original bytes, and nothing reads it.
     Word {
         said: String,
         at: String,
         given_in: String,
-        bound_asset: String,
-        bound_loss: String,
         acting: Vec<String>,
+        withdrawn_bound: Option<(String, String)>,
     },
     /// Orderly end of a custodian process run.
     Stopped { reason: String },
@@ -172,6 +174,7 @@ const TAG_WORD: u8 = 6;
 const TAG_STOPPED: u8 = 7;
 const TAG_ECONOMIC_DECISION: u8 = 8;
 const TAG_FORECAST_V2: u8 = 9;
+const TAG_MANDATE: u8 = 10;
 
 fn put_u16(out: &mut Vec<u8>, val: u16) {
     out.extend_from_slice(&val.to_le_bytes());
@@ -404,9 +407,8 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             said,
             at,
             given_in,
-            bound_asset,
-            bound_loss,
             acting,
+            withdrawn_bound,
         } => {
             if acting.len() > MAX_ACTING_COUNT {
                 return Err(io::Error::new(
@@ -414,12 +416,17 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
                     "acting list exceeds maximum",
                 ));
             }
-            body.push(TAG_WORD);
+            body.push(match withdrawn_bound {
+                Some(_) => TAG_WORD,
+                None => TAG_MANDATE,
+            });
             put_str(&mut body, said)?;
             put_str(&mut body, at)?;
             put_str(&mut body, given_in)?;
-            put_str(&mut body, bound_asset)?;
-            put_str(&mut body, bound_loss)?;
+            if let Some((asset, loss)) = withdrawn_bound {
+                put_str(&mut body, asset)?;
+                put_str(&mut body, loss)?;
+            }
             let count = u32::try_from(acting.len())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "acting list overflow"))?;
             put_u32(&mut body, count);
@@ -580,20 +587,22 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
                 manifest_blob,
             }
         }
-        TAG_WORD => {
+        tag @ (TAG_WORD | TAG_MANDATE) => {
             let said = cur.string()?;
             let at = cur.string()?;
             let given_in = cur.string()?;
-            let bound_asset = cur.string()?;
-            let bound_loss = cur.string()?;
+            let withdrawn_bound = if tag == TAG_WORD {
+                Some((cur.string()?, cur.string()?))
+            } else {
+                None
+            };
             let acting = cur.string_list(MAX_ACTING_COUNT)?;
             Record::Word {
                 said,
                 at,
                 given_in,
-                bound_asset,
-                bound_loss,
                 acting,
+                withdrawn_bound,
             }
         }
         TAG_STOPPED => Record::Stopped {

@@ -220,8 +220,6 @@ fn recorded_private_values_cannot_move_the_world_or_its_payout_law() {
         })
         .expect("recorded settlement currency");
     let cap = Event::WordStated {
-        bound_asset: asset.clone(),
-        bound_loss: Q::one(),
         acting: vec!["kalshi".into()],
     };
     let window = Event::HistoryWindow {
@@ -278,9 +276,8 @@ fn recorded_private_values_cannot_move_the_world_or_its_payout_law() {
                 *fee = fee.add(&Q::from_u64(1000));
             } else if let ("order account", Event::OrderState { account, .. }) = (case, &mut *ev) {
                 account.push_str("-other");
-            } else if let ("authorization", Event::WordStated { bound_loss, .. }) = (case, &mut *ev)
-            {
-                *bound_loss = Q::from_u64(50_000);
+            } else if let ("authorization", Event::WordStated { acting }) = (case, &mut *ev) {
+                acting.push("polymarket-us".into());
             } else if let (
                 "reserve",
                 Event::OrderSubmitted {

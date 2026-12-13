@@ -624,8 +624,6 @@ pub struct EconomicInput {
     pub obligations: Vec<EvidenceObligation>,
     pub declarations: Vec<DeclaredAction>,
     pub policy: Option<PolicyTask>,
-    pub authorized_loss_room: Option<Q>,
-    pub authorized_loss_asset: Option<Asset>,
     pub reservation_coverage_complete: bool,
 }
 
@@ -786,8 +784,6 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
         obligations: Vec::new(),
         declarations: Vec::new(),
         policy: None,
-        authorized_loss_room: None,
-        authorized_loss_asset: view.word().map(|w| w.bound_asset.clone()),
         reservation_coverage_complete: view.open_reserves().is_empty()
             && view.liquidity_reservations().is_empty()
             && view.liquidity_reservation_conflicts().is_empty(),
@@ -799,15 +795,6 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
             "map every unclosed order to its authoritative resource observation and conserved release",
             json!({"open_orders":view.open_reserves().keys().collect::<Vec<_>>()}),
         );
-    }
-    if let Some(word) = view.word() {
-        if let Some(origin) = word.acting.first() {
-            if let Some(exact::funding::LossRoom::Within { remaining }) =
-                view.check_loss_room(origin, &word.bound_asset, &Q::zero())
-            {
-                input.authorized_loss_room = Some(remaining);
-            }
-        }
     }
     let funded = scope.map(|_| funded_accounts(view, &mut input.obligations));
     for (key @ (origin, account, _), ledger) in view.accounts() {
@@ -1395,7 +1382,6 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
         "reserved":input.reserved.iter().map(|r|json!({"route_id":r.route_id,"quantity":qs(&r.quantity)})).collect::<Vec<_>>(),
         "reservation_coverage_complete":input.reservation_coverage_complete,
         "unresolved_holding_bases":unresolved_holding_bases.into_values().flatten().collect::<Vec<_>>(),
-        "authorized_loss_room":input.authorized_loss_room.as_ref().map(qs),
         "support":input.factors.iter().map(|f|json!({"id":f.id,"asset":name(f.asset.id()),"authority":f.authority,"holdings":f.holdings.iter().map(|position|json!({"quantity":qs(&position.quantity),"cash_entitlement":qs(&position.cash_entitlement)})).collect::<Vec<_>>(),"outcomes":f.outcomes.iter().map(|r|r.iter().map(qs).collect::<Vec<_>>()).collect::<Vec<_>>() })).collect::<Vec<_>>()});
     // Inserting owned Values avoids serde_json's macro serializing an existing Value into a
     // second complete copy of the large, immutable source tables.
@@ -2602,12 +2588,6 @@ fn decide_input_conditioned(
             obligations: Vec::new(),
             declarations,
             policy: None,
-            authorized_loss_room: if input.authorized_loss_asset.as_ref() == Some(asset) {
-                input.authorized_loss_room.clone()
-            } else {
-                None
-            },
-            authorized_loss_asset: input.authorized_loss_asset.clone(),
             reservation_coverage_complete: input.reservation_coverage_complete,
         };
         let result = decide_currency_input(&native, law, true);
@@ -3148,19 +3128,10 @@ fn decide_currency_input(
             ))?);
         }
         decision.partial_fill_floor = Some(partial_floor.clone());
-        let loss_allowed = input
-            .authorized_loss_room
-            .as_ref()
-            .is_some_and(|room| !q_lt(room, &partial_floor.neg().max(&Q::zero())));
         if !pools_conserved {
             decision
                 .admission_reasons
                 .push("selected native cash pools lack source-bound conservation".to_owned());
-        }
-        if !loss_allowed {
-            decision.admission_reasons.push(
-                "partial-fill loss is not covered by the current loss authorization".to_owned(),
-            );
         }
         if input.policy.is_none() {
             decision.admission_reasons.push("release paths and calibrated persistent transition laws are not established at this cut".to_owned());
@@ -3197,7 +3168,6 @@ fn decide_currency_input(
             // Preserve the checked model-relative policy and name the exact production seam;
             // no arbitrary `evidence` JSON or solver success flag can authorize a paid act.
             if pools_conserved
-                && loss_allowed
                 && active == selected
                 && checked.lower().is_positive()
             {
@@ -3609,8 +3579,6 @@ mod tests {
             obligations: Vec::new(),
             declarations: Vec::new(),
             policy: None,
-            authorized_loss_room: None,
-            authorized_loss_asset: None,
             reservation_coverage_complete: true,
         }
     }

@@ -1115,7 +1115,7 @@ mod keeper_projection_tests {
         let writer = TapeWriter::open(&dir,TapeConfig::unbounded()).unwrap();
         let begin = |run_id| Record::Began {run_id, monotonic_clock: "test".into(), binary_sha256: [1;32]};
         let balance = || Record::Frame {stream_id:1,origin:"kalshi".into(), channel:"rest/balance".into(), account:"acct-1".into(), direction:Direction::In,kind:0,payload:br#"{"balance":1234,"portfolio_value":0}"#.to_vec()};
-        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),bound_asset:"USD".into(),bound_loss:"1".into(),acting:vec!["kalshi".into(),"other".into()] }, balance(),begin(2),balance()] {
+        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),acting:vec!["kalshi".into(),"other".into()], withdrawn_bound: None }, balance(),begin(2),balance()] {
             writer.append(record).unwrap();
         }
         writer.close("done").unwrap();
@@ -1455,8 +1455,7 @@ mod keeper_projection_tests {
                 at: "2026-12-12T00:00:00Z".to_owned(),
                 given_in: "test".to_owned(),
                 acting: vec!["kalshi".to_owned()],
-                bound_asset: "USD".to_owned(),
-                bound_loss: "50".to_owned(),
+                withdrawn_bound: None,
             })
             .expect("word");
         writer.flush().expect("flush");

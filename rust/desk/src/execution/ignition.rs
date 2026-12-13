@@ -153,9 +153,8 @@ fn declarations(w: &TapeWriter, at: u64, plan: Option<[u8; 32]>) {
             said: "isolated unit control only".into(),
             at: "test".into(),
             given_in: "test".into(),
-            bound_asset: "USD".into(),
-            bound_loss: "5".into(),
             acting: vec!["kalshi".into()],
+            withdrawn_bound: None,
         },
     );
     append(
@@ -283,7 +282,7 @@ fn check_delayed_decision(
     for account in ["uncovered", COMPARISON_ACCOUNT] {
         let mut fork = crate::Desk::open_view_only(dir).unwrap();
         assert_eq!(fork.catch_up_limit(key.cut).unwrap(), key.cut);
-        let asset = fork.view().word().unwrap().bound_asset.clone();
+        let asset = exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
         assert_eq!(funding_basis(fork.view(), &asset)?.len(), 2);
         check_choice(fork.view(), manifest, certificate)?;
         let mut altered = certificate.clone();

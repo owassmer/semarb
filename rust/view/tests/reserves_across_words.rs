@@ -1,5 +1,5 @@
-//! Controlled interleaving of real keeper debit amounts. Cumulative exposure
-//! and principal occupation are different quantities in the same unit.
+//! Controlled interleaving of real keeper debit amounts. A reserve holds cash in
+//! its own pool, and a word names acting origins without touching any reserve.
 use exact::{
     decimal::{read, Exponents},
     name::{Asset, Scoped},
@@ -23,12 +23,10 @@ fn apply(v: &mut View, e: Event) {
         &e,
     );
 }
-fn word(v: &mut View, limit: &str, origins: &[&str]) {
+fn word(v: &mut View, origins: &[&str]) {
     apply(
         v,
         Event::WordStated {
-            bound_asset: usd(),
-            bound_loss: q(limit),
             acting: origins.iter().map(|s| s.to_string()).collect(),
         },
     );
@@ -62,48 +60,42 @@ fn dispatch(v: &mut View, o: &str, k: &str, outcome: DispatchOutcome) {
         },
     );
 }
+fn key(o: &str, k: &str) -> (String, String, String) {
+    (o.into(), "acct".into(), k.into())
+}
 #[test]
-fn one_word_across_venues_and_restarts() {
+fn reserves_belong_to_their_pools_and_no_word_moves_them() {
     let mut v = View::new();
-    let check =
-        |v: &View, g: &str, l: &str| v.check_shared_allocation("kalshi", &usd(), &q(g), &q(l));
-    assert!(check(&v, "0", "0").is_err());
-    word(&mut v, "50", &["pmus", "kalshi"]);
+    word(&mut v, &["pmus", "kalshi"]);
     submit(&mut v, "pmus", "a", "30", "4");
     dispatch(&mut v, "pmus", "a", DispatchOutcome::WireUncertain);
     submit(&mut v, "kalshi", "a", "5.3924", "5.3924");
     dispatch(&mut v, "kalshi", "a", DispatchOutcome::Accepted);
-    // A lost response and a confirmed order in separate accounts both count.
-    assert!(check(&v, "14.6076", "0").unwrap().is_zero());
-    assert!(check(&v, "14.6077", "0").is_err());
-    assert!(check(&v, "0", "40.6076").unwrap().is_zero());
-    assert!(check(&v, "0", "40.6077").is_err());
-    word(&mut v, "100", &["kalshi"]);
+    // A lost response and a confirmed order each hold their own pool's cash.
+    assert!(v.open_reserves()[&key("pmus", "a")].worst_debit == q("30"));
+    assert!(v.open_reserves()[&key("kalshi", "a")].worst_debit == q("5.3924"));
+    // A later word names the acting origins. It neither releases nor adds a reserve.
+    word(&mut v, &["kalshi"]);
+    assert_eq!(v.word().unwrap().acting, vec!["kalshi".to_string()]);
+    assert_eq!(v.open_reserves().len(), 2);
+    // A rejection replayed after an uncertain write does not clear it.
     dispatch(&mut v, "pmus", "a", DispatchOutcome::VenueRejected);
-    assert!(check(&v, "14.6077", "0").is_err());
-    word(&mut v, "35", &["kalshi"]);
-    assert!(check(&v, "0", "0").is_err());
-    assert!(v
-        .check_shared_allocation("pmus", &usd(), &Q::zero(), &Q::zero())
-        .is_err());
+    assert!(v.open_reserves()[&key("pmus", "a")].worst_debit == q("30"));
+    word(&mut v, &["pmus", "kalshi"]);
+    assert_eq!(v.word().unwrap().acting.len(), 2);
+    assert_eq!(v.word().unwrap().started_cut, 0);
+    assert_eq!(v.open_reserves().len(), 2);
 }
 #[test]
 fn refusal_tombstone_and_later_positive_evidence() {
     let mut v = View::new();
-    word(&mut v, "50", &["kalshi"]);
+    word(&mut v, &["kalshi"]);
     submit(&mut v, "kalshi", "k", "8", "2");
     dispatch(&mut v, "kalshi", "k", DispatchOutcome::PreSendRefused);
     assert!(v.has_client_order_id("kalshi", "acct", "k"));
     assert!(v.open_reserves().is_empty());
-    assert!(v
-        .check_shared_allocation("kalshi", &usd(), &q("50"), &q("50"))
-        .unwrap()
-        .is_zero());
     submit(&mut v, "kalshi", "k", "1", "1");
     dispatch(&mut v, "kalshi", "k", DispatchOutcome::Accepted);
-    let r = &v.open_reserves()[&("kalshi".into(), "acct".into(), "k".into())];
+    let r = &v.open_reserves()[&key("kalshi", "k")];
     assert!(r.original_debit == q("8"));
-    assert!(v
-        .check_shared_allocation("kalshi", &usd(), &q("1"), &q("1"))
-        .is_err());
 }

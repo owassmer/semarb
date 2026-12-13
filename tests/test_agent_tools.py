@@ -76,7 +76,7 @@ else:
 funded=Path('mandate').exists()
 if name=='capture' and funded:
     word=json.loads(Path(args[args.index('--word')+1]).read_bytes())
-    assert word['bound']=={'asset':{'code':'USD'},'loss':'50'}
+    assert sorted(word)==['acting','at','given_in','said','verifier']
     assert word['verifier']['custody_tape']==[170]*32
     assert word['verifier']['execution_plans']==[list(hashlib.sha256(Path('plan').read_bytes()).digest())]
     assert word['verifier']['sha256']==list(hashlib.sha256(Path('desk').read_bytes()).digest())
@@ -294,8 +294,8 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         cmd=release(root)
         path=root/'mandate'
         mandate={'tape':str(root/'tape'),'tape_sha256':'a'*64,'acting':['ibkr'],
-                 'said':'standing allocation','at':'2026-12-13','given_in':'operator',
-                 'bound':{'asset':{'code':'USD'},'loss':'50'},'replay_timeout_ns':10000000000}
+                 'said':'trade the full bankroll','at':'2026-12-13','given_in':'operator',
+                 'replay_timeout_ns':10000000000}
         path.write_text(json.dumps(mandate))
         cmd+=['--mandate',str(path),'--mandate-sha256',digest(path)]
         # A scoring-only plan is not a cash valuation.
@@ -310,6 +310,11 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         cmd[-1]=digest(path)
         p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
         assert p.returncode and b'authenticated feeds' in p.stderr and not (root/'starts').exists()
+        # A mandate that states an amount is not the standing mandate.
+        path.write_text(json.dumps(dict(mandate,bound={'asset':{'code':'USD'},'loss':'50'})))
+        cmd[-1]=digest(path)
+        p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
+        assert p.returncode and b'states an amount' in p.stderr and not (root/'starts').exists()
         path.write_text(json.dumps(mandate))
         cmd[-1]=digest(path)
         (root/'armed').touch();(root/'ready').touch()

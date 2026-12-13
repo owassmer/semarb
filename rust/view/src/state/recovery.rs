@@ -233,7 +233,6 @@ pub(super) struct Recoveries {
     // Once-only identity and sticky transport evidence survive disposition.
     contradicted: BTreeSet<ReserveKey>,
     // Identity of each loss already accrued from a negative fee/carry posting.
-    pub(super) charges: BTreeMap<(AccountKey, String), Q>,
 }
 
 /// A settlement can discharge several clients, but a position posting can
@@ -309,247 +308,71 @@ fn position_partition(
 }
 
 impl View {
-    /// Simultaneous loss and deployed-principal tests against a single word,
-    /// across all its keeper pools. Include only *unsent* legs in the proposal.
-    /// Neither a realized gain nor tightening the acting set replenishes room.
-    /// Pool solvency, exposure in other units, and any withdrawal or transfer
-    /// require separate checks. No FX rate or zero opening can be inferred.
-    pub fn check_shared_allocation(
-        &self,
-        origin: &str,
-        asset: &Asset,
-        additional_debit: &Q,
-        additional_loss: &Q,
-    ) -> Result<Q, String> {
-        let word = self.word().ok_or("missing shared word")?;
-        if word.bound_asset != *asset || !word.acting.iter().any(|o| o == origin) {
-            return Err("foreign word scope".into());
-        }
+    /// Every fill the keeper reports on an order this desk still holds a reserve for conforms
+    /// to that order's write-ahead intent: its listing, asset, side and intent, the submitted
+    /// quantity and limit, a price inside the limit, and no more in total than was submitted.
+    /// A fill on any other order in the account is not this desk's instruction and is not
+    /// judged here: it reaches the pool's cash through the venue's own balance.
+    pub fn check_own_fills(&self) -> Result<(), String> {
         if !self.recoveries.contradicted.is_empty() {
             return Err("contradictory custody evidence".into());
         }
-        let mut draws = Vec::new();
-        let mut covered = BTreeSet::new();
-        for (k, r) in &self.open_reserves {
-            if r.asset != *asset {
-                return Err("unconverted outstanding exposure".into());
-            }
-            draws.push(r.original_debit.clone());
-            covered.insert(k);
-        }
-        for (k, (unit, _)) in &self.committed_filled_loss {
-            if unit != asset || !covered.insert(k) {
-                return Err("unconverted or repeated filled exposure".into());
-            }
-            let (_, r) = self
-                .recoveries
-                .submitted
-                .get(k)
-                .ok_or("filled exposure lacks original WAL")?;
-            if r.asset != *asset {
-                return Err("filled exposure changed currency".into());
-            }
-            draws.push(r.original_debit.clone());
-        }
-        // Unknown open interest or an unassigned holding is not a free lot.
-        // The operator may narrow the acting set but cannot shrink the set of
-        // claims already being funded by this word.
-        let mut positions = BTreeMap::<(String, String, Key), BTreeSet<String>>::new();
-        for ledger in self.accounts.values().filter(|l| l.asset == *asset) {
-            if !ledger.conflicts.is_empty()
-                && (self.has_submissions(&ledger.origin, &ledger.account)
-                    || !ledger.fills.is_empty()
-                    || !ledger.orders.is_empty()
-                    || !ledger.order_cancellations.is_empty()
-                    || ledger.attested_hold.as_ref().is_some_and(|q| !q.is_zero()))
-            {
-                return Err("keeper conflict in shared allocation".into());
-            }
-            // A reconnect can deliver the keeper's entire archive after the
-            // word. A dated principal identifies a pre-word execution only
-            // through its retained occurrence and independently checked law.
-            let mut historical = BTreeSet::new();
-            let start = Int::of(Sign::Pos, Mag::from_u64(word.started_stamp.wall_ns));
-            let prior_delivery = self.preword_physical_orders(ledger, &start);
-            for (id, input) in &ledger.posting_inputs {
-                if input.kind != "execution_principal" {
-                    continue;
-                }
-                let Some(fill) = ledger.fills.get(&input.record_id) else {
+        let held = |key: &ReserveKey| {
+            self.open_reserves.contains_key(key) || self.committed_filled_loss.contains_key(key)
+        };
+        for ledger in self.accounts.values() {
+            let mut filled = BTreeMap::<ReserveKey, Vec<Q>>::new();
+            for f in ledger.fills.values() {
+                let Some(client) = self.order_id_to_client.get(&(
+                    ledger.origin.clone(),
+                    ledger.account.clone(),
+                    f.order_id.clone(),
+                )) else {
                     continue;
                 };
-                if input.order_id.as_ref() == Some(&fill.order_id)
-                    && input.listing == fill.listing
-                    && input
-                        .effective_at
-                        .as_ref()
-                        .is_some_and(|at| matches!(at.ticks_ns().compare(&start), Cmp::Less))
-                    && ledger.postings.get(id).is_some_and(|p| {
-                        p.effective_at == input.effective_at
-                            && conservation_admits(
-                                &self.check_recorded_posting(ledger, id, &p.amount),
-                            )
-                    })
+                let key = (ledger.origin.clone(), ledger.account.clone(), client.clone());
+                if !held(&key) {
+                    continue;
+                }
+                let (sent, r) = self
+                    .recoveries
+                    .submitted
+                    .get(&key)
+                    .ok_or("fill lacks original WAL")?;
+                let (qty, limit) = self
+                    .recoveries
+                    .limits
+                    .get(&key)
+                    .ok_or("fill lacks submitted quantity")?;
+                let order = ledger.orders.get(&f.order_id).ok_or("fill lacks order")?;
+                if f.cut <= *sent
+                    || order.cut <= *sent
+                    || r.listing.as_ref() != Some(&f.listing)
+                    || r.asset != ledger.asset
+                    || r.order_intent != Some(f.intent)
+                    || f.intent != order.intent
+                    || f.side != order.side
+                    || order.listing != f.listing
+                    || self.posting_order(&key) != Some(&f.order_id)
+                    || order.qty != *qty
+                    || order.limit != *limit
+                    || !f.qty.is_positive()
+                    || !fill_inside_limit(f, limit)
                 {
-                    historical.insert(&fill.trade_id);
+                    return Err("fill outside its order".into());
                 }
+                filled.entry(key).or_default().push(f.qty.clone());
             }
-            let client = |id: &str| {
-                self.order_id_to_client
-                    .get(&(ledger.origin.clone(), ledger.account.clone(), id.to_owned()))
-                    .map(|c| (ledger.origin.clone(), ledger.account.clone(), c.clone()))
-            };
-            for o in ledger.orders.values() {
-                if !o.terminal
-                    || o.cut >= word.started_cut
-                        && !prior_delivery.contains(o.order_id.as_str())
-                        && !matches!(
-                            ledger.check_order_cumulative(&o.order_id),
-                            Some(Cumulative::Agrees { .. })
-                        )
-                {
-                    let key = client(&o.order_id).ok_or("untracked keeper order")?;
-                    if !covered.contains(&key)
-                        && !(o.terminal && self.capital_release(&key).is_some())
-                    {
-                        return Err("order lacks shared reserve".into());
-                    }
-                }
-            }
-            let mut prior = BTreeSet::new();
-            let mut filled = BTreeMap::<&ReserveKey, Vec<Q>>::new();
-            for f in ledger.fills.values() {
-                let key = client(&f.order_id);
-                if let Some(k) = key.as_ref().and_then(|k| covered.get(k)).copied() {
-                    let (sent, r) = self
-                        .recoveries
-                        .submitted
-                        .get(k)
-                        .ok_or("fill lacks original WAL")?;
-                    let (qty, limit) = self
-                        .recoveries
-                        .limits
-                        .get(k)
-                        .ok_or("fill lacks submitted quantity")?;
-                    let order = ledger.orders.get(&f.order_id).ok_or("fill lacks order")?;
-                    if f.cut <= *sent
-                        || order.cut <= *sent
-                        || r.listing.as_ref() != Some(&f.listing)
-                        || r.asset != *asset
-                        || r.order_intent != Some(f.intent)
-                        || f.intent != order.intent
-                        || f.side != order.side
-                        || order.listing != f.listing
-                        || self.posting_order(k) != Some(&f.order_id)
-                        || order.qty != *qty
-                        || order.limit != *limit
-                        || !f.qty.is_positive()
-                        || !fill_inside_limit(f, limit)
-                    {
-                        return Err("fill outside original allocation".into());
-                    }
-                    filled.entry(k).or_default().push(f.qty.clone());
-                    positions
-                        .entry((
-                            ledger.origin.clone(),
-                            ledger.account.clone(),
-                            scoped_key(f.listing.id()),
-                        ))
-                        .or_default()
-                        .insert(f.trade_id.clone());
-                } else if key.as_ref().and_then(|k| self.capital_release(k)).is_none() {
-                    if prior_delivery.contains(f.order_id.as_str()) {
-                        continue;
-                    }
-                    if f.cut >= word.started_cut && !historical.contains(&f.trade_id) {
-                        return Err("untracked execution since word start".into());
-                    }
-                    prior.insert(scoped_key(f.listing.id()));
-                }
-            }
-            if !prior.is_empty() {
-                let groups = ledger.claim_cash()?;
-                for listing in prior {
-                    let group = groups.get(&listing).ok_or("missing prior claim")?;
-                    if !group.without_principal.is_empty()
-                        || !group.without_matching_commission.is_empty()
-                        || !ledger.discharged_units(group)
-                    {
-                        return Err("prior execution lacks complete disposition".into());
-                    }
-                }
-            }
-            for (key, fills) in filled {
+            for (key, fills) in &filled {
                 if !conservation_admits(&remaining_commitment(
                     &self.recoveries.limits[key].0,
-                    &sum_postings(&fills),
+                    &sum_postings(fills),
                 )) {
                     return Err("fills exceed submitted quantity".into());
                 }
             }
-            if let Some(q) = &ledger.attested_hold {
-                let gross = self
-                    .open_reserves
-                    .values()
-                    .filter(|r| {
-                        r.origin == ledger.origin
-                            && r.account == ledger.account
-                            && r.asset == *asset
-                    })
-                    .map(|r| r.original_debit.clone())
-                    .collect::<Vec<_>>();
-                if q.is_negative()
-                    || !conservation_admits(&remaining_commitment(&sum_postings(&gross), q))
-                {
-                    return Err("untracked native hold".into());
-                }
-            }
         }
-        for ((o, a), inventory) in self.all_account_positions() {
-            for (l, p) in &inventory.positions {
-                if let Some(trades) = positions.remove(&(o.clone(), a.clone(), l.clone())) {
-                    let ledger = self
-                        .account(o, a, asset)
-                        .ok_or("missing position funding pool")?;
-                    if !position_partition(ledger, inventory, l, &trades, &BTreeSet::new()) {
-                        return Err("position is not the partition of reserved fills".into());
-                    }
-                } else if p.attestation.as_ref().is_some_and(|mark| {
-                    !mark.qty.is_zero() && mark.asset.as_ref().is_none_or(|unit| unit == asset)
-                }) || !sum_postings(&p.postings.values().cloned().collect::<Vec<_>>())
-                    .is_zero()
-                {
-                    return Err("holding lacks original allocation".into());
-                }
-            }
-        }
-        if !positions.is_empty() {
-            return Err("reserved execution lacks inventory".into());
-        }
-        let incurred = match self.realized_losses.get(&scoped_key(asset.id())) {
-            Some(q) => q.clone(),
-            None => Q::zero(),
-        };
-        let gross = check_cumulative_loss_admission(
-            &word.bound_loss,
-            &sum_postings(&draws),
-            &Q::zero(),
-            &Q::zero(),
-            &incurred,
-            additional_debit,
-        );
-        let risk = self
-            .check_loss_room(origin, asset, additional_loss)
-            .ok_or("no loss authority")?;
-        match (gross, risk) {
-            (LossRoom::Within { remaining: g }, LossRoom::Within { remaining: r }) => Ok(g.min(&r)),
-            (LossRoom::Exceeded { .. } | LossRoom::Invalid { .. }, _) => {
-                Err("shared principal bound breached".into())
-            }
-            (LossRoom::Within { .. }, LossRoom::Exceeded { .. } | LossRoom::Invalid { .. }) => {
-                Err("shared loss bound breached".into())
-            }
-        }
+        Ok(())
     }
 
     /// A replayed rejection may not clear a previously uncertain or confirmed
@@ -962,36 +785,6 @@ impl View {
         })
     }
 
-    // Replace only matching provisional charges. The profit of another claim
-    // is never available to pay a loss, including after a correction or restart.
-    fn charge_cycle(&mut self, receipt: &CapitalRelease, revoke: bool) {
-        let charges = receipt
-            .cash
-            .postings
-            .keys()
-            .filter_map(|id| {
-                self.recoveries
-                    .charges
-                    .get(&(receipt.pool.clone(), id.clone()))
-                    .cloned()
-            })
-            .collect::<Vec<_>>();
-        let provisional = sum_postings(&charges);
-        let final_loss = receipt.cash.shortfall();
-        let (from, to) = if revoke {
-            (final_loss, provisional)
-        } else {
-            (provisional, final_loss)
-        };
-        let a = receipt.pool.2.clone();
-        let current = match self.realized_losses.get(&a) {
-            Some(loss) => loss.clone(),
-            None => Q::zero(),
-        };
-        self.realized_losses
-            .insert(a, sum_postings(&[current, from.neg(), to]));
-    }
-
     pub(super) fn refresh_recovery(&mut self, origin: &str, account: &str, cut: u64) {
         if !self.has_submissions(origin, account) {
             return;
@@ -1076,7 +869,6 @@ impl View {
         for i in revoked {
             self.recoveries.history[i].retracted_at = Some(cut);
             let r = self.recoveries.history[i].clone();
-            self.charge_cycle(&r, true);
             for (key, mut reserve) in r.reserves {
                 self.recoveries.active.remove(&key);
                 // The original order was terminal. Reopening the claim is
@@ -1089,7 +881,6 @@ impl View {
             }
         }
         for r in new {
-            self.charge_cycle(&r, false);
             for key in &r.clients {
                 self.open_reserves.remove(key);
                 self.committed_filled_loss.remove(key);

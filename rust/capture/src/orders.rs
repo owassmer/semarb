@@ -9,7 +9,7 @@
 //! 1. Exact endpoint allowlist (order creation/cancel endpoints only — zero withdrawals/transfers)
 //! 2. Unique `client_order_id` matching the JSON body field when present
 //! 3. Strictly positive `worst_debit` and `worst_loss`, verified against `exact::funding`
-//! 4. Origin & `asset` authorized by `word` (`view.check_loss_room` returns `LossRoom::Within`)
+//! 4. Origin acting under the standing `word`, which states no amount
 //! 5. Buying power verified (`view.check_funded` returns `Funded::Admits`)
 //! 6. Monotonic deadline checked BEFORE connect AND immediately BEFORE socket write begins
 //! 7. `Record::OrderIntent` committed durably via `F_FULLFSYNC` (`append_durable`) BEFORE any
@@ -30,7 +30,7 @@ use codec::order_wire::{decode_order_wire, OrderQtyWire};
 use exact::certificate::Verdict;
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::funding::{
-    binary_order_debit, linear_order_bounds, quote_buy_order_bounds, Funded, LossRoom, OrderSpec,
+    binary_order_debit, linear_order_bounds, quote_buy_order_bounds, Funded, OrderSpec,
 };
 use exact::instant::UtcInstant;
 use exact::name::{Asset, Scoped};
@@ -71,9 +71,6 @@ pub struct WordSpec {
     pub said: String,
     pub at: String,
     pub given_in: String,
-    pub bound_asset_code: String,
-    pub bound_loss_decimal: String,
-    pub bound_loss: Q,
     pub acting: Vec<String>,
     verifier: authority::Config,
 }
@@ -88,18 +85,10 @@ pub fn load_word(path: &Path) -> Result<WordSpec, String> {
         .as_str()
         .ok_or("word missing given_in")?
         .to_owned();
-    let bound_asset_code = val["bound"]["asset"]["code"]
-        .as_str()
-        .ok_or("word missing bound.asset.code")?
-        .to_owned();
-    let bound_loss_decimal = val["bound"]["loss"]
-        .as_str()
-        .ok_or("word missing bound.loss")?
-        .to_owned();
-    let bound_loss = read_decimal(bound_loss_decimal.as_bytes(), Exponents::None)
-        .ok_or_else(|| format!("invalid bound.loss decimal {bound_loss_decimal:?}"))?;
-    if !bound_loss.is_positive() {
-        return Err("word bound.loss must be strictly positive".to_owned());
+    // The bankroll is each acting account's venue-reported balance. A word that states an
+    // amount is not this mandate, and reading past the amount would misstate what was said.
+    if val.get("bound").is_some() {
+        return Err("word states an amount; the standing mandate has none".to_owned());
     }
     let acting_arr = val["acting"]
         .as_array()
@@ -119,9 +108,6 @@ pub fn load_word(path: &Path) -> Result<WordSpec, String> {
         said,
         at,
         given_in,
-        bound_asset_code,
-        bound_loss_decimal,
-        bound_loss,
         acting,
     })
 }
@@ -147,9 +133,8 @@ pub fn record_word(writer: &TapeWriter, word: &WordSpec) -> Result<(), String> {
             said: word.said.clone(),
             at: word.at.clone(),
             given_in: word.given_in.clone(),
-            bound_asset: word.bound_asset_code.clone(),
-            bound_loss: word.bound_loss_decimal.clone(),
             acting: word.acting.clone(),
+            withdrawn_bound: None,
         })
         .map_err(|err| format!("durable Record::Word failed: {err}"))?;
     Ok(())
@@ -1489,17 +1474,14 @@ fn handle_order(
         return;
     }
     if is_cancel {
-        // Risk-reducing cancel: admit whenever the origin/asset is authorized by `--word` AND
-        // `#![no_std]` `exact::certificate::check_cancel_relief` establishes non-increasing
-        // encumbrance (using derived active-order relief and/or explicit `post_cancel_encumbrance`,
-        // NEVER a tautological fallback) — even when free headroom or remaining `--word` room is `$0`!
-        let word_ok = match fold.view().word() {
-            Some(w) => {
-                w.acting.iter().any(|o| o == origin)
-                    && w.bound_asset.id().code() == asset.id().code()
-            }
-            None => false,
-        };
+        // Risk-reducing cancel: admit whenever the origin acts under the word AND `#![no_std]`
+        // `exact::certificate::check_cancel_relief` establishes non-increasing encumbrance (from
+        // derived active-order relief and/or explicit `post_cancel_encumbrance`), even when the
+        // pool has no free cash.
+        let word_ok = fold
+            .view()
+            .word()
+            .is_some_and(|w| w.acting.iter().any(|o| o == origin));
         if !word_ok {
             refuse_pre_send(
                 pending,
@@ -1508,7 +1490,7 @@ fn handle_order(
                 client_order_id,
                 origin,
                 account,
-                "origin_or_asset_not_permitted_by_word",
+                "origin_not_permitted_by_word",
             );
             return;
         }
@@ -1553,44 +1535,33 @@ fn handle_order(
             return;
         }
     } else {
-        match fold.view().check_loss_room(origin, &asset, &effective_loss) {
-            Some(LossRoom::Within { .. }) => {}
-            Some(LossRoom::Exceeded { .. }) => {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "word_loss_room_exceeded",
-                );
-                return;
-            }
-            Some(LossRoom::Invalid { .. }) => {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "word_loss_room_invalid",
-                );
-                return;
-            }
-            None => {
-                refuse_pre_send(
-                    pending,
-                    writer,
-                    stop,
-                    client_order_id,
-                    origin,
-                    account,
-                    "origin_or_asset_not_permitted_by_word",
-                );
-                return;
-            }
+        if !fold
+            .view()
+            .word()
+            .is_some_and(|w| w.acting.iter().any(|o| o == origin))
+        {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "origin_not_permitted_by_word",
+            );
+            return;
+        }
+        if fold.view().check_own_fills().is_err() {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "fill_contradicts_own_order",
+            );
+            return;
         }
         if !matches!(
             fold.view().check_pool_conservation(origin, account, &asset),

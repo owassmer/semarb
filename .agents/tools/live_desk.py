@@ -231,10 +231,11 @@ def verify(release, digest):
 
 
 def mandate_word(args):
-    """Bind the standing allocation to this tape, release and economic plan.
+    """Bind the standing mandate to this tape, release and economic plan.
 
-    The allocation is not recreated from a new schedule, the account's
-    current balance or the number of processes. Capture folds its full WAL.
+    The mandate names the acting origins and states no amount: the bankroll is
+    each acting account's balance as its venue reports it. Capture folds its
+    full WAL, so reserves and exposure carry across restarts.
     """
     if args.mandate is None and args.mandate_sha256 is None:
         return None
@@ -262,10 +263,10 @@ def mandate_word(args):
     if (not isinstance(acting, list) or not acting or not all(token(o) for o in acting)
             or len(set(acting)) != len(acting) or not set(acting) <= accounts):
         raise ValueError('mandate requires authenticated feeds for every acting origin')
-    if authorization['bound'] != {'asset': {'code': 'USD'}, 'loss': '50'}:
-        raise ValueError('mandate differs from the standing USD 50 allocation')
+    if 'bound' in authorization:
+        raise ValueError('mandate states an amount; the standing mandate has none')
     desk = args.release / 'desk'
-    word = {k: authorization[k] for k in ('said', 'at', 'given_in', 'bound', 'acting')}
+    word = {k: authorization[k] for k in ('said', 'at', 'given_in', 'acting')}
     word['verifier'] = {
         'path': str(desk), 'sha256': list(hashlib.sha256(desk.read_bytes()).digest()),
         'execution_plans': [list(bytes.fromhex(args.plan_sha256))],

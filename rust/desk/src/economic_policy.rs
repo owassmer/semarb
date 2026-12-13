@@ -582,9 +582,8 @@ fn activation(
         legs,
     };
     let asset=&input.pools.iter().find(|pool|pool.id==choice.instructions[0].pool_id).ok_or("missing price unit")?.asset;
-    if scoped_key(asset.id()) != p.unit
-        || input.authorized_loss_asset.as_ref().is_some_and(|mandate| mandate != asset) {
-        return Err("no funded conversion from this path to the mandate asset".into());
+    if scoped_key(asset.id()) != p.unit {
+        return Err("priced unit differs from the funding pool's asset".into());
     }
     let (principal,loss)=admission::requirements(view,&manifest,admission::Market{asset,evidence_cut:m.cut,valid_before_wall_ns,wires:&wires,books:&books,term_ids:&term_ids})?;
     report["treatment_feedback"]=e.feedback.evaluate(arm.id(),input.cut,&identified.transport.alpha)?;

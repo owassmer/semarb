@@ -87,8 +87,6 @@ fn seed_funded_kalshi_view() -> View {
         2,
         stamp(2),
         &Event::WordStated {
-            bound_asset: usd(),
-            bound_loss: Q::from_u64(100),
             acting: vec!["kalshi".to_owned(), "polymarket-us".to_owned()],
         },
     );

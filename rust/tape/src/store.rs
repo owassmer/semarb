@@ -3182,9 +3182,8 @@ mod tests {
             said: "test".into(),
             at: "test".into(),
             given_in: "test".into(),
-            bound_asset: "USD".into(),
-            bound_loss: "1".into(),
             acting: vec!["origin".into()],
+            withdrawn_bound: None,
         };
         let intent = |id: &str| Record::OrderIntent {
             client_order_id: id.into(),
@@ -3482,9 +3481,8 @@ mod tests {
                 said: "go".to_owned(),
                 at: "2026-12-10T00:00:00Z".to_owned(),
                 given_in: "test".to_owned(),
-                bound_asset: "USD".to_owned(),
-                bound_loss: "25".to_owned(),
                 acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
             })
             .expect("word");
         // Drop writer handles abruptly without close() (simulating SIGKILL / power loss), then

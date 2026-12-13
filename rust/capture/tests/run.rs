@@ -96,7 +96,6 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
             "said": "Test",
             "at": "2026-12-09T22:00:00Z",
             "given_in": "test",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "25.00" },
             "acting": ["kalshi"]
         }))
         .expect("json"),

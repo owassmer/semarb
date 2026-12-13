@@ -312,7 +312,6 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
             "said": "Test bound",
             "at": "2026-12-09T22:00:00Z",
             "given_in": "test",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "25.00" },
             "acting": ["kalshi"]
         }))
         .expect("json"),
@@ -320,16 +319,16 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     .expect("write word");
 
     // Pre-seed the tape with a prior run's Word + WireUncertain 20 USD order so startup replay
-    // must recover the existing 20 USD exposure (leaving only 5 USD room on the $25 word!).
+    // must recover the existing 20 USD reserve. No balance is attested in this drill, so no
+    // order is funded; the recovered reserve is read back from the tape at the end.
     {
         let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed open");
         w.append_durable(Record::Word {
             said: "Prior run".to_owned(),
             at: "2026-12-09T21:00:00Z".to_owned(),
             given_in: "test".to_owned(),
-            bound_asset: "USD".to_owned(),
-            bound_loss: "25.00".to_owned(),
             acting: vec!["kalshi".to_owned()],
+            withdrawn_bound: None,
         })
         .expect("seed word");
         w.append_durable(Record::OrderIntent {
@@ -400,7 +399,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     let submitter = tape::submission::Submitter::new(&dir);
     let now_mono = tape::clock::now().monotonic_ns;
 
-    // 1. Order for 6 USD exceeds remaining 5 USD room after replaying prior-ord (20/25)!
+    // 1. An order on a pool with no attested balance is refused before any byte is signed
     let r1 = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -427,7 +426,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         .expect_err("ord-1 must be refused");
     assert_eq!(
         r1.to_string(),
-        "submission refused: word_loss_room_exceeded"
+        "submission refused: account_conservation_refused"
     );
 
     // 2. Non-allowlisted withdrawal endpoint MUST be refused
@@ -482,8 +481,8 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         "submission refused: duplicate_client_order_id"
     );
 
-    // 3b. Adversarial check: after duplicate `prior-ord` refusal, a fresh $6.00 order MUST STILL
-    //     fail `word_loss_room_exceeded` (proving `prior-ord`'s $20 reserve was NOT wiped!).
+    // 3b. After the duplicate `prior-ord` refusal a fresh order is still refused. That the
+    //     refusal did not wipe `prior-ord`'s $20 reserve is checked on the tape below.
     let r_still_held = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -510,7 +509,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         .expect_err("prior-ord reserve must stay intact after duplicate refusal");
     assert_eq!(
         r_still_held.to_string(),
-        "submission refused: word_loss_room_exceeded"
+        "submission refused: account_conservation_refused"
     );
 
     // 3c. Adversarial wire-body tamper: caller declares $1.00 debit on a wire body that actually
@@ -565,7 +564,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         "submission refused: non_positive_debit_or_loss"
     );
 
-    // 5. Valid 5 USD order within remaining loss room fails on unproven balance
+    // 5. A well-formed 5 USD order fails on the unproven balance
     let r2 = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -636,11 +635,48 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
     assert!(saw_began);
     assert!(saw_word);
     assert!(saw_stopped);
-    assert_eq!(ord1_refusal.as_deref(), Some("word_loss_room_exceeded"));
+    assert_eq!(
+        ord1_refusal.as_deref(),
+        Some("account_conservation_refused")
+    );
     assert_eq!(
         ord2_refusal.as_deref(),
         Some("account_conservation_refused")
     );
+    // The prior run's uncertain write still holds its exact $20.00 after the restart, the
+    // duplicate refusal and four further refusals.
+    let mut fold = intake::Fold::new();
+    let mut reader = TapeReader::open(&dir).expect("reopen reader");
+    while let Some(env) = reader.read_next().expect("read") {
+        fold.take(&env);
+    }
+    let reserves = fold.view().open_reserves();
+    assert_eq!(reserves.len(), 1);
+    let held = &reserves[&("kalshi".to_owned(), String::new(), "prior-ord".to_owned())];
+    assert!(held.worst_debit == exact::decimal::read(b"20.00", exact::decimal::Exponents::None).expect("decimal"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_word_that_states_an_amount_is_refused_at_load() {
+    let dir = scratch("word-amount");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("word.json");
+    let mut word = json!({
+        "said": "USE IT", "at": "2026-12-13T00:00:00Z", "given_in": "test", "acting": ["kalshi"]
+    });
+    fs::write(&path, serde_json::to_vec(&word).expect("json")).expect("write");
+    // Without an amount the word is read through to its verifier, which this fixture omits.
+    let Err(unpinned) = crate::orders::load_word(&path) else {
+        panic!("fixture pins no verifier");
+    };
+    assert_eq!(unpinned.split(':').next(), Some("word requires pinned verifier"));
+    word["bound"] = json!({ "asset": { "registry": "asset", "code": "USD" }, "loss": "50" });
+    fs::write(&path, serde_json::to_vec(&word).expect("json")).expect("write");
+    let Err(stated) = crate::orders::load_word(&path) else {
+        panic!("a word that states an amount was loaded");
+    };
+    assert_eq!(stated, "word states an amount; the standing mandate has none");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -671,7 +707,6 @@ fn loopback_order_boundary_fault_injection_drill() {
             "said": "Loopback drill",
             "at": "2026-12-10T00:00:00Z",
             "given_in": "drill",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "20.00" },
             "acting": ["kalshi"]
         }))
         .expect("json"),
@@ -850,7 +885,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     let now = || tape::clock::now().monotonic_ns;
 
     // 1. Accepted order for $8.00 (10 contracts @ 0.50 -> body debit $5.20 <= $8.00 declared;
-    //    leaves $12.00 room on $20.00 word).
+    //    holds $8.00 of the pool's attested $50.00).
     let ok1 = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -973,7 +1008,7 @@ fn loopback_order_boundary_fault_injection_drill() {
     );
 
     // 4. Mid-flight disconnect after socket write for $10.00 -> WireUncertain (retains reserve!
-    //    Total committed is now $8 + $10 = $18 out of $20; $9 rejection + $11 expiry were freed!).
+    //    The pool now holds $8 + $10 = $18 of its $50; the $9 rejection and $11 expiry were freed!).
     let unc = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -1233,22 +1268,22 @@ fn loopback_order_boundary_fault_injection_drill() {
         w.close("partial").expect("close partial");
     }
 
-    // 6. Restart custodian on same tape dir with a WEAKER word ($50.00) -> MUST NOT weaken the
-    //    original $20.00 bound! Replayed exposure is $8 (filled partial) + $10 (WireUncertain)
-    //    = $18 out of $20, so a $3 order MUST STILL be refused!
-    let weaker_word = dir.join("word_weaker.json");
+    // 6. Restart the custodian on the same tape with a restated word. Replayed reserves are
+    //    $8 (filled partial) + $10 (WireUncertain). The partial fill is not yet in an attested
+    //    balance, so the pool does not reconcile and every new order on it MUST be refused; the
+    //    reserves that survived the restart are read back from the tape below.
+    let restated_word = dir.join("word_restated.json");
     fs::write(
-        &weaker_word,
+        &restated_word,
         serde_json::to_vec(&json!({
-            "said": "Attempted weaker restart",
+            "said": "Restated after restart",
             "at": "2026-12-10T00:05:00Z",
             "given_in": "drill",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "50.00" },
             "acting": ["kalshi"]
         }))
         .expect("json"),
     )
-    .expect("write weaker word");
+    .expect("write restated word");
     let mut host_overrides2 = BTreeMap::new();
     host_overrides2.insert("kalshi".to_owned(), format!("localhost:{port}"));
     let cfg2 = CaptureConfig {
@@ -1263,7 +1298,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         retain_closed_segments: None,
         archive_dir: None,
         blob_dir: None,
-        word_path: Some(weaker_word),
+        word_path: Some(restated_word),
         trust,
         enable_feeds: false,
     };
@@ -1278,8 +1313,8 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "asset": "USD",
                 "method": "POST",
                 "target": "/trade-api/v2/portfolio/events/orders",
-                "worst_debit": "3.00",
-                "worst_loss": "3.00",
+                "worst_debit": "33.00",
+                "worst_loss": "33.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-after-restart",
@@ -1293,14 +1328,32 @@ fn loopback_order_boundary_fault_injection_drill() {
             }))
             .expect("json"),
         )
-        .expect_err("cumulative exposure across restart must refuse $3 on $2 remaining room");
+        .expect_err("an unreconciled pool admits no new order after the restart");
     assert_eq!(
         r_over.to_string(),
-        "submission refused: word_loss_room_exceeded"
+        "submission refused: account_conservation_refused"
     );
 
     fs::write(&stop_file, b"stop").expect("stop 2");
     assert_eq!(runner2.join().expect("join 2").expect("run 2"), "stop_file");
+    {
+        let mut fold = intake::Fold::new();
+        let mut reader = TapeReader::open(&dir).expect("reopen after restart");
+        while let Some(env) = reader.read_next().expect("read") {
+            fold.take(&env);
+        }
+        let dollars = |s: &str| {
+            exact::decimal::read(s.as_bytes(), exact::decimal::Exponents::None).expect("decimal")
+        };
+        // Exactly the two outstanding orders hold cash: the partially filled one its $8.00 and
+        // the uncertain write its $10.00. The rejected and expired orders hold nothing.
+        let held = fold.view().open_reserves();
+        assert_eq!(held.len(), 2);
+        let of = |id: &str| &held[&("kalshi".to_owned(), "drill-key".to_owned(), id.to_owned())];
+        assert!(of("ord-accept-0").worst_debit == dollars("8.00"));
+        assert!(of("ord-accept-0").terminal_filled_cut.is_some());
+        assert!(of("ord-drop-0").worst_debit == dollars("10.00"));
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>) {
@@ -1312,7 +1365,6 @@ fn seed(dir: &std::path::Path) -> (CaptureConfig, TcpListener, Arc<ServerConfig>
             "said": "Keep-alive order pool drill",
             "at": "2026-12-11T03:00:00Z",
             "given_in": "keepalive-test",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "50.00" },
             "acting": ["kalshi"]
         }))
         .expect("json"),
@@ -1669,10 +1721,10 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
             );
             assert_eq!(
                 submitter
-                    .send(&command("over", "25.00", 5_000_000_000))
+                    .send(&command("over", "71.00", 5_000_000_000))
                     .expect_err("overbook")
                     .to_string(),
-                "submission refused: word_loss_room_exceeded"
+                "submission refused: insufficient_buying_power"
             );
             let sent = Instant::now();
             assert_eq!(

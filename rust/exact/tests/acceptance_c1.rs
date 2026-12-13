@@ -21,8 +21,8 @@ use exact::certificate::{
 };
 use exact::fees::{fill_fee, FeeSchedule, FeeTier};
 use exact::funding::{
-    binary_order_debit, check_cumulative_loss_admission, fill_debit, funded, linear_order_bounds,
-    quote_buy_order_bounds, tighten_loss_bound, Funded, FundingInvalid, LossInvalid, LossRoom,
+    binary_order_debit, fill_debit, funded, linear_order_bounds,
+    quote_buy_order_bounds, Funded, FundingInvalid,
     OrderSpec,
 };
 use exact::num::{Cmp, PosMag, PosQ, Sign, Q};
@@ -1112,7 +1112,7 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
 
     // 7. Off-tick price-improvement reserve protection, declarative fee schedules (FlatTicket,
     //    MinTicketPerContract, TieredNotional, CarryFinancing), in-kernel linear/quote order bounds,
-    //    positive `Funded::Invalid`/`LossRoom::Invalid` (zero `Unshown`), and 4-bucket loss check:
+    //    positive `Funded::Invalid` (zero `Unshown`), and the bankroll as the cumulative bound:
     let sched = FeeSchedule::Notional {
         rate: q_pos(100, 199),
         rounding: Rounding::Up,
@@ -1265,39 +1265,25 @@ fn c1_clearing_partial_fill_pools_cancel_transfer_voi_and_lp() {
             ..
         } if violation == Q::one()
     ));
-    // Positive `Funded::Invalid` and `LossRoom::Invalid` (zero `Unshown`!):
+    // Positive `Funded::Invalid` (zero `Unshown`!):
     assert!(
         funded(&Opt::None, &[], &Opt::Some { value: Q::one() })
             == Funded::Invalid {
                 reason: FundingInvalid::BalanceMissing
             }
     );
+    // The pool's venue-reported balance is the cumulative bound. Every outstanding reserve
+    // counts against it once, and the act that would take it below zero is short by exactly
+    // the excess.
+    let outstanding = [10u64, 20, 30, 15].map(|v| Opt::Some { value: Q::from_u64(v) });
+    let balance = Opt::Some { value: Q::from_u64(100) };
     assert!(
-        check_cumulative_loss_admission(
-            &q_neg(1, 1),
-            &Q::zero(),
-            &Q::zero(),
-            &Q::zero(),
-            &Q::zero(),
-            &Q::zero(),
-        ) == LossRoom::Invalid {
-            reason: LossInvalid::BoundNegative
-        }
+        funded(&balance, &outstanding, &Opt::Some { value: Q::from_u64(25) })
+            == Funded::Admits { left: Q::zero() }
     );
-
-    assert!(tighten_loss_bound(&Q::from_u64(50), &Q::from_u64(20)) == Opt::Some { value: Q::from_u64(20) });
-    assert!(tighten_loss_bound(&Q::from_u64(20), &Q::from_u64(50)) == Opt::Some { value: Q::from_u64(20) });
     assert!(
-        check_cumulative_loss_admission(
-            &Q::from_u64(100),
-            &Q::from_u64(10),
-            &Q::from_u64(20),
-            &Q::from_u64(30),
-            &Q::from_u64(15),
-            &Q::from_u64(25),
-        ) == LossRoom::Within {
-            remaining: Q::zero()
-        }
+        funded(&balance, &outstanding, &Opt::Some { value: Q::from_u64(26) })
+            == Funded::Short { by: Q::one() }
     );
 }
 

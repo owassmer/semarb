@@ -862,9 +862,8 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
             said: "go".to_owned(),
             at: "2026-12-09T00:00:00Z".to_owned(),
             given_in: "test".to_owned(),
-            bound_asset: "USD".to_owned(),
-            bound_loss: "50".to_owned(),
             acting: vec!["kalshi".to_owned()],
+            withdrawn_bound: None,
         })
         .expect("word");
     writer
@@ -923,12 +922,14 @@ fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
     let _ = fs::remove_dir_all(&dir);
 
     let usd = codec::num::usd_asset();
-    // Exact 30 USD reserve survived replay + WireUncertain -> only 20 USD remaining on $50 word!
-    assert!(
-        fold.view()
-            .check_loss_room("kalshi", &usd, &Q::from_u64(21))
-            == Some(exact::funding::LossRoom::Exceeded { over: Q::one() })
-    );
+    // The exact 30 USD reserve survived replay and the uncertain write.
+    let held = fold
+        .view()
+        .open_reserves()
+        .values()
+        .filter(|r| r.origin == "kalshi" && r.asset == usd)
+        .fold(Q::zero(), |sum, r| sum.add(&r.worst_debit));
+    assert!(held == Q::from_u64(30));
     assert_eq!(fold.view().forecasts().len(), 1);
     assert_eq!(fold.view().forecasts()[0].probabilities.len(), 2);
 }
@@ -1085,14 +1086,13 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         said: "live-vs-replay".to_owned(),
         at: "2026-12-10T08:00:00Z".to_owned(),
         given_in: "gate".to_owned(),
-        bound_asset: "USD".to_owned(),
-        bound_loss: "25.00".to_owned(),
         acting: vec![
             "kalshi".to_owned(),
             "polymarket-us".to_owned(),
             "coinbase".to_owned(),
             "ibkr".to_owned(),
         ],
+        withdrawn_bound: None,
     });
     feed_live(Record::OrderIntent {
         client_order_id: "eq-ord-1".to_owned(),
@@ -1495,14 +1495,13 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
                 said: "commit1-real".to_owned(),
                 at: "2026-12-10T18:00:00Z".to_owned(),
                 given_in: "gate".to_owned(),
-                bound_asset: "USD".to_owned(),
-                bound_loss: "25.00".to_owned(),
                 acting: vec![
                     "kalshi".to_owned(),
                     "polymarket-us".to_owned(),
                     "coinbase".to_owned(),
                     "ibkr".to_owned(),
                 ],
+                withdrawn_bound: None,
             })
             .expect("word");
         let _ = live_fold.take(&word_env);

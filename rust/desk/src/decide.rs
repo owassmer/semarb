@@ -23,7 +23,7 @@ use exact::certificate::{
     CertPoolEntry, RejectReason, Verdict, WitnessKind, WitnessLoc,
 };
 use exact::fees::{raw_quadratic_fee, FeeSchedule};
-use exact::funding::{binary_order_debit, linear_order_bounds, LossRoom, OrderSpec};
+use exact::funding::{binary_order_debit, linear_order_bounds, OrderSpec};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::{Cmp, Int, PosMag, PosQ, Sign, Q};
@@ -530,21 +530,10 @@ fn build_pool_context(view: &View) -> PoolContext {
     }
 }
 
-/// Compute remaining loss room authorized by `view.word()` (or shadow pool headroom when no word).
-fn effective_loss_room(view: &View, pool_ctx: &PoolContext, config: &DecideConfig) -> Q {
+/// The cash the pools hold free of reserves (or the shadow override).
+fn effective_loss_room(pool_ctx: &PoolContext, config: &DecideConfig) -> Q {
     if let Some(ref override_room) = config.shadow_room_override {
         return override_room.clone();
-    }
-    if let Some(word) = view.word() {
-        if let Some(first_origin) = word.acting.first() {
-            match view.check_loss_room(first_origin, &word.bound_asset, &Q::zero()) {
-                Some(LossRoom::Within { remaining }) => return remaining,
-                Some(LossRoom::Exceeded { .. } | LossRoom::Invalid { .. }) | None => {
-                    return Q::zero();
-                }
-            }
-        }
-        return Q::zero();
     }
     if pool_ctx.total_usd_headroom.is_positive() {
         pool_ctx.total_usd_headroom.clone()
@@ -987,24 +976,10 @@ fn evaluate_scope(
                         Verdict::Established { .. }
                     );
 
-                let total_worst_loss = decided_legs
-                    .iter()
-                    .fold(Q::zero(), |acc, l| acc.add(&l.worst_loss));
                 let word_admitted = match view.word() {
-                    Some(w) => {
-                        let acting_ok = decided_legs
-                            .iter()
-                            .all(|l| w.acting.iter().any(|a| a == &l.origin));
-                        let first_origin = decided_legs.first().map(|l| l.origin.as_str());
-                        acting_ok
-                            && match first_origin {
-                                Some(org) => matches!(
-                                    view.check_loss_room(org, &w.bound_asset, &total_worst_loss),
-                                    Some(LossRoom::Within { .. })
-                                ),
-                                None => false,
-                            }
-                    }
+                    Some(w) => decided_legs
+                        .iter()
+                        .all(|l| w.acting.iter().any(|a| a == &l.origin)),
                     None => false,
                 };
 
@@ -1128,7 +1103,7 @@ pub fn evaluate_semantic_clauses(
     config: &DecideConfig,
 ) -> Result<ScopeDecision, String> {
     let pool_ctx = build_pool_context(view);
-    let room = effective_loss_room(view, &pool_ctx, config);
+    let room = effective_loss_room(&pool_ctx, config);
     let eval_at = config
         .evaluation_time
         .clone()
@@ -1261,7 +1236,7 @@ pub fn inspect_scopes(
 ) -> DecisionSummary {
     let t_start = Instant::now();
     let pool_ctx = build_pool_context(view);
-    let room = effective_loss_room(view, &pool_ctx, config);
+    let room = effective_loss_room(&pool_ctx, config);
     let eval_at_opt = config
         .evaluation_time
         .clone()

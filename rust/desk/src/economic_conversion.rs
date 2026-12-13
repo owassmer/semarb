@@ -163,7 +163,6 @@ impl Indexed {
 
     fn returns(
         &self,
-        view: &View,
         menu: &PublicMenu,
         opportunity: &Q,
         scenario: Option<&ChargeScenario>,
@@ -181,30 +180,6 @@ impl Indexed {
             if let Some(case) = scenario.filter(|q| q.unit == vertex.asset) {
                 results.push(json!({"counterfactual":cost(&case.opening,Some(&case.rate))?}));
             }
-            let Some(word) = view.word().filter(|w| w.bound_asset == vertex.asset) else {
-                continue;
-            };
-            let mut row =
-                json!({"word_bound_as_hypothetical_opening":cost(&word.bound_loss,None)?});
-            match funding_basis(view, &vertex.asset) {
-                Err(why) => row["funding_requirement"] = json!(why),
-                Ok(accounts) => {
-                    let mut covered = Vec::new();
-                    for ledger in accounts.into_iter().filter(|a| a.origin == vertex.origin) {
-                        let mut basis = json!({"attested_cut":ledger.attested_cut});
-                        match spendable(view, ledger) {
-                            Err(why) => basis["requires"] = json!(why),
-                            Ok(cash) => basis["covered_opening"] = cost(&cash, None)?,
-                        }
-                        covered.push(basis);
-                    }
-                    if covered.is_empty() {
-                        row["funding_requirement"] = json!("independent pool at originating venue");
-                    }
-                    row["accounts"] = json!(covered);
-                }
-            }
-            results.push(row);
         }
         Ok(
             json!({"prices":results,"scope":"All registered limits and whole lots on chains returning to the opening asset, one order per physical book. Each leg spends only the preceding confirmed delivery. Unused intermediate assets get zero credit. The charge is a common fraction of gross quote, including fees, rounding and impact. Activation requires the actual charges, coverage and keeper releases."}),
@@ -262,8 +237,7 @@ impl Indexed {
             return Ok(row);
         };
         row["gross"] = self.illustrate(menu, &best);
-        let unit_bound =
-            opportunity.is_zero() || view.word().is_some_and(|w| w.bound_asset == vertex.asset);
+        let unit_bound = opportunity.is_zero();
         if unit_bound {
             row["all_costs_in_opening_units_strictly_below"] =
                 json!(ratio(&best.sizing.gain.sub(opportunity)));
@@ -323,7 +297,7 @@ impl Indexed {
         let mut result = json!({"sides":self.market.heads().len(),"potentials":prices,
             "product":ratio(&envelope.product),"power":route.len().max(1),"at":ordinals,
             "bound":"Gross at-limit product to this power is at most product raised to the leg count on every closed walk. Each rotation sizes that circuit with prior delivery usable before the next spend."});
-        result["return_to_funding_unit"] = self.returns(view, menu, opportunity, scenario)?;
+        result["return_to_funding_unit"] = self.returns(menu, opportunity, scenario)?;
         let mut resources = BTreeSet::new();
         if route
             .iter()

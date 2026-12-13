@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use exact::conservation::{remaining_commitment, sum_postings};
 use exact::decimal::Exponents;
-use exact::funding::{Funded, LossRoom};
+use exact::funding::Funded;
 use intake::order_wire::{
     decode_order_wire, encode_order_submission, OrderQtyWire, OutboundOrderIntent, TimeInForce,
 };
@@ -34,7 +34,6 @@ pub enum Limit {
     Cash(u64),
     Route(u64),
     Resource(u64),
-    CumulativeLoss,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -297,8 +296,7 @@ impl<'v> Reservations<'v> {
                     .push(order.worst_debit.clone());
                 uses.extend(order.route_uses.iter().cloned());
                 // A confirmed production environment is necessary but not enough:
-                // custody checks every account, the permitted origins and currency,
-                // and the one cumulative loss bound across the entire word.
+                // the pool must be conserved and hold the order's worst debit.
                 keeper &= matches!(
                     view.check_pool_conservation(&pool.origin, &pool.account, &pool.asset),
                     Verdict::Established { .. }
@@ -312,17 +310,6 @@ impl<'v> Reservations<'v> {
                         ),
                         Funded::Admits { .. }
                     );
-                match view.check_loss_room(&pool.origin, &pool.asset, &Q::zero()) {
-                    Some(LossRoom::Within { remaining })
-                        if Some(&remaining) == input.authorized_loss_room.as_ref() =>
-                    {
-                        claims
-                            .entry(Limit::CumulativeLoss)
-                            .or_default()
-                            .push(order.worst_debit.clone());
-                    }
-                    _ => keeper = false,
-                }
             }
             // Individually verify each alternative against prior reservations;
             // combining alternatives happens only at the atomic debit below.
@@ -355,9 +342,6 @@ impl<'v> Reservations<'v> {
                     None => {
                         let available = match key {
                             Limit::Cash(id) => capacity(&pools[&id].cash, &pools[&id].encumbrance)?,
-                            Limit::CumulativeLoss => {
-                                input.authorized_loss_room.clone().ok_or("missing word")?
-                            }
                             Limit::Route(id) => capacity(
                                 &input
                                     .routes

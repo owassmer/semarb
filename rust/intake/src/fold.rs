@@ -867,32 +867,17 @@ impl Fold {
                 self.ops.push(Op::DecisionReceipt { valuation: valuation.0 });
                 advance(&mut self.view, &mut self.ops, cut, stamp);
             }
-            Record::Word {
-                bound_asset,
-                bound_loss,
-                acting,
-                ..
-            } => {
+            Record::Word { acting, .. } => {
                 self.count.words += 1;
-                match codec::num::parse_q_str("desk", "word", "bound_loss", bound_loss) {
-                    Ok(loss_q) => {
-                        let ev = Event::WordStated {
-                            bound_asset: Asset::of(Scoped::of(b"asset", bound_asset.as_bytes())),
-                            bound_loss: loss_q,
-                            acting: acting.clone(),
-                        };
-                        if keep(&ev) {
-                            apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
-                        } else {
-                            advance(&mut self.view, &mut self.ops, cut, stamp);
-                        }
-                        events.push(ev);
-                    }
-                    Err(err) => {
-                        advance(&mut self.view, &mut self.ops, cut, stamp);
-                        decode_error = Some(err);
-                    }
+                let ev = Event::WordStated {
+                    acting: acting.clone(),
+                };
+                if keep(&ev) {
+                    apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
+                } else {
+                    advance(&mut self.view, &mut self.ops, cut, stamp);
                 }
+                events.push(ev);
             }
             Record::OrderIntent {
                 client_order_id,

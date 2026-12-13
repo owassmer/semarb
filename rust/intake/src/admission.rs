@@ -9,7 +9,7 @@ use codec::order_wire::{
 };
 use exact::certificate::Verdict;
 use exact::conservation::sum_postings;
-use exact::funding::{Funded, LossRoom, OrderSpec};
+use exact::funding::{Funded, OrderSpec};
 use exact::num::{Cmp, Mag, Q};
 use exact::opt::Opt;
 use exact::schema::Side;
@@ -166,8 +166,16 @@ fn current(
     if m.legs.iter().any(|leg| !word.acting.contains(&leg.origin)) {
         return Err("unauthorized roster origin".into());
     }
-    let asset = &word.bound_asset;
-    let (principal, losses) = native(
+    view.check_own_fills()?;
+    // The roster names its own unit on every wire. `native` holds each wire to it and funds
+    // every (origin, account) from that pool's venue-reported cash net of its open reserves.
+    let unit = c
+        .wires
+        .first()
+        .and_then(|w| w["asset"].as_str())
+        .ok_or("roster names no unit")?;
+    let asset = &exact::name::Asset::of(exact::name::Scoped::of(b"asset", unit.as_bytes()));
+    native(
         view,
         m,
         Market {
@@ -183,18 +191,6 @@ fn current(
         wal,
         Some((law, c.funding_basis_sha256)),
     )?;
-    // Each removal was independently tied to an active predecessor and
-    // checked for nonincreasing exposure. It spends no additional room.
-    if c.wires.iter().all(|w| w.get("cancellation").is_some()) {
-        return Ok(());
-    }
-    view.check_shared_allocation(&m.legs[leg].origin, asset, &principal, &losses)?;
-    if !matches!(
-        view.check_loss_room(&m.legs[leg].origin, asset, &losses),
-        Some(LossRoom::Within { .. })
-    ) {
-        return Err("remaining basket loss shortfall".into());
-    }
     Ok(())
 }
 

@@ -283,11 +283,7 @@ pub fn measure(
                 view.check_funded(&b.origin, &b.account, &b.asset, &draw),
                 Funded::Admits { .. }
             );
-            let shared = match view.check_shared_allocation(&b.origin, &b.asset, &cap, &cap) {
-                Ok(room) => json!({"remaining":qs(&room)}),
-                Err(reason) => json!({"refused":reason}),
-            };
-            checks.push(json!({"pool":b.id,"debit":qs(&draw),"headroom":qs(room),"conserved":b.conservation_established,"production":b.evidence["capital_environment"]=="production","account_funded":funded,"shared_limit":shared}));
+            checks.push(json!({"pool":b.id,"debit":qs(&draw),"headroom":qs(room),"conserved":b.conservation_established,"production":b.evidence["capital_environment"]=="production","account_funded":funded}));
         }
         // Pure stress: the full debit is unavailable at the comparison
         // horizon. No mark, redemption, return of principal or informative

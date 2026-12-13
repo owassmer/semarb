@@ -22,9 +22,7 @@ use exact::conservation::{
 };
 use exact::cumulative::{cumulative, Cumulative};
 use exact::fees::{reconcile_cash, CashCheck};
-use exact::funding::{
-    check_cumulative_loss_admission, funded, tighten_loss_bound, Funded, FundingInvalid, LossRoom,
-};
+use exact::funding::{funded, Funded, FundingInvalid};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
 use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
@@ -697,8 +695,8 @@ impl AccountLedger {
 
     /// Re-evaluate every settlement claim on `listing_key` against the ledger's recorded four-way
     /// fills, binding cash application strictly once causal fill intents establish the discharged
-    /// `(yes_claim, no_claim)` decomposition. Returns updated `(posting_id, effective_at, cut,
-    /// applied_cash_opt)` entries so `--word` loss tracking stays exact and order-independent.
+    /// `(yes_claim, no_claim)` decomposition. Returns the updated `(posting_id, effective_at,
+    /// cut, applied_cash_opt)` entries.
     fn reconcile_settlement_claims_for(
         &mut self,
         listing_key: &Key,
@@ -1196,15 +1194,13 @@ pub enum SourceResolution {
     Unacquired,
 }
 
-/// Operator authorization word governing live trading exposure (monotone-tightening across
-/// restarts: a subsequent authorization can tighten the bound or restrict venues, never weaken).
+/// The operator's standing mandate: the origins the desk acts on, and where the mandate began.
+/// It states no amount. What an order may commit is what its pool holds, by
+/// [`View::check_funded`]. The latest word states the acting origins.
 #[derive(Clone)]
 pub struct WordState {
-    pub bound_asset: Asset,
-    pub bound_loss: Q,
     pub acting: Vec<String>,
     pub started_cut: u64,
-    pub started_stamp: Stamp,
 }
 
 /// Active worst-case cash & loss reserve held against an open, unproven, or filled-awaiting-balance
@@ -1425,9 +1421,6 @@ pub struct View {
     /// Account-private lifecycle transitions (e.g. order-group updates) keyed strictly by
     /// `(origin, account, target_key)` — never merged into public `lifecycle_signals`.
     account_lifecycles: BTreeMap<AccountTermKey, Vec<LifecycleRecord>>,
-    /// Per-settlement realized-loss contribution already reflected in `realized_losses`, so
-    /// order-independent settlement-claim binding never double-counts `--word` exposure.
-    settlement_word_losses: BTreeMap<(String, String, Key, String), Q>,
     /// Source-attributed, effective-dated venue terms loaded from `rows/sources/*.json` or tape,
     /// keyed by `(origin, term_id)`.
     venue_terms: BTreeMap<(String, String), VenueTermRecord>,
@@ -1480,9 +1473,6 @@ pub struct View {
     /// Cumulative worst-case loss committed by filled orders that already exited `open_reserves`,
     /// preserving the `--word` loss bound across terminal fills and restarts.
     committed_filled_loss: BTreeMap<ReserveKey, (Asset, Q)>,
-    /// Realized fee/funding/liquidation/settlement losses accrued since `word.started_cut`, keyed
-    /// by `asset_key` (never double-counting open or unresolved filled order reserves).
-    realized_losses: BTreeMap<Key, Q>,
     forecasts: Vec<ForecastRecord>,
     trade_prints: u64,
 }
@@ -2341,56 +2331,6 @@ impl View {
                                 cut,
                             },
                         );
-                        // Accrue realized loss-bearing cash postings occurring on or after the
-                        // active `--word` authorization window into bucket 4 (`realized_loss`).
-                        // When `effective_at` is present, gate on `effective_at >= started_stamp`
-                        // so pre-word historical backfills never falsely drain live `--word` room.
-                        if let Some(ref w) = self.word {
-                            let started_ns =
-                                Int::of(Sign::Pos, Mag::from_u64(w.started_stamp.wall_ns));
-                            let in_window = match effective_at {
-                                Some(ts) => {
-                                    !matches!(ts.ticks_ns().compare(&started_ns), Cmp::Less)
-                                }
-                                None => cut >= w.started_cut,
-                            };
-                            let origin_acting = w.acting.iter().any(|o| o == origin);
-                            if in_window
-                                && origin_acting
-                                && scoped_key(asset.id()) == scoped_key(w.bound_asset.id())
-                                && amount.is_negative()
-                                && matches!(
-                                    kind.as_str(),
-                                    "fee"
-                                        | "fill_fee"
-                                        | "trade_fee"
-                                        | "deposit_fee"
-                                        | "commission"
-                                        | "funding"
-                                        | "interest"
-                                        | "liquidation"
-                                        | "realized_loss"
-                                        | "variation_margin"
-                                        | "settlement_debit"
-                                        | "realized_pnl"
-                                        | "position_resolution"
-                                )
-                            {
-                                let akey = scoped_key(asset.id());
-                                let prev = match self.realized_losses.get(&akey) {
-                                    Some(q) => q.clone(),
-                                    None => Q::zero(),
-                                };
-                                self.recoveries.charges.insert(
-                                    (
-                                        (origin.clone(), account.clone(), akey.clone()),
-                                        posting_id.clone(),
-                                    ),
-                                    amount.neg(),
-                                );
-                                self.realized_losses.insert(akey, prev.add(&amount.neg()));
-                            }
-                        }
                     }
                 }
             }
@@ -2470,7 +2410,6 @@ impl View {
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
                 let listing_key = scoped_key(listing.id());
-                let mut settlement_updates = Vec::new();
                 {
                     let ledger = self.accounts.entry(key).or_insert_with(|| {
                         AccountLedger::new(origin.clone(), account.clone(), asset.clone())
@@ -2510,8 +2449,7 @@ impl View {
                                     .execution_postings
                                     .insert(id.clone(), (order_id.clone(), trade_id.clone()));
                             }
-                            settlement_updates =
-                                ledger.reconcile_settlement_claims_for(&listing_key);
+                            ledger.reconcile_settlement_claims_for(&listing_key);
                             // Protect against terminal-before-fills out-of-order venue streams (e.g.
                             // Kalshi) WITHOUT prematurely releasing buying-power reserves on a
                             // non-terminal partial fill!
@@ -2546,17 +2484,6 @@ impl View {
                             }
                         }
                     }
-                }
-                for (posting_id, effective_at, post_cut, applied) in settlement_updates {
-                    self.sync_settlement_word_loss(
-                        origin,
-                        account,
-                        asset,
-                        &posting_id,
-                        effective_at.as_ref(),
-                        post_cut,
-                        applied.as_ref(),
-                    );
                 }
             }
             Event::OrderState {
@@ -2860,41 +2787,19 @@ impl View {
                     self.top_quotes.retain(|(o, _), _| o != origin);
                 }
             }
-            Event::WordStated {
-                bound_asset,
-                bound_loss,
-                acting,
-            } => {
+            Event::WordStated { acting } => {
                 self.decision_receipt = None;
-                // Monotone across restarts: first valid authorization establishes the run's word;
-                // any subsequent `--word` on the same asset can ONLY tighten `bound_loss` via
-                // `#![no_std]` `exact::funding::tighten_loss_bound` and restrict `acting`, NEVER
-                // weaken the active bound or reset exposure.
-                if bound_loss.is_positive() && !acting.is_empty() {
+                // The first word starts the mandate. Each later word restates the acting
+                // origins. Reserves and exposure are ledger state and are untouched by a word.
+                if !acting.is_empty() {
                     match &mut self.word {
                         None => {
                             self.word = Some(WordState {
-                                bound_asset: bound_asset.clone(),
-                                bound_loss: bound_loss.clone(),
                                 acting: acting.clone(),
                                 started_cut: cut,
-                                started_stamp: stamp,
                             });
                         }
-                        Some(existing)
-                            if scoped_key(existing.bound_asset.id())
-                                == scoped_key(bound_asset.id()) =>
-                        {
-                            if let Opt::Some { value: tightened } =
-                                tighten_loss_bound(&existing.bound_loss, bound_loss)
-                            {
-                                existing.bound_loss = tightened;
-                            }
-                            existing
-                                .acting
-                                .retain(|o| acting.iter().any(|next| next == o));
-                        }
-                        Some(_) => {}
+                        Some(existing) => existing.acting = acting.clone(),
                     }
                 }
             }
@@ -4097,73 +4002,9 @@ impl View {
                     }
                 }
                 if changed_claim {
-                    let updates = ledger.reconcile_settlement_claims_for(&listing_key);
-                    for (pid, eff_at, post_cut, applied) in updates {
-                        self.sync_settlement_word_loss(
-                            origin,
-                            account,
-                            asset,
-                            &pid,
-                            eff_at.as_ref(),
-                            post_cut,
-                            applied.as_ref(),
-                        );
-                    }
+                    ledger.reconcile_settlement_claims_for(&listing_key);
                 }
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sync_settlement_word_loss(
-        &mut self,
-        origin: &str,
-        account: &str,
-        asset: &Asset,
-        posting_id: &str,
-        effective_at: Option<&UtcInstant>,
-        post_cut: u64,
-        applied: Option<&Q>,
-    ) {
-        let Some(ref w) = self.word else {
-            return;
-        };
-        let akey = scoped_key(asset.id());
-        if !w.acting.iter().any(|o| o == origin) || akey != scoped_key(w.bound_asset.id()) {
-            return;
-        }
-        let started_ns = Int::of(Sign::Pos, Mag::from_u64(w.started_stamp.wall_ns));
-        let in_window = match effective_at {
-            Some(ts) => !matches!(ts.ticks_ns().compare(&started_ns), Cmp::Less),
-            None => post_cut >= w.started_cut,
-        };
-        let new_loss = match applied {
-            Some(amt) if in_window && amt.is_negative() => amt.neg(),
-            _ => Q::zero(),
-        };
-        let skey = (
-            origin.to_owned(),
-            account.to_owned(),
-            akey.clone(),
-            posting_id.to_owned(),
-        );
-        let prev_loss = match self.settlement_word_losses.get(&skey) {
-            Some(q) => q.clone(),
-            None => Q::zero(),
-        };
-        if prev_loss == new_loss {
-            return;
-        }
-        let total_prev = match self.realized_losses.get(&akey) {
-            Some(q) => q.clone(),
-            None => Q::zero(),
-        };
-        self.realized_losses
-            .insert(akey, total_prev.sub(&prev_loss).add(&new_loss));
-        if new_loss.is_zero() {
-            self.settlement_word_losses.remove(&skey);
-        } else {
-            self.settlement_word_losses.insert(skey, new_loss);
         }
     }
 
@@ -6476,59 +6317,6 @@ impl View {
         check_cancel_relief(&cash, &existing_enc, post_cancel_encumbrance)
     }
 
-    /// Exact operator `--word` cumulative worst-case loss admission across all four custody
-    /// buckets (open orders, unresolved filled exposure, wire-uncertain orders, and realized
-    /// losses), delegating directly to `#![no_std]` `exact::funding::check_cumulative_loss_admission`.
-    pub fn check_loss_room(
-        &self,
-        origin: &str,
-        asset: &Asset,
-        candidate_worst_loss: &Q,
-    ) -> Option<LossRoom> {
-        let word = self.word.as_ref()?;
-        if !word.acting.iter().any(|o| o == origin) {
-            return None;
-        }
-        let bound_key = scoped_key(word.bound_asset.id());
-        if scoped_key(asset.id()) != bound_key {
-            return None;
-        }
-        let mut open_order_loss = Q::zero();
-        let mut unresolved_filled_loss = Q::zero();
-        let mut wire_uncertain_loss = Q::zero();
-        for reserve in self.open_reserves.values() {
-            if scoped_key(reserve.asset.id()) == bound_key {
-                if reserve.terminal_filled_cut.is_some() {
-                    unresolved_filled_loss = unresolved_filled_loss.add(&reserve.worst_loss);
-                } else if matches!(
-                    reserve.dispatch_status,
-                    Some(DispatchOutcome::WireUncertain)
-                ) {
-                    wire_uncertain_loss = wire_uncertain_loss.add(&reserve.worst_loss);
-                } else {
-                    open_order_loss = open_order_loss.add(&reserve.worst_loss);
-                }
-            }
-        }
-        for (res_asset, loss) in self.committed_filled_loss.values() {
-            if scoped_key(res_asset.id()) == bound_key {
-                unresolved_filled_loss = unresolved_filled_loss.add(loss);
-            }
-        }
-        let realized_loss = match self.realized_losses.get(&bound_key) {
-            Some(v) => v.clone(),
-            None => Q::zero(),
-        };
-        Some(check_cumulative_loss_admission(
-            &word.bound_loss,
-            &open_order_loss,
-            &unresolved_filled_loss,
-            &wire_uncertain_loss,
-            &realized_loss,
-            candidate_worst_loss,
-        ))
-    }
-
     fn epoch_of(&self, origin: &str) -> u64 {
         match self.origin_epoch.get(origin) {
             Some(&e) => e,
@@ -6646,10 +6434,6 @@ mod tests {
                 value: debit.clone(),
             },
         )
-    }
-
-    fn btc() -> Asset {
-        Asset::of(Scoped::of(b"asset", b"BTC"))
     }
 
     fn mkt(code: &str) -> Agreement {
@@ -7027,30 +6811,26 @@ mod tests {
     }
 
     #[test]
-    fn word_is_immutable_and_reserves_survive_wire_uncertainty_and_terminal_fills() {
+    fn a_word_names_acting_origins_and_reserves_survive_wire_uncertainty_and_terminal_fills() {
         let mut view = View::new();
         view.apply(
             0,
             stamp(1),
             &Event::WordStated {
-                bound_asset: usd(),
-                bound_loss: Q::from_u64(50),
                 acting: vec!["kalshi".to_owned()],
             },
         );
-        // Attempted mid-run escalation is ignored
+        // A restated word leaves the start of the mandate where it was
         view.apply(
             1,
             stamp(2),
             &Event::WordStated {
-                bound_asset: usd(),
-                bound_loss: Q::from_u64(500),
                 acting: vec!["kalshi".to_owned()],
             },
         );
-        assert!(view.word().expect("word").bound_loss == Q::from_u64(50));
-        // Wrong asset rejected
-        assert!(view.check_loss_room("kalshi", &btc(), &Q::one()).is_none());
+        let word = view.word().expect("word");
+        assert_eq!(word.acting, vec!["kalshi".to_owned()]);
+        assert_eq!(word.started_cut, 0);
 
         view.apply(
             2,
@@ -7142,10 +6922,6 @@ mod tests {
                 == Funded::Short {
                     by: Q::from_u64(40)
                 }
-        );
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(11))
-                == Some(LossRoom::Exceeded { over: Q::one() })
         );
     }
 
@@ -7407,42 +7183,36 @@ mod tests {
     }
 
     #[test]
-    fn monotone_word_tightening_four_bucket_loss_and_cancel_relief() {
+    fn the_latest_word_names_the_acting_origins_and_cancel_relief_survives_a_shortfall() {
         let mut view = View::new();
-        // Establish initial `--word` at $50 across kalshi + pmus
+        // The first word acts on kalshi and pmus
         view.apply(
             0,
             stamp(1),
             &Event::WordStated {
-                bound_asset: usd(),
-                bound_loss: Q::from_u64(50),
                 acting: vec!["kalshi".to_owned(), "pmus".to_owned()],
             },
         );
-        // Tightening to $30 and restricting to kalshi only MUST take effect
+        // A later word naming kalshi alone takes effect
         view.apply(
             1,
             stamp(2),
             &Event::WordStated {
-                bound_asset: usd(),
-                bound_loss: Q::from_u64(30),
                 acting: vec!["kalshi".to_owned()],
             },
         );
-        // Attempting to weaken back to $100 and re-add pmus MUST NOT weaken bound or widen acting
+        assert_eq!(view.word().expect("word active").acting, vec!["kalshi".to_owned()]);
+        // And the next word, naming both again, is the mandate from then on
         view.apply(
             2,
             stamp(3),
             &Event::WordStated {
-                bound_asset: usd(),
-                bound_loss: Q::from_u64(100),
                 acting: vec!["kalshi".to_owned(), "pmus".to_owned()],
             },
         );
         let word = view.word().expect("word active");
-        assert!(word.bound_loss == Q::from_u64(30));
-        assert_eq!(word.acting, vec!["kalshi".to_owned()]);
-        assert!(view.check_loss_room("pmus", &usd(), &Q::one()).is_none());
+        assert_eq!(word.acting, vec!["kalshi".to_owned(), "pmus".to_owned()]);
+        assert_eq!(word.started_cut, 0);
 
         // Bucket 1 (open order): $8
         view.apply(
@@ -7589,18 +7359,6 @@ mod tests {
             },
         );
 
-        // Total across all 4 buckets = 8 + 6 + 7 + 4 = $25 against $30 bound -> $5 remaining!
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(5))
-                == Some(LossRoom::Within {
-                    remaining: Q::zero()
-                })
-        );
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(6))
-                == Some(LossRoom::Exceeded { over: Q::one() })
-        );
-
         // Risk-reducing cancel remains available despite the conservation halt and cash shortfall.
         assert!(
             funding_capacity(&view, "kalshi", "a", &usd(), &Q::one())
@@ -7620,11 +7378,7 @@ mod tests {
     }
 
     #[test]
-    fn bucket4_real_codec_kinds_effective_at_and_kalshi_terminal_before_fills() {
-        use exact::instant::{Precision, UtcInstant};
-        use exact::name::{Clock, Scoped};
-        use exact::num::PosMag;
-
+    fn kalshi_terminal_before_fills_keeps_the_reserve() {
         let mut view = View::new();
         let word_wall_ns = 1_765_000_000_000_000_000u64;
         let word_stamp = Stamp {
@@ -7635,8 +7389,6 @@ mod tests {
             1,
             word_stamp,
             &Event::WordStated {
-                bound_asset: usd(),
-                bound_loss: Q::from_u64(20),
                 acting: vec![
                     "kalshi".to_owned(),
                     "polymarket-us".to_owned(),
@@ -7644,86 +7396,9 @@ mod tests {
                 ],
             },
         );
-        let clock = Clock::of(Scoped::of(b"clock", b"utc"));
-        let ns_prec = Precision::of(PosMag::one());
-        let before_word = UtcInstant::on(
-            clock.clone(),
-            Int::of(Sign::Pos, Mag::from_u64(word_wall_ns - 60_000_000_000)),
-            ns_prec.clone(),
-        );
-        let after_word = UtcInstant::on(
-            clock,
-            Int::of(Sign::Pos, Mag::from_u64(word_wall_ns + 5_000_000_000)),
-            ns_prec,
-        );
-
-        // Pre-word historical Coinbase backfill (`effective_at < started_stamp`) MUST NOT drain `--word`!
-        view.apply(
-            2,
-            Stamp {
-                wall_ns: word_wall_ns + 10,
-                monotonic_ns: 1_010,
-            },
-            &Event::CashPosting {
-                origin: "coinbase".to_owned(),
-                account: "cb".to_owned(),
-                asset: usd(),
-                posting_id: "cb-hist-1".to_owned(),
-                amount: Q::from_u64(15).neg(),
-                kind: "commission".to_owned(),
-                effective_at: Some(before_word),
-            },
-        );
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(20))
-                == Some(LossRoom::Within {
-                    remaining: Q::zero()
-                })
-        );
-
-        // Real codec loss kinds AFTER word start (`fill_fee`, `deposit_fee`, `trade_fee`, negative `position_resolution`):
-        for (idx, (origin, kind)) in [
-            ("kalshi", "fill_fee"),
-            ("kalshi", "deposit_fee"),
-            ("polymarket-us", "trade_fee"),
-            ("polymarket-us", "position_resolution"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let idx_u64 = u64::try_from(idx).expect("idx fits u64");
-            view.apply(
-                3 + idx_u64,
-                Stamp {
-                    wall_ns: word_wall_ns + 100 + idx_u64,
-                    monotonic_ns: 1_100 + idx_u64,
-                },
-                &Event::CashPosting {
-                    origin: (*origin).to_owned(),
-                    account: "a".to_owned(),
-                    asset: usd(),
-                    posting_id: format!("p-{idx}"),
-                    amount: Q::from_u64(1).neg(),
-                    kind: (*kind).to_owned(),
-                    effective_at: Some(after_word.clone()),
-                },
-            );
-        }
-        // $4 realized across the 4 real codec kinds -> $16 left out of $20!
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(16))
-                == Some(LossRoom::Within {
-                    remaining: Q::zero()
-                })
-        );
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(17))
-                == Some(LossRoom::Exceeded { over: Q::one() })
-        );
-
         // Kalshi terminal-before-fills protection:
         // Submit $10 order -> terminal OrderState(filled=0) arrives FIRST -> late Fill arrives SECOND.
-        // The $10 worst_loss MUST be immediately restored into committed_filled_loss!
+        // The order's reserve MUST still hold its $10 once the late fill arrives!
         view.apply(
             10,
             Stamp {
@@ -7787,17 +7462,10 @@ mod tests {
                 fee: Q::zero(),
             },
         );
-        // Total exposure is now $4 realized + $10 restored filled loss = $14 -> only $6 left!
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(6))
-                == Some(LossRoom::Within {
-                    remaining: Q::zero()
-                })
-        );
-        assert!(
-            view.check_loss_room("kalshi", &usd(), &Q::from_u64(7))
-                == Some(LossRoom::Exceeded { over: Q::one() })
-        );
+        let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
+        let reserve = view.open_reserves().get(&key).expect("reserve still held");
+        assert!(reserve.worst_debit == Q::from_u64(10));
+        assert!(reserve.terminal_filled_cut.is_some());
     }
 
     #[test]

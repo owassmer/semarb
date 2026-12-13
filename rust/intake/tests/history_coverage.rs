@@ -217,8 +217,6 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         8,
         stamp,
         &view::Event::WordStated {
-            bound_asset: asset.clone(),
-            bound_loss: exact::num::Q::one(),
             acting: vec!["polymarket-us".into()],
         },
     );

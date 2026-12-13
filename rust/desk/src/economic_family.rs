@@ -422,9 +422,6 @@ pub(super) fn price(market: &Market<'_>, settlement: &Settlement) -> Result<Valu
             if let Ok(opening) = &basis.covered {
                 result["covered_cash"] = menu.solve(Some(opening))?.0;
             }
-            if let Some(opening) = &basis.scenario {
-                result["word_bound_as_hypothetical_opening"] = menu.solve(Some(opening))?.0;
-            }
         }
         results.push(result);
     }

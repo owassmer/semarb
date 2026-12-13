@@ -86,9 +86,8 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
             said: "control".into(),
             at: "control".into(),
             given_in: "control".into(),
-            bound_asset: "USD".into(),
-            bound_loss: "50".into(),
             acting: vec!["kalshi".into()],
+            withdrawn_bound: None,
         },
     };
     send(&mut f, word);
@@ -134,15 +133,6 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
     send(&mut f, body(10, "rest/transactions", &posted["body"]));
     send(&mut f, req(11, "rest/fills", FILLS, "fills", 100));
     send(&mut f, body(12, "rest/fills", &x[3]["body"]));
-    let unrelated = |f: &Fold| {
-        f.view().check_shared_allocation(
-            "kalshi",
-            &codec::num::usd_asset(),
-            &exact::num::Q::one(),
-            &exact::num::Q::one(),
-        )
-    };
-    assert!(unrelated(&f).is_err());
     send(&mut f, body(13, "rest/orders", &x[2]["body"]));
     send(&mut f, body(14, "rest/orders", &x[2]["body"]));
     assert_eq!(f.view().physical_delivery(ledger(&f)).unwrap().len(), 2);
@@ -154,13 +144,11 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
         ),
         Verdict::Established { .. }
     ));
-    unrelated(&f).expect("settled pre-word inventory cannot consume an independent USD allocation");
     assert!(intake::admission::funding_basis(f.view(), &codec::num::usd_asset()).is_err());
     let mut changed = x[2]["body"].clone();
     changed["orders"][0]["filled_size"] = json!("90.0000097087960664");
     send(&mut f, body(15, "rest/orders", &changed));
     assert!(f.view().physical_delivery(ledger(&f)).is_err());
-    assert!(unrelated(&f).is_err());
 }
 
 #[test]

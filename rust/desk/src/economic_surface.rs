@@ -283,7 +283,6 @@ fn spendable(view: &View, ledger: &view::AccountLedger) -> Result<Q, String> {
 
 struct Basis {
     covered: Result<Q, String>,
-    scenario: Option<Q>,
 }
 
 impl Basis {
@@ -295,11 +294,7 @@ impl Basis {
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(sum_postings(&amounts))
         });
-        let scenario = view
-            .word()
-            .filter(|w| w.bound_asset == *asset)
-            .map(|w| w.bound_loss.clone());
-        Self { covered, scenario }
+        Self { covered }
     }
     fn clocks(
         &self,
@@ -316,10 +311,6 @@ impl Basis {
                     contrast(cash, debit, opportunity, credits, seconds, grades)?
             }
             Err(reason) => result["funding_requirement"] = json!(reason),
-        }
-        if let Some(reference) = &self.scenario {
-            result["word_bound_as_hypothetical_opening"] =
-                contrast(reference, debit, opportunity, credits, seconds, grades)?;
         }
         Ok(result)
     }
@@ -631,7 +622,7 @@ impl Market<'_> {
             return Err("registered quantity outside the admissible order interval".into());
         }
         let mut sizes = vec![lot.mul(&range.first), qty.clone()];
-        for cash in basis.covered.iter().chain(basis.scenario.iter()) {
+        for cash in basis.covered.iter() {
             let (last, _) = super::lattice_boundary(range.first.clone(), count.clone(), |n| {
                 let amount = lot.mul(n);
                 let draw = leg.debit(&amount, &leg.request.limit)?;

@@ -20,13 +20,9 @@ struct Basis {
 }
 impl Basis {
     fn funded(input: &EconomicInput, unit: &Key, seconds: Q) -> Result<Self, String> {
-        let mandate = input.authorized_loss_asset.as_ref().ok_or("no authorized settlement asset")?;
-        if scoped_key(mandate.id()) != *unit {
-            return Err("no funded conversion from this path to the mandate asset".into());
-        }
         let basis = Self::at(input, unit, seconds)?;
         if basis.pools.is_empty() {
-            return Err("missing opening balance for mandate asset".into());
+            return Err("missing opening balance in this unit".into());
         }
         Ok(basis)
     }
@@ -325,7 +321,7 @@ pub(crate) fn check_recorded_bounds(
     domain: &NativeDomain,
 ) -> Result<(), String> {
     let a = d.activation.as_ref().ok_or("missing admission")?;
-    let unit = scoped_key(a.input.authorized_loss_asset.as_ref().ok_or("no mandate")?.id());
+    let unit = scoped_key(a.input.pools.first().ok_or("no funding pool")?.asset.id());
     let foreign = (unit.0.clone(), b"EUR".to_vec());
     assert_ne!(unit, foreign);
     let mut alone = Search::default();

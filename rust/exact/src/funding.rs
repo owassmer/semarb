@@ -202,25 +202,6 @@ pub enum Funded {
     Invalid { reason: FundingInvalid },
 }
 
-/// Positive typed reason why a loss-room input was invalid (zero `Unshown` variants).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LossInvalid {
-    BoundNegative,
-    CommittedNegative,
-    CandidateNegative,
-}
-
-/// Whether a candidate's worst-case loss fits inside an authorized loss bound (positive MECE).
-#[derive(Clone, PartialEq, Eq)]
-pub enum LossRoom {
-    /// The bound covers committed worst-case loss and the candidate's worst-case loss.
-    Within { remaining: Q },
-    /// The bound would be exceeded by `over`.
-    Exceeded { over: Q },
-    /// One of the inputs was negative; rejected positively with the exact failing field.
-    Invalid { reason: LossInvalid },
-}
-
 fn both(left: bool, right: bool) -> bool {
     if left {
         right
@@ -1188,91 +1169,11 @@ pub fn funded(attested: &Opt<Q>, reserves: &[Opt<Q>], debit: &Opt<Q>) -> Funded 
     }
 }
 
-/// Monotone authorized loss-bound update across restarts: a subsequent authorization bound can
-/// ONLY tighten (`min`), NEVER weaken an active run's bound. Returns `Opt::None` if either bound
-/// is non-positive.
-pub fn tighten_loss_bound(existing_bound: &Q, requested_bound: &Q) -> Opt<Q> {
-    if !existing_bound.is_positive() || !requested_bound.is_positive() {
-        return Opt::None;
-    }
-    Opt::Some {
-        value: existing_bound.min(requested_bound),
-    }
-}
-
-/// Cumulative authorized worst-case loss admission across all four custody exposure buckets:
-/// open orders, unresolved filled exposure, wire-uncertain orders, and realized losses.
-pub fn check_cumulative_loss_admission(
-    authorized_bound: &Q,
-    open_order_worst_loss: &Q,
-    unresolved_filled_worst_loss: &Q,
-    wire_uncertain_worst_loss: &Q,
-    realized_loss: &Q,
-    candidate_worst_loss: &Q,
-) -> LossRoom {
-    if authorized_bound.is_negative() {
-        return LossRoom::Invalid {
-            reason: LossInvalid::BoundNegative,
-        };
-    }
-    if open_order_worst_loss.is_negative()
-        || unresolved_filled_worst_loss.is_negative()
-        || wire_uncertain_worst_loss.is_negative()
-        || realized_loss.is_negative()
-    {
-        return LossRoom::Invalid {
-            reason: LossInvalid::CommittedNegative,
-        };
-    }
-    if candidate_worst_loss.is_negative() {
-        return LossRoom::Invalid {
-            reason: LossInvalid::CandidateNegative,
-        };
-    }
-    let committed = open_order_worst_loss
-        .add(unresolved_filled_worst_loss)
-        .add(wire_uncertain_worst_loss)
-        .add(realized_loss);
-    check_loss_room(authorized_bound, &committed, candidate_worst_loss)
-}
-
-/// Checks whether `committed_worst_loss + candidate_worst_loss <= authorized_bound`.
-pub fn check_loss_room(
-    authorized_bound: &Q,
-    committed_worst_loss: &Q,
-    candidate_worst_loss: &Q,
-) -> LossRoom {
-    if authorized_bound.is_negative() {
-        return LossRoom::Invalid {
-            reason: LossInvalid::BoundNegative,
-        };
-    }
-    if committed_worst_loss.is_negative() {
-        return LossRoom::Invalid {
-            reason: LossInvalid::CommittedNegative,
-        };
-    }
-    if candidate_worst_loss.is_negative() {
-        return LossRoom::Invalid {
-            reason: LossInvalid::CandidateNegative,
-        };
-    }
-    let total = committed_worst_loss.add(candidate_worst_loss);
-    let remaining = authorized_bound.sub(&total);
-    if remaining.is_negative() {
-        LossRoom::Exceeded {
-            over: remaining.neg(),
-        }
-    } else {
-        LossRoom::Within { remaining }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        binary_order_debit, check_loss_room, fill_debit, funded, least_fills, scalable_debit, worst_debit, Funded,
-        FundingInvalid, LossInvalid, LossRoom, OrderSpec,
+        binary_order_debit, fill_debit, funded, least_fills, scalable_debit, worst_debit, Funded,
+        FundingInvalid, OrderSpec,
     };
     use crate::amount::Rounding;
     use crate::fees::{fill_fee, FeeSchedule};
@@ -1632,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn funded_and_loss_room_enforce_bounds_and_reject_negatives_and_unshown() {
+    fn funded_enforces_the_balance_and_rejects_negatives_and_missing_inputs() {
         assert!(
             funded(
                 &some(Q::from_u64(10)),
@@ -1683,37 +1584,6 @@ mod tests {
                 }
         );
 
-        assert!(
-            check_loss_room(&Q::from_u64(50), &Q::from_u64(30), &Q::from_u64(20))
-                == LossRoom::Within {
-                    remaining: Q::zero()
-                }
-        );
-        assert!(
-            check_loss_room(&Q::from_u64(50), &Q::from_u64(30), &Q::from_u64(21))
-                == LossRoom::Exceeded {
-                    over: Q::from_u64(1)
-                }
-        );
-        // Negative loss-room arguments refused positively
-        assert!(
-            check_loss_room(&Q::from_u64(50).neg(), &Q::zero(), &Q::zero())
-                == LossRoom::Invalid {
-                    reason: LossInvalid::BoundNegative
-                }
-        );
-        assert!(
-            check_loss_room(&Q::from_u64(50), &Q::from_u64(1).neg(), &Q::zero())
-                == LossRoom::Invalid {
-                    reason: LossInvalid::CommittedNegative
-                }
-        );
-        assert!(
-            check_loss_room(&Q::from_u64(50), &Q::zero(), &Q::from_u64(1).neg())
-                == LossRoom::Invalid {
-                    reason: LossInvalid::CandidateNegative
-                }
-        );
     }
 
     /// Regression control for off-tick limit price on a nominally aligned fee grid:
@@ -1836,55 +1706,5 @@ mod tests {
         };
         // principal = 0.50, fee = 1.00, n_fills = 100, slack = 100 * 0.01 = 1.00 -> 2.50
         assert!(binary_order_debit(&off, &Q::one(), &sched, &grid) == some(ratio(250, 100)));
-    }
-
-    #[test]
-    fn cumulative_loss_admission_and_monotone_bound_tightening() {
-        use super::{check_cumulative_loss_admission, tighten_loss_bound};
-
-        assert!(
-            tighten_loss_bound(&Q::from_u64(100), &Q::from_u64(40)) == some(Q::from_u64(40))
-        );
-        assert!(
-            tighten_loss_bound(&Q::from_u64(40), &Q::from_u64(100)) == some(Q::from_u64(40))
-        );
-        assert!(tighten_loss_bound(&Q::zero(), &Q::from_u64(10)) == Opt::None);
-
-        assert!(
-            check_cumulative_loss_admission(
-                &Q::from_u64(100),
-                &Q::from_u64(20),
-                &Q::from_u64(30),
-                &Q::from_u64(15),
-                &Q::from_u64(10),
-                &Q::from_u64(25),
-            ) == LossRoom::Within {
-                remaining: Q::zero()
-            }
-        );
-        assert!(
-            check_cumulative_loss_admission(
-                &Q::from_u64(100),
-                &Q::from_u64(20),
-                &Q::from_u64(30),
-                &Q::from_u64(15),
-                &Q::from_u64(10),
-                &Q::from_u64(26),
-            ) == LossRoom::Exceeded {
-                over: Q::from_u64(1)
-            }
-        );
-        assert!(
-            check_cumulative_loss_admission(
-                &Q::from_u64(100),
-                &Q::zero(),
-                &Q::zero(),
-                &Q::from_u64(1).neg(),
-                &Q::zero(),
-                &Q::zero(),
-            ) == LossRoom::Invalid {
-                reason: LossInvalid::CommittedNegative
-            }
-        );
     }
 }

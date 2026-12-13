@@ -328,6 +328,12 @@ fn depth(
 }
 
 impl Standing {
+    /// A standing policy is priced in the asset its opening instruction reserved.
+    fn unit<'a>(&self, view: &'a View) -> Result<&'a exact::name::Asset, String> {
+        view.entry_intent(&self.key(0))
+            .map(|(_, reserve)| &reserve.asset)
+            .ok_or_else(|| "opening instruction has no WAL".to_owned())
+    }
     fn key(&self, leg: usize) -> ReserveKey {
         let order = &self.orders[leg];
         (
@@ -554,7 +560,7 @@ impl Standing {
             deadline_monotonic_ns: deadline,
             legs: Vec::new(),
         };
-        let asset = input.authorized_loss_asset.as_ref().ok_or("missing successor funding unit")?;
+        let asset = self.unit(view)?;
         let mut certificate = Certificate {
             schema: 2,
             run_seq: epoch.run_seq,
@@ -677,13 +683,10 @@ pub(super) fn consider(
     report: &mut Vec<Value>,
 ) {
     let Some(epoch) = e.epoch else { return };
-    let Some(asset) = &input.authorized_loss_asset else {
-        return;
-    };
-    let unit = scoped_key(asset.id());
     for (&seq, policy) in e.feedback.policies.policies.range(..input.cut) {
         let choice=policy.activation(view,input,e.feedback,epoch,clock).and_then(|action|{
             let Some((a,orders))=action else {return Ok(None)};
+            let unit=scoped_key(policy.unit(view)?.id());
             let mut decision=scoped_decision(input,false,Some(&unit));
             if !decision.admission_reasons.is_empty() {
                 return Err(decision.admission_reasons.join(", "));

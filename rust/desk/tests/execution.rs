@@ -159,11 +159,10 @@ fn native_execution_occurrences_precede_order_states_and_are_not_decisions() {
     assert!(cursor.reservations(0, "not-a-decision", 1).is_err());
 }
 
-/// Preexisting positions do not vanish when a new authorization starts.
+/// Preexisting positions stay in the account's inventory when a mandate starts.
 /// All original fills and paired disposals use the same posting identities.
 #[test]
-fn equal_opposite_preexisting_claims_are_not_a_free_position() {
-    use exact::num::Q;
+fn equal_opposite_preexisting_claims_release_no_capital() {
     use serde_json::json;
     let original: Value = serde_json::from_slice(&raw("portfolio_settlements_p1")).unwrap();
     let settlements = original["settlements"].as_array().unwrap();
@@ -202,24 +201,6 @@ fn equal_opposite_preexisting_claims_are_not_a_free_position() {
     .unwrap();
     let mut desk = desk::Desk::open_view_only(&t.0).unwrap();
     desk.catch_up().unwrap();
-    let check = |v: &view::View| {
-        let mut v = v.clone();
-        let unit = v.accounts().values().next().unwrap().asset.clone();
-        let cut = v.cut_u64();
-        v.apply(
-            cut,
-            view::Stamp {
-                wall_ns: cut + 1,
-                monotonic_ns: cut + 1,
-            },
-            &view::Event::WordStated {
-                bound_asset: unit.clone(),
-                bound_loss: Q::one(),
-                acting: vec!["kalshi".into()],
-            },
-        );
-        v.check_shared_allocation("kalshi", &unit, &Q::one(), &Q::one())
-    };
     let positions = desk.view().account_positions("kalshi", "keeper").unwrap();
     assert_eq!(positions.positions.len(), 26);
     assert!(positions
@@ -229,7 +210,6 @@ fn equal_opposite_preexisting_claims_are_not_a_free_position() {
             &p.postings.values().cloned().collect::<Vec<_>>()
         )
         .is_zero()));
-    assert!(matches!(check(desk.view()),Err(e) if e=="prior execution lacks complete disposition"));
     let post = |rows: Value| {
         w.append_durable(frame(
             "rest/settlements",
@@ -240,13 +220,10 @@ fn equal_opposite_preexisting_claims_are_not_a_free_position() {
     };
     post(json!(&same[1..]));
     desk.catch_up().unwrap();
-    assert!(check(desk.view()).is_err());
     post(json!([same[0]]));
     desk.catch_up().unwrap();
-    assert!(check(desk.view()).unwrap().is_zero());
     let mut cold = desk::Desk::open_view_only(&t.0).unwrap();
     cold.catch_up().unwrap();
-    assert!(check(cold.view()).unwrap().is_zero());
     // No trial or budget on the tape: proving the absence of old units is
     // not certification of available cash or of an actual capital release.
     assert!(cold.view().capital_releases().is_empty());
@@ -341,7 +318,6 @@ fn independent_terminal_count_survives_cancel_in_either_order() {
 fn one_reserved_order_does_not_own_the_rest_of_its_listing() {
     use exact::{
         name::{Agreement, Asset, Scoped},
-        num::Q,
         schema::Digest,
     };
     use serde_json::json;
@@ -371,8 +347,6 @@ fn one_reserved_order_does_not_own_the_rest_of_its_listing() {
     apply(
         fold.view_mut(),
         Event::WordStated {
-            bound_asset: usd.clone(),
-            bound_loss: q("30"),
             acting: vec!["kalshi".into()],
         },
     );
@@ -444,15 +418,12 @@ fn one_reserved_order_does_not_own_the_rest_of_its_listing() {
             },
         )
     };
-    let check = |v: &View| v.check_shared_allocation("kalshi", &usd, &Q::zero(), &Q::zero());
+    let check = |v: &View| v.check_own_fills();
+    // The two recorded fills conform to the order that was submitted: its listing, side,
+    // quantity and limit, and 10.37 of the 11 submitted.
     let mut v = fold.view().clone();
     mark(&mut v, q("10.37"));
-    assert!(check(&v).unwrap() == q("24"));
-    for wrong in ["100", "10", "0", "-10.37"] {
-        let mut changed = v.clone();
-        mark(&mut changed, q(wrong));
-        assert!(check(&changed).is_err());
-    }
+    check(&v).unwrap();
     // An additional trade under the original client exceeds the WAL cap
     // even if the signed inventory and every position application agree.
     let mut excess = trades
@@ -492,10 +463,7 @@ fn one_reserved_order_does_not_own_the_rest_of_its_listing() {
 /// deposit/balance, inventory and pagination. These are NOT live capital.
 #[test]
 fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
-    use exact::{
-        funding::{Funded, LossRoom},
-        num::Q,
-    };
+    use exact::funding::Funded;
     use serde_json::json;
     const ORIGIN: &str = "polymarket-us";
     let capture = "20261205T073848Z";
@@ -520,28 +488,25 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         })
         .unwrap();
     let q = |s: &str| intake::forecast::number(s).unwrap();
-    for (slug, net, total, remaining, settled) in [
+    for (slug, net, total, settled) in [
         // Two independent terminal orders, 20 bought at .47 then sold
         // at .50, with NO resolution record. Both clients share one return.
         (
             "cpceth-eth-updown-15m-2026-12-03-1415z",
             "3/5",
             "65.60",
-            "30",
             false,
         ),
         (
             "cpc-btc-updown-1h-2026-12-03-1400z",
             "41/5",
             "73.2",
-            "30",
             true,
         ),
         (
             "cpceth-eth-above-hr-2026-12-03-2000z-1575",
             "-126/25",
             "59.96",
-            "24.96",
             true,
         ),
     ] {
@@ -609,9 +574,8 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
             said: "isolated-test".into(),
             at: "test".into(),
             given_in: "test".into(),
-            bound_asset: "USD".into(),
-            bound_loss: "30".into(),
             acting: vec![ORIGIN.into()],
+            withdrawn_bound: None,
         });
         let mut orders = Vec::new();
         for (i, trade) in trades.iter().enumerate() {
@@ -704,16 +668,6 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         assert!(
             matches!(v.check_funded(ORIGIN,"cycle",asset,&q(total)), Funded::Admits{left} if left.is_zero())
         );
-        assert!(
-            matches!(v.check_loss_room(ORIGIN,asset,&Q::zero()),Some(LossRoom::Within{remaining:room}) if room==q(remaining))
-        );
-        assert!(v
-            .check_shared_allocation(ORIGIN, asset, &q(remaining), &q(remaining))
-            .unwrap()
-            .is_zero());
-        assert!(v
-            .check_shared_allocation(ORIGIN, asset, &q(remaining).add(&q("0.0001")), &Q::zero())
-            .is_err());
         // Re-observation cannot extend coverage or reset the recovery clock.
         balance();
         live.catch_up().unwrap();
@@ -802,9 +756,6 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
             );
             assert!(r.terminal_filled_cut.is_some());
             assert!(r.original_debit == q("20"));
-            assert!(v
-                .check_shared_allocation(ORIGIN, &r.asset, &q("11"), &Q::zero())
-                .is_err());
         }
     }
 }

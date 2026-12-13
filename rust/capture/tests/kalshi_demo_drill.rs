@@ -1286,7 +1286,6 @@ fn live_kalshi_demo_order_drill() {
             "said": "Authorized Kalshi demo V2 order drill ($1.00 cap)",
             "at": "2026-12-10T07:00:00Z",
             "given_in": "kalshi_demo_order_drill",
-            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "1.00" },
             "acting": ["kalshi"]
         }))
         .expect("word json"),

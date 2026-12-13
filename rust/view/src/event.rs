@@ -652,13 +652,8 @@ pub enum Event {
     },
     /// Operator maintenance state transition invalidating open books on that origin.
     Maintenance { origin: String, active: bool },
-    /// Operator authorization word binding the worst-case loss cap for a live run (immutable once
-    /// established).
-    WordStated {
-        bound_asset: Asset,
-        bound_loss: Q,
-        acting: Vec<String>,
-    },
+    /// The operator's standing mandate, naming the origins the desk acts on.
+    WordStated { acting: Vec<String> },
     /// Durable order intent recorded (`F_FULLFSYNC`) before leaving the wire, carrying exact
     /// original order intent, listing, wire-body digest/length, and retained governing term
     /// revisions so the projected reserve preserves its full cumulative debit cap provenance.
