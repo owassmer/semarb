@@ -25,7 +25,7 @@ pub fn round_trip(socket: &impl std::os::fd::AsFd) -> std::io::Result<RoundTrip>
     use std::mem::{offset_of, size_of, MaybeUninit};
     use std::os::fd::AsRawFd;
 
-    // The kernel states these three fields in microseconds (`struct tcp_info`, linux/tcp.h).
+    // classified(wire_fact): `struct tcp_info` (linux/tcp.h) states tcpi_rtt, tcpi_rttvar and tcpi_min_rtt in microseconds
     const NS_PER_FIELD_UNIT: u64 = 1_000;
 
     let mut info = MaybeUninit::<libc::tcp_info>::zeroed();
