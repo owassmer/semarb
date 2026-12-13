@@ -213,6 +213,65 @@ fn registered_same_treatment_does_not_require_or_invent_an_initial_fill() -> Res
     exercise(None, true, true, true)
 }
 
+// Fork the approved prefix in memory. Keep the original decision, book, wire
+// and fee IDs while changing one published rate at a time before the WAL.
+fn check_fee_revision(
+    dir: &Path,
+    key: &DecisionKey,
+    manifest: &Manifest,
+    certificate: &Value,
+    intent: &Record,
+) -> Result<(), String> {
+    use intake::admission::{verify, verify_after};
+    let mut fork = crate::Desk::open_view_only(dir).unwrap();
+    fork.catch_up().unwrap();
+    verify(fork.view(), key, manifest, certificate, 0)?;
+    let deliver = |desk: &mut crate::Desk, record| {
+        let seq = tape::record::Seq(desk.view().cut_u64());
+        let last = desk.view().last_stamp().unwrap();
+        let stamp = Stamp {
+            wall_ns: last.wall_ns + 1,
+            monotonic_ns: last.monotonic_ns + 1,
+        };
+        let receipt = desk.step_live(&Envelope { seq, stamp, record }).unwrap();
+        assert!(receipt.decode_error.is_none(), "{:?}", receipt.decode_error);
+        seq.0
+    };
+    let terms: Value =
+        serde_json::from_str(include_str!("../../../../rows/sources/kalshi.json")).unwrap();
+    let revision = |id: &str| {
+        let mut term = terms["terms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone();
+        let factor = &mut term["rule"]["rate"]["factor"];
+        assert!(factor.is_string() && *factor != "0.08");
+        *factor = json!("0.08");
+        frame(
+            "kalshi",
+            "venue/terms",
+            "",
+            json!({
+                "schema_version": terms["schema_version"],
+                "origin": terms["origin"],
+                "terms": [term]
+            }),
+        )
+    };
+    deliver(&mut fork, revision("kalshi.maker_fee_quadratic_combo"));
+    verify(fork.view(), key, manifest, certificate, 0)?;
+    let fee = "kalshi.taker_fee_quadratic";
+    deliver(&mut fork, revision(fee));
+    let reason = format!("missing or changed funding term kalshi/{fee}");
+    assert_eq!(verify(fork.view(), key, manifest, certificate, 0).unwrap_err(), reason);
+    let wal = deliver(&mut fork, intent.clone());
+    assert_eq!(verify_after(fork.view(), key, manifest, certificate, 0, wal).unwrap_err(), reason);
+    Ok(())
+}
+
 fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!(
         "desk-first-{}-{}",
@@ -588,6 +647,9 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
         deadline_monotonic_ns: manifest.deadline_monotonic_ns,
         payload: serde_json::to_vec(&meta).unwrap(),
     };
+    if refused {
+        check_fee_revision(&dir, &key, &manifest, &verified["certificate"], &intent)?;
+    }
     append(&writer, now + 1, intent);
     journal.catch_up()?;
     let post = journal.desk().view();
@@ -604,13 +666,29 @@ fn exercise(through: Option<bool>, armed: bool, refused: bool, direct: bool) -> 
                 "manifest_sha256" => refs[0]["manifest_sha256"] = sources[1]["manifest_sha256"].clone(),
                 "before_ns" => refs[0]["before_ns"] = json!(now),
                 "tickets" => refs[0]["tickets"][0]["quantity"] = json!("2"),
-                "condition" => refs[0]["tickets"][0]["condition"] = json!("market_fok"),
+                "condition" => refs[0]["tickets"][0]["condition"] = json!("limit_gtc"),
                 "reduce_only" => refs[0]["tickets"][0]["reduce_only"] = json!(true),
                 "omitted" => *refs = json!([sources[1]]),
                 "reordered" => refs.as_array_mut().unwrap().swap(0,1),
                 _ => unreachable!(),
             }
-            assert!(intake::admission::verify_after(post, &key, &manifest, &bad, 0, wal).is_err(),"{change}");
+            let rejected = |roster: &Manifest, reason: &str| {
+                for check in [
+                    intake::admission::verify(cold.desk().view(), &key, roster, &bad, 0),
+                    intake::admission::verify_after(post, &key, roster, &bad, 0, wal),
+                ] {
+                    assert_eq!(check.unwrap_err(), reason, "{change}");
+                }
+            };
+            rejected(&manifest, "unbound whole-action citation");
+            if matches!(change, "condition" | "reduce_only") {
+                // Recompute the prefix so this reaches the independent check
+                // that the supporting ticket agrees with the joint order.
+                let c: intake::admission::Certificate = serde_json::from_value(bad.clone()).unwrap();
+                let mut rebound = manifest.clone();
+                rebound.prefix = c.sources.prefix(Some(c.run_seq), Some(c.word_seq), cut)?;
+                rejected(&rebound, "unbound constituent instruction");
+            }
         }
     }
     let reserve = post
