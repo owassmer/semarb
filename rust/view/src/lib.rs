@@ -5,6 +5,7 @@
 //! ordered issuer revision lineages, multi-asset windowed account ledgers, determinations,
 //! orthogonal streams/official releases/lifecycle signals/clock truths, and `--word` reserves.
 
+pub mod encoding;
 pub mod event;
 pub mod liquidity;
 pub mod release;

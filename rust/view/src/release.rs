@@ -41,6 +41,7 @@ pub struct Observation {
 /// A publication envelope from a verified public source. The map addresses
 /// decoded UTF-8 boundaries back into the original response, including JSON
 /// escapes. Its logical issue time is not the date of a measurement.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bulletin {
     pub version: SourceVersion,
     pub product: String,
