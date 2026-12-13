@@ -355,6 +355,9 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         # - "release": uses --release with incremental=1 + mold
         use_ci_profile = (mode == "fast") and has_profile(WORK_DIR, "ci")
         profile_args = ["--profile", "ci"] if use_ci_profile else ["--release"]
+        # nextest reads `--profile` as one of its own profiles; the Cargo profile it builds
+        # and runs under is `--cargo-profile`.
+        nextest_profile_args = ["--cargo-profile", "ci"] if use_ci_profile else ["--release"]
         test_target = FAST_ROOT / ("ci-test" if use_ci_profile else "ci-release-test")
         clippy_target = FAST_ROOT / "ci-clippy"
         formal_target = FAST_ROOT / "ci-formal"
@@ -424,7 +427,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     "run",
                     "--offline",
                     "--locked",
-                    *profile_args,
+                    *nextest_profile_args,
                     "--workspace",
                     "--exclude",
                     "xtask",
