@@ -340,6 +340,20 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert!(independent.solution.lower.is_positive());
     assert!(independent.solution.action_probability == [Q::zero(), Q::one()]);
     assert!(independent.beats_hold());
+    // A closed, common-clock decision is the one-stage case of the
+    // causal policy game. Exercise the ordinary economic caller and keep
+    // the diagnostic unwritable even with a positive growth witness.
+    use crate::economic::{decide_input, PolicyTask, PolicyValue};
+    let mut timed = input.clone();
+    timed.policy = Some(PolicyTask::from_release(&independent, Q::from_u64(60)).unwrap());
+    let result = decide_input(&timed);
+    assert!(!result.admitted && result.activation.is_none());
+    let Some(PolicyValue::Through(finite)) = &result.policy else {
+        panic!("missing finite plan: {:?}", result.failure);
+    };
+    assert!(finite.action_probability == independent.solution.action_probability);
+    assert!(finite.lower_rate == independent.solution.lower && finite.upper_rate == independent.solution.upper);
+    assert!(PolicyTask::from_release(&independent, Q::from_u64(59)).is_err());
     // Fixed read charged before every branch of the recorded PMUS menu.
     // The observation and release kernel are controlled alternatives.
     let read = |p: &crate::economic::release::Valuation, labels: &[u64], cost: &Q| {
@@ -516,6 +530,8 @@ fn retained_pmus_release_values_joint_toxicity_and_separates_censoring() {
     assert_eq!(known.solution.bounded_actions, vec![0, 1]);
     let unknown_time = compare(&menu, law(vec![number_q("1/4"); 4])).unwrap();
     assert_eq!(unknown_time.solution.bounded_actions, vec![0]);
+    assert!(PolicyTask::from_release(&unknown_time, Q::from_u64(60)).is_err());
+    assert!(PolicyTask::from_release(&open, Q::from_u64(60)).is_err());
     assert!(crate::economic::information::read::price(
         &input,
         &unknown_time,

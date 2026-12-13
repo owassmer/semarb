@@ -6,6 +6,94 @@
 use super::{Position, Production, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Factor a recurring, *already aligned* operator subtree even when a
+/// teacher drew one flat node. A substitution must conserve the complete
+/// stack code and use each of the original argument positions in order.
+/// Only proper multi-symbol constituents can be abstracted: no empty or
+/// unary loops, learned string deletion, or invention of a constant.
+pub(super) fn factor(mut rules: BTreeSet<Production>) -> Vec<Production> {
+    let mut parts = BTreeMap::<_, Vec<_>>::new();
+    for r in &rules {
+        if r.parts.len() > 1 && r.parts.iter().any(|s| matches!(s, Symbol::Node(_))) {
+            parts.entry(&r.parts[0]).or_default().push(r);
+        }
+    }
+    let mut new = BTreeSet::new();
+    for parent in &rules {
+        let mut start = 0;
+        for (i, token) in parent.parts.iter().enumerate() {
+            for child in parts.get(token).into_iter().flatten() {
+                let stop = i + child.parts.len();
+                if child.parts.len() >= parent.parts.len()
+                    || parent.parts.get(i..stop) != Some(child.parts.as_slice())
+                {
+                    continue;
+                }
+                let count = child
+                    .parts
+                    .iter()
+                    .filter(|s| matches!(s, Symbol::Node(_)))
+                    .count();
+                let shift = |s: &str| match s.split_once(':') {
+                    Some(("arg", n)) => Some(n.parse::<usize>().expect("validated argument")),
+                    _ => None,
+                };
+                let code = child
+                    .action
+                    .iter()
+                    .map(|s| match shift(s) {
+                        Some(n) => format!("arg:{}", start + n),
+                        None => s.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                if code.is_empty()
+                    || !(start..start + count).all(|k| code.iter().any(|s| shift(s) == Some(k)))
+                {
+                    continue;
+                }
+                for (j, block) in parent.action.windows(code.len()).enumerate() {
+                    if block != code {
+                        continue;
+                    }
+                    let mut action = vec![];
+                    let mut valid = true;
+                    for (k, s) in parent.action.iter().enumerate() {
+                        if k == j {
+                            action.push(format!("arg:{start}"));
+                        }
+                        if (j..j + code.len()).contains(&k) {
+                            continue;
+                        }
+                        match shift(s) {
+                            Some(a) if a >= start + count => {
+                                action.push(format!("arg:{}", a - count + 1))
+                            }
+                            Some(a) if a >= start => {
+                                valid = false;
+                                break;
+                            }
+                            _ => action.push(s.clone()),
+                        }
+                    }
+                    if valid {
+                        let mut symbols = parent.parts[..i].to_vec();
+                        symbols.push(Symbol::Node(child.output.clone()));
+                        symbols.extend_from_slice(&parent.parts[stop..]);
+                        new.insert(Production {
+                            output: parent.output.clone(),
+                            parts: symbols,
+                            action,
+                        });
+                    }
+                }
+            }
+            start += usize::from(matches!(token, Symbol::Node(_)));
+        }
+    }
+    rules.extend(new);
+    rules.into_iter().collect()
+}
+
 fn append(nodes: &mut Vec<Position>, mut at: usize, parts: &[Symbol]) -> usize {
     for s in parts {
         let end = nodes.len();

@@ -17,7 +17,7 @@ use view::{Event, Stamp};
 fn listing(name: &str) -> Agreement {
     Agreement::of(Scoped::of(b"ibkr", name.as_bytes()))
 }
-fn original(depth: bool) -> View {
+pub(in crate::economic) fn original(depth: bool) -> View {
     let mut f = Fold::new();
     f.load_default_venue_terms().unwrap();
     let body = include_bytes!("fixtures/atl-public.json");
@@ -275,6 +275,75 @@ fn atlanta_reusable_public_market_cannot_borrow_size_or_claims() -> Result<(), S
     let mut foreign = Frontier::at(&view)?;
     foreign.cut += 1;
     assert!(Binder::new(&view, &foreign).is_err());
+    Ok(())
+}
+
+/// Real contract, event and question bodies. Only the determination
+/// sequence is an intervention. A label removes worlds from K, not from
+/// the declared graph, and a correction restores them at the new cut.
+#[test]
+fn nominal_outcome_conditions_the_connected_roster_only() -> Result<(), String> {
+    use crate::economic::valuation::Frontier;
+    use exact::{
+        num::PosQ,
+        schema::FixBasis,
+        unit::{Denominator, Dimension, UnitSpec},
+    };
+    let mut view = original(true);
+    let key = |name| scoped_key(listing(name).id());
+    let sibling = key("UHATL_121326_55_YES");
+    let roster = [key("UHATL_121326_54_YES"), key("UHATL_121326_55_NO")];
+    let read = |v: &View| -> Result<_, String> {
+        let f = Frontier::at(v)?;
+        let b = Binder::new(v, &f)?;
+        assert_eq!(b.ordinary(&roster)?.unwrap().rows.len(), 3);
+        b.joint(&roster)?.ok_or("missing joint".into())
+    };
+    let before = read(&view)?;
+    let settle = |v: &mut View, preliminary, basis, value| {
+        let seq = v.cut_u64();
+        let stamp = v.last_stamp().unwrap();
+        v.apply(
+            seq,
+            Stamp {
+                wall_ns: stamp.wall_ns + 1,
+                monotonic_ns: stamp.monotonic_ns + 1,
+            },
+            &Event::Determination {
+                listing: listing("UHATL_121326_55_YES"),
+                value,
+                unit: UnitSpec::of(
+                    Dimension::Asset {
+                        asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                    },
+                    Denominator::Of {
+                        dimension: Dimension::Count,
+                    },
+                    PosQ::one(),
+                ),
+                label: "controlled".to_owned(),
+                basis: Some(basis),
+                preliminary,
+                stated_underlying: None,
+            },
+        );
+        seq
+    };
+    settle(&mut view, true, FixBasis::Nominal, Q::one());
+    assert!(read(&view)?.image == before.image);
+    let mut exceptional = view.clone();
+    settle(&mut exceptional, false, FixBasis::Review, Q::one());
+    assert!(read(&exceptional)?.image == before.image);
+    let seq = settle(&mut view, false, FixBasis::Nominal, Q::one());
+    let learned = read(&view)?;
+    assert!(learned.image.rows == [vec![Q::one(), Q::zero()]]);
+    assert_eq!(learned.determinations.get(&sibling), Some(&seq));
+    settle(&mut view, false, FixBasis::Nominal, Q::one());
+    assert!(read(&view)?.image == learned.image);
+    settle(&mut view, false, FixBasis::Nominal, Q::zero());
+    let revoked = read(&view)?;
+    assert!(revoked.image == before.image && revoked.determinations.is_empty());
+    assert!(revoked.excluded.contains_key(&sibling));
     Ok(())
 }
 

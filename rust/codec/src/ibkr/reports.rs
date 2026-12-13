@@ -259,7 +259,15 @@ impl Session {
     }
     pub(super) fn interrupt(&mut self, stream: u64) {
         self.retired = Some(stream);
-        self.close(stream);
+        if let Some(s) = self.streams.get_mut(&stream) {
+            // An interruption may precede another roster on the same socket.
+            // Retire eligibility, never the set of already issued request IDs.
+            s.accounts.clear();
+            s.cash.clear();
+            s.previews.clear();
+            s.executions.clear();
+            s.ambiguous_positions |= s.positions.take().is_some();
+        }
         self.deliveries.clear();
     }
     pub(super) fn request(&mut self, stream: u64, req: &Request, bytes: &[u8]) {
@@ -373,6 +381,30 @@ impl Session {
             let ids = accounts.iter().cloned().collect::<BTreeSet<_>>();
             self.interrupt(stream);
             if ids.len() == accounts.len() && !ids.is_empty() && !ids.contains("") {
+                let previous = self.streams.remove(&stream);
+                for account in &ids {
+                    self.deliveries.push(deliver(
+                        account.clone(),
+                        Report::Managed(view::state::keeper::Managed {
+                            stream,
+                            began,
+                            run_id,
+                            source: receipt(),
+                        }),
+                    ));
+                }
+                // Replacing a roster is not a socket close. Late replies on
+                // that socket cannot be credited to a reused request id.
+                let (summary_ids, execution_ids, preview_ids, ambiguous_positions) = match previous
+                {
+                    Some(s) => (
+                        s.summary_ids,
+                        s.execution_ids,
+                        s.preview_ids,
+                        s.ambiguous_positions || s.positions.is_some(),
+                    ),
+                    None => (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), false),
+                };
                 self.streams.insert(
                     stream,
                     Stream {
@@ -382,12 +414,12 @@ impl Session {
                         accounts: ids,
                         cash: BTreeMap::new(),
                         positions: None,
-                        ambiguous_positions: false,
+                        ambiguous_positions,
                         previews: BTreeMap::new(),
-                        execution_ids: BTreeSet::new(),
+                        execution_ids,
                         executions: BTreeMap::new(),
-                        summary_ids: BTreeSet::new(),
-                        preview_ids: BTreeSet::new(),
+                        summary_ids,
+                        preview_ids,
                     },
                 );
             }
@@ -411,7 +443,7 @@ impl Session {
                 s.executions.remove(id);
             }
             if !matches!(error_code, Some(2104 | 2106 | 2107 | 2108 | 2158)) {
-                s.positions = None;
+                s.ambiguous_positions |= s.positions.take().is_some();
             }
         }
         if let TwsMessage::AccountSummary {
@@ -502,6 +534,7 @@ impl Session {
                 contract.listing_code(),
                 position.as_deref().and_then(amount),
             ) else {
+                s.ambiguous_positions = true;
                 s.positions = None;
                 return;
             };
@@ -513,6 +546,7 @@ impl Session {
                     .insert(scoped_key(listing_agreement(&code).id()), receipt())
                     .is_some()
             {
+                s.ambiguous_positions = true;
                 s.positions = None;
             }
         }

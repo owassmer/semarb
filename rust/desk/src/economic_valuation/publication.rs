@@ -6,11 +6,10 @@ use exact::{
     num::{Mag, Q},
 };
 use intake::forecast::SourceVersion;
-use reading::formula::{
-    cells,
-    image::{self, VersionSpace},
-    Bindings, Statement,
-};
+use reading::formula::{image::VersionSpace, Bindings};
+#[path = "joint.rs"]
+mod joint;
+pub use joint::Joint;
 use reading::{
     corpus::Rulebook,
     governing::{self, Input},
@@ -128,6 +127,7 @@ pub struct Publications<'a> {
     reports: OnceCell<Result<Reports, String>>,
     claims: RefCell<BTreeMap<Key, Cached>>,
     declarations: RefCell<BTreeMap<Key, Declared>>,
+    lessons: OnceCell<joint::Lessons>,
     corpus: RefCell<Corpus>,
 }
 struct Projection {
@@ -143,10 +143,14 @@ impl<'a> Publications<'a> {
             reports: OnceCell::new(),
             claims: RefCell::new(BTreeMap::new()),
             declarations: RefCell::new(BTreeMap::new()),
+            lessons: OnceCell::new(),
             corpus: RefCell::new(Corpus::default()),
         }
     }
     fn declaration(&self, key: &Key) -> Declared {
+        if self.view.payout_fixes().contains_key(key) {
+            return Ok(None);
+        }
         self.declarations
             .borrow_mut()
             .entry(key.clone())
@@ -155,9 +159,6 @@ impl<'a> Publications<'a> {
     }
     fn compile(&self, key: &Key) -> Declared {
         let view = self.view;
-        if view.payout_fixes().contains_key(key) {
-            return Ok(None);
-        }
         let a = Agreement::of(Scoped::of(&key.0, &key.1));
         let Some(book) = Rulebook::listing(view, &a) else {
             return Ok(None);
@@ -317,115 +318,12 @@ impl<'a> Publications<'a> {
         }
         Ok(Some(full))
     }
-    /// Read the whole ordered roster before conditioning. A binary answer
-    /// has both monetary consequences only under its cited class rule. A
-    /// bare implication, a book direction, or a matched price cannot supply
-    /// the other side. Neither missing grade nor discretionary review is No.
-    pub fn ordinary(&self, claims: &[Key]) -> Result<Option<Ordinary>, String> {
-        if claims.is_empty() {
-            return Err("empty ordinary roster".into());
-        }
-        let mut sources = vec![];
-        let mut fixed = Bindings::new();
-        let mut programs = vec![];
-        for key in claims {
-            let Some(d) = self.declaration(key)? else {
-                return Ok(None);
-            };
-            if d.meaning.basis.answer.is_none() {
-                return Ok(None);
-            }
-            let Some(full) = self.scale(key, &mut sources)? else {
-                return Ok(None);
-            };
-            for (name, role) in &d.meaning.basis.inputs {
-                match role {
-                    Input::Measurement | Input::Participant { .. } => (),
-                    Input::UnitAmount => {
-                        if fixed
-                            .insert(name.clone(), full.clone())
-                            .is_some_and(|q| q != full)
-                        {
-                            return Err("inconsistent shared unit".into());
-                        }
-                    }
-                    Input::Coded
-                    | Input::Qualifier { .. }
-                    | Input::Boundary { .. }
-                    | Input::Structured => return Ok(None),
-                }
-            }
-            sources.extend_from_slice(&d.sources);
-            programs.push((d, full));
-        }
-        canonical_sources(&mut sources, self.view.cut_u64())?;
-        let mut guards = vec![];
-        let mut ports = std::collections::BTreeSet::new();
-        for (d, full) in &programs {
-            let graph = &d.meaning.graph;
-            let ([flow], [requirement]) = (graph.flows.as_slice(), graph.requirements.as_slice())
-            else {
-                return Ok(None);
-            };
-            if flow.when != requirement.when
-                || Statement::Value(flow.amount.clone())
-                    .evaluate(&fixed)?
-                    .as_ref()
-                    != Some(full)
-            {
-                return Err("answer has a different monetary basis".into());
-            }
-            ports.extend(
-                graph
-                    .ports()
-                    .into_iter()
-                    .filter(|p| !fixed.contains_key(*p)),
-            );
-            guards.push(Statement::Predicate(flow.when.clone()));
-        }
-        let mut rows = vec![];
-        let mut emit = |active: Vec<bool>| {
-            let row = active
-                .into_iter()
-                .zip(&programs)
-                .map(|(on, (_, q))| if on { q.clone() } else { Q::zero() })
-                .collect::<Vec<_>>();
-            if !rows.contains(&row) {
-                rows.push(row);
-            }
-        };
-        if ports.len() == 1 {
-            // Sweep exact affine cells including singleton equalities. The
-            // first and last unbounded cells are just as real as the rest.
-            let port = *ports.first().expect("one port");
-            for w in cells::distinguish(&guards, port, &fixed)? {
-                let mut active = vec![];
-                for q in w.outcomes {
-                    let bit = q.ok_or("no predicate")?;
-                    if !bit.is_zero() && bit != Q::one() {
-                        return Err("nonboolean predicate".into());
-                    }
-                    active.push(!bit.is_zero());
-                }
-                emit(active);
-            }
-        } else {
-            let family = programs
-                .iter()
-                .map(|(d, _)| &d.meaning.graph)
-                .collect::<Vec<_>>();
-            image::regions(&family, &[], &fixed, |r| {
-                if r.variation.is_some() {
-                    return Err("variable amount within a native grade".into());
-                }
-                emit(r.sample.awards.iter().map(|a| !a.is_empty()).collect());
-                Ok(())
-            })?;
-        }
-        if rows.is_empty() {
-            return Err("ordinary image is empty".into());
-        }
-        Ok(Some(Ordinary { rows, sources }))
+    fn projection(&self, key: &Key) -> Cached {
+        self.claims
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| self.read(key))
+            .clone()
     }
     pub fn project(&self, claims: &[Key]) -> Result<Option<Publication>, String> {
         if claims.is_empty() {
@@ -437,13 +335,7 @@ impl<'a> Publications<'a> {
         let mut observations = vec![];
         let mut sources = vec![];
         for k in claims {
-            let Some(effect) = self
-                .claims
-                .borrow_mut()
-                .entry(k.clone())
-                .or_insert_with(|| self.read(k))
-                .clone()?
-            else {
+            let Some(effect) = self.projection(k)? else {
                 return Ok(None);
             };
             for (name, q) in &effect.facts {

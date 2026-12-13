@@ -57,6 +57,9 @@ pub(crate) struct Identified {
     solution: outer::Solution,
     cuts: outer::frontier::Paired,
     pub bound: outer::frontier::At,
+    /// Upper witnesses on the same spendable objective, not on unobserved opportunities.
+    pub upper: Q,
+    pub relative_upper: Q,
 }
 
 fn strict(cuts: &outer::frontier::Paired, mass: &Q) -> Result<bool, String> {
@@ -115,7 +118,7 @@ impl Frontier {
         Ok(
             json!({"event":"whole ordered basket completed and usable by the common horizon",
             "peak_cash_draw":ratio(&peak.cash_draw),"seconds":ratio(&optimistic.elapsed),"required_mass_strictly_above":required,"maximum_compatible_mass":ratio(&capacity),
-            "possible":possible,"absolute":rows(&self.cuts.positive),"vs_hold":rows(&self.cuts.relative),
+            "possible":possible,"absolute":rows(&self.cuts.positive),"vs_hold":rows(&self.cuts.relative),"review_envelope":self.envelope.review,
             "at_capacity":{"cost":self.economics.limits(&optimistic)?,"rate_lower":ratio(&optimistic.positive_lower),"vs_hold_lower":ratio(&optimistic.relative_lower)}}),
         )
     }
@@ -124,7 +127,10 @@ impl Frontier {
         let bound = q
             .paired_at(&self.solution, &transport.mass)
             .map_err(|e| e.to_string())?;
+        let (upper, relative_upper) = q.ceilings_at(&self.solution, &bound).map_err(|e| e.to_string())?;
         let result = Identified {
+            upper,
+            relative_upper,
             economics: self.economics,
             envelope: self.envelope,
             transport,
@@ -142,8 +148,14 @@ impl Identified {
         let q = self.envelope.query();
         q.verify_paired(&self.solution, &self.cuts)
             .map_err(|e| e.to_string())?;
-        q.verify_at(&self.solution, &self.transport.mass, &self.bound)
-            .map_err(|e| e.to_string())?;
+        if self.bound.mass != self.transport.mass
+            || q.ceilings_at(&self.solution, &self.bound).map_err(|e| e.to_string())?
+                != (self.upper.clone(), self.relative_upper.clone())
+            || self.upper.sub(&self.bound.positive_lower).is_negative()
+            || self.relative_upper.sub(&self.bound.relative_lower).is_negative()
+        {
+            return Err("inconsistent growth bracket or intervention mass".into());
+        }
         if strict(&self.cuts, &self.transport.mass)? != self.beats_hold() {
             return Err("inverse frontier and achieved growth disagree".into());
         }
@@ -156,12 +168,19 @@ impl Identified {
         let q = |v: &[Q]| v.iter().map(ratio).collect::<Vec<_>>();
         let witness = |w: &outer::Certificate| json!({"value":ratio(&w.value),"primal":q(&w.primal),"dual":q(&w.dual)});
         let b = &self.bound;
-        json!({"objective":"spendable wealth, paired holding contrast at common horizon","transport":self.transport.receipt,"mass":ratio(&b.mass),"elapsed":ratio(&b.elapsed),"positive_lower":ratio(&b.positive_lower),"relative_lower":ratio(&b.relative_lower),
+        let mut receipt=json!({"objective":"spendable wealth, paired holding contrast at common horizon","transport":self.transport.receipt,"mass":ratio(&b.mass),"elapsed":ratio(&b.elapsed),"positive_lower":ratio(&b.positive_lower),"relative_lower":ratio(&b.relative_lower),
             "positive":b.positive.iter().map(witness).collect::<Vec<_>>(),"relative":b.relative.iter().map(witness).collect::<Vec<_>>(),
             "grades":self.envelope.law.grades,"marginals":self.envelope.law.marginals.iter().map(|m|q(m)).collect::<Vec<_>>(),
-            "balances":self.envelope.model.states.iter().map(|s|s.pools.iter().map(|p|json!([p.pool_id,ratio(&p.opening_cash)])).collect::<Vec<_>>()).collect::<Vec<_>>()})
+            "balances":self.envelope.model.states.iter().map(|s|s.pools.iter().map(|p|json!([p.pool_id,ratio(&p.opening_cash)])).collect::<Vec<_>>()).collect::<Vec<_>>()});
+        if let Some(review)=&self.envelope.review {
+            receipt["review_envelope"]=review.clone();
+            receipt["other_vertices"]=json!(self.envelope.law.mixtures.iter().map(|(i,rows)|json!([i,rows.iter().map(|v|q(v)).collect::<Vec<_>>()])).collect::<Vec<_>>());
+        }
+        receipt
     }
 }
+
+mod contamination;
 
 pub(crate) fn frontier(
     input: &EconomicInput,
@@ -169,6 +188,7 @@ pub(crate) fn frontier(
     p: &Valuation,
     index: usize,
     recovered: &[(Vec<Q>,Q)],
+    contamination: Option<&Q>,
 ) -> Result<Frontier, String> {
     let action = p.program(index)?.action;
     let env = response::outer::analyze(r, action, p.action_indices[p.hold])?;
@@ -179,13 +199,18 @@ pub(crate) fn frontier(
         Some(t) => intake::forecast::number(&t.opportunity_cost)?,
         None => Q::zero(),
     };
+    let vertices=env.marginals().map(<[Q]>::to_vec).collect::<Vec<_>>();
+    let settlement=match contamination {
+        Some(eps)=>contamination::lift(&r.laws().iter().map(|law|(law.id,law.vertex)).collect::<Vec<_>>(), &vertices, eps)?,
+        None=>horizon::Settlement::from(vertices),
+    };
     Frontier::solve(horizon::build(
         input,
         p,
         &r.assessment().issue().manifest.domain,
         index,
         (seconds,&opportunity),
-        env.marginals().map(<[Q]>::to_vec).collect(),
+        settlement,
         recovered,
     )?)
 }

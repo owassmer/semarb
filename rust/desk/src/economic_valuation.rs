@@ -10,7 +10,7 @@ mod portfolio;
 mod published;
 use exact::name::Agreement;
 use exact::{num::Q, schema::SourceVersion};
-pub use published::{publication, Ordinary, Publication, Publications};
+pub use published::{publication, Joint, Ordinary, Publication, Publications};
 use reading::{
     corpus::Corpus,
     formula::{Awards, Bindings, Graph},

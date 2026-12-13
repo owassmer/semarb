@@ -3257,6 +3257,7 @@ fn depth_price_levels(positions: &[BookLevel]) -> Vec<BookLevel> {
 
 #[derive(Clone)]
 struct TopSubState {
+    reportable_requested: bool,
     listing_code: String,
     live: bool,
     bid_px: Option<Q>,
@@ -3273,6 +3274,7 @@ struct TopSubState {
 /// when licensed by a provenance-cited `SharedBookMirrorRule`.
 #[derive(Default)]
 pub struct IbkrSessionFold {
+    pub(crate) reportable: Option<crate::delivery::ReportablePrint>,
     pub(crate) reports:reports::Session,
     depth_subs: BTreeMap<(u64, i32), DepthSubState>,
     top_subs: BTreeMap<(u64, i32), TopSubState>,
@@ -3359,12 +3361,13 @@ impl IbkrSessionFold {
                     .map(|s| (listing_agreement(&s.listing_code), BookExtent::Full));
             }
             Request::ReqMktData {
-                req_id, contract, ..
+                req_id, contract, generic_tick_list, snapshot,
             } => {
                 if let Some(listing_code) = contract.listing_code() {
                     self.top_subs.insert(
                         (stream_id, req_id),
                         TopSubState {
+                            reportable_requested: !snapshot && generic_tick_list.split(',').any(|code|code=="375"),
                             listing_code,
                             live: false,
                             bid_px: None,
@@ -3414,6 +3417,7 @@ impl IbkrSessionFold {
         stream_id: u64,
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
+        self.reportable = None;
         let msg = decode_v228(payload).inspect_err(|_|self.reports.interrupt(stream_id))?;
         self.reports.receive(stream_id,&msg,payload);
         match msg {
@@ -3584,7 +3588,7 @@ impl IbkrSessionFold {
             }
             TwsMessage::TickString {
                 req_id,
-                tick_type: 48 | 77,
+                tick_type: kind @ (48 | 77),
                 value: Some(rt),
             } => {
                 let Some(sub) = self.top_subs.get(&(stream_id, req_id)) else {
@@ -3609,6 +3613,21 @@ impl IbkrSessionFold {
                 if !price.is_positive() || !qty.is_positive() {
                     return Ok(Vec::new());
                 }
+                // 233/48 includes unreportable sales. Only a live request
+                // for 375 followed by a single 77 sale supplies the separate
+                // corroboration coordinate; neither implies an aggressor.
+                if kind == 77 && sub.reportable_requested
+                    && matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+                        (Some(_), Some(_), Some("true"), None))
+                {
+                    if let Ok(ms) = ts_s.parse::<u64>() {
+                        if let Some(event_wall_ns) = ms.checked_mul(1_000_000).filter(|t| *t>0) {
+                            self.reportable=Some(crate::delivery::ReportablePrint {
+                                stream:stream_id, request:req_id, event_wall_ns, resolution_ns:1_000_000,
+                            });
+                        }
+                    }
+                }
                 let event_ts = match ts_s.parse::<i64>() {
                     Ok(ms) if ms > 0 => Some(crate::num::unix_millis_instant(ORIGIN, ms)),
                     _ => None,
@@ -3625,10 +3644,9 @@ impl IbkrSessionFold {
                 }])
             }
             TwsMessage::ManagedAccounts { accounts } => {
-                if let Some(first) = accounts.first() {
-                    if !first.is_empty() {
-                        self.managed_accounts.insert(stream_id, first.clone());
-                    }
+                self.managed_accounts.remove(&stream_id);
+                if let [only] = accounts.as_slice() {
+                    if !only.is_empty() { self.managed_accounts.insert(stream_id, only.clone()); }
                 }
                 decode(channel, account, payload)
             }
@@ -4172,6 +4190,8 @@ fn decode_flex_statement(
     let mut cur_period = String::new();
     let mut cur_from_date: Option<(u32, u8, u8)> = None;
     let mut cur_date_opened: Option<(u32, u8, u8)> = None;
+    let mut account_information = false;
+    let mut through = None;
     let mut cur_base_currency: Option<String> = None;
     let mut cur_saw_currency_cash_report = false;
     let mut cur_base_summary_cash: Option<(String, Q)> = None;
@@ -4337,6 +4357,8 @@ fn decode_flex_statement(
                 };
                 cur_from_date = attrs.get("fromDate").and_then(|s| parse_flex_yyyymmdd(s));
                 cur_date_opened = None;
+                account_information = false;
+                through=attrs.get("toDate").and_then(|s|parse_flex_yyyymmdd(s));
                 cur_base_currency = None;
                 cur_saw_currency_cash_report = false;
                 cur_base_summary_cash = None;
@@ -4350,8 +4372,22 @@ fn decode_flex_statement(
                     cur_base_currency = Some(ccy.clone());
                     cur_currencies.insert(ccy.clone());
                 }
+                if !saw_statement || account_information || attrs.get("accountId").is_some_and(|a| a!=&cur_account) {
+                    return Err(DecodeError::new(ORIGIN,channel,"ambiguous statement account information"));
+                }
+                account_information=true;
                 if let Some(opened) = attrs.get("dateOpened").and_then(|s| parse_flex_yyyymmdd(s)) {
                     cur_date_opened = Some(opened);
+                    if let (Some(entity),Some(end))=(attrs.get("ibEntity").filter(|e|!e.is_empty()),through) {
+                        if cur_account.is_empty() || opened>end {return Err(DecodeError::new(ORIGIN,channel,"invalid statement identity interval"));}
+                        let day=|(y,m,d):(u32,u8,u8)|format!("{y:04}{m:02}{d:02}");
+                        let field=|name:&[u8],text:&[u8]|Param{quantity:Quantity::of(Scoped::of(b"term",name)),value:ParamValue::Quantity{quantity:Quantity::of(Scoped::of(b"value",text))}};
+                        events.push(Event::AccountTerms{
+                            origin:ORIGIN.to_owned(),account:cur_account.clone(),
+                            scope:Agreement::of(Scoped::of(b"statement_identity",cur_account.as_bytes())),
+                            params:vec![field(b"entity",entity.as_bytes()),field(b"opened",day(opened).as_bytes()),field(b"through",day(end).as_bytes()),field(b"statement",&view::source::sha256_digest(payload).lower_hex())],
+                        });
+                    }
                 }
             }
             "OpenPositions" => {
@@ -4846,6 +4882,50 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn only_requested_reportable_single_sale_is_external_evidence() {
+        let mut fold = IbkrSessionFold::new();
+        let request = |ticks: &str| Request::ReqMktData {
+            req_id: 7,
+            contract: ContractSpec {
+                con_id: Some(757582345),
+                local_symbol: Some("NHS_1226_790000_YES".into()),
+                exchange: Some("FORECASTX".into()),
+                ..ContractSpec::default()
+            },
+            generic_tick_list: ticks.into(),
+            snapshot: false,
+        }.to_v228_payload().unwrap();
+        let tick = |kind, single| {
+            let mut body = (PROTOBUF_MSG_ID_OFFSET + 46).to_be_bytes().to_vec();
+            pb_put_int32(&mut body, 1, 7);
+            pb_put_int32(&mut body, 2, kind);
+            pb_put_str(&mut body, 3, &format!("0.56;10;1797120802196;21;0.53;{single}"));
+            body
+        };
+        let mut live = (PROTOBUF_MSG_ID_OFFSET + 58).to_be_bytes().to_vec();
+        pb_put_int32(&mut live, 1, 7);
+        pb_put_int32(&mut live, 2, 1);
+        for codes in ["233", "375", "233,375", "1375"] {
+            fold.on_outbound(1,&request(codes));
+            fold.decode_inbound("tws/v228","",1,&live).unwrap();
+            for (kind,single) in [(77,true),(48,true),(77,false)] {
+                let events = fold.decode_inbound("tws/v228","",1,&tick(kind,single)).unwrap();
+                assert!(matches!(events.as_slice(),[Event::TradePrint {side:None,sending_ts:None,..}]));
+                let eligible = matches!(codes,"375"|"233,375") && kind==77 && single;
+                assert_eq!(fold.reportable.is_some(),eligible);
+                if let Some(report) = fold.reportable {
+                    assert_eq!((report.stream,report.request,report.event_wall_ns),(1,7,1797120802196000000));
+                }
+            }
+            fold.decode_inbound("tws/v228","",2,&tick(77,true)).unwrap();
+            assert!(fold.reportable.is_none());
+            fold.close_stream(1);
+            fold.decode_inbound("tws/v228","",1,&tick(77,true)).unwrap();
+            assert!(fold.reportable.is_none());
+        }
+    }
 
     fn decode_b64(input: &str) -> Vec<u8> {
         let mut out = Vec::new();

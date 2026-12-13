@@ -14,6 +14,7 @@
 //! desk shadow TAPE --live [--economic-output NEW_PRIVATE_COMPARISONS]
 //! desk shadow TAPE [--persist-economic] [--shadow-output DIRECTORY]
 //! desk verify-shadow TAPE --shadow-output DIRECTORY
+//! desk execution TAPE --as-of-cut N --policy-output PRIVATE [--archive PATH] [--blob-dir PATH]
 //! desk verify-economic TAPE [--archive PATH]
 //! desk verify-admission TAPE [--blob-dir PATH] [--archive PATH]
 //! desk execution TAPE [--out PRIVATE_RECEIPT] [--archive PATH] [--blob-dir PATH]
@@ -37,7 +38,7 @@ use proposer::q_to_ratio_string;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
-const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--live] [--out PATH] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
+const USAGE: &str = "usage: desk <count|follow|books|reconcile|rulebooks|streams|decide|shadow|verify-shadow|verify-economic|verify-admission|execution|compact|compact-retention|bench-compact|export-public> TAPE [--live] [--out PATH] [--as-of-cut N] [--max-scopes N] [--max-records N] [--max-rolling N] [--min-wall-ns NS] [--from-last-began] [--keeper-only] [--segments N] [--level N] [--economic-output PATH] [--persist-economic [--dispatch]] [--policy-output PATH] [--shadow-issue SEQ] [--shadow-output PATH] [--archive PATH] [--blob-dir PATH]";
 
 fn print_economic(decision: &desk::economic::EconomicDecision) -> Result<(), String> {
     let stdout = std::io::stdout();
@@ -143,6 +144,7 @@ fn run() -> Result<(), String> {
     let mut dispatch = false;
     let mut live = false;
     let mut policy_output = None;
+    let mut as_of_cut = None;
     let mut keeper_only = false;
     let mut from_last_began = false;
     let mut out_dir: Option<PathBuf> = None;
@@ -154,7 +156,16 @@ fn run() -> Result<(), String> {
             "--dispatch" => dispatch = true,
             "--live" => live = true,
             "--policy-output" => {
-                policy_output = Some(args.next().ok_or("missing policy output path")?)
+                if policy_output.replace(args.next().ok_or("missing policy output path")?).is_some() {
+                    return Err("repeated --policy-output".into());
+                }
+            }
+            "--as-of-cut" => {
+                let cut = args.next().ok_or("missing exclusive cut")?.parse::<u64>()
+                    .map_err(|_| "invalid exclusive cut")?;
+                if cmd != "execution" || cut == 0 || as_of_cut.replace(cut).is_some() {
+                    return Err("--as-of-cut requires one positive execution prefix".into());
+                }
             }
             "--keeper-only" => keeper_only = true,
             "--from-last-began" => from_last_began = true,
@@ -255,7 +266,9 @@ fn run() -> Result<(), String> {
         }
     }
     let tape_dir = Path::new(&tape_arg);
-    if (dispatch || policy_output.is_some()) && (cmd != "decide" || shadow_issue.is_some()) {
+    if (dispatch || (policy_output.is_some() && cmd != "execution"))
+        && (cmd != "decide" || shadow_issue.is_some())
+    {
         return Err("policy output and dispatch require the full current decision".into());
     }
     if dispatch
@@ -439,7 +452,10 @@ fn run() -> Result<(), String> {
     }
 
     if cmd == "execution" {
-        if max_records.is_some()
+        if max_scopes.is_some()
+            || segments_arg.is_some()
+            || as_of_cut.is_some() != policy_output.is_some()
+            || max_records.is_some()
             || max_rolling.is_some()
             || keeper_only
             || persist_economic
@@ -456,7 +472,12 @@ fn run() -> Result<(), String> {
             archive.as_deref().map(Path::new),
             blob_dir.as_deref(),
         )?;
-        journal.catch_up()?;
+        if let (Some(cut), Some(path)) = (as_of_cut, policy_output) {
+            journal.publish_policy(cut, Path::new(&path))
+                .map_err(|_| format!("private policy replay failed at exclusive cut {cut}"))?;
+        } else {
+            journal.catch_up()?;
+        }
         println!("{}", journal.publish(out_dir.as_deref())?);
         return Ok(());
     }
@@ -663,10 +684,11 @@ fn run() -> Result<(), String> {
                 let (records, skipped_public) =
                     desk.catch_up_keeper_only().map_err(|err| err.to_string())?;
                 println!(
-                    "MODE=keeper-only (bounded-RAM keeper-history projection; omits displayed books & unowned public listings; NOT a full-market decision) cut={} records={} skipped_public={} decode_errors={} max_rolling={}",
+                    "MODE=keeper-only (bounded-RAM keeper-history projection; omits displayed books & unowned public listings; NOT a full-market decision) cut={} records={} skipped_public={} excluded_forecasts={} decode_errors={} max_rolling={}",
                     desk.view().cut_u64(),
                     records,
                     skipped_public,
+                    desk.counts().projected_forecasts,
                     desk.counts().decode_errors,
                     match max_rolling {
                         Some(v) => v.to_string(),
@@ -741,6 +763,10 @@ fn run() -> Result<(), String> {
                 {
                     unresolved += 1;
                 }
+            }
+            let missing = desk.missing_cash_origins();
+            if !missing.is_empty() {
+                return Err(format!("incomplete reconciliation: no current-run total cash for authorized origins {missing:?}; {unresolved} unresolved observed ledgers"));
             }
             if unresolved > 0 || desk.view().accounts().is_empty() {
                 return Err(format!(

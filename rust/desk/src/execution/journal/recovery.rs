@@ -132,7 +132,10 @@ impl ExecutionJournal {
                 .is_none_or(|p| p.covered_inventory_cut.is_none())
             {
                 Boundary::Position
-            } else if ledger.available_cut.is_none() || ledger.available_cut != ledger.attested_cut
+            } else if view
+                .keeper_coverage(&pool.0, &pool.1, &ledger.asset)
+                .available
+                .is_none()
             {
                 Boundary::SpendableCash
             } else {

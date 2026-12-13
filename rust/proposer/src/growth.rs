@@ -440,11 +440,13 @@ fn moments_as_actions(
 }
 
 pub mod clairvoyance;
+pub mod completion;
 pub mod continuing_recovery;
 pub mod identification;
 pub mod information;
 pub mod outer;
 pub mod prefix;
+pub mod sequence;
 mod release;
 mod robust;
 pub use release::{

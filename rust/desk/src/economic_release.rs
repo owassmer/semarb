@@ -78,6 +78,9 @@ pub struct Valuation {
     pub(crate) hold: usize,
     /// Grade and clock at compilation, independent of any subsequent signal.
     pub(super) grades: Vec<Vec<usize>>,
+    /// Per-pool upper credit of holding the opening inventory through an
+    /// arbitrary review. A comparison envelope, never a source of cash.
+    review_hold: Vec<Q>,
     pub(super) censored: Vec<Vec<bool>>,
     pub(super) cut: u64,
     pub(super) source: [u8; 32],
@@ -905,6 +908,20 @@ pub(super) fn compile(
             return Err("duplicate held lot".into());
         }
     }
+    let mut review_hold = vec![Q::zero(); pools.len()];
+    if !held.is_empty() {
+        let ids = domain.claims().collect::<Vec<_>>();
+        for (&(column,pool), claim) in &held {
+            let listing = view.listing(&ids[column]).ok_or("unbound held contract")?;
+            let (_, full) = super::shadow::public_payout(view, &listing)?;
+            let a = claim_value(claim, &Q::zero());
+            let b = claim_value(claim, &full);
+            if a.is_negative() || b.is_negative() {
+                return Err("held review liability requires a maintenance path".into());
+            }
+            review_hold[pool] = review_hold[pool].add(&a.max(&b));
+        }
+    }
     let mut rows = Vec::new();
     let mut evidence = Vec::new();
     let mut mask = Vec::new();
@@ -1153,6 +1170,7 @@ pub(super) fn compile(
         })
         .collect();
     Ok(Valuation {
+        review_hold,
         grades,
         censored: mask,
         policy,

@@ -43,6 +43,10 @@ pub struct Support {
     /// One settlement distribution for each common law. No execution
     /// probability from the nominal kernel is inherited by the LP.
     pub marginals: Vec<Vec<Q>>,
+    /// Other vertices of the same surviving hypothesis. A single vector
+    /// of barycentric weights fixes the grades of ALL actions jointly. An
+    /// empty map denotes precisely one marginal per hypothesis.
+    pub mixtures: BTreeMap<usize, Vec<Vec<Q>>>,
     pub restrictions: Vec<Restriction>,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -74,11 +78,20 @@ struct Domain {
     b: Vec<Q>,
     offsets: Vec<usize>,
     groups: Vec<Vec<usize>>,
+    mixture: Option<(usize, Vec<Vec<Q>>)>,
 }
 
 impl Domain {
     fn build(s: &Support, h: usize) -> Result<Self> {
         let marginal = &s.marginals[h];
+        let paths = s.grades.iter().map(Vec::len).sum();
+        let mixture = s.mixtures.get(&h).map(|others| {
+            let vertices = std::iter::once(marginal)
+                .chain(others)
+                .cloned()
+                .collect::<Vec<_>>();
+            (paths, vertices)
+        });
         let mut columns = 0usize;
         let mut offsets = Vec::new();
         let mut coefficients = Vec::new();
@@ -91,7 +104,7 @@ impl Domain {
                 by_grade[grade].push(columns);
                 columns += 1;
             }
-            for (cells, mass) in by_grade.into_iter().zip(marginal) {
+            for (g, (cells, mass)) in by_grade.into_iter().zip(marginal).enumerate() {
                 if cells.is_empty() {
                     return Err(invalid("action omits a structural settlement grade"));
                 }
@@ -103,8 +116,32 @@ impl Domain {
                     });
                 }
                 groups.push(cells);
-                b.push(mass.clone());
+                if let Some((first, vertices)) = &mixture {
+                    for (k, v) in vertices.iter().enumerate() {
+                        if !v[g].is_zero() {
+                            coefficients.push(SparseCoefficient {
+                                row: b.len(),
+                                column: first + k,
+                                value: v[g].neg(),
+                            });
+                        }
+                    }
+                    b.push(Q::zero());
+                } else {
+                    b.push(mass.clone());
+                }
             }
+        }
+        if let Some((_, vertices)) = &mixture {
+            for _ in vertices {
+                coefficients.push(SparseCoefficient {
+                    row: b.len(),
+                    column: columns,
+                    value: Q::one(),
+                });
+                columns += 1;
+            }
+            b.push(Q::one());
         }
         for r in s.restrictions.iter().filter(|r| r.law == h) {
             if r.terms.is_empty() || q_lt(&r.upper, &r.lower) {
@@ -149,12 +186,13 @@ impl Domain {
             },
             b,
             groups,
+            mixture,
             offsets,
         })
     }
 
     fn optimize(&self, c: &[Q]) -> Result<(Vec<Q>, Vec<Q>)> {
-        if self.groups.len() == self.b.len() {
+        if self.groups.len() + usize::from(self.mixture.is_some()) == self.b.len() {
             // A product of grade simplices. Minimum coefficient per cell
             // is the exact dual; a tied minimizer provides a primal.
             let mut x = vec![Q::zero(); self.a.columns];
@@ -166,6 +204,32 @@ impl Domain {
                     .ok_or(ProposerError::EmptyWorldSet)?;
                 x[j] = mass.clone();
                 y.push(c[j].clone());
+            }
+            if let Some((first, vertices)) = &self.mixture {
+                // Without intervention rows a linear price reaches a vertex.
+                // AFTER conditioning, keep every mixture in the LP below.
+                let value = |v: &[Q]| {
+                    y.iter()
+                        .zip(v.iter().cycle())
+                        .fold(Q::zero(), |s, (a, b)| s.add(&a.mul(b)))
+                };
+                let (k, cost) = vertices
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| (k, value(v)))
+                    .min_by(|a, b| q_cmp(&a.1, &b.1))
+                    .ok_or(ProposerError::EmptyWorldSet)?;
+                x[first + k] = Q::one();
+                for ((group, price), mass) in
+                    self.groups.iter().zip(&y).zip(vertices[k].iter().cycle())
+                {
+                    let j = group
+                        .iter()
+                        .find(|&&j| c[j] == *price)
+                        .ok_or(ProposerError::EmptyWorldSet)?;
+                    x[*j] = mass.clone();
+                }
+                y.push(cost);
             }
             return Ok((x, y));
         }
@@ -319,6 +383,13 @@ fn prepare(
         || open[hold].iter().any(|&v| v)
         || s.grades.len() != n
         || s.marginals.len() != m.laws.len()
+        || s.mixtures.iter().any(|(&h, vertices)| {
+            h >= s.marginals.len()
+                || vertices.is_empty()
+                || vertices
+                    .iter()
+                    .any(|p| p.len() != s.marginals[h].len() || !probability_law(p))
+        })
         || s.restrictions.iter().any(|r| r.law >= m.laws.len())
     {
         return Err(invalid("invalid outer release scope"));

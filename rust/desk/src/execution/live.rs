@@ -1,6 +1,7 @@
 //! Long-lived sequencer consumer. A successful publication wakes us, not a
 //! timer, polling an archive, or an order sent by an external caller. A lost
 //! sequence or a disconnect terminates this cursor and disables further sends.
+mod status;
 use super::ExecutionJournal;
 use crate::{economic::EconomicDecision, persistence::persist_live_with_blob_store};
 use serde_json::{json, Value};
@@ -44,19 +45,18 @@ pub fn serve(
     if dispatch && (!persist || archive.is_some()) {
         return Err("dispatch requires live authority and durable evidence".into());
     }
-    let mut journal = ExecutionJournal::live(tape, archive, blobs)?;
+    let mut journal = ExecutionJournal::live(tape, archive, blobs).map_err(|_|"live_journal_unavailable")?;
     println!(
         "LIVE {}",
         json!({"cut":journal.desk().view().cut_u64(),"dispatch":dispatch})
     );
     loop {
-        let issue = journal.next_issue()?;
-        let (choice, rows) = journal.select()?;
-        let result = commit(&mut journal, tape, choice.as_ref(), persist, dispatch)?;
-        println!(
-            "POLICY {}",
-            json!({"issue":issue,"result":result,"comparisons":rows})
-        );
+        let (issue, funding) = journal.next_decision().map_err(|_|"live_prefix_unavailable")?;
+        let cut=journal.desk().view().cut_u64();
+        let (choice, rows) = journal.select().map_err(|_|format!("selection_failed issue={issue:?} cut={cut}"))?;
+        let result = commit(&mut journal, tape, choice.as_ref(), persist, dispatch)
+            .map_err(|_|format!("commit_requires_reconciliation issue={issue:?} cut={cut}"))?;
+        println!("POLICY {}",status::policy(issue,funding,cut,&rows,&result));
     }
 }
 

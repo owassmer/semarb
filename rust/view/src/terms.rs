@@ -494,11 +494,12 @@ pub struct FeedManifestSpec {
     pub governing_roots: Vec<GoverningRootSpec>,
 }
 
-/// Source-attested mapping from TLS-verified authenticated remote venue hosts to declared capital
-/// environment (`"production"`, `"sandbox"`) and venue API domain (never inferred from account
-/// spelling, balance size, or configurable local gateway ports).
+/// Either an authenticated remote host mapping, or the exact issuer entity
+/// code on the retained statement for a currently managed account.
+/// No account spelling, balance size or local port identifies a domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapitalEnvironmentSpec {
+    pub statement_entity: Option<String>,
     pub hosts: BTreeMap<String, String>,
     pub domain: String,
 }

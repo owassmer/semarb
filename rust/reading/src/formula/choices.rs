@@ -2,7 +2,16 @@
 //! occurrence. Repeated uses with the same candidate declaration sites have
 //! a single binder. An unchosen subtree introduces no latent variables.
 use super::{schedule::Provision, Derivation, Forest};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+// A flat rule and its factored derivation may implement the same stack
+// program. Normalize deterministic children, stopping at any genuine
+// choice. An unresolved node is an identity, not its best scoring parse.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Op<'a> {
+    Node(usize),
+    Code(&'a str),
+}
 
 #[derive(Clone, Default)]
 struct Cursor {
@@ -11,6 +20,29 @@ struct Cursor {
     definitions: BTreeMap<Vec<(usize, usize)>, (usize, usize)>,
 }
 impl Forest<'_> {
+    fn signature<'a>(&'a self, d: &'a Derivation, out: &mut Vec<Op<'a>>) -> Result<(), String> {
+        let Derivation::Apply(id, args) = d else {
+            return Err("no rule".into());
+        };
+        for op in &self.grammar.productions[*id].action {
+            if let Some(("arg", k)) = op.split_once(':') {
+                let j = *args
+                    .get(k.parse::<usize>().map_err(|_| "invalid argument")?)
+                    .ok_or("missing argument")?;
+                let children = &self.entries[j].alternatives;
+                if children.len() == 1 {
+                    if let Some(child @ Derivation::Apply(..)) = children.first() {
+                        self.signature(child, out)?;
+                        continue;
+                    }
+                }
+                out.push(Op::Node(j));
+            } else {
+                out.push(Op::Code(op))
+            }
+        }
+        Ok(())
+    }
     fn location(&self, d: &Derivation) -> Option<(usize, usize)> {
         match d {
             Derivation::Relative(k) => {
@@ -60,7 +92,15 @@ impl Forest<'_> {
             sites.sort();
             sites.dedup();
             let held = c.definitions.get(&sites).copied();
+            let mut programs = BTreeSet::new();
             for (j, d) in choices.iter().enumerate() {
+                if choices.len() > 1 && matches!(d, Derivation::Apply(..)) {
+                    let mut code = vec![];
+                    self.signature(d, &mut code)?;
+                    if !programs.insert(code) {
+                        continue;
+                    }
+                }
                 let mut next = c.clone();
                 if let Some(site) = self.location(d) {
                     if held.is_some_and(|id| id != site) {

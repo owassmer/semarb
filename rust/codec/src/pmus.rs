@@ -1290,12 +1290,15 @@ fn decode_events_or_markets(channel: &str, val: &Value) -> Result<Vec<Event>, De
         recognized = true;
         for ev in ev_list {
             if let Some(markets) = ev.get("markets").and_then(Value::as_array) {
-                let id = json_id_string(ev.get("id"));
+                // An anonymous container makes no event membership assertion.
+                // Its independently named declarations still change the book.
+                let id = match ev.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => Some(json_id_string(Some(raw)).filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid event id"))?),
+                };
                 for m in markets {
-                    let parent = id.as_deref().ok_or_else(|| {
-                        DecodeError::new(ORIGIN, channel, "nested market without event id")
-                    })?;
-                    push_pmus_market(channel, &mut events, m, Some(parent))?;
+                    push_pmus_market(channel, &mut events, m, id.as_deref())?;
                 }
             }
         }
@@ -2127,8 +2130,14 @@ mod tests {
                 if quantity.id().registry() == b"polymarket-us event" && quantity.id().code() == b"6442")));
             assert!(!params.iter().any(|p| matches!(p.value, ParamValue::Agreement { .. })));
         }
-        let invalid = br#"{"events":[{"markets":[{"slug":"sample"}]}]}"#;
-        assert!(decode("rest/events", "", 1, invalid).is_err());
+        let anonymous = br#"{"events":[{"markets":[{"slug":"sample"}]}]}"#;
+        let direct = br#"{"markets":[{"slug":"sample"}]}"#;
+        assert!(decode("rest/events", "", 1, anonymous).unwrap()
+            == decode("rest/markets", "", 1, direct).unwrap());
+        for id in ["false", "[]", "{}", "-1", r#"" ""#] {
+            let invalid = format!(r#"{{"events":[{{"id":{id},"markets":[{{"slug":"sample"}}]}}]}}"#);
+            assert!(decode("rest/events", "", 1, invalid.as_bytes()).is_err());
+        }
     }
 
     fn ratio(n: u64, d: u64) -> Q {

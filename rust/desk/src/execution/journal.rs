@@ -15,6 +15,7 @@ use tape::record::{encode_envelope, Record};
 use view::{scoped_key, AccountFact, AccountKey, DispatchOutcome, Event, Key, ReserveKey, View};
 
 use super::{DecisionAudit, Reservations};
+mod capital;
 mod recovery;
 mod recovery_panel;
 use recovery_panel::Recovered;
@@ -137,6 +138,7 @@ struct Index {
 
 #[derive(Default)]
 pub(crate) struct Feedback {
+    capital: capital::Capital,
     committed: BTreeMap<u64,u64>,
     trials: BTreeMap<u64, ReleaseTrial>,
     floors: BTreeMap<u64, (u64, Q)>,
@@ -333,11 +335,12 @@ impl Index {
                 client_order_id,
                 outcome,
             } => {
-                self.clients
-                    .entry((origin.clone(), account.clone(), client_order_id.clone()))
-                    .or_default()
-                    .dispatch
-                    .push((t, *outcome));
+                let client=(origin.clone(),account.clone(),client_order_id.clone());
+                if matches!(outcome,DispatchOutcome::Accepted|DispatchOutcome::WireUncertain){
+                    self.retract_unexposed(audit,&client,t.seq);
+                }
+                self.dispatch_evidence(&client, *outcome, t.seq, audit, view);
+                self.clients.entry(client).or_default().dispatch.push((t,*outcome));
             }
             Event::OrderState {
                 origin,
@@ -356,6 +359,7 @@ impl Index {
                     (origin.clone(), account.clone(), scoped_key(asset.id())),
                     order_id.clone(),
                 );
+                self.retract_unexposed(audit,&(origin.clone(),account.clone(),client_order_id.clone()),t.seq);
                 self.bind(&key, client_order_id)?;
                 let row = self.orders.entry(key).or_default();
                 if !listing.id().code().is_empty() {
@@ -485,6 +489,13 @@ impl Index {
         self.stamps.insert(t.seq, t);
         Ok(())
     }
+    fn retract_unexposed(&mut self,audit:&DecisionAudit,key:&ReserveKey,seq:u64){
+        if let Some(&(decision,leg))=audit.leg_by_client.get(key) {
+            if self.feedback.recovered.get(&decision).is_some_and(|r|r.unexposed.contains(&leg)) {
+                self.feedback.corrections.entry(decision).or_insert(seq);
+            }
+        }
+    }
 }
 
 impl NativeOrder {
@@ -537,6 +548,7 @@ pub struct ExecutionJournal {
     feed: Option<super::scheduler::Feed>,
     production: Option<Box<crate::persistence::PolicyContext>>,
     latest_issue: Option<u64>,
+    funding_trigger: Option<u64>,
     archive: Option<std::path::PathBuf>,
     tape_dir: std::path::PathBuf,
     desk: Desk,
@@ -551,6 +563,7 @@ impl ExecutionJournal {
             feed: None,
             production: None,
             latest_issue: None,
+            funding_trigger: None,
             archive: archive.map(Path::to_owned),
             tape_dir: tape.to_owned(),
             desk: crate::persistence::open_desk(tape, archive, blobs)?,
@@ -679,14 +692,17 @@ impl ExecutionJournal {
         }
         journal.feed = Some(super::scheduler::Feed::new(feed));
         journal.latest_issue = journal.production.as_ref().and_then(|c|c.issue());
+        journal.funding_trigger = journal.production.as_ref().and_then(|c| c.last_funding());
         Ok(journal)
     }
-    pub fn next_issue(&mut self) -> Result<u64, String> {
+    /// Coalesce notifications, not their physical evidence. An empty menu is
+    /// a real hold at a new funding cut, never an expired issue's authority.
+    pub fn next_decision(&mut self) -> Result<(Option<u64>, Option<u64>), String> {
         if self.failed || self.feed.is_none() {
             return Err("not a current live cursor".into());
         }
         loop {
-            if self.latest_issue.is_some() {
+            if self.latest_issue.is_some() || self.funding_trigger.is_some() {
                 let feed=self.feed.as_mut().ok_or("missing live feed")?;
                 if let Err(e)=feed.refresh(){self.failed=true;return Err(e);}
                 let ctx=self.production.as_mut().ok_or("missing live context")?;
@@ -698,10 +714,7 @@ impl ExecutionJournal {
                     || ctx.pending_blocks(self.desk.view(),through,|id|feed.blocks(id))
                 }));
                 if !blocked && ctx.publications_ready(self.desk.view())? {
-                    return self
-                        .latest_issue
-                        .take()
-                        .ok_or_else(|| "missing issue".into());
+                    return Ok((self.latest_issue.take(), self.funding_trigger.take()));
                 }
                 // Maintain the full receipt window while the immutable input
                 // is compiling. Never emit a lesser decision due to CPU timing.
@@ -775,6 +788,7 @@ impl ExecutionJournal {
                     })?;
                 let issue=approval.certificate["issue_seq"].as_u64().ok_or_else(||DeskError::Evidence("missing verified issue".into()))?;
                 if self.index.feedback.committed.insert(issue,e.seq.0).is_some(){return Err(DeskError::Evidence("repeated physical decision for one issue".into()));}
+                self.index.feedback.capital.committed(&self.audit.decisions[&e.seq.0].key);
                 self.index.pending_trials.insert((end, e.seq.0));
                 self.index.feedback.floors.insert(
                     e.seq.0,
@@ -879,6 +893,9 @@ impl ExecutionJournal {
                 self.latest_issue = None;
             }
             if let Some(issue)=context.trigger(){self.latest_issue=Some(issue);}
+            if context.last_funding() == Some(out.cut) {
+                self.funding_trigger = Some(out.cut);
+            }
         }
         if let Some(error) = &out.decode_error {
             return Err(format!(
@@ -909,23 +926,12 @@ impl ExecutionJournal {
                     .get_mut(&key)
                     .ok_or("submitted order lacks WAL receipt")?;
                 row.depth = self.audit.depth(self.desk.view(), &key);
+                self.index.reservation(&key, &self.audit)?;
             }
             self.index.event(event, t, self.desk.view(), &self.audit)?;
         }
         if self.desk.view().last_capital_change() == Some(t.seq) {
-            for release in self
-                .desk
-                .view()
-                .capital_releases()
-                .iter()
-                .filter(|r| r.retracted_at == Some(t.seq))
-            {
-                for key in &release.clients {
-                    if let Some((id, _)) = self.audit.leg_by_client.get(key) {
-                        self.index.feedback.corrections.entry(*id).or_insert(t.seq);
-                    }
-                }
-            }
+            self.index.releases(t.seq, &self.audit, self.desk.view())?;
         }
         while let Some(&(end, id)) = self.index.pending_trials.first() {
             if t.prefix_monotonic_ns <= end {
@@ -956,9 +962,11 @@ impl ExecutionJournal {
             return Ok(None);
         };
         let selected = self.audit.decisions.get(&id).ok_or("missing approval")?;
-        if batch.sent.len() != batch.wires.len() {
+        let approval=selected.approval.as_ref().ok_or("missing signed intervention")?;
+        if batch.wires.len()!=selected.orders.len() || batch.sent.is_empty() || approval.manifest.legs.len()!=batch.wires.len(){
             return Ok(None);
         }
+        let mut unexposed=BTreeSet::new();
         let members: BTreeSet<_> = batch.sent.values().cloned().collect();
         let mut cash = BTreeMap::new();
         let mut quantities=Vec::new();
@@ -966,10 +974,30 @@ impl ExecutionJournal {
         let mut usable=0;
         let start = self.index.stamps.get(&id).ok_or("missing issuance time")?;
         let view = self.desk.view();
-        for (&leg, key) in &batch.sent {
-            let Some(ins) = self.index.clients.get(key) else {
-                return Ok(None);
+        for (leg,ticket) in approval.manifest.legs.iter().enumerate(){
+            let Some(key)=batch.sent.get(&leg) else {
+                // The only write path requires the matching pre-send WAL.
+                // An unattempted suffix of a witnessed batch is not a zero
+                // fill report. At lease expiry it has no possible debit.
+                let client=format!("{}-{leg}",approval.manifest.prefix);
+                if leg<batch.sent.len() || approval.manifest.deadline_monotonic_ns>end
+                    || view.has_client_order_id(&ticket.origin,&ticket.account,&client)
+                    || self.index.clients.contains_key(&(ticket.origin.clone(),ticket.account.clone(),client)) {return Ok(None);}
+                full=false;
+                usable=usable.max(approval.manifest.deadline_monotonic_ns);
+                unexposed.insert(leg);
+                quantities.push(Q::zero());
+                continue;
             };
+            let Some(ins)=self.index.clients.get(key) else{return Ok(None)};
+            if let Recovery::NoExposure{receipt}=self.recovery(key,ins){
+                if receipt.run!=start.run || receipt.prefix_monotonic_ns>end || ins.wal.is_none() || ins.dispatch.len()!=1 || view.has_unresolved_fill_exposure(key) {return Ok(None);}
+                full=false;
+                usable=usable.max(receipt.prefix_monotonic_ns);
+                unexposed.insert(leg);
+                quantities.push(Q::zero());
+                continue;
+            }
             let Some((written, receipt)) = &ins.transport else {
                 return Ok(None);
             };
@@ -1025,8 +1053,7 @@ impl ExecutionJournal {
             return Ok(None);
         }
         let net=exact::conservation::sum_postings(&cash.into_values().collect::<Vec<_>>());
-        let origin=selected.approval.as_ref().ok_or("missing approval clock")?.start_ns;
-        Ok(Some(Recovered{net,full,quantities,elapsed_ns:usable.checked_sub(origin).ok_or("noncausal capital clock")?}))
+        Ok(Some(Recovered{net,full,quantities,unexposed,elapsed_ns:usable.checked_sub(approval.start_ns).ok_or("noncausal capital clock")?}))
     }
 
     pub fn release_trials(&self) -> Result<Vec<ReleaseTrial>, String> {
@@ -1268,6 +1295,24 @@ impl ExecutionJournal {
         population.update_by(tape, &self.observations()?, policy)
     }
 
+    /// Reproduce a live decision at exactly its logged exclusive watermark.
+    /// Never run the current tail, rewind a verifier, or dispatch this result.
+    pub fn publish_policy(&mut self, cut: u64, path: &Path) -> Result<(), String> {
+        if self.feed.is_some() || cut == 0 || self.failed || self.audit.next > cut {
+            return Err("need a complete read-only decision prefix".into());
+        }
+        while self.audit.next < cut {
+            self.step()?.ok_or("policy cut exceeds retained evidence")?;
+        }
+        let (choice, comparisons) = self.select()?;
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let report = json!({"tape":self.audit.tape,"cut":cut,"admitted":choice.is_some(),
+            "comparisons":comparisons});
+        crate::persistence::comparison_file(&path, false, |writer| {
+            serde_json::to_writer(writer, &report).map_err(|e| e.to_string())
+        })
+    }
+
     /// Publish to a caller-selected private file only. On restart, verify
     /// original bytes rather than replacing the artifact. Stdout is aggregate.
     pub fn publish(&self, file: Option<&Path>) -> Result<Value, String> {
@@ -1359,7 +1404,7 @@ impl ExecutionJournal {
         let decisions:Vec<_>=self.audit.decisions.iter().map(|(seq,s)|json!({"receipt":s.key,"eligible":s.admitted,"legs":s.orders.len(),"basket":self.audit.batches.get(seq).map(|b|json!({"id":b.id,"sent":b.sent}))})).collect();
         let capital=self.desk.view().capital_releases().iter().map(|r|json!({"clients":r.clients,"at":r.at,"retracted_at":r.retracted_at,"inventory":r.inventory,"available":r.available,"net":ratio(&r.cash.net()),"shortfall":ratio(&r.cash.shortfall()),"postings":r.cash.postings.keys().collect::<Vec<_>>() })).collect::<Vec<_>>();
         Ok(
-            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"release_trials":self.release_trials()?,"completed_posted_net":self.index.feedback.posted_net,"realized_paths":self.index.feedback.paths(),"treatment_retractions":self.index.feedback.corrections,"capital_releases":capital}),
+            json!({"schema":1,"tape":self.audit.tape,"cut":self.audit.next,"decisions":decisions,"clients":clients,"accounts":ledgers,"observed":self.observations()?,"release_trials":self.release_trials()?,"completed_posted_net":self.index.feedback.posted_net,"realized_paths":self.index.feedback.paths(),"treatment_retractions":self.index.feedback.corrections,"capital_releases":capital,"continuation":self.index.feedback.continuation(self.desk.view())}),
         )
     }
 }

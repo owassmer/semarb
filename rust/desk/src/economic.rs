@@ -29,7 +29,7 @@ use exact::schema::{ParamValue, Side};
 use exact::sparse::{
     check_sparse_primal, sparse_matrix_vector, SparseCoefficient, SparseGrowthProblem, SparseMatrix,
 };
-use proposer::growth::{solve_certified_policy, CertifiedPolicySolution};
+use proposer::growth::{sequence, solve_certified_policy, CertifiedPolicySolution};
 use proposer::portfolio::CertifiedPortfolio;
 use proposer::qmath::{q_lt, q_to_ratio_string, verdict_to_result};
 use proposer::sparse_portfolio::{certify_static_portfolio, solve_static_portfolio};
@@ -466,6 +466,116 @@ pub struct DeclaredPolicy {
     pub initial_state: usize,
 }
 
+/// The horizon is declared, not inferred from an absent successor. A
+/// censored release plan is neither a stationary law nor a terminal graph.
+#[derive(Clone)]
+pub enum PolicyTask {
+    Recurrent(DeclaredPolicy),
+    Through { policy: DeclaredPolicy, horizon: sequence::Horizon },
+}
+
+#[derive(Clone)]
+pub enum PolicyValue {
+    Recurrent(Box<CertifiedPolicySolution>),
+    Through(Box<sequence::Plan>),
+}
+
+impl PolicyTask {
+    /// A declared model projection only: observations still have to supply
+    /// the execution law and custody must independently admit the instruction.
+    /// Do not promote an unresolved clock even if all fitted laws assign it zero.
+    pub fn from_release(v: &release::Valuation, seconds: Q) -> Result<Self, String> {
+        if !seconds.is_positive() || !v.open_executions.is_empty()
+            || v.censored.len() != v.policy.model.actions.len()
+            || !v.excluded_allocations.is_empty()
+        {
+            return Err("incomplete fixed-horizon response population".into());
+        }
+        let mut terminal = BTreeSet::new();
+        for (row, action) in v.censored.iter().zip(&v.policy.model.actions) {
+            if row.len() != action.outcomes.len() || row.iter().any(|x| *x) {
+                return Err("unreleased response path".into());
+            }
+            for path in &action.outcomes {
+                if path.elapsed != seconds {
+                    return Err("release clock differs from the comparison horizon".into());
+                }
+                terminal.insert(path.next_state);
+            }
+        }
+        Ok(Self::Through {
+            policy: v.policy.clone(),
+            horizon: sequence::Horizon { seconds, terminal },
+        })
+    }
+
+    fn declaration(&self) -> &DeclaredPolicy {
+        match self {
+            Self::Recurrent(p) | Self::Through { policy: p, .. } => p,
+        }
+    }
+
+    fn identity(&self) -> Value {
+        let mut model = policy_model_json(self.declaration());
+        if let Self::Through { horizon, .. } = self {
+            model["spendable_horizon"] = json!({"seconds":qs(&horizon.seconds),"terminal_states":horizon.terminal});
+        }
+        model
+    }
+
+    fn solve(&self) -> Result<PolicyValue, String> {
+        let p = self.declaration();
+        if p.evidence.is_empty() || p.initial_state >= p.model.states.len()
+            || p.action_ids.len() != p.model.actions.len() {
+            return Err("policy native action correspondence is incomplete".into());
+        }
+        let mut identities = BTreeMap::new();
+        for (a,id) in p.model.actions.iter().zip(&p.action_ids) {
+            let state = p.model.states.get(a.from_state).ok_or("foreign policy state")?;
+            if id.is_empty() || identities.insert((state.information_class, a.decision_id), id).is_some_and(|old|old!=id) {
+                return Err("policy instruction identity depends on hidden state".into());
+            }
+        }
+        match self {
+            Self::Recurrent(_) => solve_certified_policy(&p.model, p.log_terms, &p.maximum_gap)
+                .map(|v| PolicyValue::Recurrent(Box::new(v))),
+            Self::Through { horizon, .. } => sequence::solve(&p.model, p.initial_state, p.log_terms, &p.maximum_gap, horizon)
+                .map(|v| PolicyValue::Through(Box::new(v))),
+        }.map_err(|e| e.to_string())
+    }
+}
+
+impl PolicyValue {
+    fn lower(&self) -> &Q {
+        match self {
+            Self::Recurrent(p) => &p.checked.lower_rate,
+            Self::Through(p) => &p.lower_rate,
+        }
+    }
+    fn probabilities(&self) -> &[Q] {
+        match self {
+            Self::Recurrent(p) => &p.witness.action_probability,
+            Self::Through(p) => &p.action_probability,
+        }
+    }
+    fn receipt(&self, evidence: &[Value]) -> Value {
+        match self {
+            Self::Recurrent(p) => json!({"lower_rate":qs(&p.checked.lower_rate),"upper_rate":qs(&p.checked.upper_rate),
+                "action_probability":identity::vector(&p.witness.action_probability),
+                "occupancy":identity::rows(&p.witness.occupancy),
+                "lower_bias":identity::rows(&p.witness.lower_bias),"upper_bias":identity::vector(&p.witness.upper_bias),
+                "upper_law":p.witness.upper_law,"maximum_gap":qs(&p.witness.maximum_gap),
+                "witness_lower_rate":qs(&p.witness.lower_rate),"witness_upper_rate":qs(&p.witness.upper_rate),
+                "stationary_gain_lower":identity::vector(&p.checked.stationary_gain_lower),
+                "stationary_gain_upper":identity::vector(&p.checked.stationary_gain_upper),
+                "release_time_provenance":evidence}),
+            Self::Through(p) => json!({"lower_rate":qs(&p.lower_rate),"upper_rate":qs(&p.upper_rate),
+                "action_probability":identity::vector(&p.action_probability),"law_separator":identity::vector(&p.separator),
+                "horizon_seconds":qs(&p.horizon),"release_time_provenance":evidence}),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EconomicInput {
     pub cut: u64,
@@ -482,7 +592,7 @@ pub struct EconomicInput {
     pub reserved: Vec<RouteUse>,
     pub obligations: Vec<EvidenceObligation>,
     pub declarations: Vec<DeclaredAction>,
-    pub policy: Option<DeclaredPolicy>,
+    pub policy: Option<PolicyTask>,
     pub authorized_loss_room: Option<Q>,
     pub authorized_loss_asset: Option<Asset>,
     pub reservation_coverage_complete: bool,
@@ -515,7 +625,7 @@ pub struct EconomicDecision {
     pub selected: Vec<SelectedOrder>,
     pub selected_declarations: Vec<String>,
     pub portfolio: Option<CertifiedPortfolio>,
-    pub policy: Option<CertifiedPolicySolution>,
+    pub policy: Option<PolicyValue>,
     /// Only present for a separately committed execution experiment. Not
     /// copied into the canonical exact decision or its custody permission.
     pub intervention: Option<Arc<release::Intervention>>,
@@ -674,63 +784,18 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
             }
         }
         let id = u64::try_from(input.pools.len()).expect("pool index fits u64") + 1;
-        let cap_scope = Agreement::of(exact::name::Scoped::of(
-            b"capital_environment",
-            account.as_bytes(),
-        ));
-        let cap_param_str = |code: &[u8]| -> Option<String> {
-            let params = view.account_term_params(origin, account, &cap_scope)?;
-            for p in params {
-                if p.quantity.id().code() == code {
-                    if let exact::schema::ParamValue::Quantity { quantity } = &p.value {
-                        if let Ok(s) = std::str::from_utf8(quantity.id().code()) {
-                            return Some(s.to_owned());
-                        }
-                    }
-                }
-            }
-            None
+        let capital=intake::clearing::domain(view,ledger);
+        let (capital,failure)=match capital {
+            Ok(d) if d.environment=="production"=>(Some(d),None),
+            Ok(d)=>(Some(d),Some("non-production clearing domain".to_string())),
+            Err(why)=>(None,Some(why)),
         };
-        let cap_env = cap_param_str(b"capital_environment");
-        let cap_clearing = cap_param_str(b"clearing_identity");
-        let cap_host = cap_param_str(b"authenticated_host");
-        let cap_source_digest = cap_param_str(b"term_source");
-        let cap_source_verified = cap_env.is_some()
-            && cap_clearing.is_some()
-            && cap_host.is_some()
-            && cap_source_digest.is_some();
-        match (cap_source_verified, cap_env.as_deref()) {
-            (true, Some("production")) => {}
-            (true, Some(other_env)) => {
-                obligation(
-                    &mut input.obligations,
-                    format!("capital-environment:{origin}:{account}"),
-                    "production capital environment required for live bankroll admission",
-                    json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
-                        "capital_environment":other_env,"authenticated_host":cap_host,"clearing_identity":cap_clearing,
-                        "unestablished":"source-attested session environment is non-production"}),
-                );
-            }
-            _ => {
-                obligation(
-                    &mut input.obligations,
-                    format!("capital-environment:{origin}:{account}"),
-                    "source-attested account capital environment and clearing identity",
-                    json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
-                        "required_record":"authenticated keeper or session declaration identifying the account, capital environment and clearing account at this cut",
-                        "unestablished":"the current native account fold supplies no capital-environment coordinate; balance size and account spelling are not evidence"}),
-                );
-            }
+        if let Some(reason)=failure {
+            obligation(&mut input.obligations,format!("capital-environment:{origin}:{account}"),
+                "source-attested production account and clearing identity",
+                json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
+                    "failure":reason,"environment":capital.as_ref().map(|s|&s.environment)}));
         }
-        let capital_env_json = match (cap_source_verified, cap_env.as_deref()) {
-            (true, Some(s)) => json!(s),
-            _ => Value::Null,
-        };
-        let capital_domain_str = match (cap_source_verified, cap_clearing.as_deref()) {
-            (true, Some(s)) => s.to_owned(),
-            _ => "recorded account attestation; production-capital correspondence is unestablished"
-                .to_owned(),
-        };
         input.pools.push(NativePool {id,origin:origin.clone(),account:account.clone(),asset:ledger.asset.clone(),cash:cash.clone(),settlement_cash:total_cash.clone(),encumbrance,
             reference_cash:total_cash.clone(),conservation_established:conserved,
             evidence:json!({"origin":origin,"account":account,"asset":name(ledger.asset.id()),"attestation_cut":ledger.attested_cut,
@@ -738,9 +803,9 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
                 "available":ledger.attested_available.as_ref().map(qs),"available_cut":ledger.available_cut,
                 "hold":ledger.attested_hold.as_ref().map(qs),"hold_cut":ledger.hold_cut,
                 "static_reference":{"basis":"keeper_total_cash","value":qs(total_cash)},
-                "capital_environment":capital_env_json,"capital_domain":capital_domain_str,
-                "capital_environment_host":if cap_source_verified { cap_host } else { None },
-                "capital_environment_source":if cap_source_verified { cap_source_digest } else { None },
+                "capital_environment":capital.as_ref().map(|s|&s.environment),"capital_domain":capital.as_ref().map(|s|&s.domain),
+                "capital_environment_host":capital.as_ref().and_then(|s|s.host.as_ref()),
+                "capital_environment_source":capital.as_ref().map(|s|&s.governing),
                 "net_liquidation":ledger.attested_net_liquidation.as_ref().map(qs),"net_liquidation_cut":ledger.net_liquidation_cut,"posting_ids":ledger.postings.keys().collect::<Vec<_>>(),
                 "required_streams":ledger.required_streams,"completed_streams":ledger.completed_streams,"conserved":conserved,
                 "conservation_cash":conservation.cash.iter().map(|c|json!({"asset":name(c.asset.id()),"attestation_cut":c.attestation_cut,"completion":c.completion,"evidence_cut":c.evidence_cut})).collect::<Vec<_>>(),
@@ -2229,13 +2294,14 @@ fn decide_input_conditioned(
         })
         .collect();
     decision.input_identity["native_currency_problems"] = Value::Array(currency_identities);
-    if let Some(policy) = &input.policy {
+    if let Some(task) = &input.policy {
+        let policy = task.declaration();
         if policy.evidence.is_empty() {
             decision
                 .admission_reasons
                 .push("whole-policy source correspondence is absent".to_owned());
         } else {
-            match solve_certified_policy(&policy.model, policy.log_terms, &policy.maximum_gap) {
+            match task.solve() {
                 Ok(checked) => {
                     decision.policy = Some(checked);
                     decision.policy_evidence = policy.evidence.clone();
@@ -2350,7 +2416,7 @@ fn scoped_decision(input:&EconomicInput,retain_source_identity:bool,native:Optio
         "evidence":a.evidence
     })).collect::<Vec<_>>());
     decision.input_identity["policy_model"] = match &input.policy {
-        Some(policy) => policy_model_json(policy),
+        Some(task) => task.identity(),
         None => Value::Null,
     };
     decision.input_identity["native_domain"] = json!({"pools":input.pools.len(),"orders":input.orders.len(),"factors":input.factors.len(),"resources":input.resources.len(),"routes":input.routes.len(),
@@ -2686,20 +2752,13 @@ fn decide_currency_input(
         }
         decision.selected = selected;
         decision.portfolio = Some(certificate);
-        if let Some(policy) = &input.policy {
+        if let Some(task) = &input.policy {
+            let policy = task.declaration();
             decision.admission_reasons.push("model-relative policy requires source-compiled correspondence before economic admission".to_owned());
             if policy.evidence.is_empty() {
                 return Err("policy requires source-bound support, release time, laws and information classes".to_owned());
             }
-            if policy.initial_state >= policy.model.states.len()
-                || policy.action_ids.len() != policy.model.actions.len()
-            {
-                return Err("policy native action correspondence is incomplete".to_owned());
-            }
-            decision.policy = Some(
-                solve_certified_policy(&policy.model, policy.log_terms, &policy.maximum_gap)
-                    .map_err(|e| e.to_string())?,
-            );
+            decision.policy = Some(task.solve()?);
             decision.policy_evidence = policy.evidence.clone();
             let checked = decision.policy.as_ref().expect("policy was checked");
             let active: BTreeSet<String> = policy
@@ -2709,7 +2768,7 @@ fn decide_currency_input(
                 .enumerate()
                 .filter(|(i, a)| {
                     a.from_state == policy.initial_state
-                        && checked.witness.action_probability[*i].is_positive()
+                        && checked.probabilities()[*i].is_positive()
                 })
                 .map(|(i, _)| policy.action_ids[i].clone())
                 .collect();
@@ -2725,7 +2784,7 @@ fn decide_currency_input(
             if pools_conserved
                 && loss_allowed
                 && active == selected
-                && checked.checked.lower_rate.is_positive()
+                && checked.lower().is_positive()
             {
                 obligation(
                     &mut decision.obligations,
@@ -2800,15 +2859,7 @@ impl EconomicDecision {
                 "adverse_lifts":identity::rows(&p.witness.adverse_lifts),
                 "mixture":identity::vector(&p.witness.mixture),"adverse_law":identity::vector(&p.checked.adverse_law),
                 "portfolio_dual":identity::vector(&p.witness.portfolio_dual),"maximum_gap":qs(&p.witness.maximum_gap),"log_terms":p.witness.log_terms})),
-            "policy":self.policy.as_ref().map(|p|json!({"lower_rate":qs(&p.checked.lower_rate),"upper_rate":qs(&p.checked.upper_rate),
-                "action_probability":identity::vector(&p.witness.action_probability),
-                "occupancy":identity::rows(&p.witness.occupancy),
-                "lower_bias":identity::rows(&p.witness.lower_bias),"upper_bias":identity::vector(&p.witness.upper_bias),
-                "upper_law":p.witness.upper_law,"maximum_gap":qs(&p.witness.maximum_gap),
-                "witness_lower_rate":qs(&p.witness.lower_rate),"witness_upper_rate":qs(&p.witness.upper_rate),
-                "stationary_gain_lower":identity::vector(&p.checked.stationary_gain_lower),
-                "stationary_gain_upper":identity::vector(&p.checked.stationary_gain_upper),
-                "release_time_provenance":self.policy_evidence})),
+            "policy":self.policy.as_ref().map(|p|p.receipt(&self.policy_evidence)),
             "selected_orders":self.selected.iter().map(|o|json!({"id":o.id,"origin":o.origin,"account":o.account,"listing":name(o.listing.id()),
                 "side":if matches!(o.side,Side::Buy){"buy"}else{"sell"},"quantity":qs(&o.quantity),"limit_price":qs(&o.limit_price),
                 "quoted_gross_fee":qs(&o.gross_fee),"quoted_rebate":qs(&o.rebate),"fee_and_slippage_bound":qs(&o.fee_and_slippage_bound),"worst_debit":qs(&o.worst_debit),"source":o.provenance.to_json(),

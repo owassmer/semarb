@@ -175,6 +175,16 @@ impl Grammar {
                         return Err("invalid literal mark".into());
                     }
                 } else {
+                    for op in &action {
+                        if let Some(("arg", n)) = op.split_once(':') {
+                            let k = n
+                                .parse::<usize>()
+                                .map_err(|_| "invalid operator argument")?;
+                            if k >= children.len() {
+                                return Err("argument outside production".into());
+                            }
+                        }
+                    }
                     let mut parts = vec![];
                     let gap = |i: usize, j: usize, parts: &mut Vec<Symbol>| {
                         for t in &words[i..j] {
@@ -232,7 +242,7 @@ impl Grammar {
                 }
             }
         }
-        let productions: Vec<_> = rules.into_iter().collect();
+        let productions = structure::factor(rules);
         let trie = structure::induce(&productions);
         let mut hash = Sha256::new().chain_update(b"SemArb:constituents:v1");
         for h in hashes {

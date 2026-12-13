@@ -15,6 +15,9 @@ pub(super) struct Interests {
     claims: BTreeMap<Key, Agreement>,
     books: BTreeSet<Key>,
     pub(super) trigger: Option<u64>,
+    // A forecast expires; a reserve, posting or correction does not. This
+    // watermark is private and never selects a public forecast population.
+    pub(super) last_funding: Option<u64>,
 }
 impl Interests {
     pub(super) fn latest(&self) -> Option<u64> {
@@ -151,49 +154,51 @@ impl Interests {
             changed = true;
         }
         let view = desk.view();
-        if !self.windows.is_empty() {
-            let mut market = false;
-            for ev in &out.events {
-                match ev {
-                    Event::BookSnapshot { listing, .. }
-                    | Event::BookUpdates { listing, .. }
-                    | Event::TradePrint { listing, .. } => {
-                        market |= self.books.contains(&scoped_key(listing.id()))
+        let mut funding = view.last_capital_change() == Some(out.cut)
+            || view.last_keeper_change() == Some(out.cut);
+        let active = !self.windows.is_empty();
+        for ev in &out.events {
+            match ev {
+                Event::BookSnapshot { listing, .. }
+                | Event::BookUpdates { listing, .. }
+                | Event::TradePrint { listing, .. } => {
+                    if active && self.books.contains(&scoped_key(listing.id())) {
+                        self.trigger = self.trigger.or(old);
                     }
-                    Event::ForecastIssued { .. } => {}
-                    Event::ListingDeclared { .. }
-                    | Event::AgreementTerms { .. }
-                    | Event::AccountTerms { .. }
-                    | Event::AccountLifecycle { .. }
-                    | Event::VenueTermDeclared(_)
-                    | Event::RfqSignal { .. }
-                    | Event::Determination { .. }
-                    | Event::SettlementFinalized { .. }
-                    | Event::StreamTick { .. }
-                    | Event::OfficialRelease { .. }
-                    | Event::LifecycleSignal { .. }
-                    | Event::ClockReading { .. }
-                    | Event::BalanceAttested { .. }
-                    | Event::PositionAttested { .. }
-                    | Event::CashPosting { .. }
-                    | Event::AccountEvidence { .. }
-                    | Event::PositionEvidence { .. }
-                    | Event::HistoryWindow { .. }
-                    | Event::Fill { .. }
-                    | Event::OrderState { .. }
-                    | Event::SourceServed { .. }
-                    | Event::AccountSourceServed { .. }
-                    | Event::SourceUnavailable { .. }
-                    | Event::Maintenance { .. }
-                    | Event::WordStated { .. }
-                    | Event::OrderSubmitted { .. }
-                    | Event::OrderDispatched { .. } => changed = true,
                 }
+                Event::ForecastIssued { .. } => {}
+                Event::ListingDeclared { .. }
+                | Event::AgreementTerms { .. }
+                | Event::VenueTermDeclared(_)
+                | Event::RfqSignal { .. }
+                | Event::Determination { .. }
+                | Event::SettlementFinalized { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::LifecycleSignal { .. }
+                | Event::ClockReading { .. }
+                | Event::SourceServed { .. }
+                | Event::SourceUnavailable { .. }
+                | Event::Maintenance { .. } => changed |= active,
+                Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::CashPosting { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::HistoryWindow { .. }
+                | Event::Fill { .. }
+                | Event::OrderState { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. } => funding = true,
             }
-            changed |= view.last_capital_change() == Some(out.cut);
-            if market {
-                self.trigger = self.trigger.or(old);
-            }
+        }
+        if funding {
+            self.last_funding = Some(out.cut);
+            changed |= active;
         }
         if changed {
             self.rebuild(view)?;

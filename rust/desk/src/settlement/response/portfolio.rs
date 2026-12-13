@@ -25,7 +25,7 @@ impl Portfolio {
         self.orders.is_empty()
             && self.groups.is_empty()
             && self.scenarios.is_empty()
-            && self.recovery_drift.is_none()
+            && (self.recovery_drift.is_none() || self.transport.is_some())
     }
     // A variable roster is lifted from public declarations inside derive(),
     // then sealed in the manifest. No caller can amend the level, quantity,
@@ -67,7 +67,7 @@ impl Portfolio {
             transport: self.transport.clone(),
             horizon_ns: self.horizon_ns,
             estimator_sha256: self.estimator_sha256,
-            recovery_drift: None,
+            recovery_drift: self.recovery_drift.clone(),
         };
         let mut design = menu.design(grades)?;
         for (index, b) in design.baskets.iter_mut().enumerate() {

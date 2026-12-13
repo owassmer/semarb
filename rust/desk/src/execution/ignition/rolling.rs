@@ -299,6 +299,10 @@ fn rolling_native_portfolio_reprices_learns_and_restarts() -> Result<(), String>
         assert_eq!(m.domain.claims().count(), 2);
         if i == 2 {
             assert!(m.model_training_cut > 0);
+            let (trials, records) = plan.rank_trials(learner.desk(), "paired", prior)?;
+            assert_eq!((trials, records.len()), (1, 2));
+            assert!(records.iter().all(|s| *s < m.cut));
+            assert!(plan.rank_trials(learner.desk(), "paired:1", prior).is_err());
             let mut cold = open()?;
             let (_, trained, due) = plan.advance_rolling(&mut cold)?;
             assert_eq!(trained, 2);
@@ -325,6 +329,10 @@ fn rolling_native_portfolio_reprices_learns_and_restarts() -> Result<(), String>
                 );
                 let (_, trained, next) = plan.advance_rolling(&mut learner)?;
                 assert_eq!(trained, 2 * j);
+                assert_eq!(
+                    plan.rank_trials(learner.desk(), "paired", prior)?.0,
+                    u64::try_from(j).unwrap()
+                );
                 assert!(next.is_none());
             }
         }

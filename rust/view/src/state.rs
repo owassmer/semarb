@@ -4293,7 +4293,8 @@ impl View {
     }
 
     /// The total-cash proof cannot migrate to a later unrelated coordinate.
-    /// Only an attestation carried by the same retained keeper record is joined.
+    /// Join a split coordinate only when the licensed closing history
+    /// also retained the complete report and its matching source.
     pub fn keeper_coverage(&self, origin: &str, account: &str, asset: &Asset) -> KeeperCoverage {
         let Some(ledger) = self.account(origin, account, asset) else {
             return KeeperCoverage::default();
@@ -4843,14 +4844,13 @@ impl View {
                 reason: FundingInvalid::ConservationRefused,
             };
         }
-        let attested = match self.account(origin, account, asset) {
-            Some(ledger) => match &ledger.attested_available {
-                Some(avail) => Opt::Some {
-                    value: avail.clone(),
-                },
-                None => Opt::None,
+        let coverage=self.keeper_coverage(origin,account,asset);
+        let attested = match self.account(origin,account,asset) {
+            Some(ledger) if coverage.hold==ledger.hold_cut && coverage.available.is_some() => match &ledger.attested_available {
+                Some(avail)=>Opt::Some{value:avail.clone()},
+                None=>Opt::None,
             },
-            None => Opt::None,
+            Some(_) | None=>Opt::None,
         };
         let asset_key = scoped_key(asset.id());
         let reserves: Vec<Opt<Q>> = self
@@ -5173,7 +5173,8 @@ impl View {
     /// connection, promoting the freshest surviving alternate socket book if one exists or retiring
     /// the listing's full book until a fresh snapshot arrives.
     pub fn retire_stream_books(&mut self, origin: &str, stream_id: u64) -> usize {
-        self.keeper_reports.retire(origin,stream_id);
+        // The stream-close envelope precedes advance() on the normal fold.
+        self.keeper_reports.retire(origin,stream_id,self.cut);
         self.top_quotes.retain(|(o,_),q| o != origin || q.stream_id != stream_id);
         let start = (origin.to_owned(), stream_id, (vec![], vec![]));
         let affected: Vec<_> = self
@@ -5261,15 +5262,14 @@ impl View {
         origin: &str,
         at: &UtcInstant,
     ) -> Option<(&VenueTermRecord, &CapitalEnvironmentSpec)> {
-        for ((term_origin, _), rec) in &self.venue_terms {
-            if term_origin != origin || !is_term_active_at(rec, at) {
-                continue;
+        let mut active = self.venue_terms.iter().filter_map(|((o, _), rec)| {
+            if o==origin && is_term_active_at(rec,at) {
+                if let VenueTermRule::CapitalEnvironment(spec)=&rec.rule {return Some((rec,spec));}
             }
-            if let VenueTermRule::CapitalEnvironment(spec) = &rec.rule {
-                return Some((rec, spec));
-            }
-        }
-        None
+            None
+        });
+        let only=active.next()?;
+        active.next().is_none().then_some(only)
     }
 
     /// Return the active declarative [`FeedManifestSpec`] published for `origin` at `at`.

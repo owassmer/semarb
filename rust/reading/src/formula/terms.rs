@@ -39,6 +39,48 @@ impl Grammar {
     pub fn published() -> Result<Self, String> {
         Self::fit(include_str!("../../training/formula.jsonl"))
     }
+    /// Assemble the already applicable layers as one agreement. Never
+    /// concatenate text: a token or clause cannot straddle versions. The
+    /// caller supplies scope, not roles, names, or a privileged first layer.
+    pub fn assemble(&self, layers: &[&crate::corpus::Document]) -> Result<Terms, String> {
+        let mut docs = BTreeMap::new();
+        for &d in layers {
+            if let Some(old) = docs.insert(view::scoped_key(d.version().source.id()), d) {
+                if old.version() != d.version() {
+                    return Err("competing editions in one scope".into());
+                }
+            }
+        }
+        if docs.is_empty() {
+            return Err("empty governing scope".into());
+        }
+        let mut terms = Terms::default();
+        for d in docs.into_values() {
+            let source = SourceText::read(d).map_err(|e| e.to_string())?;
+            let t = self.extract(&source)?;
+            for (dst, values) in [
+                (&mut terms.fixed, t.fixed),
+                (&mut terms.ratios, t.ratios),
+                (&mut terms.lower, t.lower),
+            ] {
+                for (name, value) in values {
+                    bind(dst, name, value)?;
+                }
+            }
+            terms.layout.join(t.layout)?;
+            for site in t.sites {
+                terms.attach(&site.kind, &site.provision)?;
+                terms.sites.push(site);
+            }
+            terms.errors.extend(t.errors);
+        }
+        for (k, v) in &terms.layout.levels {
+            if v.keys().ne(terms.layout.names.iter()) {
+                return Err(format!("{k} does not cover assembled population"));
+            }
+        }
+        Ok(terms)
+    }
     pub fn extract(&self, source: &SourceText<'_>) -> Result<Terms, String> {
         let mut terms = Terms::default();
         for page in 1..=source.page_count() {
@@ -129,13 +171,11 @@ impl Grammar {
                 }
             }
             match chart.layout(&terms) {
-                Ok(l) if page == 1 => terms.layout = l,
-                Ok(l) if !l.dates.is_empty() || !l.covered.is_empty() || !l.levels.is_empty() => {
-                    terms
-                        .errors
-                        .push("cross-page table needs joint layout".into())
+                Ok(l) => {
+                    if let Err(e) = terms.layout.join(l) {
+                        terms.errors.push(e)
+                    }
                 }
-                Ok(_) => (),
                 Err(e) => terms.errors.push(e),
             }
         }

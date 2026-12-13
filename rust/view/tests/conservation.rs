@@ -259,6 +259,34 @@ fn admitted_account() -> View {
 }
 
 #[test]
+fn split_funds_require_history_covering_each_reported_coordinate() {
+    use view::state::keeper::{Delivery,Record,Report,Summary,Window};
+    let mut view=admitted_account();
+    let funds=RetainedSourceDocument::from_bytes(Source::of(Scoped::of(b"control",b"available")),b"AvailableFunds=7".to_vec());
+    let version=funds.version().clone();
+    balance_at(&mut view,4,q("10"));
+    view.apply(5,stamp(),&funds.into_account_event("control","account"));
+    fact_at(&mut view,5,AccountFact::AttestationSource{source:version.clone()});
+    let available=Event::BalanceAttested{origin:"control".into(),account:"account".into(),asset:usd(),total_cash:None,available:Some(q("7")),hold:None,net_liquidation:None};
+    view.apply(5,stamp(),&available);
+    let total=coverage_source().version().clone();
+    let r=|seq|Record{seq,stamp:stamp(),digest:total.digest.clone()};
+    view.advance(6,stamp());
+    view.record_keeper_delivery(Delivery{origin:"control".into(),account:"account".into(),report:Report::Summary{asset:view::scoped_key(usd().id()),summary:Box::new(Summary{
+        window:Window{run_id:1,began:0,stream:1,roster:r(2),request:r(3),id:Some(9),end:r(6)},
+        total:r(4),available:Record{digest:version.digest.clone(),..r(5)},net_liquidation:None,fields:std::collections::BTreeMap::new(),
+    })}});
+    let completion=|completion_id,sources|AccountFact::InceptionCoverage{sources,completion_id,attestation_cut:4,required:vec![CoverageRequirement{stream:1,through:4}],observed:vec![HistoryCoverage{stream:1,from_inception:true,through:4}]};
+    fact_at(&mut view,7,completion(2,vec![total.clone()]));
+    assert!(matches!(view.check_account_conservation("control","account"),Verdict::Established{..}));
+    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Invalid{..}));
+    fact_at(&mut view,8,completion(3,vec![total,version]));
+    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
+    view.apply(9,stamp(),&available);
+    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Invalid{..}));
+}
+
+#[test]
 fn source_bytes_and_the_same_attestation_cut_are_required_without_erasing_old_versions() {
     assert!(matches!(
         account_with_source(false).check_account_conservation("control", "account"),

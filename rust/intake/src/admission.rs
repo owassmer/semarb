@@ -8,10 +8,9 @@ use codec::order_wire::{decode_order_wire, OrderQtyWire};
 use exact::certificate::Verdict;
 use exact::conservation::sum_postings;
 use exact::funding::{binary_order_debit, Funded, LossRoom, OrderSpec};
-use exact::name::{Agreement, Scoped};
 use exact::num::{Cmp, Mag, Q};
 use exact::opt::Opt;
-use exact::schema::{ParamValue, Side};
+use exact::schema::Side;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +20,7 @@ use view::{scoped_key, EndpointDecision, View};
 pub const PROTOCOL: &str = "semarb-admission-v1";
 
 mod keeper;
-pub use keeper::keeper_receipt;
+pub use keeper::{keeper_receipt,FundingEvidence,KeeperCounts};
 
 /// Only from immutable evidence. Run, tape, executable digest, word and the
 /// actual WAL envelope are additionally checked by the serial owner.
@@ -73,41 +72,9 @@ fn amount(v: &Value, k: &str) -> Result<Q, String> {
     number(v[k].as_str().ok_or("missing wire amount")?)
 }
 
-/// Fail on a changed or absent authenticated capital domain, including a
-/// different mapping of the same host. Spelling and port are not credentials.
-fn production(view: &View, origin: &str, account: &str) -> Result<(), String> {
-    let at = view.current_utc().ok_or("no clock")?;
-    let (term, spec) = view
-        .capital_environment_term(origin, &at)
-        .ok_or("no capital environment law")?;
-    let source = view
-        .retained_governing_source(term)
-        .ok_or("no capital environment source")?;
-    let scope = Agreement::of(Scoped::of(b"capital_environment", account.as_bytes()));
-    let fields = view
-        .account_term_params(origin, account, &scope)
-        .ok_or("no authenticated account")?;
-    let field = |name: &[u8]| {
-        fields.iter().find_map(|p| {
-            if p.quantity.id().code() != name {
-                return None;
-            }
-            if let ParamValue::Quantity { quantity } = &p.value {
-                Some(quantity.id().code())
-            } else {
-                None
-            }
-        })
-    };
-    let host =
-        std::str::from_utf8(field(b"authenticated_host").ok_or("missing authenticated host")?)
-            .map_err(|e| e.to_string())?;
-    if !spec.hosts.get(host).is_some_and(|env| env == "production")
-        || field(b"capital_environment") != Some(b"production".as_slice())
-        || field(b"clearing_identity") != Some(spec.domain.as_bytes())
-        || field(b"term_source") != Some(source.digest.lower_hex().as_slice())
-    {
-        return Err("unbound production clearing domain".into());
+fn production(view: &View, ledger: &view::AccountLedger) -> Result<(), String> {
+    if crate::clearing::domain(view,ledger)?.environment != "production" {
+        return Err("non-production clearing domain".into());
     }
     Ok(())
 }

@@ -2,12 +2,20 @@
 
 A standing mandate selects funded execution on the same evidence path.
 Only capture owns venue access; only certified programs can be dispatched.
+
+--sources PATH --sources-sha256 HEX pins a schema 1 document. public lists
+manifest origins; signed entries name origin, id_env and key_env. A signed
+lane includes its public data. hosts maps selected origins to declared hosts.
+The optional broker sets origin, gateway (loopback:port or unix:/path),
+client, environment (optional Flex pair and optional SEMARB_PRODUCTION_ACCOUNTS),
+and exclude_publishers. Account identity does not authorize dispatch.
 """
 from __future__ import annotations
 
 import argparse
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -20,14 +28,163 @@ import tempfile
 import threading
 import time
 
-from dotenv import dotenv_values
+
+def token(name, punctuation='_.-'):
+    return (isinstance(name, str) and bool(name) and name.isascii() and name[0].isalnum()
+            and all(ch.isalnum() or ch in punctuation for ch in name))
 
 
-def commands(release: Path, tape: Path, demand: Path, gateway: str, client: int, stop: Path, plan: Path):
+def unique_fields(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError('duplicate source configuration field')
+        out[key] = value
+    return out
+
+
+def broker_flags(broker, declared, demand, private, value):
+    fields = {'origin', 'gateway', 'client', 'environment', 'exclude_publishers'}
+    if not isinstance(broker, dict) or broker.keys() != fields:
+        raise ValueError('invalid brokerage configuration')
+    origin = broker['origin']
+    sessions = {o for o, rule in declared.items() if rule.get('brokerage_session') is not None}
+    # Capture has a single TWS connection setting. Never silently enable
+    # another brokerage session from a newly installed manifest.
+    if not isinstance(origin, str) or sessions != {origin}:
+        raise ValueError('broker must select the unique declared TWS session')
+    gateway, client = broker['gateway'], broker['client']
+    if type(client) is not int or not 0 < client <= 2147483647 or not isinstance(gateway, str):
+        raise ValueError('invalid broker client or gateway')
+    if gateway.startswith('unix:'):
+        path = gateway.removeprefix('unix:')
+        if (not path.startswith('/') or '=' in path or '\0' in path
+                or any(part in ('', '.', '..') for part in path.split('/')[1:])):
+            raise ValueError('invalid broker socket path')
+    else:
+        host, _, port = gateway.rpartition(':')
+        if host != '[::1]' and not ipaddress.IPv4Address(host).is_loopback:
+            raise ValueError('broker gateway must be loopback')
+        if not port.isascii() or not port.isdecimal() or len(port) > 5 or not 0 < int(port) <= 65535:
+            raise ValueError('invalid broker port')
+    flags = ['--server', f'{origin}/tws-api={gateway}', '--tws',
+             f'v228..228 +PACEAPI,228,{client}', '--tws-demand', demand]
+    exclude = broker['exclude_publishers']
+    if (not isinstance(exclude, list) or not all(token(o) for o in exclude)
+            or len(set(exclude)) != len(exclude)):
+        raise ValueError('invalid publisher exclusions')
+    for publisher in exclude:
+        flags.extend(['--tws-exclude-publisher', publisher])
+    names = broker['environment']
+    statement = {'IBKR_FLEX_TOKEN', 'IBKR_FLEX_QUERY_ID'}
+    accounts = 'SEMARB_PRODUCTION_ACCOUNTS'
+    if (not isinstance(names, list) or not all(isinstance(n, str) for n in names)
+            or len(set(names)) != len(names) or set(names) - {accounts} not in (set(), statement)):
+        raise ValueError('broker statement bindings must be complete')
+    for key in names:
+        private[key] = value(key)
+    if accounts in names:
+        try:
+            roster = json.loads(private[accounts], object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            raise ValueError('invalid private brokerage roster') from None
+        if not isinstance(roster, dict) or roster.keys() != {origin}:
+            raise ValueError('brokerage designation must match the selected session')
+        ids = roster[origin]
+        if (not isinstance(ids, list) or not ids
+                or not all(isinstance(i, str) and i and i.strip() == i and i.isprintable() for i in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError('invalid private brokerage roster')
+    return flags
+
+
+def source_profile(args):
+    """Resolve the pinned selection against the release, never the set of available keys."""
+    profile = json.loads(pinned(args.sources, args.sources_sha256), object_pairs_hook=unique_fields)
+    required = {'schema', 'public', 'signed'}
+    if (not isinstance(profile, dict) or not required <= profile.keys()
+            or profile.keys() - required - {'hosts', 'broker'}
+            or type(profile['schema']) is not int or profile['schema'] != 1):
+        raise ValueError('invalid source configuration')
+    declared = {}
+    for path in sorted((args.release / 'rows' / 'sources').glob('*.json')):
+        doc = json.loads(path.read_bytes())
+        for entry in doc['terms']:
+            rule = entry['rule']
+            if rule['kind'] == 'feed_manifest':
+                origin = doc['origin']
+                if not token(origin) or origin in declared:
+                    raise ValueError('invalid or duplicate feed manifest')
+                declared[origin] = rule
+
+    def checked(origin):
+        # The clock is a built-in capture worker, not a venue term.
+        if not isinstance(origin, str) or (origin not in declared and origin != 'cloudflare_ntp'):
+            raise ValueError('undeclared source origin')
+        return origin
+
+    public, signed = profile['public'], profile['signed']
+    hosts = profile.get('hosts', {})
+    if not isinstance(public, list) or not isinstance(signed, list) or not isinstance(hosts, dict):
+        raise ValueError('invalid source collections')
+    enabled = {checked(o) for o in public}
+    if len(enabled) != len(public):
+        raise ValueError('duplicate public origin')
+    flags, private = [], {}
+    local = None
+
+    def value(key):
+        nonlocal local
+        if not isinstance(key, str) or not key.isascii() or not key.isidentifier():
+            raise ValueError('expected environment variable name')
+        if key in os.environ:
+            field = os.environ[key]
+        else:
+            if local is None:
+                local = {}
+                if Path('.env').is_file():
+                    from dotenv import dotenv_values
+                    local = dotenv_values('.env', interpolate=False)
+            field = local.get(key)
+        if not field or not field.strip() or '\0' in field:
+            raise ValueError('missing capture environment binding')
+        return field
+
+    authenticated = set()
+    for i, source in enumerate(signed):
+        if not isinstance(source, dict) or source.keys() != {'origin', 'id_env', 'key_env'}:
+            raise ValueError('invalid signing configuration')
+        origin = checked(source['origin'])
+        if (origin not in declared or origin in authenticated or source['id_env'] == source['key_env']
+                or 'SEMARB_PRODUCTION_ACCOUNTS' in (source['id_env'], source['key_env'])):
+            raise ValueError('invalid or duplicate signing authority')
+        authenticated.add(origin)
+        # Only the capture binary gets these values, never its argument vector.
+        identity, signing = f'SEMARB_CAPTURE_ID_{i}', f'SEMARB_CAPTURE_KEY_{i}'
+        private[identity] = value(source['id_env'])
+        private[signing] = value(source['key_env'])
+        flags.extend(['--key', f'{origin}={identity}:{signing}'])
+    enabled.update(authenticated)
+    for origin in public:
+        if origin not in authenticated:
+            flags.extend(['--public', origin])
+    if 'broker' in profile:
+        broker = profile['broker']
+        flags.extend(broker_flags(broker, declared, args.demand, private, value))
+        enabled.add(broker['origin'])
+    if not enabled:
+        raise ValueError('no selected feeds')
+    for origin, host in hosts.items():
+        if (checked(origin) not in enabled or origin not in declared or not isinstance(host, str)
+                or host != declared[origin].get('rest_host') or not token(host, '.-')):
+            raise ValueError('host override is not in selected release manifest')
+        flags.extend(['--host', f'{origin}={host}'])
+    return flags, private
+
+
+def commands(release, tape, flags, stop, plan):
     return (
-        [release / 'capture', tape, '--public', 'cloudflare_ntp', '--public', 'ibkr-public',
-         '--public', 'ibkr', '--server', f'ibkr/tws-api={gateway}', '--tws',
-         f'v228..228 +PACEAPI,228,{client}', '--tws-demand', demand, '--stop-file', stop],
+        [release / 'capture', tape, *flags, '--stop-file', stop],
         [release / 'desk', 'decide', tape, '--live'],
         [release / 'zstar', 'roll', tape, plan, '--supervised', '--follow'],
     )
@@ -46,6 +203,9 @@ def verify(release, digest):
     for name in expected:
         if not os.access(release / name, os.X_OK):
             raise ValueError(f'missing executable: {name}')
+    if Path(__file__).resolve() != release / 'live_desk.py':
+        raise ValueError('supervisor must run from its pinned release')
+    expected.add('live_desk.py')
     if not (release / 'rows' / 'sources').is_dir():
         raise ValueError('missing release sources')
     for path in (release / 'rows').rglob('*'):
@@ -76,12 +236,22 @@ def mandate_word(args):
         return None
     if not args.mandate or not args.mandate_sha256:
         raise ValueError('mandate path and digest must be supplied together')
-    authorization = json.loads(pinned(args.mandate, args.mandate_sha256))
+    authorization = json.loads(pinned(args.mandate, args.mandate_sha256), object_pairs_hook=unique_fields)
     if Path(authorization['tape']) != args.tape:
         raise ValueError('mandate belongs to a different custody tape')
     plan = json.loads(pinned(args.plan, args.plan_sha256))
     if plan.get('group', {}).get('native') is not True:
         raise ValueError('funded selection requires native per-claim payouts')
+    # A public declaration or clock does not deliver private balances. Check
+    # acquisition at launch, then check fresh observed totals at reconciliation.
+    sources = json.loads(pinned(args.sources, args.sources_sha256), object_pairs_hook=unique_fields)
+    accounts = {entry['origin'] for entry in sources['signed']}
+    if 'broker' in sources:
+        accounts.add(sources['broker']['origin'])
+    acting = authorization['acting']
+    if (not isinstance(acting, list) or not acting or not all(token(o) for o in acting)
+            or len(set(acting)) != len(acting) or not set(acting) <= accounts):
+        raise ValueError('mandate requires authenticated feeds for every acting origin')
     if authorization['bound'] != {'asset': {'code': 'USD'}, 'loss': '50'}:
         raise ValueError('mandate differs from the standing USD 50 allocation')
     desk = args.release / 'desk'
@@ -253,17 +423,13 @@ def terminate(child):
 def supervise(args, shutdown, lock):
     release, tape = args.release, args.tape
     verify(release, args.release_sha256)
+    flags, bindings = source_profile(args)
     public = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR') if k in os.environ}
     public['SEMARB_SOURCES_DIR'] = str(release / 'rows' / 'sources')
-    private = public.copy()
-    values = dotenv_values('.env', interpolate=False)
-    for name in ('IBKR_FLEX_TOKEN', 'IBKR_FLEX_QUERY_ID'):
-        if not values.get(name):
-            raise ValueError(f'missing statement configuration: {name}')
-        private[name] = values[name]
+    private = public | bindings
     stop = tape / f'.stop-{os.getpid()}'
     stop.unlink(missing_ok=True)
-    capture, desk, issuer = commands(release, tape, args.demand, args.gateway, args.client, stop, args.plan)
+    capture, desk, issuer = commands(release, tape, flags, stop, args.plan)
     old = sockets(tape)
     children = {}
     selector = selectors.DefaultSelector()
@@ -287,7 +453,7 @@ def supervise(args, shutdown, lock):
                                       pass_fds=(lock, source.fileno()))
     else:
         writer = subprocess.Popen(capture, env=private, **options)
-    print(f'capture={writer.pid} release={release.name} tape={tape}', flush=True)
+    print(f'capture={writer.pid} release={release.name} tape={tape} sources={args.sources_sha256}', flush=True)
     warn('waiting for fresh writer sockets and LIVE selector')
 
     def remove(role):
@@ -435,8 +601,8 @@ def run() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ('release', 'tape', 'demand'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--gateway', required=True)
-    parser.add_argument('--client', required=True, type=int)
+    parser.add_argument('--sources', required=True, type=Path)
+    parser.add_argument('--sources-sha256', required=True)
     parser.add_argument('--mandate', type=Path)
     parser.add_argument('--mandate-sha256')
     parser.add_argument('--plan', required=True, type=Path)

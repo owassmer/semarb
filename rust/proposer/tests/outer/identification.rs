@@ -42,6 +42,48 @@ fn partial() -> Horizon {
 }
 
 #[test]
+fn growth_pruning_cannot_erase_a_hedge_or_borrow_a_law() {
+    use proposer::growth::completion::Completion;
+    let h = partial();
+    let win = h.success.sub(&h.opening);
+    let loss = h.failure.sub(&h.opening);
+    // Same real debit and quantity. Controlled opposite tickets hedge
+    // in opposite states; neither singleton can pass the robust test.
+    let insurance = loss.neg().add(&q(1, 100));
+    let net = vec![vec![win.clone(), loss.clone()], vec![win.neg(), insurance]];
+    let laws = vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]];
+    let c = Completion::new(&h.opening, &h.elapsed, &net, &laws).unwrap();
+    for i in 0..2 {
+        let cut = c.bound(&[i], &[]).unwrap();
+        assert!(cut.upper.is_negative());
+        c.verify(&[i], &[], &cut).unwrap();
+        // With only the first ticket fixed, a *fractional* amount of
+        // insurance is strictly better than either integral choice.
+        let relaxed = c.bound(&[i], &[1 - i]).unwrap();
+        assert!(!relaxed.upper.is_negative());
+        assert_eq!(relaxed.upper.is_positive(), i == 0);
+    }
+    assert!(c.bound(&[0, 1], &[]).unwrap().upper.is_zero());
+    let mut positive = net.clone();
+    positive[1][0] = positive[1][0].add(&q(1, 100));
+    let b = Completion::new(&h.opening, &h.elapsed, &positive, &laws).unwrap();
+    for (required, optional) in [(&[][..], &[0, 1][..]), (&[0], &[1]), (&[0, 1], &[])] {
+        let mut w = b.bound(required, optional).unwrap();
+        assert!(w.upper.is_positive());
+        b.verify(required, optional, &w).unwrap();
+        w.upper = Q::zero();
+        assert!(b.verify(required, optional, &w).is_err());
+    }
+    let mut forged = b.bound(&[], &[0, 1]).unwrap();
+    forged.weights.fill(Q::zero());
+    assert!(b.verify(&[], &[0, 1], &forged).is_err());
+    assert!(b.bound(&[0], &[0]).is_err());
+    assert!(b.bound(&[2], &[]).is_err());
+    assert!(Completion::new(&h.opening, &Q::zero(), &net, &laws).is_err());
+    assert!(Completion::new(&h.opening, &h.elapsed, &net, &[vec![Q::one()]]).is_err());
+}
+
+#[test]
 fn recorded_partial_and_one_quantum_have_very_different_break_even_masses() {
     let mut h = partial();
     for (success, lo) in [

@@ -671,6 +671,20 @@ impl HistoryCompiler {
             if required.len() != spec.required_streams.len() {
                 continue;
             }
+            // A report alone never extends the posting horizon. Only an
+            // independent licensed traversal of ALL streams anchored to
+            // this exact total and started after the complete report may
+            // also carry its split balance coordinates. A self-contained
+            // statement cannot lend coverage to a separate observation.
+            if let Some(summary)=view.summary_delivery(ledger) {
+                if histories.iter().all(|h| h.first_request_cut>summary.window.end.seq) {
+                    for row in std::iter::once(&summary.available).chain(summary.net_liquidation.as_ref()) {
+                        if let Some(s)=ledger.attestation_sources.get(&row.seq).filter(|s|s.digest==row.digest && view.retained_account_evidence(s).is_some()) {
+                            sources.push(s.clone());
+                        }
+                    }
+                }
+            }
             let completion_id = identity(&ids);
             if ledger.inception_completions.contains_key(&completion_id)
                 || !postings::cash_matches(

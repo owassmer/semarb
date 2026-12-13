@@ -24,8 +24,8 @@ def run_tool(name: str, *args: object) -> subprocess.CompletedProcess:
 
 def test_supervisor_uses_one_mandate_not_independent_child_flags() -> None:
     for flag in ("--dispatch", "--word", "--persist-economic"):
-        result = run_tool("live_desk.py", "release", "tape", "demand", "--gateway", "127.0.0.1:4001",
-                          "--client", 8719, "--plan", "plan", "--plan-sha256", "0"*64,
+        result = run_tool("live_desk.py", "release", "tape", "demand", "--sources", "sources",
+                          "--sources-sha256", "2"*64, "--plan", "plan", "--plan-sha256", "0"*64,
                           "--release-sha256", "1"*64, flag)
         assert result.returncode == 2
         assert f"unrecognized arguments: {flag}" in result.stderr
@@ -39,7 +39,14 @@ def digest(path):
 # speak only the startup protocol and never submit a tape record or order.
 def release(root):
     (root / 'rows/sources').mkdir(parents=True)
-    (root / 'rows/sources/test.json').write_text('{}')
+    (root / 'rows/sources/test.json').write_text(json.dumps({
+        'origin': 'ibkr', 'terms': [{'rule': {'kind': 'feed_manifest', 'brokerage_session': {}}}]}))
+    (root / 'rows/sources/future.json').write_text(json.dumps({
+        'origin': 'future-feed', 'terms': [{'rule': {'kind': 'feed_manifest', 'rest_host': 'example.test'}}]}))
+    (root / 'sources').write_text(json.dumps({
+        'schema': 1, 'public': ['cloudflare_ntp'], 'signed': [],
+        'broker': {'origin': 'ibkr', 'gateway': '127.0.0.1:4001', 'client': 17,
+                   'environment': ['IBKR_FLEX_TOKEN', 'IBKR_FLEX_QUERY_ID'], 'exclude_publishers': ['KALSHI']}}))
     (root / 'tape').mkdir()
     (root / 'demand').write_text('{}')
     (root / 'plan').write_text('{"schema":3}')
@@ -52,8 +59,20 @@ from pathlib import Path
 name=Path(sys.argv[0]).name
 args=sys.argv[1:]
 assert 'UNRELATED_PRIVATE' not in os.environ
-for key in ('IBKR_FLEX_TOKEN','IBKR_FLEX_QUERY_ID'):
-    assert (key in os.environ)==(name=='capture')
+profile=json.loads(Path('sources').read_bytes())
+for key in ('IBKR_FLEX_TOKEN','IBKR_FLEX_QUERY_ID','SEMARB_PRODUCTION_ACCOUNTS'):
+    assert (key in os.environ)==(name=='capture' and key in profile.get('broker',{}).get('environment',[]))
+if 'SEMARB_PRODUCTION_ACCOUNTS' in os.environ:
+    assert json.loads(os.environ['SEMARB_PRODUCTION_ACCOUNTS'])=={'ibkr':['test-private']}
+assert 'TEST_KEY' not in os.environ and 'TEST_ID' not in os.environ
+assert not any('test-private' in arg for arg in args)
+if name!='capture':
+    assert not any(k.startswith('SEMARB_CAPTURE_') for k in os.environ)
+else:
+    if profile['signed']:
+        assert os.environ['SEMARB_CAPTURE_ID_0']=='test-id'
+        assert os.environ['SEMARB_CAPTURE_KEY_0']=='test-private'
+    Path('capture-args').write_text(json.dumps(args))
 funded=Path('mandate').exists()
 if name=='capture' and funded:
     word=json.loads(Path(args[args.index('--word')+1]).read_bytes())
@@ -104,10 +123,11 @@ else:
     while not Path('issuer-exit').exists(): time.sleep(.01)
 """)
         path.chmod(0o700)
+    (root/'live_desk.py').write_bytes((TOOLS/'live_desk.py').read_bytes())
     manifest=root/'binaries.sha256'
-    manifest.write_text(''.join(f'{digest(root/p)}  {p}\n' for p in ('capture','desk','zstar','rows/sources/test.json')))
-    return [sys.executable,str(TOOLS/'live_desk.py'),str(root),str(root/'tape'),str(root/'demand'),
-            '--gateway','localhost:0','--client','17','--plan',str(root/'plan'),
+    manifest.write_text(''.join(f'{digest(root/p)}  {p}\n' for p in ('capture','desk','zstar','live_desk.py','rows/sources/test.json','rows/sources/future.json')))
+    return [sys.executable,str(root/'live_desk.py'),str(root),str(root/'tape'),str(root/'demand'),
+            '--sources',str(root/'sources'),'--sources-sha256',digest(root/'sources'),'--plan',str(root/'plan'),
             '--plan-sha256',digest(root/'plan'),'--release-sha256',digest(manifest)]
 
 
@@ -129,6 +149,138 @@ def service(root,cmd):
             assert p.wait(timeout=12)==0, (root/'err').read_text()
 
 
+def repin_sources(root, cmd, profile):
+    (root / 'sources').write_text(json.dumps(profile))
+    cmd[cmd.index('--sources-sha256')+1] = digest(root / 'sources')
+
+
+def test_signed_and_public_lanes_use_one_writer_and_private_bindings(monkeypatch):
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root = Path(temp).resolve()
+        cmd = release(root)
+        (root/'.env').unlink()
+        # The remote host runs without dotenv or a site-packages directory.
+        cmd.insert(1, '-S')
+        profile = json.loads((root/'sources').read_text())
+        profile['public'].append('future-feed')
+        profile['signed'] = [{'origin':'future-feed','id_env':'TEST_ID','key_env':'TEST_KEY'}]
+        profile['hosts'] = {'future-feed':'example.test'}
+        profile['broker']['gateway']='unix:/run/broker/stream'
+        profile['broker']['environment'].append('SEMARB_PRODUCTION_ACCOUNTS')
+        monkeypatch.setenv('SEMARB_PRODUCTION_ACCOUNTS',json.dumps({'ibkr':['test-private']}))
+        repin_sources(root,cmd,profile)
+        for name, value in {'TEST_KEY':'test-private','TEST_ID':'test-id',
+            'IBKR_FLEX_TOKEN':'test-private','IBKR_FLEX_QUERY_ID':'example'}.items():
+            monkeypatch.setenv(name,value)
+        (root/'ready').touch()
+        with service(root,cmd):
+            until(lambda:(root/'followed').exists())
+            flags=json.loads((root/'capture-args').read_text())
+            assert flags.count('--public')==1 and flags.count('--key')==1
+            assert flags[flags.index('--key')+1]=='future-feed=SEMARB_CAPTURE_ID_0:SEMARB_CAPTURE_KEY_0'
+            assert flags[flags.index('--host')+1]=='future-feed=example.test'
+            assert flags[flags.index('--tws-exclude-publisher')+1]=='KALSHI'
+            assert flags[flags.index('--server')+1]=='ibkr/tws-api=unix:/run/broker/stream'
+            assert (root/'starts').read_text().count('capture ')==1
+        assert digest(root/'sources') in (root/'out').read_text()
+        assert all('test-private' not in (root/f).read_text() for f in ('out','err','capture-args'))
+
+
+def test_broker_roster_is_scoped_explicit_and_never_logged(monkeypatch):
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root=Path(temp).resolve()
+        cmd=release(root)
+        profile=json.loads((root/'sources').read_text())
+        key='SEMARB_PRODUCTION_ACCOUNTS'
+        profile['broker']['environment']=[key]
+        repin_sources(root,cmd,profile)
+        monkeypatch.delenv(key,raising=False)
+        for raw in [None,'test-private','{"foreign":["test-private"]}','{"ibkr":[]}',
+                    '{"ibkr":["test-private","test-private"]}', '{"ibkr":[" test-private"]}',
+                    '{"ibkr":["test-private"],"ibkr":["test-private"]}']:
+            if raw is not None:
+                monkeypatch.setenv(key,raw)
+            p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
+            assert p.returncode and not (root/'starts').exists()
+            assert b'test-private' not in p.stderr+p.stdout
+        monkeypatch.setenv(key,'{"ibkr":["test-private"]}')
+        (root/'ready').touch()
+        with service(root,cmd):
+            until(lambda:(root/'followed').exists())
+        assert all('test-private' not in (root/f).read_text() for f in ('out','err','capture-args'))
+
+
+def test_public_only_requires_no_broker_or_private_configuration():
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root = Path(temp).resolve()
+        cmd = release(root)
+        (root/'.env').unlink()
+        repin_sources(root,cmd,{'schema':1,'public':['future-feed'],'signed':[]})
+        (root/'ready').touch()
+        with service(root,cmd):
+            until(lambda:(root/'followed').exists())
+            flags=json.loads((root/'capture-args').read_text())
+            assert flags[1:-2]==['--public','future-feed']
+
+
+def test_all_declared_origins_and_independent_gateway(monkeypatch, tmp_path):
+    from runpy import run_path
+    from types import SimpleNamespace
+
+    supervisor = run_path(str(TOOLS / 'live_desk.py'))
+    monkeypatch.chdir(tmp_path)
+    manifests = [json.loads(p.read_bytes()) for p in (ROOT/'rows/sources').glob('*.json')]
+    origins = {m['origin'] for m in manifests if any(t['rule']['kind']=='feed_manifest' for t in m['terms'])}
+    signed = []
+    for i, name in enumerate(('kalshi', 'polymarket-us', 'coinbase')):
+        signed.append({'origin':name,'id_env':f'TEST_ID_{i}','key_env':f'TEST_KEY_{i}'})
+        monkeypatch.setenv(f'TEST_ID_{i}', f'test-id-{i}')
+        monkeypatch.setenv(f'TEST_KEY_{i}', f'test-private-{i}')
+    sources = tmp_path/'sources'
+    profile = {'schema':1, 'public':sorted(origins), 'signed':signed,
+               'hosts':{'kalshi':'external-api.kalshi.com'},
+               'broker':{'origin':'ibkr','gateway':'[::1]:4001','client':17,
+                         'environment':[],'exclude_publishers':['KALSHI']}}
+    sources.write_text(json.dumps(profile))
+    args = SimpleNamespace(sources=sources,sources_sha256=digest(sources),release=ROOT,demand=tmp_path/'demand')
+    flags, private = supervisor['source_profile'](args)
+    assert flags.count('--key')==3 and flags.count('--public')==len(origins)-3
+    assert flags.count('--tws')==1 and flags.count('--server')==1
+    assert len(private)==6 and 'test-private' not in str(flags)
+    for i, entry in enumerate(signed):
+        assert f"{entry['origin']}=SEMARB_CAPTURE_ID_{i}:SEMARB_CAPTURE_KEY_{i}" in flags
+        assert private[f'SEMARB_CAPTURE_KEY_{i}']==f'test-private-{i}'
+    assert 'kalshi=external-api.kalshi.com' in flags
+    assert 'KALSHI' in flags
+
+
+def test_reject_invalid_sources_before_start(monkeypatch):
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root=Path(temp).resolve()
+        cmd=release(root)
+        profile=json.loads((root/'sources').read_text())
+        monkeypatch.delenv('SEMARB_TEST_MISSING',raising=False)
+        def refused():
+            p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
+            assert p.returncode!=0 and not (root/'starts').exists()
+            assert b'test-private' not in p.stderr+p.stdout
+        (root/'sources').write_text('{}')
+        refused()
+        broker=profile['broker']
+        for bad in [dict(profile,public=['unknown']),dict(profile,public=['future-feed']*2),
+                    dict(profile,public=['future-feed'],hosts={'future-feed':'wrong.test'}),
+                    dict(profile,broker=dict(broker,exclude_publishers=["KALSHI","KALSHI"])),
+                    dict(profile,broker=dict(broker,environment=['IBKR_FLEX_TOKEN'])),
+                    dict(profile,signed=[{'origin':'future-feed','id_env':'SEMARB_TEST_MISSING','key_env':'KEY'}]),
+                    dict(profile,extra_flag='--word')]:
+            repin_sources(root,cmd,bad)
+            refused()
+        for gateway in ['192.0.2.2:4001','localhost:4001','127.0.0.1:65536','unix:relative',
+                        'unix:/tmp/../bad','unix:/tmp/a=b','unix:/tmp/\x00','unix://bad']:
+            repin_sources(root,cmd,dict(profile,broker=dict(broker,gateway=gateway)))
+            refused()
+
+
 def test_standing_mandate_binds_native_plan_and_custody_tape():
     with tempfile.TemporaryDirectory(dir='/tmp') as temp:
         root=Path(temp).resolve()
@@ -144,6 +296,15 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         assert p.returncode and b'native per-claim' in p.stderr and not (root/'starts').exists()
         (root/'plan').write_text('{"schema":3,"group":{"native":true}}')
         cmd[cmd.index('--plan-sha256')+1]=digest(root/'plan')
+        public = json.loads((root/'sources').read_bytes())
+        public['public'].append('future-feed')
+        repin_sources(root, cmd, public)
+        path.write_text(json.dumps(dict(mandate,acting=['ibkr','future-feed'])))
+        cmd[-1]=digest(path)
+        p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
+        assert p.returncode and b'authenticated feeds' in p.stderr and not (root/'starts').exists()
+        path.write_text(json.dumps(mandate))
+        cmd[-1]=digest(path)
         (root/'armed').touch();(root/'ready').touch()
         with service(root,cmd):
             until(lambda:(root/'followed').exists())
@@ -154,6 +315,19 @@ def test_standing_mandate_binds_native_plan_and_custody_tape():
         cmd[-1]=digest(path)
         p=subprocess.run(cmd,cwd=root,capture_output=True,timeout=5)
         assert p.returncode and b'different custody tape' in p.stderr
+
+
+def test_supervisor_is_part_of_the_release():
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        root = Path(temp).resolve()
+        cmd = release(root)
+        with (root/'live_desk.py').open('a') as out:
+            out.write('\n# different supervisor revision\n')
+        p = subprocess.run(cmd, cwd=root, capture_output=True, timeout=5)
+        assert p.returncode and b'wrong SHA256' in p.stderr and not (root/'starts').exists()
+        cmd[1] = str(TOOLS/'live_desk.py')
+        p = subprocess.run(cmd, cwd=root, capture_output=True, timeout=5)
+        assert p.returncode and b'pinned release' in p.stderr and not (root/'starts').exists()
 
 
 def test_supervisor_requires_current_reader_and_preserves_writer():

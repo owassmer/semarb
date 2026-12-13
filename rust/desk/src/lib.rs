@@ -61,6 +61,8 @@ pub struct DeclaredStream {
 #[derive(Debug, Default, Clone)]
 pub struct DeskCounts {
     pub records: u64,
+    pub last_begin: Option<u64>,
+    pub projected_forecasts: u64,
     pub economic_decisions: u64,
     pub events: u64,
     pub decode_errors: u64,
@@ -310,6 +312,7 @@ impl Desk {
                 None
             }
             Record::Began { .. } => {
+                self.counts.last_begin = Some(env.seq.0);
                 self.stopped_reason = None;
                 None
             }
@@ -410,7 +413,7 @@ impl Desk {
     /// explicitly NOT a full-market or full-conservation decision, as it omits public catalogs,
     /// books, raw `AccountSourceServed` bodies, and public determinations).
     ///
-    /// Keeps 100% of non-frame records, all `Direction::Out` frames, all private/account/custody
+    /// Keeps custody records (not forecasts), all `Direction::Out` frames, all private/account/custody
     /// frames (regardless of socket `account` tag), all `ibkr` (`flex/statement`, `tws/v228`),
     /// venue terms and capture runtime frames. Skip governing bodies and declared
     /// public market-data/catalog frames (even when carried on an
@@ -422,6 +425,9 @@ impl Desk {
         let mut skipped_public = 0u64;
         while let Some(env) = self.reader.read_next().map_err(DeskError::Tape)? {
             total += 1;
+            if matches!(env.record, Record::Began { .. }) {
+                self.counts.last_begin = Some(env.seq.0);
+            }
             let skip_frame = match &env.record {
                 Record::Frame {
                     origin,
@@ -441,11 +447,17 @@ impl Desk {
                 | Record::Word { .. }
                 | Record::OrderIntent { .. }
                 | Record::OrderOutcome { .. }
-                | Record::Forecast { .. }
                 | Record::EconomicDecision { .. } => false,
+                // No forecast changes keeper state. Its evidence is deliberately
+                // absent in this projection; validation belongs to full replay.
+                Record::Forecast { .. } => true,
             };
             if skip_frame {
-                skipped_public += 1;
+                if matches!(env.record, Record::Forecast { .. }) {
+                    self.counts.projected_forecasts += 1;
+                } else {
+                    skipped_public += 1;
+                }
                 let stamp = Stamp {
                     wall_ns: env.stamp.wall_ns,
                     monotonic_ns: env.stamp.monotonic_ns,
@@ -460,15 +472,8 @@ impl Desk {
                     view::Event::BalanceAttested { .. }
                         | view::Event::PositionAttested { .. }
                         | view::Event::CashPosting { .. }
-                        // Cash is sometimes a derived posting, not a frame on the
-                        // wire. Keep the same discharge and execution identities
-                        // as the normal fold even when documents are projected out.
-                        | view::Event::AccountEvidence {
-                            fact: view::AccountFact::SettlementClaim(_)
-                                | view::AccountFact::ExecutionPosting { .. }
-                                | view::AccountFact::SeparateCommission { .. },
-                            ..
-                        }
+                        | view::Event::AccountEvidence { .. }
+                        | view::Event::PositionEvidence { .. }
                         | view::Event::HistoryWindow { .. }
                         | view::Event::Fill { .. }
                         | view::Event::OrderState { .. }
@@ -490,6 +495,19 @@ impl Desk {
             }
         }
         Ok((total, skipped_public))
+    }
+
+    /// Which authorized origins have not reported any total in the latest
+    /// capture run? This is an observation check, never a funding proof.
+    pub fn missing_cash_origins(&self) -> Vec<&str> {
+        let view = self.view();
+        view.word().into_iter().flat_map(|w| &w.acting).filter(|origin| {
+            !view.accounts().values().any(|a| {
+                a.origin == **origin && a.attested_cut.is_some_and(|cut| {
+                    self.counts.last_begin.is_none_or(|start| cut > start)
+                })
+            })
+        }).map(String::as_str).collect()
     }
 
     pub fn view(&self) -> &View {
@@ -1088,6 +1106,29 @@ mod keeper_projection_tests {
             assert!(keep_l.reconcile() == full_l.reconcile());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_previous_run_or_another_origin_is_not_a_current_balance() {
+        let dir = std::env::temp_dir().join(format!("coverage-{}",tape::clock::now().monotonic_ns));
+        let writer = TapeWriter::open(&dir,TapeConfig::unbounded()).unwrap();
+        let begin = |run_id| Record::Began {run_id, monotonic_clock: "test".into(), binary_sha256: [1;32]};
+        let balance = || Record::Frame {stream_id:1,origin:"kalshi".into(), channel:"rest/balance".into(), account:"acct-1".into(), direction:Direction::In,kind:0,payload:br#"{"balance":1234,"portfolio_value":0}"#.to_vec()};
+        for record in [begin(1), Record::Word { said:"test".into(), at:"test".into(),given_in:"test".into(),bound_asset:"USD".into(),bound_loss:"1".into(),acting:vec!["kalshi".into(),"other".into()] }, balance(),begin(2),balance()] {
+            writer.append(record).unwrap();
+        }
+        writer.close("done").unwrap();
+        let mut desk = Desk::open_view_only(&dir).unwrap();
+        desk.catch_up_limit(3).unwrap();
+        assert_eq!(desk.missing_cash_origins(),["other"]);
+        desk.catch_up_limit(1).unwrap();
+        assert_eq!(desk.missing_cash_origins(),["kalshi","other"]);
+        desk.catch_up().unwrap();
+        assert_eq!(desk.missing_cash_origins(),["other"]);
+        let mut keeper = Desk::open_view_only_with_rolling_limit(&dir,0).unwrap();
+        keeper.catch_up_keeper_only().unwrap();
+        assert_eq!(keeper.missing_cash_origins(),desk.missing_cash_origins());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

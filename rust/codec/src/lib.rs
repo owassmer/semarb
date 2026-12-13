@@ -175,6 +175,9 @@ pub struct SessionDecoder {
 }
 
 impl SessionDecoder {
+    pub fn take_reportable(&mut self) -> Option<delivery::ReportablePrint> {
+        self.tws_v228.reportable.take()
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -239,6 +242,7 @@ impl SessionDecoder {
         stream_id: u64,
         payload: &[u8],
     ) -> Result<(Vec<Event>, Option<delivery::TradeDelivery>), DecodeError> {
+        self.tws_v228.reportable = None;
         if channel == "tws/v228" {
             if origin != "ibkr" {
                 return Err(DecodeError::new(origin, channel, "TWS origin mismatch"));

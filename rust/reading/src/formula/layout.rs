@@ -31,6 +31,50 @@ pub struct Layout {
     pub roles: BTreeSet<String>,
     pub covered: Vec<PassageText>,
 }
+impl Layout {
+    /// A repeated table corroborates one obligation. Independent
+    /// calendars require an explicit attachment; never zip by position.
+    pub(super) fn join(&mut self, other: Self) -> Result<(), String> {
+        if !self.dates.is_empty() && !other.dates.is_empty() {
+            if self.dates.len() != other.dates.len()
+                || self.dates.iter().zip(&other.dates).any(|(a, b)| {
+                    a.observation != b.observation
+                        || a.payment != b.payment
+                        || a.callable != b.callable
+                        || a.parameters != b.parameters
+                })
+            {
+                return Err("competing review schedules".into());
+            }
+        } else if self.dates.is_empty() {
+            self.dates = other.dates;
+        }
+        if let Some(start) = other.start {
+            if self.start.replace(start).is_some_and(|x| x != start) {
+                return Err("conflicting observation origins".into());
+            }
+        }
+        if !other.names.is_empty() {
+            if !self.names.is_empty() && self.names != other.names {
+                return Err("competing reference populations".into());
+            }
+            self.names = other.names;
+        }
+        for (role, values) in other.levels {
+            if self
+                .levels
+                .insert(role.clone(), values.clone())
+                .is_some_and(|v| v != values)
+            {
+                return Err(format!("conflicting {role} rows"));
+            }
+        }
+        self.evidence.extend(other.evidence);
+        self.covered.extend(other.covered);
+        self.roles.extend(other.roles);
+        Ok(())
+    }
+}
 struct Row<'s> {
     raw: &'s str,
     start: usize,
@@ -340,7 +384,7 @@ impl Forest<'_> {
                 layout.evidence.push(cite(data)?);
             }
             for k in ["initial", "call", "income", "loss"] {
-                if !layout.names.is_empty() && row.first(k) && row.has("for") {
+                if row.first(k) && row.has("for") {
                     let levels = values(row)?;
                     if layout
                         .levels
@@ -360,7 +404,7 @@ impl Forest<'_> {
             }
         }
         for (k, v) in &layout.levels {
-            if v.keys().ne(layout.names.iter()) {
+            if !layout.names.is_empty() && v.keys().ne(layout.names.iter()) {
                 return Err(format!("{k} does not cover underlying population"));
             }
         }

@@ -16,6 +16,7 @@
 //!    multi-leg `BAG`), and permanent `Direction::Out` subscription recording for exact replay
 //!    equivalence.
 
+pub(crate) mod details;
 pub mod ibkr_public;
 mod lines;
 use std::collections::{BTreeMap, BTreeSet};
@@ -927,7 +928,7 @@ fn enqueue_governing_from_frame(
 /// and per-wallet endpoints to venue EOF, feeds canonical governing URLs from decoded events,
 /// deduplicates unchanged catalog pages, and publishes versioned symbol updates with zero thrash.
 #[allow(clippy::too_many_arguments)]
-pub fn run_rest_manifest_poller(
+pub(crate) fn run_rest_manifest_poller(
     origin: String,
     stream_id: u64,
     manifest: FeedManifestSpec,
@@ -939,10 +940,11 @@ pub fn run_rest_manifest_poller(
     wallet_bus: Arc<WalletBus>,
     governor: Arc<RateGovernor>,
     governing: Arc<GoverningQueue>,
+    catalog: Arc<details::Catalog>,
     stop: StopSignal,
 ) {
     if manifest.rest_endpoints.iter().any(|ep| ep.channel == ibkr_public::CATALOG) {
-        return ibkr_public::run(origin, stream_id, manifest, writer, trust, governor, stop);
+        return ibkr_public::run(origin, stream_id, manifest, writer, trust, governor, catalog, stop);
     }
     let account = creds.account_id(&origin).to_owned();
     let authed = creds.get(&origin).is_some();
@@ -3183,7 +3185,16 @@ fn brokerage_send_recorded(
     if governor.acquire(origin, priority, stop, None).is_err() {
         return false;
     }
+    brokerage_write(tws, writer, stop, origin, channel, stream_id, req)
+}
+
+/// Caller has acquired exactly one shared origin permit.
+fn brokerage_write(
+    tws: &mut TwsConnection, writer: &AsyncTapeSink, stop: &StopSignal,
+    origin: &str, channel: &str, stream_id: u64, req: &codec::ibkr::Request,
+) -> bool {
     let Ok(payload) = req.to_v228_payload() else {
+        eprintln!("capture: invalid broker request on {channel}");
         return false;
     };
     if !append_or_stop(
@@ -3211,11 +3222,12 @@ fn brokerage_send_recorded(
 /// expansion, L2 depth / L1 RTVolume subscription policy, and read-only `whatIfOrder` preview
 /// (including atomic multi-leg `BAG` verticals) enters declaratively from `spec.discovery_queries`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_brokerage_session_worker(
+pub(crate) fn run_brokerage_session_worker(
     origin: String,
     spec: BrokerageSessionSpec,
     mut primary_stream_id: Option<u64>,
     stream_alloc: Arc<AtomicU64>,
+    catalog: Arc<details::Catalog>,
     cfg: TwsConfig,
     writer: Arc<AsyncTapeSink>,
     governor: Arc<RateGovernor>,
@@ -3228,7 +3240,7 @@ pub fn run_brokerage_session_worker(
     };
     let demand=match cfg.demand.clone(){
         None=>None,
-        Some(path)=>match lines::Allocation::watch(path,&spec,stop.clone()){
+        Some(path)=>match lines::Allocation::watch(path,cfg.excluded_publishers.clone(),&spec,stop.clone()){
             Ok(a)=>Some(a),
             Err(e)=>{eprintln!("capture: {e}");stop.trigger("invalid broker demand");return;}
         },
@@ -3243,7 +3255,7 @@ pub fn run_brokerage_session_worker(
             cfg.minimum,
             cfg.client_id,
             CONNECT_TIMEOUT,
-            Some(if demand.is_some(){Duration::from_millis(50)}else{HTTP_READ_TIMEOUT}),
+            Some(Duration::from_millis(25)),
             stop.flag(),
             |sock| {
                 handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
@@ -3265,6 +3277,8 @@ pub fn run_brokerage_session_worker(
         let mut next_whatif_oid: i32 = 1;
         let mut last_poll = Instant::now();
         let mut lines=lines::Lines::default();
+        let mut definitions = details::Session::default();
+        catalog.reconnect();
         let send_lines=|tws:&mut TwsConnection, changes:Result<Vec<codec::ibkr::Request>,String>|{
             match changes {
                 Ok(requests)=>requests.iter().all(|req|brokerage_send_recorded(tws,&writer,&governor,&stop,&origin,&spec.channel,stream_id,Priority::LiveDiscovery,req)),
@@ -3361,6 +3375,17 @@ pub fn run_brokerage_session_worker(
                 last_poll = Instant::now();
             }
 
+            if ready {
+                let request = definitions.next(&catalog, &cfg.excluded_publishers, &mut next_req_id,
+                    Instant::now(), refresh_every, || governor.try_acquire(&origin, Priority::HistoryBackfill).is_none());
+                match request {
+                    Ok(Some(req)) => {
+                        if !brokerage_write(&mut tws, &writer, &stop, &origin, &spec.channel, stream_id, &req) { break; }
+                    }
+                    Ok(None) => {}
+                    Err(e) => { eprintln!("capture: broker details: {e}"); break; }
+                }
+            }
             match tws.read_frame(stop.flag()) {
                 Ok(frame) => {
                     if !append_or_stop(
@@ -3450,6 +3475,7 @@ pub fn run_brokerage_session_worker(
                             }
 
                             for q in &spec.discovery_queries {
+                                if cfg.excluded_publishers.contains(&q.exchange) { continue; }
                                 let rid = next_req_id;
                                 next_req_id += 1;
                                 req_to_query.insert(rid, q.clone());
@@ -3483,9 +3509,11 @@ pub fn run_brokerage_session_worker(
 
                     // React generically to discovered `ContractData` according to the triggering
                     // declarative `ContractDiscoveryQuery`!
+                    let decoded = codec::ibkr::decode_v228(&frame);
+                    if let Ok(msg) = &decoded { definitions.observe(msg, Instant::now(), refresh_every); }
                     if let Ok(codec::ibkr::TwsMessage::ContractData {
                         req_id, contract, ..
-                    }) = codec::ibkr::decode_v228(&frame)
+                    }) = decoded
                     {
                         match lines.resolved(req_id,&contract,&mut next_req_id){
                             Ok(None)=>{},
@@ -3502,6 +3530,7 @@ pub fn run_brokerage_session_worker(
                             Some(e) if !e.is_empty() => e.to_owned(),
                             _ => query.exchange.clone(),
                         };
+                        if cfg.excluded_publishers.contains(&exch) { continue; }
                         let sym = match contract.symbol.as_deref() {
                             Some(s) if !s.is_empty() => s.to_owned(),
                             _ => query.symbol.clone(),
@@ -3684,7 +3713,7 @@ pub fn run_brokerage_session_worker(
                         req_id,
                         expirations,
                         ..
-                    }) = codec::ibkr::decode_v228(&frame)
+                    }) = decoded
                     {
                         if let Some((sym, query)) = opt_param_reqs.get(&req_id).cloned() {
                             let today = utc_yyyymmdd_now();
@@ -3726,7 +3755,7 @@ pub fn run_brokerage_session_worker(
                                 }
                             }
                         }
-                    } else if let Ok(msg) = codec::ibkr::decode_v228(&frame) {
+                    } else if let Ok(msg) = decoded {
                         // Auto-subscribe active contracts exposed via live `Position` or
                         // `OpenOrder` messages (beyond static seed queries).
                         if let codec::ibkr::TwsMessage::ContractDataEnd{req_id}= &msg {
@@ -3790,7 +3819,7 @@ pub fn run_brokerage_session_worker(
                                         }
                                         None => true,
                                     };
-                                if demand.is_none() && not_expired && subscribed_con_ids.insert(cid)
+                                if demand.is_none() && not_expired && !c.exchange.as_ref().is_some_and(|e| cfg.excluded_publishers.contains(e)) && subscribed_con_ids.insert(cid)
                                     && !send_lines(&mut tws,lines.discovered(c,true,false,&spec,&mut next_req_id)) {break;}
                             }
                         }

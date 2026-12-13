@@ -1,7 +1,8 @@
 //! TLS over TCP (`rustls` + `aws-lc-rs`) with immediate cross-thread socket shutdown.
 
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,21 +46,23 @@ impl TrustStore {
     }
 }
 
-/// Handle allowing another thread to immediately unblock any read/write on a TCP socket.
+/// Handle allowing another thread to immediately unblock any read/write on a socket.
 #[derive(Clone)]
 pub struct ShutdownHandle {
-    socket: Arc<TcpStream>,
+    socket: Arc<OwnedFd>,
 }
 
 impl ShutdownHandle {
-    pub fn of(socket: &TcpStream) -> io::Result<Self> {
+    pub fn of(socket: &impl AsFd) -> io::Result<Self> {
         Ok(Self {
-            socket: Arc::new(socket.try_clone()?),
+            socket: Arc::new(socket.as_fd().try_clone_to_owned()?),
         })
     }
 
     pub fn shut(&self) -> io::Result<()> {
-        match self.socket.shutdown(Shutdown::Both) {
+        match rustix::net::shutdown(&*self.socket, rustix::net::Shutdown::Both)
+            .map_err(io::Error::from)
+        {
             Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(()),
             res => res,
         }

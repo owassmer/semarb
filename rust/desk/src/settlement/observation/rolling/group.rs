@@ -21,6 +21,8 @@ pub(super) struct Group {
     /// schedules remain distinct and cannot be upgraded in replay.
     #[serde(default)]
     pub(super) native: bool,
+    #[serde(default)]
+    pub(super) sweep: bool,
     unit: [String; 2],
     buy: bool,
     lots: u64,
@@ -37,6 +39,7 @@ impl Group {
     pub(super) fn validate(&self) -> Result<(), String> {
         super::super::super::response::time_in_force(&self.condition)?;
         if self.lots == 0
+            || (self.sweep && !self.native)
             || (self.native && self.anchors.is_some())
             || self.unit.iter().any(String::is_empty)
             || self.anchors.as_ref().is_some_and(BTreeSet::is_empty)

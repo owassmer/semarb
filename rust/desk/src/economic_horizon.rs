@@ -9,8 +9,12 @@ use proposer::growth::outer::{frontier::Query, Restriction, Support};
 pub(crate) struct Envelope {
     pub model: PolicyModel,
     pub law: Support,
+    pub review: Option<Value>,
     flags: Vec<Vec<bool>>,
     event: Vec<Vec<bool>>,
+    // Within every grade (including review): unresolved, full, and the
+    // ordered, distinct keeper-recovered vectors. None is not a zero fill.
+    quantities: Vec<Option<Vec<Q>>>,
     draw: [Q; 2],
     terms: u64,
     single_purchase: Option<Q>,
@@ -123,6 +127,9 @@ impl Envelope {
             pools,
         })
     }
+    pub(crate) fn released_quantities(&self, outcome: usize) -> Option<&[Q]> {
+        self.quantities[outcome % self.quantities.len()].as_deref()
+    }
     pub fn query(&self) -> Query<'_> {
         Query {
             model: &self.model,
@@ -180,6 +187,28 @@ fn endpoint(
     })
 }
 
+/// The activation model and the relaxations bounding unexplored interventions
+/// must start with the same spendable cash, not a mark or a second budget.
+pub(crate) fn opening(native: &NativePool) -> Result<Q, String> {
+    checked(remaining_commitment(
+        &native.cash.min(&native.settlement_cash),
+        &native.encumbrance,
+    ))
+}
+
+/// A fixed marginal per persistent hypothesis, or its complete convex
+/// support. Review is an additional adverse cash bound, not a scored row.
+pub(crate) struct Settlement {
+    pub marginals: Vec<Vec<Q>>,
+    pub mixtures: BTreeMap<usize, Vec<Vec<Q>>>,
+    pub review: Option<Value>,
+}
+impl From<Vec<Vec<Q>>> for Settlement {
+    fn from(marginals: Vec<Vec<Q>>) -> Self {
+        Self { marginals, mixtures:BTreeMap::new(), review:None }
+    }
+}
+
 /// Use the publisher-derived hold payout for each grade, not an independently
 /// chosen market mark. Unsettled inventory cannot finance the proposed act.
 pub(crate) fn build(
@@ -188,9 +217,10 @@ pub(crate) fn build(
     domain: &NativeDomain,
     index: usize,
     (seconds, opportunity): (Q, &Q),
-    marginals: Vec<Vec<Q>>,
+    settlement: impl Into<Settlement>,
     recovered: &[(Vec<Q>, Q)],
 ) -> Result<Envelope, String> {
+    let Settlement {marginals, mixtures, mut review}=settlement.into();
     let basis = &p.policy.model;
     let hold = &basis.actions[p.hold];
     let paths = &p.grades[p.hold];
@@ -209,10 +239,7 @@ pub(crate) fn build(
             .iter()
             .find(|a| a.id == pool.pool_id)
             .ok_or("unbound opening pool")?;
-        pool.opening_cash = checked(remaining_commitment(
-            &native.cash.min(&native.settlement_cash),
-            &native.encumbrance,
-        ))?;
+        pool.opening_cash = opening(native)?;
     }
     let choice = p.program(index)?;
     let mut gross = vec![Q::zero(); n];
@@ -295,7 +322,9 @@ pub(crate) fn build(
         }
         recoveries.push((amounts, lower, unspent));
     }
-    let width = 2 + recoveries.len();
+    let mut quantities = vec![None, Some(bindings.iter().map(|(leg, ..)| leg.quantity.clone()).collect())];
+    quantities.extend(recovered.iter().map(|(amounts, _)| Some(amounts.clone())));
+    let width = quantities.len();
     let payouts = domain.payouts()?;
     for (grade, payout) in payouts.iter().enumerate() {
         let mut upper = empty.clone();
@@ -346,7 +375,32 @@ pub(crate) fn build(
             action.push(endpoint(&mut states, &mut book, &seconds, &gross, &paid)?);
         }
     }
-    let grades: Vec<_> = (0..payouts.len()).collect();
+    if let Some(proof) = &mut review {
+        // For an unlisted payout vector, give each held position its
+        // greatest possible credit under hold. Never credit an unearned
+        // payout to the action. These are one-sided bounds on the SAME
+        // event, not a claim that the endpoints occur together.
+        if p.review_hold.len()!=n || bindings.iter().any(|(i,..)| i.reduce_only) {
+            return Err("review envelope requires a native acquisition".into());
+        }
+        let mut upper=Vec::with_capacity(n);
+        for (k,pool) in basis.states[0].pools.iter().enumerate() {
+            let committed=checked(remaining_commitment(&pool.opening_cash,&states[0].pools[k].opening_cash))?;
+            upper.push(committed.add(&p.review_hold[k]));
+        }
+        upper[0]=upper[0].add(opportunity);
+        proof["hold_credit_upper"]=json!(upper.iter().map(qs).collect::<Vec<_>>());
+        proof["cash_bound_grade"]=json!(baseline.len());
+        baseline.push(endpoint(&mut states,&mut book,&seconds,&empty,&upper)?);
+        // Open and complete are distinct events even when they have the
+        // same lower cash bound. A recovered partial gets only unspent
+        // principal; never infer a fill, a payout or a cancellation.
+        for credit in std::iter::once(&empty).chain(std::iter::once(&empty))
+            .chain(recoveries.iter().map(|(_,_,unspent)|unspent)) {
+            action.push(endpoint(&mut states,&mut book,&seconds,&gross,credit)?);
+        }
+    }
+    let grades: Vec<_> = (0..baseline.len()).collect();
     let expanded = grades
         .iter()
         .flat_map(|g| std::iter::repeat_n(*g, width))
@@ -395,8 +449,10 @@ pub(crate) fn build(
         law: Support {
             grades: vec![grades, expanded],
             marginals,
+            mixtures,
             restrictions,
         },
+        review,
         model: PolicyModel {
             coordinates: PolicyCoordinates::NativeBalances,
             states,
@@ -415,6 +471,7 @@ pub(crate) fn build(
             laws,
         },
         event,
+        quantities,
         flags,
         draw: [Q::zero(), Q::one()],
         single_purchase: match choice.instructions.as_slice() {

@@ -55,19 +55,86 @@ impl<'a> Evidence<'a> {
     }
 }
 
-pub(super) fn check(view: &View, ledger: &AccountLedger, cut: u64) -> Result<(), String> {
-    let evidence = Evidence::at(view, ledger, cut);
+/// Unit-scoped status for the ordinary selector. Counts, never account
+/// names, balances, stamps or document addresses. Admission repeats the
+/// same check at each custody cut; this is not a cached permission.
+#[derive(Default, serde::Serialize)]
+pub struct KeeperCounts {
+    pools: usize,
+    eligible: usize,
+    production: usize,
+    total_covered: usize,
+    available_covered: usize,
+    inventory_covered: usize,
+    holds_covered: usize,
+    conserved: usize,
+}
+pub struct FundingEvidence(std::collections::BTreeMap<view::Key, KeeperCounts>);
+impl FundingEvidence {
+    pub fn at(view: &View) -> Self {
+        let mut units = std::collections::BTreeMap::<_, KeeperCounts>::new();
+        for ledger in view.accounts().values() {
+            let e = Evidence::at(view, ledger, view.cut_u64());
+            let production = super::production(view, ledger);
+            let conserved = conserved(view, ledger);
+            let totals = units
+                .entry(view::scoped_key(ledger.asset.id()))
+                .or_default();
+            totals.pools += 1;
+            totals.production += usize::from(production.is_ok());
+            totals.conserved += usize::from(conserved);
+            totals.eligible += usize::from(admit(&e, production, conserved).is_ok());
+            totals.total_covered += usize::from(e.coverage.total.is_some());
+            totals.available_covered += usize::from(e.coverage.available.is_some());
+            totals.inventory_covered += usize::from(e.coverage.inventory.is_some());
+            totals.holds_covered +=
+                usize::from(ledger.attested_hold.is_none() || e.coverage.hold.is_some());
+        }
+        Self(units)
+    }
+    pub fn counts(&self, domain: &crate::forecast::NativeDomain) -> KeeperCounts {
+        let mut out = KeeperCounts::default();
+        for (asset, k) in &self.0 {
+            if domain.factors.iter().any(|f| &f.asset == asset) {
+                out.pools += k.pools;
+                out.eligible += k.eligible;
+                out.production += k.production;
+                out.conserved += k.conserved;
+                out.total_covered += k.total_covered;
+                out.available_covered += k.available_covered;
+                out.inventory_covered += k.inventory_covered;
+                out.holds_covered += k.holds_covered;
+            }
+        }
+        out
+    }
+}
+fn conserved(view: &View, ledger: &AccountLedger) -> bool {
+    matches!(
+        view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset),
+        Verdict::Established { .. }
+    )
+}
+fn admit(
+    evidence: &Evidence<'_>,
+    production: Result<(), String>,
+    conserved: bool,
+) -> Result<(), String> {
     if let Some(why) = evidence.required().next() {
         return Err(format!("native keeper requires {why}"));
     }
-    super::production(view, &ledger.origin, &ledger.account)?;
-    if !matches!(
-        view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset),
-        Verdict::Established { .. }
-    ) {
+    production?;
+    if !conserved {
         return Err("unconserved native pool".into());
     }
     Ok(())
+}
+pub(super) fn check(view: &View, ledger: &AccountLedger, cut: u64) -> Result<(), String> {
+    admit(
+        &Evidence::at(view, ledger, cut),
+        super::production(view, ledger),
+        conserved(view, ledger),
+    )
 }
 
 fn delivery(w: &view::state::keeper::Window) -> Value {
@@ -118,14 +185,13 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
     let history = ledger
         .active_inception_completion
         .and_then(|id| ledger.inception_completions.get(&id));
-    let production = match super::production(view, &ledger.origin, &ledger.account) {
-        Ok(()) => json!({"verified":true}),
+    let production = match crate::clearing::domain(view, ledger) {
+        Ok(d) => {
+            json!({"verified":d.environment=="production", "domain":d.domain, "correspondence":d.correspondence})
+        }
         Err(why) => json!({"verified":false,"reason":why}),
     };
-    let conserved = matches!(
-        view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset),
-        Verdict::Established { .. }
-    );
+    let conserved = conserved(view, ledger);
     let summary=view.summary_delivery(ledger).map(|s|json!({"delivery":delivery(&s.window),"fields":s.fields.iter().map(|(name,rows)|(name,rows.iter().map(|r|r.seq).collect::<Vec<_>>())).collect::<std::collections::BTreeMap<_,_>>()}));
     let position = view
         .position_delivery(&ledger.origin, &ledger.account)

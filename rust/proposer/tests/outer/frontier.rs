@@ -90,6 +90,74 @@ fn adverse_joint_execution_reaches_the_sharp_boundary() {
 }
 
 #[test]
+fn interior_intervention_is_worse_than_every_settlement_vertex() {
+    // Recorded balance and favorable execution. Controlled second fill
+    // earns 25 cents, hold earns one dollar only in the first grade.
+    // With a half-mass completion guarantee either pure settlement law
+    // wins. The shared mixture can put every fill in the cheaper grade.
+    let (mut m, mut s, no) = model();
+    let mut bonus = m.actions[1].outcomes[1].pool_paths[0].postings[0].clone();
+    let mut pay = |i: usize, j: usize, q: Q| {
+        bonus.posting.amount = q.clone();
+        bonus.occurrence.inputs[0] = q.clone();
+        let path = &mut m.actions[i].outcomes[j];
+        path.pool_paths[0].postings = vec![bonus.clone()];
+        path.pool_paths[0].maintenance = vec![Q::zero(); 2];
+        m.states[path.next_state].pools[0].opening_cash = m.states[0].pools[0].opening_cash.add(&q);
+    };
+    pay(0, 0, Q::one());
+    pay(1, 3, qu(1, 4));
+    for p in &mut m.actions[1].outcomes {
+        p.elapsed = Q::from_u64(5);
+    }
+    let mut event = no.clone();
+    event[1][1] = true;
+    event[1][3] = true;
+    let mut result = Vec::new();
+    for (i, joint) in [(0, false), (1, false), (0, true)] {
+        let mut v = vec![Q::zero(); 2];
+        v[i] = Q::one();
+        s.marginals[0] = v.clone();
+        m.laws[0].probabilities = vec![
+            v.clone(),
+            vec![v[0].clone(), Q::zero(), v[1].clone(), Q::zero()],
+        ];
+        if joint {
+            s.mixtures.insert(0, vec![vec![Q::zero(), Q::one()]]);
+        }
+        let outer = solve(&m, &no, &no, 0, 12, &s).unwrap();
+        let q = Query {
+            model: &m,
+            support: &s,
+            censored: &no,
+            open: &no,
+            hold: 0,
+            terms: 12,
+            policy: &[Q::zero(), Q::one()],
+            event: &event,
+        };
+        let at = q.paired_at(&outer, &qu(1, 2)).unwrap();
+        let (_, upper) = q.ceilings_at(&outer, &at).unwrap();
+        assert!(at.positive_lower.is_positive());
+        if joint {
+            assert!(upper.is_negative());
+            assert!(at.relative[0].primal[6..8] == [qu(1, 2), qu(1, 2)]);
+            let mut forged = at.clone();
+            forged.relative[0].primal[6] = Q::one();
+            assert!(q.verify_at(&outer, &qu(1, 2), &forged).is_err());
+            let cuts = q.paired(&outer).unwrap();
+            q.verify_paired(&outer, &cuts).unwrap();
+            assert!(matches!(
+                cuts.test(&qu(1, 2)).unwrap(),
+                Test::Adverse { .. }
+            ));
+        }
+        result.push(at.relative_lower.is_positive());
+    }
+    assert_eq!(result, [true, true, false]);
+}
+
+#[test]
 fn shared_law_contrast_can_win_when_uniform_extremes_cross() {
     let (mut m, mut s, no) = model();
     // Controlled hold earns $3 on grade zero, unchanged otherwise. The
@@ -141,6 +209,12 @@ fn shared_law_contrast_can_win_when_uniform_extremes_cross() {
     let at = q.paired_at(&outer, &mass).unwrap();
     q.verify_at(&outer, &mass, &at).unwrap();
     let gains = verdict_to_result(derive_path_gains(&m, 12)).unwrap();
+    let (top, paired_top) = q.ceilings_at(&outer, &at).unwrap();
+    assert!(top == gains[1][1].upper.mul(&qu(1, 25)));
+    assert!(paired_top == gains[1][1].upper.sub(&gains[0][0].lower).mul(&qu(1, 25)));
+    let mut forged_upper = at.clone();
+    forged_upper.positive[0].primal[0] = Q::zero();
+    assert!(q.ceilings_at(&outer, &forged_upper).is_err());
     let g = &gains[1][1].lower;
     let h = &gains[0][0].upper;
     assert!(

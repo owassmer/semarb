@@ -23,11 +23,19 @@ struct Contract {
 struct Demand {
     top: Vec<Contract>,
     depth: Vec<Contract>,
+    /// Additional generic tick codes explicitly requested on each top line.
+    /// Changing the set replaces tops only; depth retains its authority.
+    #[serde(default)]
+    generic_ticks: Vec<u32>,
 }
 
 impl Demand {
     fn parse(bytes: &[u8], top: usize, depth: usize) -> Result<Self, String> {
-        let desired: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut desired: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        desired.generic_ticks.sort_unstable();
+        if desired.generic_ticks.first()==Some(&0) || desired.generic_ticks.windows(2).any(|w|w[0]==w[1]) {
+            return Err("invalid or duplicate generic tick code".into());
+        }
         let mut ids = BTreeMap::new();
         for (rows, limit) in [(&desired.depth, depth), (&desired.top, top)] {
             let mut lines = BTreeSet::new();
@@ -57,16 +65,21 @@ pub(super) struct Allocation(Arc<Mutex<Arc<Demand>>>);
 impl Allocation {
     pub(super) fn watch(
         path: PathBuf,
+        excluded: BTreeSet<String>,
         spec: &BrokerageSessionSpec,
         stop: StopSignal,
     ) -> Result<Self, String> {
         let (top, depth) = (spec.max_top_subs, spec.max_depth_subs);
         let read = move || {
-            Demand::parse(
+            let desired = Demand::parse(
                 &std::fs::read(&path).map_err(|e| e.to_string())?,
                 top,
                 depth,
-            )
+            )?;
+            if desired.top.iter().chain(&desired.depth).any(|c| excluded.contains(&c.exchange)) {
+                return Err("excluded exchange in broker demand".to_owned());
+            }
+            Ok(desired)
         };
         let shared = Self(Arc::new(Mutex::new(Arc::new(read()?))));
         let sender = shared.clone();
@@ -101,6 +114,7 @@ pub(super) struct Lines {
     details: BTreeMap<Contract, ContractSpec>,
     pending: BTreeMap<i32, Contract>,
     active: BTreeMap<(bool, Contract), i32>,
+    bound_ticks: Vec<u32>,
 }
 
 fn next(id: &mut i32) -> Result<i32, String> {
@@ -186,8 +200,9 @@ impl Lines {
 
     fn reconcile(&mut self, id: &mut i32) -> Result<Vec<Request>, String> {
         let mut out = Vec::new();
+        let ticks_changed=self.bound_ticks!=self.demand.generic_ticks;
         self.active.retain(|(depth, key), req| {
-            if (if *depth {
+            if (*depth || !ticks_changed) && (if *depth {
                 &self.demand.depth
             } else {
                 &self.demand.top
@@ -206,6 +221,8 @@ impl Lines {
             });
             false
         });
+        self.bound_ticks.clone_from(&self.demand.generic_ticks);
+        let ticks=self.bound_ticks.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         for (depth, contracts) in [(true, &self.demand.depth), (false, &self.demand.top)] {
             for key in contracts {
                 if self.active.contains_key(&(depth, key.clone())) {
@@ -241,7 +258,7 @@ impl Lines {
                     Request::ReqMktData {
                         req_id,
                         contract,
-                        generic_tick_list: String::new(),
+                        generic_tick_list: ticks.clone(),
                         snapshot: false,
                     }
                 });
@@ -267,6 +284,7 @@ mod tests {
         let allocation = Allocation(Arc::new(Mutex::new(Arc::new(Demand {
             top: vec![a.clone(), b.clone()],
             depth: vec![a.clone()],
+            generic_ticks: Vec::new(),
         }))));
         let mut lines = Lines::default();
         let mut id = 100;
@@ -288,12 +306,19 @@ mod tests {
                 Request::ReqMktData { req_id: 103, .. }
             ]
         ));
+        let mut replacement=(*lines.demand).clone();
+        replacement.generic_ticks=vec![375];
+        *allocation.0.lock().unwrap()=Arc::new(replacement);
+        let changed=lines.update(&allocation,&mut id).unwrap();
+        assert!(matches!(changed.as_slice(),[Request::CancelMktData{req_id:103},Request::ReqMktData{req_id:104,generic_tick_list,..}] if generic_tick_list=="375"));
+        assert!(lines.update(&allocation,&mut id).unwrap().is_empty());
+        assert!(Demand::parse(br#"{"top":[],"depth":[],"generic_ticks":[375,375]}"#,0,0).is_err());
         *allocation.0.lock().unwrap() = Arc::new(Demand::default());
         let cancel = lines.update(&allocation, &mut id).unwrap();
         assert!(matches!(
             cancel.as_slice(),
             [
-                Request::CancelMktData { req_id: 103 },
+                Request::CancelMktData { req_id: 104 },
                 Request::CancelMktDepth { req_id: 102, .. }
             ]
         ));

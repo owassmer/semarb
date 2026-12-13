@@ -43,6 +43,7 @@ pub struct FoldOutcome {
     /// When present, exactly one regular, named, oriented print on this receipt.
     /// Does not assert continuity, queue priority or causation by a desk order.
     pub trade: Option<crate::TradeDelivery>,
+    pub reportable: Option<crate::ReportablePrint>,
     pub cut: u64,
     pub stamp: Stamp,
     pub events: Vec<Event>,
@@ -364,6 +365,7 @@ impl Fold {
         let mut bulletins = Vec::new();
         let mut forecast_receipt = None;
         let mut trade=None;
+        let mut reportable=None;
         let cut = env.seq.0;
         let stamp = Stamp {
             wall_ns: env.stamp.wall_ns,
@@ -483,6 +485,14 @@ impl Fold {
                                     ));
                                 }
                             }
+                        } else if origin=="capture" && channel==crate::clearing::DESIGNATION {
+                            match std::str::from_utf8(payload){
+                                Ok(o) if !o.is_empty() && !account.is_empty() && *kind==1 && self.run.is_some()=>{
+                                    self.view.designate_account(o,account,cut);
+                                }
+                                _=>{stats.errors+=1;decode_error=Some(DecodeError::new(origin,channel,"unbound production account selection"));}
+                            }
+                            self.view.advance(cut,stamp);
                         } else if origin == "capture" && channel == "session/environment" {
                             match decode_capture_session_environment(&self.view, stamp, payload) {
                                 Ok(env_events) => {
@@ -527,6 +537,7 @@ impl Fold {
                             match delivery {
                                 Ok((mut decoded, delivery, print)) => {
                                     trade=print;
+                                    reportable=self.decoder.take_reportable();
                                     if delivery.retire {
                                         self.view.retire_stream_books(origin, *stream_id);
                                     }
@@ -966,6 +977,7 @@ impl Fold {
 
         FoldOutcome {
             trade: if decode_error.is_none() {trade} else {None},
+            reportable: if decode_error.is_none() {reportable} else {None},
             cut,
             forecast_receipt,
             observations,

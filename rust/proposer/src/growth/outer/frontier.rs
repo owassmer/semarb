@@ -194,6 +194,7 @@ pub(in crate::growth) fn grouped(id: u64, cells: Vec<(Q, Vec<Path>)>) -> Result<
     let support = Support {
         grades: vec![grades],
         marginals: vec![marginal],
+        mixtures: std::collections::BTreeMap::new(),
         restrictions: vec![],
     };
     Face::build(id, &Domain::build(&support, 0)?, paths)?.solve()
@@ -420,6 +421,54 @@ impl Query<'_> {
             return Err(invalid("relative rate mismatch"));
         }
         Ok(())
+    }
+
+    /// Price the adverse primal witnesses at the opposite log endpoints.
+    /// Each one is an attainable completion of the *same* restricted law,
+    /// so it bounds the infimum from above. No maximization over executions
+    /// and no comparison of an action and hold under unrelated worlds.
+    pub fn ceilings_at(&self, solution: &Solution, w: &At) -> Result<(Q, Q)> {
+        self.verify_at(solution, &w.mass, w)?;
+        let gains = prepare(
+            self.model,
+            self.censored,
+            self.open,
+            self.hold,
+            self.terms,
+            self.support,
+        )?;
+        let price = |proofs: &[Certificate], relative: bool| -> Result<Q> {
+            let mut ceiling: Option<Q> = None;
+            for proof in proofs {
+                let mut x = proof.primal.iter();
+                let mut total = Q::zero();
+                for (i, row) in gains.iter().enumerate() {
+                    let weight = if relative && i == self.hold {
+                        self.policy[i].sub(&Q::one())
+                    } else {
+                        self.policy[i].clone()
+                    };
+                    for gain in row {
+                        let mass = x.next().ok_or_else(|| invalid("missing completion mass"))?;
+                        let endpoint = if weight.is_negative() {
+                            &gain.lower
+                        } else {
+                            &gain.upper
+                        };
+                        total = total.add(&mass.mul(&weight).mul(endpoint));
+                    }
+                }
+                ceiling = Some(match ceiling {
+                    None => total,
+                    Some(old) => old.min(&total),
+                });
+            }
+            q_div(
+                &ceiling.ok_or_else(|| invalid("empty completion family"))?,
+                &w.elapsed,
+            )
+        };
+        Ok((price(&w.positive, false)?, price(&w.relative, true)?))
     }
 
     pub fn paired(&self, solution: &Solution) -> Result<Paired> {

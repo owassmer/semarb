@@ -24,7 +24,7 @@ pub use binder::{Binder, Offer, Request, Roster};
 
 #[cfg(test)]
 #[path = "execution/interval_controls.rs"]
-mod controls;
+pub(in crate::economic) mod controls;
 
 #[derive(Clone)]
 pub struct Order {

@@ -209,22 +209,28 @@ pub(super) fn roll(args: &[String]) -> Result<(), String> {
         println!("{}", program.inspect_rolling(journal.desk().view())?);
         return Ok(());
     }
-    let mut journal = Journal::open(Path::new(path), Latent::new(43), blobs)?;
+    let mut audit = Journal::audit(Path::new(path), blobs.clone())?;
     let plan = tape::blob::sha256_bytes(&bytes);
     let mut pending = None;
     let mut last = None;
     let mut output = std::io::stdout().lock();
     // Reconcile the plan before allowing submission. Re-read the prefix
     // after authorization: the supervisor may have waited for a selector.
-    let next=program.reconcile_rolling(&mut journal)?;
+    let next=program.reconcile_rolling(&mut audit)?;
     if retire {
-        let receipt=recovery::status(Path::new(path),&bytes,&journal,next)?;
+        let receipt=recovery::status(Path::new(path),&bytes,&audit,next)?;
         println!("{receipt}");
         return Ok(());
     }
-    let guard = recovery::Guard::start(Path::new(path), &bytes, &journal, next, &mut output)?;
+    let guard = recovery::Guard::start(Path::new(path), &bytes, &audit, next, &mut output)?;
+    let tape=audit.tape_identity();
+    let verified_cut=audit.desk().view().cut_u64();
+    drop(audit);
+    let mut journal = Journal::open(Path::new(path), Latent::new(43), blobs)?;
+    if journal.tape_identity()!=tape {return Err("issuer tape replaced after supervisor handshake".into());}
     loop {
         let (cut, trained, due) = program.advance_rolling(&mut journal)?;
+        if cut<verified_cut {return Err("issuer prefix regressed after supervisor handshake".into());}
         let mut row = json!({"plan":digest_hex(&plan),"cut":cut,"issues":journal.entries().len(),"trained":trained});
         if let Some((seq, expected)) = pending.take() {
             let receipt = journal

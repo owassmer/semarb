@@ -312,6 +312,27 @@
       }
     },
     {
+      "id": "ibkr.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "ibkr_tws_managed_accounts",
+          "sha256": "3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b",
+          "file": "sources/3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b.html",
+          "from": "the TWS will automatically send a list of managed accounts",
+          "through": "once the connection is established."
+        }
+      ],
+      "why": "Match the account and carrying entity in the authenticated Activity statement to the current managed account roster. Neither a socket address nor a balance supplies this correspondence.",
+      "scope": { "role": null, "when": [] },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Interactive Brokers LLC",
+        "statement_entity": "IBLLC-US"
+      }
+    },
+    {
       "id": "ibkr.cash_history_streams",
       "effective_from": null,
       "effective_until": null,

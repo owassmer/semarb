@@ -223,11 +223,21 @@ pub fn declaration(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Meaning, 
             }
         }
     }
-    let primary = match layers.as_slice() {
-        [d] => *d,
-        [] => question.ok_or("no addressed governing layer")?,
-        _ => return Err("competing primary layers".into()),
-    };
+    // The same schedule can be distributed over an instrument, a
+    // supplement and incorporated terms. Only a clause with a witnessed
+    // proposition takes the direct order path. A document title is
+    // neither necessary nor sufficient to identify the payment inventory.
+    let mut orders = Vec::new();
+    for d in layers.iter().copied() {
+        if order::single_frame(std::str::from_utf8(d.bytes()).map_err(|e| e.to_string())?) {
+            orders.push(d)
+        }
+    }
+    let mut orders = orders.into_iter();
+    let primary = orders.next().or(question);
+    if orders.next().is_some() {
+        return Err("competing primary layers".into());
+    }
     let secondary = inline(book, scope, b"secondary rules")?;
     let id = book.listing.agreement.id();
     let units = Units {
@@ -238,19 +248,47 @@ pub fn declaration(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Meaning, 
         Some(ParamValue::Scalar { value }) => Some(value),
         _ => None,
     };
-    let mut meaning = interpret(
-        primary,
-        secondary,
-        &scoped_key(id),
-        &units,
-        whole,
-        Some(book),
-    )?;
+    let mut meaning = if let Some(primary) = primary {
+        if layers.iter().any(|d| d.version() != primary.version()) {
+            return Err("unresolved scope of concurrent provisions".into());
+        }
+        interpret(
+            primary,
+            secondary,
+            &scoped_key(id),
+            &units,
+            whole,
+            Some(book),
+        )?
+    } else {
+        if scope.documents.is_empty() || !scope.owed.is_empty() || !scope.disputed.is_empty() {
+            return Err("no unique governing scope".into());
+        }
+        scheduled(&scope.documents, &units)?
+    };
     if let Some(ParamValue::Instant { value }) = rules::term(book, b"latest_expiration_time") {
         meaning.basis.latest_expiration = Some(value.clone());
     }
     meaning.govern(book, scope)?;
     Ok(meaning)
+}
+fn scheduled(documents: &[&Document], units: &Units) -> Result<Meaning, String> {
+    static TERMS: OnceLock<Grammar> = OnceLock::new();
+    let grammar = TERMS.get_or_init(|| Grammar::published().expect("aligned term trees"));
+    let terms = grammar.assemble(documents)?;
+    let graph = terms.history(units, None)?;
+    let inputs = graph
+        .ports()
+        .into_iter()
+        .map(|p| (p.to_owned(), Input::Measurement))
+        .collect();
+    Ok(Meaning {
+        basis: Basis {
+            inputs,
+            ..Basis::default()
+        },
+        graph,
+    })
 }
 fn validate_terms(book: &Rulebook<'_>, r: &order::Reading<'_>) -> Result<(), String> {
     if let [k] = r.limits.as_slice() {
@@ -310,23 +348,7 @@ fn interpret(
         if order::single_frame(text) {
             return Err("unbound conditional predicate".into());
         }
-        static TERMS: OnceLock<Grammar> = OnceLock::new();
-        let grammar = TERMS.get_or_init(|| Grammar::published().expect("aligned term trees"));
-        let source = SourceText::read(primary).map_err(|e| e.to_string())?;
-        let terms = grammar.extract(&source)?;
-        let graph = terms.history(units, None)?;
-        let inputs = graph
-            .ports()
-            .into_iter()
-            .map(|p| (p.to_owned(), Input::Measurement))
-            .collect();
-        return Ok(Meaning {
-            basis: Basis {
-                inputs,
-                ..Basis::default()
-            },
-            graph,
-        });
+        return scheduled(&[primary], units);
     };
     if let Some(b) = book {
         validate_terms(b, &r)?;
@@ -366,8 +388,11 @@ fn interpret(
     });
     let named = |s: &str| {
         if answer.is_some() {
-            let scope=match &event{Some(e)=>e,None=>claim};
-            json!([scope,method,s,r.unit,r.suffix]).to_string()
+            let scope = match &event {
+                Some(e) => e,
+                None => claim,
+            };
+            json!([scope, method, s, r.unit, r.suffix]).to_string()
         } else {
             json!([claim.0, method, s, r.unit, r.suffix]).to_string()
         }

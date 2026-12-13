@@ -785,6 +785,13 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     )
                 })?
                 .to_owned();
+            if let Some(value) = obj.get("statement_entity") {
+                let entity = value.as_str().filter(|s| !s.trim().is_empty() && !obj.contains_key("hosts"))
+                    .ok_or_else(|| DecodeError::new(origin,"venue/terms","ambiguous clearing identity"))?;
+                return Ok(VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
+                    domain, statement_entity: Some(entity.to_owned()), hosts: std::collections::BTreeMap::new(),
+                }));
+            }
             let hosts_obj = obj
                 .get("hosts")
                 .and_then(Value::as_object)
@@ -812,6 +819,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 hosts.insert(host.clone(), environment);
             }
             Ok(VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
+                statement_entity: None,
                 hosts,
                 domain,
             }))

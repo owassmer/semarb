@@ -523,86 +523,165 @@ pub fn issued(assessment: &ShadowAssessment) -> Result<Responses<'_>, String> {
 /// Absence of a response commitment is a distinct experiment, not a failed
 /// retrieval. A corrupt registered design must never downgrade to settlement-only.
 pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>, String> {
-    let m = &assessment.issue().manifest;
-    let Some(obs) = &m.observation else {
-        return Ok(None);
-    };
-    let bytes = assessment
-        .desk()
-        .blob_store()
-        .get_verified(&obs.plan_sha256)
-        .map_err(|e| e.to_string())?;
-    let Some(design) = Program::parse(&bytes)?.responses(obs, &m.domain)? else {
-        return Ok(None);
-    };
-    compile_committed(assessment, design).map(Some)
+    match Registered::load(assessment)? {
+        None => Ok(None),
+        Some(family) => family.declared().map(Some),
+    }
 }
 
-/// Reconstruct one member of the registered native family, not a new
-/// empirical arm chosen after seeing the result. Membership is indexed by
-/// the original public order slots and their exact, replayed instructions.
-pub(crate) fn joint<'a>(
+/// Bind immutable source bytes and the original seed design once per issue,
+/// never reopen the archive or rebuild unrelated alternatives at each leaf.
+pub(crate) struct Registered<'a> {
     assessment: &'a ShadowAssessment,
-    indices: &[usize],
-) -> Result<Responses<'a>, String> {
-    let m = &assessment.issue().manifest;
-    let obs = m.observation.as_ref().ok_or("missing joint plan")?;
-    let bytes = assessment
-        .desk()
-        .blob_store()
-        .get_verified(&obs.plan_sha256)
-        .map_err(|e| e.to_string())?;
-    let program = Program::parse(&bytes)?;
-    if !program.native_menu() || indices.len() < 2 || indices.windows(2).any(|p| p[0] >= p[1]) {
-        return Err("not a registered native subset".into());
-    }
-    let menu = obs.menu.as_ref().ok_or("no registered public orders")?;
-    if menu.residual_grade.is_some() || menu.alternatives.iter().any(|v| v == indices) {
-        return Err("not an additional native alternative".into());
-    }
-    let mut design = program
-        .responses(obs, &m.domain)?
-        .ok_or("no generated design")?;
-    let mut legs = Vec::new();
-    let mut tags = Vec::new();
-    for &index in indices {
-        if menu.alternatives.get(index).is_none_or(|v| v != &[index]) {
-            return Err("missing native singleton".into());
-        }
-        let ticket = design.baskets.get(index + 1).ok_or("unknown constituent")?;
-        let [leg] = ticket.legs.as_slice() else {
-            return Err("non-atomic ticket".into());
+    design: Design,
+    native: bool,
+    sweep: bool,
+}
+impl<'a> Registered<'a> {
+    pub(crate) fn load(assessment: &'a ShadowAssessment) -> Result<Option<Self>, String> {
+        let m = &assessment.issue().manifest;
+        let Some(obs) = m.observation.as_ref() else {
+            return Ok(None);
         };
-        tags.push(ticket.tag.clone());
-        legs.push(leg.clone());
+        let bytes = assessment
+            .desk()
+            .blob_store()
+            .get_verified(&obs.plan_sha256)
+            .map_err(|e| e.to_string())?;
+        let program = Program::parse(&bytes)?;
+        let native = program.native_menu();
+        let sweep = program.sweep();
+        Ok(program.responses(obs, &m.domain)?.map(|design| Self {
+            assessment,
+            design,
+            native,
+            sweep,
+        }))
     }
-    design.baskets.truncate(1);
-    let hold = design.baskets.first().ok_or("missing comparator")?;
-    if !hold.legs.is_empty()
-        || hold
-            .outcomes
-            .iter()
-            .any(|o| o.trajectory.is_some() || o.released || !o.fills.is_empty())
-    {
-        return Err("ineligible generated action law".into());
+    pub(crate) fn declared(&self) -> Result<Responses<'a>, String> {
+        compile_committed(self.assessment, &self.design)
     }
-    let mut outcomes = hold.outcomes.clone();
-    for o in &mut outcomes {
-        o.fills.resize_with(legs.len(), Vec::new);
+    /// Reconstruct one member, indexed by original precommitted ticket
+    /// slots. A smaller lot cannot change price, clock or canonical book.
+    pub(crate) fn joint(
+        &self,
+        indices: &[usize],
+        quantities: &[Q],
+    ) -> Result<Responses<'a>, String> {
+        let assessment = self.assessment;
+        let m = &assessment.issue().manifest;
+        let obs = m.observation.as_ref().ok_or("missing joint plan")?;
+        let sweep = self.sweep;
+        if !self.native
+            || indices.is_empty()
+            || indices.len() != quantities.len()
+            || indices.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err("not a registered native subset".into());
+        }
+        let menu = obs.menu.as_ref().ok_or("no registered public orders")?;
+        if menu.residual_grade.is_some() {
+            return Err("not an additional native alternative".into());
+        }
+        let design = &self.design;
+        let mut legs = Vec::new();
+        let mut tags = Vec::new();
+        let mut sized = Vec::new();
+        let mut at_max = true;
+        let view = assessment.view();
+        let at = view.current_utc().ok_or("no original decision clock")?;
+        let mut books = BTreeSet::new();
+        for (&index, quantity) in indices.iter().zip(quantities) {
+            if menu.alternatives.get(index).is_none_or(|v| v != &[index]) {
+                return Err("missing native singleton".into());
+            }
+            let ticket = design.baskets.get(index + 1).ok_or("unknown constituent")?;
+            let [leg] = ticket.legs.as_slice() else {
+                return Err("non-atomic ticket".into());
+            };
+            let cap = number(&leg.quantity)?;
+            if !quantity.is_positive()
+                || cap.sub(quantity).is_negative()
+                || (!sweep && *quantity != cap)
+            {
+                return Err("quantity outside registered ticket".into());
+            }
+            let claim = m
+                .domain
+                .claims()
+                .nth(leg.claim)
+                .ok_or("unknown issued claim")?;
+            let book = view
+                .execution_book(&leg.origin, &claim, &at)
+                .ok_or("missing original authority")?;
+            if !books.insert((&leg.origin, scoped_key(book.authority.listing.id()))) {
+                return Err("split or self-crossing issued depth".into());
+            }
+            let mut order = leg.clone();
+            if sweep {
+                let listing = view.listing(&claim).ok_or("retired ticket")?;
+                let lot =
+                    crate::decide::venue_terms_at(view, &leg.origin, "", &listing, &at)?.least_fill;
+                if !matches!(
+                    exact::funding::least_fills(quantity, &lot),
+                    exact::opt::Opt::Some { .. }
+                ) {
+                    return Err("off-grid public quantity".into());
+                }
+                order.quantity = proposer::q_to_ratio_string(quantity);
+                sized.push((ticket.tag.clone(), order.quantity.clone()));
+            }
+            at_max &= *quantity == cap;
+            tags.push(ticket.tag.clone());
+            legs.push(order);
+        }
+        if at_max && menu.alternatives.iter().any(|v| v == indices) {
+            return Err("duplicate original portfolio".into());
+        }
+        let hold = design.baskets.first().ok_or("missing comparator")?;
+        if !hold.legs.is_empty()
+            || hold
+                .outcomes
+                .iter()
+                .any(|o| o.trajectory.is_some() || o.released || !o.fills.is_empty())
+        {
+            return Err("ineligible generated action law".into());
+        }
+        let mut outcomes = hold.outcomes.clone();
+        for o in &mut outcomes {
+            o.fills.resize_with(legs.len(), Vec::new);
+        }
+        let tag = if sweep {
+            transport::sized_tag(&sized)?
+        } else {
+            transport::joint_tag(&tags)?
+        };
+        let joint = Design {
+            estimator_sha256: design.estimator_sha256,
+            horizon_ns: design.horizon_ns,
+            transport: design.transport.clone(),
+            recovery_drift: design.recovery_drift.clone(),
+            baskets: vec![
+                Offer {
+                    tag: hold.tag.clone(),
+                    legs: vec![],
+                    outcomes: hold.outcomes.clone(),
+                },
+                Offer {
+                    tag,
+                    legs,
+                    outcomes,
+                },
+            ],
+        };
+        compile_committed(assessment, &joint)
     }
-    let tag = transport::joint_tag(&tags)?;
-    design.baskets.push(Offer {
-        tag,
-        legs,
-        outcomes,
-    });
-    compile_committed(assessment, design)
 }
 
-fn compile_committed(
-    assessment: &ShadowAssessment,
-    design: Design,
-) -> Result<Responses<'_>, String> {
+fn compile_committed<'a>(
+    assessment: &'a ShadowAssessment,
+    design: &Design,
+) -> Result<Responses<'a>, String> {
     let m = &assessment.issue().manifest;
     let Menu {
         kernels,
@@ -643,7 +722,7 @@ fn compile_committed(
     }
     Ok(Responses {
         assessment,
-        transfer: design.transport,
+        transfer: design.transport.clone(),
         recovery_drift: design.recovery_drift.as_deref().map(number).transpose()?,
         horizon_ns: design.horizon_ns,
         actions: kernels.into_iter().map(|k| k.action).collect(),

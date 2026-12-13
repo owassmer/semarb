@@ -7,8 +7,8 @@ use exact::policy_certificate::{
     derive_policy_moments, PolicyActionMoments, PolicyCoordinates, PolicyModel,
 };
 
+use super::sequence;
 use crate::qmath::{q_cmp, q_div, q_dot, q_gt, q_lt, verdict_to_result, ProposerError};
-use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 
 /// For any common randomized choice x, its robust rate is at most upper.
 /// The returned x earns at least lower. The upper mixture is a separating
@@ -26,37 +26,15 @@ pub struct ReleaseSolution {
 /// optimum even when no two actions or laws have the same recovery time.
 /// The dual's signed law multipliers sum to -1 because z is free.
 fn game(moments: &[Vec<PolicyActionMoments>], r: &Q) -> Result<(Vec<Q>, Vec<Q>), ProposerError> {
-    let n = moments[0].len();
-    let width = n + 2 + moments.len();
-    let mut a = vec![vec![Q::zero(); width]; 1 + moments.len()];
-    let mut b = vec![Q::zero(); 1 + moments.len()];
-    a[0][..n].fill(Q::one());
-    b[0] = Q::one();
-    for (h, row) in moments.iter().enumerate() {
-        let constraint = &mut a[h + 1];
-        for (j, m) in row.iter().enumerate() {
-            constraint[j] = r.mul(&m.duration).sub(&m.gain_lower);
-        }
-        constraint[n] = Q::one();
-        constraint[n + 1] = Q::one().neg();
-        constraint[n + 2 + h] = Q::one();
-    }
-    let mut c = vec![Q::zero(); width];
-    c[n] = Q::one().neg();
-    c[n + 1] = Q::one();
-    let lp = StandardFormLp::build(a, b, c)?;
-    let sol = solve_standard_form(&lp)?;
-    verify_lp_solution(&lp, &sol)?;
-    let LpSolution::Optimal {
-        mut primal, dual, ..
-    } = sol
-    else {
-        return Err(ProposerError::VerificationFailed(
-            "unbounded or infeasible release game".into(),
-        ));
-    };
-    primal.truncate(n);
-    Ok((primal, dual[1..].iter().map(Q::neg).collect()))
+    let values = moments
+        .iter()
+        .map(|law| {
+            law.iter()
+                .map(|m| m.gain_lower.sub(&r.mul(&m.duration)))
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    sequence::one_decision(&values)
 }
 
 /// Evaluate ratios only after mixing the cash-derived log gains and the

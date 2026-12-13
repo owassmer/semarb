@@ -561,7 +561,9 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
             .copied()
             .chain(std::iter::once(deposit))
             .collect::<Vec<_>>();
-        let (t, w) = tape();
+        let (t, offline) = tape();
+        drop(offline);
+        let w = TapeWriter::open_live(&t.0, TapeConfig::unbounded()).unwrap();
         let append = |r| w.append_durable(r).unwrap();
         let push = |origin: &str, channel: &str, direction: Direction, v: Value| {
             append(Record::Frame {
@@ -656,6 +658,9 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         let mut live = ExecutionJournal::open(&t.0, None, None).unwrap();
         live.catch_up().unwrap();
         assert_eq!(live.receipt().unwrap()["capital_releases"], json!([]));
+        let mut hot = ExecutionJournal::live(&t.0, None, None).unwrap();
+        let (issue, funding) = hot.next_decision().unwrap();
+        assert!(issue.is_none() && funding.is_some());
         request("activities");
         inbound(
             "rest/activities",
@@ -670,6 +675,26 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         );
         assert_eq!(r["capital_releases"][0]["at"], at, "{}", r["clients"]);
         assert_eq!(r["capital_releases"][0]["net"], net);
+        let (choice, rows_at_release) = live.select().unwrap();
+        assert!(choice.is_none());
+        while hot.desk().view().cut_u64() <= at {
+            let (issue, funding) = hot.next_decision().unwrap();
+            assert!(issue.is_none());
+            assert_eq!(funding, Some(hot.desk().view().cut_u64() - 1));
+        }
+        assert_eq!(hot.select().unwrap().1, rows_at_release);
+        assert_eq!(hot.receipt().unwrap(), r);
+        let verdict = rows_at_release.last().unwrap();
+        assert_eq!(verdict["refused"], "no current forecast window");
+        assert_eq!(verdict["funding_seq"], at);
+        assert_eq!(verdict["continuation"], r["continuation"]);
+        assert_eq!(r["continuation"]["open_intents"], json!([]));
+        let released = r["continuation"]["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(released[0], at);
+        let [edge] = released[1].as_array().unwrap().as_slice() else { panic!("one payment edge") };
+        assert_eq!(edge["event"], "released");
+        assert_eq!(edge["intents"].as_array().unwrap().len(), trades.len());
+        assert!(edge["intents"].as_array().unwrap().iter().all(|i| i["decision_leg"].is_null()));
         assert_eq!(r, receipt(&t));
         let mut desk = desk::Desk::open_view_only(&t.0).unwrap();
         desk.catch_up().unwrap();
@@ -708,7 +733,50 @@ fn lost_ack_recovers_only_at_the_first_covered_spendable_cut() {
         let revoked = live.catch_up().unwrap() - 1;
         let corrected = live.receipt().unwrap();
         assert_eq!(corrected["capital_releases"][0]["retracted_at"], revoked);
+        let (choice, rows_after) = live.select().unwrap();
+        assert!(choice.is_none());
+        assert_eq!(rows_after.last().unwrap()["funding_seq"], revoked);
+        while hot.desk().view().cut_u64() <= revoked {
+            let (issue, funding) = hot.next_decision().unwrap();
+            assert!(issue.is_none());
+            assert_eq!(funding, Some(hot.desk().view().cut_u64() - 1));
+        }
+        assert_eq!(hot.select().unwrap().1, rows_after);
+        assert_eq!(hot.receipt().unwrap(), corrected);
+        let reverted = &corrected["continuation"];
+        assert_eq!(reverted["open_intents"].as_array().unwrap().len(), trades.len());
+        let reversal = reverted["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(reversal[0], revoked);
+        assert_eq!(reversal[1][0]["event"], "retracted");
+        assert_eq!(reversal[1][0]["intents"], edge["intents"]);
+        assert_eq!(reversal[1][0]["released_at"], at);
         assert_eq!(corrected, receipt(&t));
+        // The released prefix remains reproducible *after* correction, but
+        // a later cursor cannot rewrite it from the corrected history.
+        let path = t.0.join("private-policy.json");
+        assert!(live.publish_policy(at + 1, &path).is_err());
+        assert!(!path.exists());
+        let run = |cut: u64, flag: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_desk"))
+                .arg("execution").arg(&t.0).args(["--as-of-cut", &cut.to_string(), "--policy-output"])
+                .arg(&path).args((!flag.is_empty()).then_some(flag)).output().unwrap()
+        };
+        assert!(!run(at + 1, "--dispatch").status.success());
+        assert!(!run(revoked + 2, "").status.success());
+        assert!(!path.exists());
+        let replay = run(at + 1, "");
+        assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+        let private: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(private["comparisons"], json!(rows_at_release));
+        assert_eq!(private["cut"], at + 1);
+        assert_eq!(private["admitted"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(run(at + 1, "").status.success());
+        assert!(!run(revoked + 1, "").status.success());
         // A corrected order reopens exposure, not the pre-write state. A
         // stale rejection must not release the original uncertain reserve.
         append(Record::OrderOutcome {

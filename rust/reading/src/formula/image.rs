@@ -10,7 +10,7 @@ use super::{
 };
 use exact::num::Q;
 
-pub(crate) fn binary(x: &ValueExpr) -> ValueExpr {
+pub fn binary(x: &ValueExpr) -> ValueExpr {
     or(
         not(different(x, &truth(false))),
         not(different(x, &truth(true))),

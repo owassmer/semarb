@@ -3,6 +3,8 @@
 //! NOT a claim about an actual intervention or available capital at submission.
 #[path = "frontier.rs"]
 mod frontier;
+#[path = "sequence.rs"]
+mod sequence;
 #[path = "successor.rs"]
 mod successor;
 
@@ -122,6 +124,7 @@ fn model() -> (PolicyModel, Support, Vec<Vec<bool>>) {
         Support {
             grades: vec![vec![0, 1], vec![0, 0, 1, 1]],
             marginals: vec![vec![qu(4, 5), qu(1, 5)]],
+            mixtures: std::collections::BTreeMap::new(),
             restrictions: vec![],
         },
         vec![vec![false; 2], vec![false; 4]],

@@ -19,7 +19,7 @@ use wire::tls::TrustStore;
 
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
-                     [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--stop-file PATH] \
+                     [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
                      [--floor BYTES] [--retain-segments N] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
@@ -34,6 +34,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut server_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut tws_addr: Option<String> = None;
     let mut demand = None;
+    let mut excluded_publishers = std::collections::BTreeSet::new();
     let mut tws_params: Option<(String, u32, u32)> = None;
     let mut stop_file = None;
     let mut disk_floor_bytes = DEFAULT_FLOOR;
@@ -92,6 +93,11 @@ fn parse_args() -> Result<CaptureConfig, String> {
                 }
             }
             "--tws-demand" => demand = Some(PathBuf::from(val)),
+            "--tws-exclude-publisher" => {
+                if val.trim().is_empty() || val.trim() != val || !excluded_publishers.insert(val) {
+                    return Err("invalid or duplicate publisher exclusion".to_owned());
+                }
+            }
             "--tws" => {
                 let parts: Vec<&str> = val.split(',').collect();
                 let [versions, minimum, client_id] = parts.as_slice() else {
@@ -124,13 +130,14 @@ fn parse_args() -> Result<CaptureConfig, String> {
         }
     }
 
-    if demand.is_some() && tws_addr.is_none() {
-        return Err("--tws-demand requires a TWS server".into());
+    if (demand.is_some() || !excluded_publishers.is_empty()) && tws_addr.is_none() {
+        return Err("TWS demand and publisher exclusions require a TWS server".into());
     }
     let tws = match (tws_addr, tws_params) {
         (Some(addr), Some((versions, minimum, client_id))) => Some(TwsConfig {
             addr,
             demand,
+            excluded_publishers,
             versions,
             minimum,
             client_id,
@@ -138,6 +145,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         (Some(addr), None) => Some(TwsConfig {
             addr,
             demand,
+            excluded_publishers,
             versions: "v228..228 +PACEAPI".to_owned(),
             minimum: 228,
             client_id: 11,

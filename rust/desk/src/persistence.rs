@@ -681,6 +681,9 @@ impl PolicyContext {
     }
     pub(crate) fn trigger(&self)->Option<u64>{self.interests.trigger}
     pub(crate) fn issue(&self)->Option<u64>{self.interests.latest()}
+    pub(crate) fn last_funding(&self) -> Option<u64> {
+        self.interests.last_funding
+    }
     pub(crate) fn publications_ready(&mut self, view:&View)->Result<bool,String>{
         Ok(self.publications.advance(view,false)? || self.interests.ready(view,&self.publications)?)
     }
@@ -710,8 +713,15 @@ impl PolicyContext {
         if self.next != desk.view().cut_u64() || desk.counts().decode_errors != 0 {
             return Err("policy context differs from economic cut".into());
         }
-        if !self.issued {
-            return Ok((None, vec![]));
+        let continuation = feedback.continuation(desk.view());
+        if !self.issued || (self.issue().is_none() && self.trigger().is_none()) {
+            let rows = if self.last_funding().is_some() || continuation.is_some() {
+                vec![json!({"decision":"hold", "cut":self.next, "refused":"no current forecast window",
+                    "funding_seq":self.last_funding(), "continuation":continuation})]
+            } else {
+                vec![]
+            };
+            return Ok((None, rows));
         }
         if !self.publications_ready(desk.view())? {
             self.publications.advance(desk.view(), true)?;
@@ -747,7 +757,19 @@ impl PolicyContext {
             publications: &self.publications,
             feedback,
         };
-        crate::economic::policy::select(desk.view(), journal, &mut self.cursor, evidence)
+        let (mut choice, mut rows) =
+            crate::economic::policy::select(desk.view(), journal, &mut self.cursor, evidence)?;
+        if let Some(path) = continuation {
+            // The current view already supplies cash and all outstanding
+            // commitments. Bind provenance only; never add proceeds again.
+            if let Some(d) = &mut choice {
+                d.input_identity["continuation_sha256"] = json!(input_identity_digest(&path)?);
+            }
+            let verdict = rows.last_mut().ok_or("missing successor verdict")?;
+            verdict["continuation"] = path;
+            verdict["funding_seq"] = json!(self.last_funding());
+        }
+        Ok((choice, rows))
     }
 }
 

@@ -10,6 +10,7 @@ use super::*;
 use view::{Listing, View};
 
 mod group;
+mod rank;
 use intake::forecast::PublicMenu;
 type Ref = ([u8; 32], u64);
 #[derive(Deserialize)]
@@ -26,6 +27,9 @@ pub(super) struct Schedule {
     risk: String,
     floor: String,
     contamination: String,
+    /// Optional precommitted bound on downward drift of each rank's
+    /// conditional hit probability vs its prospective historical average.
+    rank_drift: Option<String>,
     learning_rate: f64,
     claims: Vec<Selector>,
     group: Option<group::Group>,
@@ -223,6 +227,12 @@ impl Schedule {
             let q = number(x)?;
             if !q.is_positive() || !Q::one().sub(&q).is_positive() {
                 return Err("expected a strict unit fraction".into());
+            }
+        }
+        if let Some(x) = &p.rank_drift {
+            let drift = number(x)?;
+            if !p.native() || drift.is_negative() || Q::one().sub(&drift).is_negative() {
+                return Err("invalid native rank drift".into());
             }
         }
         if let Some(g) = &p.group {
@@ -538,6 +548,7 @@ impl Schedule {
         &self,
         desk: &Desk,
         selected: &Selection,
+        evidence: &mut Vec<u64>,
         role: &str,
         id: Ref,
         previous: Option<[u8; 32]>,
@@ -563,21 +574,32 @@ impl Schedule {
             .iter()
             .map(|q| q.mul(&Q::one().sub(&eps)))
             .collect();
-        // A publisher restricts the ordinary image, not the relative
-        // weights of its cells. Keep every coupling, and let the residual
-        // budget concentrate on any registered joint grade (including review).
+        // Share the plan budget across simultaneous role slots first,
+        // then across the calibration test and the rank confidence sequence.
+        let mut budget = number(&self.risk)?;
+        if self.native() {
+            let k = Q::from_u64(self.slot(role)?).add(&Q::one());
+            budget = divide(&budget, &k.mul(&k.add(&Q::one())))?;
+        }
         let bases = if selected.permitted.is_empty() {
             vec![base.clone()]
         } else {
-            selected
-                .permitted
-                .iter()
-                .map(|i| {
-                    let mut row = vec![Q::zero(); base.len()];
-                    row[*i] = Q::one().sub(&eps);
-                    row
-                })
-                .collect()
+            let mut drift = Q::one();
+            let history = if let Some(raw) = &self.rank_drift {
+                budget = half(&budget);
+                drift = number(raw)?;
+                rank::History::read(desk, self, id, role, previous)?
+            } else {
+                rank::History::default()
+            };
+            evidence.extend(&history.records);
+            history.bases(
+                &law.probabilities,
+                &selected.permitted,
+                &eps,
+                &budget,
+                &drift,
+            )?
         };
         let mut vertices = Vec::new();
         for b in bases {
@@ -606,11 +628,8 @@ impl Schedule {
             .map(|s| divide(s, &max).map(|x| ratio(&x)))
             .collect::<Result<_, _>>()?;
         let protocol = protocol(&id.0, role);
-        // An unbounded set of simultaneous rank slots shares one plan budget:
-        // sum 1/(k(k+1)) = 1. A changed book cannot reset a slot's history.
         let risk = if self.native() {
-            let k = Q::from_u64(self.slot(role)?).add(&Q::one());
-            ratio(&divide(&number(&self.risk)?, &k.mul(&k.add(&Q::one())))?)
+            ratio(&budget)
         } else {
             self.risk.clone()
         };
@@ -689,9 +708,9 @@ impl Schedule {
             None => Vec::new(),
         };
         evidence.extend_from_slice(&selected.records);
+        let calibration = self.family(desk, &selected, &mut evidence, role, id, previous)?;
         evidence.sort_unstable();
         evidence.dedup();
-        let calibration = self.family(desk, &selected, role, id, previous)?;
         Ok(Forecast {
             observation: Observation {
                 plan_sha256: id.0,
@@ -708,8 +727,17 @@ impl Schedule {
     }
 }
 impl Program {
+    pub(crate) fn sweep(&self) -> bool {
+        matches!(&self.source, Source::Rolling(p) if p.group.as_ref().is_some_and(|g|g.sweep))
+    }
     pub(crate) fn native_menu(&self) -> bool {
         matches!(&self.source, Source::Rolling(p) if p.native())
+    }
+    pub(crate) fn contamination(&self) -> Result<Option<Q>, String> {
+        match &self.source {
+            Source::Rolling(p) if p.native() => number(&p.contamination).map(Some),
+            Source::Rolling(_) | Source::Average(_) | Source::Joint(_) => Ok(None),
+        }
     }
     pub(crate) fn recheck_publication(
         &self,
@@ -717,6 +745,9 @@ impl Program {
         m: &intake::forecast::Manifest,
     ) -> Result<(), String> {
         if let Source::Rolling(p) = &self.source {
+            if let Some(g) = p.group.as_ref().filter(|g| g.native) {
+                return g.recheck(p, view, m);
+            }
             if p.require_trigger || p.group.is_some() {
                 let o = m.observation.as_ref().ok_or("missing public selection")?;
                 let current = p.for_role(view, p.first_ns, o.before_ns, &o.role)?;
@@ -771,9 +802,50 @@ impl Program {
             Some(scan)
         };
         let mut candidates = Vec::new();
-        let ready = p
-            .choose(view, base, end, scan.as_ref(), &mut candidates)
-            .and_then(|selected| {
+        // The displayed domain is the first due cohort. Its arity is not
+        // the population: every other signed cohort can also be issued.
+        let first = if let Some(group) = p.group.as_ref().filter(|g| g.native) {
+            let cohorts = group.cohorts(p, view, end, &mut candidates)?;
+            let mut assigned = BTreeSet::new();
+            let mut offered = BTreeSet::new();
+            let mut summary = Vec::new();
+            for (slot, selection) in cohorts.iter().enumerate() {
+                let claims = selection.domain.claims().map(|id| scoped_key(id.id())).collect::<Vec<_>>();
+                let menu = selection.menu.as_ref().ok_or("absent native menu")?;
+                for key in &claims {
+                    if !assigned.insert(key.clone()) { return Err("duplicate cohort membership".into()); }
+                }
+                for order in &menu.orders {
+                    offered.insert(claims.get(order.claim).ok_or("unbound native ticket")?.clone());
+                }
+                summary.push(json!({"slot":slot,"claims":claims.len(),"ordinary":selection.permitted.len(),"tickets":menu.orders.len(),"seeds":menu.alternatives.len()}));
+            }
+            let eligible = assigned.len();
+            let mut joint_refused = 0usize;
+            for row in &candidates {
+                let rejected = match row["stage"].as_str() {
+                    Some("membership") => std::slice::from_ref(&row["listing"]),
+                    Some("cohort") => {
+                        let keys = row["members"].as_array().ok_or("unbound cohort refusal")?;
+                        joint_refused += keys.len();
+                        keys.as_slice()
+                    }
+                    _ => continue,
+                };
+                for raw in rejected {
+                    let key = serde_json::from_value(raw.clone()).map_err(|e|e.to_string())?;
+                    if !assigned.insert(key) {return Err("overlapping cohort refusal".into());}
+                }
+            }
+            let all = view.resolved_listings().map(|l|scoped_key(l.agreement.id())).collect::<BTreeSet<_>>();
+            if assigned != all { return Err("incomplete native issuance population".into()); }
+            output["cohorts"] = json!(summary);
+            output["census"] = json!({"candidates":assigned.len(),"eligible":eligible,"refused":assigned.len()-eligible,"joint_refused":joint_refused,"with_order":offered.len(),"without_order":eligible-offered.len()});
+            cohorts.into_iter().next().ok_or_else(||"no eligible native cohort".to_owned())
+        } else {
+            p.choose(view,base,end,scan.as_ref(),&mut candidates)
+        };
+        let ready = first.and_then(|selected| {
                 output["domain"] = json!(selected.domain);
                 output["trigger_records"] = json!(selected.records);
                 output["ordinary_grades"] = json!(selected.permitted);
@@ -809,7 +881,10 @@ impl Program {
                 Some(n) => usize::try_from(n).map_err(|_| "population overflow")?,
                 None => 0,
             };
-            output["census"] = json!({"eligible":eligible,"refused":rejected,"candidates":eligible+rejected,"by_stage_and_reason":refusals});
+            if !p.native() {
+                output["census"] = json!({"eligible":eligible,"refused":rejected,"candidates":eligible+rejected});
+            }
+            output["census"]["by_stage_and_reason"] = json!(refusals);
         }
         output["candidates"] = json!(candidates);
         match ready {
@@ -824,7 +899,9 @@ impl Program {
         let Source::Rolling(p) = &self.source else {
             return Err("rolling plan required".into());
         };
-        journal.train_through_tail(p.learning_rate)?;
+        // Verification replays each recorded model. Training is deferred
+        // until after the supervisor barrier: learning can persist weights.
+        journal.catch_up()?;
         let mut history = std::collections::BTreeMap::new();
         let mut next = 0u64;
         for e in journal.entries() {

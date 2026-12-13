@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod book_lane;
+pub mod clearing;
 pub mod execution;
 pub mod fold;
 pub mod forecast;
@@ -12,7 +13,7 @@ pub mod liquidity;
 mod history;
 pub mod transport;
 
-pub use codec::delivery::TradeDelivery;
+pub use codec::delivery::{ReportablePrint, TradeDelivery};
 pub use codec::order_wire;
 pub use codec::provenance;
 pub use codec::terms;

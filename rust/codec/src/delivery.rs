@@ -5,6 +5,16 @@ use crate::{DecodeError, SessionDecoder};
 use serde_json::Value;
 use view::Event;
 
+/// A requested, reportable broker time-and-sales callback. Unlike
+/// TradeDelivery it supplies neither aggressor nor gateway sending time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportablePrint {
+    pub stream: u64,
+    pub request: i32,
+    pub event_wall_ns: u64,
+    pub resolution_ns: u64,
+}
+
 /// Transport fields of the single named regular print in this receipt.
 /// A sequence is a publisher coordinate, never a claim of gapless delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

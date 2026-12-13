@@ -18,6 +18,7 @@
 //!   worst-case loss room, endpoint allowlist, unique `client_order_id`, pre-write monotonic
 //!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
 
+mod accounts;
 pub mod decisions;
 pub mod feeds;
 pub mod governing;
@@ -202,6 +203,7 @@ impl Default for StopSignal {
 /// IBKR TWS API session parameters.
 #[derive(Debug, Clone)]
 pub struct TwsConfig {
+    pub excluded_publishers: std::collections::BTreeSet<String>,
     pub demand: Option<std::path::PathBuf>,
     pub addr: String,
     pub versions: String,
@@ -467,6 +469,9 @@ fn run_with_verifier(
         }
     }
 
+    if let Err(reason)=accounts::record(&writer,&stream_alloc,&manifests) {
+        return Err(cleanup_on_startup_error(handles,&stop,tape_sink,sink_handle,&writer,reason.to_owned()));
+    }
     // Dedicated immediate governing-artifact acquisition worker (isolated from L2/order hot paths).
     let (gov_poll, gov_wake) = match WakeablePoll::new() {
         Ok(pair) => pair,
@@ -929,6 +934,7 @@ fn run_with_verifier(
         }
     }
 
+    let catalog = Arc::new(feeds::details::Catalog::default());
     for worker in planned {
         match worker {
             PlannedWorker::DynamicWs {
@@ -1077,6 +1083,7 @@ fn run_with_verifier(
             } => {
                 let orig = origin.clone();
                 let host_ov = host_overrides.get(&origin).cloned();
+                let details = Arc::clone(&catalog);
                 let sink = Arc::clone(&tape_sink);
                 let c = Arc::clone(&config.credentials);
                 let t = Arc::clone(&config.trust);
@@ -1088,7 +1095,7 @@ fn run_with_verifier(
                     .spawn(move || {
                         feeds::run_rest_manifest_poller(
                             orig, stream_id, manifest, host_ov, sink, c, t, symbol_bus, wallet_bus,
-                            gov, gq, s,
+                            gov, gq, details, s,
                         )
                     }) {
                     Ok(jh) => handles.push(jh),
@@ -1114,6 +1121,7 @@ fn run_with_verifier(
                 let alloc = Arc::clone(&stream_alloc);
                 let sink = Arc::clone(&tape_sink);
                 let gov = Arc::clone(&rate_governor);
+                let details = Arc::clone(&catalog);
                 let s = stop.clone();
                 match thread::Builder::new()
                     .name(format!("{origin}-session"))
@@ -1123,6 +1131,7 @@ fn run_with_verifier(
                             spec,
                             Some(primary_stream_id),
                             alloc,
+                            details,
                             tws,
                             sink,
                             gov,

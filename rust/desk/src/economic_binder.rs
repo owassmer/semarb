@@ -258,6 +258,14 @@ impl<'a> Binder<'a> {
     ) -> Result<Option<crate::economic::valuation::Ordinary>, String> {
         self.publications.ordinary(claims)
     }
+    /// Condition the whole native image once. A fixing is not a set of
+    /// independent labels, even if it has several claim-specific uses.
+    pub fn joint(
+        &self,
+        claims: &[Key],
+    ) -> Result<Option<crate::economic::valuation::Joint>, String> {
+        self.publications.joint(claims)
+    }
     pub fn publication(&self, claims: &[Key]) -> Result<Option<Trigger>, String> {
         let Some(image) = self.publications.project(claims)? else {
             return Ok(None);

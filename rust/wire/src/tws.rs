@@ -5,6 +5,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -20,9 +22,67 @@ pub struct TwsHandshake {
     pub server_time: String,
 }
 
-/// Active IBKR TWS TCP session with stateful framing and immediate stop interruption.
+// A remote Gateway terminates its encrypted link in a private Unix socket.
+// Plain TCP is for a Gateway on the same host. Both use the same framing,
+// deadline, write probe, and interruptible shutdown.
+enum Channel {
+    Local(TcpStream),
+    Forwarded(UnixStream),
+}
+impl AsFd for Channel {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Local(s) => s.as_fd(),
+            Self::Forwarded(s) => s.as_fd(),
+        }
+    }
+}
+impl Channel {
+    fn set_nonblocking(&self, yes: bool) -> io::Result<()> {
+        match self {
+            Self::Local(s) => s.set_nonblocking(yes),
+            Self::Forwarded(s) => s.set_nonblocking(yes),
+        }
+    }
+    fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Local(s) => s.set_read_timeout(t),
+            Self::Forwarded(s) => s.set_read_timeout(t),
+        }
+    }
+    fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Local(s) => s.set_write_timeout(t),
+            Self::Forwarded(s) => s.set_write_timeout(t),
+        }
+    }
+}
+impl Read for Channel {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(s) => s.read(b),
+            Self::Forwarded(s) => s.read(b),
+        }
+    }
+}
+impl Write for Channel {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(s) => s.write(b),
+            Self::Forwarded(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(s) => s.flush(),
+            Self::Forwarded(s) => s.flush(),
+        }
+    }
+}
+
+/// Active IBKR TWS session with stateful framing and immediate stop interruption.
 pub struct TwsConnection {
-    tcp: TcpStream,
+    tcp: Channel,
     rx_buf: Vec<u8>,
     pub handshake: TwsHandshake,
 }
@@ -52,10 +112,35 @@ impl TwsConnection {
         on_socket: F,
     ) -> io::Result<Self>
     where
-        F: FnOnce(&TcpStream) -> io::Result<()>,
+        F: FnOnce(&BorrowedFd<'_>) -> io::Result<()>,
     {
-        let mut tcp = connect_tcp_interruptible(addr, connect_timeout, stop)?;
-        on_socket(&tcp)?;
+        let mut tcp = match addr.split_once(':') {
+            Some(("unix", path)) => {
+                use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+                let path = std::path::Path::new(path);
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "missing socket parent")
+                    })?
+                    .symlink_metadata()?;
+                if !path.is_absolute()
+                    || !parent.is_dir()
+                    || parent.permissions().mode() & 0o077 != 0
+                    || !path.symlink_metadata()?.file_type().is_socket()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Gateway requires a private socket directory",
+                    ));
+                }
+                Channel::Forwarded(UnixStream::connect(path)?)
+            }
+            Some(_) | None => {
+                Channel::Local(connect_tcp_interruptible(addr, connect_timeout, stop)?)
+            }
+        };
+        on_socket(&tcp.as_fd())?;
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
@@ -165,7 +250,7 @@ impl TwsConnection {
 }
 
 fn write_framed(
-    tcp: &mut TcpStream,
+    tcp: &mut Channel,
     payload: &[u8],
     timed: Option<(&mut WriteProbe, &AtomicBool)>,
 ) -> io::Result<()> {
@@ -181,12 +266,7 @@ fn write_framed(
     tcp.flush()
 }
 
-fn fill_to(
-    tcp: &mut TcpStream,
-    buf: &mut Vec<u8>,
-    need: usize,
-    stop: &AtomicBool,
-) -> io::Result<()> {
+fn fill_to(tcp: &mut Channel, buf: &mut Vec<u8>, need: usize, stop: &AtomicBool) -> io::Result<()> {
     while buf.len() < need {
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
@@ -208,7 +288,7 @@ fn fill_to(
 }
 
 fn read_framed_buffered(
-    tcp: &mut TcpStream,
+    tcp: &mut Channel,
     buf: &mut Vec<u8>,
     stop: &AtomicBool,
 ) -> io::Result<Vec<u8>> {
@@ -239,5 +319,56 @@ fn encode_varint(mut val: u64, out: &mut Vec<u8>) {
             break;
         }
         out.push(low | 0x80);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    #[test]
+    fn forwarded_session_requires_private_directory_and_preserves_wire_protocol() {
+        let root = std::env::temp_dir().join(format!("semarb-tws-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("gw");
+        let listener = UnixListener::bind(&path).unwrap();
+        let address = format!("unix:{}", path.display());
+        let stop = AtomicBool::new(false);
+        let connect = || {
+            TwsConnection::connect(
+                &address,
+                "v228..228 +PACEAPI",
+                228,
+                17,
+                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+            )
+        };
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(connect(), Err(e) if e.kind()==io::ErrorKind::PermissionDenied));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut opening = [0; 26];
+            socket.read_exact(&mut opening).unwrap();
+            assert_eq!(&opening, b"API\0\0\0\0\x12v228..228 +PACEAPI");
+            socket.write_all(b"\0\0\0\x06\x32\x32\x38\0T\0").unwrap();
+            let mut start = [0; 10];
+            socket.read_exact(&mut start).unwrap();
+            assert_eq!(&start, b"\0\0\0\x06\0\0\x01\x0f\x08\x11");
+            socket.write_all(b"\0\0\0\x02ok").unwrap();
+            assert_eq!(socket.read(&mut start).unwrap(), 0);
+        });
+        let mut client = connect().unwrap();
+        assert_eq!(client.handshake.server_version, 228);
+        assert_eq!(client.read_frame(&stop).unwrap(), b"ok");
+        client.shutdown_handle().unwrap().shut().unwrap();
+        peer.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

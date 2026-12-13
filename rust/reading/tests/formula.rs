@@ -276,6 +276,28 @@ fn trading_history_and_current_extremum_are_independent() {
     assert!(t.history(&units(), Some(&calendar)).is_err());
 }
 #[test]
+fn schedule_and_obligations_from_separate_original_layers() {
+    let grammar = Grammar::published().unwrap();
+    let cut = MONTHLY.split_once("Payment at Maturity:").unwrap().0.len();
+    let doc = |code: &[u8], text: &str| {
+        Document::field(b"layer", code, Arc::from(text.as_bytes())).unwrap()
+    };
+    let a = doc(b"economics", &MONTHLY[..cut]);
+    let b = doc(b"schedule", &MONTHLY[cut..]);
+    let original = read(MONTHLY).history(&units(), None).unwrap();
+    let compile = |docs: &[&Document]| grammar.assemble(docs)?.history(&units(), None);
+    assert!(compile(&[&a]).is_err() && compile(&[&b]).is_err());
+    let joined = compile(&[&b, &a]).unwrap();
+    assert!(compile(&[&a, &b, &a]).unwrap() == joined);
+    for x in ["-0.90", "-0.4", "-0.20", "0", "0.4"] {
+        let h = point(&original, x);
+        assert!(original.evaluate(&h).unwrap() == joined.evaluate(&h).unwrap());
+    }
+    let changed = doc(b"economics", &MONTHLY[..cut].replace("$10.34", "$10.35"));
+    assert!(compile(&[&a, &b, &changed]).is_err());
+}
+
+#[test]
 fn dated_memory_and_early_extinction() {
     for (text, n) in [(EXTREMA, 24), (MONTHLY, 36)] {
         let t = read(text);

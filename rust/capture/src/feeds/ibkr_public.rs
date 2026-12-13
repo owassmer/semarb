@@ -64,13 +64,15 @@ fn links(body: &[u8]) -> Result<BTreeSet<Request>, String> {
     Ok(found)
 }
 
-pub fn run(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
     origin: String,
     stream_id: u64,
     manifest: FeedManifestSpec,
     writer: Arc<AsyncTapeSink>,
     trust: Arc<TrustStore>,
     governor: Arc<RateGovernor>,
+    catalog: Arc<super::details::Catalog>,
     stop: StopSignal,
 ) {
     let Some(host) = manifest.public_rest_host.as_deref() else {
@@ -175,10 +177,15 @@ pub fn run(
                     }
                 }
                 Request::Product(_) => {
+                    let page = codec::ibkr_public::contract_page(&channel, "", &body);
                     if !record_http_body(
                         &writer, &stop, stream_id, &origin, &channel, "", status, body,
                     ) {
                         return;
+                    }
+                    match page {
+                        Ok(page) => catalog.publish(&channel, page),
+                        Err(error) => eprintln!("capture: public contract page {channel}: {error}"),
                     }
                 }
             }
