@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
             let mut reader =
                 TapeReader::open_with_rolling_limit(dir, 0).map_err(|err| err.to_string())?;
             let mut run: Option<(u64, u64, u64, u64)> = None;
-            let mut close = |run: Option<(u64, u64, u64, u64)>| {
+            let close = |run: Option<(u64, u64, u64, u64)>| {
                 if let Some((began, wall_ns, records, last_wall_ns)) = run {
                     println!(
                         "{}",
@@ -137,6 +137,77 @@ fn main() -> Result<(), String> {
                 }
             }),
         };
+        // The first thing conservation finds missing, in the order the check asks for it.
+        let named = |source: &exact::schema::SourceVersion| {
+            format!(
+                "{}/{} {}",
+                String::from_utf8_lossy(source.source.id().registry()),
+                String::from_utf8_lossy(source.source.id().code()),
+                String::from_utf8_lossy(&source.digest.lower_hex())
+            )
+        };
+        let completion = ledger
+            .active_inception_completion
+            .and_then(|id| ledger.inception_completions.get(&id));
+        let missing = if let Err(reason) = view.physical_delivery(ledger) {
+            json!({ "physical_delivery": reason })
+        } else if !matches!(view.check_inception_cash(ledger), Verdict::Established { .. }) {
+            json!({
+                "inception_cash": match view.check_inception_cash(ledger) {
+                    Verdict::Established { .. } => "established",
+                    Verdict::Refuted { kind, .. } => witness_kind_name(kind),
+                    Verdict::Rejected { reason } => reject_reason_name(reason),
+                },
+                "total_cash_attested_at": ledger.attested_cut,
+                "statement_confirms": view.statement_confirmation(ledger).is_some(),
+            })
+        } else if let Some(completion) = completion {
+            let unretained: Vec<_> = completion
+                .sources
+                .iter()
+                .filter(|source| !view.has_retained_source(source))
+                .map(named)
+                .collect();
+            let balance = ledger.attestation_sources.get(&completion.attestation_cut);
+            if !unretained.is_empty() {
+                json!({ "completion_sources_not_retained": unretained })
+            } else {
+                match balance {
+                    None => json!({ "no_source_for_balance_attested_at": completion.attestation_cut }),
+                    Some(source) if !completion.sources.contains(source) => {
+                        json!({ "completion_does_not_cite_balance_source": named(source) })
+                    }
+                    Some(_) => json!("the history is complete; a later step of the check refuses"),
+                }
+            }
+        } else {
+            json!({
+                "no_inception_completion": {
+                    "required_streams": ledger.required_streams,
+                    "completed_streams": ledger.completed_streams,
+                    "streams_without_completion": ledger
+                        .required_streams
+                        .difference(&ledger.completed_streams)
+                        .collect::<Vec<_>>(),
+                    "completions_received": ledger.inception_completions.len(),
+                    "postings": ledger.postings.len(),
+                    "fills": ledger.fills.len(),
+                }
+            })
+        };
+        // And what the clearing domain wants: the venue's capital-environment term, and the
+        // governing document that term cites, retained.
+        let capital = match view.capital_environment_term(origin, &at) {
+            None => json!("no one capital-environment term is active for this origin"),
+            Some((term, _)) => json!({
+                "term": term.id,
+                "cites": term.provenance.iter().map(|c| json!({
+                    "file": c.file, "source": named(&c.version),
+                    "retained": view.has_retained_source(&c.version),
+                })).collect::<Vec<_>>(),
+                "governing_source_retained": view.retained_governing_source(term).is_some(),
+            }),
+        };
         let domain = match intake::clearing::domain(view, ledger) {
             Ok(domain) => json!({
                 "environment": domain.environment, "domain": domain.domain, "host": domain.host,
@@ -161,6 +232,8 @@ fn main() -> Result<(), String> {
                 "account_sha256_prefix": account_digest,
                 "asset": String::from_utf8_lossy(ledger.asset.id().code()),
                 "conservation": conservation,
+                "conservation_first_missing": missing,
+                "capital_environment": capital,
                 "funding": funded,
                 "order_endpoint_declared": view.order_endpoint_config(origin, &at).is_some(),
                 "clearing": domain,
