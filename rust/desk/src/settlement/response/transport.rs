@@ -494,6 +494,9 @@ impl Panel {
                 ))
                 .map_err(|e| e.to_string())?,
             );
+            // A registered resting rule can recur across expiries. Bind its
+            // ordered instructions here, then let sweeps and corroboration
+            // bind the concrete claims they depend on.
             let id = if b.legs.iter().any(|l| l.rest_until_ns.is_some()) {
                 let keys = b
                     .legs
@@ -512,10 +515,13 @@ impl Panel {
                     })
                     .collect::<Vec<_>>();
                 sha256_bytes(
-                    &serde_json::to_vec(&("resting opportunity v1", id, &m.domain, keys))
+                    &serde_json::to_vec(&("resting opportunity v2", id, keys))
                         .map_err(|e| e.to_string())?,
                 )
-            } else if sweep {
+            } else {
+                id
+            };
+            let id = if sweep {
                 sha256_bytes(
                     &serde_json::to_vec(&(
                         "native sweep",
