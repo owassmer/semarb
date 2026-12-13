@@ -10,6 +10,7 @@
 //! is behind the wire by the time it takes to fold and by nothing else. What was already on the
 //! tape when this run began is read from the tape once, before the first live receipt.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -17,12 +18,55 @@ use std::thread::{self, JoinHandle};
 
 use intake::bus::Publisher;
 use intake::Fold;
+use tape::clock;
 use tape::live::{Nudge, Taken, Tap};
-use tape::record::Seq;
+use tape::record::{Envelope, Record, Seq};
 use tape::store::{TapeReader, TapeWriter};
 use view::View;
 
+use crate::latency::{LatencyRegistry, LatencySeries};
 use crate::StopSignal;
+
+/// The series this fold measures on every live receipt: from the stamp its reader put on it to
+/// the moment the one state held it and its step was published. It is reported per origin in
+/// capture's latency report beside the series the readers measure.
+pub const STAMP_TO_VIEW: &str = "stamp_to_view";
+
+struct Lag {
+    registry: Arc<LatencyRegistry>,
+    series: BTreeMap<String, Arc<LatencySeries>>,
+}
+
+impl Lag {
+    fn record(&mut self, env: &Envelope) {
+        let origin = match &env.record {
+            Record::Frame { origin, .. }
+            | Record::OrderIntent { origin, .. }
+            | Record::OrderOutcome { origin, .. } => origin.as_str(),
+            Record::Began { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
+            | Record::Word { .. }
+            | Record::Stopped { .. } => "capture",
+        };
+        // Both stamps are this host's one monotonic clock, read in this process.
+        let Some(ns) = clock::now()
+            .monotonic_ns
+            .checked_sub(env.stamp.monotonic_ns)
+        else {
+            return;
+        };
+        if !self.series.contains_key(origin) {
+            self.series.insert(
+                origin.to_owned(),
+                self.registry.series(origin, STAMP_TO_VIEW),
+            );
+        }
+        if let Some(series) = self.series.get(origin) {
+            series.record_ns(ns);
+        }
+    }
+}
 
 /// Where the fold's steps go for other processes. Both are facts of the machine capture runs
 /// on, stated by whoever deploys it: the ring is memory, so its file belongs on a memory
@@ -120,6 +164,7 @@ pub fn spawn(
     tap: Tap,
     bus: Option<&Bus>,
     run_id: u64,
+    latency: Arc<LatencyRegistry>,
     stop: StopSignal,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
     let mut publisher = Publisher::new(Fold::with_blob_store(writer.blob_store()));
@@ -137,7 +182,11 @@ pub fn spawn(
     let handle = thread::Builder::new()
         .name("applier".to_owned())
         .spawn(move || {
-            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked) {
+            let lag = Lag {
+                registry: latency,
+                series: BTreeMap::new(),
+            };
+            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag) {
                 eprintln!("capture: applier: {reason}");
                 stop.trigger("applier_failed");
             }
@@ -166,6 +215,7 @@ fn follow(
     writer: &TapeWriter,
     mut tap: Tap,
     asked: &mpsc::Receiver<Read>,
+    mut lag: Lag,
 ) -> Result<(), String> {
     let first = tap.first();
     let mut reader =
@@ -192,6 +242,7 @@ fn follow(
                 publisher
                     .take(&env)
                     .map_err(|err| format!("publish {:?}: {err}", env.seq))?;
+                lag.record(&env);
             }
             Taken::Nudged => waiting.extend(asked.try_iter()),
             // The sequencer ends the tap when the tape closes.

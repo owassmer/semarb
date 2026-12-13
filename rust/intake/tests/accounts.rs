@@ -961,7 +961,8 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
 
     let mut feed_live = |rec: Record| {
         let env = writer.append(rec).expect("append");
-        let step = publisher.take(&env).expect("fold and publish");
+        let published = publisher.take(&env).expect("fold and publish");
+        let step = &published.step;
         assert!(
             step.decode_error.is_none(),
             "live decode error seq={}: {:?}",
@@ -974,13 +975,20 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
             "a receipt at least advances the cut"
         );
         match follower.poll() {
-            Ok(intake::bus::Followed::Step(out)) => {
-                let out = *out;
+            Ok(intake::bus::Followed::Step(applied)) => {
+                let intake::bus::Applied {
+                    receipt,
+                    outcome: out,
+                    chain,
+                } = *applied;
                 assert!(
                     out.transition == step.transition,
                     "the transition at seq {} did not come back equal from the ring",
                     env.seq.0
                 );
+                // The follower is told what the record was and which input it has now seen.
+                assert_eq!(receipt, intake::bus::Receipt::of(&env.record));
+                assert_eq!(chain, published.chain);
                 followed.push((out.cut, out.events));
             }
             Ok(intake::bus::Followed::Level) => panic!("step {} was not on the ring", env.seq.0),

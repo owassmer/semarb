@@ -10,6 +10,11 @@
 //! drops one. In another process it takes them as bytes from the shared ring through a
 //! [`Follower`], which never makes the publisher wait: a follower that falls further behind
 //! than the ring holds is told which steps it did not see ([`Followed::Gap`]).
+//!
+//! Every step is chained: the publisher keeps a digest over the bytes of every step from the
+//! tape's first record, and publishes it with each step. Two folds of the same tape by the same
+//! build have the same chain at the same cut, live or from the recording, so a consumer can say
+//! exactly which input it has seen, and a follower checks each link as it reads.
 
 use std::io;
 use std::path::Path;
@@ -18,25 +23,100 @@ use std::sync::Arc;
 
 use codec::DecodeError;
 use tape::blob::BlobStore;
-use tape::record::Envelope;
+use tape::record::{Direction, Envelope, Record};
+use tape::sha256::Sha256;
 use tape::shm::{Next, RingReader, RingWriter};
 use view::encoding::{decode_all, Encoded, Input, Malformed};
 use view::release::Bulletin;
 use view::{Event, Op, Transition, View};
 
 use crate::book_lane::Prepared;
-use crate::fold::{apply_recorded, Fold, FoldOutcome};
+use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow};
 use crate::{ReportablePrint, TradeDelivery};
+
+/// What the record was: everything of it but the bytes it carried. A frame is named by its
+/// origin, channel, account and stream as its reader stamped them; a run's beginning and end are
+/// facts of the step and not inferred from what they did to the books.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    Began {
+        run_id: u64,
+        monotonic_clock: String,
+        binary_sha256: [u8; 32],
+    },
+    Frame {
+        stream_id: u64,
+        origin: String,
+        channel: String,
+        account: String,
+        direction: Direction,
+        kind: u16,
+    },
+    /// The four records below are the desk's own acts. What each did is in the step's
+    /// transition; the bytes it carried stay on the recording.
+    OrderIntent,
+    OrderOutcome,
+    Forecast,
+    EconomicDecision,
+    Word,
+    Stopped {
+        reason: String,
+    },
+}
+
+impl Receipt {
+    pub fn of(record: &Record) -> Receipt {
+        match record {
+            Record::Began {
+                run_id,
+                monotonic_clock,
+                binary_sha256,
+            } => Receipt::Began {
+                run_id: *run_id,
+                monotonic_clock: monotonic_clock.clone(),
+                binary_sha256: *binary_sha256,
+            },
+            Record::Frame {
+                stream_id,
+                origin,
+                channel,
+                account,
+                direction,
+                kind,
+                payload: _,
+            } => Receipt::Frame {
+                stream_id: *stream_id,
+                origin: origin.clone(),
+                channel: channel.clone(),
+                account: account.clone(),
+                direction: *direction,
+                kind: *kind,
+            },
+            Record::OrderIntent { .. } => Receipt::OrderIntent,
+            Record::OrderOutcome { .. } => Receipt::OrderOutcome,
+            Record::Forecast { .. } => Receipt::Forecast,
+            Record::EconomicDecision { .. } => Receipt::EconomicDecision,
+            Record::Word { .. } => Receipt::Word,
+            Record::Stopped { reason } => Receipt::Stopped {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
 
 /// What one receipt was, to everyone but the process that decoded it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Step {
+    /// What the record was.
+    pub receipt: Receipt,
     /// Every call the receipt made into the world state, in order.
     pub transition: Transition,
     /// The transport fields of the one named regular print on this receipt, when it is one.
     pub trade: Option<TradeDelivery>,
     pub reportable: Option<ReportablePrint>,
     pub bulletins: Vec<Bulletin>,
+    /// The rows of capture's own latency report, when the receipt is one.
+    pub latency: Vec<LatencyRow>,
     /// Why the receipt, or part of it, could not be read. It is carried so that a failure in the
     /// one process that decodes is known to every process that does not.
     pub decode_error: Option<DecodeError>,
@@ -45,7 +125,7 @@ pub struct Step {
 }
 
 impl Step {
-    fn of(outcome: FoldOutcome) -> Step {
+    fn of(receipt: Receipt, outcome: FoldOutcome) -> Step {
         let FoldOutcome {
             trade,
             reportable,
@@ -57,12 +137,15 @@ impl Step {
             bulletins,
             decode_error,
             forecast_receipt,
+            latency,
         } = outcome;
         Step {
+            receipt,
             transition,
             trade,
             reportable,
             bulletins,
+            latency,
             decode_error,
             forecast_receipt,
         }
@@ -72,6 +155,24 @@ impl Step {
     pub fn cut(&self) -> u64 {
         self.transition.cut
     }
+}
+
+/// A step as its publisher published it: the step, and the chain's digest through it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Published {
+    pub step: Step,
+    /// The digest of the bytes of every step from the tape's first record through this one:
+    /// SHA-256 over the digest before this step (32 zero bytes before the first) and this
+    /// step's bytes. The bytes are the form of one build, so the chain is equal between two
+    /// folds exactly when the tape and the build are.
+    pub chain: [u8; 32],
+}
+
+fn link(before: &[u8; 32], step: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(before);
+    digest.update(step);
+    digest.finalize()
 }
 
 fn put_tag(present: bool, out: &mut Vec<u8>) {
@@ -89,16 +190,132 @@ fn take_tag(input: &mut Input<'_>, reading: &'static str) -> Result<bool, Malfor
 // The types of `codec` a step carries are stated here, field by field, because the form's trait
 // is `view`'s and the types are `codec`'s. Each pattern names every field, so a field added to
 // one of them stops the build here.
+impl Encoded for Receipt {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Receipt::Began {
+                run_id,
+                monotonic_clock,
+                binary_sha256,
+            } => {
+                out.push(0);
+                run_id.encode(out);
+                monotonic_clock.encode(out);
+                binary_sha256.encode(out);
+            }
+            Receipt::Frame {
+                stream_id,
+                origin,
+                channel,
+                account,
+                direction,
+                kind,
+            } => {
+                out.push(1);
+                stream_id.encode(out);
+                origin.encode(out);
+                channel.encode(out);
+                account.encode(out);
+                out.push(match direction {
+                    Direction::In => 0,
+                    Direction::Out => 1,
+                });
+                kind.encode(out);
+            }
+            Receipt::OrderIntent => out.push(2),
+            Receipt::OrderOutcome => out.push(3),
+            Receipt::Forecast => out.push(4),
+            Receipt::EconomicDecision => out.push(5),
+            Receipt::Word => out.push(6),
+            Receipt::Stopped { reason } => {
+                out.push(7);
+                reason.encode(out);
+            }
+        }
+    }
+
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(match u8::decode(input)? {
+            0 => Receipt::Began {
+                run_id: Encoded::decode(input)?,
+                monotonic_clock: Encoded::decode(input)?,
+                binary_sha256: Encoded::decode(input)?,
+            },
+            1 => Receipt::Frame {
+                stream_id: Encoded::decode(input)?,
+                origin: Encoded::decode(input)?,
+                channel: Encoded::decode(input)?,
+                account: Encoded::decode(input)?,
+                direction: match u8::decode(input)? {
+                    0 => Direction::In,
+                    1 => Direction::Out,
+                    _ => {
+                        return Err(Malformed {
+                            reading: "Receipt.direction",
+                        })
+                    }
+                },
+                kind: Encoded::decode(input)?,
+            },
+            2 => Receipt::OrderIntent,
+            3 => Receipt::OrderOutcome,
+            4 => Receipt::Forecast,
+            5 => Receipt::EconomicDecision,
+            6 => Receipt::Word,
+            7 => Receipt::Stopped {
+                reason: Encoded::decode(input)?,
+            },
+            _ => return Err(Malformed { reading: "Receipt" }),
+        })
+    }
+}
+
+impl Encoded for LatencyRow {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let LatencyRow {
+            origin,
+            path,
+            count,
+            p50_ns,
+            p99_ns,
+            p999_ns,
+            max_ns,
+        } = self;
+        origin.encode(out);
+        path.encode(out);
+        count.encode(out);
+        p50_ns.encode(out);
+        p99_ns.encode(out);
+        p999_ns.encode(out);
+        max_ns.encode(out);
+    }
+
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(LatencyRow {
+            origin: Encoded::decode(input)?,
+            path: Encoded::decode(input)?,
+            count: Encoded::decode(input)?,
+            p50_ns: Encoded::decode(input)?,
+            p99_ns: Encoded::decode(input)?,
+            p999_ns: Encoded::decode(input)?,
+            max_ns: Encoded::decode(input)?,
+        })
+    }
+}
+
 impl Encoded for Step {
     fn encode(&self, out: &mut Vec<u8>) {
         let Step {
+            receipt,
             transition,
             trade,
             reportable,
             bulletins,
+            latency,
             decode_error,
             forecast_receipt,
         } = self;
+        receipt.encode(out);
         transition.encode(out);
         put_tag(trade.is_some(), out);
         if let Some(TradeDelivery {
@@ -131,6 +348,7 @@ impl Encoded for Step {
             resolution_ns.encode(out);
         }
         bulletins.encode(out);
+        latency.encode(out);
         put_tag(decode_error.is_some(), out);
         if let Some(DecodeError {
             origin,
@@ -146,6 +364,7 @@ impl Encoded for Step {
     }
 
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        let receipt = Receipt::decode(input)?;
         let transition = Transition::decode(input)?;
         let trade = if take_tag(input, "Step.trade")? {
             Some(TradeDelivery {
@@ -170,6 +389,7 @@ impl Encoded for Step {
             None
         };
         let bulletins = Encoded::decode(input)?;
+        let latency = Encoded::decode(input)?;
         let decode_error = if take_tag(input, "Step.decode_error")? {
             Some(DecodeError {
                 origin: Encoded::decode(input)?,
@@ -181,10 +401,12 @@ impl Encoded for Step {
         };
         let forecast_receipt = Encoded::decode(input)?;
         Ok(Step {
+            receipt,
             transition,
             trade,
             reportable,
             bulletins,
+            latency,
             decode_error,
             forecast_receipt,
         })
@@ -196,8 +418,10 @@ pub struct Publisher {
     fold: Fold,
     /// One past the last receipt folded.
     taken: u64,
+    /// The chain's digest through the last receipt folded.
+    chain: [u8; 32],
     ring: Option<RingWriter>,
-    locals: Vec<mpsc::Sender<Arc<Step>>>,
+    locals: Vec<mpsc::Sender<Arc<Published>>>,
     bytes: Vec<u8>,
 }
 
@@ -208,6 +432,7 @@ impl Publisher {
         Publisher {
             fold,
             taken: 0,
+            chain: [0; 32],
             ring: None,
             locals: Vec::new(),
             bytes: Vec::new(),
@@ -222,6 +447,11 @@ impl Publisher {
     /// One past the last receipt folded: the state holds every receipt before this one.
     pub fn taken(&self) -> u64 {
         self.taken
+    }
+
+    /// The chain's digest through the last receipt folded.
+    pub fn chain(&self) -> [u8; 32] {
+        self.chain
     }
 
     pub fn fold(&self) -> &Fold {
@@ -253,51 +483,61 @@ impl Publisher {
     }
 
     /// Fold one receipt and publish its step.
-    pub fn take(&mut self, env: &Envelope) -> io::Result<Arc<Step>> {
+    pub fn take(&mut self, env: &Envelope) -> io::Result<Arc<Published>> {
+        let receipt = Receipt::of(&env.record);
         let outcome = self.fold.take(env);
-        self.publish(outcome)
+        self.publish(receipt, outcome)
     }
 
     /// Fold one receipt whose books a lane already decoded, and publish its step.
-    pub fn take_prepared(&mut self, prepared: Prepared) -> io::Result<Arc<Step>> {
+    pub fn take_prepared(&mut self, prepared: Prepared) -> io::Result<Arc<Published>> {
+        let receipt = Receipt::of(&prepared.envelope().record);
         let outcome = self
             .fold
             .take_prepared(prepared)
             .map_err(io::Error::other)?;
-        self.publish(outcome)
+        self.publish(receipt, outcome)
     }
 
-    fn publish(&mut self, outcome: FoldOutcome) -> io::Result<Arc<Step>> {
-        let step = Arc::new(Step::of(outcome));
+    fn publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> io::Result<Arc<Published>> {
+        let step = Step::of(receipt, outcome);
         self.taken = step.cut() + 1;
+        // The chain runs over every step from the tape's first, on the ring or not.
+        self.bytes.clear();
+        step.encode(&mut self.bytes);
+        self.chain = link(&self.chain, &self.bytes);
         if let Some(ring) = &mut self.ring {
             // From the ring's first step on, `publish` refuses any step but the next one.
             if step.cut() >= ring.next_seq() {
-                self.bytes.clear();
-                step.encode(&mut self.bytes);
+                self.bytes.extend_from_slice(&self.chain);
                 ring.publish(step.cut(), &self.bytes)?;
             }
         }
+        let published = Arc::new(Published {
+            step,
+            chain: self.chain,
+        });
         // A local follower that is gone is forgotten; one that is behind keeps everything.
-        self.locals.retain(|tx| tx.send(Arc::clone(&step)).is_ok());
-        Ok(step)
+        self.locals
+            .retain(|tx| tx.send(Arc::clone(&published)).is_ok());
+        Ok(published)
     }
 }
 
 /// The steps of a publisher in this process, in order, none skipped.
 pub struct Local {
-    rx: mpsc::Receiver<Arc<Step>>,
+    rx: mpsc::Receiver<Arc<Published>>,
 }
 
 impl Local {
     /// The next step, waiting for it; [`Ended`] once the publisher is gone.
-    pub fn recv(&self) -> Result<Arc<Step>, Ended> {
+    pub fn recv(&self) -> Result<Arc<Published>, Ended> {
         self.rx.recv().map_err(|mpsc::RecvError| Ended)
     }
 
     /// The next step if one is waiting: `Ok(None)` when this follower is level with the
     /// publisher, [`Ended`] once the publisher is gone.
-    pub fn try_recv(&self) -> Result<Option<Arc<Step>>, Ended> {
+    pub fn try_recv(&self) -> Result<Option<Arc<Published>>, Ended> {
         match self.rx.try_recv() {
             Ok(step) => Ok(Some(step)),
             Err(mpsc::TryRecvError::Empty) => Ok(None),
@@ -398,6 +638,7 @@ impl Replica {
             bulletins: step.bulletins.clone(),
             decode_error: step.decode_error.clone(),
             forecast_receipt: step.forecast_receipt,
+            latency: step.latency.clone(),
         })
     }
 
@@ -421,10 +662,20 @@ impl Replica {
     }
 }
 
+/// A step a follower applied.
+pub struct Applied {
+    /// What the record was.
+    pub receipt: Receipt,
+    /// What the publisher's fold returned for it.
+    pub outcome: FoldOutcome,
+    /// The publisher's chain through this step ([`Published::chain`]).
+    pub chain: [u8; 32],
+}
+
 /// What a follower found at its place in the ring.
 pub enum Followed {
-    /// The next step, applied to the replica: what the publisher's fold returned for it.
-    Step(Box<FoldOutcome>),
+    /// The next step, applied to the replica.
+    Step(Box<Applied>),
     /// The follower holds everything published so far.
     Level,
     /// The publisher overwrote steps before this follower took them: the steps from `from` up
@@ -438,6 +689,9 @@ pub enum Followed {
 pub enum Stopped {
     Ring(io::Error),
     Bytes { cut: u64, malformed: Malformed },
+    /// The bytes of the step at `cut` are not the ones the publisher chained after the step
+    /// before it.
+    Chain { cut: u64 },
     Diverged(Diverged),
     /// A gap was reported and the replica has not been rebuilt since: it is not the world state,
     /// so no further step is applied to it.
@@ -449,6 +703,8 @@ pub struct Follower {
     ring: RingReader,
     replica: Replica,
     bytes: Vec<u8>,
+    /// The chain through the last ring record read, once one has been.
+    chain: Option<[u8; 32]>,
     gap: Option<(u64, u64)>,
     reported: bool,
 }
@@ -465,6 +721,7 @@ impl Follower {
             ring,
             replica,
             bytes: Vec::new(),
+            chain: None,
             gap,
             reported: false,
         })
@@ -525,22 +782,44 @@ impl Follower {
             .map_err(Stopped::Ring)?;
             match found {
                 Next::Idle => return Ok(Followed::Level),
-                Next::Overrun { from, to } => self.gap = Some((from, to)),
+                Next::Overrun { from, to } => {
+                    // The records between were not read, so the next link cannot be checked.
+                    self.chain = None;
+                    self.gap = Some((from, to));
+                }
                 Next::Record { seq } => {
+                    let Some((bytes, carried)) = self.bytes.split_last_chunk::<32>() else {
+                        return Err(Stopped::Bytes {
+                            cut: seq,
+                            malformed: Malformed { reading: "chain" },
+                        });
+                    };
+                    let chain = *carried;
+                    if self.chain.is_some_and(|before| link(&before, bytes) != chain) {
+                        return Err(Stopped::Chain { cut: seq });
+                    }
+                    self.chain = Some(chain);
                     // A step the replica already holds: it was built from a source that ran
                     // past the oldest step the ring still had.
                     if seq < self.replica.next() {
                         continue;
                     }
-                    let step: Step =
-                        decode_all(&self.bytes).map_err(|malformed| Stopped::Bytes {
-                            cut: seq,
-                            malformed,
-                        })?;
+                    let step: Step = decode_all(bytes).map_err(|malformed| Stopped::Bytes {
+                        cut: seq,
+                        malformed,
+                    })?;
+                    let Step { receipt, .. } = &step;
+                    let receipt = receipt.clone();
                     return self
                         .replica
                         .apply(&step)
-                        .map(|outcome| Followed::Step(Box::new(outcome)))
+                        .map(|outcome| {
+                            Followed::Step(Box::new(Applied {
+                                receipt,
+                                outcome,
+                                chain,
+                            }))
+                        })
                         .map_err(Stopped::Diverged);
                 }
             }

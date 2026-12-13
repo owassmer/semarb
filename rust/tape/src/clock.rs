@@ -57,6 +57,13 @@ pub fn now() -> Stamp {
     }
 }
 
+/// Nanoseconds of CPU the calling thread has run, from its own CPU clock: what a piece of work
+/// cost, and not how long the host left the thread waiting.
+pub fn thread_cpu_ns() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    to_nanos(ts.tv_sec, ts.tv_nsec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

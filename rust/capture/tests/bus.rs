@@ -6,10 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use capture::applier::{self, Bus, Ended};
+use capture::applier::{self, Bus, Ended, STAMP_TO_VIEW};
+use capture::latency::LatencyRegistry;
 use capture::{run, CaptureConfig, StopSignal};
-use intake::bus::{Followed, Follower, Replica};
-use intake::Fold;
+use intake::bus::{Applied, Followed, Follower, Publisher, Receipt, Replica};
+use intake::{Fold, LatencyRow};
 use tape::clock;
 use tape::record::{Direction, Record, Seq};
 use tape::retention::StorageClass;
@@ -51,19 +52,19 @@ fn run_once(dir: &Path, ring: &Path, stop_file: &Path) -> String {
     run(config, StopSignal::new()).expect("capture runs and stops")
 }
 
-/// Everything the ring holds past what `follower` has, applied; the number of steps taken.
-fn drain(follower: &mut Follower) -> u64 {
-    let mut taken = 0;
+/// Everything the ring holds past what `follower` has, applied, in order.
+fn drain(follower: &mut Follower) -> Vec<Applied> {
+    let mut taken = Vec::new();
     loop {
         match follower.poll() {
-            Ok(Followed::Step(outcome)) => {
+            Ok(Followed::Step(applied)) => {
                 assert!(
-                    outcome.decode_error.is_none(),
+                    applied.outcome.decode_error.is_none(),
                     "step {}: {:?}",
-                    outcome.cut,
-                    outcome.decode_error
+                    applied.outcome.cut,
+                    applied.outcome.decode_error
                 );
-                taken += 1;
+                taken.push(*applied);
             }
             Ok(Followed::Level) => return taken,
             Ok(Followed::Gap { from, to }) => panic!("gap {from}..{to}"),
@@ -72,20 +73,29 @@ fn drain(follower: &mut Follower) -> u64 {
     }
 }
 
-/// A fold that decoded every record of the tape, and how many records it took.
-fn decoded(dir: &Path) -> (Fold, u64) {
-    let mut reader = TapeReader::open(dir).expect("open the tape");
-    let mut fold = Fold::with_blob_store(reader.blob_store());
-    let mut records = 0;
-    while let Some(env) = reader.read_next().expect("read the tape") {
-        let outcome = fold.take(&env);
-        assert!(outcome.decode_error.is_none(), "{:?}", outcome.decode_error);
-        records += 1;
-    }
-    (fold, records)
+fn count(steps: &[Applied]) -> u64 {
+    u64::try_from(steps.len()).expect("a count")
 }
 
-fn same_state(follower: &Follower, cold: &Fold) {
+/// A fold of the whole recording that decodes every record, as an offline reader makes one, and
+/// how many records it took.
+fn decoded(dir: &Path) -> (Publisher, u64) {
+    let mut reader = TapeReader::open(dir).expect("open the tape");
+    let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
+    let mut records = 0;
+    while let Some(env) = reader.read_next().expect("read the tape") {
+        let published = publisher.take(&env).expect("fold");
+        assert!(
+            published.step.decode_error.is_none(),
+            "{:?}",
+            published.step.decode_error
+        );
+        records += 1;
+    }
+    (publisher, records)
+}
+
+fn same_state(follower: &Follower, cold: &Publisher) {
     let (followed, decoded) = (follower.view(), cold.view());
     assert_eq!(followed.cut_u64(), decoded.cut_u64());
     assert!(
@@ -111,11 +121,24 @@ fn a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
     let blobs = TapeReader::open(&dir).expect("open the tape").blob_store();
     let mut follower =
         Follower::attach(&ring, Replica::new(Some(blobs.clone()))).expect("attach to the ring");
-    let first_run = drain(&mut follower);
+    let steps = drain(&mut follower);
+    let first_run = count(&steps);
     let (cold, records) = decoded(&dir);
     assert_eq!(first_run, records, "one step for each record of the run");
     assert!(first_run >= 3, "a run is at least its beginning, a declared source and its end");
     same_state(&follower, &cold);
+    // The follower is told what each record was: the run's fences are facts of its steps.
+    assert!(matches!(
+        steps.first().map(|step| &step.receipt),
+        Some(Receipt::Began { .. })
+    ));
+    assert!(matches!(
+        steps.last().map(|step| &step.receipt),
+        Some(Receipt::Stopped { reason }) if reason == "stop_file"
+    ));
+    // And which input it has seen: its chain through the last step is the chain an offline
+    // fold of the recording has there.
+    assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
     let after_first = follower.published();
     assert_eq!(after_first, cold.view().cut_u64());
 
@@ -128,10 +151,12 @@ fn a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
     let mut follower = Follower::attach(&ring, Replica::of(held, Some(blobs.clone()), after_first))
         .expect("attach to the second run's ring");
     assert_eq!(follower.resumes_at(), after_first);
-    let second_run = drain(&mut follower);
+    let steps = drain(&mut follower);
     let (cold, records) = decoded(&dir);
-    assert_eq!(first_run + second_run, records);
+    assert_eq!(first_run + count(&steps), records);
     same_state(&follower, &cold);
+    // The chain runs from the tape's first record, across the two runs.
+    assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
 
     // A follower with nothing, attached to the second run's ring, is told what it lacks and is
     // not handed a step to apply on top of a state it does not have.
@@ -151,7 +176,7 @@ fn a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds
 }
 
 /// A frame capture itself writes and the fold reads without a venue: its latency report.
-fn report() -> Record {
+fn report(payload: Vec<u8>) -> Record {
     Record::Frame {
         stream_id: 0,
         origin: "capture".to_owned(),
@@ -159,17 +184,30 @@ fn report() -> Record {
         account: String::new(),
         direction: Direction::In,
         kind: 1,
-        payload: br#"{"schema":1,"series":[]}"#.to_vec(),
+        payload,
     }
 }
 
 #[test]
 fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before() {
     let dir = scratch("ledger");
+    let ring = scratch("ledger-ring");
     let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
     let tap = writer.tap().expect("tap");
-    let (fold, ledger) =
-        applier::spawn(Arc::clone(&writer), tap, None, 7, StopSignal::new()).expect("spawn");
+    let measured = Arc::new(LatencyRegistry::new());
+    let bus = Bus {
+        ring: ring.clone(),
+        bytes: 16 << 20,
+    };
+    let (fold, ledger) = applier::spawn(
+        Arc::clone(&writer),
+        tap,
+        Some(&bus),
+        7,
+        Arc::clone(&measured),
+        StopSignal::new(),
+    )
+    .expect("spawn");
     writer
         .append_durable(Record::Began {
             run_id: 7,
@@ -186,11 +224,24 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
     let later = ledger.ask(Seq(3), |view| view.cut_u64()).expect("ask");
     let beyond = ledger.ask(Seq(1_000), |view| view.cut_u64()).expect("ask");
     assert_eq!(ledger.now(|view| view.cut_u64()), Ok(1));
+    // Two of capture's own latency reports, the second with one series of one sample, in the
+    // bytes capture's registry writes.
+    let reported = LatencyRegistry::new();
+    assert!(reported.drain_report_json().is_none());
     writer
-        .ingest(clock::now(), report(), StorageClass::Permanent)
+        .ingest(
+            clock::now(),
+            report(br#"{"schema":1,"series":[]}"#.to_vec()),
+            StorageClass::Permanent,
+        )
         .expect("ingest");
+    reported.record_ns("kalshi", "stamp_to_sequence", 1_234);
     writer
-        .ingest(clock::now(), report(), StorageClass::Permanent)
+        .ingest(
+            clock::now(),
+            report(reported.drain_report_json().expect("a report")),
+            StorageClass::Permanent,
+        )
         .expect("ingest");
     // It runs once the receipts before its cut are folded, and it saw them.
     assert_eq!(later.wait(), Ok(3));
@@ -204,5 +255,59 @@ fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before
     assert_eq!(beyond.wait(), Err(Ended));
     assert_eq!(ledger.at(Seq(1_000), |view| view.cut_u64()), Err(Ended));
     assert_eq!(ledger.now(|view| view.cut_u64()), Err(Ended));
+
+    // What a follower of that run was handed, with nothing decoded on its side: what each
+    // record was, and the report's rows as values.
+    let mut follower =
+        Follower::attach(&ring, Replica::new(Some(writer.blob_store()))).expect("attach");
+    let steps = drain(&mut follower);
+    let frame = Receipt::Frame {
+        stream_id: 0,
+        origin: "capture".to_owned(),
+        channel: "runtime/latency".to_owned(),
+        account: String::new(),
+        direction: Direction::In,
+        kind: 1,
+    };
+    let receipts: Vec<&Receipt> = steps.iter().map(|step| &step.receipt).collect();
+    assert_eq!(
+        receipts,
+        [
+            &Receipt::Began {
+                run_id: 7,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            },
+            &frame,
+            &frame,
+            &Receipt::Stopped {
+                reason: "sealed".to_owned(),
+            },
+        ]
+    );
+    let rows: Vec<&[LatencyRow]> = steps
+        .iter()
+        .map(|step| step.outcome.latency.as_slice())
+        .collect();
+    let one = LatencyRow {
+        origin: "kalshi".to_owned(),
+        path: "stamp_to_sequence".to_owned(),
+        count: 1,
+        p50_ns: 1_234,
+        p99_ns: 1_234,
+        p999_ns: 1_234,
+        max_ns: 1_234,
+    };
+    assert_eq!(rows, [&[][..], &[][..], std::slice::from_ref(&one), &[][..]]);
+
+    // The fold measured, on each of the four live receipts, how long after its stamp the state
+    // held it: that series is in the registry capture reports from.
+    let lag = measured
+        .series("capture", STAMP_TO_VIEW)
+        .take_summary()
+        .expect("the fold measured its receipts");
+    assert_eq!(lag.count, 4);
+    assert!(lag.max_ns > 0 && lag.p50_ns <= lag.p999_ns && lag.p999_ns <= lag.max_ns);
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&ring);
 }

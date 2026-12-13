@@ -55,6 +55,76 @@ pub struct FoldOutcome {
     pub decode_error: Option<DecodeError>,
     /// Only a verified joint manifest is a candidate for prospective grading.
     pub forecast_receipt: Option<([u8; 32], u64)>,
+    /// The rows of capture's own latency report, when the receipt is one.
+    pub latency: Vec<LatencyRow>,
+}
+
+/// One row of capture's latency report: how long one path of one origin took over the interval
+/// the report covers, as capture measured it on its own traffic. A summary of an interval, not
+/// an observation of one message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatencyRow {
+    pub origin: String,
+    pub path: String,
+    pub count: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    pub max_ns: u64,
+}
+
+/// Every row of a `capture:runtime/latency` report, each with every field its writer states.
+fn decode_capture_latency(payload: &[u8]) -> Result<Vec<LatencyRow>, DecodeError> {
+    let invalid = || {
+        DecodeError::new(
+            "capture",
+            "runtime/latency",
+            "invalid capture runtime/latency schema-1 JSON",
+        )
+    };
+    let report = serde_json::from_slice::<Value>(payload).map_err(|_| invalid())?;
+    if report.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err(invalid());
+    }
+    let series = report
+        .get("series")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut rows = Vec::with_capacity(series.len());
+    for row in series {
+        let text = |name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
+        let count = |name: &str| row.get(name).and_then(Value::as_u64);
+        let (
+            Some(origin),
+            Some(path),
+            Some(samples),
+            Some(p50_ns),
+            Some(p99_ns),
+            Some(p999_ns),
+            Some(max_ns),
+        ) = (
+            text("origin"),
+            text("path"),
+            count("count"),
+            count("p50_ns"),
+            count("p99_ns"),
+            count("p999_ns"),
+            count("max_ns"),
+        )
+        else {
+            return Err(invalid());
+        };
+        rows.push(LatencyRow {
+            origin,
+            path,
+            count: samples,
+            p50_ns,
+            p99_ns,
+            p999_ns,
+            max_ns,
+        });
+    }
+    Ok(rows)
 }
 
 pub(crate) fn decode_capture_stream_closed(payload: &[u8]) -> Result<(String, u64), DecodeError> {
@@ -477,6 +547,7 @@ impl Fold {
         self.ops.clear();
         let mut observations = Vec::new();
         let mut bulletins = Vec::new();
+        let mut latency = Vec::new();
         let mut forecast_receipt = None;
         let mut trade=None;
         let mut reportable=None;
@@ -625,21 +696,12 @@ impl Fold {
                                 }
                             }
                         } else if origin == "capture" && channel == "runtime/latency" {
-                            match serde_json::from_slice::<Value>(payload) {
-                                Ok(v)
-                                    if v.get("schema").and_then(Value::as_u64) == Some(1)
-                                        && v.get("series").and_then(Value::as_array).is_some() =>
-                                {
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
-                                }
-                                _ => {
+                            advance(&mut self.view, &mut self.ops, cut, stamp);
+                            match decode_capture_latency(payload) {
+                                Ok(rows) => latency = rows,
+                                Err(error) => {
                                     stats.errors += 1;
-                                    advance(&mut self.view, &mut self.ops, cut, stamp);
-                                    decode_error = Some(DecodeError::new(
-                                        "capture",
-                                        "runtime/latency",
-                                        "invalid capture runtime/latency schema-1 JSON",
-                                    ));
+                                    decode_error = Some(error);
                                 }
                             }
                         } else if origin=="capture" && channel==crate::clearing::DESIGNATION {
@@ -1189,6 +1251,7 @@ impl Fold {
             stamp,
             events,
             decode_error,
+            latency,
         }
     }
 }
@@ -1198,6 +1261,30 @@ mod tests {
     use super::*;
     use tape::clock::Stamp;
     use tape::record::{Direction, Envelope, Record, Seq};
+
+    #[test]
+    fn a_latency_report_is_its_rows_and_a_row_short_of_a_field_is_refused() {
+        let whole = br#"{"schema":1,"series":[{"origin":"kalshi","path":"stamp_to_sequence","count":3,"p50_ns":10,"p99_ns":20,"p999_ns":30,"max_ns":40}]}"#;
+        assert_eq!(
+            decode_capture_latency(whole),
+            Ok(vec![LatencyRow {
+                origin: "kalshi".to_owned(),
+                path: "stamp_to_sequence".to_owned(),
+                count: 3,
+                p50_ns: 10,
+                p99_ns: 20,
+                p999_ns: 30,
+                max_ns: 40,
+            }])
+        );
+        assert_eq!(decode_capture_latency(br#"{"schema":1,"series":[]}"#), Ok(Vec::new()));
+        // No p999_ns: the writer states all seven, so a row without one is not a row.
+        let short = br#"{"schema":1,"series":[{"origin":"kalshi","path":"stamp_to_sequence","count":3,"p50_ns":10,"p99_ns":20,"max_ns":40}]}"#;
+        assert!(decode_capture_latency(short).is_err());
+        assert!(decode_capture_latency(br#"{"schema":2,"series":[]}"#).is_err());
+        assert!(decode_capture_latency(br#"{"schema":1}"#).is_err());
+        assert!(decode_capture_latency(b"not json").is_err());
+    }
 
     #[test]
     fn take_projected_matches_take_pointwise_and_advances_cut_when_filtered() {

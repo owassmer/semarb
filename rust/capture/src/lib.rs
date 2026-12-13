@@ -397,6 +397,7 @@ fn run_with_verifier(
     let run_id = clock::now().wall_ns;
     // The one fold of this tape starts before the run's first record, so it folds that record
     // and everything after it from the sequencer, and everything before it from the tape.
+    let latency_registry = Arc::new(latency::LatencyRegistry::new());
     let started = writer
         .tap()
         .map_err(|err| format!("tap the sequencer: {err}"))
@@ -406,6 +407,7 @@ fn run_with_verifier(
                 tap,
                 config.bus.as_ref(),
                 run_id,
+                Arc::clone(&latency_registry),
                 stop.clone(),
             )
         });
@@ -430,7 +432,6 @@ fn run_with_verifier(
     }
 
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    let latency_registry = Arc::new(latency::LatencyRegistry::new());
     let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
