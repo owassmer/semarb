@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use exact::schema::ParamValue;
@@ -103,6 +103,9 @@ impl SpoolIndex {
         let mut seen = HashSet::new();
         let mut queue = keys.to_vec();
         let mut buf = Vec::new();
+        // classified(measured_machine): 1 MiB sequential spool read buffer
+        let mut reader = BufReader::with_capacity(1 << 20, &mut self.file);
+        let mut cursor: Option<u64> = None;
         while !queue.is_empty() {
             let mut offsets = Vec::new();
             for key in std::mem::take(&mut queue) {
@@ -115,11 +118,26 @@ impl SpoolIndex {
             // Preserve exact tape order across all events loaded in this wave.
             offsets.sort_unstable();
             for pos in offsets {
+                match cursor {
+                    Some(cur) if cur == pos => {}
+                    Some(cur) if pos > cur => {
+                        match i64::try_from(pos - cur) {
+                            Ok(delta) => reader.seek_relative(delta).map_err(|e| e.to_string())?,
+                            Err(_) => {
+                                reader
+                                    .seek(SeekFrom::Start(pos))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+                    Some(_) | None => {
+                        reader
+                            .seek(SeekFrom::Start(pos))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
                 let mut prefix = [0u8; 8];
-                self.file
-                    .seek(SeekFrom::Start(pos))
-                    .and_then(|_| self.file.read_exact(&mut prefix))
-                    .map_err(|e| e.to_string())?;
+                reader.read_exact(&mut prefix).map_err(|e| e.to_string())?;
                 let n = u64::from_le_bytes(prefix);
                 let remaining = self
                     .meta
@@ -132,7 +150,8 @@ impl SpoolIndex {
                 }
                 let len = usize::try_from(n).map_err(|_| "unaddressable spool record")?;
                 buf.resize(len, 0);
-                self.file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                cursor = pos.checked_add(8).and_then(|x| x.checked_add(n));
                 let (cut, stamp, ev): (u64, Stamp, Event) =
                     decode_all(&buf).map_err(|e| e.reading.to_string())?;
                 if cut >= base.cut_u64() {
@@ -231,11 +250,19 @@ impl SpoolWriter<'_> {
         Ok(())
     }
 
-    /// Flush all buffered records and sort/deduplicate the listing inventory.
+    /// Flush all buffered records and deduplicate the listing inventory, ordering listings
+    /// by their first byte offset in the scratch spool so chunked partition reads execute in
+    /// one sequential forward pass instead of random seeks across multi-GB spools.
     pub fn finish(mut self) -> Result<(), String> {
         self.out.flush().map_err(|e| e.to_string())?;
         self.meta.listings.sort_unstable();
         self.meta.listings.dedup();
+        let offsets = &self.meta.offsets;
+        self.meta.listings.sort_unstable_by(|a, b| {
+            let oa = offsets.get(a).and_then(|v| v.first().copied());
+            let ob = offsets.get(b).and_then(|v| v.first().copied());
+            oa.cmp(&ob).then_with(|| a.cmp(b))
+        });
         self.meta.finalized = true;
         Ok(())
     }
