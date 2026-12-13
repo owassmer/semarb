@@ -180,6 +180,68 @@ pub struct MarketProjection {
     pub empirical: Vec<String>,
 }
 
+/// One realization of the precommitted public order rule. Claim ordinals
+/// name the original domain. Neither the account nor its buying power can
+/// enter this receipt. A whole alternative is indivisible at custody.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PublicOrder {
+    pub claim: usize,
+    pub origin: String,
+    pub buy: bool,
+    pub quantity: String,
+    pub limit: String,
+    pub book_seq: u64,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PublicMenu {
+    /// Native outcomes outside the projected ordinary rows map to this
+    /// adverse scoring cell, never to a keeper posting or reported payout.
+    pub residual_grade: Option<usize>,
+    pub orders: Vec<PublicOrder>,
+    pub alternatives: Vec<Vec<usize>>,
+    pub refusals: Vec<serde_json::Value>,
+}
+
+impl PublicMenu {
+    fn validate(&self, m: &Manifest) -> Result<(), String> {
+        let members = m.domain.claims().count();
+        if self
+            .residual_grade
+            .is_some_and(|i| i.checked_add(1) != Some(m.domain.rows.len()) || i == 0)
+        {
+            return Err("invalid public scoring partition".into());
+        }
+        for order in &self.orders {
+            if order.claim >= members
+                || order.origin.is_empty()
+                || !number(&order.quantity)?.is_positive()
+                || number(&order.limit)?.is_negative()
+                || m.evidence_seqs.binary_search(&order.book_seq).is_err()
+            {
+                return Err("unbound public order coordinate".into());
+            }
+        }
+        let mut used = std::collections::BTreeSet::new();
+        let mut alternatives = std::collections::BTreeSet::new();
+        for group in &self.alternatives {
+            if group.is_empty()
+                || group.windows(2).any(|w| w[0] >= w[1])
+                || group.iter().any(|i| *i >= self.orders.len())
+                || !alternatives.insert(group)
+            {
+                return Err("invalid public alternative".into());
+            }
+            used.extend(group.iter().copied());
+        }
+        if used.len() != self.orders.len() {
+            return Err("unassigned public order".into());
+        }
+        Ok(())
+    }
+}
+
 /// Immutable public observation program. Its deadline may precede trading
 /// close (e.g. the first constituent of a time-averaged fixing).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -189,6 +251,8 @@ pub struct Observation {
     pub plan_bytes: u64,
     pub role: String,
     pub before_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu: Option<PublicMenu>,
 }
 
 /// The primary law and every prospective bet share the identical native row order.
@@ -294,6 +358,9 @@ impl Manifest {
                 || self.calibration.is_none()
             {
                 return Err("invalid observation plan or late issue".into());
+            }
+            if let Some(menu) = &o.menu {
+                menu.validate(self)?;
             }
         }
         if let Some(m) = &self.market {

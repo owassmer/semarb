@@ -148,6 +148,7 @@ pub struct Fold {
     view: View,
     count: Count,
     decoder: SessionDecoder,
+    run:Option<(u64,u64)>,
     history: crate::history::HistoryCompiler,
     blob_store: Option<BlobStore>,
     // Public reading is a derived projection on its own full-prefix lane.
@@ -250,6 +251,7 @@ impl Fold {
             view: View::new(),
             count: Count::default(),
             decoder: SessionDecoder::new(),
+            run:None,
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
             publications:false,
@@ -368,6 +370,7 @@ impl Fold {
             monotonic_ns: env.stamp.monotonic_ns,
         };
         self.count.records += 1;
+        self.decoder.receipt_context(self.run,cut,stamp);
         let mut events = Vec::new();
         let mut decode_error = None;
         match self.history.request(env, &self.view) {
@@ -383,7 +386,8 @@ impl Fold {
         }
 
         match &env.record {
-            Record::Began { .. } => {
+            Record::Began { run_id,.. } => {
+                self.run=Some((cut,*run_id));
                 self.count.began += 1;
                 self.history.end_session();
                 if self.count.began > 1 {
@@ -393,6 +397,7 @@ impl Fold {
                 self.view.advance(cut, stamp);
             }
             Record::Stopped { .. } => {
+                self.run=None;
                 self.count.stopped += 1;
                 self.history.end_session();
                 let _ = self.view.retire_all_session_books();
@@ -916,6 +921,18 @@ impl Fold {
             }
         }
 
+        let reports=self.decoder.keeper_deliveries(&mut self.view);
+        if decode_error.is_none(){
+            for report in reports {
+                if let view::state::keeper::Report::Positions(inventory)=&report.report {
+                    let attestations=inventory.rows.iter().map(|(k,r)|(Agreement::of(Scoped::of(&k.0,&k.1)),r.seq)).collect();
+                    let event=Event::PositionEvidence{origin:report.origin.clone(),account:report.account.clone(),fact:view::PositionFact::Inventory{attestations}};
+                    if keep(&event){self.view.apply(cut,stamp,&event);}else{events.push(event);continue;}
+                    events.push(event);
+                }
+                self.view.record_keeper_delivery(report);
+            }
+        }
         let mut coverage_changed = events.iter().any(|event| {
             matches!(
                 event,

@@ -1,13 +1,16 @@
 //! Public conditional effects carried beside a native problem. Never serialized
 //! into the authenticated exact decision, used to suppress a funding world,
 //! multiplied by an assumed probability, or mistaken for spendable funds.
+#[path = "economic_valuation/discovery.rs"]
+mod discovery;
+pub use discovery::Frontier;
 #[path = "economic_valuation/portfolio.rs"]
 mod portfolio;
 #[path = "economic_valuation/publication.rs"]
 mod published;
 use exact::name::Agreement;
 use exact::{num::Q, schema::SourceVersion};
-pub use published::{publication, Publication};
+pub use published::{publication, Ordinary, Publication, Publications};
 use reading::{
     corpus::Corpus,
     formula::{Awards, Bindings, Graph},

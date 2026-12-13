@@ -160,6 +160,54 @@ fn missing_ancestor_is_not_a_complete_partition() {
         .separate(&rival, &d, &fixed)
         .expect("separation")
         .expect("different");
+    // No hand-authored response choices: ask the graph itself which
+    // unresolved dimensions can change the payment in this history.
+    let latent = std::collections::BTreeSet::from(["best-return".to_string()]);
+    let mut fit = reading::formula::image::VersionSpace::default();
+    let family = [&g, &g];
+    let (first, second) = fit
+        .challenge(&family, &d, &fixed, &latent)
+        .unwrap()
+        .expect("joint counterexample");
+    assert!(first.awards[0] == first.awards[1] && second.awards[0] == second.awards[1]);
+    assert!(first.awards != second.awards);
+    assert!(first.history["return"] == second.history["return"]);
+    let invented = vec![first.awards[0].clone(), second.awards[1].clone()];
+    assert!(
+        reading::formula::image::fiber(&family, &invented, &d, &fixed)
+            .unwrap()
+            .is_none()
+    );
+    let mut images = vec![];
+    fit.predict(&family, &d, &fixed, |r| {
+        assert!(r.variation.is_none());
+        if !images.contains(&r.sample.awards) {
+            images.push(r.sample.awards);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(images.len(), 2);
+    let id = b"first".to_vec();
+    for _ in 0..2 {
+        fit.observe(id.clone(), &family, &first.awards, &d, &fixed)
+            .unwrap();
+    }
+    assert!(fit
+        .challenge(&family, &d, &fixed, &latent)
+        .unwrap()
+        .is_none());
+    fit.observe(b"second".to_vec(), &family, &second.awards, &d, &fixed)
+        .unwrap();
+    assert_eq!(fit.conflict().unwrap().unwrap().len(), 2);
+    assert!(fit.revoke(b"second") && fit.conflict().unwrap().is_none());
+    assert!(
+        fit.revoke(&id)
+            && fit
+                .challenge(&family, &d, &fixed, &latent)
+                .unwrap()
+                .is_some()
+    );
     assert!(!w.history["best-return"].is_negative());
     assert!(w.left[&key()] == q("1000") && w.right[&key()] == q("490"));
     assert!(g

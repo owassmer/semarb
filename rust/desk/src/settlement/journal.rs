@@ -159,6 +159,11 @@ fn prepare(
         {
             return Err("forecast differs from registered program".into());
         }
+        // An aggregate target is useful for a shadow score only. It is
+        // not a supervised vector of the individual contracts' payouts.
+        if o.menu.as_ref().is_some_and(|menu|menu.residual_grade.is_some()) {
+            native_prediction=false;
+        }
         verified_program = Some(parsed);
         book_seqs.extend(expected.evidence);
         match expected.prediction {
@@ -304,10 +309,17 @@ impl Entry {
     }
 
     pub fn grades(&self) -> Option<Vec<Q>> {
-        self.resolved
-            .iter()
-            .map(|s| s.as_ref().map(|(_, q)| q.clone()))
-            .collect()
+        self.resolved.iter().map(|s|s.as_ref().map(|(_,q)|q.clone())).collect()
+    }
+    /// Only the shadow target may use the registered aggregate cell. Actual
+    /// amounts and their individual release times never change.
+    pub fn scoring_grade(&self)->Option<Vec<Q>>{
+        let raw=self.grades()?;
+        let residual=self.issue.manifest.observation.as_ref().and_then(|o|o.menu.as_ref()?.residual_grade);
+        match residual {
+            Some(i) if !self.forecast.domain.outcomes.contains(&raw)=>self.forecast.domain.outcomes.get(i).cloned(),
+            _=>Some(raw),
+        }
     }
 }
 
@@ -349,9 +361,9 @@ impl Issuer {
         &self,
         f: super::observation::Forecast,
     ) -> Result<(u64, Manifest), String> {
-        Self::publish(&self.desk,&self.dir,f)
+        Self::publish(&self.desk,&self.dir,f, |_| Ok(()))
     }
-    fn publish(desk:&Desk,dir:&Path,f:super::observation::Forecast)->Result<(u64,Manifest),String>{
+    fn publish(desk:&Desk,dir:&Path,f:super::observation::Forecast, before_send:impl FnOnce([u8;32])->Result<(),String>)->Result<(u64,Manifest),String>{
         let Prepared { manifest, bytes, .. } = prepare(
             desk,
             f.domain,
@@ -366,6 +378,7 @@ impl Issuer {
         {
             return Err("model digest".into());
         }
+        before_send(sha256_bytes(&serde_json::to_vec(&manifest).map_err(|e|e.to_string())?))?;
         let seq = Self::persist(desk,dir,&manifest)?;
         Ok((seq, manifest))
     }
@@ -442,8 +455,11 @@ impl Journal {
     /// Publish directly from the advancing, graded model. Audit the original
     /// receipt on the next step; never send order instructions from this lane.
     pub fn publish(&self, f:super::observation::Forecast)->Result<(u64,Manifest),String>{
+        self.publish_with(f, |_| Ok(()))
+    }
+    pub fn publish_with(&self,f:super::observation::Forecast,before_send:impl FnOnce([u8;32])->Result<(),String>)->Result<(u64,Manifest),String>{
         if self.failed || !self.ready.is_empty(){return Err("incomplete issuer journal".into());}
-        Issuer::publish(&self.desk,&self.dir,f)
+        Issuer::publish(&self.desk,&self.dir,f,before_send)
     }
     pub fn open(dir: &Path, initial: Latent, blobs: Option<PathBuf>) -> Result<Self, String> {
         Self::from_desk(
@@ -905,8 +921,15 @@ impl Journal {
         {
             return Err("unbound public authority".into());
         }
+        if current.manifest.observation.as_ref().is_some_and(|o|o.menu.as_ref().is_some_and(|m|m.residual_grade.is_some())) {
+            return Err("aggregate scoring partition is not a native cash law".into());
+        }
         let survivors = witness.invert_with_reading(compiled, evidence_cut, reading)?;
-        if survivors.iter().any(|s| s.settled_stakes == 0) {
+        // A public group has a replay-verified, issuer-derived settlement
+        // restriction or the full adverse envelope even at its first cut.
+        // A surviving test is not an execution or cash guarantee. Other
+        // protocols based on the forecast alone still require history.
+        if current.manifest.observation.as_ref().is_none_or(|o|o.menu.is_none()) && survivors.iter().any(|s| s.settled_stakes == 0) {
             return Err("no prior resolved calibration evidence".into());
         }
         // Every prior settlement must come from the recorded prefix, even when

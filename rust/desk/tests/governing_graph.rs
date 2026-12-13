@@ -16,6 +16,202 @@ use tape::{
     store::{TapeConfig, TapeWriter},
 };
 
+/// Public records, no outcome fields. The intervention is a common
+/// trading window and a controlled book; no historical execution asserted.
+/// Binding holds independently for unrelated reports. A challenge to one
+/// report must withdraw the joint trigger but leave its sibling tradable.
+#[test]
+fn joint_evidence_through_native_binder() -> Result<(), String> {
+    use desk::economic::{
+        interval::{Binder, Request},
+        valuation::Frontier,
+    };
+    use exact::schema::Side;
+    use serde_json::{json, Value};
+    use tape::record::{Envelope, Seq};
+    const AT: u64 = 1_796_745_600_000_000_000;
+    let contracts: Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/revision/contracts.json"
+    ))
+    .unwrap();
+    let second: Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/kalshi_settled_interval_tie.json"
+    ))
+    .unwrap();
+    let reports: Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/revision/reports.json"
+    ))
+    .unwrap();
+    let table_meta: Value = serde_json::from_slice(include_bytes!(
+        "../../reading/tests/fixtures/climate.receipt"
+    ))
+    .unwrap();
+    let sources = [
+        (
+            "https://weather.com/kalshi/api/climate/primary?date=2026-12-04",
+            include_bytes!("../../reading/tests/fixtures/2026-12-04.json").as_slice(),
+        ),
+        (
+            table_meta["url"].as_str().unwrap(),
+            include_bytes!("../../reading/tests/fixtures/climate.json").as_slice(),
+        ),
+    ];
+    let first = contracts["markets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["ticker"] == "KXHIGHTHOU-26DEC04-T86")
+        .unwrap();
+    let mut markets = [first.clone(), second["markets"][0].clone()];
+    let keys = markets.each_ref().map(|m| {
+        (
+            b"kalshi market".to_vec(),
+            m["ticker"].as_str().unwrap().as_bytes().to_vec(),
+        )
+    });
+    for m in &mut markets {
+        m.as_object_mut().unwrap().retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "ticker"
+                    | "event_ticker"
+                    | "rules_primary"
+                    | "rules_secondary"
+                    | "notional_value_dollars"
+                    | "floor_strike"
+                    | "cap_strike"
+                    | "strike_type"
+                    | "market_type"
+                    | "price_level_structure"
+                    | "price_ranges"
+                    | "settlement_bounds_type"
+                    | "close_time"
+                    | "open_time"
+                    | "latest_expiration_time"
+            )
+        });
+    }
+    for extended in [false, true] {
+        let mut fold = intake::Fold::new();
+        fold.load_default_venue_terms()
+            .map_err(|e| format!("{e:?}"))?;
+        let put = |f: &mut intake::Fold, origin: &str, channel: &str, body: Vec<u8>| {
+            let seq = f.view().cut_u64();
+            let r = f.take(&Envelope {
+                seq: Seq(seq),
+                stamp: tape::clock::Stamp {
+                    wall_ns: AT + seq,
+                    monotonic_ns: seq,
+                },
+                record: Record::Frame {
+                    origin: origin.into(),
+                    channel: channel.into(),
+                    stream_id: 1,
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: body,
+                },
+            });
+            assert!(r.decode_error.is_none(), "{channel}: {:?}", r.decode_error);
+            seq
+        };
+        let json_frame = |f: &mut intake::Fold, channel: &str, body: Value| {
+            put(f, "kalshi", channel, serde_json::to_vec(&body).unwrap())
+        };
+        let url = "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf";
+        put(
+            &mut fold,
+            "issuer_document",
+            url,
+            include_bytes!("../../reading/tests/fixtures/temperature.pdf").to_vec(),
+        );
+        let mut series = vec![];
+        let mut events = vec![];
+        for m in &mut markets {
+            let event = m["event_ticker"].as_str().unwrap().to_owned();
+            let id = event.split_once('-').unwrap().0;
+            series.push(json!({"ticker":id,"contract_terms_url":url,"fee_type":"quadratic","fee_multiplier":1}));
+            events.push(json!({"event_ticker":event,"series_ticker":id}));
+            if extended {
+                m["close_time"] = json!("2026-12-08T19:00:00Z");
+                m["latest_expiration_time"] = json!("2026-12-11T15:00:00Z");
+            }
+        }
+        json_frame(&mut fold, "rest/series", json!({"series":series}));
+        json_frame(&mut fold, "rest/events", json!({"events":events}));
+        json_frame(&mut fold, "rest/markets", json!({"markets":markets}));
+        let report = |fold: &mut intake::Fold, i: usize| {
+            let r = &reports[i];
+            put(
+                fold,
+                "issuer_document",
+                r["url"].as_str().unwrap(),
+                r["text"].as_str().unwrap().as_bytes().to_vec(),
+            )
+        };
+        let seqs =
+            sources.map(|(channel, b)| put(&mut fold, "issuer_document", channel, b.to_vec()));
+        report(&mut fold, 0);
+        report(&mut fold, 1);
+        for (j, m) in markets.iter().enumerate() {
+            json_frame(
+                &mut fold,
+                "ws/v2",
+                json!({"type":"orderbook_snapshot","sid":1,"seq":j+1,"sending_ts_ms":AT/1_000_000,"msg":{"market_ticker":m["ticker"],"yes_dollars_fp":[["0.30","10.00"]],"no_dollars_fp":[["0.50","10.00"]]}}),
+            );
+        }
+        let frontier = Frontier::at(fold.view())?;
+        let binder = Binder::new(fold.view(), &frontier)?;
+        if !extended {
+            assert!(keys.iter().all(|k| binder.offers(k).is_empty()));
+            continue;
+        }
+        let orders = keys
+            .iter()
+            .map(|key| {
+                let terms = binder.terms("kalshi", key)?;
+                let offer = binder
+                    .offers(key)
+                    .iter()
+                    .find(|o| o.side == Side::Buy)
+                    .ok_or("missing displayed route under the resolved terms")?;
+                assert!(offer.lot == terms.least_fill.to_q());
+                Ok::<_, String>(Request {
+                    listing: key.clone(),
+                    origin: offer.origin.clone(),
+                    side: offer.side,
+                    limit: offer.limit.clone(),
+                    quantity: offer.lot.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bound = binder.bind(&orders)?;
+        let trigger = bound
+            .publication
+            .as_ref()
+            .ok_or_else(|| format!("missing joint image: {}", bound.receipt))?;
+        assert!(trigger.ordinary == vec![vec![Q::one(), Q::one()]]);
+        assert_eq!(trigger.seq, seqs[1]);
+        assert!(seqs.iter().all(|s| bound.evidence.contains(s)));
+        assert!(trigger
+            .sources
+            .iter()
+            .all(|s| bound.evidence.contains(&s.seq)));
+        assert_eq!(bound.books.len(), 2);
+        assert!(binder
+            .bind(&[orders[0].clone(), orders[0].clone()])
+            .is_err());
+        report(&mut fold, 2);
+        let frontier = Frontier::at(fold.view())?;
+        let revised = Binder::new(fold.view(), &frontier)?;
+        assert!(revised.publication(&keys)?.is_none());
+        assert!(revised.bind(&orders)?.publication.is_none());
+        assert!(revised.bind(&orders[1..])?.publication.is_some());
+    }
+    Ok(())
+}
+
 #[test]
 fn measured_intervention_reaches_native_portfolio() {
     use serde_json::Value;
@@ -94,7 +290,47 @@ fn measured_intervention_reaches_native_portfolio() {
     assert!(!result["orders"].as_array().unwrap().is_empty());
     assert!(result["failure"].is_null());
     assert_eq!(inactive["after"]["unchanged_support"], true);
-    assert!(replay.sensitivity(&world("45000")).is_err());
+    let disputed = replay.sensitivity(&world("45000")).unwrap();
+    assert_eq!(disputed["joint_images"], 2);
+    assert_eq!(disputed["after"]["unchanged_support"], true);
+    // Use a complete separating control, not the eventual determination
+    // or an independently chosen endpoint answer. One observed image
+    // eliminates precisely the competing program. Revoke and reprice.
+    let mut at_edge = world("45000");
+    for (name, role) in &s.basis.inputs {
+        if *role == governing::Input::UnitAmount {
+            at_edge.insert(name.clone(), Q::one());
+        }
+    }
+    let support = s.basis.residual(&s.graph, &at_edge).unwrap();
+    let mut learned = reading::formula::image::VersionSpace::default();
+    let mut activating = None;
+    learned
+        .predict(&[&s.graph], &support, &at_edge, |region| {
+            if !region.sample.awards[0].is_empty() {
+                activating = Some(region.sample.awards);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let id = b"constructed separating intervention".to_vec();
+    learned
+        .observe(
+            id.clone(),
+            &[&s.graph],
+            &activating.unwrap(),
+            &support,
+            &at_edge,
+        )
+        .unwrap();
+    let revised = replay.inference(&world("45000"), &learned).unwrap();
+    assert_eq!(revised["joint_images"], 1);
+    assert_eq!(revised["after"]["conditional"]["orders"], result["orders"]);
+    assert!(learned.revoke(&id));
+    assert_eq!(
+        replay.inference(&world("45000"), &learned).unwrap(),
+        disputed
+    );
     assert_eq!(active, replay.sensitivity(&world("47500")).unwrap());
     assert_eq!(
         cut.decision().to_json(),
@@ -531,6 +767,15 @@ fn a_public_correction_revises_the_whole_event_without_rewriting_the_original() 
     let projection = proof(&independent).expect("original published award");
     assert_eq!(projection.seq, 0);
     assert!(projection.ordinary == vec![vec![Q::one()]]);
+    let at = independent.evaluate().unwrap();
+    let cache = desk::economic::valuation::Publications::new(at.view());
+    assert!(cache.project(&activated).unwrap().as_ref() == Some(&projection));
+    let pair = cache
+        .project(&[activated[0].clone(), activated[0].clone()])
+        .unwrap()
+        .unwrap();
+    assert!(pair.ordinary == vec![vec![Q::one(), Q::one()]]);
+    assert!(pair.sources == projection.sources);
     assert!(proof(&reader) == Some(projection));
     reader.advance_to(8).unwrap();
     independent.advance_to(8).unwrap();

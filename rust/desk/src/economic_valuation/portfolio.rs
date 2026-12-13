@@ -18,7 +18,7 @@ use exact::{
 use intake::forecast::{NativeDomain, NativeFactor, SourceVersion};
 use reading::{
     formula::{Awards, Bindings},
-    governing::{disagreement::Effects, revision::Identity, Input},
+    governing::{revision::Identity, Basis, Input},
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,6 +112,20 @@ impl Cursor {
         input: &EconomicInput,
         projection: &Projection,
     ) -> Result<Value, String> {
+        self.robust(view, input, std::slice::from_ref(projection))
+    }
+    /// Minimize over complete conditional images, not independent
+    /// per-claim adversaries. A claim without a positive entitlement in
+    /// any one image retains its entire native support throughout.
+    fn robust(
+        &self,
+        view: &View,
+        input: &EconomicInput,
+        images: &[Projection],
+    ) -> Result<Value, String> {
+        if images.is_empty() {
+            return Err("empty conditional family".into());
+        }
         if self.cut() != input.cut
             || view.cut_u64() != input.cut
             || !input
@@ -125,31 +139,61 @@ impl Cursor {
         let mut held = vec![];
         let mut unknown = vec![];
         let mut active = BTreeSet::new();
+        let mut rows = vec![vec![]; images.len()];
         for factor in &input.factors {
             let mut whole = vec![];
             for (claim, position) in factor.claims.iter().zip(&factor.holdings) {
                 let key = scoped_key(claim.id());
-                if let Some(awards) = projection.get(&key) {
-                    let state = self.states.get(&key).ok_or("changed dependency")?;
-                    if let Some(coordinate) = coordinate(view, &key, state, awards)? {
-                        let amount = awards.values().next().expect("unique payment");
-                        let evidence = state
-                            .sources
-                            .iter()
-                            .map(|s| json!([scoped_key(s.source.id()), s.digest.bytes()]))
-                            .collect::<Vec<_>>();
-                        whole.push((coordinate,json!({"claim":key,"award":qs(amount),"position_cash":qs(&claim_value(position,amount)),"sources":evidence,"receipts":state.receipts,"scope_fault":state.exploratory})));
-                    } else {
-                        unknown.push(key);
+                if !images.iter().any(|image| image.contains_key(&key)) {
+                    continue;
+                }
+                let state = self.states.get(&key).ok_or("changed dependency")?;
+                let mut coordinates = vec![];
+                let mut amounts = vec![];
+                for image in images {
+                    let awards = image.get(&key).ok_or("partial joint projection")?;
+                    if let Some(coord) = coordinate(view, &key, state, awards)? {
+                        coordinates.push(coord);
+                        amounts.push(awards.values().next().expect("unique payment"));
                     }
                 }
+                if coordinates.len() != images.len() {
+                    unknown.push(key);
+                    continue;
+                }
+                let mut choices = vec![];
+                let mut native = coordinates[0].clone();
+                native.outcomes.clear();
+                for coord in coordinates {
+                    let index = match native.outcomes.iter().position(|o| o == &coord.outcomes[0]) {
+                        Some(i) => i,
+                        None => {
+                            native.outcomes.extend(coord.outcomes);
+                            native.outcomes.len() - 1
+                        }
+                    };
+                    choices.push(index);
+                }
+                let evidence = state
+                    .sources
+                    .iter()
+                    .map(|s| json!([scoped_key(s.source.id()), s.digest.bytes()]))
+                    .collect::<Vec<_>>();
+                let exposures = amounts
+                    .iter()
+                    .map(|q| json!({"award":qs(q),"position_cash":qs(&claim_value(position,q))}))
+                    .collect::<Vec<_>>();
+                whole.push((native,choices,json!({"claim":key,"worlds":exposures,"sources":evidence,"receipts":state.receipts,"scope_fault":state.exploratory})));
             }
             if !whole.is_empty() && whole.len() != factor.claims.len() {
                 return Err("incomplete joint native factor".into());
             }
-            for (coord, exposure) in whole {
+            for (coord, choices, exposure) in whole {
                 if !active.insert(coord.claims[0].clone()) {
                     return Err("repeated native exposure".into());
+                }
+                for (row, id) in rows.iter_mut().zip(choices) {
+                    row.push(id);
                 }
                 factors.push(coord);
                 held.push(exposure);
@@ -158,40 +202,57 @@ impl Cursor {
         if factors.is_empty() {
             return Ok(json!({"unchanged_support":true,"inactive":unknown}));
         }
-        let proposal = NativeDomain {
-            rows: vec![vec![0; factors.len()]],
-            factors,
-        };
+        let rows = rows
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let proposal = NativeDomain { rows, factors };
         let domain = native_domain(view, &self.corpus, &proposal)?;
         if domain != proposal {
             return Err("changed native proposal".into());
         }
-        // A singleton conditional measure uses the same static lowering as a
-        // forecast but carries zero statistical evidence and is never issued.
-        let point = Survivor {
+        // The entire simplex over distinct joint rows; no guessed odds.
+        // The independent hard-solvency row remains in condition_problem.
+        let width = domain.rows.len();
+        let conditional = Survivor {
             id: tape::blob::sha256_bytes(&serde_json::to_vec(&domain).map_err(|e| e.to_string())?),
             wealth: Q::zero(),
             pending_stake: Q::zero(),
             settled_stakes: 0,
             domain: ProjectedCredalDomain {
-                a: vec![vec![Q::one()]],
+                a: vec![vec![Q::one(); width]],
                 b: vec![Q::one()],
-                projection: vec![vec![Q::one()]],
+                projection: (0..width)
+                    .map(|j| {
+                        let mut row = vec![Q::zero(); width];
+                        row[j] = Q::one();
+                        row
+                    })
+                    .collect(),
             },
         };
         let decision = economic::decide_input_conditioned(
             input,
             Some(&JointValuation {
                 domain: &domain,
-                survivors: &[point],
+                survivors: &[conditional],
             }),
         );
-        Ok(json!({"conditional":report(&decision),"exposure":held,"inactive":unknown}))
+        Ok(
+            json!({"conditional":report(&decision),"exposure":held,"inactive":unknown,"distinct_joint_rows":width}),
+        )
     }
     /// The substitution is shared by every use. Cash, depth and private
     /// positions enter only after computing the graph image.
-    pub(crate) fn stress(&self, view: &View, world: &Bindings) -> Result<Value, String> {
-        let mut effects = Projection::new();
+    pub(crate) fn stress(
+        &self,
+        view: &View,
+        world: &Bindings,
+        learned: &reading::formula::image::VersionSpace,
+    ) -> Result<Value, String> {
+        let mut programs = vec![];
+        let mut facts = world.clone();
         let keys = world
             .keys()
             .flat_map(|p| self.valuation.affected(p))
@@ -199,9 +260,8 @@ impl Cursor {
         if keys.is_empty() {
             return Err("no incidence for intervention".into());
         }
-        for k in keys {
+        for &k in &keys {
             let state = self.states.get(k).ok_or("unindexed graph")?;
-            let mut facts = world.clone();
             for (name, role) in &state.basis.inputs {
                 if *role == Input::UnitAmount {
                     let listing = view
@@ -216,16 +276,28 @@ impl Cursor {
                     }
                 }
             }
-            let Effects::Identified(awards) = state.basis.project(&state.graph, &facts)? else {
-                return Err("competing readings at supplied intervention".into());
-            };
-            effects.insert(k.clone(), awards);
+            programs.push((&state.basis, state.graph.as_ref()));
         }
+        let mut images = vec![];
+        Basis::joint(&programs, &facts, learned, |region| {
+            if region.variation.is_some() {
+                return Err("conditional amounts vary inside an active region".into());
+            }
+            let row = keys
+                .iter()
+                .map(|k| (*k).clone())
+                .zip(region.sample.awards)
+                .collect::<Projection>();
+            if !images.contains(&row) {
+                images.push(row);
+            }
+            Ok(())
+        })?;
         let input = self.compile(view)?;
-        let after = self.conditional(view, &input, &effects)?;
+        let after = self.robust(view, &input, &images)?;
         let before = economic::decide_input(&input);
         Ok(
-            json!({"kind":"conditional_sensitivity","baseline":report(&before),"world":world.iter().map(|(k,q)|(k,qs(q))).collect::<BTreeMap<_,_>>(),"after":after}),
+            json!({"kind":"conditional_sensitivity","joint_images":images.len(),"baseline":report(&before),"world":world.iter().map(|(k,q)|(k,qs(q))).collect::<BTreeMap<_,_>>(),"after":after}),
         )
     }
     pub(crate) fn portfolio_record(&self, view: &View, input: &EconomicInput) -> Value {
@@ -261,7 +333,7 @@ impl Cursor {
                     let ([a],[b])=(change.original.as_slice(),change.revised.as_slice())else{return Err("disputed conditional award".into())};
                     prior.insert(key.clone(),a.clone());revised.insert(key.clone(),b.clone());
                 }
-                Ok([self.conditional(view,input,&prior)?,self.conditional(view,input,&revised)?])
+                Ok(json!({"first":self.conditional(view,input,&prior)?,"replacement":self.conditional(view,input,&revised)?,"robust":self.robust(view,input,&[prior,revised])?}))
             };
             json!({"kind":"conditional_revision","cut":input.cut,"edition":id,"claims":rows.keys().collect::<Vec<_>>(),"original_revised":pair()})
         }).collect()

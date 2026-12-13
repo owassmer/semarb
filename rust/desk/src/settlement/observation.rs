@@ -162,11 +162,13 @@ impl Program {
             Source::Rolling(_) => 1,
         }
     }
-    pub(super) fn responses(self, role: &str) -> Result<Option<super::response::Design>, String> {
+    pub(super) fn responses(self, obs:&Observation, domain:&NativeDomain) -> Result<Option<super::response::Design>, String> {
+        let role=obs.role.as_str();
+        if obs.menu.is_some() && !matches!(self.source,Source::Rolling(_)){return Err("unexpected public menu".into());}
         match self.source {
             Source::Average(p) if p.roles.iter().any(|r| r.id == role) => Ok(p.responses),
             Source::Average(_) => Err("unregistered measurement role".into()),
-            Source::Rolling(p) => p.menu(role).map(Some),
+            Source::Rolling(p) => p.realized(role,domain,obs.menu.as_ref()),
             Source::Joint(p) => p
                 .roles
                 .into_iter()
@@ -192,7 +194,7 @@ impl Program {
             Source::Rolling(p) => p.derive(desk, reference, role_id, Some(code), previous),
         }
     }
-    pub(super) fn check_population(
+    pub(crate) fn check_population(
         &self,
         w: &super::calibration::ShadowAssessment,
     ) -> Result<(), String> {
@@ -330,6 +332,7 @@ impl JointProgram {
                 plan_bytes: reference.1,
                 role: id.to_owned(),
                 before_ns: w.before_ns,
+                menu:None,
             },
             calibration: TestFamily {
                 protocol: protocol(&reference.0, id),
@@ -582,6 +585,7 @@ impl AverageProgram {
             plan_bytes: reference.1,
             role: role_id.to_owned(),
             before_ns,
+            menu:None,
         };
         Ok(Forecast {
             domain,

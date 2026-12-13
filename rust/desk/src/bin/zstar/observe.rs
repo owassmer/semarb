@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use tape::blob::digest_hex;
+#[path = "observe/recovery.rs"]
+mod recovery;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
@@ -73,7 +75,7 @@ impl Observer {
                     if self.graded.contains(&entry.issue.seq) {
                         continue;
                     }
-                    if let Some(y) = entry.grades() {
+                    if let Some(y) = entry.scoring_grade() {
                         let mut metrics = Vec::new();
                         let family = entry
                             .issue
@@ -176,11 +178,24 @@ pub(super) fn roll(args: &[String]) -> Result<(), String> {
     let [path, plan, options @ ..] = args else {
         return Err(super::USAGE.into());
     };
+    let (retire,options)=match options {
+        [rest @ ..,flag] if flag=="--reconcile-only"=>(true,rest),
+        _=>(false,options),
+    };
     let (follow, inspect, options) = match options {
         [rest @ .., flag] if flag == "--follow" => (true, false, rest),
         [rest @ .., flag] if flag == "--inspect" => (false, true, rest),
         _ => (false, false, options),
     };
+    let (supervised, options) = match options {
+        [rest @ .., flag] if flag == "--supervised" => (true, rest),
+        _ => (false, options),
+    };
+    if retire && (inspect || follow){return Err("conflicting rolling modes".into());}
+    let guard_env = std::env::var_os("SEMARB_SUPERVISED_ISSUER");
+    if supervised != guard_env.is_some() || (supervised && (!follow || guard_env.as_deref() != Some(std::ffi::OsStr::new("1")))) {
+        return Err("supervised issuance requires --supervised --follow and SEMARB_SUPERVISED_ISSUER=1".into());
+    }
     let blobs = match options {
         [] => None,
         [key, path] if key == "--blob-dir" => Some(std::path::PathBuf::from(path)),
@@ -195,14 +210,19 @@ pub(super) fn roll(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let mut journal = Journal::open(Path::new(path), Latent::new(43), blobs)?;
-    let plan = journal
-        .desk()
-        .blob_store()
-        .put(&bytes)
-        .map_err(|e| e.to_string())?;
+    let plan = tape::blob::sha256_bytes(&bytes);
     let mut pending = None;
     let mut last = None;
     let mut output = std::io::stdout().lock();
+    // Reconcile the plan before allowing submission. Re-read the prefix
+    // after authorization: the supervisor may have waited for a selector.
+    let next=program.reconcile_rolling(&mut journal)?;
+    if retire {
+        let receipt=recovery::status(Path::new(path),&bytes,&journal,next)?;
+        println!("{receipt}");
+        return Ok(());
+    }
+    let guard = recovery::Guard::start(Path::new(path), &bytes, &journal, next, &mut output)?;
     loop {
         let (cut, trained, due) = program.advance_rolling(&mut journal)?;
         let mut row = json!({"plan":digest_hex(&plan),"cut":cut,"issues":journal.entries().len(),"trained":trained});
@@ -215,13 +235,15 @@ pub(super) fn roll(args: &[String]) -> Result<(), String> {
             if receipt.issue.manifest != expected {
                 return Err("recorded portfolio differs from publication".into());
             }
+            guard.clear()?;
             row["verified_issue"] = json!(seq);
         }
         if let Some(f) = due {
             if tape::clock::now().wall_ns >= f.observation.before_ns {
                 return Err("portfolio expired before publication".into());
             }
-            let (seq, m) = journal.publish(f)?;
+            let deadline = f.observation.before_ns;
+            let (seq, m) = journal.publish_with(f, |digest| guard.prepare(cut, deadline, digest))?;
             row["submitted"] = json!(seq);
             pending = Some((seq, m));
         }

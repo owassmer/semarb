@@ -2,6 +2,8 @@
 //! evidence prefix. The static book optimization and the conditional forecast
 //! remain diagnostics. Only a separately verified, funded whole program is a
 //! possible activation. Every replay re-runs this selection, including hold.
+#[path="economic_group.rs"]
+mod group;
 use super::{
     checked, compile_routes, qs, release, scoped_decision, verify_used_liquidity, EconomicDecision,
     EconomicInput, NativeOrder, SelectedOrder,
@@ -628,25 +630,72 @@ pub(crate) fn select(
             report.push(row);
             continue;
         }
+        // The journal already verified membership, original books and
+        // program identity at this issue's cut. Rebind the public roster
+        // against today's physical resources even for an unarmed study.
+        // Never pass aggregate scoring cells into economic valuation.
+        if let Some(menu)=&obs.menu {
+            row["public_population"]=json!({"members":issue.manifest.domain.claims().count(),"market_alternatives":menu.alternatives.len(),"refusals":menu.refusals});
+            if menu.residual_grade.is_some(){
+                let witness=journal.assessment(n)?;
+                let result=(||->Result<(),String>{
+                    entry.program.as_ref().ok_or("missing public rule")?.check_population(&witness)?;
+                    let survivors=witness.invert(&issue.manifest.domain,issue.manifest.cut)?;
+                    row["public_population"]["settled_stakes"]=json!(survivors.iter().map(|h|h.settled_stakes).collect::<Vec<_>>());
+                    row["alternatives"]=group::screen(view,&issue.manifest.domain,menu)?;
+                    Ok(())
+                })();
+                row["refused"]=json!(match result {Ok(())=>"aggregate scoring partition is not a native cash law".to_owned(),Err(reason)=>reason});
+                report.push(row);
+                continue;
+            }
+        }
         let result=cursor.with_issue(journal,n,|checked|->Result<(),String>{
             let (assessment,_)=checked?;
-            let r=response::issued(assessment)?;
             entry.program.as_ref().ok_or("missing verified observation program")?
                 .recheck_publication(view,&issue.manifest)?;
+            if let Some(menu)=&obs.menu {
+                row["public_population"]["settled_stakes"]=json!(assessment.survivors().iter().map(|h|h.settled_stakes).collect::<Vec<_>>());
+                if menu.orders.is_empty(){return Err("settlement forecast only: no executable public roster".into());}
+            }
+            let r=response::issued(assessment)?;
             let measure=|x:Result<Value,String>|match x{Ok(v)=>v,Err(error)=>json!({"measurement_error":error})};
             row["execution_support"]=support::marginal_audit(&r)?;
             row["gross_perfect_information"]=measure(super::information::public_premium(&r));
             let domain=super::shadow::native_domain(view,&corpus,&issue.manifest.domain)?;
             if domain!=issue.manifest.domain {return Err("public payout support changed".into());}
-            let intervention=Arc::new(release::intervention_at(view,&input,&r)?);
-            let p=intervention.release.as_ref().map_err(Clone::clone)?;
-            row["conditional"]=p.receipt();
-            row["funded_information"]=measure(super::information::measure(view,&input,&r,p));
+            let native=entry.program.as_ref().is_some_and(|p|p.native_menu());
+            let menu=obs.menu.as_ref().filter(|_|native);
+            let mut family=group::Family::new(view,&domain,menu,r.transfer.is_some(),&mut row)?;
+            let mut seeds=Some(r);
             let mut alternatives=Vec::new();
+            while let Some(batch)=family.next(|_,_| Ok(None))? {
+            let (r,indices)=match batch {
+                group::Batch::Declared=>(seeds.take().ok_or("duplicate declared portfolio")?,None),
+                group::Batch::Joint(ids)=>match response::joint(assessment,&ids) {
+                    Ok(r)=>(r,Some(ids)),
+                    Err(why)=>{alternatives.push(json!({"legs":ids,"refused":why}));continue;}
+                },
+            };
+            let intervention=match release::intervention_at(view,&input,&r){
+                Ok(v)=>Arc::new(v),
+                Err(why)=>{alternatives.push(json!({"legs":indices,"refused":why}));continue;}
+            };
+            let p=match &intervention.release {
+                Ok(p)=>p,
+                Err(why)=>{alternatives.push(json!({"legs":indices,"refused":why}));continue;}
+            };
+            if indices.is_none(){
+                row["conditional"]=p.receipt();
+                row["funded_information"]=measure(super::information::measure(view,&input,&r,p));
+            } else if !p.excluded_allocations.is_empty(){
+                alternatives.push(json!({"legs":indices,"excluded_allocations":p.excluded_allocations}));
+            }
             for (index,program) in p.allocations().enumerate(){
                 if index==p.hold {continue;}
                 let tag=&r.actions()[program.action].tag;
                 let mut assessed=json!({"program":index,"tag":tag});
+                if let Some(ids)=&indices{assessed["legs"]=json!(ids);}
                 let candidate=(||->Result<(),String>{
                     let citation=Citation{issue_seq:issue.seq,issue_sha256:issue.manifest_sha256,tag:tag.clone()};
                     let arm=PublicArm::bind_at(&r,&citation,input.cut,input.cut,issue.tape)?;
@@ -702,6 +751,8 @@ pub(crate) fn select(
                 if let Err(why)=candidate{assessed["refused"]=json!(why);}
                 alternatives.push(assessed);
             }
+            }
+            family.finish(&mut row);
             row["alternatives"]=json!(alternatives);Ok(())
         })?;
         if let Err(why) = result {

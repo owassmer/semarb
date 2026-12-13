@@ -131,6 +131,60 @@ pub fn decimal_places_for_step(step: &PosQ) -> u32 {
     8
 }
 
+/// Price and submit the very same contract. The writer addresses a TWS
+/// order by conId, exchange and currency, not its display symbol. Never
+/// round an identifier or accept a second, inconsistent route coordinate.
+fn broker_contract(listing: &view::Listing) -> Result<Value, &'static str> {
+    let field = |k: &[u8]| {
+        let mut values = listing
+            .params
+            .iter()
+            .filter(|p| p.quantity.id().registry() == b"term" && p.quantity.id().code() == k)
+            .map(|p| &p.value);
+        let value = values.next().ok_or("missing_broker_coordinate")?;
+        if values.any(|v| v != value) {
+            return Err("ambiguous_broker_coordinate");
+        }
+        Ok(value)
+    };
+    let ParamValue::Scalar { value } = field(b"con_id")? else {
+        return Err("invalid_contract_id");
+    };
+    let Int::Of {
+        sign: Sign::Pos,
+        mag,
+    } = value.floored().floor
+    else {
+        return Err("invalid_contract_id");
+    };
+    let Mag::Small { value: id } = mag.into_mag() else {
+        return Err("invalid_contract_id");
+    };
+    if Q::from_u64(id) != *value || i32::try_from(id).is_err() {
+        return Err("invalid_contract_id");
+    }
+    let text = |s: &[u8]| {
+        std::str::from_utf8(s)
+            .map(str::to_owned)
+            .map_err(|_| "invalid_broker_label")
+    };
+    let label = |k: &[u8]| {
+        let ParamValue::Quantity { quantity } = field(k)? else {
+            return Err("invalid_broker_label");
+        };
+        if quantity.id().code().is_empty() {
+            return Err("missing_broker_label");
+        }
+        text(quantity.id().code())
+    };
+    let ParamValue::Asset { asset } = field(b"quote_currency")? else {
+        return Err("invalid_broker_currency");
+    };
+    Ok(
+        json!({"local_symbol":text(listing.agreement.id().code())?,"con_id":id,"exchange":label(b"exchange")?,"currency":text(asset.id().code())?,"sec_type":label(b"sec_type")?}),
+    )
+}
+
 /// Encode a venue-agnostic [`OutboundOrderIntent`] into a canonical custodian submission JSON
 /// payload, resolving the venue's allowlisted submit `(method, target)`, quote asset, exact
 /// quantity/price/balance decimal scales, and contract metadata directly from [`View`].
@@ -159,7 +213,10 @@ pub fn encode_order_submission(
         )
         .map_err(|err| format!("resolve terms for {:?}: {err}", intent.origin))?;
     if !terms.admits_sell
-        && matches!(intent.intent, OrderIntent::SellLong | OrderIntent::SellShort)
+        && matches!(
+            intent.intent,
+            OrderIntent::SellLong | OrderIntent::SellShort
+        )
     {
         return Err("sell_prohibited_by_contract_terms".to_owned());
     }
@@ -176,7 +233,7 @@ pub fn encode_order_submission(
         })
     }) {
         Some(a) => a,
-        None => "USD".to_owned(),
+        None => return Err("missing native settlement currency".into()),
     };
 
     let bal_dp = decimal_places_for_step(&terms.balance_grid).max(2);
@@ -284,59 +341,7 @@ pub fn encode_order_submission(
                 TimeInForce::GoodTillCanceled => "GTC",
                 TimeInForce::Day => "DAY",
             };
-            let mut con_id: Option<i64> = None;
-            if let Some(q) =
-                view.listing_param_scalar(&intent.origin, &intent.listing_code, b"con_id")
-            {
-                if let Int::Of {
-                    sign: Sign::Pos,
-                    mag,
-                } = q.floored().floor
-                {
-                    if let Mag::Small { value } = mag.into_mag() {
-                        if let Ok(v) = i64::try_from(value) {
-                            con_id = Some(v);
-                        }
-                    }
-                }
-            }
-            let exchange = listing.as_ref().and_then(|l| {
-                l.params.iter().find_map(|p| {
-                    if p.quantity.id().code() == b"exchange" {
-                        if let ParamValue::Quantity { quantity } = &p.value {
-                            return Some(
-                                String::from_utf8_lossy(quantity.id().code()).into_owned(),
-                            );
-                        }
-                    }
-                    None
-                })
-            });
-            let sec_type = listing.as_ref().and_then(|l| {
-                l.params.iter().find_map(|p| {
-                    if p.quantity.id().code() == b"sec_type" {
-                        if let ParamValue::Quantity { quantity } = &p.value {
-                            return Some(
-                                String::from_utf8_lossy(quantity.id().code()).into_owned(),
-                            );
-                        }
-                    }
-                    None
-                })
-            });
-            let mut contract = json!({
-                "local_symbol": intent.listing_code,
-                "currency": asset_code,
-            });
-            if let Some(cid) = con_id {
-                contract["con_id"] = json!(cid);
-            }
-            if let Some(exch) = exchange {
-                contract["exchange"] = json!(exch);
-            }
-            if let Some(st) = sec_type {
-                contract["sec_type"] = json!(st);
-            }
+            let contract = broker_contract(listing.as_ref().ok_or("missing_order_contract")?)?;
             json!({
                 "contract": contract,
                 "action": action_str,
@@ -445,8 +450,14 @@ pub fn encode_kalshi_rfq_quote(
     }
     let mut obj = serde_json::Map::new();
     obj.insert("rfq_id".to_owned(), json!(rfq_id));
-    obj.insert("yes_bid".to_owned(), json!(format_q_decimal_ceil(yes_bid, 4)?));
-    obj.insert("no_bid".to_owned(), json!(format_q_decimal_ceil(no_bid, 4)?));
+    obj.insert(
+        "yes_bid".to_owned(),
+        json!(format_q_decimal_ceil(yes_bid, 4)?),
+    );
+    obj.insert(
+        "no_bid".to_owned(),
+        json!(format_q_decimal_ceil(no_bid, 4)?),
+    );
     obj.insert("rest_remainder".to_owned(), json!(rest_remainder));
     if post_only {
         obj.insert("post_only".to_owned(), json!(true));
@@ -524,7 +535,9 @@ pub fn decode_order_wire(
                 if obj.get("rest_remainder").and_then(Value::as_bool).is_none() {
                     return Err("missing_rest_remainder");
                 }
-                let Some(rfq) = view.open_rfqs().get(&("kalshi".to_owned(), rfq_id.to_owned()))
+                let Some(rfq) = view
+                    .open_rfqs()
+                    .get(&("kalshi".to_owned(), rfq_id.to_owned()))
                 else {
                     return Err("unknown_rfq_id");
                 };
@@ -557,11 +570,7 @@ pub fn decode_order_wire(
                     return Err("missing_rfq_listing");
                 }
                 let has_pos_qty = rfq.qty.as_ref().is_some_and(Q::is_positive);
-                let has_pos_tc = rfq
-                    .details
-                    .target_cost
-                    .as_ref()
-                    .is_some_and(Q::is_positive);
+                let has_pos_tc = rfq.details.target_cost.as_ref().is_some_and(Q::is_positive);
                 if !has_pos_qty && !has_pos_tc {
                     return Err("unbounded_rfq_exposure");
                 }
@@ -797,13 +806,20 @@ pub fn decode_order_wire(
                 .get("local_symbol")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    contract
-                        .get("symbol")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                })
                 .ok_or("missing_order_ticker")?;
+            let listing = view
+                .resolved_listing_by_code(origin, listing_code)
+                .ok_or("missing_order_contract")?;
+            let native = broker_contract(&listing)?;
+            if ["exchange", "currency", "con_id"]
+                .iter()
+                .any(|&k| contract.get(k) != native.get(k))
+                || contract
+                    .get("sec_type")
+                    .is_some_and(|st| *st != native["sec_type"])
+            {
+                return Err("broker_contract_mismatch");
+            }
             let qty = obj
                 .get("total_quantity")
                 .and_then(read_json_q)
@@ -1133,6 +1149,20 @@ mod tests {
             assert_eq!(env["method"], exp_m);
             assert_eq!(env["target"], exp_t);
             let decoded = decode_order_wire(origin, &env["body"], &view).expect("decode roundtrip");
+            if origin == "ibkr" {
+                for (field, changed) in [
+                    ("con_id", json!(953724980)),
+                    ("con_id", json!(null)),
+                    ("con_id", json!(0)),
+                    ("exchange", json!("other")),
+                    ("currency", json!("EUR")),
+                    ("sec_type", json!("FUT")),
+                ] {
+                    let mut foreign = env["body"].clone();
+                    foreign["contract"][field] = changed;
+                    assert!(decode_order_wire(origin, &foreign, &view).is_err());
+                }
+            }
             assert_eq!(decoded.listing_code, code);
             assert_eq!(
                 decoded.intent, order_intent,
@@ -1248,7 +1278,15 @@ mod tests {
         // Adversarial control: off-4dp quote bid MUST be refused rather than silently rounded up!
         let off_grid = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(3).expect("3"));
         assert_eq!(
-            encode_kalshi_rfq_quote("rfq-tc-1", &off_grid, &Q::zero(), false, false, None, Some(1)),
+            encode_kalshi_rfq_quote(
+                "rfq-tc-1",
+                &off_grid,
+                &Q::zero(),
+                false,
+                false,
+                None,
+                Some(1)
+            ),
             Err("quote_bid_off_decimal_grid".to_owned())
         );
 
@@ -1318,7 +1356,15 @@ mod tests {
             Err("unknown_rfq_id")
         ));
         assert_eq!(
-            encode_kalshi_rfq_quote("rfq-tc-1", &Q::zero(), &Q::zero(), false, false, None, Some(1)),
+            encode_kalshi_rfq_quote(
+                "rfq-tc-1",
+                &Q::zero(),
+                &Q::zero(),
+                false,
+                false,
+                None,
+                Some(1)
+            ),
             Err("quote_bids_both_zero".to_owned())
         );
 

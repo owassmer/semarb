@@ -31,6 +31,7 @@ pub(super) struct Config {
     sha256: [u8; 32],
     replay_timeout_ns: std::num::NonZeroU64,
     execution_plans: Option<Vec<[u8; 32]>>,
+    custody_tape: Option<[u8; 32]>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +210,17 @@ impl Pinned {
         archive: Option<&Path>,
         run_id: u64,
     ) -> Result<Self, String> {
+        if let Some(expected) = cfg.custody_tape {
+            let first = tape::store::TapeReader::open(tape)
+                .and_then(|mut reader| reader.read_next())
+                .map_err(|err| err.to_string())?
+                .ok_or("missing custody tape origin")?;
+            if first.seq.0 != 0 || !matches!(first.record, Record::Began { .. })
+                || sha256_bytes(&encode_envelope(&first).map_err(|err| err.to_string())?) != expected
+            {
+                return Err("standing mandate belongs to another custody history".into());
+            }
+        }
         if !cfg.path.is_absolute()
             || cfg.sha256 == [0; 32]
             || tape::sha256::hash_file(&cfg.path)

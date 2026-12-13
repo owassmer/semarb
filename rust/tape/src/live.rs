@@ -39,6 +39,7 @@ pub struct Client {
     next: u64,
     bytes: Vec<u8>,
     used: usize,
+    last_len: usize,
     failed: bool,
 }
 impl Client {
@@ -56,6 +57,7 @@ impl Client {
             next,
             bytes: vec![0; 4],
             used: 0,
+            last_len: 0,
             failed: false,
         })
     }
@@ -107,11 +109,65 @@ impl Client {
                 return Err(broken());
             }
             self.next = self.next.checked_add(1).ok_or_else(broken)?;
+            self.last_len = self.bytes.len();
             self.bytes.truncate(4);
             self.used = 0;
             self.failed = false;
             return Ok(Some(env));
         }
+    }
+}
+
+/// Drain the sequenced transport independently of model replay, selection and
+/// output. Unclassified input remains a global barrier until the fold receives
+/// it. A disconnected or overflowing reader can never attest a current cut.
+pub struct Intake {
+    rx: Receiver<(Envelope, usize)>,
+    socket: UnixStream,
+    queued: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
+}
+impl Intake {
+    pub fn start(mut client: Client) -> io::Result<Self> {
+        let socket = client.stream.get_ref().try_clone()?;
+        let (tx, rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let bytes = Arc::clone(&queued);
+        let revoked = Arc::clone(&failed);
+        thread::Builder::new().name("journal-receive".into()).spawn(move || {
+            while let Ok(env) = client.recv() {
+                // Charge each complete frame plus its slot, even for empty controls.
+                let size = client.last_len + std::mem::size_of::<Envelope>();
+                if bytes.fetch_add(size, Ordering::AcqRel) + size > 2 * MAX_ENVELOPE_BYTES
+                    || tx.send((env, size)).is_err() {
+                    break;
+                }
+            }
+            revoked.store(true, Ordering::Release);
+        })?;
+        Ok(Self { rx, socket, queued, failed })
+    }
+    pub fn pending(&self) -> bool {
+        self.failed.load(Ordering::Acquire) || self.queued.load(Ordering::Acquire) != 0
+    }
+    pub fn receive(&self, wait: bool) -> io::Result<Option<Envelope>> {
+        let (env,size) = if wait {
+            self.rx.recv().map_err(|_| broken())?
+        } else {
+            match self.rx.try_recv() {
+                Ok(item) => item,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(broken()),
+            }
+        };
+        self.queued.fetch_sub(size, Ordering::AcqRel);
+        Ok(Some(env))
+    }
+}
+impl Drop for Intake {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
 }
 

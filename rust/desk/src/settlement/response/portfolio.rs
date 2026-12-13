@@ -18,6 +18,72 @@ pub(in crate::settlement) struct Portfolio {
 }
 
 impl Portfolio {
+    pub(in crate::settlement) fn has_transport(&self) -> bool {
+        self.transport.is_some()
+    }
+    pub(in crate::settlement) fn generated(&self) -> bool {
+        self.orders.is_empty()
+            && self.groups.is_empty()
+            && self.scenarios.is_empty()
+            && self.recovery_drift.is_none()
+    }
+    // A variable roster is lifted from public declarations inside derive(),
+    // then sealed in the manifest. No caller can amend the level, quantity,
+    // membership or term evidence on the way to the activation boundary.
+    pub(in crate::settlement) fn realize_roster(
+        &self,
+        m: &intake::forecast::PublicMenu,
+        grades: usize,
+        condition: &str,
+    ) -> Result<Option<Design>, String> {
+        if !self.generated() || self.estimator_sha256 == [0; 32] || self.horizon_ns == 0 {
+            return Err("ambiguous discovery portfolio".into());
+        }
+        time_in_force(condition)?;
+        if let Some(t) = &self.transport {
+            t.check(self.horizon_ns)?;
+        }
+        if m.orders.is_empty() && m.alternatives.is_empty() {
+            return Ok(None);
+        }
+        let orders = m
+            .orders
+            .iter()
+            .map(|leg| Order {
+                claim: leg.claim,
+                origin: leg.origin.clone(),
+                buy: leg.buy,
+                limit: leg.limit.clone(),
+                quantity: leg.quantity.clone(),
+                condition: condition.into(),
+                rest_until_ns: None,
+                reduce_only: false,
+            })
+            .collect();
+        let menu = Self {
+            orders,
+            groups: vec![m.alternatives.clone()],
+            scenarios: vec![],
+            transport: self.transport.clone(),
+            horizon_ns: self.horizon_ns,
+            estimator_sha256: self.estimator_sha256,
+            recovery_drift: None,
+        };
+        let mut design = menu.design(grades)?;
+        for (index, b) in design.baskets.iter_mut().enumerate() {
+            // Cohorts track the public rule and its execution shape. Rank
+            // alone cannot transfer a singleton's fills to a portfolio.
+            let shape = b
+                .legs
+                .iter()
+                .map(|l| (&l.origin, l.buy, &l.quantity, &l.condition))
+                .collect::<Vec<_>>();
+            let digest =
+                tape::blob::sha256_bytes(&serde_json::to_vec(&shape).map_err(|e| e.to_string())?);
+            b.tag = format!("rank:{index}:{}", tape::blob::digest_hex(&digest));
+        }
+        Ok(Some(design))
+    }
     /// Discovery is public. Bind the registered roster to the exact price,
     /// quantity, side and physical book used by the interval producer. A
     /// different touch or a larger sweep is not equivalent evidence.

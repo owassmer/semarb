@@ -790,6 +790,9 @@ fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
     ));
 }
 
+#[path="accounts/keeper.rs"]
+mod keeper;
+
 #[test]
 fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
     let dir = scratch("ibkr");
@@ -1814,14 +1817,14 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             }
         }
     }
-    fn make_depth_frame(req_id: i32, pos: i32, side: i32, price: f64, size: &str) -> Vec<u8> {
+    fn make_depth_frame(req_id: i32, op: u64, side: i32, price: f64, size: &str) -> Vec<u8> {
         let mut inner = Vec::new();
         // field 1: position (varint)
         encode_varint(&mut inner, 1 << 3);
-        encode_varint(&mut inner, u64::try_from(pos).expect("pos >= 0"));
-        // field 2: operation = 0 (Insert)
-        encode_varint(&mut inner, 2 << 3);
         encode_varint(&mut inner, 0);
+        // field 2: 0 inserts a new row, 1 replaces an existing row.
+        encode_varint(&mut inner, 2 << 3);
+        encode_varint(&mut inner, op);
         // field 3: side (0=Ask, 1=Bid)
         encode_varint(&mut inner, 3 << 3);
         encode_varint(&mut inner, u64::try_from(side).expect("side >= 0"));
@@ -1847,7 +1850,8 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
 
     // Build ContractData-equivalent listing declarations + mirrored MarketDepth updates:
     // NO bid @ $0.40 x 500 == YES ask @ $0.60 x 500!
-    let depth_no_bid = make_depth_frame(502, 0, 1, 0.40, "500");
+    let depth_no_bid = make_depth_frame(502, 0, 1, 0.40, "300");
+    let update_no_bid = make_depth_frame(502, 1, 1, 0.40, "500");
     let depth_yes_ask = make_depth_frame(501, 0, 0, 0.60, "500");
     let depth_yes_bid = make_depth_frame(501, 0, 1, 0.58, "250");
 
@@ -1910,8 +1914,8 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             (Direction::In, depth_no_bid.clone()),
             (Direction::In, depth_yes_ask.clone()),
             (Direction::In, depth_yes_bid.clone()),
-            // Second mirror frame arriving AFTER primary YES book MUST NOT overwrite or duplicate!
-            (Direction::In, depth_no_bid.clone()),
+            // Replace the NO row after YES arrives; do not add a second 500-lot row.
+            (Direction::In, update_no_bid.clone()),
         ];
         for (idx, (direction, payload)) in frames.into_iter().enumerate() {
             let env = tape::record::Envelope {
@@ -2218,7 +2222,7 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
             (Direction::In, depth_no_bid.clone()),
             (Direction::In, depth_yes_ask),
             (Direction::In, depth_yes_bid),
-            (Direction::In, depth_no_bid),
+            (Direction::In, update_no_bid),
         ] {
             writer
                 .append(Record::Frame {
@@ -2260,6 +2264,11 @@ fn shared_book_mirror_deduplicates_only_when_licensed_by_source_rule_and_preserv
         &at,
     );
     assert!(r_yes == r_no);
+    let no = replay_fold.view().book("ibkr", &no_ag).expect("NO replay");
+    let yes = replay_fold.view().book("ibkr", &yes_ag).expect("YES replay");
+    assert_eq!((no.bids.len(), yes.asks.len()), (1, 1));
+    assert!(no.bids[0].price == p04 && no.bids[0].qty == Q::from_u64(500));
+    assert!(yes.asks[0].price == p06 && yes.asks[0].qty == Q::from_u64(500));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -4,7 +4,7 @@ use desk::{
     economic::{self, valuation::Valuation},
     Desk,
 };
-use latent::discovery::{Domain, Kind};
+use latent::discovery::Kind;
 use reading::corpus::{Corpus, Rulebook};
 use serde_json::json;
 use std::{
@@ -42,7 +42,7 @@ fn main() -> Result<(), String> {
     }
     let blobs = desk.blob_store();
     let corpus = Corpus::from_view_with_loader(view, |digest| blobs.get_verified(digest))?;
-    let mut domain = Domain::from_view(view);
+
     let mut closed = 0usize;
     let mut claims = Vec::new();
     for book in Rulebook::listings(view) {
@@ -66,13 +66,12 @@ fn main() -> Result<(), String> {
         if valuation.filed().get(&key).is_some() {
             filed += 1;
         }
-        if let Some(graph) = valuation.graph(&key) {
+        if valuation.graph(&key).is_some() {
             graphs += 1;
-            for port in graph.ports() {
-                domain.measurement(&key, port, true);
-            }
         }
     }
+    let frontier = valuation.frontier(view)?;
+    let domain = &frontier.domain;
     // Retain singleton claims. A missing neighbor is not permission to drop one.
     let emit = std::env::var_os("SEMARB_EMIT_INCIDENCE").is_some();
     let mut distribution = BTreeMap::new();
@@ -101,13 +100,12 @@ fn main() -> Result<(), String> {
         "{}",
         json!({"rulebooks":claims.len(),"without_open_references":closed,"graphs_including_exploratory":graphs,"filed":filed,"faults":valuation.faults().len(),"groups_by_kind_and_arity":distribution})
     );
-    drop((domain, valuation, claims));
-    let inventory = view.liquidity_inventory(&at);
+    let inventory = &frontier.inventory;
     println!(
         "{}",
         json!({"eligible_listings":inventory.eligible_listings().count(),"resources":inventory.resources.len(),"routes":inventory.routes.len()})
     );
-    drop(inventory);
+    drop((frontier, valuation, claims));
     let scan = economic::interval::scan(view)?;
     println!(
         "{}",

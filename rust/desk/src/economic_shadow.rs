@@ -23,7 +23,7 @@ use view::VenueTermRule;
 /// Read the public contract's unit and bounded payout independently of our accounts,
 /// books, holdings, fee tier, or authorization. A contract-class rule is selected only
 /// by its declared public scope and recorded effective time.
-pub(super) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {
+pub(crate) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q), String> {
     let asset = quote_asset(listing).ok_or("public native settlement currency is missing")?;
     let mut full = None;
     let mut binary = listing.params.iter().any(|p| {
@@ -44,6 +44,33 @@ pub(super) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q)
             full = Some(value.clone());
         }
     }
+    if let Some((_, spec)) = public_spec(view, listing)? {
+        binary = spec.is_binary && !spec.short_unbounded;
+        if let (Some(declared), Some(unit)) = (&full, &spec.full_payout) {
+            if declared != unit {
+                return Err("conflicting native payout scales".into());
+            }
+        }
+        if full.is_none() {
+            full = spec.full_payout.clone();
+        }
+    }
+    if !binary {
+        return Err("public native payoff requires its complete declared support".into());
+    }
+    let full = full
+        .filter(Q::is_positive)
+        .ok_or("public payout scale is missing")?;
+    Ok((asset, full))
+}
+
+/// One selection rule for both the numerical scale and its warrant.
+/// Returning the actual selected declaration avoids inferring authority
+/// from a matching number on a different contract.
+pub(super) fn public_spec<'a>(
+    view: &'a View,
+    listing: &Listing,
+) -> Result<Option<(&'a view::VenueTermRecord, &'a view::ContractSpecRule)>, String> {
     let code = String::from_utf8_lossy(listing.agreement.id().code());
     let context = build_term_context(&code, Some(listing), &[]);
     let at = view
@@ -71,19 +98,10 @@ pub(super) fn public_payout(view: &View, listing: &Listing) -> Result<(Asset, Q)
             return Err("public contract specification is ambiguous".into());
         }
         let (_, term, spec) = specifications[0];
-        super::policy::current_contract(view,term)?;
-        binary = spec.is_binary && !spec.short_unbounded;
-        if full.is_none() {
-            full = spec.full_payout.clone();
-        }
+        super::policy::current_contract(view, term)?;
+        return Ok(Some((term, spec)));
     }
-    if !binary {
-        return Err("public native payoff requires its complete declared support".into());
-    }
-    let full = full
-        .filter(Q::is_positive)
-        .ok_or("public payout scale is missing")?;
-    Ok((asset, full))
+    Ok(None)
 }
 
 fn public_authority(

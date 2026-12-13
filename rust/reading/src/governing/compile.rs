@@ -43,6 +43,10 @@ pub struct Basis {
     /// The occurrence a scalar issuer report *proposes* to measure. Never
     /// assigned to a score by assuming an orientation of a reported total.
     pub reported: Option<String>,
+    /// A signed answer to the cited proposition, not an inferred converse
+    /// of a one-way payment provision. The contract class must separately
+    /// establish the monetary consequences of a correct/incorrect answer.
+    pub answer: Option<bool>,
     pub series: Option<view::release::Series>,
     /// Latest declared expiry bounds ordinary admissibility, not release of funds.
     pub latest_expiration: Option<exact::instant::UtcInstant>,
@@ -187,6 +191,10 @@ pub fn declaration(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Meaning, 
     let Some(ParamValue::Asset { asset }) = rules::term(book, b"quote_currency") else {
         return Err("no declared settlement unit".into());
     };
+    // A question declares a proposition; it is not itself an entitlement.
+    // Only a signed answer in the very same resolved declaration attaches
+    // the event to the claim. Other sections retain their own guards.
+    let question = inline(book, scope, b"question")?;
     let mut layers = vec![];
     for p in &book.listing.params {
         if let ParamValue::Inline { source, text } = &p.value {
@@ -217,7 +225,7 @@ pub fn declaration(book: &Rulebook<'_>, scope: &Closure<'_>) -> Result<Meaning, 
     }
     let primary = match layers.as_slice() {
         [d] => *d,
-        [] => return Err("no addressed governing layer".into()),
+        [] => question.ok_or("no addressed governing layer")?,
         _ => return Err("competing primary layers".into()),
     };
     let secondary = inline(book, scope, b"secondary rules")?;
@@ -285,7 +293,20 @@ fn interpret(
     book: Option<&Rulebook<'_>>,
 ) -> Result<Meaning, String> {
     let text = std::str::from_utf8(primary.bytes()).map_err(|e| e.to_string())?;
-    let Some(r) = order::parse(text) else {
+    let answer = match book {
+        Some(b) if matches!(rules::term(b,b"question"),Some(ParamValue::Inline{source,..}) if source==&primary.version().source) => {
+            Some(super::question::orientation(&b.listing)?)
+        }
+        Some(_) | None => None,
+    };
+    let reading = match answer {
+        Some(_) => order::read_inside(text, 0..text.len()),
+        None => order::parse(text),
+    };
+    let Some(r) = reading else {
+        if answer.is_some() {
+            return Err("question lacks a complete measured order".into());
+        }
         if order::single_frame(text) {
             return Err("unbound conditional predicate".into());
         }
@@ -315,11 +336,12 @@ fn interpret(
     } else {
         r.predicate.end..text.len()
     };
-    let mut evidence = vec![
-        cite(primary, r.predicate.clone())?,
-        cite(primary, consequence)?,
-    ];
+    let mut evidence = vec![cite(primary, r.predicate.clone())?];
+    if answer.is_none() {
+        evidence.push(cite(primary, consequence)?);
+    }
     let mut basis = Basis {
+        answer,
         series: super::observation::identify(&r, secondary, &mut evidence)?,
         ..Basis::default()
     };
@@ -335,7 +357,28 @@ fn interpret(
     let method = secondary.map(|doc| {
         crate::safetensors::hex(&doc.version().digest.bytes().try_into().expect("SHA-256"))
     });
-    let named = |s: &str| json!([claim.0, method, s, r.unit, r.suffix]).to_string();
+    let event = book.and_then(|b| rules::term(b, b"event")).and_then(|v| {
+        if let ParamValue::Agreement { agreement } = v {
+            Some(scoped_key(agreement.id()))
+        } else {
+            None
+        }
+    });
+    let named = |s: &str| {
+        if answer.is_some() {
+            let scope=match &event{Some(e)=>e,None=>claim};
+            json!([scope,method,s,r.unit,r.suffix]).to_string()
+        } else {
+            json!([claim.0, method, s, r.unit, r.suffix]).to_string()
+        }
+    };
+    // Alternatives that attach to the same proposition are one choice
+    // across its answer claims. Without an event link no such identity is
+    // inferred from equal-looking prose alone.
+    let local = match (answer, &event) {
+        (Some(_), Some(parent)) => json!([parent, method, text]),
+        _ => json!(claim),
+    };
     let port = if r.relative.is_some() {
         named(&paired(r.subject))
     } else {
@@ -411,7 +454,7 @@ fn interpret(
                     return Err("multiple structured values for one operand".into());
                 }
                 if value != &k.value {
-                    let name = json!([claim, "structured"]).to_string();
+                    let name = json!([local, "structured"]).to_string();
                     basis.inputs.insert(name.clone(), Input::Structured);
                     b = crate::clause::Order::AtMost.select(
                         input(&name),
@@ -425,7 +468,7 @@ fn interpret(
                 compare(c, x.clone(), b)
             } else {
                 let lower = i == 0;
-                let key = json!([claim, "boundary", lower]).to_string();
+                let key = json!([local, "boundary", lower]).to_string();
                 basis.inputs.insert(key.clone(), Input::Boundary { lower });
                 let (a, b) = if lower {
                     (b, x.clone())
@@ -446,7 +489,16 @@ fn interpret(
     if let (Some(doc), [k]) = (secondary, r.limits.as_slice()) {
         when = tag_rules(doc, &k.value, &port, &mut basis, &mut evidence, when)?;
     }
-    let obligation = json!([claim, "affirmative"]).to_string();
+    // Negate only the cited Boolean proposition for a declared negative
+    // answer. Never derive a converse from an inactive payment clause.
+    if answer == Some(false) {
+        when = crate::clause::Order::AtMost.select(when, bit(false), bit(true), bit(false));
+    }
+    let obligation = match answer {
+        Some(side) => json!([claim, "answer", side]),
+        None => json!([claim, "affirmative"]),
+    }
+    .to_string();
     let key = FlowKey {
         obligation: obligation.clone(),
         asset: units.cash.clone(),

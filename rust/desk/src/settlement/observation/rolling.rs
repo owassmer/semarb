@@ -9,6 +9,8 @@ use super::super::{
 use super::*;
 use view::{Listing, View};
 
+mod group;
+use intake::forecast::PublicMenu;
 type Ref = ([u8; 32], u64);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +28,7 @@ pub(super) struct Schedule {
     contamination: String,
     learning_rate: f64,
     claims: Vec<Selector>,
+    group: Option<group::Group>,
     /// Alternative to named coordinates: rank every native interval proposal
     /// in this settlement unit at the cut, without a ticker whitelist.
     interval_unit: Option<[String; 2]>,
@@ -96,6 +99,7 @@ struct Selection {
     domain: NativeDomain,
     permitted: BTreeSet<usize>,
     records: Vec<u64>,
+    menu: Option<PublicMenu>,
 }
 impl Selection {
     fn unconditioned(domain: NativeDomain) -> Self {
@@ -103,6 +107,7 @@ impl Selection {
             domain,
             permitted: BTreeSet::new(),
             records: Vec::new(),
+            menu: None,
         }
     }
     fn condition(
@@ -195,14 +200,17 @@ impl Schedule {
             || p.width_ns == 0
             || p.width_ns > p.cadence_ns
             || span > p.period_ns
-            || p.claims.is_empty() != p.interval_unit.is_some()
-            || (p.require_trigger && p.interval_unit.is_none())
+            || usize::from(!p.claims.is_empty())
+                + usize::from(p.interval_unit.is_some())
+                + usize::from(p.group.is_some())
+                != 1
+            || (p.require_trigger && p.interval_unit.is_none() && p.group.is_none())
             || p.claims
                 .iter()
                 .any(|c| c.close_after_ns < span || c.registry.is_empty() || c.terms.is_empty())
             || !p.learning_rate.is_finite()
             || p.learning_rate <= 0.0
-            || p.payouts.is_empty()
+            || (p.payouts.is_empty() && p.group.is_none())
             || p.payouts.iter().any(|row| {
                 row.is_empty()
                     || row.len() != p.payouts[0].len()
@@ -217,8 +225,34 @@ impl Schedule {
                 return Err("expected a strict unit fraction".into());
             }
         }
-        p.menu(&p.role)?;
+        if let Some(g) = &p.group {
+            g.validate()?;
+            if !p.portfolio.generated()
+                || (g.native && !p.payouts.is_empty())
+                || (!p.require_trigger && !p.payouts.is_empty())
+                || (!g.native && p.payouts.is_empty() && p.portfolio.has_transport())
+            {
+                return Err("public groups require generated portfolios; unconditioned groups are observation-only".into());
+            }
+        } else {
+            p.menu(&p.role)?;
+        }
         Ok(p)
+    }
+    pub(super) fn realized(
+        &self,
+        role: &str,
+        domain: &NativeDomain,
+        menu: Option<&PublicMenu>,
+    ) -> Result<Option<Design>, String> {
+        self.slot(role)?;
+        match (&self.group, menu) {
+            (Some(g), Some(m)) => self
+                .portfolio
+                .realize_roster(m, domain.rows.len(), &g.condition),
+            (None, None) => self.menu(role).map(Some),
+            _ => Err("public realization differs from registered scope".into()),
+        }
     }
     pub(super) fn menu(&self, role: &str) -> Result<Design, String> {
         if role != self.role {
@@ -239,7 +273,42 @@ impl Schedule {
                 .ok_or("calendar end overflow")?,
         ))
     }
+    fn native(&self) -> bool {
+        self.group.as_ref().is_some_and(|g| g.native)
+    }
+    fn slot(&self, role: &str) -> Result<u64, String> {
+        if !self.native() && role == self.role {
+            return Ok(0);
+        }
+        let (base, suffix) = role.rsplit_once(':').ok_or("unbound portfolio role")?;
+        let index = suffix.parse::<u64>().map_err(|e| e.to_string())?;
+        if !self.native() || base != self.role || index.to_string() != suffix {
+            return Err("foreign rolling portfolio".into());
+        }
+        Ok(index)
+    }
+    fn index(&self, now: u64) -> Result<u64, String> {
+        let time = now
+            .checked_sub(self.first_ns)
+            .ok_or("calendar has not opened")?;
+        let number = (time % self.period_ns) / self.cadence_ns;
+        if number >= self.windows_per_period {
+            return Err("outside registered windows".into());
+        }
+        (time / self.period_ns)
+            .checked_mul(self.windows_per_period)
+            .and_then(|i| i.checked_add(number))
+            .ok_or_else(|| "calendar overflow".into())
+    }
     pub(super) fn check_population(&self, w: &ShadowAssessment, id: Ref) -> Result<(), String> {
+        let target = &w
+            .current
+            .manifest
+            .observation
+            .as_ref()
+            .ok_or("missing public role")?
+            .role;
+        self.slot(target)?;
         for (i, issue) in w
             .history
             .iter()
@@ -247,14 +316,19 @@ impl Schedule {
             .chain(std::iter::once(&w.current))
             .enumerate()
         {
-            let (start, end) = self.window(u64::try_from(i).map_err(|_| "calendar count")?)?;
+            let index = if self.native() {
+                self.index(issue.wall_ns)?
+            } else {
+                u64::try_from(i).map_err(|_| "calendar count")?
+            };
+            let (start, end) = self.window(index)?;
             let o = issue
                 .manifest
                 .observation
                 .as_ref()
                 .ok_or("missing portfolio schedule")?;
             if (o.plan_sha256, o.plan_bytes) != id
-                || o.role != self.role
+                || &o.role != target
                 || o.before_ns != end
                 || issue.wall_ns < start
                 || issue.wall_ns >= end
@@ -264,90 +338,130 @@ impl Schedule {
         }
         Ok(())
     }
-    fn domain(&self, view: &View, start: u64, before: u64) -> Result<Selection, String> {
-        if let Some(unit) = &self.interval_unit {
-            let scan = crate::economic::interval::scan(view)?;
-            let mut best: Option<(Q, Selection)> = None;
-            for p in &scan.proposals {
-                if p.legs.len() != self.payouts[0].len()
-                    || p.legs.iter().any(|l| {
-                        l.close_ns < before
-                            || l.asset.0 != unit[0].as_bytes()
-                            || l.asset.1 != unit[1].as_bytes()
-                    })
-                {
-                    continue;
-                }
-                let selected = p
-                    .legs
-                    .iter()
-                    .map(|l| view.listing(&Agreement::of(Scoped::of(&l.listing.0, &l.listing.1))))
-                    .collect();
-                let domain = self.bind(view, selected)?;
-                if !self.portfolio.matches(view, &domain, &p.legs)? {
-                    continue;
-                }
-                let grades = domain.payouts()?;
-                if p.ordinary.iter().any(|row| !grades.contains(row)) {
-                    continue;
-                }
-                // Rank public observation targets only. Pricing uses all the
-                // registered review rows, execution events and keeper funds.
-                let mut selected = Selection::unconditioned(domain);
-                let rows = if self.require_trigger {
-                    let Some(t) = p.publication.as_ref() else {
-                        continue;
-                    };
-                    // Retain an independently adverse review grade even
-                    // if all ordinary cells pay the same amount.
-                    if !grades.iter().any(|row| {
-                        row.iter().zip(&p.legs).all(|(x, l)| {
-                            if l.side == exact::schema::Side::Buy {
-                                x.is_zero()
-                            } else {
-                                x == &l.full
-                            }
-                        })
-                    }) {
-                        continue;
+    fn candidate(
+        &self,
+        view: &View,
+        before: u64,
+        unit: &[String; 2],
+        p: &crate::economic::interval::Proposal,
+    ) -> Result<(Q, Selection), String> {
+        if p.legs.len() != self.payouts[0].len()
+            || p.legs.iter().any(|l| {
+                l.close_ns < before
+                    || l.asset.0 != unit[0].as_bytes()
+                    || l.asset.1 != unit[1].as_bytes()
+            })
+        {
+            return Err("outside scheduled unit, window or arity".into());
+        }
+        let selected = p
+            .legs
+            .iter()
+            .map(|l| view.listing(&Agreement::of(Scoped::of(&l.listing.0, &l.listing.1))))
+            .collect();
+        let domain = self.bind(view, selected)?;
+        if !self.portfolio.matches(view, &domain, &p.legs)? {
+            return Err("unmatched order template".into());
+        }
+        let grades = domain.payouts()?;
+        if p.ordinary.iter().any(|row| !grades.contains(row)) {
+            return Err("ordinary grades absent from declaration".into());
+        }
+        // Rank public observation targets only. Pricing uses all the
+        // registered review rows, execution events and keeper funds.
+        let mut selected = Selection::unconditioned(domain);
+        let rows = if self.require_trigger {
+            let Some(t) = p.publication.as_ref() else {
+                return Err("no applicable public trigger".into());
+            };
+            // Retain an independently adverse review grade even
+            // if all ordinary cells pay the same amount.
+            if !grades.iter().any(|row| {
+                row.iter().zip(&p.legs).all(|(x, l)| {
+                    if l.side == exact::schema::Side::Buy {
+                        x.is_zero()
+                    } else {
+                        x == &l.full
                     }
-                    selected.condition(t, view.cut_u64())?;
-                    &t.ordinary
-                } else {
-                    &p.ordinary
-                };
-                let ordinary = rows
-                    .iter()
-                    .map(|row| {
-                        p.legs.iter().zip(row).fold(Q::zero(), |s, (l, x)| {
-                            let amount = if l.side == exact::schema::Side::Buy {
-                                x.clone()
-                            } else {
-                                l.full.sub(x)
-                            };
-                            s.add(&l.quantity.mul(&amount))
-                        })
-                    })
-                    .reduce(|a, b| a.min(&b))
-                    .ok_or("missing ordered cells")?;
-                let debit = number(
-                    p.receipt["gross_draw"]
-                        .as_str()
-                        .ok_or("missing discovery debit")?,
-                )?;
-                let net = ordinary.sub(&debit);
-                if best
-                    .as_ref()
-                    .is_none_or(|(value, _)| net.sub(value).is_positive())
-                {
-                    best = Some((net, selected));
+                })
+            }) {
+                return Err("missing adverse review grade".into());
+            }
+            selected.condition(t, view.cut_u64())?;
+            &t.ordinary
+        } else {
+            &p.ordinary
+        };
+        let ordinary = rows
+            .iter()
+            .map(|row| {
+                p.legs.iter().zip(row).fold(Q::zero(), |s, (l, x)| {
+                    let amount = if l.side == exact::schema::Side::Buy {
+                        x.clone()
+                    } else {
+                        l.full.sub(x)
+                    };
+                    s.add(&l.quantity.mul(&amount))
+                })
+            })
+            .reduce(|a, b| a.min(&b))
+            .ok_or("missing ordered cells")?;
+        let debit = number(
+            p.receipt["gross_draw"]
+                .as_str()
+                .ok_or("missing discovery debit")?,
+        )?;
+        let net = ordinary.sub(&debit);
+        Ok((net, selected))
+    }
+    fn domain(&self, view: &View, start: u64, before: u64) -> Result<Selection, String> {
+        let scan = match self.interval_unit {
+            Some(_) => Some(crate::economic::interval::scan(view)?),
+            None => None,
+        };
+        self.choose(view, start, before, scan.as_ref(), &mut Vec::new())
+    }
+    fn choose(
+        &self,
+        view: &View,
+        start: u64,
+        before: u64,
+        scan: Option<&crate::economic::interval::Scan>,
+        report: &mut Vec<serde_json::Value>,
+    ) -> Result<Selection, String> {
+        if let Some(g) = &self.group {
+            if g.native {
+                return g
+                    .cohorts(self, view, before, report)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "no eligible native cohort".into());
+            }
+            return g.resolve(self, view, before, report);
+        }
+        if let Some(unit) = &self.interval_unit {
+            let scan = scan.ok_or("missing discovery scope")?;
+            let mut best: Option<(Q, Selection)> = None;
+            for (i, p) in scan.proposals.iter().enumerate() {
+                match self.candidate(view, before, unit, p) {
+                    Err(reason) => report.push(serde_json::json!({"proposal":i,"refused":reason})),
+                    Ok((net, selected)) => {
+                        report.push(serde_json::json!({"proposal":i,"ordinary_net":ratio(&net)}));
+                        if best
+                            .as_ref()
+                            .is_none_or(|(value, _)| net.sub(value).is_positive())
+                        {
+                            best = Some((net, selected));
+                        }
+                    }
                 }
             }
             return best.map(|(_, d)| d).ok_or_else(|| {
                 format!(
-                    "no matching executable interval roster: {} proposals, {} source reports",
+                    "no matching executable interval roster: {} proposals, {} source reports; {:?}",
                     scan.proposals.len(),
-                    scan.reports.len()
+                    scan.reports.len(),
+                    report
                 )
             });
         }
@@ -370,8 +484,19 @@ impl Schedule {
         self.bind(view, selected).map(Selection::unconditioned)
     }
     fn bind(&self, view: &View, selected: Vec<Option<Listing>>) -> Result<NativeDomain, String> {
+        self.coordinates(view, selected, &self.payouts)
+    }
+    fn coordinates(
+        &self,
+        view: &View,
+        selected: Vec<Option<Listing>>,
+        payouts: &[Vec<String>],
+    ) -> Result<NativeDomain, String> {
+        if payouts.iter().any(|p| p.len() != selected.len()) {
+            return Err("joint payout dimension".into());
+        }
         let mut factors = Vec::new();
-        let mut rows = vec![Vec::new(); self.payouts.len()];
+        let mut rows = vec![Vec::new(); payouts.len()];
         for (column, listing) in selected.into_iter().enumerate() {
             let l = listing
                 .ok_or_else(|| format!("no declaration for portfolio coordinate {column}"))?;
@@ -380,7 +505,7 @@ impl Schedule {
             }
             let authority = crate::economic::interval::evidence(view, &l)?;
             let mut outcomes = Vec::new();
-            for (row, payout) in rows.iter_mut().zip(&self.payouts) {
+            for (row, payout) in rows.iter_mut().zip(payouts) {
                 let value = vec![ratio(&number(&payout[column])?)];
                 row.push(match outcomes.iter().position(|r| *r == value) {
                     Some(i) => i,
@@ -413,6 +538,7 @@ impl Schedule {
         &self,
         desk: &Desk,
         selected: &Selection,
+        role: &str,
         id: Ref,
         previous: Option<[u8; 32]>,
     ) -> Result<TestFamily, String> {
@@ -479,10 +605,18 @@ impl Schedule {
             .iter()
             .map(|s| divide(s, &max).map(|x| ratio(&x)))
             .collect::<Result<_, _>>()?;
-        let protocol = protocol(&id.0, &self.role);
+        let protocol = protocol(&id.0, role);
+        // An unbounded set of simultaneous rank slots shares one plan budget:
+        // sum 1/(k(k+1)) = 1. A changed book cannot reset a slot's history.
+        let risk = if self.native() {
+            let k = Q::from_u64(self.slot(role)?).add(&Q::one());
+            ratio(&divide(&number(&self.risk)?, &k.mul(&k.add(&Q::one())))?)
+        } else {
+            self.risk.clone()
+        };
         Ok(TestFamily {
             protocol,
-            risk: self.risk.clone(),
+            risk,
             previous,
             hypotheses: vec![Hypothesis {
                 id: protocol,
@@ -505,38 +639,66 @@ impl Schedule {
     ) -> Result<Forecast, String> {
         let view = desk.view();
         let now = view.last_stamp().ok_or("no portfolio clock")?.wall_ns;
-        let time = now
-            .checked_sub(self.first_ns)
-            .ok_or("calendar has not opened")?;
-        let cycle = time / self.period_ns;
-        let number = (time % self.period_ns) / self.cadence_ns;
-        if number >= self.windows_per_period {
-            return Err("outside registered windows".into());
-        }
-        let i = cycle
-            .checked_mul(self.windows_per_period)
-            .and_then(|x| x.checked_add(number))
-            .ok_or("calendar overflow")?;
+        let i = self.index(now)?;
         let (start, before_ns) = self.window(i)?;
-        if now >= before_ns || (i == 0) != previous.is_none() {
+        if now >= before_ns || (!self.native() && (i == 0) != previous.is_none()) {
             return Err("outside continuous portfolio population".into());
         }
-        let selected = self.domain(view, start - number * self.cadence_ns, before_ns)?;
-        let domain = &selected.domain;
-        if anchor.is_some_and(|code| domain.claims().next().is_none_or(|c| c.id().code() != code)) {
+        let selected = self.for_role(
+            view,
+            start - (i % self.windows_per_period) * self.cadence_ns,
+            before_ns,
+            role,
+        )?;
+        if anchor.is_some_and(|code| {
+            selected
+                .domain
+                .claims()
+                .next()
+                .is_none_or(|c| c.id().code() != code)
+        }) {
             return Err("foreign portfolio anchor".into());
         }
-        let mut evidence = self.menu(role)?.book_evidence(view, domain)?;
+        self.forecast(desk, id, role, previous, before_ns, selected)
+    }
+    fn for_role(&self, view: &View, start: u64, end: u64, role: &str) -> Result<Selection, String> {
+        let slot = self.slot(role)?;
+        if let Some(g) = self.group.as_ref().filter(|g| g.native) {
+            let mut report = Vec::new();
+            return g
+                .cohorts(self, view, end, &mut report)?
+                .into_iter()
+                .nth(usize::try_from(slot).map_err(|_| "role index")?)
+                .ok_or_else(|| "native roster changed".into());
+        }
+        self.domain(view, start, end)
+    }
+    fn forecast(
+        &self,
+        desk: &Desk,
+        id: Ref,
+        role: &str,
+        previous: Option<[u8; 32]>,
+        before_ns: u64,
+        selected: Selection,
+    ) -> Result<Forecast, String> {
+        let view = desk.view();
+        let domain = &selected.domain;
+        let mut evidence = match self.realized(role, domain, selected.menu.as_ref())? {
+            Some(menu) => menu.book_evidence(view, domain)?,
+            None => Vec::new(),
+        };
         evidence.extend_from_slice(&selected.records);
         evidence.sort_unstable();
         evidence.dedup();
-        let calibration = self.family(desk, &selected, id, previous)?;
+        let calibration = self.family(desk, &selected, role, id, previous)?;
         Ok(Forecast {
             observation: Observation {
                 plan_sha256: id.0,
                 plan_bytes: id.1,
-                role: self.role.clone(),
+                role: role.to_owned(),
                 before_ns,
+                menu: selected.menu,
             },
             prediction: Prediction::NativeJoint,
             domain: selected.domain,
@@ -546,16 +708,20 @@ impl Schedule {
     }
 }
 impl Program {
+    pub(crate) fn native_menu(&self) -> bool {
+        matches!(&self.source, Source::Rolling(p) if p.native())
+    }
     pub(crate) fn recheck_publication(
         &self,
         view: &View,
         m: &intake::forecast::Manifest,
     ) -> Result<(), String> {
         if let Source::Rolling(p) = &self.source {
-            if p.require_trigger {
+            if p.require_trigger || p.group.is_some() {
                 let o = m.observation.as_ref().ok_or("missing public selection")?;
-                let current = p.domain(view, p.first_ns, o.before_ns)?;
+                let current = p.for_role(view, p.first_ns, o.before_ns, &o.role)?;
                 if current.domain != m.domain
+                    || current.menu != o.menu
                     || current
                         .records
                         .iter()
@@ -591,19 +757,113 @@ impl Program {
         }
         let (start, end) = p.window(index)?;
         let base = p.window(index - index % p.windows_per_period)?.0;
-        let scan = crate::economic::interval::scan(view)?;
-        let mut output = json!({"cut":view.cut_u64(),"time":now,"role":p.role,"inspection_window":[start,end],"books":view.books().len(),"tops":view.top_quotes().len(),"intervals":scan.proposals.iter().map(|p|&p.receipt).collect::<Vec<_>>(),"reports":scan.reports});
-        let ready = p.domain(view, base, end).and_then(|selected| {
-            output["domain"] = json!(selected.domain);
-            output["trigger_records"] = json!(selected.records);
-            output["ordinary_grades"] = json!(selected.permitted);
-            p.menu(&p.role)?.book_evidence(view, &selected.domain)
-        });
+        let mut output = json!({"cut":view.cut_u64(),"time":now,"role":p.role,"inspection_window":[start,end],"books":view.books().len(),"tops":view.top_quotes().len()});
+        let scan = if p.group.is_some() {
+            None
+        } else {
+            let scan = crate::economic::interval::scan(view)?;
+            output["intervals"] = json!(scan
+                .proposals
+                .iter()
+                .map(|p| &p.receipt)
+                .collect::<Vec<_>>());
+            output["reports"] = json!(scan.reports);
+            Some(scan)
+        };
+        let mut candidates = Vec::new();
+        let ready = p
+            .choose(view, base, end, scan.as_ref(), &mut candidates)
+            .and_then(|selected| {
+                output["domain"] = json!(selected.domain);
+                output["trigger_records"] = json!(selected.records);
+                output["ordinary_grades"] = json!(selected.permitted);
+                output["menu"] = json!(selected.menu);
+                output["population"]=json!({"claims":selected.domain.claims().count(),"transport_declared":p.portfolio.has_transport(),"requires_publication":p.require_trigger});
+                let role=if p.native(){format!("{}:0",p.role)}else{p.role.clone()};
+                match p.realized(&role, &selected.domain, selected.menu.as_ref())? {
+                    Some(menu) => {
+                        output["unavailable"] = json!(menu.unavailable(view, &selected.domain)?);
+                        menu.book_evidence(view, &selected.domain)
+                    }
+                    None => Ok(Vec::new()),
+                }
+            });
+        if p.group.is_some() {
+            let mut refusals =
+                std::collections::BTreeMap::<&str, std::collections::BTreeMap<&str, usize>>::new();
+            for row in &candidates {
+                if let Some(reason) = row["refused"].as_str() {
+                    *refusals
+                        .entry(row["stage"].as_str().ok_or("unscoped refusal")?)
+                        .or_default()
+                        .entry(reason)
+                        .or_default() += 1;
+                }
+            }
+            let rejected: usize = refusals
+                .get("membership")
+                .into_iter()
+                .flat_map(|r| r.values())
+                .sum();
+            let eligible = match output["population"]["claims"].as_u64() {
+                Some(n) => usize::try_from(n).map_err(|_| "population overflow")?,
+                None => 0,
+            };
+            output["census"] = json!({"eligible":eligible,"refused":rejected,"candidates":eligible+rejected,"by_stage_and_reason":refusals});
+        }
+        output["candidates"] = json!(candidates);
         match ready {
             Ok(v) => output["book_evidence"] = json!(v),
             Err(e) => output["refused"] = json!(e),
         }
         Ok(output)
+    }
+    /// Verify actual commitments without generating the next forecast. A
+    /// retired calendar can be audited after expiry but never backfilled.
+    pub fn reconcile_rolling(&self, journal: &mut Journal) -> Result<u64, String> {
+        let Source::Rolling(p) = &self.source else {
+            return Err("rolling plan required".into());
+        };
+        journal.train_through_tail(p.learning_rate)?;
+        let mut history = std::collections::BTreeMap::new();
+        let mut next = 0u64;
+        for e in journal.entries() {
+            let i = &e.issue;
+            let Some(o) = i
+                .manifest
+                .observation
+                .as_ref()
+                .filter(|o| o.plan_sha256 == self.identity.0)
+            else {
+                continue;
+            };
+            let slot = p.slot(&o.role)?;
+            let prior = history.insert(slot, (o.before_ns, i.manifest_sha256));
+            let index = p.index(i.wall_ns)?;
+            let (start, end) = p.window(index)?;
+            if i.wall_ns < start
+                || i.wall_ns >= end
+                || o.before_ns != end
+                || prior.is_some_and(|(t, _)| t >= end)
+                || i.manifest.calibration.as_ref().is_none_or(|c| {
+                    c.previous != prior.map(|(_, d)| d)
+                        || c.protocol != protocol(&self.identity.0, &o.role)
+                })
+            {
+                return Err("disconnected rolling history".into());
+            }
+            // Slot zero is the continuous calendar. Further slots exist
+            // only in windows with additional simultaneous cohorts.
+            if slot == 0 {
+                if next != index {
+                    return Err("missing primary rolling issue".into());
+                }
+                next = next.checked_add(1).ok_or("calendar overflow")?;
+            } else if index.checked_add(1) != Some(next) {
+                return Err("cohort without primary receipt".into());
+            }
+        }
+        Ok(p.window(next)?.1)
     }
     /// Advance the same learner used to issue. A restart replays each lesson
     /// at its first complete grade, not in a batch chosen at restart time.
@@ -615,6 +875,7 @@ impl Program {
             return Err("a rolling schedule is required".into());
         };
         let trained = journal.train_through_tail(p.learning_rate)?;
+        // Register only against an intact chronological prefix.
         let desk = journal.desk();
         let cut = desk.view().cut_u64();
         let now = desk
@@ -622,6 +883,82 @@ impl Program {
             .last_stamp()
             .ok_or("no portfolio clock")?
             .wall_ns;
+        if let Some(g) = p.group.as_ref().filter(|g| g.native) {
+            if now < p.first_ns {
+                return Ok((cut, trained, None));
+            }
+            let elapsed = now - p.first_ns;
+            if elapsed % p.period_ns
+                >= p.cadence_ns * p.windows_per_period.checked_sub(1).ok_or("calendar")?
+                    + p.width_ns
+            {
+                return Ok((cut, trained, None));
+            }
+            let index = p.index(now)?;
+            let (_, end) = p.window(index)?;
+            if now >= end {
+                return Ok((cut, trained, None));
+            }
+            let mut history = std::collections::BTreeMap::new();
+            let mut first_unissued = 0u64;
+            for entry in journal.entries() {
+                let i = &entry.issue;
+                let Some(o) = i
+                    .manifest
+                    .observation
+                    .as_ref()
+                    .filter(|o| o.plan_sha256 == self.identity.0)
+                else {
+                    continue;
+                };
+                let slot = p.slot(&o.role)?;
+                if slot == 0 {
+                    if p.index(i.wall_ns)? != first_unissued {
+                        return Err("missing primary native receipt".into());
+                    }
+                    first_unissued = first_unissued.checked_add(1).ok_or("calendar overflow")?;
+                }
+                let prior = history.insert(slot, (o.before_ns, i.manifest_sha256));
+                if p.window(p.index(i.wall_ns)?)?.1 != o.before_ns
+                    || prior.is_some_and(|(t, _)| t >= o.before_ns)
+                    || i.manifest
+                        .calibration
+                        .as_ref()
+                        .is_none_or(|c| c.previous != prior.map(|(_, d)| d))
+                {
+                    return Err("disconnected native portfolio receipts".into());
+                }
+            }
+            if index > first_unissued {
+                return Err(format!("missed native rolling issue {first_unissued}"));
+            }
+            let mut report = Vec::new();
+            let sets = g.cohorts(p, desk.view(), end, &mut report)?;
+            if sets.is_empty() {
+                return Err(format!("no native cohort at {cut}: {report:?}"));
+            }
+            for (i, selected) in sets.into_iter().enumerate() {
+                let slot = u64::try_from(i).map_err(|_| "role index")?;
+                let prior = history.get(&slot);
+                if prior.is_some_and(|(t, _)| *t == end) {
+                    continue;
+                }
+                let role = format!("{}:{i}", p.role);
+                return Ok((
+                    cut,
+                    trained,
+                    Some(p.forecast(
+                        desk,
+                        self.identity,
+                        &role,
+                        prior.map(|(_, d)| *d),
+                        end,
+                        selected,
+                    )?),
+                ));
+            }
+            return Ok((cut, trained, None));
+        }
         let mut count = 0u64;
         let mut prior = None;
         for entry in journal.entries() {

@@ -101,6 +101,7 @@ struct Cohort {
 }
 struct Arm {
     id: [u8; 32],
+    weight: Q,
     observation_ns: u64,
     // The binder must reproduce both the price and the public event on
     // the exact archived issue. Failed starts stay in the denominator.
@@ -111,6 +112,13 @@ fn instructions(legs: &[Leg]) -> Vec<(Instruction, Liquidity)> {
         .map(|l| (Instruction::from(l), l.liquidity))
         .collect()
 }
+pub(super) fn joint_tag(tags: &[String]) -> Result<String, String> {
+    Ok(format!(
+        "joint:{}",
+        serde_json::to_string(tags).map_err(|e| e.to_string())?
+    ))
+}
+type Incidence = BTreeMap<String, (String, view::Key)>;
 struct Commitment {
     start: u64,
     wall: u64,
@@ -122,11 +130,13 @@ struct Commitment {
     plan: [u8; 32],
     estimator: [u8; 32],
     arms: BTreeMap<String, Arm>,
+    native: Option<Incidence>,
 }
 #[derive(Default)]
 pub(crate) struct Panel {
     seen: BTreeSet<[u8; 32]>,
     registrations: BTreeMap<[u8; 32], u64>,
+    shapes: BTreeMap<[u8; 32], BTreeMap<[u8; 32], u64>>,
     history: BTreeMap<[u8; 32], Cohort>,
     active: BTreeSet<[u8; 32]>,
     issues: BTreeMap<u64, Commitment>,
@@ -213,7 +223,8 @@ impl Panel {
             .map_err(|e| e.to_string())?;
         let plan = Program::parse(&bytes)?;
         let roles = plan.role_count();
-        let Some(design) = plan.responses(&obs.role)? else {
+        let native = plan.native_menu();
+        let Some(design) = plan.responses(obs, &m.domain)? else {
             return Ok(());
         };
         let Some(transfer) = design.transport else {
@@ -228,7 +239,11 @@ impl Panel {
         // Simultaneous public-survival and realized-treatment tests, divided
         // before observing a single labelled outcome in this plan.
         let count = roles
-            .checked_mul(design.baskets.len())
+            .checked_mul(if obs.menu.is_some() {
+                1
+            } else {
+                design.baskets.len()
+            })
             .and_then(|n| n.checked_mul(2))
             .ok_or("family size overflow")?;
         // Telescope across *all* original registrations, not the plans which
@@ -243,7 +258,16 @@ impl Panel {
             .mul(&Q::from_u64(rank.checked_add(1).ok_or("plan count")?));
         let alpha =
             proposer::qmath::q_div(&number(&family.risk)?, &divisor).map_err(|e| e.to_string())?;
+        // Half for explicit ranks and half for all subsets. Distinct
+        // singleton ranks have weights 1/(k(k+1)) summing to <=1, so the
+        // sum of products over nonempty subsets of size >=2 is <=e-2<1.
+        let alpha = if native {
+            proposer::qmath::q_div(&alpha, &Q::from_u64(2)).map_err(|e| e.to_string())?
+        } else {
+            alpha
+        };
         let mut c = Commitment {
+            native: native.then(Incidence::new),
             start: now,
             wall,
             run: run.ok_or("no run for transport")?,
@@ -270,6 +294,21 @@ impl Panel {
                 ))
                 .map_err(|e| e.to_string())?,
             );
+            // Charge each new rank/shape once before it produces a label.
+            // Sum 1/[k(k+1)] over all first appearances is one, even if
+            // tomorrow's menu contains a different number of alternatives.
+            let weight = if obs.menu.is_some() {
+                let shapes = self.shapes.entry(c.plan).or_default();
+                let next = u64::try_from(shapes.len())
+                    .map_err(|_| "arm index overflow")?
+                    .checked_add(1)
+                    .ok_or("arm index overflow")?;
+                let k = Q::from_u64(*shapes.entry(id).or_insert(next));
+                proposer::qmath::q_div(&Q::one(), &k.mul(&k.add(&Q::one())))
+                    .map_err(|e| e.to_string())?
+            } else {
+                Q::one()
+            };
             let cohort = self.history.entry(id).or_default();
             let binding = if cohort.pending.is_some() {
                 Err("overlapping opportunity window".into())
@@ -323,11 +362,34 @@ impl Panel {
                 cohort.trials.push(row);
                 start
             };
+            if let (Some(incidence), Ok(rows)) = (&mut c.native, &binding) {
+                if let [(instruction, Liquidity::Marketable)] = rows.as_slice() {
+                    use exact::name::{Agreement, Scoped};
+                    let key = &instruction.listing;
+                    let view = desk.view();
+                    let id = Agreement::of(Scoped::of(&key.0, &key.1));
+                    let book = view
+                        .execution_book(
+                            &instruction.origin,
+                            &id,
+                            &view.current_utc().ok_or("missing exposure clock")?,
+                        )
+                        .ok_or("missing exposure book")?;
+                    incidence.insert(
+                        b.tag.clone(),
+                        (
+                            instruction.origin.clone(),
+                            view::scoped_key(book.authority.listing.id()),
+                        ),
+                    );
+                }
+            }
             if c.arms
                 .insert(
                     b.tag,
                     Arm {
                         id,
+                        weight,
                         observation_ns,
                         binding,
                     },
@@ -364,6 +426,58 @@ impl Panel {
         {
             return Err("foreign execution plan or clock".into());
         }
+        if let Some(("joint", tags)) = action.tag.split_once(':').filter(|_| c.native.is_some()) {
+            let labels: Vec<String> = serde_json::from_str(tags).map_err(|e| e.to_string())?;
+            if labels.len() < 2
+                || labels.len() != action.legs.len()
+                || joint_tag(&labels)? != action.tag
+            {
+                return Err("invalid native portfolio shape".into());
+            }
+            if c.run != run {
+                return Err("joint evidence interrupted by restart".into());
+            }
+            let mut weight = Q::one();
+            let mut books = BTreeSet::new();
+            for (tag, leg) in labels.iter().zip(&action.legs) {
+                let arm = c.arms.get(tag).ok_or("unregistered native constituent")?;
+                let book = c
+                    .native
+                    .as_ref()
+                    .and_then(|m| m.get(tag))
+                    .ok_or("unobserved native constituent")?;
+                if !books.insert(book)
+                    || arm.observation_ns != c.transfer.arrival_ns
+                    || arm.binding.as_ref().map_err(Clone::clone)?
+                        != &instructions(std::slice::from_ref(leg))
+                {
+                    return Err("foreign or overlapping joint exposure".into());
+                }
+                weight = weight.mul(&arm.weight);
+            }
+            let id = sha256_bytes(
+                &serde_json::to_vec(&(
+                    "joint marketability",
+                    c.protocol,
+                    &action.tag,
+                    c.transfer.arrival_ns,
+                ))
+                .map_err(|e| e.to_string())?,
+            );
+            let trials = self.joint_trials(issue.seq, &labels, c, id)?;
+            let rules = action.legs.iter().map(|l| &l.liquidity).collect();
+            return c.price(
+                &trials,
+                issue.manifest.cut,
+                pins,
+                Sample {
+                    id: &id,
+                    weight: &weight,
+                    observation_ns: &c.transfer.arrival_ns,
+                    rules,
+                },
+            );
+        }
         let arm = c.arms.get(&action.tag).ok_or("unbound tag")?;
         if arm.binding.as_ref().map_err(Clone::clone)? != &instructions(&action.legs) {
             return Err("order or evidence rule differs from issuance".into());
@@ -387,6 +501,7 @@ impl Panel {
         }
         let Arm {
             id,
+            weight,
             binding,
             observation_ns,
         } = c.arms.get(tag).ok_or("missing public arm")?;
@@ -403,11 +518,102 @@ impl Panel {
             .trials;
         let end = population.partition_point(|t| t.decision_seq < seq);
         let rows = &population[..end];
+        c.price(
+            rows,
+            cut,
+            pins,
+            Sample {
+                id,
+                weight,
+                observation_ns,
+                rules,
+            },
+        )
+    }
+
+    /// Joint survival is an intersection on *one* prospectively observed
+    /// receipt interval. Never multiply probabilities. An unobservable start
+    /// is a failure, not a reason to remove that trial. Distinct physical
+    /// books have disjoint demands, hence the conjunction is sufficient.
+    fn joint_trials(
+        &self,
+        seq: u64,
+        labels: &[String],
+        current: &Commitment,
+        id: [u8; 32],
+    ) -> Result<Vec<ReleaseTrial>, String> {
+        let mut rows = Vec::new();
+        for (&at, c) in self.issues.range(..seq) {
+            if c.plan != current.plan
+                || c.protocol != current.protocol
+                || !labels.iter().all(|l| c.arms.contains_key(l))
+            {
+                continue;
+            }
+            let incidence = c
+                .native
+                .as_ref()
+                .ok_or("unregistered historical exposure family")?;
+            let mut row = ReleaseTrial {
+                decision_seq: at,
+                arm: id,
+                treatment: c.plan,
+                horizon_ns: c.transfer.arrival_ns,
+                observed_at: at.checked_add(1).ok_or("invalid observation cut")?,
+                success: true,
+            };
+            let mut used = BTreeSet::new();
+            for label in labels {
+                let arm = &c.arms[label];
+                if !incidence.get(label).is_some_and(|b| used.insert(b)) || arm.binding.is_err() {
+                    row.success = false;
+                    continue;
+                }
+                let trials = &self
+                    .history
+                    .get(&arm.id)
+                    .ok_or("missing native exposures")?
+                    .trials;
+                let t = &trials[trials
+                    .binary_search_by_key(&at, |v| v.decision_seq)
+                    .map_err(|_| "missing same-cut trial")?];
+                if t.arm != arm.id || t.treatment != c.plan || t.horizon_ns != row.horizon_ns {
+                    return Err("mismatched joint observation".into());
+                }
+                row.success &= t.success;
+                row.observed_at = row.observed_at.max(t.observed_at);
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+struct Sample<'a> {
+    id: &'a [u8; 32],
+    weight: &'a Q,
+    observation_ns: &'a u64,
+    rules: Vec<&'a Liquidity>,
+}
+impl Commitment {
+    fn price(
+        &self,
+        rows: &[ReleaseTrial],
+        cut: u64,
+        pins: &[[u8; 32]],
+        sample: Sample<'_>,
+    ) -> Result<Transport, String> {
+        let c = self;
+        let Sample {
+            id,
+            weight,
+            observation_ns,
+            rules,
+        } = sample;
         if rows.iter().any(|t| t.observed_at > cut) {
             return Err("unresolved exposure at forecast cut".into());
         }
         let pinned = pins.binary_search(&c.plan).is_ok();
-        let alpha = c.alpha.clone();
+        let alpha = c.alpha.mul(weight);
         let average = success::lower(rows, *id, c.plan, *observation_ns, &alpha)?;
         let mass = average.sub(&c.transfer.discount()?).max(&Q::zero());
         let deadline = c
@@ -467,11 +673,13 @@ mod tests {
                 protocol: [2; 32],
                 plan,
                 estimator: [1; 32],
+                native: None,
                 arms: BTreeMap::from([(
                     tag.into(),
                     Arm {
                         id,
                         observation_ns: 4,
+                        weight: Q::one(),
                         binding: Ok(Vec::new()),
                     },
                 )]),

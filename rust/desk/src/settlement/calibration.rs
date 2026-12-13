@@ -63,9 +63,28 @@ impl CalibrationStep {
                     .then_some(i)
             })
             .collect();
-        if compatible.is_empty() {
+        let compatible = if let Some(residual) = self
+            .issue
+            .manifest
+            .observation
+            .as_ref()
+            .and_then(|o| o.menu.as_ref()?.residual_grade)
+        {
+            if residual >= rows.len() {
+                return Err("missing adverse scoring grade".into());
+            }
+            // A partial determination may rule out every ordinary cell, but
+            // it cannot release the calibration stake before the last grade.
+            if compatible.is_empty() {
+                vec![residual]
+            } else {
+                compatible
+            }
+        } else if compatible.is_empty() {
             return Err("settlement outside native domain".into());
-        }
+        } else {
+            compatible
+        };
         let release = self.resolved.iter().try_fold(0, |last, grade| {
             grade.as_ref().map(|(seq, _)| last.max(*seq))
         });

@@ -179,6 +179,16 @@ impl SessionDecoder {
         Self::default()
     }
 
+    /// Correlate native requests to their own tape coordinates. Without
+    /// these coordinates a stateless decoding cannot issue keeper reports.
+    pub fn receipt_context(&mut self,run:Option<(u64,u64)>,seq:u64,stamp:view::Stamp){
+        self.tws_v228.reports.at(run,seq,stamp);
+    }
+    pub fn keeper_deliveries(&mut self,view:&mut view::View)->Vec<view::state::keeper::Delivery>{
+        let (retired,deliveries)=self.tws_v228.reports.take();
+        if let Some(stream)=retired {view.retire_keeper_stream("ibkr",stream);}
+        deliveries
+    }
     /// Observe any outbound (`Direction::Out`) wire frame to update protocol session bindings
     /// (e.g., request-scoped `req_id -> contract` subscriptions and Kalshi `use_yes_price` mode).
     pub fn observe_outbound(

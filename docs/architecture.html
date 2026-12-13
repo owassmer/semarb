@@ -439,7 +439,7 @@
     <ul>
       <li><b>Local IBKR live desk</b>: launchd runs <code>com.semarb.live-desk</code> with one pinned release, one private tape and one subscription allocation.</li>
       <li><b>the custodian</b> (<code>capture</code>): the only process with keys and sockets. It runs the recording set, carries the keeper's reads and every admitted act, and writes the tape.</li>
-      <li><b>Policy consumer</b>: <code>desk decide TAPE --live</code> reconstructs the committed prefix, then follows direct sequenced receipts. It can restart independently without reallocating subscriptions. This service has no trading word or dispatch flag.</li>
+      <li><b>Policy consumer</b>: <code>desk decide TAPE --live</code> reconstructs the committed prefix, then follows direct sequenced receipts. It can restart independently without reallocating subscriptions. The standing mandate binds the execution plan and verifier to the same custody history; the supervisor enables persistent decisions and dispatch together.</li>
       <li><b>judge</b>: System One's model calls. It reads the tape read-only, holds only the model endpoint's key, and writes readings and a call memo under <code>data/reading/</code> (derived state and a cache, never evidence).</li>
       <li><b>Storage</b>: <code>/Volumes/SemArbTape</code> (private persistent tape), <code>data/live-desk</code> (release binaries, source bundle, demand and service logs)</li>
     </ul>
@@ -558,7 +558,7 @@ const NODES = {
     lives: "rows/evidence (documents); served versions as entries on the tape",
     owner: "alfa (documents by URL); romeo and lima" },
   B4: { band: "Custody", title: "supervisor (launchd)",
-    what: "A launchd user agent owns one IBKR acquisition process and its read-only policy consumer. Both use the same release and tape.",
+    what: "A launchd user agent owns the IBKR custodian, prospective issuer and policy consumer. All use the same release and tape.",
     laws: ["Only the custodian holds broker credentials and the writer lock.",
            "The policy process reconnects from recorded evidence, never across a gap.",
            "Stop the old writer cleanly before replacing it; never compete for native depth lines."],

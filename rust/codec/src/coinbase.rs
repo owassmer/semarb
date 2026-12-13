@@ -267,7 +267,7 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
             // contract root unit is not a spot asset transfer.
             if !code.is_empty() {
                 params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"quantity", role)),
+                    quantity: Quantity::of(Scoped::of(b"term", role)),
                     value: ParamValue::Asset { asset: asset(code) },
                 });
             }
@@ -1105,7 +1105,8 @@ mod tests {
         for (event, quote) in rows.iter().zip(["USD", "USDC"]) {
             let Event::ListingDeclared { params, .. } = event else { panic!("not a listing") };
             for (role, code) in [("base_currency", "BTC"), ("quote_currency", quote)] {
-                assert!(params.iter().any(|p| p.quantity.id().code() == role.as_bytes()
+                assert!(params.iter().any(|p| p.quantity.id().registry() == b"term"
+                    && p.quantity.id().code() == role.as_bytes()
                     && matches!(&p.value, ParamValue::Asset { asset: a } if *a == asset(code))));
             }
             assert!(params.iter().any(|p| matches!(&p.value, ParamValue::Quantity { quantity }

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod depth;
+pub mod keeper;
 pub use depth::DepthSide;
 mod recovery;
 pub use recovery::{CapitalRelease, ClaimCash};
@@ -1292,6 +1293,7 @@ pub struct View {
     /// Account-private terms keyed strictly by `(origin, account, scope_key)` — never merged into
     /// public `agreements` or `resolved_listing()`.
     account_terms: BTreeMap<AccountTermKey, AgreementEntry>,
+    keeper_reports: keeper::Reports,
     /// Account-private lifecycle transitions (e.g. order-group updates) keyed strictly by
     /// `(origin, account, target_key)` — never merged into public `lifecycle_signals`.
     account_lifecycles: BTreeMap<AccountTermKey, Vec<LifecycleRecord>>,
@@ -4311,12 +4313,22 @@ impl View {
                                 .is_some_and(|s| completion.sources.contains(s))
                     })
         });
-        let same = |seq: Option<u64>| seq.filter(|&s| Some(s) == total);
+        // A report identifies split observations, not a joint ledger
+        // horizon. Require that the independent history evidence itself
+        // includes the coordinate's original and closes after the report.
+        let report = self.summary_delivery(ledger).filter(|s| Some(s.total.seq) == total);
+        let completion=ledger.active_inception_completion.and_then(|id|ledger.inception_completions.get(&id));
+        let covered = |seq:Option<u64>, row:Option<&keeper::Record>| seq.filter(|&cut| {
+            if Some(cut)==total {return true;}
+            let (Some(batch),Some(field),Some(history))=(report,row,completion) else{return false};
+            field.seq==cut && history.first_received_cut>=batch.window.end.seq && ledger.attestation_sources.get(&cut).is_some_and(|source|
+                source.digest==field.digest && history.sources.contains(source) && self.retained_account_evidence(source).is_some())
+        });
         KeeperCoverage {
             total,
-            available: same(ledger.available_cut),
-            hold: same(ledger.hold_cut),
-            net_liquidation: same(ledger.net_liquidation_cut),
+            available: covered(ledger.available_cut, report.map(|s|&s.available)),
+            hold: covered(ledger.hold_cut,None),
+            net_liquidation: covered(ledger.net_liquidation_cut, report.and_then(|s|s.net_liquidation.as_ref())),
             inventory,
         }
     }
@@ -5161,6 +5173,7 @@ impl View {
     /// connection, promoting the freshest surviving alternate socket book if one exists or retiring
     /// the listing's full book until a fresh snapshot arrives.
     pub fn retire_stream_books(&mut self, origin: &str, stream_id: u64) -> usize {
+        self.keeper_reports.retire(origin,stream_id);
         self.top_quotes.retain(|(o,_),q| o != origin || q.stream_id != stream_id);
         let start = (origin.to_owned(), stream_id, (vec![], vec![]));
         let affected: Vec<_> = self
@@ -5237,6 +5250,7 @@ impl View {
         self.top_quotes.clear();
         self.open_rfqs.clear();
         self.order_addresses.clear();
+        self.keeper_reports=keeper::Reports::default();
         removed
     }
 

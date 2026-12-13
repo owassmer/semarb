@@ -5,14 +5,15 @@ use super::{
     gunzip_strict, percent_encode_query, record_http_body, AsyncTapeSink, FeedManifestSpec,
     KeepAlivePool, Priority, RateGovernor, StopSignal, TrustStore,
 };
+pub use codec::ibkr_public::CATALOG;
+use codec::ibkr_public::{index, is_index, ROOT};
+#[cfg(test)]
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
-const ROOT: &str = "/tws.proxy/public/forecasttrader/prediction/";
-pub const CATALOG: &str = "rest/prediction/catalog";
 const CONTRACTS: &str = "rest/prediction/contract/list:FORECASTX:";
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq)]
 enum Request {
@@ -30,14 +31,7 @@ impl Request {
         }
     }
     fn declared(channel: &str, path: &str) -> Result<Self, String> {
-        if channel == CATALOG
-            && (path == format!("{ROOT}contract/marketing")
-                || path.split_once("?prefix=").is_some_and(|(base, query)| {
-                    base == format!("{ROOT}product/search")
-                        && !query.is_empty()
-                        && query.split_once('&').is_none()
-                }))
-        {
+        if channel == CATALOG && is_index(path) {
             return Ok(Self::Index(path.to_owned()));
         }
         let (_, raw) = channel
@@ -55,44 +49,10 @@ impl Request {
         Ok(product)
     }
 }
-fn product(row: &Value, field: &str, links: &mut BTreeSet<Request>) -> Result<(), String> {
-    let venue = row["exchange"].as_str().ok_or("missing product exchange")?;
-    if venue == "FORECASTX" {
-        let raw = row[field]
-            .as_i64()
-            .filter(|i| *i > 0)
-            .ok_or("invalid product conid")?;
-        let id = i32::try_from(raw).map_err(|e| e.to_string())?;
-        links.insert(Request::Product(id));
-    }
-    Ok(())
-}
 fn links(body: &[u8]) -> Result<BTreeSet<Request>, String> {
-    let j: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    let mut found = BTreeSet::new();
-    let mut names = BTreeSet::new();
-    match (j.get("complex_products"), j.get("contracts")) {
-        (Some(Value::Array(groups)), None) => {
-            for g in groups {
-                let rows = g["products"].as_array().ok_or("no component products")?;
-                for row in rows {
-                    product(row, "conid", &mut found)?;
-                }
-                names.insert(g["name"].as_str().ok_or("missing product name")?);
-            }
-        }
-        (None, Some(Value::Array(contracts))) => {
-            for c in contracts {
-                product(c, "product_conid", &mut found)?;
-                names.insert(c["product_name"].as_str().ok_or("missing marketed name")?);
-            }
-        }
-        _ => return Err("unknown or ambiguous public index layout".into()),
-    }
-    for name in names {
-        if name.trim().is_empty() {
-            return Err("empty product label".into());
-        }
+    let catalog = index(body)?;
+    let mut found: BTreeSet<_> = catalog.products.into_iter().map(Request::Product).collect();
+    for name in catalog.names {
         // The public search grammar accepts at most 32 characters (HTTP 400
         // at 33). Broaden only the query; keep all returned names and conids.
         let prefix: String = name.chars().take(32).collect();
@@ -186,8 +146,8 @@ pub fn run(
                         &writer,
                         &stop,
                         stream_id,
-                        "issuer_document",
-                        &format!("https://{host}{path}"),
+                        &origin,
+                        &format!("{CATALOG}:https://{host}{path}"),
                         "",
                         status,
                         body,
@@ -264,6 +224,24 @@ mod tests {
             let marketing =
                 raw("3a3e7f3cace2545b02452fab48df20546015ee25436946084630b7e63e9dc61b.json");
             let from_index = links(&marketing).unwrap();
+            for (suffix, body) in [
+                ("contract/marketing", &marketing),
+                ("product/search?prefix=New", &search),
+            ] {
+                let route = format!("{CATALOG}:https://www.interactivebrokers.com{ROOT}{suffix}");
+                assert!(codec::decode_frame("ibkr-public", &route, "", 1, body)
+                    .unwrap()
+                    .is_empty());
+                assert!(!codec::frame_is_rolling_market_data(
+                    "ibkr-public",
+                    &route,
+                    "",
+                    200,
+                    body
+                ));
+                assert!(codec::decode_frame("ibkr-public", &route, "private", 1, body).is_err());
+                assert!(codec::decode_frame("ibkr-public", &route, "", 1, b"{}").is_err());
+            }
             let index: Value = serde_json::from_slice(&marketing).unwrap();
             for c in index["contracts"].as_array().unwrap() {
                 let id = i32::try_from(c["product_conid"].as_i64().unwrap()).unwrap();

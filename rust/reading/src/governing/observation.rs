@@ -220,6 +220,13 @@ impl Basis {
         Ok(out)
     }
     pub(super) fn tagged(&self, graph: &Graph, world: &Bindings) -> Result<Awards, String> {
+        self.specialize_report(graph, world)?.evaluate(world)
+    }
+    pub(super) fn specialize_report(
+        &self,
+        graph: &Graph,
+        world: &Bindings,
+    ) -> Result<Graph, String> {
         let [flow] = graph.flows.as_slice() else {
             return Err("expected a single tagged implication".into());
         };
@@ -261,6 +268,6 @@ impl Basis {
         let mut specialized = graph.clone();
         specialized.flows[0].when = (**guard).clone();
         specialized.requirements[0].when = (**guard).clone();
-        specialized.evaluate(world)
+        Ok(specialized)
     }
 }

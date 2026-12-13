@@ -712,11 +712,11 @@ impl HistoryCompiler {
             if !inventory.has_position_inventory {
                 continue;
             }
-            if ledger.inventory_cut == ledger.covered_inventory_cut
-                && ledger
-                    .inventory_cut
-                    .is_some_and(|cut| cut >= inventory.source_cut)
-            {
+            // Never relabel a later independent enumeration as part of
+            // an earlier history merely because both inventories were empty.
+            if ledger.inventory_cut.is_some_and(|cut| {
+                cut > inventory.source_cut || (cut == inventory.source_cut && ledger.covered_inventory_cut == Some(cut))
+            }) {
                 continue;
             }
             let mut histories = Vec::new();

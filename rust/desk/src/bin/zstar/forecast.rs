@@ -92,7 +92,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
                 let issue = &entry.issue;
                 let books:Vec<_>=entry.markets.iter().map(|m|json!({"claim":m.claim,"origin":m.origin,"seq":m.seq,"bid":m.bid.as_ref().map(level),"ask":m.ask.as_ref().map(level)})).collect();
                 let mut report = json!({"manifest_sha256":digest_hex(&issue.manifest_sha256),"issued_seq":issue.seq,"issued_wall_ns":issue.wall_ns,"manifest":issue.manifest,"books":books,"first_usable":entry.first_usable,"resolved":entry.resolved.iter().map(|r|r.as_ref().map(|(seq,q)|json!([seq,ratio(q)]))).collect::<Vec<_>>()});
-                if let Some(grades) = entry.grades() {
+                if let Some(grades) = entry.scoring_grade() {
                     let score = Score::joint(&entry.forecast, &grades, terms)?;
                     report["joint"] = score_json(score);
                     if let Some(market) = &issue.manifest.market {

@@ -1,0 +1,417 @@
+//! Public market projection for a whole ordered roster. A member of ten
+//! discovery groups is still one claim. A displayed alias is still one
+//! physical level. Cash aggregates by exact asset only; no currency or
+//! private funding estimate is an input to the observation population.
+use super::*;
+use crate::economic::valuation::{Frontier, Publications};
+use exact::{liquidity::RouteUse, name::Scoped, num::Cmp};
+use std::cell::OnceCell;
+use view::liquidity::BookObservation;
+
+#[path = "economic_roster.rs"]
+mod search;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub origin: String,
+    pub side: Side,
+    pub book_seq: u64,
+    /// Grid limit reaching the native level. The marginal price is separate.
+    pub limit: Q,
+    pub price: Q,
+    pub capacity: Q,
+    /// Total through this limit, including other levels rounding to the same tick.
+    pub cumulative: Q,
+    pub lot: Q,
+    pub canonical: Key,
+    pub resource_id: u64,
+    pub route_id: u64,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    pub listing: Key,
+    pub origin: String,
+    pub side: Side,
+    pub quantity: Q,
+    pub limit: Q,
+}
+pub struct Roster {
+    pub debits: BTreeMap<Key, Q>,
+    pub books: Vec<u64>,
+    pub evidence: Vec<u64>,
+    pub publication: Option<Trigger>,
+    pub receipt: Value,
+}
+#[derive(Default)]
+struct Member {
+    authority: OnceCell<Result<Vec<SourceVersion>, String>>,
+    terms: BTreeMap<String, Result<ResolvedVenueTerms, String>>,
+    offers: Vec<Offer>,
+}
+
+pub struct Binder<'a> {
+    pub(super) view: &'a View,
+    pub(super) inventory: &'a LiquidityInventory,
+    pub(super) publications: Publications<'a>,
+    members: BTreeMap<Key, Member>,
+}
+fn agreement(k: &Key) -> Agreement {
+    Agreement::of(Scoped::of(&k.0, &k.1))
+}
+fn seq(m: &Mag) -> Result<u64, String> {
+    match m {
+        Mag::Small { value } => Ok(*value),
+        Mag::Wide { .. } => Err("record exceeds physical sequence".into()),
+    }
+}
+
+impl<'a> Binder<'a> {
+    pub fn new(view: &'a View, frontier: &'a Frontier) -> Result<Self, String> {
+        if frontier.cut != view.cut_u64() {
+            return Err("stale discovery cut".into());
+        }
+        let mut binder = Self::from_inventory(view, &frontier.inventory)?;
+        for root in frontier
+            .domain
+            .groups
+            .keys()
+            .filter(|a| a.kind == latent::discovery::Kind::Listing)
+        {
+            binder.members.entry(root.key.clone()).or_default();
+        }
+        Ok(binder)
+    }
+    pub(super) fn from_inventory(
+        view: &'a View,
+        inventory: &'a LiquidityInventory,
+    ) -> Result<Self, String> {
+        let mut members = BTreeMap::<Key, Member>::new();
+        for (origin, id) in inventory.eligible_listings() {
+            let key = scoped_key(id.id());
+            let member = members.entry(key).or_default();
+            let terms = public_terms(view, origin, &view.listing(id).ok_or("foreign offer")?);
+            if let Ok(t) = &terms {
+                let at = view.current_utc().ok_or("missing public clock")?;
+                let book = view
+                    .execution_book(origin, id, &at)
+                    .ok_or("retired quote authority")?;
+                let evidence = BookObservation::of(book.authority);
+                let start = member.offers.len();
+                for binding in inventory.routes_for(origin, id) {
+                    let route = inventory
+                        .route_capacity(binding.id)
+                        .ok_or("route outside inventory")?;
+                    if binding.authoritative != evidence
+                        || binding.mirror.as_deref() != book.mirror.as_ref()
+                    {
+                        return Err("quote source changed".into());
+                    }
+                    let side = binding.key.side;
+                    if side == Side::Sell && !t.admits_sell {
+                        continue;
+                    }
+                    let limit = match side {
+                        Side::Buy => Rounding::Up,
+                        Side::Sell => Rounding::Down,
+                    }
+                    .apply(&t.price_tick, &binding.key.price);
+                    member.offers.push(Offer {
+                        origin: origin.to_owned(),
+                        side,
+                        book_seq: evidence.cut,
+                        limit,
+                        price: binding.key.price.clone(),
+                        capacity: route.capacity.clone(),
+                        cumulative: Q::zero(),
+                        lot: t.least_fill.to_q(),
+                        canonical: scoped_key(binding.authoritative.listing.id()),
+                        resource_id: route.resource_id,
+                        route_id: route.id,
+                    });
+                }
+                let levels = &mut member.offers[start..];
+                levels.sort_by(|a, b| {
+                    (a.side == Side::Sell)
+                        .cmp(&(b.side == Side::Sell))
+                        .then_with(|| {
+                            let order = proposer::qmath::q_cmp(&a.price, &b.price);
+                            if a.side == Side::Buy {
+                                order
+                            } else {
+                                order.reverse()
+                            }
+                        })
+                });
+                // Matching a cut number alone cannot equate different tapes.
+                // Check the priced side against its original canonical ladder,
+                // including the actual quantity and physical resource index.
+                for side in [Side::Buy, Side::Sell] {
+                    if side == Side::Sell && !t.admits_sell {
+                        continue;
+                    }
+                    let (canonical, _) = book.canonical(side, &Q::zero());
+                    let mut source = match canonical {
+                        Side::Buy => book.authority.asks.iter(),
+                        Side::Sell => book.authority.bids.iter(),
+                    };
+                    for offer in levels.iter().filter(|o| o.side == side) {
+                        let v = source.next().ok_or("extra physical level")?;
+                        let (_, px) = book.canonical(side, &offer.price);
+                        let index = usize::try_from(
+                            offer
+                                .resource_id
+                                .checked_sub(1)
+                                .ok_or("bad resource ordinal")?,
+                        )
+                        .map_err(|_| "resource index overflow")?;
+                        let binding = inventory
+                            .resource_bindings
+                            .get(index)
+                            .ok_or("missing resource binding")?;
+                        let resource = inventory
+                            .resources
+                            .get(index)
+                            .ok_or("missing resource capacity")?;
+                        if px != v.price
+                            || v.qty != offer.capacity
+                            || resource.capacity != v.qty
+                            || resource.id != offer.resource_id
+                            || binding.id != resource.id
+                            || binding.observation != evidence
+                            || binding.key.origin != origin
+                            || binding.key.canonical_listing != book.authority.listing
+                            || binding.key.canonical_price != px
+                            || binding.key.canonical_side != canonical
+                        {
+                            return Err("foreign physical liquidity".into());
+                        }
+                    }
+                    if source.next().is_some() {
+                        return Err("missing physical level".into());
+                    }
+                }
+                let mut i = 0;
+                let mut sum = Q::zero();
+                while i < levels.len() {
+                    if i > 0 && levels[i - 1].side != levels[i].side {
+                        sum = Q::zero();
+                    }
+                    let mut j = i;
+                    while j < levels.len()
+                        && levels[j].side == levels[i].side
+                        && levels[j].limit == levels[i].limit
+                    {
+                        sum = sum.add(&levels[j].capacity);
+                        j += 1;
+                    }
+                    for level in &mut levels[i..j] {
+                        level.cumulative = sum.clone();
+                    }
+                    i = j;
+                }
+            }
+            member.terms.insert(origin.to_owned(), terms);
+        }
+        Ok(Self {
+            view,
+            inventory,
+            publications: Publications::new(view),
+            members,
+        })
+    }
+    /// Missing routes never erase a public declaration. A caller can ask
+    /// for its authority or the term error even before liquidity arrives.
+    pub fn offers(&self, claim: &Key) -> &[Offer] {
+        match self.members.get(claim) {
+            Some(m) => &m.offers,
+            None => &[],
+        }
+    }
+    pub fn terms(&self, origin: &str, claim: &Key) -> Result<&ResolvedVenueTerms, String> {
+        self.members
+            .get(claim)
+            .and_then(|m| m.terms.get(origin))
+            .ok_or("no authoritative response book")?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    pub fn authority(&self, claim: &Key) -> Result<&[SourceVersion], String> {
+        self.members
+            .get(claim)
+            .ok_or("unregistered native claim")?
+            .authority
+            .get_or_init(|| {
+                let l = self
+                    .view
+                    .listing(&agreement(claim))
+                    .ok_or("unknown agreement")?;
+                evidence(self.view, &l)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+    /// Before publication, distinct joint native outcomes under the
+    /// governing program. Never an observation or execution authority.
+    pub fn ordinary(
+        &self,
+        claims: &[Key],
+    ) -> Result<Option<crate::economic::valuation::Ordinary>, String> {
+        self.publications.ordinary(claims)
+    }
+    pub fn publication(&self, claims: &[Key]) -> Result<Option<Trigger>, String> {
+        let Some(image) = self.publications.project(claims)? else {
+            return Ok(None);
+        };
+        let mut scales = Vec::new();
+        for key in claims {
+            let listing = self
+                .view
+                .listing(&agreement(key))
+                .ok_or("missing declared claim")?;
+            let (_, full) = crate::economic::shadow::public_payout(self.view, &listing)?;
+            scales.push(full);
+        }
+        Trigger::from(image)
+            .checked(self.view, |row| {
+                row.len() == claims.len()
+                    && row
+                        .iter()
+                        .zip(&scales)
+                        .all(|(q, full)| !q.is_negative() && q.compare(full) != Cmp::Greater)
+            })
+            .map(Some)
+    }
+    /// Full displayed quantity at the given limit, not a fill probability.
+    pub fn bind(&self, requests: &[Request]) -> Result<Roster, String> {
+        self.roster(requests, false)
+    }
+    /// Allows a remainder without pricing it as displayed; funds every unit.
+    pub fn bind_resting(&self, requests: &[Request]) -> Result<Roster, String> {
+        self.roster(requests, true)
+    }
+    fn roster(&self, requests: &[Request], resting: bool) -> Result<Roster, String> {
+        if requests.is_empty() {
+            return Err("empty public roster".into());
+        }
+        let at = self.view.current_utc().ok_or("no current clock")?;
+        let mut books = Vec::new();
+        let mut evidence = BTreeSet::new();
+        let mut claims = Vec::new();
+        let mut targets = BTreeMap::new();
+        let mut amounts = BTreeMap::<Key, Vec<Q>>::new();
+        let mut uses = Vec::new();
+        let mut orders = Vec::new();
+        for request in requests {
+            let key = &request.listing;
+            let origin = &request.origin;
+            let terms = self.terms(origin, key)?;
+            let id = agreement(key);
+            let book = self
+                .view
+                .execution_book(origin, &id, &at)
+                .ok_or("retired offer")?;
+            let listing = self.view.listing(&id).ok_or("missing native listing")?;
+            let asset = scoped_key(quote_asset(&listing).ok_or("missing native unit")?.id());
+            let (side, price) = book.canonical(request.side, &request.limit);
+            let buy = side == Side::Buy;
+            let target = (origin, scoped_key(book.authority.listing.id()));
+            if targets
+                .insert((target.clone(), buy), price.clone())
+                .is_some()
+                || targets.get(&(target, !buy)).is_some_and(|q| {
+                    if buy {
+                        price.compare(q) != Cmp::Less
+                    } else {
+                        price.compare(q) != Cmp::Greater
+                    }
+                })
+            {
+                return Err("split or self-crossing native order".into());
+            }
+            let cap = order_debit(terms, request.side, &request.quantity, &request.limit)?;
+            amounts.entry(asset.clone()).or_default().push(cap.clone());
+            let mut left = request.quantity.clone();
+            for level in self
+                .offers(key)
+                .iter()
+                .filter(|l| &l.origin == origin && l.side == request.side)
+            {
+                let crosses = match request.side {
+                    Side::Buy => request.limit.compare(&level.price) != Cmp::Less,
+                    Side::Sell => request.limit.compare(&level.price) != Cmp::Greater,
+                };
+                if !crosses || left.is_zero() {
+                    break;
+                }
+                let take = left.min(&level.capacity);
+                if take.is_positive() {
+                    if level.book_seq != book.authority.cut {
+                        return Err("retired execution level".into());
+                    }
+                    uses.push(RouteUse {
+                        route_id: level.route_id,
+                        quantity: take.clone(),
+                    });
+                    left = left.sub(&take);
+                }
+            }
+            if !resting && !left.is_zero() {
+                return Err("not enough displayed size through limit".into());
+            }
+            for src in self.authority(key)? {
+                evidence.insert(src.seq);
+            }
+            for record in listing.records.iter().chain(&book.authority.records) {
+                evidence.insert(seq(record)?);
+            }
+            if let Some(m) = &book.mirror {
+                let canonical = self
+                    .view
+                    .listing(&m.canonical_listing)
+                    .ok_or("missing authoritative claim")?;
+                for r in m.records.iter().chain(&canonical.records) {
+                    evidence.insert(seq(r)?);
+                }
+            }
+            for term in &terms.term_ids_used {
+                for r in self.view.venue_term_records(origin, term) {
+                    evidence.insert(seq(r)?);
+                }
+            }
+            books.push(book.authority.cut);
+            claims.push(key.clone());
+            orders.push(json!({"origin":origin,"listing":key,"asset":asset,"buy":request.side==Side::Buy,"limit":qs(&request.limit),"quantity":qs(&request.quantity),"gross_debit":qs(&cap),"undisplayed":qs(&left),"book":book.authority.cut}));
+        }
+        super::super::checked(view::liquidity::check_inventory_uses(
+            &self.inventory.resources,
+            &self.inventory.routes,
+            &[],
+            &uses,
+        ))?;
+        let debits = amounts
+            .into_iter()
+            .map(|(asset, values)| (asset, exact::conservation::sum_postings(&values)))
+            .collect::<BTreeMap<_, _>>();
+        let mut receipt = json!({"cut":self.view.cut_u64(),"orders":orders,"gross_by_asset":debits.iter().map(|(k,v)|json!([k,qs(v)])).collect::<Vec<_>>()});
+        let publication = match self.publication(&claims) {
+            Ok(img) => img,
+            Err(e) => {
+                receipt["publication_refusal"] = json!(e);
+                None
+            }
+        };
+        if let Some(t) = &publication {
+            evidence.extend(t.sources.iter().map(|s| s.seq));
+        }
+        if evidence.last().is_some_and(|s| *s >= self.view.cut_u64()) {
+            return Err("future public receipt".into());
+        }
+        Ok(Roster {
+            books,
+            evidence: evidence.into_iter().collect(),
+            debits,
+            publication,
+            receipt,
+        })
+    }
+}

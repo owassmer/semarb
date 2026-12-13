@@ -320,7 +320,12 @@ impl ShadowReplay {
     }
     /// Counterfactual only; no mutable desk, dispatch or persisted decision.
     pub fn sensitivity(&self,bindings:&reading::formula::Bindings)->Result<serde_json::Value,String>{
-        self.valuation()?.stress(self.checked_view()?,bindings)
+        self.inference(bindings,&reading::formula::image::VersionSpace::default())
+    }
+    /// Compare all still-compatible joint readings of this intervention.
+    /// A version space is a diagnostic input, never an issued assessment.
+    pub fn inference(&self, bindings:&reading::formula::Bindings, learned:&reading::formula::image::VersionSpace)->Result<serde_json::Value,String>{
+        self.valuation()?.stress(self.checked_view()?,bindings,learned)
     }
     pub fn evaluate(&self) -> Result<ShadowCut<'_>, String> {
         let (decision, marks) = self.recompute()?;

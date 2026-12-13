@@ -37,6 +37,7 @@ pub fn marginal_audit(r: &Responses<'_>) -> Result<Value, String> {
         };
         rows.push(json!({"action":i,"tag":a.tag,"legs":a.legs.iter().map(|l|json!({"origin":l.origin,"listing":l.listing,"quantity":ratio(&l.quantity),"limit":ratio(&l.limit),"buy":matches!(l.side,exact::schema::Side::Buy),"book":l.book_seq,"condition":l.condition,"liquidity":l.liquidity})).collect::<Vec<_>>(),"transport_declared":r.transfer.is_some(),"hold_compatible":env.hold_completion().is_ok(),"any_fill_on_listed_paths":bounds}));
     }
+    if !r.unavailable.is_empty(){ rows.push(json!({"unavailable":r.unavailable})); }
     Ok(Value::Array(rows))
 }
 

@@ -18,6 +18,7 @@ mod choices;
 mod expression;
 mod graph;
 pub mod history;
+pub mod image;
 mod layout;
 mod ordinal;
 mod structure;
@@ -244,6 +245,7 @@ impl Grammar {
             include_str!("formula/relative.rs"),
             include_str!("formula/cells.rs"),
             include_str!("formula/graph.rs"),
+            include_str!("formula/image.rs"),
             include_str!("formula/separate.rs"),
             include_str!("formula/terms.rs"),
             include_str!("formula/structure.rs"),

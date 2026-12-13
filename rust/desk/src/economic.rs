@@ -745,6 +745,7 @@ pub(crate) fn compile_routes(view:&View, corpus:&Corpus, at:&UtcInstant, scope:O
                 "required_streams":ledger.required_streams,"completed_streams":ledger.completed_streams,"conserved":conserved,
                 "conservation_cash":conservation.cash.iter().map(|c|json!({"asset":name(c.asset.id()),"attestation_cut":c.attestation_cut,"completion":c.completion,"evidence_cut":c.evidence_cut})).collect::<Vec<_>>(),
                 "position_inventory_cut":conservation.position_inventory_cut,"position_evidence_cut":conservation.position_evidence_cut,
+                "keeper":intake::admission::keeper_receipt(view,ledger),
                 "evidence_sources":conservation.sources.iter().map(|(s,cut)|json!({"source":name(s.source.id()),"digest":s.digest.bytes(),"cut":cut})).collect::<Vec<_>>()}) });
     }
     let positions = positions::compile(view);

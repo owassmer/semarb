@@ -70,6 +70,45 @@ pub(super) fn check(view: &View, ledger: &AccountLedger, cut: u64) -> Result<(),
     Ok(())
 }
 
+fn delivery(w: &view::state::keeper::Window) -> Value {
+    json!({"began":w.began,"run":w.run_id,"stream":w.stream,"roster":w.roster.seq,"request":w.request.seq,"request_id":w.id,"end":w.end.seq,"wall_ns":[w.request.stamp.wall_ns,w.end.stamp.wall_ns],"monotonic_ns":[w.request.stamp.monotonic_ns,w.end.stamp.monotonic_ns]})
+}
+
+/// An estimate can check a fee model only for its specified execution.
+/// It is neither a posted charge nor evidence that the order is allowed.
+fn preview_fee(
+    view: &View,
+    l: &AccountLedger,
+    p: &view::state::keeper::Preview,
+) -> Result<bool, &'static str> {
+    use exact::{
+        name::{Agreement, Scoped},
+        opt::Opt,
+    };
+    let fee = p.fee.as_ref().ok_or("missing commission")?;
+    if p.fee_currency.as_ref() != Some(&p.asset) {
+        return Err("missing or different commission unit");
+    }
+    let id = Agreement::of(Scoped::of(&p.listing.0, &p.listing.1));
+    let listing = view.listing(&id).ok_or("missing preview listing")?;
+    let code = std::str::from_utf8(id.id().code()).map_err(|_| "listing code")?;
+    let at = view.current_utc().ok_or("no current time")?;
+    let terms = view.resolve_venue_terms(
+        &l.origin,
+        &l.account,
+        code,
+        Some(&listing),
+        &[("order_entry".into(), "api".into())],
+        &at,
+    )?;
+    let Opt::Some { value } =
+        exact::fees::fill_fee(&terms.taker_fee, &p.quantity, &p.limit, &terms.full_payout)
+    else {
+        return Err("no one-fill charge");
+    };
+    Ok(*fee == value)
+}
+
 /// Diagnosis only. It names neither the account nor its balances and never
 /// conveys authority. Liquidation value is not spendable buying power.
 pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
@@ -87,8 +126,23 @@ pub fn keeper_receipt(view: &View, ledger: &AccountLedger) -> Value {
         view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset),
         Verdict::Established { .. }
     );
+    let summary=view.summary_delivery(ledger).map(|s|json!({"delivery":delivery(&s.window),"fields":s.fields.iter().map(|(name,rows)|(name,rows.iter().map(|r|r.seq).collect::<Vec<_>>())).collect::<std::collections::BTreeMap<_,_>>()}));
+    let position = view
+        .position_delivery(&ledger.origin, &ledger.account)
+        .map(|p| json!({"delivery":delivery(&p.window),"rows":p.rows.len()}));
+    let executions = view
+        .execution_delivery(&ledger.origin, &ledger.account)
+        .map(
+            |e| json!({"delivery":delivery(&e.window),"requested_days":e.days,"rows":e.rows.len()}),
+        );
+    let previews=view.preview_deliveries(&ledger.origin,&ledger.account).filter(|p|p.asset==view::scoped_key(ledger.asset.id())).map(|p|json!({"delivery":delivery(&p.window),"contract":p.contract,"initial_reported":p.initial.is_some(),"maintenance_reported":p.maintenance.is_some(),"equity_change_reported":p.equity_with_loan.is_some(),"commission_matches_current_one_taker_fill":preview_fee(view,ledger,p)})).collect::<Vec<_>>();
+    let declared = view
+        .current_utc()
+        .and_then(|at| view.cash_history_spec(&ledger.origin, &at))
+        .map(|s| &s.required_streams);
     json!({"cut":evidence.cut,"production":production,"conserved":conserved,
-        "history":{"required":ledger.required_streams,"completed":ledger.completed_streams,"bound_total":history.map(|h|h.attestation_cut),"completed_at":history.map(|h|h.first_received_cut)},
+        "reported_not_coverage":{"summary":summary,"positions":position,"executions":executions,"hypotheticals":previews},
+        "history":{"declared":declared,"required":ledger.required_streams,"completed":ledger.completed_streams,"bound_total":history.map(|h|h.attestation_cut),"completed_at":history.map(|h|h.first_received_cut)},
         "observed":{"total":ledger.attested_cut,"available":ledger.available_cut,"hold":ledger.hold_cut,"net_liquidation":ledger.net_liquidation_cut,"inventory":positions.and_then(|p|p.inventory_cut)},
         "covered":{"total":c.total,"available":c.available,"hold":c.hold,"net_liquidation":c.net_liquidation,"inventory":c.inventory},
         "required_for_funding":evidence.required().collect::<Vec<_>>()})

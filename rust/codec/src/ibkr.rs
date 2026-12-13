@@ -27,6 +27,7 @@ use crate::num::{
 use crate::DecodeError;
 
 const ORIGIN: &str = "ibkr";
+mod reports;
 
 /// Grammar identifier for IBKR TWS API sessions.
 pub const GRAMMAR: &str = "ibkr/tws-api";
@@ -1326,12 +1327,14 @@ pub fn place_order_from_wire_json(
         .get("contract")
         .and_then(serde_json::Value::as_object)
         .ok_or("missing_order_contract")?;
-    let mut con_id: Option<i32> = None;
-    if let Some(v) = cobj.get("con_id").and_then(serde_json::Value::as_i64) {
-        if let Ok(id32) = i32::try_from(v) {
-            con_id = Some(id32);
-        }
+    if (!account.is_empty() && obj.get("account").is_some_and(|v|v.as_str()!=Some(account)))
+        || (!client_order_id.is_empty() && obj.get("order_ref").is_some_and(|v|v.as_str()!=Some(client_order_id))){
+        return Err("broker_identity_mismatch");
     }
+    let con_id=match cobj.get("con_id"){
+        Some(v)=>Some(i32::try_from(v.as_i64().filter(|id|*id>0).ok_or("invalid_contract_id")?).map_err(|_|"invalid_contract_id")?),
+        None=>None,
+    };
     let exchange = cobj
         .get("exchange")
         .and_then(serde_json::Value::as_str)
@@ -3270,6 +3273,7 @@ struct TopSubState {
 /// when licensed by a provenance-cited `SharedBookMirrorRule`.
 #[derive(Default)]
 pub struct IbkrSessionFold {
+    pub(crate) reports:reports::Session,
     depth_subs: BTreeMap<(u64, i32), DepthSubState>,
     top_subs: BTreeMap<(u64, i32), TopSubState>,
     managed_accounts: BTreeMap<u64, String>,
@@ -3311,6 +3315,7 @@ impl IbkrSessionFold {
         self.depth_subs.retain(|(id, _), _| *id != stream);
         self.top_subs.retain(|(id, _), _| *id != stream);
         self.managed_accounts.remove(&stream);
+        self.reports.close(stream);
         self.order_accounts.retain(|(id, _), _| *id != stream);
         self.exec_accounts.retain(|(id, _), _| *id != stream);
     }
@@ -3327,8 +3332,10 @@ impl IbkrSessionFold {
         payload: &[u8],
     ) -> Option<(Agreement, BookExtent)> {
         let Ok(req) = decode_sent_v228(payload) else {
+            self.reports.interrupt(stream_id);
             return None;
         };
+        self.reports.request(stream_id,&req,payload);
         match req {
             Request::ReqMktDepth {
                 req_id, contract, ..
@@ -3407,7 +3414,8 @@ impl IbkrSessionFold {
         stream_id: u64,
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
-        let msg = decode_v228(payload)?;
+        let msg = decode_v228(payload).inspect_err(|_|self.reports.interrupt(stream_id))?;
+        self.reports.receive(stream_id,&msg,payload);
         match msg {
             TwsMessage::MarketDepth {
                 req_id,
@@ -4969,6 +4977,46 @@ mod tests {
         }
         assert_eq!(view.account_terms_len(), 4);
         assert!(view.stream_ticks().is_empty() && view.accounts().is_empty());
+    }
+
+    #[test]
+    fn archived_preview_requires_matching_native_request_and_is_never_an_order(){
+        use view::state::keeper::Report;
+        let read=|file:&str|{
+            let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/ibkr").join(file);
+            let v:serde_json::Value=serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            decode_b64(v["payload_b64"].as_str().unwrap())
+        };
+        let roster=read("tws_v228_frame_0.json");
+        let payload=read("tws_v228_open_order_whatif.json");
+        let TwsMessage::OpenOrder(reply)=decode_v228(&payload).unwrap() else {unreachable!()};
+        let stamp=|n|view::Stamp{wall_ns:1_797_000_000_000_000_000+n,monotonic_ns:n};
+        for case in 0..9 {
+            let mut s=IbkrSessionFold::new();
+            s.reports.at(Some((0,15)),1,stamp(1));
+            s.decode_inbound("tws/v228","",7,&roster).unwrap();
+            let _=s.reports.take();
+            let c=ContractSpec{con_id:if case==1{Some(1)}else{reply.contract.con_id},exchange:reply.contract.exchange.clone(),currency:reply.contract.currency.clone(),..ContractSpec::default()};
+            let req=Request::PlaceOrder{
+                order_id:18,contract:c,action:if case==2{OrderAction::Sell}else{OrderAction::Buy},order_type:"LMT".into(),
+                total_quantity_decimal:if case==3{"11"}else{"10"}.into(),
+                limit_price_decimal:Some(if case==4{"0.49"}else{"0.50"}.into()),tif:"DAY".into(),
+                account:if case==5{Some("foreign".into())}else{None},order_ref:reply.order.order_ref.clone(),what_if:true,
+            };
+            s.reports.at(Some((0,15)),2,stamp(2));
+            if case!=6 {s.on_outbound(7,&req.to_v228_payload().unwrap());}
+            let _=s.reports.take();
+            s.reports.at(Some((0,15)),3,stamp(if case==7{1}else{3}));
+            let events=s.decode_inbound("tws/v228","",if case==8{8}else{7},&payload).unwrap();
+            assert!(!events.iter().any(|e|matches!(e,Event::OrderState{..}|Event::Fill{..}|Event::CashPosting{..}|Event::OrderSubmitted{..})));
+            let (_,mut deliveries)=s.reports.take();
+            if case==0 {
+                let Report::Preview(p)=deliveries.pop().expect("matched preview").report else {unreachable!()};
+                assert_eq!(p.window.request.seq,2);assert_eq!(p.window.end.seq,3);
+                assert!(p.quantity==Q::from_u64(10)&&p.fee==Some(parse_q_str(ORIGIN,"test","fee","0.10").unwrap()));
+                assert!(p.fee_currency==Some(p.asset));
+            }else{assert!(deliveries.is_empty(),"mismatched preview {case}");}
+        }
     }
 
     #[test]

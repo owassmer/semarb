@@ -62,32 +62,35 @@ pub fn derive<'a>(text: &'a str, strike: &Q) -> Result<Guard<'a>, String> {
         cells,
     })
 }
-fn inspect(listing: &Listing, pays: &Interval) -> Result<Value, String> {
-    let term = |name: &[u8]| -> Result<_, String> {
-        let mut values = listing
-            .params
-            .iter()
-            .filter(|p| p.quantity.id().registry() == b"term" && p.quantity.id().code() == name)
-            .map(|p| &p.value);
-        let first = values
-            .next()
-            .ok_or_else(|| format!("missing {}", String::from_utf8_lossy(name)))?;
-        if values.any(|v| v != first) {
-            return Err("competing declarations".into());
-        }
-        Ok(first)
-    };
-    let ParamValue::Inline { source, text } = term(b"question")? else {
-        return Err("question has no source".into());
-    };
-    let ParamValue::Quantity { quantity } = term(b"side")? else {
+fn term<'a>(listing: &'a Listing, name: &[u8]) -> Result<&'a ParamValue, String> {
+    let mut values = listing
+        .params
+        .iter()
+        .filter(|p| p.quantity.id().registry() == b"term" && p.quantity.id().code() == name)
+        .map(|p| &p.value);
+    let first = values
+        .next()
+        .ok_or_else(|| format!("missing {}", String::from_utf8_lossy(name)))?;
+    if values.any(|v| v != first) {
+        return Err("competing declarations".into());
+    }
+    Ok(first)
+}
+pub(super) fn orientation(listing: &Listing) -> Result<bool, String> {
+    let ParamValue::Quantity { quantity } = term(listing, b"side")? else {
         return Err("missing native orientation".into());
     };
-    let positive = match quantity.id().code() {
-        b"YES" => true,
-        b"NO" => false,
-        _ => return Err("unbound orientation".into()),
+    match quantity.id().code() {
+        b"YES" => Ok(true),
+        b"NO" => Ok(false),
+        _ => Err("unbound orientation".into()),
+    }
+}
+fn inspect(listing: &Listing, pays: &Interval) -> Result<Value, String> {
+    let ParamValue::Inline { source, text } = term(listing, b"question")? else {
+        return Err("question has no source".into());
     };
+    let positive = orientation(listing)?;
     let (strike, native) = match (&pays.low, &pays.high) {
         (End::Unbounded, End::Open { value }) => (value, [true, false, false]),
         (End::Unbounded, End::Closed { value }) => (value, [true, true, false]),

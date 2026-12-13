@@ -134,6 +134,151 @@ fn original(depth: bool) -> View {
 }
 
 #[test]
+fn atlanta_reusable_public_market_cannot_borrow_size_or_claims() -> Result<(), String> {
+    use crate::economic::valuation::Frontier;
+    let top = original(false);
+    let frontier = Frontier::at(&top)?;
+    let key = |name| scoped_key(listing(name).id());
+    let yes = key("UHATL_121326_54_YES");
+    let no = key("UHATL_121326_55_NO");
+    let unquoted = Binder::new(&top, &frontier)?;
+    assert!(unquoted.offers(&yes).is_empty());
+    assert!(!unquoted.authority(&yes)?.is_empty());
+    assert!(unquoted.publication(&[yes.clone(), no.clone()])?.is_none());
+    let roster = [yes.clone(), no.clone()];
+    let image = unquoted
+        .ordinary(&roster)?
+        .ok_or("missing native joint grades")?;
+    let mut expected = vec![
+        vec![Q::zero(), Q::one()],
+        vec![Q::one(), Q::one()],
+        vec![Q::one(), Q::zero()],
+    ];
+    assert_eq!(image.rows.len(), expected.len());
+    assert!(expected.iter().all(|r| image.rows.contains(r)));
+    assert!(image
+        .sources
+        .iter()
+        .any(|s| s.registry == b"governing-document"));
+    for k in &roster {
+        assert!(unquoted
+            .authority(k)?
+            .iter()
+            .all(|s| image.sources.contains(s)));
+    }
+    let reverse = unquoted
+        .ordinary(&[no.clone(), yes.clone(), yes.clone()])?
+        .unwrap();
+    for r in &mut expected {
+        r.reverse();
+        r.push(r[1].clone());
+    }
+    assert!(
+        reverse.rows.len() == expected.len() && reverse.rows.iter().all(|r| expected.contains(r))
+    );
+    assert!(reverse.sources == image.sources);
+    let opposite = key("UHATL_121326_54_NO");
+    let mirror = unquoted.ordinary(&[yes.clone(), opposite])?.unwrap();
+    assert_eq!(mirror.rows.len(), 2);
+    assert!(mirror.rows.iter().all(|r| r[0].add(&r[1]) == Q::one()));
+    assert!(unquoted
+        .ordinary(&[yes.clone(), key("undeclared")])?
+        .is_none());
+    let view = original(true);
+    let mut f = Frontier::at(&view)?;
+    let b = Binder::new(&view, &f)?;
+    assert!(b.ordinary(&roster)?.as_ref() == Some(&image));
+    let fresh = scan(&view)?;
+    assert!(b
+        .scan()?
+        .proposals
+        .iter()
+        .map(|p| &p.receipt)
+        .eq(fresh.proposals.iter().map(|p| &p.receipt)));
+    let legs = [&yes, &no]
+        .into_iter()
+        .map(|claim| {
+            let [offer] = b.offers(claim) else {
+                panic!("unexpected route count")
+            };
+            assert!(offer.side == Side::Buy && offer.cumulative == offer.capacity);
+            Request {
+                listing: claim.clone(),
+                origin: offer.origin.clone(),
+                side: offer.side,
+                limit: offer.limit.clone(),
+                quantity: offer.lot.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert!(unquoted.bind(&legs).is_err());
+    let priced = b.bind(&legs)?;
+    assert_eq!(priced.books.len(), 2);
+    assert!(priced.books.iter().all(|s| priced.evidence.contains(s)));
+    assert_eq!(priced.receipt["gross_by_asset"][0][1], "109/100");
+    assert_eq!(b.bind(&legs)?.receipt, priced.receipt);
+    // A real three-column ordinary strip with a conflicting sibling in
+    // the middle. The two-leg hedge beats every singleton on the minimum
+    // but still loses nine cents in the outer cells. Hold is separate.
+    let mut requests = legs.clone();
+    let sibling = key("UHATL_121326_55_YES");
+    let ask = &b.offers(&sibling)[0];
+    requests.insert(
+        1,
+        Request {
+            listing: sibling,
+            origin: ask.origin.clone(),
+            side: ask.side,
+            limit: ask.limit.clone(),
+            quantity: ask.lot.clone(),
+        },
+    );
+    let (z, o) = (Q::zero(), Q::one());
+    let cells = vec![
+        vec![z.clone(), z.clone(), o.clone()],
+        vec![o.clone(), z.clone(), o.clone()],
+        vec![o.clone(), o, z],
+    ];
+    let (mut records, mut reports) = (Vec::new(), Vec::new());
+    let menu = b.portfolios(&requests, &cells, &mut records, &mut reports)?;
+    assert_eq!(menu, vec![vec![0], vec![1], vec![2], vec![0, 2]]);
+    assert_eq!(reports.last().unwrap()["minimum"], "-9/100");
+    assert_eq!(reports.last().unwrap()["maximum"], "91/100");
+    assert!(priced.evidence.iter().all(|s| records.contains(s)));
+    assert!(unquoted
+        .portfolios(&requests, &cells, &mut records, &mut reports)
+        .is_err());
+    assert!(b
+        .portfolios(&requests[..2], &cells, &mut records, &mut reports)
+        .is_err());
+    let mut too_large = legs.clone();
+    too_large[1].quantity = Q::from_u64(15);
+    assert!(b.bind(&too_large).is_err());
+    let rested = b.bind_resting(&too_large)?;
+    assert_eq!(rested.receipt["orders"][1]["undisplayed"], "1");
+    assert_eq!(rested.receipt["orders"][1]["gross_debit"], "81/20");
+    let mut split = legs.clone();
+    split.push(legs[0].clone());
+    assert!(b.bind(&split).is_err());
+    let mut crossed = legs.clone();
+    crossed[1].listing = key("UHATL_121326_54_NO");
+    assert!(b.bind(&crossed).is_err());
+    let mut offgrid = legs.clone();
+    offgrid[0].limit = number("0.811")?;
+    assert!(b.bind(&offgrid).is_err());
+    let mut broker_sell = legs.clone();
+    broker_sell[1].side = Side::Sell;
+    assert!(b.bind_resting(&broker_sell).is_err());
+    let route = b.offers(&yes)[0].route_id;
+    f.inventory.routes[usize::try_from(route - 1).unwrap()].capacity = Q::one();
+    assert!(Binder::new(&view, &f).is_err());
+    let mut foreign = Frontier::at(&view)?;
+    foreign.cut += 1;
+    assert!(Binder::new(&view, &foreign).is_err());
+    Ok(())
+}
+
+#[test]
 fn atlanta_separate_strikes_use_one_resource_per_side() -> Result<(), String> {
     let top = original(false);
     assert_eq!(top.top_quotes().len(), 4);

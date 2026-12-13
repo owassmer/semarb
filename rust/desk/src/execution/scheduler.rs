@@ -231,14 +231,14 @@ impl Pending {
 }
 
 pub(super) struct Feed {
-    client: tape::live::Client,
+    client: tape::live::Intake,
     lanes: BTreeMap<u64, Lane>,
     pending: Pending,
     out: Sender<Notice>,
     inbox: Receiver<Notice>,
 }
 impl Feed {
-    pub fn new(client: tape::live::Client) -> Self {
+    pub fn new(client: tape::live::Intake) -> Self {
         let (out, inbox) = mpsc::channel();
         Self {
             client,
@@ -249,10 +249,10 @@ impl Feed {
         }
     }
     pub fn pending(&self) -> bool {
-        !self.pending.queue.is_empty()
+        self.client.pending() || !self.pending.queue.is_empty()
     }
     pub fn barrier(&self) -> bool {
-        self.pending.barriers != 0
+        self.client.pending() || self.pending.barriers != 0
     }
     pub fn blocks(&self, key: &Key) -> bool {
         self.barrier() || self.pending.books.contains_key(key)
@@ -318,14 +318,9 @@ impl Feed {
         self.pending.insert(env, bytes, state)
     }
     pub fn receive(&mut self, wait: bool) -> Result<Option<Receipt>, String> {
-        if !self.pending() {
-            let env = if wait {
-                self.client.recv().map_err(|e| e.to_string())?
-            } else {
-                let Some(e) = self.client.try_recv().map_err(|e| e.to_string())? else {
-                    return Ok(None);
-                };
-                e
+        if self.pending.queue.is_empty() {
+            let Some(env) = self.client.receive(wait).map_err(|e|e.to_string())? else {
+                return Ok(None);
             };
             self.submit(env)?;
         }
@@ -343,7 +338,7 @@ impl Feed {
                     .back()
                     .is_some_and(|s| matches!(s.env.record, Record::Frame { .. }))
             {
-                if let Some(next) = self.client.try_recv().map_err(|e| e.to_string())? {
+                if let Some(next) = self.client.receive(false).map_err(|e| e.to_string())? {
                     self.submit(next)?;
                     continue;
                 }

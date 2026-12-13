@@ -670,7 +670,9 @@ impl ExecutionJournal {
         if journal.audit.next > feed.cut() {
             return Err("live sequencer regressed during attachment".into());
         }
-        while journal.audit.next < feed.cut() {
+        let attached = feed.cut();
+        let feed = tape::live::Intake::start(feed).map_err(|e|e.to_string())?;
+        while journal.audit.next < attached {
             journal
                 .step()?
                 .ok_or("published prefix ended before live barrier")?;

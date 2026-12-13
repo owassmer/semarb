@@ -241,7 +241,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 position_inputs.kind = "execution_position".to_owned();
                 if let Some(mkt) = tr.get("market").filter(|m| m.is_object()) {
                     if mkt.get("slug").and_then(Value::as_str).is_some() {
-                        push_pmus_market(channel, &mut events, mkt)?;
+                        push_pmus_market(channel, &mut events, mkt, None)?;
                     }
                 }
                 if let Some(currency) = quote_currency(
@@ -841,12 +841,27 @@ fn json_id_string(val: Option<&Value>) -> Option<String> {
     }
 }
 
-fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result<(), DecodeError> {
+fn push_pmus_market(
+    channel: &str,
+    events: &mut Vec<Event>,
+    m: &Value,
+    membership: Option<&str>,
+) -> Result<(), DecodeError> {
     let slug = m
         .get("slug")
         .and_then(Value::as_str)
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "market missing slug"))?;
     let mut params = Vec::new();
+    if let Some(id) = membership {
+        // A publisher grouping is neither term inheritance nor settlement
+        // authority. Keep overlapping memberships distinct in the fold.
+        params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"polymarket-us membership", id.as_bytes())),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"polymarket-us event", id.as_bytes())),
+            },
+        });
+    }
     let quotes = ["bestBidQuote", "bestAskQuote"]
         .into_iter()
         .filter_map(|field| m.get(field))
@@ -1275,8 +1290,12 @@ fn decode_events_or_markets(channel: &str, val: &Value) -> Result<Vec<Event>, De
         recognized = true;
         for ev in ev_list {
             if let Some(markets) = ev.get("markets").and_then(Value::as_array) {
+                let id = json_id_string(ev.get("id"));
                 for m in markets {
-                    push_pmus_market(channel, &mut events, m)?;
+                    let parent = id.as_deref().ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "nested market without event id")
+                    })?;
+                    push_pmus_market(channel, &mut events, m, Some(parent))?;
                 }
             }
         }
@@ -1284,12 +1303,12 @@ fn decode_events_or_markets(channel: &str, val: &Value) -> Result<Vec<Event>, De
     if let Some(markets) = val.get("markets").and_then(Value::as_array) {
         recognized = true;
         for m in markets {
-            push_pmus_market(channel, &mut events, m)?;
+            push_pmus_market(channel, &mut events, m, None)?;
         }
     }
     if let Some(single) = val.get("market") {
         recognized = true;
-        push_pmus_market(channel, &mut events, single)?;
+        push_pmus_market(channel, &mut events, single, None)?;
     }
     if !recognized {
         return Err(DecodeError::new(
@@ -2096,6 +2115,21 @@ fn decode_ws_private(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
 mod tests {
     use super::*;
     use exact::num::{PosMag, Sign};
+
+    #[test]
+    fn nested_public_membership_is_not_settlement_authority() {
+        let bytes = br#"{"events":[{"id":"6442","markets":[{"slug":"tec-mls-winner-2026-11-07-vwh"},{"slug":"tec-mls-winner-2026-11-07-ner"}]}]}"#;
+        let events = decode("rest/events", "", 1, bytes).expect("nested markets");
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let Event::ListingDeclared { params, .. } = event else { panic!("listing") };
+            assert!(params.iter().any(|p| matches!(&p.value, ParamValue::Quantity { quantity }
+                if quantity.id().registry() == b"polymarket-us event" && quantity.id().code() == b"6442")));
+            assert!(!params.iter().any(|p| matches!(p.value, ParamValue::Agreement { .. })));
+        }
+        let invalid = br#"{"events":[{"markets":[{"slug":"sample"}]}]}"#;
+        assert!(decode("rest/events", "", 1, invalid).is_err());
+    }
 
     fn ratio(n: u64, d: u64) -> Q {
         Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).expect("nonzero"))

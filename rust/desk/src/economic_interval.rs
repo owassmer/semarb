@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use view::{liquidity::LiquidityInventory, scoped_key, Key, Listing, ResolvedVenueTerms, View};
 
+#[path = "economic_binder.rs"]
+mod binder;
+pub use binder::{Binder, Offer, Request, Roster};
+
 #[cfg(test)]
 #[path = "execution/interval_controls.rs"]
 mod controls;
@@ -62,12 +66,27 @@ pub struct Proposal {
     pub receipt: Value,
 }
 
+impl From<super::valuation::Publication> for Trigger {
+    fn from(image: super::valuation::Publication) -> Self {
+        Self {
+            seq: image.seq,
+            sha256: image.sha256,
+            ordinary: image.ordinary,
+            sources: image.sources,
+        }
+    }
+}
 impl Trigger {
     /// The semantic reader alone links a measurement to the ordered
     /// claims. Here we bind its original public bytes at this exact prefix
     /// and project only onto named native outcomes. No unseen revision,
     /// private account document or fabricated complement is admissible.
-    fn bind(mut self, view: &View, proposal: &Proposal) -> Result<Self, String> {
+    fn bind(self, view: &View, proposal: &Proposal) -> Result<Self, String> {
+        self.checked(view, |row| {
+            row.len() == proposal.legs.len() && proposal.ordinary.contains(row)
+        })
+    }
+    fn checked(mut self, view: &View, accepts: impl Fn(&Vec<Q>) -> bool) -> Result<Self, String> {
         if self.ordinary.is_empty()
             || self.seq >= view.cut_u64()
             || !self
@@ -95,7 +114,7 @@ impl Trigger {
         }
         let mut unique = Vec::new();
         for row in self.ordinary {
-            if row.len() != proposal.legs.len() || !proposal.ordinary.contains(&row) {
+            if !accepts(&row) {
                 return Err("graph and native measurement cells disagree".into());
             }
             if !unique.contains(&row) {
@@ -107,19 +126,16 @@ impl Trigger {
     }
 }
 
-fn published(view: &View, p: &Proposal) -> Result<Option<Trigger>, String> {
+fn published(
+    view: &View,
+    publications: &super::valuation::Publications<'_>,
+    p: &Proposal,
+) -> Result<Option<Trigger>, String> {
     let claims = p.legs.iter().map(|o| o.listing.clone()).collect::<Vec<_>>();
-    let Some(image) = super::valuation::publication(view, &claims)? else {
+    let Some(image) = publications.project(&claims)? else {
         return Ok(None);
     };
-    Trigger {
-        seq: image.seq,
-        sha256: image.sha256,
-        ordinary: image.ordinary,
-        sources: image.sources,
-    }
-    .bind(view, p)
-    .map(Some)
+    Trigger::from(image).bind(view, p).map(Some)
 }
 
 pub fn discover(view: &View) -> Result<Vec<Proposal>, String> {
@@ -297,10 +313,24 @@ struct Route {
     audit: std::sync::Arc<Value>,
 }
 fn debit(terms: &ResolvedVenueTerms, leg: &Order) -> Result<Q, String> {
+    order_debit(terms, leg.side, &leg.quantity, &leg.limit)
+}
+fn order_debit(
+    terms: &ResolvedVenueTerms,
+    side: Side,
+    quantity: &Q,
+    limit: &Q,
+) -> Result<Q, String> {
+    if !quantity.is_positive()
+        || (side == Side::Sell && !terms.admits_sell)
+        || Rounding::Down.apply(&terms.price_tick, limit) != *limit
+    {
+        return Err("unsupported side or off-grid public limit".into());
+    }
     let spec = OrderSpec {
-        quantity: leg.quantity.clone(),
-        limit: leg.limit.clone(),
-        side: leg.side,
+        quantity: quantity.clone(),
+        limit: limit.clone(),
+        side,
         least_fill: terms.least_fill.clone(),
         price_tick: terms.price_tick.clone(),
     };
@@ -313,18 +343,34 @@ fn debit(terms: &ResolvedVenueTerms, leg: &Order) -> Result<Q, String> {
     }
 }
 
-fn routes(
-    view: &View,
-    inventory: &LiquidityInventory,
-    origin: &str,
-    id: &Agreement,
-) -> Result<Vec<Route>, String> {
+fn public_terms(view: &View, origin: &str, l: &Listing) -> Result<ResolvedVenueTerms, String> {
     let at = view.current_utc().ok_or("no public clock")?;
-    let l = view.listing(id).ok_or("missing public listing")?;
-    let close_ns = close(view, id)?;
+    let close_ns = close(view, &l.agreement)?;
     if view.last_stamp().is_none_or(|s| s.wall_ns >= close_ns) {
         return Err("retired offer".into());
     }
+    if matches!(
+        field(l, b"publication restricted")?,
+        Some(ParamValue::Flag { value: true })
+    ) || matches!(
+        field(l, b"publication ready")?,
+        Some(ParamValue::Flag { value: false })
+    ) {
+        return Err("publisher restriction".into());
+    }
+    // Empty account forces refusal of an account-tier rate, never a private
+    // feature or a zero fee. Actual custody resolves terms per account.
+    let terms = crate::decide::venue_terms_at(view, origin, "", l, &at)?;
+    if !terms.is_binary || terms.short_unbounded {
+        return Err("unbounded or nonbinary grade".into());
+    }
+    Ok(terms)
+}
+
+fn routes(binder: &Binder<'_>, origin: &str, id: &Agreement) -> Result<Vec<Route>, String> {
+    let view = binder.view;
+    let l = view.listing(id).ok_or("missing public listing")?;
+    let close_ns = close(view, id)?;
     let Some(ParamValue::Agreement { agreement }) = field(&l, b"event")? else {
         return Err("missing price coordinate".into());
     };
@@ -336,56 +382,36 @@ fn routes(
         }
         _ => label(&l, b"symbol")?.map(|s| (b"symbol".to_vec(), s.to_vec())),
     };
-    if matches!(
-        field(&l, b"publication restricted")?,
-        Some(ParamValue::Flag { value: true })
-    ) || matches!(
-        field(&l, b"publication ready")?,
-        Some(ParamValue::Flag { value: false })
-    ) {
-        return Err("publisher restriction".into());
-    }
     let pays = native_interval(&l)?;
     let asset = scoped_key(quote_asset(&l).ok_or("missing currency")?.id());
-    let authority = evidence(view, &l)?;
-    // Empty account forces refusal of an account-tier rate, never a private
-    // feature or a zero fee. Actual custody resolves terms per account.
-    let terms = crate::decide::venue_terms_at(view, origin, "", &l, &at)?;
-    if !terms.is_binary || terms.short_unbounded {
-        return Err("unbounded or nonbinary grade".into());
-    }
+    let key = scoped_key(id.id());
+    let authority = binder.authority(&key)?;
+    let terms = binder.terms(origin, &key)?;
     let mut out = Vec::new();
     let audit = std::sync::Arc::new(reading::governing::question::audit(&l, &pays));
-    for route in inventory.routes_for(origin, id) {
-        let side = route.key.side;
-        if side == Side::Sell && !terms.admits_sell {
-            continue;
-        }
-        let limit = match side {
-            Side::Buy => Rounding::Up,
-            Side::Sell => Rounding::Down,
-        }
-        .apply(&terms.price_tick, &route.key.price);
+    for route in binder.offers(&key).iter().filter(|r| r.origin == origin) {
+        let side = route.side;
+        let limit = route.limit.clone();
         let order = Order {
             listing: scoped_key(id.id()),
             origin: origin.to_owned(),
             side,
             limit,
-            quantity: terms.least_fill.to_q(),
-            book_seq: route.authoritative.cut,
+            quantity: route.lot.clone(),
+            book_seq: route.book_seq,
             event: event.clone(),
             family: family.clone(),
             asset: asset.clone(),
             close_ns,
-            authority: authority.clone(),
+            authority: authority.to_vec(),
             full: terms.full_payout.clone(),
             pays: pays.clone(),
         };
         out.push(Route {
             order,
             terms: terms.clone(),
-            id: route.id,
-            canonical: scoped_key(route.authoritative.listing.id()),
+            id: route.route_id,
+            canonical: route.canonical.clone(),
             audit: audit.clone(),
         });
     }
@@ -625,10 +651,6 @@ fn analyze(
 /// paid trial, reservation or operator limit can change this population.
 pub fn scan(view: &View) -> Result<Scan, String> {
     let at = view.current_utc().ok_or("no current clock")?;
-    let mut scan = Scan {
-        proposals: vec![],
-        reports: vec![],
-    };
     let origins = view
         .books()
         .keys()
@@ -646,43 +668,56 @@ pub fn scan(view: &View) -> Result<Scan, String> {
         }
     }
     let inventory = LiquidityInventory::for_quotes(view, &at, quotes);
-    let mut groups = BTreeMap::new();
-    for (origin, id) in inventory.eligible_listings() {
-        match routes(view, &inventory, origin, id) {
-            Ok(routes) => {
-                for r in routes {
-                    groups
-                        .entry((
-                            origin,
-                            r.order.event.clone(),
-                            r.order.asset.clone(),
-                            r.order.close_ns,
-                        ))
-                        .or_insert_with(Vec::new)
-                        .push(r);
-                }
-            }
-            Err(e) => scan
-                .reports
-                .push(json!({"origin":origin,"listing":scoped_key(id.id()),"reason":e})),
-        }
-    }
-    for ((origin, event, _, _), menu) in groups {
-        let report = match analyze(&mut scan, &menu, &inventory) {
-            Ok(r) => r,
-            Err(e) => json!({"origin":origin,"event":event,"reason":e}),
+    Binder::from_inventory(view, &inventory)?.scan()
+}
+impl Binder<'_> {
+    pub fn scan(&self) -> Result<Scan, String> {
+        let view = self.view;
+        let inventory = self.inventory;
+        let mut scan = Scan {
+            proposals: vec![],
+            reports: vec![],
         };
-        scan.reports.push(report);
-    }
-    for proposal in &mut scan.proposals {
-        match published(view, proposal) {
-            Ok(Some(image)) => {
-                proposal.receipt["publication"] = json!({"seq":image.seq,"sha256":image.sha256,"sources":image.sources,"conditional_native_grades":image.ordinary.iter().map(|row|row.iter().map(qs).collect::<Vec<_>>()).collect::<Vec<_>>()});
-                proposal.publication = Some(image);
+        let mut groups = BTreeMap::new();
+        for (origin, id) in inventory.eligible_listings() {
+            match routes(self, origin, id) {
+                Ok(routes) => {
+                    for r in routes {
+                        groups
+                            .entry((
+                                origin,
+                                r.order.event.clone(),
+                                r.order.asset.clone(),
+                                r.order.close_ns,
+                            ))
+                            .or_insert_with(Vec::new)
+                            .push(r);
+                    }
+                }
+                Err(e) => scan
+                    .reports
+                    .push(json!({"origin":origin,"listing":scoped_key(id.id()),"reason":e})),
             }
-            Ok(None) => {}
-            Err(e) => proposal.receipt["publication_refusal"] = json!(e),
         }
+        for ((origin, event, _, _), menu) in groups {
+            let report = match analyze(&mut scan, &menu, inventory) {
+                Ok(r) => r,
+                Err(e) => json!({"origin":origin,"event":event,"reason":e}),
+            };
+            scan.reports.push(report);
+        }
+        // All overlapping rosters share a single read of the public reports
+        // and one compilation per claim. The borrow ends with this exact cut.
+        for proposal in &mut scan.proposals {
+            match published(view, &self.publications, proposal) {
+                Ok(Some(image)) => {
+                    proposal.receipt["publication"] = json!({"seq":image.seq,"sha256":image.sha256,"sources":image.sources,"conditional_native_grades":image.ordinary.iter().map(|row|row.iter().map(qs).collect::<Vec<_>>()).collect::<Vec<_>>()});
+                    proposal.publication = Some(image);
+                }
+                Ok(None) => {}
+                Err(e) => proposal.receipt["publication_refusal"] = json!(e),
+            }
+        }
+        Ok(scan)
     }
-    Ok(scan)
 }

@@ -95,6 +95,7 @@ pub struct Responses<'a> {
     pub(crate) recovery_drift: Option<Q>,
     pub(crate) horizon_ns: u64,
     actions: Vec<Basket>,
+    pub(crate) unavailable: Vec<Unavailable>,
     laws: Vec<Law>,
 }
 impl<'a> Responses<'a> {
@@ -191,12 +192,17 @@ impl Order {
             return Err("invalid response action".into());
         }
         let at = view.current_utc().ok_or("no pricing time")?;
-        let quote = view.execution_book(&self.origin, &listing, &at).ok_or("no authoritative response book")?;
+        let quote = view
+            .execution_book(&self.origin, &listing, &at)
+            .ok_or("no authoritative response book")?;
         let b = quote.authority;
         let bid = quote.touch(Side::Buy);
         let ask = quote.touch(Side::Sell);
-        if bid.iter().chain(&ask).any(|(_,qty)| !qty.is_positive())
-            || bid.as_ref().zip(ask.as_ref()).is_some_and(|((p,_),(q,_))| !q.sub(p).is_positive())
+        if bid.iter().chain(&ask).any(|(_, qty)| !qty.is_positive())
+            || bid
+                .as_ref()
+                .zip(ask.as_ref())
+                .is_some_and(|((p, _), (q, _))| !q.sub(p).is_positive())
             || b.cut >= view.cut_u64()
         {
             return Err("unusable response book".into());
@@ -208,9 +214,9 @@ impl Order {
         };
         let tif = time_in_force(&self.condition)?;
         let crosses = if self.buy {
-            ask.is_some_and(|(p,_)| !limit.sub(&p).is_negative())
+            ask.is_some_and(|(p, _)| !limit.sub(&p).is_negative())
         } else {
-            bid.is_some_and(|(p,_)| !p.sub(&limit).is_negative())
+            bid.is_some_and(|(p, _)| !p.sub(&limit).is_negative())
         };
         let liquidity = if crosses {
             if self.rest_until_ns.is_some() {
@@ -310,14 +316,32 @@ impl Offer {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct Unavailable {
+    tag: String,
+    leg: usize,
+    listing: Key,
+    origin: String,
+    reason: &'static str,
+}
+struct Menu {
+    kernels: Vec<Kernel>,
+    unavailable: Vec<Unavailable>,
+}
 impl Design {
-    fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Vec<Kernel>, String> {
+    // The settlement population is fixed by public declarations, not by
+    // the success of a particular account route. Preserve failed starts
+    // (including the entire basket) under their original registered tags.
+    // Panel::step independently counts the whole precommitted population.
+    fn compile(&self, view: &View, domain: &NativeDomain) -> Result<Menu, String> {
         if let Some(t) = &self.transport {
             t.check(self.horizon_ns)?;
         }
-        if let Some(s)=&self.recovery_drift {
-            let x=number(s)?;
-            if self.transport.is_none() || x.is_negative() || x.sub(&Q::one()).is_positive(){return Err("invalid keeper transfer bound".into());}
+        if let Some(s) = &self.recovery_drift {
+            let x = number(s)?;
+            if self.transport.is_none() || x.is_negative() || x.sub(&Q::one()).is_positive() {
+                return Err("invalid keeper transfer bound".into());
+            }
         }
         let mut tags = BTreeSet::new();
         if self.estimator_sha256 == [0; 32]
@@ -330,74 +354,122 @@ impl Design {
                 "response requires provenance, a horizon, alternatives and one hold".into(),
             );
         }
-        self.baskets
-            .iter()
-            .map(|offer| {
-                if offer.tag.is_empty() || !tags.insert(&offer.tag) {
-                    return Err("ambiguous action tag".into());
+        let mut menu = Menu {
+            kernels: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        let at = view.current_utc().ok_or("missing decision clock")?;
+        for offer in &self.baskets {
+            if offer.tag.is_empty() || !tags.insert(&offer.tag) {
+                return Err("ambiguous action tag".into());
+            }
+            let previous = menu.unavailable.len();
+            for (leg, o) in offer.legs.iter().enumerate() {
+                let listing = domain
+                    .claims()
+                    .nth(o.claim)
+                    .ok_or("foreign portfolio claim")?;
+                if o.origin.is_empty() || !number(&o.quantity)?.is_positive() {
+                    return Err("invalid portfolio instruction".into());
                 }
-                let legs = offer.bind(view, domain, self.transport.as_ref(), self.horizon_ns)?;
-                let mut totals = vec![Q::zero(); domain.rows.len()];
-                let mut weights = Vec::new();
-                let mut outcomes = Vec::new();
-                for s in &offer.outcomes {
-                    let weight = number(&s.weight)?;
-                    if weight.is_negative()
-                        || s.fills.len() != legs.len()
-                        || s.successor.is_empty()
-                        || s.elapsed_ns == 0
-                        || s.elapsed_ns > self.horizon_ns
-                        || ((!s.released || legs.is_empty()) && s.elapsed_ns != self.horizon_ns)
-                    {
-                        return Err("invalid response outcome".into());
+                time_in_force(&o.condition)?;
+                let side = match o.limit.as_str() {
+                    "bid" => Some(Side::Buy),
+                    "ask" => Some(Side::Sell),
+                    q => {
+                        number(q)?;
+                        None
                     }
-                    let total = totals
-                        .get_mut(s.settlement_row)
-                        .ok_or("foreign response outcome")?;
-                    *total = total.add(&weight);
-                    weights.push(weight);
-                    let fills = legs
-                        .iter()
-                        .zip(&s.fills)
-                        .map(|(leg, f)| sequence(leg, f, s.elapsed_ns))
-                        .collect::<Result<_, _>>()?;
-                    outcomes.push(Path {
-                        trajectory: s.trajectory.clone(),
-                        fills,
-                        settlement_row: s.settlement_row,
-                        elapsed_ns: s.elapsed_ns,
-                        released: s.released,
-                        successor: s.successor.clone(),
+                };
+                let reason = match view.execution_book(&o.origin, &listing, &at) {
+                    None => Some("no authoritative execution book"),
+                    Some(b) if side.is_some_and(|s| b.touch(s).is_none()) => {
+                        Some("no requested native touch")
+                    }
+                    Some(_) => None,
+                };
+                if let Some(reason) = reason {
+                    menu.unavailable.push(Unavailable {
+                        tag: offer.tag.clone(),
+                        leg,
+                        listing: scoped_key(listing.id()),
+                        origin: o.origin.clone(),
+                        reason,
                     });
                 }
-                trajectory::validate(&outcomes)?;
-                if totals.iter().any(|t| !t.is_positive()) {
-                    return Err("response omits a conditional distribution".into());
+            }
+            if menu.unavailable.len() != previous {
+                continue;
+            }
+            let legs = offer.bind(view, domain, self.transport.as_ref(), self.horizon_ns)?;
+            let mut totals = vec![Q::zero(); domain.rows.len()];
+            let mut weights = Vec::new();
+            let mut outcomes = Vec::new();
+            for s in &offer.outcomes {
+                let weight = number(&s.weight)?;
+                if weight.is_negative()
+                    || s.fills.len() != legs.len()
+                    || s.successor.is_empty()
+                    || s.elapsed_ns == 0
+                    || s.elapsed_ns > self.horizon_ns
+                    || ((!s.released || legs.is_empty()) && s.elapsed_ns != self.horizon_ns)
+                {
+                    return Err("invalid response outcome".into());
                 }
-                let given_row = weights
+                let total = totals
+                    .get_mut(s.settlement_row)
+                    .ok_or("foreign response outcome")?;
+                *total = total.add(&weight);
+                weights.push(weight);
+                let fills = legs
                     .iter()
-                    .zip(&outcomes)
-                    .map(|(q, s)| {
-                        let Q::Of {
-                            sign: Sign::Pos,
-                            size,
-                        } = &totals[s.settlement_row]
-                        else {
-                            return Err("invalid response mass".to_owned());
-                        };
-                        Ok(q.over(Sign::Pos, size))
-                    })
+                    .zip(&s.fills)
+                    .map(|(leg, f)| sequence(leg, f, s.elapsed_ns))
                     .collect::<Result<_, _>>()?;
-                Ok(Kernel {
-                    action: Basket {
-                        tag: offer.tag.clone(),
-                        legs,
-                        outcomes,
-                    },
-                    given_row,
+                outcomes.push(Path {
+                    trajectory: s.trajectory.clone(),
+                    fills,
+                    settlement_row: s.settlement_row,
+                    elapsed_ns: s.elapsed_ns,
+                    released: s.released,
+                    successor: s.successor.clone(),
+                });
+            }
+            trajectory::validate(&outcomes)?;
+            if totals.iter().any(|t| !t.is_positive()) {
+                return Err("response omits a conditional distribution".into());
+            }
+            let given_row = weights
+                .iter()
+                .zip(&outcomes)
+                .map(|(q, s)| {
+                    let Q::Of {
+                        sign: Sign::Pos,
+                        size,
+                    } = &totals[s.settlement_row]
+                    else {
+                        return Err("invalid response mass".to_owned());
+                    };
+                    Ok(q.over(Sign::Pos, size))
                 })
-            })
-            .collect()
+                .collect::<Result<_, _>>()?;
+            menu.kernels.push(Kernel {
+                action: Basket {
+                    tag: offer.tag.clone(),
+                    legs,
+                    outcomes,
+                },
+                given_row,
+            });
+        }
+        Ok(menu)
+    }
+    pub(super) fn unavailable(
+        &self,
+        view: &View,
+        domain: &NativeDomain,
+    ) -> Result<Vec<Unavailable>, String> {
+        Ok(self.compile(view, domain)?.unavailable)
     }
 
     /// Every leg uses its native book lineage, including snapshots and
@@ -408,13 +480,20 @@ impl Design {
         domain: &NativeDomain,
     ) -> Result<Vec<u64>, String> {
         let mut receipts = BTreeSet::new();
-        for kernel in self.compile(view, domain)? {
+        for kernel in self.compile(view, domain)?.kernels {
             for leg in kernel.action.legs {
-                let native = exact::name::Agreement::of(exact::name::Scoped::of(&leg.listing.0,&leg.listing.1));
+                let native = exact::name::Agreement::of(exact::name::Scoped::of(
+                    &leg.listing.0,
+                    &leg.listing.1,
+                ));
                 let at = view.current_utc().ok_or("no pricing time")?;
-                let source = view.execution_book(&leg.origin,&native,&at).ok_or("missing response book")?;
+                let source = view
+                    .execution_book(&leg.origin, &native, &at)
+                    .ok_or("missing response book")?;
                 if let Some(m) = source.mirror {
-                    for record in &m.records { receipts.insert(super::journal::ordinal(record)?); }
+                    for record in &m.records {
+                        receipts.insert(super::journal::ordinal(record)?);
+                    }
                 }
                 let book = source.authority;
                 if Some(book.cut) != leg.book_seq || book.records.is_empty() {
@@ -453,10 +532,82 @@ pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>,
         .blob_store()
         .get_verified(&obs.plan_sha256)
         .map_err(|e| e.to_string())?;
-    let Some(design) = Program::parse(&bytes)?.responses(&obs.role)? else {
+    let Some(design) = Program::parse(&bytes)?.responses(obs, &m.domain)? else {
         return Ok(None);
     };
-    let kernels = design.compile(assessment.view(), &m.domain)?;
+    compile_committed(assessment, design).map(Some)
+}
+
+/// Reconstruct one member of the registered native family, not a new
+/// empirical arm chosen after seeing the result. Membership is indexed by
+/// the original public order slots and their exact, replayed instructions.
+pub(crate) fn joint<'a>(
+    assessment: &'a ShadowAssessment,
+    indices: &[usize],
+) -> Result<Responses<'a>, String> {
+    let m = &assessment.issue().manifest;
+    let obs = m.observation.as_ref().ok_or("missing joint plan")?;
+    let bytes = assessment
+        .desk()
+        .blob_store()
+        .get_verified(&obs.plan_sha256)
+        .map_err(|e| e.to_string())?;
+    let program = Program::parse(&bytes)?;
+    if !program.native_menu() || indices.len() < 2 || indices.windows(2).any(|p| p[0] >= p[1]) {
+        return Err("not a registered native subset".into());
+    }
+    let menu = obs.menu.as_ref().ok_or("no registered public orders")?;
+    if menu.residual_grade.is_some() || menu.alternatives.iter().any(|v| v == indices) {
+        return Err("not an additional native alternative".into());
+    }
+    let mut design = program
+        .responses(obs, &m.domain)?
+        .ok_or("no generated design")?;
+    let mut legs = Vec::new();
+    let mut tags = Vec::new();
+    for &index in indices {
+        if menu.alternatives.get(index).is_none_or(|v| v != &[index]) {
+            return Err("missing native singleton".into());
+        }
+        let ticket = design.baskets.get(index + 1).ok_or("unknown constituent")?;
+        let [leg] = ticket.legs.as_slice() else {
+            return Err("non-atomic ticket".into());
+        };
+        tags.push(ticket.tag.clone());
+        legs.push(leg.clone());
+    }
+    design.baskets.truncate(1);
+    let hold = design.baskets.first().ok_or("missing comparator")?;
+    if !hold.legs.is_empty()
+        || hold
+            .outcomes
+            .iter()
+            .any(|o| o.trajectory.is_some() || o.released || !o.fills.is_empty())
+    {
+        return Err("ineligible generated action law".into());
+    }
+    let mut outcomes = hold.outcomes.clone();
+    for o in &mut outcomes {
+        o.fills.resize_with(legs.len(), Vec::new);
+    }
+    let tag = transport::joint_tag(&tags)?;
+    design.baskets.push(Offer {
+        tag,
+        legs,
+        outcomes,
+    });
+    compile_committed(assessment, design)
+}
+
+fn compile_committed(
+    assessment: &ShadowAssessment,
+    design: Design,
+) -> Result<Responses<'_>, String> {
+    let m = &assessment.issue().manifest;
+    let Menu {
+        kernels,
+        unavailable,
+    } = design.compile(assessment.view(), &m.domain)?;
     if kernels
         .iter()
         .flat_map(|k| &k.action.legs)
@@ -490,12 +641,13 @@ pub fn committed(assessment: &ShadowAssessment) -> Result<Option<Responses<'_>>,
     if laws.is_empty() {
         return Err("no surviving response law".into());
     }
-    Ok(Some(Responses {
+    Ok(Responses {
         assessment,
         transfer: design.transport,
         recovery_drift: design.recovery_drift.as_deref().map(number).transpose()?,
         horizon_ns: design.horizon_ns,
         actions: kernels.into_iter().map(|k| k.action).collect(),
+        unavailable,
         laws,
-    }))
+    })
 }

@@ -120,7 +120,7 @@ fn residual<'a>(guard: &'a ValueExpr, requirement: &ValueExpr) -> Option<&'a Val
     }
     None
 }
-fn different(a: &ValueExpr, b: &ValueExpr) -> ValueExpr {
+pub(super) fn different(a: &ValueExpr, b: &ValueExpr) -> ValueExpr {
     or(
         le(a.clone(), b.clone(), false),
         le(b.clone(), a.clone(), false),

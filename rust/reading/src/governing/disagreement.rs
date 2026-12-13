@@ -58,141 +58,145 @@ impl Basis {
                 return Ok(Effects::Identified(effects));
             }
         }
-        if let Some((name, _)) = self
-            .inputs
-            .iter()
-            .find(|(_, r)| matches!(r, Input::Structured))
-        {
-            if let Some(v) = world.get(name) {
-                if !v.is_zero() && v != &Q::one() {
-                    return Err("invalid declaration assignment".into());
-                }
-            } else {
-                let mut alternative = self.clone();
-                alternative.inputs.remove(name);
-                let mut views = vec![];
-                for value in [Q::zero(), Q::one()] {
-                    let variant =
-                        substitute(graph, &BTreeMap::from([(name.clone(), E::Const { value })]))?;
-                    match alternative.project(&variant, world)? {
-                        Effects::Disputed(d) => return Ok(Effects::Disputed(d)),
-                        Effects::Identified(v) => views.push((variant, v)),
-                    }
-                }
-                if views[0].1 == views[1].1 {
-                    return Ok(Effects::Identified(views.remove(0).1));
-                }
-                let mut fixed = world.clone();
-                for (k, r) in &alternative.inputs {
-                    if matches!(r, Input::Boundary { .. }) {
-                        fixed.entry(k.clone()).or_insert_with(Q::zero);
-                    }
-                }
-                let proof = views[0]
-                    .0
-                    .separate(&views[1].0, &[], &fixed)?
-                    .ok_or("declaration disagreement failed to replay")?;
-                return Ok(Effects::Disputed(proof));
-            }
-        }
+        // The reporting-code switch may turn off a numeric operand, in
+        // which case no numeric placeholder is a legitimate fact.
         if self.inputs.values().any(|r| matches!(r, Input::Coded)) {
             return self.tagged(graph, world).map(Effects::Identified);
         }
-        let mut missing = vec![];
+        let support = self.residual(graph, world)?;
+        if support.is_empty() {
+            return graph.evaluate(world).map(Effects::Identified);
+        }
+        let reduced = graph.specialize(world)?;
+        let graph = &reduced;
+        let support = self.residual(graph, world)?;
+        if support.is_empty() {
+            return graph.evaluate(world).map(Effects::Identified);
+        }
+        let mut outcomes = Vec::new();
+        crate::formula::image::regions(&[graph], &support, world, |mut region| {
+            if region.variation.is_some() {
+                return Err("varying amount requires the joint image".into());
+            }
+            let amount = region.sample.awards.remove(0);
+            if !outcomes.contains(&amount) {
+                outcomes.push(amount);
+            }
+            Ok(())
+        })?;
+        match outcomes.len() {
+            1 => Ok(Effects::Identified(outcomes.remove(0))),
+            2 => {
+                // Canonical presentation only: no label preference. Both
+                // effects come from complete histories on exactly this cut.
+                outcomes.sort_by_key(|a| a.len());
+                let right = outcomes.pop().expect("second image");
+                let left = outcomes.pop().expect("first image");
+                Ok(Effects::Disputed(Difference {
+                    history: world.clone(),
+                    left,
+                    right,
+                }))
+            }
+            _ => Err("not a binary contrast; consume the full joint image".into()),
+        }
+    }
+    /// The typed semantic switches are Boolean, not independent random
+    /// variables. Keep their shared names, including arbitrarily many
+    /// simultaneous ties. Missing facts must not become switch choices.
+    pub fn residual(&self, graph: &Graph, world: &Bindings) -> Result<Vec<E>, String> {
+        let mut constraints = vec![];
         for p in graph.ports() {
             let role = self.inputs.get(p).ok_or("uncited free coordinate")?;
             match (role, world.get(p)) {
-                (Input::Boundary { .. }, None) => missing.push(p.to_owned()),
+                (Input::Boundary { .. } | Input::Structured, None) => {
+                    let x = E::Input { name: p.into() };
+                    constraints.push(crate::formula::image::binary(&x));
+                }
                 (_, None) => return Err(format!("missing measurement {p}")),
-                (Input::UnitAmount, Some(v)) if !v.is_positive() => {
+                (Input::UnitAmount, Some(q)) if !q.is_positive() => {
                     return Err("nonpositive unit amount".into())
                 }
-                (Input::Boundary { .. } | Input::Qualifier { .. }, Some(v))
-                    if !v.is_zero() && v != &Q::one() =>
-                {
-                    return Err("non-boolean condition".into())
-                }
+                (
+                    Input::Boundary { .. }
+                    | Input::Structured
+                    | Input::Qualifier { .. }
+                    | Input::Coded,
+                    Some(q),
+                ) if !q.is_zero() && q != &Q::one() => return Err("non-boolean condition".into()),
                 _ => (),
             }
         }
-        if missing.is_empty() {
-            return graph.evaluate(world).map(Effects::Identified);
-        }
-        // Boundary incidence enters only positively (monotone lower/upper
-        // membership). Compare simultaneous extremal completions, not independently
-        // priced legs. Refuse this shortcut on any other kind of expression.
-        if graph.requirements.len() != 1
-            || graph.flows.len() != 1
-            || graph.flows[0].when != graph.requirements[0].when
-            || Statement::Value(graph.flows[0].amount.clone())
-                .inputs()
-                .iter()
-                .any(|x| missing.iter().any(|k| k == x))
-        {
-            return Err("unresolved boundary outside a single implication".into());
-        }
-        fn monotone(e: &E, ports: &[String]) -> bool {
-            match e {
-                E::Input { .. } | E::Const { .. } => true,
-                E::Least { a, b } | E::Greatest { a, b } => {
-                    monotone(a, ports) && monotone(b, ports)
-                }
-                E::IfLe {
-                    a,
-                    b,
-                    when_le,
-                    otherwise,
-                } => {
-                    [a, b].iter().all(|x| {
-                        Statement::Value((***x).clone())
-                            .inputs()
-                            .iter()
-                            .all(|k| !ports.iter().any(|p| p == k))
-                    }) && monotone(when_le, ports)
-                        && monotone(otherwise, ports)
-                }
-                E::Add { .. }
-                | E::Neg { .. }
-                | E::Mul { .. }
-                | E::DivOr { .. }
-                | E::Round { .. } => false,
+        Ok(constraints)
+    }
+    /// Complete simultaneous image of any number of separately compiled
+    /// declarations. The same port is one variable everywhere, including
+    /// repeated uses in requirements, guards, amounts and other programs.
+    /// A coded report can rule out a numeric subexpression; specialize it
+    /// before checking the remaining ports, not by inventing a value.
+    pub fn joint(
+        programs: &[(&Basis, &Graph)],
+        world: &Bindings,
+        learned: &crate::formula::image::VersionSpace,
+        mut visit: impl FnMut(crate::formula::image::Region) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::borrow::Cow;
+        let mut specialized = Vec::with_capacity(programs.len());
+        let mut constraints = vec![];
+        let mut roles = BTreeMap::new();
+        for &(basis, graph) in programs {
+            let mut g = if basis
+                .inputs
+                .values()
+                .any(|role| matches!(role, Input::Coded))
+            {
+                Cow::Owned(basis.specialize_report(graph, world)?)
+            } else {
+                Cow::Borrowed(graph)
+            };
+            if !basis.residual(&g, world)?.is_empty() {
+                g = Cow::Owned(g.specialize(world)?);
             }
+            for name in g.ports() {
+                let role = basis
+                    .inputs
+                    .get(name)
+                    .ok_or("unaddressed joint coordinate")?;
+                if roles
+                    .insert(name.to_string(), role)
+                    .is_some_and(|r| r != role)
+                {
+                    return Err("incompatible shared coordinate roles".into());
+                }
+            }
+            for term in basis.residual(&g, world)? {
+                if !constraints.contains(&term) {
+                    constraints.push(term);
+                }
+            }
+            specialized.push(g);
         }
-        if !monotone(&graph.flows[0].when, &missing) {
-            return Err("non-monotone unresolved predicates".into());
+        let graphs = specialized.iter().map(|g| g.as_ref()).collect::<Vec<_>>();
+        if graphs.is_empty() {
+            return Err("empty joint family".into());
         }
-        let mut h = world.clone();
-        for p in &missing {
-            h.insert(p.clone(), Q::zero());
+        if constraints.is_empty() && learned.is_empty() {
+            // Fully bound is the physical fast path, not a special case of
+            // the contract language. The exact evaluator checks its guards.
+            let awards = graphs
+                .iter()
+                .map(|g| g.evaluate(world))
+                .collect::<Result<_, _>>()?;
+            return visit(crate::formula::image::Region {
+                conditions: vec![],
+                sample: crate::formula::image::Outcome {
+                    history: world.clone(),
+                    awards,
+                },
+                variation: None,
+            });
         }
-        let left = graph.evaluate(&h)?;
-        for p in &missing {
-            h.insert(p.clone(), Q::one());
-        }
-        let right = graph.evaluate(&h)?;
-        if left == right {
-            return Ok(Effects::Identified(left));
-        }
-        let specialize = |value: Q| {
-            substitute(
-                graph,
-                &missing
-                    .iter()
-                    .map(|p| {
-                        (
-                            p.clone(),
-                            E::Const {
-                                value: value.clone(),
-                            },
-                        )
-                    })
-                    .collect(),
-            )
-        };
-        let proof = specialize(Q::zero())?
-            .separate(&specialize(Q::one())?, &[], world)?
-            .ok_or("failed to separate distinct activations")?;
-        Ok(Effects::Disputed(proof))
+        learned.predict(&graphs, &constraints, world, visit)
     }
     /// A declared pair, each member cited in this occurrence's scope. A third
     /// participant, missing opponent or alias collision blocks the subtraction.
