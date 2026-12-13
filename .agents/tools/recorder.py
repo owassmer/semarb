@@ -1,4 +1,5 @@
-"""Archive a tape's sealed files to object storage and leave a receipt for each.
+"""Archive a tape to object storage: its sealed files, its governing bodies and its
+retention index, so that the bucket alone holds everything a reader of the tape needs.
 
 The recorder is outside the decision path. It reads a tape directory that
 capture writes, uploads every sealed file to one bucket prefix, checks the
@@ -20,9 +21,21 @@ the highest-numbered one, which the writer still has open. A market segment is
 uploaded once it is in its compacted columnar form, so the object that is kept
 is the file that stays on disk.
 
+Governing bodies (TAPE/blobs/<aa>/<sha256>) are named by their digest, so each
+is stored create-only under BLOBS/<aa>/<sha256> and storing one twice is the
+same object. The names already stored are kept in TAPE/archive/blobs.archived.
+
+The retention index (TAPE/retention.zst) says which records a pruned tape
+promoted and which segments it sealed; a reader of the archive cannot read a
+pruned tape without it. The writer appends to it, so each pass stores the bytes
+it read under PREFIX/retention/<sha256>.zst and the receipt for retention.zst
+names the latest.
+
 The process wakes when the directory changes (inotify), not on a timer.
 
-    recorder.py TAPE gs://BUCKET/PREFIX
+    recorder.py TAPE gs://BUCKET/PREFIX [gs://BUCKET/BLOBS]
+
+BLOBS is PREFIX/blobs unless given: one blob store can serve several tapes.
 """
 from __future__ import annotations
 
@@ -30,6 +43,7 @@ import base64
 import ctypes
 import ctypes.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -94,17 +108,36 @@ class Bucket:
     def name(self, file_name):
         return f'{self.prefix}/{file_name}' if self.prefix else file_name
 
-    def store(self, path, md5, size):
-        """Upload `path` and return the stored object's metadata as the bucket states it."""
-        name = urllib.parse.quote(self.name(path.name), safe='')
+    def stored(self, object_name):
+        """The metadata of an object the bucket already holds."""
+        name = urllib.parse.quote(object_name, safe='')
+        request = urllib.request.Request(
+            f'https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{name}',
+            headers={'Authorization': 'Bearer ' + self.authorize()})
+        with self.open_url(request) as reply:
+            return json.loads(reply.read())
+
+    def store(self, path, md5, size, name=None, create_only=False, content=None):
+        """Upload `path` (or `content`, bytes already read from it) and return the stored
+        object's metadata as the bucket states it. `create_only` is for an object named by
+        its content: the bucket refuses a second copy, and the first one is then checked."""
+        object_name = self.name(path.name if name is None else name)
         url = (f'https://storage.googleapis.com/upload/storage/v1/b/{self.bucket}/o'
-               f'?uploadType=media&name={name}')
-        with path.open('rb') as body:
+               f"?uploadType=media&name={urllib.parse.quote(object_name, safe='')}"
+               + ('&ifGenerationMatch=0' if create_only else ''))
+        body = path.open('rb') if content is None else io.BytesIO(content)
+        try:
             request = urllib.request.Request(url, data=body, method='POST', headers={
                 'Authorization': 'Bearer ' + self.authorize(),
                 'Content-Type': 'application/zstd', 'Content-Length': str(size)})
             with self.open_url(request) as reply:
                 stored = json.loads(reply.read())
+        except urllib.error.HTTPError as refusal:
+            if not create_only or refusal.code != 412:
+                raise
+            stored = self.stored(object_name)
+        finally:
+            body.close()
         if stored.get('md5Hash') != md5 or int(stored.get('size', -1)) != size:
             raise RuntimeError(f'stored object differs from {path.name}')
         return stored
@@ -169,6 +202,68 @@ def archive_once(tape, bucket, is_columnar=columnar):
     return done
 
 
+HEX = frozenset('0123456789abcdef')
+
+
+def blob_files(tape):
+    """Every governing body in the tape's blob store, as the tape writer lays them out."""
+    root = tape / 'blobs'
+    if not root.is_dir():
+        return
+    for shard in sorted(os.listdir(root)):
+        if len(shard) != 2 or not set(shard) <= HEX or not (root / shard).is_dir():
+            continue
+        for name in sorted(os.listdir(root / shard)):
+            if len(name) == 64 and set(name) <= HEX and name[:2] == shard:
+                yield root / shard / name
+
+
+def archived_blobs(tape):
+    """The digests an earlier pass stored, and the file later passes add to."""
+    index = tape / 'archive' / 'blobs.archived'
+    names = set(index.read_text().split()) if index.exists() else set()
+    return names, index
+
+
+def archive_blobs(tape, blobs):
+    """Store every governing body the bucket does not hold yet. Returns their digests."""
+    known, index = archived_blobs(tape)
+    done = []
+    for path in blob_files(tape):
+        if path.name in known:
+            continue
+        sha256, md5, size = digests(path)
+        if sha256 != path.name:
+            raise RuntimeError(f'blob {path.name} does not hash to its name')
+        blobs.store(path, md5, size, name=f'{path.name[:2]}/{path.name}', create_only=True)
+        index.parent.mkdir(mode=0o700, exist_ok=True)
+        with index.open('a') as out:
+            out.write(path.name + '\n')
+            out.flush()
+            os.fsync(out.fileno())
+        done.append(path.name)
+    return done
+
+
+def archive_retention(tape, bucket):
+    """Store the retention index as it is now, unless these bytes are already the receipt's."""
+    path = tape / 'retention.zst'
+    if not path.exists():
+        return None
+    content = path.read_bytes()
+    sha256 = hashlib.sha256(content).hexdigest()
+    target = receipt_path(tape, path.name)
+    if target.exists() and read_receipt(target)['sha256'] == sha256:
+        return None
+    md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
+    name = f'retention/{sha256}.zst'
+    stored = bucket.store(path, md5, len(content), name=name, create_only=True, content=content)
+    write_receipt(tape, path.name, {
+        'uri': f'gs://{bucket.bucket}/{bucket.name(name)}', 'bytes': len(content),
+        'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
+    return name
+
+
 class Changes:
     """Block until the directory gains or replaces a file (Linux inotify)."""
     CREATE, MOVED_TO, CLOSE_WRITE = 0x100, 0x80, 0x8
@@ -191,13 +286,19 @@ class Changes:
 
 
 def run(argv):
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         return 2
     tape, bucket = Path(argv[1]).resolve(strict=True), Bucket(argv[2])
+    blobs = Bucket(argv[3] if len(argv) == 4 else argv[2].rstrip('/') + '/blobs')
     changes = Changes(tape)
     while True:
         for name in archive_once(tape, bucket):
+            print(f'archived {name}', flush=True)
+        for name in archive_blobs(tape, blobs):
+            print(f'archived blob {name}', flush=True)
+        name = archive_retention(tape, bucket)
+        if name is not None:
             print(f'archived {name}', flush=True)
         changes.wait()
 

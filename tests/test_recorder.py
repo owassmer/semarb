@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import urllib.error
 
 import pytest
 
@@ -23,18 +24,29 @@ class Store:
 
     def __init__(self, corrupt=False):
         self.objects, self.corrupt, self.generation = {}, corrupt, 0
+        self.generations, self.refused = {}, 0
+
+    def metadata(self, name):
+        kept = self.objects[name][:-1] if self.corrupt else self.objects[name]
+        return {'md5Hash': base64.b64encode(hashlib.md5(kept).digest()).decode(),
+                'size': str(len(kept)), 'generation': str(self.generations[name])}
 
     def __call__(self, request):
-        name = request.full_url.split('name=')[1]
-        body = request.data.read()
         assert request.get_header('Authorization') == 'Bearer t'
+        if request.get_method() == 'GET':
+            name = request.full_url.rsplit('/o/', 1)[1]
+            return io.BytesIO(json.dumps(self.metadata(name)).encode())
+        name, _, condition = request.full_url.split('name=')[1].partition('&')
+        body = request.data.read()
         assert int(request.get_header('Content-length')) == len(body)
+        if condition == 'ifGenerationMatch=0' and name in self.objects:
+            self.refused += 1
+            raise urllib.error.HTTPError(request.full_url, 412, 'Precondition Failed', {}, None)
+        assert condition in ('', 'ifGenerationMatch=0')
         self.objects[name] = body
         self.generation += 1
-        kept = body[:-1] if self.corrupt else body
-        reply = {'md5Hash': base64.b64encode(hashlib.md5(kept).digest()).decode(),
-                 'size': str(len(kept)), 'generation': str(self.generation)}
-        return io.BytesIO(json.dumps(reply).encode())
+        self.generations[name] = self.generation
+        return io.BytesIO(json.dumps(self.metadata(name)).encode())
 
 
 def tape(root, files):
@@ -95,3 +107,54 @@ def test_no_receipt_when_the_stored_object_differs():
 def test_destination_must_be_a_bucket_prefix():
     with pytest.raises(ValueError):
         recorder.Bucket('/data/archive')
+
+
+def blob(root, body):
+    name = hashlib.sha256(body).hexdigest()
+    (root / 'blobs' / name[:2]).mkdir(parents=True, exist_ok=True)
+    (root / 'blobs' / name[:2] / name).write_bytes(body)
+    return name
+
+
+def test_governing_bodies_are_stored_once_under_their_digest():
+    with tempfile.TemporaryDirectory() as temp:
+        root, store = Path(temp), Store()
+        blobs = recorder.Bucket('gs://b/ashburn/blobs', authorize=lambda: 't', open_url=store)
+        first, second = blob(root, b'rulebook v1'), blob(root, b'rulebook v2')
+        (root / 'blobs' / first[:2] / (first + '.tmp')).write_bytes(b'a body still being written')
+        assert sorted(recorder.archive_blobs(root, blobs)) == sorted([first, second])
+        assert store.objects == {
+            f'ashburn%2Fblobs%2F{first[:2]}%2F{first}': b'rulebook v1',
+            f'ashburn%2Fblobs%2F{second[:2]}%2F{second}': b'rulebook v2'}
+        # A second pass stores nothing, and neither does a recorder that has lost its index:
+        # the bucket refuses the second copy and the first is checked against the local bytes.
+        assert recorder.archive_blobs(root, blobs) == []
+        (root / 'archive' / 'blobs.archived').unlink()
+        assert sorted(recorder.archive_blobs(root, blobs)) == sorted([first, second])
+        assert store.refused == 2 and store.generation == 2
+
+
+def test_a_body_that_does_not_hash_to_its_name_is_not_archived():
+    with tempfile.TemporaryDirectory() as temp:
+        root, store = Path(temp), Store()
+        name = blob(root, b'body')
+        (root / 'blobs' / name[:2] / name).write_bytes(b'other bytes')
+        with pytest.raises(RuntimeError, match='does not hash to its name'):
+            recorder.archive_blobs(root, bucket(store))
+        assert store.objects == {}
+
+
+def test_the_retention_index_is_stored_by_content_and_its_receipt_names_the_latest():
+    with tempfile.TemporaryDirectory() as temp:
+        root, store = Path(temp), Store()
+        assert recorder.archive_retention(root, bucket(store)) is None
+        (root / 'retention.zst').write_bytes(b'sealed 0')
+        first = recorder.archive_retention(root, bucket(store))
+        assert first == f"retention/{hashlib.sha256(b'sealed 0').hexdigest()}.zst"
+        assert recorder.archive_retention(root, bucket(store)) is None
+        (root / 'retention.zst').write_bytes(b'sealed 0, sealed 1')
+        second = recorder.archive_retention(root, bucket(store))
+        assert second != first and len(store.objects) == 2
+        receipt = recorder.read_receipt(root / 'archive' / 'retention.zst.receipt')
+        assert receipt['uri'] == f'gs://b/ashburn/tapes/t1/{second}'
+        assert receipt['sha256'] == hashlib.sha256(b'sealed 0, sealed 1').hexdigest()
