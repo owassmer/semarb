@@ -46,6 +46,8 @@ pub mod quantity;
 pub mod relation;
 pub mod rules;
 pub mod safetensors;
+pub mod semantic;
 pub mod settlement;
 pub mod source_text;
+pub mod spool;
 pub mod validation;

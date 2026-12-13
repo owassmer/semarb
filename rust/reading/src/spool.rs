@@ -1,0 +1,322 @@
+//! Bounded-memory disk-spooled projector for listings, parent agreements, and determinations.
+//!
+//! Holding every historical listing and agreement event from a multi-hundred-segment tape
+//! simultaneously in one `View` exceeds workstation/build-host RAM (64+ GiB on 835 ledgers).
+//! `SpoolIndex` spills only public listing, agreement-term, determination, and settlement
+//! events to one scratch file during a single streaming pass, then reconstructs exact
+//! per-partition `View`s on top of the shared base `View` (venue terms + retained sources)
+//! with full transitive parent-agreement closure — guaranteed invariant to partition batch
+//! size.
+//!
+//! Shared as one canonical mechanism by both `desk/examples/settlement_census` and the
+//! universal corpus generator's determination-vs-program channel.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use exact::schema::ParamValue;
+use view::encoding::{decode_all, Encoded};
+use view::{scoped_key, Event, Key, Stamp, View};
+
+/// Event-filter predicate selecting the low-cardinality base events retained directly in
+/// `Fold::take_projected` while high-cardinality listings/agreements/determinations spool.
+pub fn is_base_public_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::VenueTermDeclared(_) | Event::SourceServed { .. } | Event::SourceUnavailable { .. }
+    )
+}
+
+#[derive(Default)]
+struct SpoolMeta {
+    offsets: HashMap<Key, Vec<u64>>,
+    listings: Vec<Key>,
+    bytes: u64,
+    finalized: bool,
+}
+
+/// Bounded-memory disk-spooled index of public listing, agreement, and determination events.
+pub struct SpoolIndex {
+    file: File,
+    meta: SpoolMeta,
+}
+
+/// Streaming writer borrowing a [`SpoolIndex`] during the single tape pass.
+pub struct SpoolWriter<'a> {
+    meta: &'a mut SpoolMeta,
+    out: BufWriter<&'a mut File>,
+    buf: Vec<u8>,
+}
+
+impl SpoolIndex {
+    /// Create a new unlinked temporary scratch file at `scratch_path`.
+    /// Unlinking immediately ensures zero leftover disk files even on abrupt termination.
+    pub fn create(scratch_path: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(scratch_path)
+            .map_err(|e| format!("{}: {e}", scratch_path.display()))?;
+        std::fs::remove_file(scratch_path)
+            .map_err(|e| format!("{}: {e}", scratch_path.display()))?;
+        Ok(Self {
+            file,
+            meta: SpoolMeta::default(),
+        })
+    }
+
+    /// Begin streaming events into the spool file. Call [`SpoolWriter::finish`] before loading.
+    pub fn writer(&mut self) -> Result<SpoolWriter<'_>, String> {
+        if self.meta.finalized {
+            return Err("spool index already finalized".into());
+        }
+        Ok(SpoolWriter {
+            meta: &mut self.meta,
+            out: BufWriter::new(&mut self.file),
+            buf: Vec::new(),
+        })
+    }
+
+    /// Sorted, deduplicated list of every declared listing key seen during the pass.
+    pub fn listings(&self) -> Result<&[Key], String> {
+        if !self.meta.finalized {
+            return Err("spool index not finalized".into());
+        }
+        Ok(&self.meta.listings)
+    }
+
+    /// Total bytes written to the scratch spool.
+    pub fn spooled_bytes(&self) -> u64 {
+        self.meta.bytes
+    }
+
+    /// Reconstruct an exact `View` for `keys` (plus every transitively referenced parent
+    /// agreement) layered onto `base` (which carries all venue terms, sources, and the final cut).
+    pub fn load_partition(&mut self, base: &View, keys: &[Key]) -> Result<View, String> {
+        if !self.meta.finalized {
+            return Err("spool index not finalized".into());
+        }
+        let mut result = base.clone();
+        let mut seen = HashSet::new();
+        let mut queue = keys.to_vec();
+        let mut buf = Vec::new();
+        while !queue.is_empty() {
+            let mut offsets = Vec::new();
+            for key in std::mem::take(&mut queue) {
+                if seen.insert(key.clone()) {
+                    if let Some(entries) = self.meta.offsets.get(&key) {
+                        offsets.extend_from_slice(entries);
+                    }
+                }
+            }
+            // Preserve exact tape order across all events loaded in this wave.
+            offsets.sort_unstable();
+            for pos in offsets {
+                let mut prefix = [0u8; 8];
+                self.file
+                    .seek(SeekFrom::Start(pos))
+                    .and_then(|_| self.file.read_exact(&mut prefix))
+                    .map_err(|e| e.to_string())?;
+                let n = u64::from_le_bytes(prefix);
+                let remaining = self
+                    .meta
+                    .bytes
+                    .checked_sub(pos)
+                    .and_then(|x| x.checked_sub(8))
+                    .ok_or("spool offset past EOF")?;
+                if n > remaining {
+                    return Err("spool length past EOF".into());
+                }
+                let len = usize::try_from(n).map_err(|_| "unaddressable spool record")?;
+                buf.resize(len, 0);
+                self.file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                let (cut, stamp, ev): (u64, Stamp, Event) =
+                    decode_all(&buf).map_err(|e| e.reading.to_string())?;
+                if cut >= base.cut_u64() {
+                    return Err("noncausal spill record".into());
+                }
+                if let Event::ListingDeclared { params, .. }
+                | Event::AgreementTerms { params, .. } = &ev
+                {
+                    for p in params {
+                        if let ParamValue::Agreement { agreement } = &p.value {
+                            let k = scoped_key(agreement.id());
+                            if !seen.contains(&k) {
+                                queue.push(k);
+                            }
+                        }
+                    }
+                }
+                result.apply(cut, stamp, &ev);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl SpoolWriter<'_> {
+    /// Record one projected event into the spool if it bears on listings, parent agreements,
+    /// determinations, or settlement finalizations; silently ignores unrelated event variants.
+    pub fn record(&mut self, cut: u64, stamp: Stamp, event: Event) -> Result<(), String> {
+        let key = match &event {
+            Event::ListingDeclared { listing, .. }
+            | Event::Determination { listing, .. }
+            | Event::SettlementFinalized { listing } => scoped_key(listing.id()),
+            Event::AgreementTerms { agreement, .. } => scoped_key(agreement.id()),
+            Event::VenueTermDeclared(_)
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::HistoryWindow { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => return Ok(()),
+        };
+        if matches!(event, Event::ListingDeclared { .. }) {
+            self.meta.listings.push(key.clone());
+        }
+        self.buf.clear();
+        (cut, stamp, event).encode(&mut self.buf);
+        let len = u64::try_from(self.buf.len()).map_err(|_| "spool record too large")?;
+        self.out
+            .write_all(&len.to_le_bytes())
+            .and_then(|_| self.out.write_all(&self.buf))
+            .map_err(|e| e.to_string())?;
+        self.meta
+            .offsets
+            .entry(key)
+            .or_default()
+            .push(self.meta.bytes);
+        self.meta.bytes = self
+            .meta
+            .bytes
+            .checked_add(8)
+            .and_then(|x| x.checked_add(len))
+            .ok_or("spool overflow")?;
+        Ok(())
+    }
+
+    /// Flush all buffered records and sort/deduplicate the listing inventory.
+    pub fn finish(mut self) -> Result<(), String> {
+        self.out.flush().map_err(|e| e.to_string())?;
+        self.meta.listings.sort_unstable();
+        self.meta.listings.dedup();
+        self.meta.finalized = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::Compiler;
+    use exact::name::{Agreement, Scoped};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "semarb-spool-{label}-{}-{nanos}.bin",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn spooled_partitions_match_full_view_and_are_invariant_to_batch_size() -> Result<(), String> {
+        let dir = codec::terms::locate_sources_dir().ok_or("missing sources directory")?;
+        let bundle =
+            codec::provenance::load_scoped_bundle(&dir, |_| false).map_err(|e| e.to_string())?;
+        let mut full = View::new();
+        let mut base = View::new();
+        let mut spool = SpoolIndex::create(&scratch_path("inv"))?;
+        {
+            let mut writer = spool.writer()?;
+            let mut feed = |origin: &str, channel: &str, payload: &[u8]| -> Result<(), String> {
+                let seq = full.cut_u64();
+                let stamp = Stamp {
+                    monotonic_ns: seq,
+                    wall_ns: 1_797_134_400_000_000_000 + seq,
+                };
+                for ev in codec::decode_frame(origin, channel, "", 1, payload)
+                    .map_err(|e| e.to_string())?
+                {
+                    full.apply(seq, stamp, &ev);
+                    if is_base_public_event(&ev) {
+                        base.apply(seq, stamp, &ev);
+                    } else {
+                        base.advance(seq, stamp);
+                        writer.record(seq, stamp, ev)?;
+                    }
+                }
+                Ok(())
+            };
+            for f in &bundle.frames {
+                feed(&f.origin, &f.channel, &f.payload)?;
+            }
+            feed(
+                "kalshi",
+                "rest/markets",
+                include_bytes!("../tests/fixtures/kalshi_settled_markets.json"),
+            )?;
+            writer.finish()?;
+        }
+
+        let keys = spool.listings()?.to_vec();
+        assert_eq!(keys.len(), 3);
+
+        // Compile directly on full View as ground truth.
+        let mut full_compiler = Compiler::default();
+        let mut expected = Vec::new();
+        for k in &keys {
+            let id = Agreement::of(Scoped::of(&k.0, &k.1));
+            let listing = full.listing(&id).ok_or("missing full listing")?;
+            let law = full_compiler.compile(&full, &listing)?;
+            expected.push((law.listing, law.asset, law.law, law.schedule));
+        }
+
+        // Batch sizes 1, 2, and 3 must reproduce the full-View compilations identically.
+        for batch in [1usize, 2, 3] {
+            let mut part_compiler = Compiler::default();
+            let mut got = Vec::new();
+            for chunk in keys.chunks(batch) {
+                let state = spool.load_partition(&base, chunk)?;
+                for k in chunk {
+                    let id = Agreement::of(Scoped::of(&k.0, &k.1));
+                    let listing = state.listing(&id).ok_or("missing spooled listing")?;
+                    let law = part_compiler.compile(&state, &listing)?;
+                    got.push((law.listing, law.asset, law.law, law.schedule));
+                }
+            }
+            assert!(
+                got == expected,
+                "batch size {batch} diverged from full View"
+            );
+        }
+        Ok(())
+    }
+}

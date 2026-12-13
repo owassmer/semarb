@@ -1,0 +1,24 @@
+//! Open-vocabulary compositional semantic understanding for System One.
+//!
+//! System One learns *what governing evidence says, what its constituents refer to,
+//! and how they compose into executable economic meaning*. That is distinct from Z*,
+//! which learns how the world evolves, how observations relate, what interventions do,
+//! and what opportunities are worth. Both exchange economic supervision on one shared
+//! differentiable backbone, without collapsing the reader into a pooled document vector
+//! or a closed vocabulary of hand-written contract classes.
+//!
+//! - [`shard`] verifies and loads causal, family-partitioned Schema-2 corpus shards
+//!   (exact SHA-256 verification, strict `usable_from.seq < cut`, shared-choice
+//!   version deduplication, and observation-level deduplication).
+//! - [`model`] (under the `encoder` feature) defines the trainable open-vocabulary
+//!   compositional graph model over the shared `Reader` backbone: boundary-aware
+//!   contextual span encoding, open-vocabulary descriptor encoding, a calibrated
+//!   null/abstention anchor, schema-conditioned directional relational scoring,
+//!   architecturally permutation-invariant subgraph composition, and established-pair
+//!   semantic equivalence / intervention contrast.
+
+pub mod execution;
+pub mod graph;
+#[cfg(feature = "encoder")]
+pub mod model;
+pub mod shard;
