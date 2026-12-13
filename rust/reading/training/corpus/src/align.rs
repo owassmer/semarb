@@ -725,6 +725,7 @@ impl Miner {
                                 value: value.clone(),
                                 received: d.received.clone(),
                             }],
+                            stated_by: d.frame.stated_by(),
                             usable_from: d.received.clone(),
                             observation: id(&[
                                 "rendered_value_equals",
@@ -760,6 +761,7 @@ impl Miner {
                             },
                             status: Status::Affirmed,
                             evidence: vec![Evidence::TypedSkeleton { template: reading.template.clone() }],
+                            stated_by: d.frame.stated_by(),
                             usable_from: selected.clone(),
                             observation: id(&["fills_slot", &reading.sha, &start_text, &end_text, &reading.template, &slot_text]),
                             generator: self.generator.clone(),
@@ -914,7 +916,11 @@ mod tests {
             subject: name("kalshi market", ticker),
             constituting_source: Some(name("kalshi", "rulebook")),
             received: Receipt { cut_ns: seq, tape: "t".to_owned(), seq, wall_ns: seq },
-            frame: crate::record::Frame { origin: "kalshi".to_owned(), channel: "rest/markets".to_owned() },
+            frame: crate::record::Frame {
+                origin: "kalshi".to_owned(),
+                channel: "rest/markets".to_owned(),
+                grammar: "rest/markets".to_owned(),
+            },
             texts: vec![TextParam {
                 parameter: name("term", "rules_primary"),
                 source: name("kalshi rules_primary", ticker),

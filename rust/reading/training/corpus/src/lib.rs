@@ -223,8 +223,9 @@ impl Shard {
     }
 }
 
-/// Write a declaration's texts, each once per edition (subject, parameter, source and bytes),
-/// usable from the first declaration that carried it; their ids, in order.
+/// Write a declaration's texts, each once per edition (subject, the source stating it, parameter,
+/// source version and bytes), usable from the first declaration that carried it; their ids, in
+/// order. Two sources stating one text of one subject make two texts over one body.
 pub fn declare_texts(d: &Declared, shard: &mut Shard) -> Result<Vec<String>, String> {
     let mut ids = Vec::with_capacity(d.texts.len());
     for t in &d.texts {
@@ -233,6 +234,8 @@ pub fn declare_texts(d: &Declared, shard: &mut Shard) -> Result<Vec<String>, Str
             "text",
             &d.subject.registry,
             &d.subject.code,
+            &d.frame.origin,
+            &d.frame.grammar,
             &t.parameter.registry,
             &t.parameter.code,
             &t.source.registry,
@@ -245,6 +248,7 @@ pub fn declare_texts(d: &Declared, shard: &mut Shard) -> Result<Vec<String>, Str
             extraction: align::INLINE.to_owned(),
             pages: vec![Page { number: 1, layer: sha, bytes: count(t.text.len()), cell: None }],
             subject: Subject { agreement: d.subject.clone(), parameter: t.parameter.clone() },
+            stated_by: d.frame.stated_by(),
             constituting_source: d.constituting_source.clone(),
             parents: d.parents.clone(),
             received: d.received.clone(),

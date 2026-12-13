@@ -326,7 +326,9 @@ pub struct Harvested {
 /// receipt and the frame are not content.
 pub fn keys(item: &Item) -> Result<([u8; 32], [u8; 32]), String> {
     let subject = match item {
-        Item::Declared(d) => digest(&["declared", &d.subject.registry, &d.subject.code]),
+        Item::Declared(d) => {
+            digest(&["declared", &d.subject.registry, &d.subject.code, &d.frame.origin, &d.frame.grammar])
+        }
         Item::Determined(e) => digest(&["determined", &e.listing.registry, &e.listing.code]),
         Item::Finalized(f) => digest(&["finalized", &f.listing.registry, &f.listing.code]),
         Item::Served(s) => digest(&["served", &s.source.registry, &s.source.code, &s.digest]),
@@ -420,26 +422,31 @@ pub fn harvest_stretch(
             summary.from = Some(received.clone());
         }
         let framed = if let TapeRecord::Frame { origin, channel, direction, kind, payload, .. } = &env.record {
+            let codecs = fold.codecs();
             let public = *direction == Direction::In
-                && fold
-                    .codecs()
-                    .broadcast(origin, channel, *kind, payload)
-                    .map_err(|e| format!("{origin} {channel}: {e}"))?;
-            Some((Frame { origin: origin.clone(), channel: channel.clone() }, public))
+                && codecs.broadcast(origin, channel, *kind, payload).map_err(|e| format!("{origin} {channel}: {e}"))?;
+            let grammar = if public {
+                let (grammar, _) = codecs.binding(origin, channel).map_err(|e| format!("{origin} {channel}: {e}"))?;
+                Some(grammar.to_owned())
+            } else {
+                None
+            };
+            Some((origin.clone(), channel.clone(), grammar))
         } else {
             None
         };
         let outcome = fold.take_projected(&env, |_| false);
         summary.through = Some(received.clone());
-        let Some((frame, public)) = framed else { continue };
+        let Some((origin, channel, grammar)) = framed else { continue };
         summary.frames += 1;
         if outcome.decode_error.is_some() {
-            *summary.decode_errors.entry((frame.origin.clone(), frame.channel.clone())).or_default() += 1;
+            *summary.decode_errors.entry((origin.clone(), channel.clone())).or_default() += 1;
         }
-        if !public {
+        let Some(grammar) = grammar else {
             summary.private_frames += 1;
             continue;
-        }
+        };
+        let frame = Frame { origin, channel, grammar };
         for event in &outcome.events {
             let Some(harvested) = read_event(event, &received, &frame, &mut summary) else { continue };
             let (subject, content) = keys(&harvested.item)?;

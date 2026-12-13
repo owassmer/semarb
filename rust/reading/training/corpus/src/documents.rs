@@ -176,7 +176,11 @@ mod tests {
             body_stored: false,
             inline_body: Some(sha.clone()),
             received: Receipt { cut_ns: 4, tape: "t".to_owned(), seq: 4, wall_ns: 4 },
-            frame: Frame { origin: "kalshi".to_owned(), channel: "http/governing_root".to_owned() },
+            frame: Frame {
+                origin: "kalshi".to_owned(),
+                channel: "http/governing_root".to_owned(),
+                grammar: "http/governing_root".to_owned(),
+            },
         };
         crate::spool::write_items(&[Item::Served(served)], "t", &spool).expect("spool");
         std::fs::create_dir_all(spool.join("blobs")).expect("spool blobs");

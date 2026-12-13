@@ -30,6 +30,18 @@ in two shards has one id. `corpus check DIR` reads a shard back whole and holds 
 | cases.jsonl | case | a worked example: the declaration in force and what its issuer determined it pays |
 | revisions.jsonl | revision | an amendment: what changed between two versions of a declaration |
 
+## Sources
+
+A listing or an agreement can be stated by more than one source: its venue on two channels (a
+market list and a page of settled events), or two feeds (a public contract list and a broker's
+session). `stated_by` names one source's statements: `origin`, who fetched them, and `grammar`, the
+channel grammar of the run's own declaration that bound their reader. Texts, propositions, cases and
+revisions carry the `stated_by` of the statement they come from. A text is one edition under one
+subject and one source, so two sources stating one text make two texts over one body; a revision
+compares two statements by one source and never two sources; a case is one source's statement in
+force at a determination, and every case of one determination names it in `determination`, so the
+determination is scored once.
+
 ## Address
 
 An occurrence's address is whole on the record: `version` (the source's registry and code, and
@@ -118,9 +130,10 @@ November, 02:00 local daylight time). A pattern writes each digit as `9` and a m
 ## Cases
 
 A case is a worked example the world published. `listing`, `constituting_source` and `parents`
-(the issuer's own construction: the event, the series) name the subject; `declared` is the receipt
-of the declaration version in force when the issuer determined it, `texts` that version's texts by
-id and `fields` its fields. `outcome` is what the issuer determined: `label`, `payout` per contract
+(the issuer's own construction: the event, the series) name the subject, and `stated_by` the source
+whose statement was in force; `declared` is the receipt of that statement, `texts` its texts by id
+and `fields` its fields. `determination` is the id of the determination, the same on each source's
+case of it. `outcome` is what the issuer determined: `label`, `payout` per contract
 (exact) in `unit` (`numerator`, `denominator`, `scale`), `basis` (nominal, fallback or review,
 where stated), `preliminary`, `stated_underlying` (the value the issuer states the determination
 rests on: its text and, where it is a decimal, its exact value), and the receipt and frame it came
@@ -131,8 +144,8 @@ manifest counts them as `undeclared`.
 
 ## Revisions
 
-A revision is an amendment of a declaration: `subject`, the receipts `before` and `after`, and
-every text (`parameter`, text ids `before` and `after`) and field (`name`, values `before` and
+A revision is an amendment of a declaration: `subject`, `stated_by` (the one source both statements
+are by), the receipts `before` and `after`, and every text (`parameter`, text ids `before` and `after`) and field (`name`, values `before` and
 `after`) that changed; an absent side is a text or field added or withdrawn.
 
 ## Documents

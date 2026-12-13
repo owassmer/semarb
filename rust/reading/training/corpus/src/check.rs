@@ -46,6 +46,12 @@ fn seq(v: &Value, key: &str) -> Result<u64, String> {
     number(field(v, key)?, "seq")
 }
 
+/// The source a statement-derived record names: its origin and declared grammar.
+fn stated_by(v: &Value) -> Result<(String, String), String> {
+    let by = field(v, "stated_by")?;
+    Ok((text(by, "origin")?.to_owned(), text(by, "grammar")?.to_owned()))
+}
+
 /// A receipt's place in receipt order: the cut clock, the tape, the seq.
 type At = (u64, String, u64);
 
@@ -169,6 +175,7 @@ struct HeldText {
     layer: String,
     version: String,
     usable: At,
+    stated_by: (String, String),
 }
 
 /// Read the shard in `dir` back whole; what it holds, or the first failures.
@@ -250,8 +257,9 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         if usable < received {
             fails.add(format!("text {id}: usable before it was received"));
         }
+        let by = stated_by(v)?;
         if texts
-            .insert(id.to_owned(), HeldText { layer: layer.to_owned(), version: version.to_owned(), usable })
+            .insert(id.to_owned(), HeldText { layer: layer.to_owned(), version: version.to_owned(), usable, stated_by: by })
             .is_some()
         {
             fails.add(format!("text {id} twice"));
@@ -347,6 +355,7 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         let claim = text(v, "claim")?;
         *claims.entry(claim.to_owned()).or_default() += 1;
         let usable = clocks.hold(v, "usable_from", &mut fails)?;
+        stated_by(v)?;
         for evidence in field(v, "evidence")?.as_array().ok_or("evidence is not a list")? {
             if evidence.get("received").is_some() {
                 clocks.hold(evidence, "received", &mut fails)?;
@@ -429,12 +438,17 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         if clocks.hold(field(v, "outcome")?, "received", &mut fails)? != usable {
             fails.add(format!("case {id}: usable from another receipt than its outcome's"));
         }
+        let by = stated_by(v)?;
+        text(v, "determination")?;
         for t in field(v, "texts")?.as_array().ok_or("a case's texts are not a list")? {
             let t = t.as_str().ok_or("a case's text is not an id")?;
             match texts.get(t) {
                 Some(held) => {
                     if held.usable > usable {
                         fails.add(format!("case {id}: a text usable after the case"));
+                    }
+                    if held.stated_by != by {
+                        fails.add(format!("case {id}: a text another source stated"));
                     }
                 }
                 None => fails.add(format!("case {id}: its text {t} is not in the shard")),
@@ -467,11 +481,17 @@ pub fn check(dir: &Path) -> Result<Value, String> {
         if after < before || usable != after {
             fails.add(format!("revision {id}: its receipts are out of order"));
         }
+        let by = stated_by(v)?;
         for change in field(v, "texts")?.as_array().ok_or("a revision's texts are not a list")? {
             for side in ["before", "after"] {
                 if let Some(t) = change.get(side).and_then(Value::as_str) {
-                    if !texts.contains_key(t) {
-                        fails.add(format!("revision {id}: its text {t} is not in the shard"));
+                    match texts.get(t) {
+                        Some(held) => {
+                            if held.stated_by != by {
+                                fails.add(format!("revision {id}: a text another source stated"));
+                            }
+                        }
+                        None => fails.add(format!("revision {id}: its text {t} is not in the shard")),
                     }
                 }
             }

@@ -3,14 +3,17 @@
 //! Every public determination is a worked example the world published: the declaration in force
 //! when the issuer determined it (its texts, its fields, and its parents, which are the issuer's
 //! own construction), and what the issuer determined each contract pays, with the underlying value
-//! it states. A case is usable from the determination's receipt. A later determination of the same
-//! listing (a correction, or a preliminary made final with new values) is a new case superseding
-//! the earlier one, and a finalization that states no new values makes the preliminary case final
-//! in a new case. A determination of a listing no public declaration on the tape preceded has no
-//! case; it is counted.
+//! it states. A listing may be stated by more than one source (two channels of its venue); each
+//! source's statement in force makes a case of its own, and every case of one determination names
+//! it, so the determination is scored once. A case is usable from the determination's receipt. A
+//! later determination of the same listing (a correction, or a preliminary made final with new
+//! values) is a new case superseding the same source's earlier one, and a finalization that states
+//! no new values makes each preliminary case final in a new case. A determination of a listing no
+//! public declaration preceded has no case; it is counted.
 //!
-//! A declaration that changes is an amendment: each new version of a subject is a revision naming
-//! the texts and fields that changed, usable from the new version's receipt.
+//! A declaration that changes is an amendment: each new statement of a subject by the same source
+//! is a revision naming the texts and fields that changed, usable from the new statement's receipt.
+//! Statements of one subject by two sources are never compared.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,7 +21,8 @@ use serde::Serialize;
 
 use crate::harvest::{Declared, Determined, Finalized};
 use crate::record::{
-    Case, DeclaredField, FieldChange, Families, Generator, Name, Outcome, Receipt, Revision, TextChange, Value,
+    Case, DeclaredField, FieldChange, Families, Generator, Name, Outcome, Receipt, Revision, StatedBy, TextChange,
+    Value,
 };
 use crate::{digest, id, Shard};
 
@@ -31,7 +35,7 @@ pub struct Census {
 
 impl Census {
     pub fn add(&mut self, e: &Determined) {
-        self.determined.insert(digest(&[&e.listing.registry, &e.listing.code]));
+        self.determined.insert(listing_key(&e.listing));
     }
 }
 
@@ -57,12 +61,15 @@ struct Version {
 #[derive(Debug, Default, Serialize)]
 pub struct Stats {
     pub determinations: u64,
+    /// Determinations with a statement of their listing in force, each of which has a case per
+    /// source.
+    pub determinations_with_cases: u64,
     pub cases: u64,
     pub preliminary_cases: u64,
     pub finalized_cases: u64,
     /// Finalizations of listings with no preliminary case to make final.
     pub finalizations_without_a_preliminary_case: u64,
-    /// Determinations of listings no public declaration on this tape preceded.
+    /// Determinations of listings no public declaration preceded.
     pub undeclared: u64,
     pub with_stated_underlying: u64,
     /// Cases superseding a case with another label or payout.
@@ -96,12 +103,24 @@ fn changes<V: Clone + PartialEq>(before: &BTreeMap<Name, V>, after: &BTreeMap<Na
     out
 }
 
+fn listing_key(listing: &Name) -> [u8; 32] {
+    digest(&[&listing.registry, &listing.code])
+}
+
+/// The key of one source's statements of one subject.
+fn statement_key(subject: &Name, by: &StatedBy) -> [u8; 32] {
+    digest(&[&subject.registry, &subject.code, &by.origin, &by.grammar])
+}
+
 /// The second pass: writes every case and revision.
 pub struct Book {
     generator: Generator,
     census: Census,
-    in_force: HashMap<[u8; 32], InForce>,
+    /// Each determined listing's statements in force, by source.
+    in_force: HashMap<[u8; 32], BTreeMap<StatedBy, InForce>>,
+    /// The last case of each source's statements of each listing.
     cases: HashMap<[u8; 32], LastCase>,
+    /// The last version of each source's statements of each subject.
     versions: HashMap<[u8; 32], Version>,
     stats: Stats,
 }
@@ -129,7 +148,8 @@ impl Book {
     /// A declaration version, with the ids of its texts in order.
     pub fn declared(&mut self, d: &Declared, text_ids: &[String], shard: &mut Shard) -> Result<(), String> {
         self.stats.versions += 1;
-        let key = digest(&[&d.subject.registry, &d.subject.code]);
+        let stated_by = d.frame.stated_by();
+        let key = statement_key(&d.subject, &stated_by);
         let texts: BTreeMap<Name, String> =
             d.texts.iter().zip(text_ids).map(|(t, id)| (t.parameter.clone(), id.clone())).collect();
         let fields: BTreeMap<Name, Value> = d.fields.iter().map(|f| (f.name.clone(), f.value.clone())).collect();
@@ -157,12 +177,15 @@ impl Book {
                             "revision",
                             &d.subject.registry,
                             &d.subject.code,
+                            &stated_by.origin,
+                            &stated_by.grammar,
                             &before.received.tape,
                             &before.received.seq.to_string(),
                             &d.received.tape,
                             &d.received.seq.to_string(),
                         ]),
                         subject: d.subject.clone(),
+                        stated_by: stated_by.clone(),
                         before: before.received.clone(),
                         after: d.received.clone(),
                         texts: text_changes,
@@ -175,9 +198,10 @@ impl Book {
             }
         }
         self.versions.insert(key, Version { received: d.received.clone(), texts, fields });
-        if self.census.determined.contains(&key) {
-            self.in_force.insert(
-                key,
+        let listing = listing_key(&d.subject);
+        if self.census.determined.contains(&listing) {
+            self.in_force.entry(listing).or_default().insert(
+                stated_by,
                 InForce {
                     received: d.received.clone(),
                     texts: text_ids.to_vec(),
@@ -190,11 +214,30 @@ impl Book {
         Ok(())
     }
 
-    fn write_case(&mut self, key: [u8; 32], listing: &Name, case_id: String, outcome: Outcome, shard: &mut Shard) -> Result<(), String> {
-        let Some(force) = self.in_force.get(&key) else {
-            self.stats.undeclared += 1;
-            return Ok(());
+    /// The sources whose statements of a listing are in force.
+    fn sources(&self, listing: &Name) -> Vec<StatedBy> {
+        match self.in_force.get(&listing_key(listing)) {
+            Some(statements) => statements.keys().cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Write the case of one source's statement in force for one determination.
+    fn write_case(
+        &mut self,
+        listing: &Name,
+        by: &StatedBy,
+        determination: &str,
+        outcome: &Outcome,
+        shard: &mut Shard,
+    ) -> Result<(), String> {
+        let Some(force) = self.in_force.get(&listing_key(listing)).and_then(|statements| statements.get(by)) else {
+            return Err(format!(
+                "no statement of {} {} by {} {} in force",
+                listing.registry, listing.code, by.origin, by.grammar
+            ));
         };
+        let key = statement_key(listing, by);
         let previous = self.cases.get(&key);
         if previous.is_some_and(|p| p.outcome.label != outcome.label || p.outcome.payout != outcome.payout) {
             self.stats.corrections += 1;
@@ -212,11 +255,14 @@ impl Book {
         if outcome.stated_underlying.is_some() {
             self.stats.with_stated_underlying += 1;
         }
+        let case_id = id(&["case", determination, &by.origin, &by.grammar]);
         shard.cases.put(
             "case",
             &Case {
                 id: case_id.clone(),
+                determination: determination.to_owned(),
                 listing: listing.clone(),
+                stated_by: by.clone(),
                 constituting_source: force.constituting_source.clone(),
                 parents: force.parents.clone(),
                 declared: force.received.clone(),
@@ -229,13 +275,12 @@ impl Book {
                 families: Self::families(&force.constituting_source, &force.parents),
             },
         )?;
-        self.cases.insert(key, LastCase { id: case_id, outcome });
+        self.cases.insert(key, LastCase { id: case_id, outcome: outcome.clone() });
         Ok(())
     }
 
     pub fn determined(&mut self, e: &Determined, shard: &mut Shard) -> Result<(), String> {
         self.stats.determinations += 1;
-        let key = digest(&[&e.listing.registry, &e.listing.code]);
         let outcome = Outcome {
             label: e.label.clone(),
             payout: e.payout.clone(),
@@ -246,8 +291,8 @@ impl Book {
             received: e.received.clone(),
             frame: e.frame.clone(),
         };
-        let case_id = id(&[
-            "case",
+        let determination = id(&[
+            "determination",
             &e.listing.registry,
             &e.listing.code,
             &e.received.tape,
@@ -256,27 +301,45 @@ impl Book {
             &e.payout,
             if e.preliminary { "preliminary" } else { "final" },
         ]);
-        self.write_case(key, &e.listing, case_id, outcome, shard)
+        let sources = self.sources(&e.listing);
+        if sources.is_empty() {
+            self.stats.undeclared += 1;
+            return Ok(());
+        }
+        self.stats.determinations_with_cases += 1;
+        for by in &sources {
+            self.write_case(&e.listing, by, &determination, &outcome, shard)?;
+        }
+        Ok(())
     }
 
     pub fn finalized(&mut self, f: &Finalized, shard: &mut Shard) -> Result<(), String> {
-        let key = digest(&[&f.listing.registry, &f.listing.code]);
-        let Some(last) = self.cases.get(&key) else {
-            self.stats.finalizations_without_a_preliminary_case += 1;
-            return Ok(());
-        };
-        if !last.outcome.preliminary {
-            self.stats.finalizations_without_a_preliminary_case += 1;
-            return Ok(());
+        let determination = id(&[
+            "determination",
+            &f.listing.registry,
+            &f.listing.code,
+            &f.received.tape,
+            &f.received.seq.to_string(),
+            "finalized",
+        ]);
+        let mut made_final = false;
+        for by in &self.sources(&f.listing) {
+            let preliminary = match self.cases.get(&statement_key(&f.listing, by)) {
+                Some(last) if last.outcome.preliminary => Some(last.outcome.clone()),
+                Some(_) | None => None,
+            };
+            let Some(mut outcome) = preliminary else { continue };
+            outcome.preliminary = false;
+            outcome.received = f.received.clone();
+            outcome.frame = f.frame.clone();
+            self.stats.finalized_cases += 1;
+            self.write_case(&f.listing, by, &determination, &outcome, shard)?;
+            made_final = true;
         }
-        let mut outcome = last.outcome.clone();
-        outcome.preliminary = false;
-        outcome.received = f.received.clone();
-        outcome.frame = f.frame.clone();
-        let case_id =
-            id(&["case", &f.listing.registry, &f.listing.code, &f.received.tape, &f.received.seq.to_string(), "finalized"]);
-        self.stats.finalized_cases += 1;
-        self.write_case(key, &f.listing, case_id, outcome, shard)
+        if !made_final {
+            self.stats.finalizations_without_a_preliminary_case += 1;
+        }
+        Ok(())
     }
 
     pub fn finish(self) -> Stats {
@@ -301,7 +364,7 @@ mod tests {
     }
 
     fn frame() -> Frame {
-        Frame { origin: "kalshi".to_owned(), channel: "rest/markets".to_owned() }
+        Frame { origin: "kalshi".to_owned(), channel: "rest/markets".to_owned(), grammar: "rest/markets".to_owned() }
     }
 
     fn declared(ticker: &str, close_ns: &str, seq: u64) -> Item {

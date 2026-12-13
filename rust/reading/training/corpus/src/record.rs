@@ -83,6 +83,8 @@ pub struct Text {
     pub extraction: String,
     pub pages: Vec<Page>,
     pub subject: Subject,
+    /// The source whose statements of the subject carry this text.
+    pub stated_by: StatedBy,
     /// The source that constitutes the listing (its issuer's rulebook); none for a parent
     /// agreement's terms.
     pub constituting_source: Option<Name>,
@@ -202,6 +204,8 @@ pub struct Proposition {
     pub claim: Claim,
     pub status: Status,
     pub evidence: Vec<Evidence>,
+    /// The source whose statement the evidence is.
+    pub stated_by: StatedBy,
     pub usable_from: Receipt,
     /// Propositions with one observation key are one piece of evidence (one body, one value),
     /// whatever number of subjects reference the body.
@@ -355,11 +359,28 @@ pub struct Stated {
     pub exact: Option<String>,
 }
 
-/// The frame a public item was decoded from.
+/// The frame a public item was decoded from: its origin, its channel, and the channel grammar of
+/// the run's declaration that bound its reader.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
     pub origin: String,
     pub channel: String,
+    pub grammar: String,
+}
+
+impl Frame {
+    /// Who states what the frame says: its origin and the declared grammar that read it.
+    pub fn stated_by(&self) -> StatedBy {
+        StatedBy { origin: self.origin.clone(), grammar: self.grammar.clone() }
+    }
+}
+
+/// One source's statement: the origin that fetched it and the declared channel grammar that bound
+/// its reader. A subject's versions are kept per `stated_by`, never across sources.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StatedBy {
+    pub origin: String,
+    pub grammar: String,
 }
 
 /// What an issuer determined a listing pays.
@@ -382,7 +403,12 @@ pub struct Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Case {
     pub id: String,
+    /// The determination this case is one source's statement in force for: every case of one
+    /// determination names it, so it is scored once.
+    pub determination: String,
     pub listing: Name,
+    /// The source whose statement of the listing was in force.
+    pub stated_by: StatedBy,
     pub constituting_source: Option<Name>,
     /// The agreements the listing is declared under: the issuer's construction.
     pub parents: Vec<Name>,
@@ -419,6 +445,8 @@ pub struct FieldChange {
 pub struct Revision {
     pub id: String,
     pub subject: Name,
+    /// The source that restated the subject; both versions are its statements.
+    pub stated_by: StatedBy,
     pub before: Receipt,
     pub after: Receipt,
     pub texts: Vec<TextChange>,
