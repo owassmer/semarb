@@ -9,6 +9,17 @@
     "rest/options_eth": "deribit.quotes",
     "rest/options_usdc": "deribit.quotes"
   },
+  "public": {
+    "frames": [
+      "rest/futures_btc",
+      "rest/futures_eth",
+      "rest/futures_usdc",
+      "rest/options_btc",
+      "rest/options_eth",
+      "rest/options_usdc"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "deribit.rate_quota",

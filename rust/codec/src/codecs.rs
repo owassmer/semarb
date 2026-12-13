@@ -15,11 +15,18 @@
 //!
 //! One channel is read the same under every origin, because it is what states the bindings: the
 //! declarations themselves ([`DECLARATIONS`]).
+//!
+//! A declaration also states which of its origin's frames are public: the ones the venue sends
+//! alike to everyone who asks (`"public"`, [`Codecs::broadcast`]). A frame no declaration states
+//! public is not public.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use view::Event;
 
@@ -300,11 +307,118 @@ impl Grammar {
     }
 }
 
+/// The frames one declaration states public, by the declared channel grammar that binds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Public {
+    /// Channels every frame of which is public: a reply to a request that carried no
+    /// credentials, or a publication the venue serves to anyone.
+    frames: BTreeSet<String>,
+    /// Channels that carry public and account messages on one connection. A frame of one is
+    /// public when it is one of the envelopes stated here.
+    #[serde(default)]
+    envelopes: BTreeMap<String, Envelope>,
+}
+
+/// The public envelopes of one channel, by the frame's encoding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    json: Option<JsonEnvelope>,
+    sbe: Option<SbeEnvelope>,
+}
+
+/// The SBE messages of one schema version that are public, by template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SbeEnvelope {
+    schema: u16,
+    version: u16,
+    templates: BTreeSet<u16>,
+}
+
+/// The outer JSON object of a public message: the member that names its type and the values
+/// of it that are public, the members that hold its body, and the members that describe the
+/// connection's delivery of it. An object with any other member is not this envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonEnvelope {
+    tag: Option<String>,
+    #[serde(default)]
+    values: BTreeSet<String>,
+    bodies: BTreeSet<String>,
+    metadata: BTreeSet<String>,
+    /// Members a public message carries only as an empty string.
+    #[serde(default)]
+    empty: BTreeSet<String>,
+}
+
+// Only the outer object is visited. Exactly one public body is required; the payload's bytes
+// are never rebuilt and no book or number in it is materialized.
+impl<'de> Visitor<'de> for &JsonEnvelope {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a broadcast envelope")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+        let mut seen = BTreeSet::new();
+        let mut tagged = self.tag.is_none();
+        let mut body = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if self.tag.as_ref() == Some(&key) {
+                tagged = self.values.contains(&map.next_value::<String>()?);
+            } else if self.bodies.contains(&key) {
+                if body || map.next_value::<Option<IgnoredAny>>()?.is_none() {
+                    return Ok(false);
+                }
+                body = true;
+            } else if self.metadata.contains(&key) {
+                map.next_value::<IgnoredAny>()?;
+            } else if !self.empty.contains(&key) || !map.next_value::<String>()?.is_empty() {
+                return Ok(false);
+            }
+            if !seen.insert(key) {
+                return Ok(false);
+            }
+        }
+        Ok(tagged && body)
+    }
+}
+
+impl Public {
+    /// Whether a frame bound by `grammar` is one this declaration states public.
+    fn admits(&self, grammar: &str, kind: u16, payload: &[u8]) -> bool {
+        let Some(envelope) = self.envelopes.get(grammar) else {
+            return self.frames.contains(grammar);
+        };
+        match kind {
+            1 => envelope.json.as_ref().is_some_and(|rule| {
+                let mut decoder = serde_json::Deserializer::from_slice(payload);
+                matches!(decoder.deserialize_map(rule), Ok(true)) && decoder.end().is_ok()
+            }),
+            2 if payload.len() >= 8 => envelope.sbe.as_ref().is_some_and(|rule| {
+                let field =
+                    |offset: usize| u16::from_le_bytes([payload[offset], payload[offset + 1]]);
+                rule.schema == field(4)
+                    && rule.version == field(6)
+                    && rule.templates.contains(&field(2))
+                    && payload.len() >= 8 + usize::from(field(0))
+            }),
+            _ => false,
+        }
+    }
+}
+
 /// The readers one declaration binds for its origin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Readers {
     literal: BTreeMap<String, Reader>,
     grammars: Vec<(String, Grammar, Reader)>,
+    /// What the declaration states public. `None` where the bindings come from a record that
+    /// states nothing of it: a recorder row, or a declaration with no `public`.
+    public: Option<Public>,
 }
 
 impl Readers {
@@ -386,6 +500,35 @@ impl Codecs {
         }
     }
 
+    /// Whether a received frame is public: one its venue sends alike to everyone who asks, so
+    /// that nothing in it is an account's. The run's own declaration decides where it states
+    /// what is public; a run recorded before declarations did is read by what this build's
+    /// declaration of the same origin states for the same channel grammar. A frame of an origin
+    /// or channel no declaration binds is not public.
+    pub fn broadcast(
+        &self,
+        origin: &str,
+        channel: &str,
+        kind: u16,
+        payload: &[u8],
+    ) -> Result<bool, DecodeError> {
+        let Some(readers) = self.origins.get(origin) else {
+            return Ok(false);
+        };
+        let Ok((grammar, _, _)) = readers.binding(channel) else {
+            return Ok(false);
+        };
+        if let Some(public) = &readers.public {
+            return Ok(public.admits(grammar, kind, payload));
+        }
+        let build = declared()?;
+        Ok(build
+            .origins
+            .get(origin)
+            .and_then(|stated| stated.public.as_ref())
+            .is_some_and(|public| public.admits(grammar, kind, payload)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.origins.is_empty()
     }
@@ -414,7 +557,9 @@ impl Codecs {
         match doc.get("readers") {
             None => {}
             Some(Value::Object(map)) => {
-                let readers = parse_readers(map).map_err(|why| err(origin, why))?;
+                let mut readers = parse_readers(map).map_err(|why| err(origin, why))?;
+                readers.public =
+                    parse_public(doc.get("public"), &readers).map_err(|why| err(origin, why))?;
                 self.origins.insert(origin.to_owned(), readers);
             }
             Some(other) => return Err(err(origin, format!("readers is not a map: {other}"))),
@@ -438,11 +583,12 @@ impl Codecs {
                     .map(|(grammar, _, reader)| (grammar.as_str(), reader.name())),
             )
             .collect();
-        Some(
-            serde_json::json!({"schema_version": 1, "origin": origin, "readers": stated, "terms": []})
-                .to_string()
-                .into_bytes(),
-        )
+        let mut doc =
+            serde_json::json!({"schema_version": 1, "origin": origin, "readers": stated, "terms": []});
+        if let (Some(public), Some(map)) = (&readers.public, doc.as_object_mut()) {
+            map.insert("public".to_owned(), serde_json::to_value(public).ok()?);
+        }
+        Some(doc.to_string().into_bytes())
     }
 
     /// The bindings a directory of declarations states.
@@ -543,6 +689,32 @@ fn parse_readers(map: &serde_json::Map<String, Value>) -> Result<Readers, String
         readers.bind(grammar, reader)?;
     }
     Ok(readers)
+}
+
+/// What a declaration states public, checked against the channels it binds: a channel stated
+/// public that the declaration binds no reader for is a mistake in the declaration.
+fn parse_public(stated: Option<&Value>, readers: &Readers) -> Result<Option<Public>, String> {
+    let Some(stated) = stated else {
+        return Ok(None);
+    };
+    let public: Public =
+        serde_json::from_value(stated.clone()).map_err(|e| format!("public: {e}"))?;
+    let bound = |grammar: &str| {
+        readers.literal.contains_key(grammar)
+            || readers.grammars.iter().any(|(g, _, _)| g == grammar)
+    };
+    if let Some(unbound) = public
+        .frames
+        .iter()
+        .chain(public.envelopes.keys())
+        .find(|grammar| !bound(grammar.as_str()))
+    {
+        return Err(format!("public channel {unbound:?} binds no reader"));
+    }
+    if let Some(twice) = public.frames.iter().find(|g| public.envelopes.contains_key(*g)) {
+        return Err(format!("channel {twice:?} is stated public both whole and by envelope"));
+    }
+    Ok(Some(public))
 }
 
 /// The bindings this build's checked-in declarations (`rows/sources`) state, for payloads that
@@ -720,7 +892,7 @@ mod tests {
             if path.extension().is_none_or(|x| x != "json") {
                 continue;
             }
-            let doc: Value = serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+            let doc: Value = serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
             let origin = doc["origin"].as_str().expect("origin");
             for term in doc["terms"].as_array().into_iter().flatten() {
                 let rule = &term["rule"];
@@ -753,5 +925,83 @@ mod tests {
             }
         }
         assert!(unbound.is_empty(), "channels with no declared reader: {unbound:?}");
+    }
+
+    #[test]
+    fn a_frame_is_public_only_where_its_declaration_states_it() {
+        let mut codecs = Codecs::default();
+        codecs
+            .declare(br#"{"schema_version":1,"origin":"o","readers":{"rest/markets":"kalshi.markets_or_events","rest/balance":"kalshi.balance","rest/weather/{city}":"kalshi.weather_index","ws/v2":"kalshi.ws"},"public":{"frames":["rest/markets","rest/weather/{city}"],"envelopes":{"ws/v2":{"json":{"tag":"type","values":["trade"],"bodies":["msg"],"metadata":["sid","seq"]},"sbe":null}}},"terms":[]}"#)
+            .expect("declared");
+        let public = |channel: &str, payload: &[u8]| {
+            codecs.broadcast("o", channel, 1, payload).expect("stated")
+        };
+        assert!(public("rest/markets", b"{}"));
+        assert!(public("rest/weather/miami", b"{}"));
+        assert!(!public("rest/balance", b"{}"));
+        assert!(!public("rest/series", b"{}"));
+        assert!(public("ws/v2", br#"{"type":"trade","sid":1,"seq":2,"msg":{}}"#));
+        assert!(!public("ws/v2", br#"{"type":"fill","sid":1,"seq":2,"msg":{}}"#));
+        assert!(!public("ws/v2", br#"{"type":"trade","msg":{},"account":"a"}"#));
+        assert!(!codecs.broadcast("other", "rest/markets", 1, b"{}").expect("stated"));
+        // The declaration a fixture tape records for this origin states the same.
+        let mut again = Codecs::default();
+        again.declare(&codecs.declaration("o").expect("bound")).expect("declared");
+        assert_eq!(again, codecs);
+        // A channel stated public that binds no reader is a mistake in the declaration.
+        assert!(Codecs::default()
+            .declare(br#"{"schema_version":1,"origin":"o","readers":{"a":"kalshi.series"},"public":{"frames":["b"]}}"#)
+            .is_err());
+    }
+
+    /// The manifest states how each endpoint is fetched. A reply to a request that carried no
+    /// credentials cannot be an account's, and a reply to a signed one is not stated public.
+    #[test]
+    fn every_declared_endpoint_is_public_exactly_when_it_is_fetched_without_credentials() {
+        let dir = terms::locate_sources_dir().expect("rows/sources");
+        let codecs = Codecs::from_dir(&dir).expect("declarations");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(dir).expect("listing") {
+            let path = entry.expect("entry").path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let doc: Value =
+                serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
+            let origin = doc["origin"].as_str().expect("origin");
+            for term in doc["terms"].as_array().expect("terms") {
+                let Some(endpoints) = term["rule"]["rest_endpoints"].as_array() else {
+                    continue;
+                };
+                for endpoint in endpoints {
+                    let channel = endpoint["channel"].as_str().expect("channel");
+                    if codecs.reader(origin, channel).is_err() {
+                        // A family fetched one instance at a time is named by its stem here.
+                        continue;
+                    }
+                    let signed = endpoint["require_auth"].as_bool() == Some(true);
+                    assert_eq!(
+                        codecs.broadcast(origin, channel, 200, b"{}").expect("stated"),
+                        !signed,
+                        "{origin} {channel}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn a_run_recorded_before_declarations_stated_it_is_read_by_this_builds_statement() {
+        let old = recorders()
+            .expect("table")
+            .values()
+            .find(|codecs| codecs.reader("kalshi", "rest/markets").is_ok())
+            .expect("a recorder that wrote Kalshi's market pages");
+        assert!(old.broadcast("kalshi", "rest/markets", 200, b"{}").expect("stated"));
+        if old.reader("kalshi", "rest/balance").is_ok() {
+            assert!(!old.broadcast("kalshi", "rest/balance", 200, b"{}").expect("stated"));
+        }
     }
 }

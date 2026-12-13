@@ -5,6 +5,13 @@
     "rest/prediction/catalog:{url..}": "ibkr-public.catalog_index",
     "rest/prediction/contract/list:FORECASTX:{product}": "ibkr-public.contract_list"
   },
+  "public": {
+    "frames": [
+      "rest/prediction/catalog:{url..}",
+      "rest/prediction/contract/list:FORECASTX:{product}"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "ibkr-public.rate_quota",

@@ -4,6 +4,12 @@
   "readers": {
     "rest/ticker": "kraken.ticker"
   },
+  "public": {
+    "frames": [
+      "rest/ticker"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "kraken.rate_quota",

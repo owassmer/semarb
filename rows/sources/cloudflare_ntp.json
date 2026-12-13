@@ -4,6 +4,12 @@
   "readers": {
     "ntp/v4": "ntp.reply"
   },
+  "public": {
+    "frames": [
+      "ntp/v4"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "cloudflare_ntp.feed_manifest",

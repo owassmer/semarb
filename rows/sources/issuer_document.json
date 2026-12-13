@@ -4,5 +4,9 @@
   "readers": {
     "https:{url..}": "issuer.document"
   },
+  "public": {
+    "frames": [],
+    "envelopes": {}
+  },
   "terms": []
 }

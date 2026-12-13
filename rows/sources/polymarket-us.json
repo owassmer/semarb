@@ -16,6 +16,31 @@
     "ws/markets": "polymarket-us.ws_markets",
     "ws/private": "polymarket-us.ws_private"
   },
+  "public": {
+    "frames": [
+      "rest/events_closed",
+      "rest/events_open",
+      "rest/incentives",
+      "rest/markets"
+    ],
+    "envelopes": {
+      "ws/markets": {
+        "json": {
+          "bodies": [
+            "marketData",
+            "marketDataLite",
+            "trade",
+            "heartbeat"
+          ],
+          "metadata": [
+            "requestId",
+            "subscriptionType",
+            "sequence"
+          ]
+        }
+      }
+    }
+  },
   "terms": [
     {
       "id": "pmus.taker_fee_api_straight",

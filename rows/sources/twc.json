@@ -4,6 +4,12 @@
   "readers": {
     "http/governing_root": "governing.root_summary"
   },
+  "public": {
+    "frames": [
+      "http/governing_root"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "twc.rate_quota",

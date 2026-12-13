@@ -48,6 +48,82 @@
     "rest/weather/{city}": "kalshi.weather_index",
     "rest/orderbook:{ticker}": "kalshi.rest_orderbook"
   },
+  "public": {
+    "frames": [
+      "rest/dlp_programs",
+      "rest/event_fee_changes",
+      "rest/events",
+      "rest/events_closed",
+      "rest/events_open",
+      "rest/events_settled",
+      "rest/events_unopened",
+      "rest/historical_markets",
+      "rest/incentive_schedules",
+      "rest/incentives",
+      "rest/lifecycle_multivariate_events",
+      "rest/live_data_batch",
+      "rest/live_data_game_stats",
+      "rest/markets",
+      "rest/milestones",
+      "rest/multivariate_events",
+      "rest/mve_collections",
+      "rest/series",
+      "rest/series_fee_changes",
+      "rest/structured_targets",
+      "rest/weather/{city}"
+    ],
+    "envelopes": {
+      "ws/v2": {
+        "json": {
+          "tag": "type",
+          "values": [
+            "orderbook_snapshot",
+            "orderbook_delta",
+            "ticker",
+            "trade",
+            "market_lifecycle_v2",
+            "multivariate_market_lifecycle",
+            "cover_market_lifecycle",
+            "event_lifecycle",
+            "milestone_updated",
+            "cfbenchmarks_value",
+            "cfbenchmarks_value_5hz",
+            "pyth_value",
+            "rfq_created",
+            "rfq_deleted",
+            "rfq_batch_created",
+            "rfq_batch_deleted"
+          ],
+          "bodies": [
+            "msg"
+          ],
+          "metadata": [
+            "id",
+            "sid",
+            "seq",
+            "sending_ts_ms"
+          ]
+        },
+        "sbe": {
+          "schema": 1,
+          "version": 1,
+          "templates": [
+            1,
+            2,
+            4,
+            5,
+            16,
+            17,
+            21,
+            22,
+            32,
+            33,
+            34
+          ]
+        }
+      }
+    }
+  },
   "terms": [
     {
       "id": "kalshi.taker_fee_quadratic",

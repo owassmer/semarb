@@ -5,5 +5,9 @@
     "{document}": "bundle.document",
     "archive-manifest/{digest}": "bundle.document"
   },
+  "public": {
+    "frames": [],
+    "envelopes": {}
+  },
   "terms": []
 }

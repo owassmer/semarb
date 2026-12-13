@@ -19,6 +19,36 @@
     "rest/cfm_sweeps": "coinbase.cfm_sweeps",
     "ws/user": "coinbase.ws_user"
   },
+  "public": {
+    "frames": [
+      "rest/product",
+      "rest/products"
+    ],
+    "envelopes": {
+      "ws/advanced": {
+        "json": {
+          "tag": "channel",
+          "values": [
+            "heartbeats",
+            "l2_data",
+            "ticker",
+            "market_trades",
+            "status"
+          ],
+          "bodies": [
+            "events"
+          ],
+          "metadata": [
+            "sequence_num",
+            "timestamp"
+          ],
+          "empty": [
+            "client_id"
+          ]
+        }
+      }
+    }
+  },
   "terms": [
     {
       "id": "coinbase.taker_fee_stablepair_usdt_usd",

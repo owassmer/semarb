@@ -5,5 +5,9 @@
     "http/governing": "issuer.envelope",
     "https:{url..}": "issuer.digest"
   },
+  "public": {
+    "frames": [],
+    "envelopes": {}
+  },
   "terms": []
 }

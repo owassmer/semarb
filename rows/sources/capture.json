@@ -12,5 +12,9 @@
     "order/transport": "capture.order_transport",
     "order/entry-receipt": "capture.order_entry_receipt"
   },
+  "public": {
+    "frames": [],
+    "envelopes": {}
+  },
   "terms": []
 }

@@ -4,6 +4,12 @@
   "readers": {
     "rest/markets_active": "polymarket-intl.markets"
   },
+  "public": {
+    "frames": [
+      "rest/markets_active"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "polymarket-intl.rate_quota",

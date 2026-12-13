@@ -6,6 +6,14 @@
     "rest/tickers_swap": "okx.tickers",
     "rest/mark_price_swap": "okx.mark_price"
   },
+  "public": {
+    "frames": [
+      "rest/mark_price_swap",
+      "rest/tickers_spot",
+      "rest/tickers_swap"
+    ],
+    "envelopes": {}
+  },
   "terms": [
     {
       "id": "okx.rate_quota",

@@ -10,6 +10,29 @@
     "rest/margin_funding_historical": "kalshi-margin.funding_historical",
     "rest/margin_trades": "kalshi-margin.trades"
   },
+  "public": {
+    "frames": [
+      "rest/margin_corporate_actions",
+      "rest/margin_exchange_status",
+      "rest/margin_funding_historical",
+      "rest/margin_markets",
+      "rest/margin_risk_parameters"
+    ],
+    "envelopes": {
+      "ws/margin": {
+        "sbe": {
+          "schema": 2,
+          "version": 1,
+          "templates": [
+            1,
+            2,
+            4,
+            5
+          ]
+        }
+      }
+    }
+  },
   "terms": [
     {
       "id": "kalshi-margin.contract_spec",
