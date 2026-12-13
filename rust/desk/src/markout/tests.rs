@@ -220,10 +220,120 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         assert!(cell.exits == 1 && cell.round_trip == proceeds.add(&closing));
     }
     assert!(table.for_action(&action, &base, 2).is_none());
-    let gaps = panel.interrupt(delta.cut + 1);
+    // The desk's own order: issued when its intent is written, against the
+    // book standing then, and labelled only by what the venue reports.
+    let quote = intake::forecast::delivery(f.view(), &f.view().listing(&market).unwrap())
+        .unwrap()
+        .unwrap()
+        .exchange
+        .quote;
+    let decision = intake::execution::DecisionKey {
+        tape: [7; 32],
+        seq: delta.cut,
+        cut: delta.cut,
+        sha256: [9; 32],
+    };
+    // One whole unit, which the venue's least fill divides.
+    let lot = Q::one();
+    let issued = panel
+        .register(
+            &delta,
+            "coinbase",
+            &market,
+            "client-1",
+            Some(decision),
+            intake::admission::LimitMode::IOC,
+            Side::Sell,
+            &bid.price,
+            &lot,
+        )
+        .unwrap();
+    let Emitted::Action(own, _) = &issued else {
+        panic!("registration issues the action")
+    };
+    assert!(matches!(&own.source, super::Source::Own { client, .. } if client == "client-1"));
+    assert_eq!((own.cut, own.book_seq), (delta.cut, delta.cut));
+    assert!(panel
+        .register(&delta, "coinbase", &market, "client-1", None, intake::admission::LimitMode::IOC, Side::Sell, &bid.price, &lot)
+        .is_err());
+    let fee = Q::from_u64(1);
+    let report = Transition {
+        cut: delta.cut + 1,
+        stamp: view::Stamp {
+            wall_ns: delta.stamp.wall_ns + 1,
+            monotonic_ns: delta.stamp.monotonic_ns + 1,
+        },
+        ops: [
+            Event::OrderState {
+                origin: "coinbase".into(),
+                account: "account".into(),
+                asset: quote.clone(),
+                listing: market.clone(),
+                order_id: "venue-1".into(),
+                client_order_id: "client-1".into(),
+                side: Side::Sell,
+                intent: view::OrderIntent::SellLong,
+                limit: bid.price.clone(),
+                qty: lot.clone(),
+                filled: None,
+                terminal: false,
+                status: "open".into(),
+            },
+            Event::Fill {
+                origin: "coinbase".into(),
+                account: "account".into(),
+                asset: quote,
+                listing: market.clone(),
+                order_id: "venue-1".into(),
+                trade_id: "trade-1".into(),
+                side: Side::Sell,
+                intent: view::OrderIntent::SellLong,
+                price: bid.price.clone(),
+                qty: lot.clone(),
+                fee: fee.clone(),
+            },
+        ]
+        .into_iter()
+        .map(|event| Op::Apply {
+            event,
+            sequenced: true,
+            sending_wall_ns: None,
+        })
+        .collect(),
+    };
+    f.view_mut().apply_transition(&report);
+    let mut reported = 0;
+    for item in panel.step(f.view(), &report).unwrap() {
+        if let Emitted::Label(row) = item {
+            if row.action != own.id() {
+                continue;
+            }
+            let Kind::Fill { filled, basis, cash } = row.kind else {
+                panic!("a fill report labels a fill")
+            };
+            assert!(row.change && !row.censored && row.usable == report.cut);
+            assert!(matches!(basis, Basis::Venue { fill_seq: Some(seq) } if seq == report.cut));
+            assert!(filled == lot);
+            // The venue's stated price and fee, on the account's balance grid.
+            let cash = cash.expect("the venue's fill is priced by its own report");
+            let gross = bid.price.mul(&lot).mul(&own_units(&f, &market));
+            assert!(cash.is_positive() && !cash.sub(&gross.sub(&fee)).is_positive());
+            assert!(gross.sub(&fee).sub(&cash).sub(&Q::from_u64(1)).is_negative());
+            reported += 1;
+        }
+    }
+    assert_eq!(reported, 1, "{:?}", panel.refusals);
+    let gaps = panel.interrupt(report.cut + 1);
     assert!(!gaps.is_empty());
     assert!(gaps
         .into_iter()
         .all(|r| matches!(r,Emitted::Label(l) if l.censored)));
-    assert!(panel.interrupt(delta.cut + 2).is_empty());
+    assert!(panel.interrupt(report.cut + 2).is_empty());
+}
+fn own_units(f: &intake::Fold, market: &exact::name::Agreement) -> Q {
+    intake::forecast::delivery(f.view(), &f.view().listing(market).unwrap())
+        .unwrap()
+        .unwrap()
+        .exchange
+        .units
 }

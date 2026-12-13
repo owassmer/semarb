@@ -181,6 +181,8 @@ impl Table {
     fn label(&mut self, label: &Label) {
         self.cut = self.cut.max(label.usable);
         match &label.kind {
+            // A change row repeats in the delay's own label whatever it moved.
+            Kind::Fill { .. } if label.change => {}
             Kind::Fill { filled, cash, .. } => {
                 if let Some(open) = self.open.get_mut(&label.action) {
                     open.fill = Some((label.horizon_ns, filled.clone(), cash.clone(), label.censored));

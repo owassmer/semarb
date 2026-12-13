@@ -50,8 +50,11 @@ pub type LabelId = [u8; 32];
 #[derive(Clone)]
 pub enum Source {
     Counterfactual,
+    /// An order the desk wrote to its write-ahead log, named by the client
+    /// order id it was written under, with the decision it cites where a
+    /// decision produced it. A first-contact order cites none.
     Own {
-        decision: DecisionKey,
+        decision: Option<DecisionKey>,
         client: String,
     },
 }
@@ -116,12 +119,22 @@ impl Action {
         }
         match &self.source {
             Source::Counterfactual => h.update([0]),
-            Source::Own { decision, client } => {
+            Source::Own {
+                decision: Some(decision),
+                client,
+            } => {
                 h.update([1]);
                 h.update(decision.tape);
                 h.update(decision.seq.to_le_bytes());
                 h.update(decision.cut.to_le_bytes());
                 h.update(decision.sha256);
+                field(&mut h, client.as_bytes());
+            }
+            Source::Own {
+                decision: None,
+                client,
+            } => {
+                h.update([2]);
                 field(&mut h, client.as_bytes());
             }
         }
@@ -186,6 +199,10 @@ pub struct Label {
     pub horizon_ns: u64,
     pub observed_through: u64,
     pub censored: bool,
+    /// A fill label issued at the instant the filled quantity moved, as
+    /// distinct from one issued at a delay the action carries. Both can fall
+    /// on the same delay; only the latter is that delay's label.
+    pub change: bool,
     pub kind: Kind,
 }
 pub enum Emitted {
@@ -333,6 +350,7 @@ fn tagged(
         horizon_ns,
         censored,
         observed_through,
+        change,
     }
 }
 impl Trial {
@@ -476,7 +494,7 @@ pub struct Fold {
     live: BTreeSet<String>,
     // The desk's own orders: what the journal registered before sending, and
     // which venue order carries which action.
-    registered: BTreeMap<String, (DecisionKey, LimitMode)>,
+    registered: BTreeMap<String, (Market, ActionId)>,
     orders: BTreeMap<(String, String), (Market, ActionId)>,
     // An origin each listing's actions were issued on.
     listed: BTreeMap<Key, String>,
@@ -519,10 +537,82 @@ impl Fold {
     pub fn routes_mut(&mut self) -> &mut Routes {
         &mut self.routes
     }
-    /// The journal names an order it is about to send. Its venue reports
-    /// then become an action of the desk's own and that action's labels.
-    pub fn register(&mut self, client: String, decision: DecisionKey, mode: LimitMode) {
-        self.registered.insert(client, (decision, mode));
+    /// The journal writes an order's intent before sending it. The action is
+    /// issued here, against the book standing at that cut, so nothing of the
+    /// venue's reply is in it; the venue's reports then label it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &mut self,
+        t: &Transition,
+        origin: &str,
+        listing: &Agreement,
+        client: &str,
+        decision: Option<DecisionKey>,
+        mode: LimitMode,
+        side: Side,
+        limit: &Q,
+        quantity: &Q,
+    ) -> Result<Emitted, String> {
+        if self.registered.contains_key(client) {
+            return Err("own order registered twice".into());
+        }
+        let key = (origin.to_owned(), scoped_key(listing.id()));
+        let (arrival_ns, horizons) = self.delays(origin, t.cut);
+        let last_print = self.last.get(&key).cloned();
+        let w = self
+            .windows
+            .get_mut(&key)
+            .ok_or("own order on a market with no observed book")?;
+        let lot = w.lot.clone().ok_or("own order before its venue terms resolved")?;
+        let lots = proposer::qmath::q_div(quantity, &lot.to_q()).map_err(|e| e.to_string())?;
+        let action = Arc::new(Action {
+            cut: t.cut,
+            at: Stamp {
+                wall_ns: t.stamp.wall_ns,
+                monotonic_ns: t.stamp.monotonic_ns,
+            },
+            origin: origin.to_owned(),
+            listing: key.1.clone(),
+            side,
+            mode,
+            limit: limit.clone(),
+            quantity: quantity.clone(),
+            book_seq: w.depth.seq,
+            arrival_ns,
+            source: Source::Own {
+                decision,
+                client: client.to_owned(),
+            },
+            lot,
+            first_lots: lots.clone(),
+            last_lots: lots,
+            horizons,
+        });
+        let id = action.id();
+        let base = Arc::new(Baseline {
+            bid: w.depth.bids.first().map(|l| l.price.clone()),
+            ask: w.depth.asks.first().map(|l| l.price.clone()),
+            last_print,
+        });
+        w.trials.push(Trial {
+            action: action.clone(),
+            id,
+            quantity: Q::zero(),
+            slices: Vec::new(),
+            paid: Some(Q::zero()),
+            own: true,
+            covered: true,
+            witness: None,
+            flow: std::collections::VecDeque::new(),
+            cursor: 0,
+        });
+        self.registered.insert(client.to_owned(), (key.clone(), id));
+        self.pending
+            .entry(key.1)
+            .or_default()
+            .entry(t.cut)
+            .or_insert(id);
+        Ok(Emitted::Action(action, base))
     }
     /// The delays an action issued on an origin at a cut is labelled at: the
     /// registered ones and every delay the measured route supplies. The
@@ -833,87 +923,19 @@ impl Fold {
         }
         Ok(())
     }
-    /// The venue states one of the desk's registered orders: issue its action
-    /// against the book that stands for its market.
-    #[allow(clippy::too_many_arguments)]
-    fn own(
-        &mut self,
-        t: &Transition,
-        origin: &str,
-        listing: &Agreement,
-        order: &str,
-        client: &str,
-        side: Side,
-        limit: &Q,
-        quantity: &Q,
-        out: &mut Vec<Emitted>,
-    ) -> Result<(), String> {
+    /// The venue names one of the desk's registered orders: its reports under
+    /// that name label the action issued at registration.
+    fn own(&mut self, origin: &str, order: &str, client: &str) -> Result<(), String> {
         let slot = (origin.to_owned(), order.to_owned());
         if self.orders.contains_key(&slot) {
             return Ok(());
         }
-        let (decision, mode) = self
+        let bound = self
             .registered
             .get(client)
             .cloned()
             .ok_or("own order was not registered before it was sent")?;
-        let key = (origin.to_owned(), scoped_key(listing.id()));
-        let (arrival_ns, horizons) = self.delays(origin, t.cut);
-        let last_print = self.last.get(&key).cloned();
-        let w = self
-            .windows
-            .get_mut(&key)
-            .ok_or("own order on a market with no observed book")?;
-        let lot = w.lot.clone().ok_or("own order before its venue terms resolved")?;
-        let lots = proposer::qmath::q_div(quantity, &lot.to_q()).map_err(|e| e.to_string())?;
-        let action = Arc::new(Action {
-            cut: t.cut,
-            at: Stamp {
-                wall_ns: t.stamp.wall_ns,
-                monotonic_ns: t.stamp.monotonic_ns,
-            },
-            origin: origin.to_owned(),
-            listing: key.1.clone(),
-            side,
-            mode,
-            limit: limit.clone(),
-            quantity: quantity.clone(),
-            book_seq: w.depth.seq,
-            arrival_ns,
-            source: Source::Own {
-                decision,
-                client: client.to_owned(),
-            },
-            lot,
-            first_lots: lots.clone(),
-            last_lots: lots,
-            horizons,
-        });
-        let id = action.id();
-        let base = Arc::new(Baseline {
-            bid: w.depth.bids.first().map(|l| l.price.clone()),
-            ask: w.depth.asks.first().map(|l| l.price.clone()),
-            last_print,
-        });
-        w.trials.push(Trial {
-            action: action.clone(),
-            id,
-            quantity: Q::zero(),
-            slices: Vec::new(),
-            paid: Some(Q::zero()),
-            own: true,
-            covered: true,
-            witness: None,
-            flow: std::collections::VecDeque::new(),
-            cursor: 0,
-        });
-        self.orders.insert(slot, (key.clone(), id));
-        self.pending
-            .entry(key.1)
-            .or_default()
-            .entry(t.cut)
-            .or_insert(id);
-        out.push(Emitted::Action(action, base));
+        self.orders.insert(slot, bound);
         Ok(())
     }
     /// The venue reports a fill on one of the desk's own orders.
@@ -1052,26 +1074,12 @@ impl Fold {
             }
             if let Event::OrderState {
                 origin,
-                listing,
                 order_id,
                 client_order_id,
-                side,
-                limit,
-                qty,
                 ..
             } = event
             {
-                if let Err(reason) = self.own(
-                    t,
-                    origin,
-                    listing,
-                    order_id,
-                    client_order_id,
-                    *side,
-                    limit,
-                    qty,
-                    &mut out,
-                ) {
+                if let Err(reason) = self.own(origin, order_id, client_order_id) {
                     *self.refusals.entry(reason).or_default() += 1;
                 }
             }
