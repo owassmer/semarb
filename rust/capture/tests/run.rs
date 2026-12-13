@@ -115,6 +115,7 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
         blob_dir: None,
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
+        bus: None,
         enable_feeds: false,
     };
     let err = run(cfg, StopSignal::new()).expect_err("must refuse --word + --retain-segments");
@@ -136,6 +137,7 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
         blob_dir: None,
         word_path: Some(dir.join("word.json")),
         trust: Arc::new(TrustStore::webpki_mozilla()),
+        bus: None,
         enable_feeds: false,
     };
     let err = run(cfg, StopSignal::new()).expect_err("a word alone is not a verifier");

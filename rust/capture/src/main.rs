@@ -20,7 +20,7 @@ use wire::tls::TrustStore;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
-                     [--floor BYTES] [--retain-segments N] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]";
+                     [--floor BYTES] [--retain-segments N] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -42,6 +42,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut archive_dir = None;
     let mut blob_dir = None;
     let mut word_path = None;
+    let mut bus = None;
 
     while let Some(flag) = args.next() {
         let val = args
@@ -126,6 +127,18 @@ fn parse_args() -> Result<CaptureConfig, String> {
             "--archive-dir" => archive_dir = Some(PathBuf::from(val)),
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
             "--word" => word_path = Some(PathBuf::from(val)),
+            "--bus" => {
+                let Some((ring, bytes)) = val.rsplit_once('=') else {
+                    return Err(format!("--bus {val} is not RING_PATH=BYTES"));
+                };
+                let bytes = bytes
+                    .parse::<u64>()
+                    .map_err(|_| format!("--bus {val}: {bytes:?} is not a byte count"))?;
+                bus = Some(capture::applier::Bus {
+                    ring: PathBuf::from(ring),
+                    bytes,
+                });
+            }
             other => return Err(format!("unknown flag {other:?}; {USAGE}")),
         }
     }
@@ -169,6 +182,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         archive_dir,
         blob_dir,
         word_path,
+        bus,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: true,
     })

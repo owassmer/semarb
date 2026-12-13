@@ -19,6 +19,7 @@
 //!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
 
 mod accounts;
+pub mod applier;
 pub mod decisions;
 pub mod feeds;
 pub mod governing;
@@ -225,6 +226,9 @@ pub struct CaptureConfig {
     pub archive_dir: Option<PathBuf>,
     pub blob_dir: Option<PathBuf>,
     pub word_path: Option<PathBuf>,
+    /// Where this run's one fold publishes its steps for other processes. The fold runs with
+    /// or without it.
+    pub bus: Option<applier::Bus>,
     pub trust: Arc<TrustStore>,
     /// Whether to launch background venue/NTP network workers (`true` in production; `false` in
     /// isolated loopback order-boundary drills so unit tests never dial the public internet).
@@ -390,8 +394,32 @@ fn run_with_verifier(
             .map_err(|err| format!("open tape {}: {err}", config.directory.display()))?,
     );
 
-    // Record the run boundary with executable digest and monotonic clock identity.
     let run_id = clock::now().wall_ns;
+    // The one fold of this tape starts before the run's first record, so it folds that record
+    // and everything after it from the sequencer, and everything before it from the tape.
+    let started = writer
+        .tap()
+        .map_err(|err| format!("tap the sequencer: {err}"))
+        .and_then(|tap| {
+            applier::spawn(
+                Arc::clone(&writer),
+                tap,
+                config.bus.as_ref(),
+                run_id,
+                stop.clone(),
+            )
+        });
+    let (applier, ledger) = match started {
+        Ok(pair) => pair,
+        Err(reason) => {
+            let _ = writer.close("applier_start_error");
+            return Err(reason);
+        }
+    };
+    // The order boundary reads the world state through this; until it does, nothing here does.
+    drop(ledger);
+
+    // Record the run boundary with executable digest and monotonic clock identity.
     if let Err(err) = writer.append_durable(Record::Began {
         run_id,
         monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
@@ -1355,6 +1383,8 @@ fn run_with_verifier(
     writer
         .close(&reason)
         .map_err(|err| format!("close tape: {err}"))?;
+    // Closing the tape ends the fold's tap; it publishes what it still holds and returns.
+    let _ = applier.join();
     Ok(reason)
 }
 

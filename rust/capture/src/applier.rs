@@ -1,0 +1,202 @@
+//! The one fold of this capture's tape.
+//!
+//! Every receipt the sequencer publishes is folded here, once, in the sequencer's order. What it
+//! did to the world state is published as a step on the shared ring, where any other process
+//! follows it without decoding a frame. Inside this process the state is read through a
+//! [`Ledger`]: a read names a cut and runs on this thread once the fold has reached it, so
+//! there is one world state in the process and no second fold to keep one.
+//!
+//! The fold takes its receipts from the sequencer in memory, not from the tape's files, so it
+//! is behind the wire by the time it takes to fold and by nothing else. What was already on the
+//! tape when this run began is read from the tape once, before the first live receipt.
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use intake::bus::Publisher;
+use intake::Fold;
+use tape::live::{Nudge, Taken, Tap};
+use tape::record::Seq;
+use tape::store::{TapeReader, TapeWriter};
+use view::View;
+
+use crate::StopSignal;
+
+/// Where the fold's steps go for other processes. Both are facts of the machine capture runs
+/// on, stated by whoever deploys it: the ring is memory, so its file belongs on a memory
+/// filesystem, and its size is how much of that memory followers may lag by before they are
+/// told of a gap.
+#[derive(Clone, Debug)]
+pub struct Bus {
+    /// The ring's file.
+    pub ring: PathBuf,
+    /// The ring's size in bytes.
+    pub bytes: u64,
+}
+
+/// The fold has ended: its state will not advance and cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended;
+
+struct Read {
+    through: u64,
+    run: Box<dyn FnOnce(&View) + Send>,
+}
+
+/// The world state the fold holds, for a reader on another thread of this process.
+#[derive(Clone)]
+pub struct Ledger {
+    reads: mpsc::Sender<Read>,
+    nudge: Nudge,
+    writer: Arc<TapeWriter>,
+}
+
+/// A read that has been asked for and not yet waited on.
+pub struct Asked<R> {
+    answer: mpsc::Receiver<R>,
+}
+
+impl<R> Asked<R> {
+    /// What the read returned, waiting until the fold has reached its cut and run it.
+    /// [`Ended`] when the fold ended first.
+    pub fn wait(self) -> Result<R, Ended> {
+        self.answer.recv().map_err(|mpsc::RecvError| Ended)
+    }
+}
+
+impl Ledger {
+    /// Ask for `read` to be run against the world state once it holds every receipt before
+    /// `through`. The state may hold later receipts too: `View::cut_u64` inside `read` says how
+    /// far it is. Reads are run in the order they were asked, each as soon as its cut is
+    /// reached.
+    ///
+    /// `read` runs on the fold's thread, between two receipts, and the fold takes nothing while
+    /// it runs. It reads and computes; anything that waits (a disk, a socket) is done by the
+    /// caller with what `read` returned.
+    pub fn ask<R: Send + 'static>(
+        &self,
+        through: Seq,
+        read: impl FnOnce(&View) -> R + Send + 'static,
+    ) -> Result<Asked<R>, Ended> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let run = Box::new(move |view: &View| {
+            // A caller that stopped waiting is not an error of the fold's.
+            let _ = reply.send(read(view));
+        });
+        self.reads
+            .send(Read {
+                through: through.0,
+                run,
+            })
+            .map_err(|mpsc::SendError(_)| Ended)?;
+        self.nudge.nudge();
+        Ok(Asked { answer })
+    }
+
+    /// [`Ledger::ask`], and wait for the answer.
+    pub fn at<R: Send + 'static>(
+        &self,
+        through: Seq,
+        read: impl FnOnce(&View) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.ask(through, read)?.wait()
+    }
+
+    /// [`Ledger::at`] everything sequenced before this call.
+    pub fn now<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&View) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.at(self.writer.next_seq(), read)
+    }
+}
+
+/// Start the fold. `tap` must have been made before this run's first record, so that the tape
+/// holds everything before `tap.first()` and the tap delivers everything from it.
+pub fn spawn(
+    writer: Arc<TapeWriter>,
+    tap: Tap,
+    bus: Option<&Bus>,
+    run_id: u64,
+    stop: StopSignal,
+) -> Result<(JoinHandle<()>, Ledger), String> {
+    let mut publisher = Publisher::new(Fold::with_blob_store(writer.blob_store()));
+    if let Some(bus) = bus {
+        publisher
+            .ring(&bus.ring, bus.bytes, run_id, tap.first().0)
+            .map_err(|err| format!("create bus ring {}: {err}", bus.ring.display()))?;
+    }
+    let (reads, asked) = mpsc::channel();
+    let ledger = Ledger {
+        reads,
+        nudge: tap.nudger(),
+        writer: Arc::clone(&writer),
+    };
+    let handle = thread::Builder::new()
+        .name("applier".to_owned())
+        .spawn(move || {
+            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked) {
+                eprintln!("capture: applier: {reason}");
+                stop.trigger("applier_failed");
+            }
+            // Reads still waiting are dropped with `asked`: their callers see `Ended`.
+        })
+        .map_err(|err| format!("spawn applier: {err}"))?;
+    Ok((handle, ledger))
+}
+
+/// Run every waiting read whose cut the fold has reached, in the order they were asked.
+fn answer(waiting: &mut Vec<Read>, publisher: &Publisher) {
+    if waiting.iter().all(|read| read.through > publisher.taken()) {
+        return;
+    }
+    for read in std::mem::take(waiting) {
+        if read.through <= publisher.taken() {
+            (read.run)(publisher.view());
+        } else {
+            waiting.push(read);
+        }
+    }
+}
+
+fn follow(
+    publisher: &mut Publisher,
+    writer: &TapeWriter,
+    mut tap: Tap,
+    asked: &mpsc::Receiver<Read>,
+) -> Result<(), String> {
+    let first = tap.first();
+    let mut reader =
+        TapeReader::open(&writer.dir()).map_err(|err| format!("open the tape: {err}"))?;
+    while reader.next_seq() < first {
+        let Some(env) = reader
+            .read_next()
+            .map_err(|err| format!("read the tape at {:?}: {err}", reader.next_seq()))?
+        else {
+            return Err(format!(
+                "the tape ends at {:?}, before this run's first record {first:?}",
+                reader.next_seq()
+            ));
+        };
+        publisher
+            .take(&env)
+            .map_err(|err| format!("fold {:?}: {err}", env.seq))?;
+    }
+    drop(reader);
+    let mut waiting = Vec::new();
+    loop {
+        match tap.take() {
+            Taken::Receipt(env) => {
+                publisher
+                    .take(&env)
+                    .map_err(|err| format!("publish {:?}: {err}", env.seq))?;
+            }
+            Taken::Nudged => waiting.extend(asked.try_iter()),
+            // The sequencer ends the tap when the tape closes.
+            Taken::Ended => return Ok(()),
+        }
+        answer(&mut waiting, publisher);
+    }
+}
