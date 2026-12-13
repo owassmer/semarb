@@ -76,6 +76,9 @@ impl Archive {
     pub fn open(root: &Path) -> Result<Archive, Error> {
         let manifest: Value =
             serde_json::from_slice(&read(&root.join("manifest.json"))?).map_err(Error::Manifest)?;
+        Self::from_manifest(root, &manifest)
+    }
+    fn from_manifest(root: &Path, manifest: &Value) -> Result<Archive, Error> {
         let entries = manifest["documents"].as_array().ok_or(Error::Entries)?;
         let mut names = BTreeMap::new();
         for (position, entry) in entries.iter().enumerate() {
@@ -136,5 +139,98 @@ impl Archive {
         let path = self.path(&version.digest)?;
         let bytes = read(&path)?;
         Document::of(version, bytes.into()).map_err(|_| Error::Digest { path })
+    }
+}
+
+/// Identity of a historical possession proof. It is not a tape record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pin {
+    pub commit: String,
+    pub digest: [u8; 32],
+    pub available_ns: u64,
+}
+
+/// Explicit, offline-only archive. Bind the pin digest in the replay plan
+/// and checkpoint. No current terms are read from this directory. A digest
+/// must be bound to its particular scoped document by the pinned manifest.
+pub struct Prior {
+    pin: Pin,
+    archive: Archive,
+    members: std::collections::BTreeSet<(view::Key, Vec<u8>)>,
+    before_ns: u64,
+}
+impl Prior {
+    pub fn open(root: &Path, before_ns: u64) -> Result<Self, String> {
+        let bytes = read(&root.join("pin.json")).map_err(|e| e.to_string())?;
+        let pin: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let registry = pin["registry"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing archive registry")?;
+        let commit = pin["commit"]
+            .as_str()
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("missing commit identity")?;
+        let available_ns = pin["available_ns"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= before_ns)
+            .ok_or("archive does not predate recording")?;
+        let manifest = read(&root.join("manifest.json")).map_err(|e| e.to_string())?;
+        if pin["manifest_sha256"] != crate::safetensors::hex(&Sha256::digest(&manifest).into()) {
+            return Err("changed archive manifest".into());
+        }
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
+        let archive = Archive::from_manifest(root, &manifest).map_err(|e| e.to_string())?;
+        let mut members = std::collections::BTreeSet::new();
+        for item in manifest["documents"]
+            .as_array()
+            .ok_or("missing historical documents")?
+        {
+            let code = item["doc_key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("missing archive document name")?;
+            let hash = item["sha256"].as_str().ok_or("missing archived digest")?;
+            let digest = Digest::from_lower_hex(hash.as_bytes()).ok_or("invalid archive digest")?;
+            let path = archive.path(&digest).map_err(|e| e.to_string())?;
+            if path.file_stem().and_then(|name| name.to_str()) != Some(hash) {
+                return Err("not a content-addressed issuer document".into());
+            }
+            members.insert((
+                (registry.as_bytes().to_vec(), code.as_bytes().to_vec()),
+                digest.bytes().to_vec(),
+            ));
+        }
+        if members.is_empty() {
+            return Err("empty historical archive".into());
+        }
+        Ok(Self {
+            pin: Pin {
+                commit: commit.to_owned(),
+                digest: Sha256::digest(bytes).into(),
+                available_ns,
+            },
+            archive,
+            members,
+            before_ns,
+        })
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.pin.digest
+    }
+    pub fn pin(&self) -> &Pin {
+        &self.pin
+    }
+    pub(crate) fn check(&self, citation: &view::TermCitation, at_ns: u64) -> Result<(), String> {
+        if at_ns < self.before_ns || !self.members.contains(&citation.version_key()) {
+            return Err("uncited historical source or wrong recording boundary".into());
+        }
+        Ok(())
+    }
+    pub fn document(&self, citation: &view::TermCitation, at_ns: u64) -> Result<Document, String> {
+        self.check(citation, at_ns)?;
+        self.archive
+            .document(citation.version.clone())
+            .map_err(|e| e.to_string())
     }
 }

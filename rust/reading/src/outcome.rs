@@ -3,6 +3,7 @@
 //! a side-specific payment conditional on a grade does not predict that grade,
 //! prove an ordinary interpretation or attest keeper release.
 use crate::{
+    archive::{Pin, Prior},
     corpus::Document,
     source_text::{PassageText, SourceText},
 };
@@ -22,11 +23,18 @@ use view::{
     VenueTermRecord, View,
 };
 
+/// A checkout snapshot cannot become a delivery on the operating tape.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Provenance {
+    Recorded(Mag),
+    Archived(Pin),
+}
+
 /// Keep the two verbatim endpoints, including PDF and worksheet addresses.
 #[derive(Clone)]
 pub struct Witness {
     pub version: SourceVersion,
-    pub record: Mag,
+    pub provenance: Provenance,
     pub passages: [PassageText; 2],
 }
 
@@ -40,6 +48,7 @@ struct Cached {
 #[derive(Default)]
 pub struct Compiler {
     checked: BTreeMap<(String, String), Cached>,
+    prior: Option<Arc<Prior>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -121,43 +130,67 @@ fn scalar<'a>(listing: &'a Listing, name: &[u8]) -> Result<Option<&'a Q>, String
 }
 
 impl Compiler {
+    /// Only historical inspection and training callers can supply an
+    /// independently pinned set of documents possessed before their tape.
+    pub fn historical(prior: Arc<Prior>) -> Self {
+        Self {
+            prior: Some(prior),
+            checked: BTreeMap::new(),
+        }
+    }
+
     fn witnesses(&mut self, view: &View, term: &VenueTermRecord) -> Result<Arc<[Witness]>, String> {
         if term.provenance.is_empty() {
             return Err("uncited settlement terms".into());
         }
         let name = (term.origin.clone(), term.id.clone());
-        let publications = term
-            .provenance
-            .iter()
-            .map(|c| {
-                view.term_publication(c)
-                    .ok_or("absent, competing or superseded settlement source")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(old) = self.checked.get(&name) {
-            if old.citations == term.provenance
+        let mut editions = Vec::with_capacity(term.provenance.len());
+        for c in &term.provenance {
+            if let Some(revision) = view.term_publication(c) {
+                editions.push((
+                    Some(revision),
+                    Provenance::Recorded(revision.record.clone()),
+                ));
+                continue;
+            }
+            // A rival, disputed, unavailable or superseded edition never
+            // falls through to the archive, including on a cache hit.
+            if view.source_lineage(&c.version.source).is_some() {
+                return Err("competing, absent-body or superseded settlement source".into());
+            }
+            let prior = self.prior.as_ref().ok_or("absent settlement source")?;
+            prior.check(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)?;
+            editions.push((None, Provenance::Archived(prior.pin().clone())));
+        }
+        if let Some(old) = self.checked.get(&name).filter(|old| {
+            old.citations == term.provenance
                 && old
                     .witnesses
                     .iter()
-                    .zip(&publications)
-                    .all(|(w, r)| w.version == r.version && w.record == r.record)
-            {
-                return Ok(old.witnesses.clone());
-            }
+                    .zip(&editions)
+                    .all(|(w, (_, p))| &w.provenance == p)
+        }) {
+            return Ok(old.witnesses.clone());
         }
-        let mut proofs = Vec::new();
-        for (c, r) in term.provenance.iter().zip(publications) {
-            let bytes = r
-                .body
-                .as_ref()
-                .ok_or("missing retained publication")?
-                .bytes();
-            let doc =
-                Document::of(r.version.clone(), Arc::from(bytes)).map_err(|e| e.to_string())?;
+        let mut proofs = Vec::with_capacity(editions.len());
+        for (c, (recorded, provenance)) in term.provenance.iter().zip(editions) {
+            let doc = if let Some(r) = recorded {
+                let bytes = r
+                    .body
+                    .as_ref()
+                    .ok_or("missing retained publication")?
+                    .bytes();
+                Document::of(r.version.clone(), Arc::from(bytes)).map_err(|e| e.to_string())?
+            } else {
+                self.prior
+                    .as_ref()
+                    .ok_or("no historical witness")?
+                    .document(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)?
+            };
             let layer = SourceText::read(&doc).map_err(|e| e.to_string())?;
             proofs.push(Witness {
-                version: r.version.clone(),
-                record: r.record.clone(),
+                version: c.version.clone(),
+                provenance,
                 passages: layer.quoted_passages(c).map_err(|e| e.to_string())?,
             });
         }
@@ -192,7 +225,10 @@ impl Compiler {
         let witnesses = self.witnesses(view, term)?;
         let mut records = listing.records.clone();
         records.extend_from_slice(view.venue_term_records(&term.origin, &term.id));
-        records.extend(witnesses.iter().map(|w| w.record.clone()));
+        records.extend(witnesses.iter().filter_map(|w| match &w.provenance {
+            Provenance::Recorded(record) => Some(record.clone()),
+            Provenance::Archived(_) => None,
+        }));
         if records.iter().any(|r| r.compare(&view.cut()) != Cmp::Less) {
             return Err("settlement evidence is after the cut".into());
         }

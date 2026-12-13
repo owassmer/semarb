@@ -37,6 +37,79 @@ fn q(x: &str) -> Q {
 }
 
 #[test]
+#[ignore = "requires pinned pre-tape issuer bytes at SEMARB_PRIOR"]
+fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(), String> {
+    use reading::{archive::Prior, outcome::Provenance};
+    use std::sync::Arc;
+    let dir = std::path::PathBuf::from(std::env::var_os("SEMARB_PRIOR").ok_or("missing pin")?);
+    let before = 1_797_021_389_566_796_016;
+    let prior = Arc::new(Prior::open(&dir, before)?);
+    assert_eq!(
+        reading::safetensors::hex(&prior.digest()),
+        "1fd3d30a1a339481f69bdcec79ff682ddb453ed90dd6339d4ef52e302f939588"
+    );
+    assert!(Prior::open(&dir, prior.pin().available_ns - 1).is_err());
+    let mut view = View::new();
+    append(
+        &mut view,
+        "kalshi",
+        "venue/terms",
+        include_bytes!("../../../rows/sources/kalshi.json"),
+    );
+    append(
+        &mut view,
+        "kalshi",
+        "rest/markets",
+        include_bytes!("fixtures/kalshi_settled_markets.json"),
+    );
+    let mut compiler = Compiler::historical(prior.clone());
+    let listing = view.resolved_listings().next().ok_or("no listing")?;
+    let (term, _) = view
+        .public_spec(&listing)?
+        .ok_or("no declared specification")?;
+    let c = term.provenance[0].clone();
+    let mut foreign = c.clone();
+    foreign.version.source = exact::name::Source::of(exact::name::Scoped::of(
+        b"unrelated",
+        c.version.source.id().code(),
+    ));
+    assert!(prior.document(&foreign, before).is_err());
+    assert!(prior.document(&c, before - 1).is_err());
+    assert!(Compiler::default().compile(&view, &listing).is_err());
+    let law = compiler.compile(&view, &listing)?;
+    assert!(law
+        .witnesses
+        .iter()
+        .all(|w| matches!(&w.provenance,Provenance::Archived(pin) if pin==prior.pin())));
+    assert!(view.term_publication(&c).is_none());
+    assert!(Compiler::default().compile(&view, &listing).is_err());
+    let replace = |v: &mut View, raw: Vec<u8>| {
+        let seq = v.cut_u64();
+        let doc = view::RetainedSourceDocument::from_bytes(c.version.source.clone(), raw);
+        v.apply(
+            seq,
+            Stamp {
+                wall_ns: before,
+                monotonic_ns: seq,
+            },
+            &doc.into_event(),
+        );
+    };
+    let mut rival = view.clone();
+    replace(&mut rival, b"a different version".to_vec());
+    assert!(compiler
+        .compile(&rival, &rival.listing(&listing.agreement).unwrap())
+        .is_err());
+    let seq = view.cut_u64();
+    replace(&mut view, prior.document(&c, before)?.bytes().into());
+    let now = compiler.compile(&view, &view.listing(&listing.agreement).unwrap())?;
+    assert!(
+        matches!(&now.witnesses[0].provenance,Provenance::Recorded(record) if *record==exact::num::Mag::from_u64(seq))
+    );
+    Ok(())
+}
+
+#[test]
 fn grade_asset_dispute_and_withdrawal_are_not_interchangeable() -> Result<(), String> {
     let mut view = public();
     append(
