@@ -1,6 +1,7 @@
 //! `pools TAPE BLOBS runs` lists the runs of a recorded tape's permanent records.
-//! `pools TAPE BLOBS from BEGAN_SEQ` says what the order gate's checks say of every pool at
-//! the end of the tape, in the state a capture holds that started at that run boundary.
+//! `pools TAPE BLOBS from BEGAN_SEQ [END_SEQ]` says what the order gate's checks say of every
+//! pool in the state a capture holds that started at that run boundary, at the end of the
+//! tape or just before END_SEQ (the next run's boundary, to ask it of one run alone).
 //!
 //! It folds the permanent records from that boundary on (accounts, terms, governing sources
 //! and custody live there), whole, reading governing bodies from the blob store BLOBS:
@@ -36,7 +37,7 @@ fn decimal(q: &Q) -> String {
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let usage = "pools TAPE BLOBS runs | pools TAPE BLOBS from BEGAN_SEQ";
+    let usage = "pools TAPE BLOBS runs | pools TAPE BLOBS from BEGAN_SEQ [END_SEQ]";
     let dir = args.next().ok_or(usage)?;
     let dir = Path::new(&dir);
     let blobs = args.next().ok_or(usage)?;
@@ -78,6 +79,10 @@ fn main() -> Result<(), String> {
         _ => return Err(usage.into()),
     }
     .map_err(|err| err.to_string())?;
+    let end = match args.next() {
+        Some(end) => Some(end.parse::<u64>().map_err(|_| format!("END_SEQ {end:?}"))?),
+        None => None,
+    };
     let mut fold = Fold::with_blob_store(BlobStore::new(blobs.into()));
     // The first refused receipt of each origin since the last run boundary, and every refusal
     // on the tape by origin and channel.
@@ -85,6 +90,9 @@ fn main() -> Result<(), String> {
     let mut refused = BTreeMap::<(String, String), u64>::new();
     let (mut records, mut runs) = (0u64, 0u64);
     while let Some(env) = reader.read_next().map_err(|err| err.to_string())? {
+        if end.is_some_and(|end| env.seq.0 >= end) {
+            break;
+        }
         records += 1;
         if matches!(env.record, Record::Began { .. }) {
             runs += 1;
