@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import time
@@ -231,6 +232,19 @@ def cmd_sync(repo: Path, name: str, ref: str | None, wip: bool) -> int:
     return 0
 
 
+def detect_submitter(repo: Path) -> str:
+    branch = "detached"
+    try:
+        raw_branch = git_out(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+        if raw_branch and raw_branch != "HEAD":
+            branch = raw_branch
+    except RuntimeError:
+        pass
+    raw = f"{branch}@{repo.name}"
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_/.@") else "_" for ch in raw)
+    return cleaned[:96]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Single command for SemArb CI on gate-1")
     parser.add_argument("target", nargs="?", help="Git ref/SHA to verify, 'sync', or 'build'")
@@ -243,7 +257,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-p", "--package", default="", help="With 'build': Cargo package name")
     parser.add_argument("--features", default="", help="With 'build': comma-separated Cargo features (e.g. cuda)")
     parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
-    parser.add_argument("--priority", type=int, default=None, help="Queue priority (0=integration, 1=branch)")
+    parser.add_argument(
+        "--priority",
+        type=int,
+        default=None,
+        help="Queue priority (0=integration, 1=build-bin, 2=branch)",
+    )
     parser.add_argument("--detach", action="store_true", help="Enqueue and return immediately without waiting")
     parser.add_argument("--status", action="store_true", help="Check verdict/queue status without enqueuing")
     parser.add_argument("--json", action="store_true", help="Print raw JSON verdict")
@@ -296,18 +315,25 @@ def main(argv: list[str] | None = None) -> int:
 
     prio = args.priority
     if prio is None:
-        prio = 0 if remote_ref == "refs/heads/integration/one-state" else 1
+        if remote_ref == "refs/heads/integration/one-state":
+            prio = 0
+        elif is_build:
+            prio = 1
+        else:
+            prio = 2
+    submitter = detect_submitter(repo)
     force_flag = " --force" if args.force else ""
     extra_build = ""
     if is_build:
-        extra_build = f" --bin-name {bin_name} --bin-kind {bin_kind}"
+        extra_build = f" --bin-name {shlex.quote(bin_name)} --bin-kind {shlex.quote(bin_kind)}"
         if args.package:
-            extra_build += f" --package {args.package}"
+            extra_build += f" --package {shlex.quote(args.package)}"
         if args.features:
-            extra_build += f" --features {args.features}"
-    # Enqueue BEFORE ensuring the daemon is alive so priority-0 jobs are never raced by priority-1 jobs.
+            extra_build += f" --features {shlex.quote(args.features)}"
+    # Enqueue BEFORE ensuring the daemon is alive so priority-0 jobs are never raced by lower tiers.
     enq = remote_run(
-        f"python3 {GATE_RUNNER} enqueue {sha} --mode {mode}{extra_build} --priority {prio}{force_flag} --ref {remote_ref}"
+        f"python3 {GATE_RUNNER} enqueue {shlex.quote(sha)} --mode {shlex.quote(mode)}{extra_build} "
+        f"--priority {prio}{force_flag} --ref {shlex.quote(remote_ref)} --by {shlex.quote(submitter)}"
     )
     if enq.returncode != 0:
         print(f"enqueue failed: {enq.stderr.strip()}", file=sys.stderr)

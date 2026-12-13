@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 
@@ -44,24 +45,92 @@ def test_parse_nextest_log_extracts_failures_and_slowest(tmp_path: Path) -> None
     assert parsed["slowest"][0]["test"] == "desk::term_sensitivity mutates"
 
 
-def test_queue_prioritizes_integration_before_branches(tmp_path: Path, monkeypatch) -> None:
+def test_queue_prioritizes_integration_then_build_then_branches(tmp_path: Path, monkeypatch) -> None:
     runner = _load("ci_runner")
     qdir = tmp_path / "queue"
     qdir.mkdir()
     monkeypatch.setattr(runner, "QUEUE_DIR", qdir)
     runner.atomic_write_json(
-        qdir / "1-1000-branch.json",
-        {"sha": "a" * 40, "mode": "fast", "priority": 1, "submitted_utc": "2026-12-13T21:00:00Z"},
+        qdir / "2-1000-branch.json",
+        {"sha": "a" * 40, "mode": "fast", "priority": 2, "submitted_utc": "2026-12-13T21:00:00Z"},
+    )
+    runner.atomic_write_json(
+        qdir / "1-1500-build.json",
+        {
+            "sha": "d" * 40,
+            "mode": "build-bin",
+            "bin_kind": "example",
+            "bin_name": "pools",
+            "priority": 1,
+            "submitted_utc": "2026-12-13T21:00:03Z",
+        },
     )
     runner.atomic_write_json(
         qdir / "0-2000-int.json",
-        {"sha": "b" * 40, "mode": "fast", "priority": 0, "submitted_utc": "2026-12-13T21:00:05Z"},
+        {"sha": "b" * 40, "mode": "release", "priority": 0, "submitted_utc": "2026-12-13T21:00:05Z"},
     )
-    picked = runner.pick_next_job()
-    assert picked is not None
-    _, data = picked
-    assert data["sha"] == "b" * 40
-    assert data["priority"] == 0
+    first = runner.pick_next_job()
+    assert first is not None
+    p0, d0 = first
+    assert d0["sha"] == "b" * 40
+    assert d0["priority"] == 0
+    p0.unlink()
+
+    second = runner.pick_next_job()
+    assert second is not None
+    p1, d1 = second
+    assert d1["sha"] == "d" * 40
+    assert d1["priority"] == 1
+    p1.unlink()
+
+    third = runner.pick_next_job()
+    assert third is not None
+    _, d2 = third
+    assert d2["sha"] == "a" * 40
+    assert d2["priority"] == 2
+
+
+def test_enqueue_supersedes_same_owner_and_mode_but_never_integration(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    qdir = tmp_path / "queue"
+    vdir = tmp_path / "verdicts"
+    qdir.mkdir()
+    vdir.mkdir()
+    monkeypatch.setattr(runner, "QUEUE_DIR", qdir)
+    monkeypatch.setattr(runner, "VERDICTS_DIR", vdir)
+
+    # Integration (priority 0) must never be superseded.
+    r_int1 = runner.enqueue_job(
+        {"sha": "1" * 40, "mode": "release", "priority": 0, "submitted_by": "integration/one-state@semarb"}
+    )
+    r_int2 = runner.enqueue_job(
+        {"sha": "2" * 40, "mode": "release", "priority": 0, "submitted_by": "integration/one-state@semarb"}
+    )
+    assert r_int1["superseded"] == 0
+    assert r_int2["superseded"] == 0
+
+    # Branch worker pushing twice on same mode supersedes the stale queued commit only.
+    r_b1 = runner.enqueue_job(
+        {"sha": "3" * 40, "mode": "fast", "priority": 2, "submitted_by": "work/marohu@semarb-marohu"}
+    )
+    r_other = runner.enqueue_job(
+        {"sha": "4" * 40, "mode": "fast", "priority": 2, "submitted_by": "work/homam@semarb-homam"}
+    )
+    r_b_rel = runner.enqueue_job(
+        {"sha": "5" * 40, "mode": "release", "priority": 2, "submitted_by": "work/marohu@semarb-marohu"}
+    )
+    r_b2 = runner.enqueue_job(
+        {"sha": "6" * 40, "mode": "fast", "priority": 2, "submitted_by": "work/marohu@semarb-marohu"}
+    )
+    assert r_b1["superseded"] == 0
+    assert r_other["superseded"] == 0
+    assert r_b_rel["superseded"] == 0
+    assert r_b2["superseded"] == 1
+
+    queued_shas = sorted(
+        json.loads(p.read_text(encoding="utf-8"))["sha"] for p in qdir.glob("*.json")
+    )
+    assert queued_shas == ["1" * 40, "2" * 40, "4" * 40, "5" * 40, "6" * 40]
 
 
 def test_orphaned_in_progress_jobs_requeue_on_start(tmp_path: Path, monkeypatch) -> None:

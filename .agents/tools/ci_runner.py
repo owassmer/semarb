@@ -114,6 +114,10 @@ def base_env(
     env["TMPDIR"] = str(tmp_dir)
     env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
     env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
+    if FAST_ROOT.is_dir():
+        receipt_dir = FAST_ROOT / "ci-receipts"
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        env["SEMARB_XTASK_RECEIPT_DIR"] = str(receipt_dir)
     if build_jobs is not None:
         env["CARGO_BUILD_JOBS"] = str(max(1, build_jobs))
     if test_threads is not None:
@@ -349,14 +353,19 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         if mode == "release-gate":
             rel_target = FAST_ROOT / "ci-release"
             env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, use_sccache=False, incremental=False)
-            # xtask gate manages its own parallel lanes (clippy, nextest+bins, checks+controls+AST, extract+Lean)
-            gate_step = run_step(
-                ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "gate"],
-                cwd=rust_dir,
-                env=env,
-                log_path=log_dir / "xtask_gate.log",
-            )
-            py_step = run_python_suite(WORK_DIR, env, log_dir / "pytest.log")
+            env["SEMARB_XTASK_CLIPPY_DIR"] = str(FAST_ROOT / "ci-clippy")
+            # xtask gate manages its own parallel Rust/formal/Lean lanes; overlap Python concurrently.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_gate = pool.submit(
+                    run_step,
+                    ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "gate"],
+                    cwd=rust_dir,
+                    env=env,
+                    log_path=log_dir / "xtask_gate.log",
+                )
+                f_py = pool.submit(run_python_suite, WORK_DIR, env, log_dir / "pytest.log")
+                gate_step = f_gate.result()
+                py_step = f_py.result()
             exit_code = 0 if (gate_step["exit_code"] == 0 and py_step["exit_code"] == 0) else 1
             verdict = {
                 "sha": sha,
@@ -449,9 +458,10 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
 
         cpus = os.cpu_count() or 4
         clippy_jobs = max(2, cpus // 3)
-        test_jobs = max(4, (cpus * 2) // 3)
+        test_jobs = max(4, (cpus * 3) // 4)
+        test_threads = max(4, cpus - 2)
         formal_jobs = max(2, cpus // 6)
-        lean_jobs = max(2, cpus // 3)
+        lean_jobs = max(2, cpus // 2)
         env_clippy = base_env(
             WORK_DIR,
             clippy_target,
@@ -469,7 +479,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             use_sccache=False,
             incremental=True,
             build_jobs=test_jobs,
-            test_threads=test_jobs,
+            test_threads=test_threads,
         )
         env_formal = base_env(
             WORK_DIR,
@@ -611,7 +621,6 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     env=env_formal,
                     log_path=log_dir / "check_graph_noos.log",
                 )
-            steps["python"] = run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log")
             ok = all(s["exit_code"] == 0 for s in steps.values())
             return {
                 "exit_code": 0 if ok else 1,
@@ -619,18 +628,24 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "steps": steps,
             }
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        def lane_python() -> dict[str, Any]:
+            return run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
             f_clippy = pool.submit(lane_clippy)
             f_tests = pool.submit(lane_tests)
             f_formal = pool.submit(lane_formal)
+            f_python = pool.submit(lane_python)
             res_clippy = f_clippy.result()
             res_tests = f_tests.result()
             res_formal = f_formal.result()
+            res_python = f_python.result()
 
         exit_code = 0 if (
             res_clippy["exit_code"] == 0
             and res_tests["exit_code"] == 0
             and res_formal["exit_code"] == 0
+            and res_python["exit_code"] == 0
         ) else 1
         verdict = {
             "sha": sha,
@@ -648,6 +663,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "clippy": res_clippy,
                 "tests": res_tests,
                 "formal": res_formal,
+                "python": res_python,
             },
             "log_dir": str(log_dir),
         }
@@ -662,7 +678,13 @@ def run_python_suite(work_dir: Path, env: dict[str, str], log_path: Path) -> dic
     if not pytest_bin.is_file():
         return {"exit_code": 1, "elapsed_ms": 0, "error": f"missing {pytest_bin}", "log": str(log_path)}
     targets = []
-    for name in ("tests/test_lint.py", "tests/test_roadmap_lock.py", "tests/test_agent_tools.py", "tests/test_recorder.py"):
+    for name in (
+        "tests/test_lint.py",
+        "tests/test_roadmap_lock.py",
+        "tests/test_ci_tools.py",
+        "tests/test_agent_tools.py",
+        "tests/test_recorder.py",
+    ):
         if (work_dir / name).is_file():
             targets.append(name)
     return run_step(
@@ -671,6 +693,56 @@ def run_python_suite(work_dir: Path, env: dict[str, str], log_path: Path) -> dic
         env=env,
         log_path=log_path,
     )
+
+
+def supersede_queued_jobs(submitted_by: str, mode_key: str, priority: int) -> int:
+    """For non-integration queue tiers (`priority >= 1`), replace any older unstarted queued job
+    from the exact same `(submitted_by, mode_key)` so stale branch/WIP pushes never clog gate-1."""
+    owner = submitted_by.strip()
+    if priority < 1 or not owner or not QUEUE_DIR.is_dir():
+        return 0
+    removed = 0
+    for path in sorted(QUEUE_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (
+            int(data.get("priority", 1)) >= 1
+            and str(data.get("submitted_by", "")).strip() == owner
+            and verdict_mode_key(data) == mode_key
+        ):
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
+    sha = str(job_payload["sha"])
+    force = bool(job_payload.get("force", False))
+    priority = int(job_payload.get("priority", 2))
+    submitted_by = str(job_payload.get("submitted_by", ""))
+    mode_key = verdict_mode_key(job_payload)
+    verdict_path = VERDICTS_DIR / mode_key / f"{sha}.json"
+    if verdict_path.is_file() and not force:
+        verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+        return {"state": "cached", "verdict": verdict}
+    if force and verdict_path.is_file():
+        verdict_path.unlink(missing_ok=True)
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    superseded = supersede_queued_jobs(submitted_by, mode_key, priority)
+    job_id = f"{priority}-{int(time.time() * 1000)}-{sha[:12]}-{mode_key}"
+    payload = dict(job_payload)
+    payload["job_id"] = job_id
+    payload.setdefault("submitted_utc", utc_now())
+    atomic_write_json(QUEUE_DIR / f"{job_id}.json", payload)
+    return {
+        "state": "queued",
+        "job_id": job_id,
+        "sha": sha,
+        "mode": mode_key,
+        "superseded": superseded,
+    }
 
 
 def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
@@ -866,19 +938,7 @@ def main(argv: list[str] | None = None) -> int:
             "submitted_by": args.by,
             "submitted_utc": utc_now(),
         }
-        mode_key = verdict_mode_key(job_payload)
-        verdict_path = VERDICTS_DIR / mode_key / f"{args.sha}.json"
-        if verdict_path.is_file() and not args.force:
-            verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
-            print(json.dumps({"state": "cached", "verdict": verdict}))
-            return 0
-        if args.force and verdict_path.is_file():
-            verdict_path.unlink(missing_ok=True)
-        QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-        job_id = f"{args.priority}-{int(time.time() * 1000)}-{args.sha[:12]}-{mode_key}"
-        job_payload["job_id"] = job_id
-        atomic_write_json(QUEUE_DIR / f"{job_id}.json", job_payload)
-        print(json.dumps({"state": "queued", "job_id": job_id, "sha": args.sha, "mode": mode_key}))
+        print(json.dumps(enqueue_job(job_payload)))
         return 0
 
     if args.cmd == "status":
