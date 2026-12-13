@@ -618,7 +618,7 @@ impl Replica {
                 | Op::RetireSessionBooks
                 | Op::DesignateAccount { .. }
                 | Op::DecisionReceipt { .. }
-                | Op::OrderLimit { .. }
+                | Op::OrderEntered { .. }
                 | Op::LiquidityReservation { .. }
                 | Op::BindEntry { .. }
                 | Op::RetireKeeperStream { .. }

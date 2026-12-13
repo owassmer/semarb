@@ -1014,12 +1014,27 @@ impl Fold {
                         let mut order_intent = None;
                         let mut limit_shape = None;
                         let mut listing = None;
+                        let mut decision = None;
                         let mut governing_term_sources = Vec::new();
                         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
                             let body_val = match val.get("body") {
                                 Some(b) if b.is_object() => b,
                                 _ => &val,
                             };
+                            // The decision this intent cites, as the decider linked it.
+                            if let Some(Ok(link)) = val.get("economic_decision").map(|raw| {
+                                serde_json::from_value::<crate::execution::Link>(raw.clone())
+                            }) {
+                                if let Ok(leg) = u64::try_from(link.leg) {
+                                    decision = Some(view::DecisionRef {
+                                        tape: link.decision.tape,
+                                        seq: link.decision.seq,
+                                        cut: link.decision.cut,
+                                        sha256: link.decision.sha256,
+                                        leg,
+                                    });
+                                }
+                            }
                             if let Ok(wire) =
                                 codec::order_wire::decode_order_wire(origin, body_val, &self.view)
                             {
@@ -1030,7 +1045,14 @@ impl Fold {
                                     ..
                                 } = wire.qty
                                 {
-                                    limit_shape = Some((qty, limit_price));
+                                    limit_shape = Some((
+                                        qty,
+                                        limit_price,
+                                        wire.side,
+                                        wire.intent,
+                                        wire.immediate,
+                                        wire.post_only,
+                                    ));
                                 }
                                 listing = self
                                     .view
@@ -1064,6 +1086,7 @@ impl Fold {
                                 }
                             }
                         }
+                        let entered_listing = listing.clone();
                         let ev = Event::OrderSubmitted {
                             client_order_id: client_order_id.clone(),
                             origin: origin.clone(),
@@ -1079,16 +1102,28 @@ impl Fold {
                         };
                         if keep(&ev) {
                             apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
-                            if let Some((qty, price)) = limit_shape {
+                            if let Some((quantity, limit, side, intent, immediate, post_only)) =
+                                limit_shape
+                            {
                                 let key =
                                     (origin.clone(), account.clone(), client_order_id.clone());
                                 let limited = self.view.record_order_limit(
                                     key.clone(),
                                     cut,
-                                    qty.clone(),
-                                    price.clone(),
+                                    quantity.clone(),
+                                    limit.clone(),
                                 );
-                                self.ops.push(Op::OrderLimit { key, qty, price });
+                                self.ops.push(Op::OrderEntered {
+                                    key,
+                                    listing: entered_listing,
+                                    side,
+                                    intent,
+                                    immediate,
+                                    post_only,
+                                    limit,
+                                    quantity,
+                                    decision,
+                                });
                                 if let Err(detail) = limited {
                                     decode_error =
                                         Some(DecodeError::new(origin, "order_intent", detail));

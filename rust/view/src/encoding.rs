@@ -105,6 +105,7 @@ use crate::terms::VenueTermRule;
 use crate::terms::WsAuthMode;
 use crate::terms::WsStreamSpec;
 use crate::terms::WsSubscribeGrammar;
+use crate::transition::DecisionRef;
 use crate::transition::Op;
 use crate::transition::Transition;
 use exact::amount::Rounding;
@@ -823,6 +824,7 @@ macro_rules! choice {
 record!(Transition { cut, stamp, ops });
 record!(Bulletin { version, product, office, heading, issued, issue_label, seq, text, boundaries });
 record!(Stamp { wall_ns, monotonic_ns });
+record!(DecisionRef { tape, seq, cut, sha256, leg });
 choice!(Op {
     0 => Advance,
     1 => Apply { event, sequenced, sending_wall_ns },
@@ -832,7 +834,7 @@ choice!(Op {
     5 => DesignateAccount { origin, account },
     6 => Observation(f0),
     7 => DecisionReceipt { valuation },
-    8 => OrderLimit { key, qty, price },
+    8 => OrderEntered { key, listing, side, intent, immediate, post_only, limit, quantity, decision },
     9 => LiquidityReservation { key, reservation },
     10 => BindEntry { key, id, request, reply },
     11 => RetireKeeperStream { origin, stream },
@@ -1227,10 +1229,22 @@ mod tests {
                     sending_wall_ns: Some(1_797_000_000_000_000_001),
                 },
                 Op::RetireStreamBooks { origin: "kalshi".to_owned(), stream_id: 9 },
-                Op::OrderLimit {
+                Op::OrderEntered {
                     key: ("kalshi".to_owned(), "acct".to_owned(), "order-1".to_owned()),
-                    qty: Mag::from_u64(3).difference(&Mag::zero()).to_q(),
-                    price: Q::Zero,
+                    listing: Some(listing.clone()),
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    immediate: false,
+                    post_only: true,
+                    limit: Q::Zero,
+                    quantity: Mag::from_u64(3).difference(&Mag::zero()).to_q(),
+                    decision: Some(DecisionRef {
+                        tape: [7; 32],
+                        seq: 40,
+                        cut: 39,
+                        sha256: [9; 32],
+                        leg: 1,
+                    }),
                 },
             ],
         };

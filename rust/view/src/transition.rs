@@ -13,12 +13,23 @@ use std::sync::Arc;
 
 use exact::name::Agreement;
 use exact::num::Q;
-use exact::schema::{BookExtent, SourceVersion};
+use exact::schema::{BookExtent, Side, SourceVersion};
 
 use crate::liquidity::RecordedLiquidityReservation;
 use crate::release::Observation;
 use crate::state::keeper::Delivery;
-use crate::{Event, ReserveKey, Stamp, View};
+use crate::{Event, OrderIntent, ReserveKey, Stamp, View};
+
+/// The economic decision an order's intent cites, and which leg of it the order is: the tape
+/// it was recorded on, its receipt and evidence cut, and the digest of its payload.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DecisionRef {
+    pub tape: [u8; 32],
+    pub seq: u64,
+    pub cut: u64,
+    pub sha256: [u8; 32],
+    pub leg: u64,
+}
 
 /// One call the fold made into [`View`] while taking a receipt.
 // `Apply` is both the largest variant and by far the most frequent (every book change is one),
@@ -52,8 +63,21 @@ pub enum Op {
     Observation(Arc<Observation>),
     /// `View::record_decision_receipt` at this receipt's cut.
     DecisionReceipt { valuation: u64 },
-    /// `View::record_order_limit` at this receipt's cut.
-    OrderLimit { key: ReserveKey, qty: Q, price: Q },
+    /// `View::record_order_limit` at this receipt's cut, with everything the one decode of the
+    /// order's wire body stated: an order of this desk as it was written to the write-ahead
+    /// log, before any reply. `listing` is absent when the wire names a listing the view has
+    /// not seen declared; `decision` is absent for an order no economic decision produced.
+    OrderEntered {
+        key: ReserveKey,
+        listing: Option<Agreement>,
+        side: Side,
+        intent: OrderIntent,
+        immediate: bool,
+        post_only: bool,
+        limit: Q,
+        quantity: Q,
+        decision: Option<DecisionRef>,
+    },
     /// `View::record_liquidity_reservation`.
     LiquidityReservation {
         key: ReserveKey,
@@ -90,7 +114,7 @@ impl Op {
             | Op::DesignateAccount { .. }
             | Op::Observation(_)
             | Op::DecisionReceipt { .. }
-            | Op::OrderLimit { .. }
+            | Op::OrderEntered { .. }
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
@@ -116,7 +140,7 @@ impl Op {
             | Op::DesignateAccount { .. }
             | Op::Observation(_)
             | Op::DecisionReceipt { .. }
-            | Op::OrderLimit { .. }
+            | Op::OrderEntered { .. }
             | Op::LiquidityReservation { .. }
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
@@ -174,8 +198,13 @@ impl View {
                 let _ = self.record_observation(Arc::clone(row));
             }
             Op::DecisionReceipt { valuation } => self.record_decision_receipt(cut, *valuation),
-            Op::OrderLimit { key, qty, price } => {
-                let _ = self.record_order_limit(key.clone(), cut, qty.clone(), price.clone());
+            Op::OrderEntered {
+                key,
+                quantity,
+                limit,
+                ..
+            } => {
+                let _ = self.record_order_limit(key.clone(), cut, quantity.clone(), limit.clone());
             }
             Op::LiquidityReservation { key, reservation } => {
                 let _ = self.record_liquidity_reservation(key.clone(), reservation.clone());

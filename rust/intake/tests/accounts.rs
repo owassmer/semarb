@@ -2453,6 +2453,28 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     for _ in 0..2 {
         writer.append_durable(reply(17, "native-order")).unwrap();
     }
+    // A second order on the same body, this one linked to the decision that produced it.
+    let linked = serde_json::to_vec(&serde_json::json!({
+        "method": wire["method"], "target": wire["target"], "body": wire["body"],
+        "economic_decision": {
+            "schema": 1,
+            "decision": {"tape": vec![7u8; 32], "seq": 5, "cut": 4, "sha256": vec![9u8; 32]},
+            "basket": vec![3u8; 32], "prefix": "p", "leg": 2
+        }
+    }))
+    .unwrap();
+    writer
+        .append_durable(Record::OrderIntent {
+            client_order_id: "cid-linked".to_owned(),
+            origin: outbound.origin.clone(),
+            account: outbound.account.clone(),
+            asset: "USD".to_owned(),
+            worst_debit: "1.90".to_owned(),
+            worst_loss: "1.90".to_owned(),
+            deadline_monotonic_ns: outbound.deadline_monotonic_ns,
+            payload: linked,
+        })
+        .expect("append linked intent");
     writer.close("done").expect("close");
 
     let mut reader = TapeReader::open(&dir).expect("reader");
@@ -2479,6 +2501,7 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
     fold.view_mut()
         .apply(0, zero_stamp, &view::Event::VenueTermDeclared(maker));
     let mut replies = 0;
+    let mut entered = Vec::new();
     while let Some(env) = reader.read_next().expect("read") {
         if matches!(&env.record, Record::Frame {channel,..} if channel == intake::entry::CHANNEL) {
             replies += 1;
@@ -2489,9 +2512,54 @@ fn order_intent_projects_four_way_intent_wire_digest_and_governing_term_sources_
         }
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "err: {:?}", out.decode_error);
+        for op in &out.transition.ops {
+            if matches!(op, view::Op::OrderEntered { .. }) {
+                entered.push((env.seq.0, op.clone()));
+            }
+        }
     }
     assert_eq!(replies, 3);
     let _ = fs::remove_dir_all(&dir);
+
+    // Each order reaches a follower as it was written to the WAL, at the intent's own cut and
+    // before any reply: what the wire body states, and the decision it cites when it cites one.
+    let [(first_seq, view::Op::OrderEntered {
+        key,
+        listing,
+        intent,
+        immediate,
+        post_only,
+        limit,
+        quantity,
+        decision,
+        ..
+    }), (_, view::Op::OrderEntered {
+        key: linked_key,
+        decision: linked_decision,
+        ..
+    })] = entered.as_slice()
+    else {
+        panic!("two entered orders, got {}", entered.len());
+    };
+    assert_eq!(*first_seq, intent_seq);
+    assert_eq!(key.2, "cid-buy-short-prov");
+    assert_eq!(listing.as_ref().map(|a| a.id().code()), Some(b"pm-prov-1".as_slice()));
+    assert_eq!(*intent, view::OrderIntent::BuyShort);
+    assert!(*immediate && !*post_only);
+    assert!(*quantity == q(3, 1));
+    assert!(*limit == q(40, 100));
+    assert!(decision.is_none());
+    assert_eq!(linked_key.2, "cid-linked");
+    assert!(
+        *linked_decision
+            == Some(view::DecisionRef {
+                tape: [7; 32],
+                seq: 5,
+                cut: 4,
+                sha256: [9; 32],
+                leg: 2,
+            })
+    );
 
     let rkey = (
         "polymarket-us".to_owned(),
