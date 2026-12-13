@@ -1,0 +1,374 @@
+//! Public settlement terms. A native grade, a measured fixing, a return
+//! of consideration and an asset exchange are different inputs. In particular
+//! a side-specific payment conditional on a grade does not predict that grade,
+//! prove an ordinary interpretation or attest keeper release.
+use crate::{
+    corpus::Document,
+    source_text::{PassageText, SourceText},
+};
+use exact::{
+    certificate::{UnderlyingDomain, Verdict},
+    conservation::claim_value,
+    funding::{spot_exchange, AwardFunding, SpotExchange},
+    name::Asset,
+    num::{Cmp, Mag, Q},
+    opt::Opt,
+    schema::{FixBasis, ParamValue, Side, SourceVersion},
+    unit::{Denominator, Dimension},
+};
+use std::{collections::BTreeMap, sync::Arc};
+use view::{
+    scoped_key, terms::MeasuredAward, AssetExchange, Key, Listing, PayoutFix, TermCitation,
+    VenueTermRecord, View,
+};
+
+/// Keep the two verbatim endpoints, including PDF and worksheet addresses.
+#[derive(Clone)]
+pub struct Witness {
+    pub version: SourceVersion,
+    pub record: Mag,
+    pub passages: [PassageText; 2],
+}
+
+struct Cached {
+    citations: Vec<TermCitation>,
+    witnesses: Arc<[Witness]>,
+}
+
+/// Memoizes only checked, immutable addresses. Revalidate every lineage at
+/// the caller's cut, even on a hit. No cached entry authorizes an old edition.
+#[derive(Default)]
+pub struct Compiler {
+    checked: BTreeMap<(String, String), Cached>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Law {
+    /// Fixed sum across the two funded sides. Interior grades are not
+    /// rounded to endpoints, and a declared shape may further restrict them.
+    Complement {
+        full: Q,
+        measured: Option<Box<MeasuredAward>>,
+    },
+    /// Paid premium; a sell is not the complementary purchase.
+    Premium {
+        multiplier: Q,
+        measured: Box<MeasuredAward>,
+    },
+    Exchange(AssetExchange),
+}
+
+/// A delay clause, not an invented timestamp. Business days are not UTC
+/// days; settlement timers are not a promise that cash has been credited.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Schedule {
+    pub settlement_timer_seconds: Option<Q>,
+    pub payment_business_days: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct Settlement {
+    pub cut: u64,
+    pub listing: Key,
+    pub origin: String,
+    pub term_id: String,
+    pub records: Vec<Mag>,
+    pub witnesses: Arc<[Witness]>,
+    pub asset: Asset,
+    pub law: Law,
+    pub schedule: Schedule,
+}
+
+/// A publisher grade is per contract, even if the reported number already
+/// includes a multiplier. The original label and basis remain independent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Award {
+    pub listing: Key,
+    pub asset: Asset,
+    pub side: Side,
+    pub amount: Q,
+    pub long_unit: Q,
+    pub basis: Option<FixBasis>,
+    pub label: String,
+    pub preliminary: bool,
+    pub determination: Mag,
+    pub schedule: Schedule,
+}
+
+fn field<'a>(listing: &'a Listing, name: &[u8]) -> Result<Option<&'a ParamValue>, String> {
+    let mut values = listing
+        .params
+        .iter()
+        .filter(|p| {
+            let id = p.quantity.id();
+            id.registry() == b"term" && id.code() == name
+        })
+        .map(|p| &p.value);
+    let value = values.next();
+    if values.any(|v| Some(v) != value) {
+        return Err("competing listing parameters".into());
+    }
+    Ok(value)
+}
+fn scalar<'a>(listing: &'a Listing, name: &[u8]) -> Result<Option<&'a Q>, String> {
+    match field(listing, name)? {
+        Some(ParamValue::Scalar { value }) => Ok(Some(value)),
+        None => Ok(None),
+        Some(_) => Err("non-scalar settlement parameter".into()),
+    }
+}
+
+impl Compiler {
+    fn witnesses(&mut self, view: &View, term: &VenueTermRecord) -> Result<Arc<[Witness]>, String> {
+        if term.provenance.is_empty() {
+            return Err("uncited settlement terms".into());
+        }
+        let name = (term.origin.clone(), term.id.clone());
+        let publications = term
+            .provenance
+            .iter()
+            .map(|c| {
+                view.term_publication(c)
+                    .ok_or("absent, competing or superseded settlement source")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(old) = self.checked.get(&name) {
+            if old.citations == term.provenance
+                && old
+                    .witnesses
+                    .iter()
+                    .zip(&publications)
+                    .all(|(w, r)| w.version == r.version && w.record == r.record)
+            {
+                return Ok(old.witnesses.clone());
+            }
+        }
+        let mut proofs = Vec::new();
+        for (c, r) in term.provenance.iter().zip(publications) {
+            let bytes = r
+                .body
+                .as_ref()
+                .ok_or("missing retained publication")?
+                .bytes();
+            let doc =
+                Document::of(r.version.clone(), Arc::from(bytes)).map_err(|e| e.to_string())?;
+            let layer = SourceText::read(&doc).map_err(|e| e.to_string())?;
+            proofs.push(Witness {
+                version: r.version.clone(),
+                record: r.record.clone(),
+                passages: layer.quoted_passages(c).map_err(|e| e.to_string())?,
+            });
+        }
+        let witnesses: Arc<[Witness]> = proofs.into();
+        self.checked.insert(
+            name,
+            Cached {
+                citations: term.provenance.clone(),
+                witnesses: witnesses.clone(),
+            },
+        );
+        Ok(witnesses)
+    }
+
+    /// A class rule maps an already established native outcome to postings.
+    /// It is independent of the depth, the account, and any settlement label.
+    /// Deriving the outcome from underlying facts additionally needs the
+    /// applicable governing program or the parent's bound leg circuit.
+    pub fn compile(&mut self, view: &View, listing: &Listing) -> Result<Settlement, String> {
+        let current = view.listing(&listing.agreement).ok_or("retired listing")?;
+        if current.params != listing.params
+            || current.records != listing.records
+            || current.legs != listing.legs
+            || current.constituting_source != listing.constituting_source
+            || current.obligations != listing.obligations
+        {
+            return Err("foreign or stale listing".into());
+        }
+        let (term, spec) = view
+            .public_spec(listing)?
+            .ok_or("no applicable settlement terms")?;
+        let witnesses = self.witnesses(view, term)?;
+        let mut records = listing.records.clone();
+        records.extend_from_slice(view.venue_term_records(&term.origin, &term.id));
+        records.extend(witnesses.iter().map(|w| w.record.clone()));
+        if records.iter().any(|r| r.compare(&view.cut()) != Cmp::Less) {
+            return Err("settlement evidence is after the cut".into());
+        }
+        let mut schedule = Schedule::default();
+        let (asset, law) = if let Some(exchange) = spec.exchange(listing)? {
+            if spec.measured.is_some() {
+                return Err("competing delivery and measured claim".into());
+            }
+            (exchange.quote.clone(), Law::Exchange(exchange))
+        } else {
+            let quote = match field(listing, b"quote_currency")? {
+                Some(ParamValue::Asset { asset }) => Some(asset),
+                None => None,
+                Some(_) => return Err("invalid quote unit".into()),
+            };
+            let asset = spec
+                .settlement_currency
+                .as_ref()
+                .or(quote)
+                .ok_or("missing native payout asset")?;
+            if quote.is_some_and(|unit| unit != asset)
+                || asset.id().code().is_empty()
+                || asset.id().registry().is_empty()
+            {
+                return Err("conflicting or empty payout unit".into());
+            }
+            let timer = scalar(listing, b"settlement_timer_seconds")?;
+            if timer.is_some_and(Q::is_negative) {
+                return Err("negative settlement delay".into());
+            }
+            schedule.settlement_timer_seconds = timer.cloned();
+            let measured = spec.award(listing)?;
+            if let Some(m) = &measured {
+                view.check_contract_listing(listing)?;
+                schedule.payment_business_days = m.payment_business_days;
+            }
+            let mut full = spec.full_payout.as_ref();
+            for name in [
+                b"full_payout".as_slice(),
+                b"notional value",
+                b"payout_scale",
+            ] {
+                if let Some(q) = scalar(listing, name)? {
+                    if full.is_some_and(|cap| cap != q) {
+                        return Err("conflicting payout scale".into());
+                    }
+                    full = Some(q);
+                }
+            }
+            if measured
+                .as_ref()
+                .is_some_and(|m| full.is_some() && full != m.upper.as_ref())
+            {
+                return Err("conflicting measured cap".into());
+            }
+            let law = if spec.is_binary && !spec.short_unbounded {
+                let full = full
+                    .filter(|q| q.is_positive())
+                    .ok_or("missing positive complement scale")?
+                    .clone();
+                Law::Complement { full, measured }
+            } else {
+                let measured = measured.ok_or("no terminal payment or delivery rule")?;
+                let multiplier = spec
+                    .contract_size
+                    .clone()
+                    .ok_or("missing premium multiplier")?;
+                Law::Premium {
+                    multiplier,
+                    measured,
+                }
+            };
+            (asset.clone(), law)
+        };
+        Ok(Settlement {
+            cut: view.cut_u64(),
+            listing: scoped_key(listing.agreement.id()),
+            origin: term.origin.clone(),
+            term_id: term.id.clone(),
+            records,
+            witnesses,
+            asset,
+            law,
+            schedule,
+        })
+    }
+}
+
+impl Settlement {
+    pub fn measurement(&self) -> Option<&MeasuredAward> {
+        match &self.law {
+            Law::Complement { measured, .. } => measured.as_deref(),
+            Law::Premium { measured, .. } => Some(measured),
+            Law::Exchange(_) => None,
+        }
+    }
+    /// Principal only. The order's fee fold and keeper credit are separate.
+    pub fn delivery(&self, side: Side, quantity: &Q, price: &Q) -> Result<SpotExchange, String> {
+        let Law::Exchange(lots) = &self.law else {
+            return Err("not physical delivery".into());
+        };
+        match spot_exchange(side, quantity, &lots.units, price) {
+            Opt::Some { value } => Ok(value),
+            Opt::None => Err("invalid delivery price or lot".into()),
+        }
+    }
+    /// Exact award for a fully funded position, not cash from selling a
+    /// position one already owns. Never complement a refund or a delivery.
+    pub fn pay(&self, side: Side, quantity: &Q, long_unit: &Q) -> Result<Q, String> {
+        if long_unit.is_negative() {
+            return Err("negative unit award".into());
+        }
+        if self.measurement().is_some_and(|m| !m.contains(long_unit)) {
+            return Err("award outside measured terms".into());
+        }
+        let funding = match &self.law {
+            Law::Complement { full, .. } => {
+                if long_unit.compare(full) == Cmp::Greater {
+                    return Err("award above declared cap".into());
+                }
+                AwardFunding::Complement { full: full.clone() }
+            }
+            Law::Premium { multiplier, .. } => AwardFunding::Premium {
+                multiplier: multiplier.clone(),
+            },
+            Law::Exchange(_) => return Err("delivery requires both assets".into()),
+        };
+        let Verdict::Established { checked } = funding.position(side, quantity) else {
+            return Err("unsupported funded position".into());
+        };
+        Ok(claim_value(&checked, long_unit))
+    }
+    /// The same published report drives every program with this fixing.
+    pub fn measured(
+        &self,
+        side: Side,
+        quantity: &Q,
+        fixing: &view::terms::Fixing,
+        value: &Q,
+    ) -> Result<Q, String> {
+        let m = self.measurement().ok_or("no declared measurement rule")?;
+        if &m.fixing != fixing
+            || (matches!(m.domain, UnderlyingDomain::NonNegative) && value.is_negative())
+        {
+            return Err("foreign or inadmissible fixing".into());
+        }
+        self.pay(side, quantity, &m.normal.amount(value))
+    }
+    /// A final or explicitly preliminary numerical determination. Absence
+    /// of a stated basis does not establish the nominal branch. Disputes
+    /// retract earlier observations rather than generating a new amount.
+    pub fn observed(&self, fix: &PayoutFix, side: Side, quantity: &Q) -> Result<Award, String> {
+        if fix.disputed || scoped_key(fix.listing.id()) != self.listing {
+            return Err("foreign or disputed determination".into());
+        }
+        if !matches!(fix.unit.numerator(),Dimension::Asset{asset} if *asset==self.asset)
+            || !matches!(
+                fix.unit.denominator(),
+                Denominator::Of {
+                    dimension: Dimension::Count
+                }
+            )
+        {
+            return Err("determination is not in the settlement asset per contract".into());
+        }
+        let long_unit = fix.unit.quantity(&fix.value);
+        let amount = self.pay(side, quantity, &long_unit)?;
+        Ok(Award {
+            listing: self.listing.clone(),
+            asset: self.asset.clone(),
+            side,
+            amount,
+            long_unit,
+            basis: fix.basis,
+            label: fix.label.clone(),
+            preliminary: fix.preliminary,
+            determination: fix.record.clone(),
+            schedule: self.schedule.clone(),
+        })
+    }
+}

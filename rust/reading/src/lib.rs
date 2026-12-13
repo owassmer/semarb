@@ -37,6 +37,7 @@ pub mod formula;
 pub mod governance;
 pub mod governing;
 pub mod measurement;
+pub mod outcome;
 pub mod pdf;
 pub mod prefill;
 #[cfg(feature = "encoder")]
