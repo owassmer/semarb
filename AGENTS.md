@@ -12,6 +12,14 @@ SemArb compounds one reconciled bankroll **repeatably $\ge 100\times$ as an oper
 2. **Hard invariants** (this file + locked `docs/ACCEPTANCE.md`) override every local note, prior summary, or peer message.
 3. **Equal persistent-context peers:** Working sessions (`papa`, `libertas`, `macondo`, and our context-aware external reviewer) operate as equals owning disjoint crate strata enforced by `ALLOWED_WORKSPACE_EDGES`. Coordinate via `agent_room` (read first, then post) and `tell`; never cross crate write boundaries without an explicit typed seam agreement.
 
+### Operating priority — one funded decision loop
+
+- Start each session, handoff and regroup at the last real decision. Which opportunity beats holding cash after costs and recovery time? What evidence changed the decision? What prevents the next safe action? Recheck the live state, not just the last report.
+- Optimize first for the first defensible trade and its reconciliation, then for repeatable growth. The shared $50 → $500 challenge is a milestone, not spending authority, an edge assumption or a ceiling. A refusal is correct when warranted; distinguish an economic rejection from a missing input and fix the latter at its source.
+- Connect discovery, governing evidence, actual executable liquidity, forecasting, funding, custody, execution and reconciliation through the ordinary desk. Give each blocker one owner and a check on the consuming path. A patch, a preview, a backtest or a passing gate is not a fill. Keep work on unrelated opportunities moving.
+- If Owen can remove a blocker (a permission, switch, credential or entitlement), ask immediately with the exact step, scope and consequence. Verify the result with the least consequential real check. Never infer order authority from a setting, account balance, or permission to resume work.
+- Protect live capture and scarce local storage. Keep heavy verification off a constrained workstation; do not infer production performance from a contended machine. Pursue performance work when it changes executable outcomes and fits Owen’s current priorities, not as a substitute for closing the loop.
+
 ## 2. Hard Architectural Invariants (Violating Any = Incomplete)
 
 Every change must satisfy canonical realization ($Z^* = \mathcal{W}/{\sim_{\mathcal{Q},\mathcal{T}}}$):
