@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::processor::Processor;
 use crate::safetensors::hex;
 use crate::semantic::graph::GraphChoice;
-use crate::semantic::model::{SemanticGraph, ShardEvaluation};
+use crate::semantic::model::{GraphEvaluation, SemanticGraph, ShardEvaluation};
 use crate::semantic::shard::{
     parse_receipt, BodyRecord, CausalShard, FamilyPartition, Name, RoleContrastExample,
     SlotChoiceExample, VerifiedManifest,
@@ -496,6 +496,12 @@ impl SemanticTrainer {
     /// Evaluate prospectively on `shard` without updating any parameters.
     pub fn evaluate(&self, shard: &CausalShard) -> Result<ShardEvaluation, String> {
         self.model.evaluate_shard(&self.processor, shard)
+    }
+
+    /// Evaluate prospectively on `shard.amendment_choices` without updating any parameters.
+    pub fn evaluate_amendments(&self, shard: &CausalShard) -> Result<GraphEvaluation, String> {
+        self.model
+            .evaluate_graph_choices(&self.processor, &shard.bodies, &shard.amendment_choices)
     }
 
     /// Atomically persist model weights, both optimizers, and exact provenance committed

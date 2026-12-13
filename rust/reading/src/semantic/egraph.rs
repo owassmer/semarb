@@ -31,6 +31,7 @@ use exact::num::{Cmp, Q};
 use sha2::{Digest, Sha256};
 
 use crate::formula::{Bindings, Difference, Graph, ValueExpr};
+use crate::quantity::quantity;
 use crate::semantic::graph::ByteSpan;
 
 /// Content-addressed verbatim span identifying a world coordinate with zero invented symbols.
@@ -344,6 +345,31 @@ pub enum CollapseVerdict {
         alternatives: Vec<CredalAlternative>,
         witness: Box<Difference>,
     },
+}
+
+/// Convert calibrated finite non-negative `f32` probabilities (e.g. from
+/// `SemanticGraph::predict_choice`) into exact rational `exact::num::Q` weights whose sum
+/// equals `Q::one()` identically over `ℚ` (zero floating-point rounding drift, zero `as` casts).
+pub fn exact_credal_weights(probs: &[f32]) -> Result<Vec<Q>, String> {
+    if probs.is_empty() {
+        return Err("empty probability distribution".into());
+    }
+    let mut raw = Vec::with_capacity(probs.len());
+    let mut total = Q::zero();
+    for &p in probs {
+        if !p.is_finite() || p < 0.0 {
+            return Err("invalid probability weight".into());
+        }
+        let formatted = format!("{p:.6}");
+        let q = quantity(&formatted)
+            .ok_or_else(|| format!("unparseable quantized probability `{formatted}`"))?;
+        total = total.add(&q);
+        raw.push(q);
+    }
+    let Q::Of { sign, size } = total else {
+        return Err("zero-mass probability distribution".into());
+    };
+    Ok(raw.into_iter().map(|q| q.over(sign, &size)).collect())
 }
 
 /// Attempt exact lossless local collapse on one uncertain hyperedge without touching any
@@ -924,5 +950,12 @@ mod tests {
             program: simple_graph("1"),
         }];
         assert!(collapse_if_lossless(&bad_weights, &[], &Bindings::new()).is_err());
+
+        // Exact rational quantization of softmax floats sums identically to 1 in Q.
+        let weights = exact_credal_weights(&[0.600_001f32, 0.399_999f32]).unwrap();
+        assert!(weights[0].add(&weights[1]) == Q::one());
+        assert!(exact_credal_weights(&[]).is_err());
+        assert!(exact_credal_weights(&[-0.1, 1.1]).is_err());
+        assert!(exact_credal_weights(&[0.0, 0.0]).is_err());
     }
 }

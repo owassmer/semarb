@@ -11,12 +11,21 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use reading::semantic::model::ShardEvaluation;
+use reading::semantic::model::{GraphEvaluation, ShardEvaluation};
 use reading::semantic::shard::{CausalShard, VerifiedManifest};
 use reading::semantic::train::{device, prospective_family_split, SemanticTrainer};
 use serde_json::{json, Value};
 
 fn eval_json(ev: &ShardEvaluation) -> Value {
+    json!({
+        "choices": ev.choices,
+        "mean_nll": ev.mean_nll,
+        "mean_compatible_mass": ev.mean_compatible_mass,
+        "top_compatible_hits": ev.top_compatible_hits,
+    })
+}
+
+fn graph_eval_json(ev: &GraphEvaluation) -> Value {
     json!({
         "choices": ev.choices,
         "mean_nll": ev.mean_nll,
@@ -107,6 +116,7 @@ fn run() -> Result<(), String> {
         )?;
         let ev_src = trainer.evaluate(&unseen_src)?;
         let ev_con = trainer.evaluate(&unseen_con)?;
+        let ev_src_amend = trainer.evaluate_amendments(&unseen_src)?;
         let out = json!({
             "command": "eval",
             "device": dev_name,
@@ -122,6 +132,7 @@ fn run() -> Result<(), String> {
                 "heldout_constructions": split.heldout_constructions,
             },
             "unseen_sources": eval_json(&ev_src),
+            "unseen_source_amendments": graph_eval_json(&ev_src_amend),
             "unseen_constructions": eval_json(&ev_con),
         });
         let pretty = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
@@ -192,6 +203,7 @@ fn run() -> Result<(), String> {
 
     // Measure step-0 baseline BEFORE any gradient step.
     let before_src = trainer.evaluate(&unseen_src)?;
+    let before_src_amend = trainer.evaluate_amendments(&unseen_src)?;
     let before_con = trainer.evaluate(&unseen_con)?;
 
     let mut epoch_logs = Vec::with_capacity(epochs);
@@ -212,6 +224,7 @@ fn run() -> Result<(), String> {
             sum / f32::from(denom)
         };
         let ev_src = trainer.evaluate(&unseen_src)?;
+        let ev_src_amend = trainer.evaluate_amendments(&unseen_src)?;
         let ev_con = trainer.evaluate(&unseen_con)?;
         let row = json!({
             "epoch": epoch + 1,
@@ -219,6 +232,7 @@ fn run() -> Result<(), String> {
             "minibatches": steps.len(),
             "train_mean_loss": mean_loss,
             "unseen_sources": eval_json(&ev_src),
+            "unseen_source_amendments": graph_eval_json(&ev_src_amend),
             "unseen_constructions": eval_json(&ev_con),
         });
         eprintln!("{row}");
@@ -260,6 +274,7 @@ fn run() -> Result<(), String> {
         },
         "baseline": {
             "unseen_sources": eval_json(&before_src),
+            "unseen_source_amendments": graph_eval_json(&before_src_amend),
             "unseen_constructions": eval_json(&before_con),
         },
         "epochs": epoch_logs,

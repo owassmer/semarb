@@ -264,6 +264,16 @@ pub struct ShardEvaluation {
     pub predictions: Vec<SlotPrediction>,
 }
 
+/// Summary metrics over prospective evaluation of compositional `GraphChoice`s
+/// (causal amendments or execution-guided structural partitions).
+#[derive(Clone, Debug)]
+pub struct GraphEvaluation {
+    pub choices: usize,
+    pub mean_nll: f32,
+    pub mean_compatible_mass: f32,
+    pub top_compatible_hits: usize,
+}
+
 /// Per-task differentiable losses and calibration metrics returned by one forward pass.
 pub struct SemanticStep {
     pub slot_choice: Option<Loss>,
@@ -801,6 +811,193 @@ impl SemanticGraph {
             mean_compatible_mass,
             top_compatible_hits,
             predictions,
+        })
+    }
+
+    /// Tick-zero single-pass zero-decode live inference (`M = 1`): given one live text layer,
+    /// a verbatim byte span, an open-vocabulary relation descriptor, and an exhaustive partition
+    /// of candidate fields (`Some(Name)` or `None` for calibrated abstention), returns calibrated
+    /// probabilities over `candidates` in non-autodiff `valid()` mode.
+    pub fn predict_choice(
+        &self,
+        processor: &Processor,
+        text: &str,
+        span: ByteSpan,
+        relation: &str,
+        candidates: &[Option<Name>],
+    ) -> Result<Vec<f32>, String> {
+        if candidates.is_empty() {
+            return Err("predict_choice requires at least one candidate".into());
+        }
+        if text.get(span.range()).is_none() {
+            return Err("span out of text UTF-8 bounds".into());
+        }
+        let eval_model = self.valid();
+        let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
+            processor.aligned(text)?.into_iter().unzip();
+        let tok = TokenizedBody { offsets };
+        let states = eval_model.reader.states(&tokens)?;
+        let span_vec = eval_model
+            .heads
+            .span
+            .encode(&states, tok.token_range(&span.range())?)?;
+        let mut descriptors = BTreeMap::new();
+        let logits = eval_model.score_span_vectors(
+            &[span_vec],
+            relation,
+            candidates,
+            &mut descriptors,
+            processor,
+        )?;
+        let probs = softmax(logits, 0)
+            .try_into_vec_as::<f32>()
+            .map_err(|e| format!("probability readback: {e:?}"))?;
+        if probs.len() != candidates.len() || probs.iter().any(|p| !p.is_finite()) {
+            return Err("non-finite live prediction probabilities".into());
+        }
+        Ok(probs)
+    }
+
+    /// Streaming non-autodiff `valid()` prospective evaluation across compositional
+    /// `GraphChoice`s (causal amendment interventions or execution-guided partitions).
+    pub fn evaluate_graph_choices(
+        &self,
+        processor: &Processor,
+        bodies: &BTreeMap<String, BodyRecord>,
+        choices: &[GraphChoice],
+    ) -> Result<GraphEvaluation, String> {
+        if choices.is_empty() {
+            return Ok(GraphEvaluation {
+                choices: 0,
+                mean_nll: 0.0,
+                mean_compatible_mass: 0.0,
+                top_compatible_hits: 0,
+            });
+        }
+        let eval_model = self.valid();
+        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
+        for gc in choices {
+            for alt in &gc.alternatives {
+                for edge in alt {
+                    spans_by_layer
+                        .entry(edge.source_layer.as_str())
+                        .or_default()
+                        .insert((edge.source_bytes.start, edge.source_bytes.end));
+                    if let BindingTarget::Span { layer, bytes } = &edge.target {
+                        spans_by_layer
+                            .entry(layer.as_str())
+                            .or_default()
+                            .insert((bytes.start, bytes.end));
+                    }
+                }
+            }
+        }
+
+        let mut span_cache = BTreeMap::<(String, usize, usize), Tensor<2>>::new();
+        for (layer, spans) in spans_by_layer {
+            let body = bodies
+                .get(layer)
+                .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
+            let (tokens, offsets): (Vec<u32>, Vec<Range<usize>>) =
+                processor.aligned(&body.text)?.into_iter().unzip();
+            let tok = TokenizedBody { offsets };
+            let states = eval_model.reader.states(&tokens)?;
+            for (start, end) in spans {
+                let range = tok.token_range(&(start..end))?;
+                let vec = eval_model.heads.span.encode(&states, range)?;
+                span_cache.insert((layer.to_owned(), start, end), vec);
+            }
+        }
+
+        let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
+        let mut evaluated = 0usize;
+        let mut nll_sum = 0.0f32;
+        let mut mass_sum = 0.0f32;
+        let mut top_compatible_hits = 0usize;
+
+        for gc in choices {
+            if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
+                return Err(format!("invalid graph choice `{}`", gc.id));
+            }
+            let mut alt_scores = Vec::with_capacity(gc.alternatives.len());
+            for alt in &gc.alternatives {
+                if alt.is_empty() {
+                    return Err(format!("empty assignment in graph choice `{}`", gc.id));
+                }
+                let mut edge_scores = Vec::with_capacity(alt.len());
+                for edge in alt {
+                    let src_vec = span_cache
+                        .get(&(
+                            edge.source_layer.clone(),
+                            edge.source_bytes.start,
+                            edge.source_bytes.end,
+                        ))
+                        .ok_or("missing cached source span for graph choice")?
+                        .clone();
+                    let rel_vec =
+                        eval_model.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
+                    let tgt_vec = match &edge.target {
+                        BindingTarget::Span { layer, bytes } => span_cache
+                            .get(&(layer.clone(), bytes.start, bytes.end))
+                            .ok_or("missing cached target span for graph choice")?
+                            .clone(),
+                        BindingTarget::Descriptor(text) => {
+                            eval_model.cached_descriptor(&mut descriptors, processor, text)?
+                        }
+                        BindingTarget::Null => eval_model.heads.null_anchor.val(),
+                    };
+                    edge_scores.push(eval_model.heads.relation.score(src_vec, rel_vec, tgt_vec));
+                }
+                alt_scores.push(Tensor::cat(edge_scores, 0).sum());
+            }
+            let logits = Tensor::cat(alt_scores, 0);
+            let Some(loss_tensor) = event_loss(logits.clone(), &gc.compatible)? else {
+                continue;
+            };
+            let nll_vec = loss_tensor
+                .try_into_vec_as::<f32>()
+                .map_err(|e| format!("graph nll readback: {e:?}"))?;
+            let nll = *nll_vec.first().ok_or("empty graph nll")?;
+            let probs = softmax(logits, 0)
+                .try_into_vec_as::<f32>()
+                .map_err(|e| format!("graph prob readback: {e:?}"))?;
+            if probs.len() != gc.compatible.len()
+                || probs.iter().any(|p| !p.is_finite())
+                || !nll.is_finite()
+            {
+                return Err("non-finite graph choice evaluation".into());
+            }
+            let mut comp_mass = 0.0f32;
+            let mut top_idx = 0usize;
+            let mut top_p = f32::NEG_INFINITY;
+            for (idx, &p) in probs.iter().enumerate() {
+                if gc.compatible[idx] {
+                    comp_mass += p;
+                }
+                if p > top_p {
+                    top_p = p;
+                    top_idx = idx;
+                }
+            }
+            if gc.compatible[top_idx] {
+                top_compatible_hits += 1;
+            }
+            evaluated += 1;
+            nll_sum += nll;
+            mass_sum += comp_mass;
+        }
+
+        let (mean_nll, mean_compatible_mass) = if evaluated == 0 {
+            (0.0, 0.0)
+        } else {
+            let denom = f32_from_usize(evaluated)?;
+            (nll_sum / denom, mass_sum / denom)
+        };
+        Ok(GraphEvaluation {
+            choices: evaluated,
+            mean_nll,
+            mean_compatible_mass,
+            top_compatible_hits,
         })
     }
 }
