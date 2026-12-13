@@ -271,7 +271,7 @@ fn split_funds_require_history_covering_each_reported_coordinate() {
     balance_at(&mut view,4,q("10"));
     view.apply(5,stamp(),&funds.into_account_event("control","account"));
     fact_at(&mut view,5,AccountFact::AttestationSource{source:version.clone()});
-    let available=Event::BalanceAttested{origin:"control".into(),account:"account".into(),asset:usd(),total_cash:None,available:Some(q("7")),hold:None,net_liquidation:None};
+    let available=Event::BalanceAttested{origin:"control".into(),account:"account".into(),asset:usd(),total_cash:None,available:Some(q("7")),hold:None,net_liquidation:None,as_of:None,includes:None,params:Vec::new()};
     view.apply(5,stamp(),&available);
     let total=coverage_source().version().clone();
     let r=|seq|Record{seq,stamp:stamp(),digest:total.digest.clone()};

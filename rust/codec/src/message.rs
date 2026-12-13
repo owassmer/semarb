@@ -61,6 +61,10 @@ pub struct Cited {
     pub slots: Vec<(&'static str, Span)>,
 }
 
+/// The addends of a decimal slot stated as a sum: each as the record states it, in the order
+/// the declaration lists them, with the token it was read from.
+type Addends = Vec<Option<(Q, Span)>>;
+
 /// The value one slot of a typed event holds.
 #[derive(Clone, PartialEq, Eq)]
 enum SlotValue {
@@ -114,8 +118,8 @@ pub struct Statement<'f> {
     params: Vec<Param>,
     spans: Vec<Vec<Span>>,
     slots: Vec<(&'static str, SlotValue, Option<Span>)>,
-    /// The decimal slots the record states as a sum of fields: each addend as it is read.
-    sums: Vec<(&'static str, Vec<Option<(Q, Span)>>)>,
+    /// The decimal slots the record states as a sum of fields.
+    sums: Vec<(&'static str, Addends)>,
 }
 
 impl<'f> Statement<'f> {
