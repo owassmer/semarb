@@ -3,6 +3,7 @@
 
     release.py stage  HOST SHA
     release.py start  HOST SHA --said WORDS --at WHEN --given-in WHERE --acting ORIGIN...
+    release.py upgrade HOST SHA --manifest DIGEST
     release.py status HOST
     release.py retire HOST --unit NAME --stop-file PATH [--confirm]
 
@@ -22,6 +23,10 @@ digest, and restarts capture with it while the other capture still records, so t
 the two recordings has no hole. A word capture refuses is reported with capture's reason, and
 capture goes on recording without it. While another capture runs, the new one's memory
 ceiling is what that one leaves and it yields the processor to it; retire lifts both.
+
+upgrade moves the tape capture is recording to a staged release: the release is held to its
+manifest, the units and the launcher come from it, and capture restarts on the same tape. The
+tape must state the same first envelope after the restart, so the mandate pinned to it holds.
 
 retire stops the old capture by its own stop file, once someone has read what the new tape
 holds (status) and says so with --confirm.
@@ -291,6 +296,64 @@ print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word'
                   'order_audit': active('semarb-order-audit')}))
 """
 
+# Runs on the desk as root: the tape capture records moves to another staged release.
+UPGRADE = r"""
+import hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+desk = host['desk']
+root, config = Path(desk['root']), Path(desk['root']) / 'config'
+release = Path(desk['releases']) / sha
+units = Path(desk['units'])
+def sh(*argv, check=True):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
+if hashlib.sha256((release / 'binaries.sha256').read_bytes()).hexdigest() != digest:
+    raise SystemExit('the staged release is not the one named')
+env_path = config / 'capture.env'
+env = dict(line.split('=', 1) for line in env_path.read_text().splitlines() if line)
+tape = env['SEMARB_TAPE']
+log = root / 'capture.log'
+def first_envelopes(text):
+    return [m.group(1).decode() for m in re.finditer(
+        rb'capture: tape ' + re.escape(tape.encode()) + rb' first envelope sha256 ([0-9a-f]{64})', text)]
+before = first_envelopes(log.read_bytes())
+if not before:
+    raise SystemExit(f'capture never stated the first envelope of {tape}')
+env['SEMARB_RELEASE_SHA256'] = digest
+env_path.write_text(''.join(f'{k}={v}\n' for k, v in env.items()))
+current = Path(desk['current'])
+staged = current.with_name(current.name + '.next')
+if staged.is_symlink():
+    staged.unlink()
+staged.symlink_to(release)
+os.replace(staged, current)
+for unit in sorted((release / 'systemd').glob('*.service')):
+    target = units / unit.name
+    if target.is_symlink():
+        target.unlink()
+    target.write_bytes(unit.read_bytes())
+    target.chmod(0o644)
+sh('systemctl', 'daemon-reload')
+mark = log.stat().st_size
+sh('systemctl', 'restart', 'semarb-capture')
+deadline = time.monotonic() + 180
+stated = []
+while not stated and time.monotonic() < deadline:
+    time.sleep(1)
+    with log.open('rb') as f:
+        f.seek(mark)
+        stated = first_envelopes(f.read())
+if not stated:
+    raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
+if stated[0] != before[-1]:
+    raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
+sh('systemctl', 'restart', 'semarb-recorder', 'semarb-order-audit')
+print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0],
+                  'capture': sh('systemctl', 'is-active', 'semarb-capture', check=False).strip(),
+                  'recorder': sh('systemctl', 'is-active', 'semarb-recorder', check=False).strip(),
+                  'order_audit': sh('systemctl', 'is-active', 'semarb-order-audit', check=False).strip()}))
+"""
+
 # Runs on the desk as root: what each capture is doing and what the new tape holds.
 STATUS = r'''
 import json, subprocess, sys
@@ -356,11 +419,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('stage', 'start', 'status', 'retire'):
+    for name in ('stage', 'start', 'upgrade', 'status', 'retire'):
         sub = commands.add_parser(name)
         sub.add_argument('host', type=Path)
-        if name in ('stage', 'start'):
+        if name in ('stage', 'start', 'upgrade'):
             sub.add_argument('sha')
+        if name == 'upgrade':
+            sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
         if name == 'start':
             sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
             sub.add_argument('--said', required=True)
@@ -380,6 +445,8 @@ def main() -> int:
     elif args.command == 'start':
         mandate = {'said': args.said, 'at': args.at, 'given_in': args.given_in, 'acting': args.acting}
         print(on_desk(host, START, json.dumps(host), args.sha, args.manifest, json.dumps(mandate), args.genesis).strip())
+    elif args.command == 'upgrade':
+        print(on_desk(host, UPGRADE, json.dumps(host), args.sha, args.manifest).strip())
     elif args.command == 'status':
         print(on_desk(host, STATUS, json.dumps(host)).strip())
     else:

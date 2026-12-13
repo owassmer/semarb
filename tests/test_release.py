@@ -52,6 +52,6 @@ def test_a_manifest_names_only_files_inside_the_release():
 
 
 def test_the_remote_scripts_compile_and_the_gate_gets_this_manifest_definition():
-    for name in ("ASSEMBLE", "UNPACK", "START", "STATUS", "RETIRE"):
+    for name in ("ASSEMBLE", "UNPACK", "START", "UPGRADE", "STATUS", "RETIRE"):
         compile(getattr(release, name), name, "exec")
     compile(inspect.getsource(release.manifest) + release.ASSEMBLE, "assemble", "exec")
