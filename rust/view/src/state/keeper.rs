@@ -147,6 +147,7 @@ pub struct Managed {
     pub source: Record,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub enum Report {
     Managed(Managed),
     Summary {
@@ -163,6 +164,7 @@ pub enum Report {
     Preview(Box<Preview>),
     Executions(Executions),
 }
+#[derive(Clone, PartialEq, Eq)]
 pub struct Delivery {
     pub origin: String,
     pub account: String,

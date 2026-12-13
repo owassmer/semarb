@@ -38,6 +38,7 @@ impl Reply {
 }
 pub(crate) fn accept(
     view: &mut View,
+    ops: &mut Vec<view::Op>,
     env: &tape::record::Envelope,
     run: Option<(u64, u64)>,
 ) -> Result<Event, &'static str> {
@@ -133,7 +134,20 @@ pub(crate) fn accept(
                 return Err("submission response changes native order");
             }
         }
-        view.bind_entry(key, id, version, doc.version().clone(), env.seq.0)?;
+        let bound = view.bind_entry(
+            key.clone(),
+            id,
+            version.clone(),
+            doc.version().clone(),
+            env.seq.0,
+        );
+        ops.push(view::Op::BindEntry {
+            key,
+            id: id.to_owned(),
+            request: version,
+            reply: doc.version().clone(),
+        });
+        bound?;
     }
     Ok(doc.into_account_event(x.origin, account))
 }

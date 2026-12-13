@@ -1,0 +1,204 @@
+//! What one receipt did to the world state, as data.
+//!
+//! The process that reads the wire decodes a frame once and folds it. Every call that fold made
+//! into [`View`] is one [`Op`], in the order it was made, and the receipt's [`Transition`] is that
+//! list. Applying the same transitions in the same order to an empty `View` gives the same
+//! `View`: a follower in another process holds the world state without decoding anything.
+//!
+//! An op is a literal call, not a summary of one. Two events applied at one cut are two ops, a
+//! call that failed is still an op (a follower makes the same call on the same state and gets
+//! the same refusal), and a receipt that changed nothing but the clock is one `Advance`.
+
+use std::sync::Arc;
+
+use exact::name::Agreement;
+use exact::num::Q;
+use exact::schema::{BookExtent, SourceVersion};
+
+use crate::liquidity::RecordedLiquidityReservation;
+use crate::release::Observation;
+use crate::state::keeper::Delivery;
+use crate::{Event, ReserveKey, Stamp, View};
+
+/// One call the fold made into [`View`] while taking a receipt.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Op {
+    /// `View::advance`: the receipt moved the cut and clock and nothing else.
+    Advance,
+    /// `View::apply_delivery`. A governing body that the fold read from the blob store is carried
+    /// here as its compact header (digest and length); whoever applies it reads the same blob.
+    Apply {
+        event: Event,
+        sequenced: bool,
+        sending_wall_ns: Option<u64>,
+    },
+    /// `View::retire_subscription`.
+    RetireSubscription {
+        origin: String,
+        stream_id: u64,
+        listing: Agreement,
+        extent: BookExtent,
+    },
+    /// `View::retire_stream_books`.
+    RetireStreamBooks { origin: String, stream_id: u64 },
+    /// `View::retire_all_session_books`.
+    RetireSessionBooks,
+    /// `View::designate_account` at this receipt's cut.
+    DesignateAccount { origin: String, account: String },
+    /// `View::record_observation`.
+    Observation(Arc<Observation>),
+    /// `View::record_decision_receipt` at this receipt's cut.
+    DecisionReceipt { valuation: u64 },
+    /// `View::record_order_limit` at this receipt's cut.
+    OrderLimit { key: ReserveKey, qty: Q, price: Q },
+    /// `View::record_liquidity_reservation`.
+    LiquidityReservation {
+        key: ReserveKey,
+        reservation: RecordedLiquidityReservation,
+    },
+    /// `View::bind_entry` at this receipt's cut.
+    BindEntry {
+        key: ReserveKey,
+        id: String,
+        request: SourceVersion,
+        reply: SourceVersion,
+    },
+    /// `View::retire_keeper_stream`.
+    RetireKeeperStream { origin: String, stream: u64 },
+    /// `View::record_keeper_delivery`.
+    KeeperDelivery(Delivery),
+    /// `View::retire_keeper_history` at this receipt's cut.
+    RetireKeeperHistory {
+        origin: String,
+        account: String,
+        version: SourceVersion,
+    },
+}
+
+impl Op {
+    /// The event this op applied, when it is an event application.
+    pub fn event(&self) -> Option<&Event> {
+        match self {
+            Op::Apply { event, .. } => Some(event),
+            Op::Advance
+            | Op::RetireSubscription { .. }
+            | Op::RetireStreamBooks { .. }
+            | Op::RetireSessionBooks
+            | Op::DesignateAccount { .. }
+            | Op::Observation(_)
+            | Op::DecisionReceipt { .. }
+            | Op::OrderLimit { .. }
+            | Op::LiquidityReservation { .. }
+            | Op::BindEntry { .. }
+            | Op::RetireKeeperStream { .. }
+            | Op::KeeperDelivery(_)
+            | Op::RetireKeeperHistory { .. } => None,
+        }
+    }
+
+    /// Whether the op writes only market state: a book, a top-of-book quote or the print count.
+    /// Everything else writes ledger state (reference and custody). The two are disjoint, which
+    /// is what lets a reader take the latest books from shared cells and its ledger from the
+    /// ordered transitions.
+    pub fn is_market(&self) -> bool {
+        match self {
+            Op::Apply { event, .. } => matches!(
+                event,
+                Event::BookSnapshot { .. } | Event::BookUpdates { .. } | Event::TradePrint { .. }
+            ),
+            Op::RetireSubscription { .. }
+            | Op::RetireStreamBooks { .. }
+            | Op::RetireSessionBooks => true,
+            Op::Advance
+            | Op::DesignateAccount { .. }
+            | Op::Observation(_)
+            | Op::DecisionReceipt { .. }
+            | Op::OrderLimit { .. }
+            | Op::LiquidityReservation { .. }
+            | Op::BindEntry { .. }
+            | Op::RetireKeeperStream { .. }
+            | Op::KeeperDelivery(_)
+            | Op::RetireKeeperHistory { .. } => false,
+        }
+    }
+}
+
+/// Everything one receipt did to the world state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Transition {
+    /// The receipt's sequence number: the cut every op was applied at.
+    pub cut: u64,
+    /// The receipt's arrival stamp.
+    pub stamp: Stamp,
+    pub ops: Vec<Op>,
+}
+
+impl Transition {
+    /// The events this receipt applied, in the order they were applied.
+    pub fn events(&self) -> impl Iterator<Item = &Event> {
+        self.ops.iter().filter_map(Op::event)
+    }
+}
+
+impl View {
+    /// Make the call `op` records, at `cut` and `stamp`. A refusal by the call itself is part of
+    /// the recorded history (the fold that produced the op got the same one), so it is not an
+    /// error here.
+    pub fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
+        match op {
+            Op::Advance => self.advance(cut, stamp),
+            Op::Apply {
+                event,
+                sequenced,
+                sending_wall_ns,
+            } => self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns),
+            Op::RetireSubscription {
+                origin,
+                stream_id,
+                listing,
+                extent,
+            } => self.retire_subscription(origin, *stream_id, listing, *extent),
+            Op::RetireStreamBooks { origin, stream_id } => {
+                let _ = self.retire_stream_books(origin, *stream_id);
+            }
+            Op::RetireSessionBooks => {
+                let _ = self.retire_all_session_books();
+            }
+            Op::DesignateAccount { origin, account } => {
+                self.designate_account(origin, account, cut)
+            }
+            Op::Observation(row) => {
+                let _ = self.record_observation(Arc::clone(row));
+            }
+            Op::DecisionReceipt { valuation } => self.record_decision_receipt(cut, *valuation),
+            Op::OrderLimit { key, qty, price } => {
+                let _ = self.record_order_limit(key.clone(), cut, qty.clone(), price.clone());
+            }
+            Op::LiquidityReservation { key, reservation } => {
+                let _ = self.record_liquidity_reservation(key.clone(), reservation.clone());
+            }
+            Op::BindEntry {
+                key,
+                id,
+                request,
+                reply,
+            } => {
+                let _ = self.bind_entry(key.clone(), id, request.clone(), reply.clone(), cut);
+            }
+            Op::RetireKeeperStream { origin, stream } => self.retire_keeper_stream(origin, *stream),
+            Op::KeeperDelivery(delivery) => self.record_keeper_delivery(delivery.clone()),
+            Op::RetireKeeperHistory {
+                origin,
+                account,
+                version,
+            } => self.retire_keeper_history(origin, account, version, cut),
+        }
+    }
+
+    /// Apply every op of `transition` in order.
+    pub fn apply_transition(&mut self, transition: &Transition) {
+        for op in &transition.ops {
+            self.apply_op(transition.cut, transition.stamp, op);
+        }
+    }
+}

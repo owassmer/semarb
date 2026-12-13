@@ -11,6 +11,7 @@ pub mod release;
 pub mod source;
 pub mod state;
 pub mod terms;
+pub mod transition;
 
 pub use event::{
     scoped_key, AccountFact, DispatchOutcome, Event, LevelOp, LevelUpdate, LifecycleKind,
@@ -22,6 +23,7 @@ pub use source::{
     OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
 pub use state::{DepthSide, PreparedBooks};
+pub use transition::{Op, Transition};
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation, Book,
     BookKey, ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,

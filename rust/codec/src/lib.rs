@@ -194,10 +194,11 @@ impl SessionDecoder {
     pub fn receipt_context(&mut self,run:Option<(u64,u64)>,seq:u64,stamp:view::Stamp){
         self.tws_v228.reports.at(run,seq,stamp);
     }
-    pub fn keeper_deliveries(&mut self,view:&mut view::View)->Vec<view::state::keeper::Delivery>{
+    /// The keeper stream this receipt retired, if any, then the reports it completed. The fold
+    /// retires the stream in the view before it publishes the reports.
+    pub fn keeper_deliveries(&mut self)->(Option<(&'static str,u64)>,Vec<view::state::keeper::Delivery>){
         let (retired,deliveries)=self.tws_v228.reports.take();
-        if let Some(stream)=retired {view.retire_keeper_stream("ibkr",stream);}
-        deliveries
+        (retired.map(|stream|("ibkr",stream)),deliveries)
     }
     /// Observe any outbound (`Direction::Out`) wire frame to update protocol session bindings
     /// (e.g., request-scoped `req_id -> contract` subscriptions and Kalshi `use_yes_price` mode).

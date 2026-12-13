@@ -12,7 +12,7 @@ use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::terms::utc_from_wall_ns;
-use view::{DispatchOutcome, Event, ReconciliationWindow, Stamp, View};
+use view::{DispatchOutcome, Event, Op, ReconciliationWindow, Stamp, Transition, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +46,9 @@ pub struct FoldOutcome {
     pub reportable: Option<crate::ReportablePrint>,
     pub cut: u64,
     pub stamp: Stamp,
+    /// Every call this receipt made into the view, in order. A follower that applies these to
+    /// its own view holds the same state without decoding the receipt.
+    pub transition: Transition,
     pub events: Vec<Event>,
     pub observations: Vec<std::sync::Arc<view::release::Observation>>,
     pub bulletins: Vec<view::release::Bulletin>,
@@ -163,6 +166,8 @@ pub struct Fold {
     // Public reading is a derived projection on its own full-prefix lane.
     // Never make the source fold wait for text extraction or indexing.
     publications:bool,
+    // The calls made into `view` while taking the current receipt.
+    ops: Vec<Op>,
 }
 
 impl Default for Fold {
@@ -180,9 +185,61 @@ fn map_dispatch_status(status: DispatchStatus) -> DispatchOutcome {
     }
 }
 
+fn advance(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp) {
+    view.advance(cut, stamp);
+    ops.push(Op::Advance);
+}
+
+fn apply(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Event) {
+    view.apply(cut, stamp, event);
+    ops.push(Op::Apply {
+        event: event.clone(),
+        sequenced: false,
+        sending_wall_ns: None,
+    });
+}
+
+fn retire_subscription(
+    view: &mut View,
+    ops: &mut Vec<Op>,
+    origin: &str,
+    stream_id: u64,
+    listing: &Agreement,
+    extent: exact::schema::BookExtent,
+) {
+    view.retire_subscription(origin, stream_id, listing, extent);
+    ops.push(Op::RetireSubscription {
+        origin: origin.to_owned(),
+        stream_id,
+        listing: listing.clone(),
+        extent,
+    });
+}
+
+fn retire_stream_books(view: &mut View, ops: &mut Vec<Op>, origin: &str, stream_id: u64) {
+    view.retire_stream_books(origin, stream_id);
+    ops.push(Op::RetireStreamBooks {
+        origin: origin.to_owned(),
+        stream_id,
+    });
+}
+
+/// The header of a governing source whose body the fold is about to read from the blob store.
+/// A transition carries this form; whoever applies it reads the same blob by the same digest.
+fn compact_source(event: &Event) -> Option<Event> {
+    match event {
+        Event::SourceServed {
+            body: None,
+            body_len: Some(_),
+            ..
+        } => Some(event.clone()),
+        _ => None,
+    }
+}
+
 /// Compact headers promise a body of a particular length. Keep the observed revision even
 /// when that body cannot be obtained, but never let a storage assertion stand in for its bytes.
-fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Result<(), String> {
+pub(crate) fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Result<(), String> {
     let Event::SourceServed {
         digest,
         body,
@@ -265,6 +322,7 @@ impl Fold {
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
             publications:false,
+            ops: Vec::new(),
         }
     }
 
@@ -370,6 +428,7 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
+        self.ops.clear();
         let mut observations = Vec::new();
         let mut bulletins = Vec::new();
         let mut forecast_receipt = None;
@@ -388,7 +447,7 @@ impl Fold {
             Ok(recorded) => {
                 for event in recorded {
                     if keep(&event) {
-                        self.view.apply(cut, stamp, &event);
+                        apply(&mut self.view, &mut self.ops, cut, stamp, &event);
                     }
                     events.push(event);
                 }
@@ -404,17 +463,19 @@ impl Fold {
                 self.history.end_session();
                 if self.count.began > 1 {
                     let _ = self.view.retire_all_session_books();
+                self.ops.push(Op::RetireSessionBooks);
                     self.decoder = SessionDecoder::new();
                 }
-                self.view.advance(cut, stamp);
+                advance(&mut self.view, &mut self.ops, cut, stamp);
             }
             Record::Stopped { .. } => {
                 self.run=None;
                 self.count.stopped += 1;
                 self.history.end_session();
                 let _ = self.view.retire_all_session_books();
+                self.ops.push(Op::RetireSessionBooks);
                 self.decoder = SessionDecoder::new();
-                self.view.advance(cut, stamp);
+                advance(&mut self.view, &mut self.ops, cut, stamp);
             }
             Record::Frame {
                 stream_id,
@@ -442,7 +503,7 @@ impl Fold {
                             Direction::Out => stats.frames_out += 1,
                         }
                         stats.errors += 1;
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                         decode_error = Some(DecodeError::new(
                             origin,
                             channel,
@@ -460,7 +521,7 @@ impl Fold {
                             Direction::In => stats.frames_in += 1,
                             Direction::Out => stats.frames_out += 1,
                         }
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                         let valid = if channel == crate::transport::CHANNEL {
                             crate::transport::decode(env).map(|_| ())
                         } else {
@@ -477,26 +538,25 @@ impl Fold {
                             .decoder
                             .observe_outbound(origin, channel, *stream_id, payload)
                         {
-                            self.view
-                                .retire_subscription(origin, *stream_id, &listing, extent);
+                            retire_subscription(&mut self.view, &mut self.ops, origin, *stream_id, &listing, extent);
                         }
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                     }
                     Direction::In => {
                         stats.frames_in += 1;
                         if origin == "capture" && channel == crate::entry::CHANNEL {
-                            match crate::entry::accept(&mut self.view, env, self.run) {
+                            match crate::entry::accept(&mut self.view, &mut self.ops, env, self.run) {
                                 Ok(event) => {
                                     stats.events += 1;
                                     if keep(&event) {
-                                        self.view.apply(cut, stamp, &event);
+                                        apply(&mut self.view, &mut self.ops, cut, stamp, &event);
                                     } else {
-                                        self.view.advance(cut, stamp);
+                                        advance(&mut self.view, &mut self.ops, cut, stamp);
                                     }
                                     events.push(event);
                                 }
                                 Err(reason) => {
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                     stats.errors += 1;
                                     decode_error = Some(DecodeError::new(origin, channel, reason));
                                 }
@@ -505,16 +565,16 @@ impl Fold {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
                                     self.decoder.close_stream(&native_origin, closed_sid);
-                                    self.view.retire_stream_books(&native_origin, closed_sid);
+                                    retire_stream_books(&mut self.view, &mut self.ops, &native_origin, closed_sid);
                                     self.closed_streams
                                         .entry(native_origin)
                                         .or_default()
                                         .insert(closed_sid);
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                 }
                                 Err(err) => {
                                     stats.errors += 1;
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
@@ -524,11 +584,11 @@ impl Fold {
                                     if v.get("schema").and_then(Value::as_u64) == Some(1)
                                         && v.get("series").and_then(Value::as_array).is_some() =>
                                 {
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                 }
                                 _ => {
                                     stats.errors += 1;
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(DecodeError::new(
                                         "capture",
                                         "runtime/latency",
@@ -540,10 +600,11 @@ impl Fold {
                             match std::str::from_utf8(payload){
                                 Ok(o) if !o.is_empty() && !account.is_empty() && *kind==1 && self.run.is_some()=>{
                                     self.view.designate_account(o,account,cut);
+                                    self.ops.push(Op::DesignateAccount{origin:o.to_owned(),account:account.clone()});
                                 }
                                 _=>{stats.errors+=1;decode_error=Some(DecodeError::new(origin,channel,"unbound production account selection"));}
                             }
-                            self.view.advance(cut,stamp);
+                            advance(&mut self.view, &mut self.ops, cut, stamp);
                         } else if origin == "capture" && channel == "session/environment" {
                             match decode_capture_session_environment(
                                 &self.view, stamp, account, payload,
@@ -554,18 +615,18 @@ impl Fold {
                                     let mut applied_any = false;
                                     for ev in &env_events {
                                         if keep(ev) {
-                                            self.view.apply(cut, stamp, ev);
+                                            apply(&mut self.view, &mut self.ops, cut, stamp, ev);
                                             applied_any = true;
                                         }
                                     }
                                     if !applied_any {
-                                        self.view.advance(cut, stamp);
+                                        advance(&mut self.view, &mut self.ops, cut, stamp);
                                     }
                                     events.extend(env_events);
                                 }
                                 Err(err) => {
                                     stats.errors += 1;
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
@@ -573,13 +634,21 @@ impl Fold {
                             match frame {
                                 Ok(books) => {
                                     let decoded = books.publish(&mut self.view, cut, stamp);
+                                    if decoded.is_empty() {
+                                        self.ops.push(Op::Advance);
+                                    }
+                                    self.ops.extend(decoded.iter().map(|event| Op::Apply {
+                                        event: event.clone(),
+                                        sequenced: false,
+                                        sending_wall_ns: None,
+                                    }));
                                     stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                     if events.is_empty() { events = decoded; } else { events.extend(decoded); }
                                 }
                                 Err(err) => {
-                                    self.view.retire_stream_books(origin, *stream_id);
+                                    retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
                                     stats.errors += 1;
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
@@ -597,10 +666,10 @@ impl Fold {
                                     trade = print;
                                     reportable = self.decoder.take_reportable();
                                     if let Some((listing, extent)) = self.decoder.take_retired_subscription() {
-                                        self.view.retire_subscription(origin, *stream_id, &listing, extent);
+                                        retire_subscription(&mut self.view, &mut self.ops, origin, *stream_id, &listing, extent);
                                     }
                                     if delivery.retire {
-                                        self.view.retire_stream_books(origin, *stream_id);
+                                        retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
                                     }
                                     if *kind == FRAME_KIND_HISTORY_COMPLETE {
                                     // A cursor-to-EOF marker records traversal progress across every
@@ -719,6 +788,8 @@ impl Fold {
                                             | Event::SourceServed { .. }
                                     )
                                 });
+                                let compact: Vec<Option<Event>> =
+                                    decoded.iter().map(compact_source).collect();
                                 for event in &mut decoded {
                                     if let Err(reason) =
                                         hydrate_source(event, self.blob_store.as_ref())
@@ -731,15 +802,22 @@ impl Fold {
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 let mut applied_any = false;
                                 let mut numbered = Vec::new();
-                                for ev in &decoded {
+                                for (ev, header) in decoded.iter().zip(compact) {
                                     if keep(ev) {
                                         self.view.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
+                                        self.ops.push(Op::Apply {
+                                            event: header.unwrap_or_else(|| ev.clone()),
+                                            sequenced: delivery.sequenced,
+                                            sending_wall_ns: delivery.sending_wall_ns,
+                                        });
                                         applied_any = true;
                                         if self.publications && account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
                                             let result=decode_publication(ev,cut,stamp).and_then(|release| {
                                                 for row in release.observations {
                                                     let row=std::sync::Arc::new(row);
-                                                    self.view.record_observation(row.clone())?;
+                                                    let recorded=self.view.record_observation(row.clone());
+                                                    self.ops.push(Op::Observation(row.clone()));
+                                                    recorded?;
                                                     if let Some(event)=row.numbered(){numbered.push(event);}
                                                     observations.push(row);
                                                 }
@@ -753,7 +831,7 @@ impl Fold {
                                         }
                                     }
                                 }
-                                for event in &numbered {if keep(event){self.view.apply(cut,stamp,event);}}
+                                for event in &numbered {if keep(event){apply(&mut self.view, &mut self.ops, cut, stamp, event);}}
                                 stats.events+=u64::try_from(numbered.len()).expect("release count");
                                 decoded.extend(numbered);
                                 if compile_accounting {
@@ -762,21 +840,21 @@ impl Fold {
                                         u64::try_from(compiled.len()).expect("len fits u64");
                                     for event in &compiled {
                                         if keep(event) {
-                                            self.view.apply(cut, stamp, event);
+                                            apply(&mut self.view, &mut self.ops, cut, stamp, event);
                                             applied_any = true;
                                         }
                                     }
                                     decoded.extend(compiled);
                                 }
                                     if !applied_any {
-                                        self.view.advance(cut, stamp);
+                                        advance(&mut self.view, &mut self.ops, cut, stamp);
                                     }
                                     events.extend(decoded);
                                 }
                                 Err(err) => {
-                                    self.view.retire_stream_books(origin, *stream_id);
+                                    retire_stream_books(&mut self.view, &mut self.ops, origin, *stream_id);
                                     stats.errors += 1;
-                                    self.view.advance(cut, stamp);
+                                    advance(&mut self.view, &mut self.ops, cut, stamp);
                                     decode_error = Some(err);
                                 }
                             }
@@ -787,7 +865,8 @@ impl Fold {
             Record::EconomicDecision { cut: valuation, .. } => {
                 self.count.economic_decisions += 1;
                 self.view.record_decision_receipt(cut, valuation.0);
-                self.view.advance(cut, stamp);
+                self.ops.push(Op::DecisionReceipt { valuation: valuation.0 });
+                advance(&mut self.view, &mut self.ops, cut, stamp);
             }
             Record::Word {
                 bound_asset,
@@ -804,14 +883,14 @@ impl Fold {
                             acting: acting.clone(),
                         };
                         if keep(&ev) {
-                            self.view.apply(cut, stamp, &ev);
+                            apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
                         } else {
-                            self.view.advance(cut, stamp);
+                            advance(&mut self.view, &mut self.ops, cut, stamp);
                         }
                         events.push(ev);
                     }
                     Err(err) => {
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                         decode_error = Some(err);
                     }
                 }
@@ -906,19 +985,24 @@ impl Fold {
                             governing_term_sources,
                         };
                         if keep(&ev) {
-                            self.view.apply(cut, stamp, &ev);
+                            apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
                             if let Some((qty, price)) = limit_shape {
                                 let key =
                                     (origin.clone(), account.clone(), client_order_id.clone());
-                                if let Err(detail) =
-                                    self.view.record_order_limit(key, cut, qty, price)
-                                {
+                                let limited = self.view.record_order_limit(
+                                    key.clone(),
+                                    cut,
+                                    qty.clone(),
+                                    price.clone(),
+                                );
+                                self.ops.push(Op::OrderLimit { key, qty, price });
+                                if let Err(detail) = limited {
                                     decode_error =
                                         Some(DecodeError::new(origin, "order_intent", detail));
                                 }
                             }
                         } else {
-                            self.view.advance(cut, stamp);
+                            advance(&mut self.view, &mut self.ops, cut, stamp);
                         }
                         events.push(ev);
                         if self
@@ -931,20 +1015,19 @@ impl Fold {
                             let source = crate::entry::request(cut, payload)
                                 .into_account_event(origin, account);
                             if keep(&source) {
-                                self.view.apply(cut, stamp, &source);
+                                apply(&mut self.view, &mut self.ops, cut, stamp, &source);
                             }
                             events.push(source);
                         }
                         match reservation_res {
                             Ok(Some(reservation)) => {
-                                if self
+                                let key =
+                                    (origin.clone(), account.clone(), client_order_id.clone());
+                                let reserved = self
                                     .view
-                                    .record_liquidity_reservation(
-                                        (origin.clone(), account.clone(), client_order_id.clone()),
-                                        reservation,
-                                    )
-                                    .is_err()
-                                {
+                                    .record_liquidity_reservation(key.clone(), reservation.clone());
+                                self.ops.push(Op::LiquidityReservation { key, reservation });
+                                if reserved.is_err() {
                                     decode_error = Some(DecodeError::new(
                                         origin,
                                         "order_intent",
@@ -960,7 +1043,7 @@ impl Fold {
                         }
                     }
                     (Err(err), _) | (_, Err(err)) => {
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                         decode_error = Some(err);
                     }
                 }
@@ -980,9 +1063,9 @@ impl Fold {
                     outcome: map_dispatch_status(*status),
                 };
                 if keep(&ev) {
-                    self.view.apply(cut, stamp, &ev);
+                    apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
                 } else {
-                    self.view.advance(cut, stamp);
+                    advance(&mut self.view, &mut self.ops, cut, stamp);
                 }
                 events.push(ev);
             }
@@ -991,33 +1074,38 @@ impl Fold {
                 match crate::forecast::event(env, &self.view, self.blob_store.as_ref()) {
                     Ok(None) => {
                         forecast_receipt = *manifest_blob;
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                     }
                     Ok(Some(ev)) => {
                         if keep(&ev) {
-                            self.view.apply(cut, stamp, &ev);
+                            apply(&mut self.view, &mut self.ops, cut, stamp, &ev);
                         } else {
-                            self.view.advance(cut, stamp);
+                            advance(&mut self.view, &mut self.ops, cut, stamp);
                         }
                         events.push(ev);
                     }
                     Err(err) => {
-                        self.view.advance(cut, stamp);
+                        advance(&mut self.view, &mut self.ops, cut, stamp);
                         decode_error = Some(DecodeError::new("desk", "forecast", err));
                     }
                 }
             }
         }
 
-        let reports=self.decoder.keeper_deliveries(&mut self.view);
+        let (retired,reports)=self.decoder.keeper_deliveries();
+        if let Some((origin,stream))=retired {
+            self.view.retire_keeper_stream(origin,stream);
+            self.ops.push(Op::RetireKeeperStream{origin:origin.to_owned(),stream});
+        }
         if decode_error.is_none(){
             for report in reports {
                 if let view::state::keeper::Report::Positions(inventory)=&report.report {
                     let attestations=inventory.rows.iter().map(|(k,r)|(Agreement::of(Scoped::of(&k.0,&k.1)),r.seq)).collect();
                     let event=Event::PositionEvidence{origin:report.origin.clone(),account:report.account.clone(),fact:view::PositionFact::Inventory{attestations}};
-                    if keep(&event){self.view.apply(cut,stamp,&event);}else{events.push(event);continue;}
+                    if keep(&event){apply(&mut self.view, &mut self.ops, cut, stamp, &event);}else{events.push(event);continue;}
                     events.push(event);
                 }
+                self.ops.push(Op::KeeperDelivery(report.clone()));
                 self.view.record_keeper_delivery(report);
             }
         }
@@ -1035,24 +1123,32 @@ impl Fold {
                 coverage_changed |= !recorded.is_empty();
                 for event in recorded {
                     if keep(&event) {
-                        self.view.apply(cut, stamp, &event);
+                        apply(&mut self.view, &mut self.ops, cut, stamp, &event);
                     }
                     events.push(event);
                 }
             }
             Err(error) => decode_error = Some(error),
         }
-        self.history.retire_superseded(&mut self.view,cut);
+        for (origin, account, version) in self.history.take_superseded() {
+            self.view.retire_keeper_history(&origin, &account, &version, cut);
+            self.ops.push(Op::RetireKeeperHistory { origin, account, version });
+        }
         if coverage_changed {
             for event in self.history.coverage(&self.view, cut) {
                 if keep(&event) {
-                    self.view.apply(cut, stamp, &event);
+                    apply(&mut self.view, &mut self.ops, cut, stamp, &event);
                 }
                 events.push(event);
             }
         }
 
         FoldOutcome {
+            transition: Transition {
+                cut,
+                stamp,
+                ops: std::mem::take(&mut self.ops),
+            },
             trade: if decode_error.is_none() {trade} else {None},
             reportable: if decode_error.is_none() {reportable} else {None},
             cut,

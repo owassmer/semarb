@@ -947,6 +947,14 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         .load_default_venue_terms()
         .expect("load venue terms for live fold");
 
+    // A follower holds a view of its own and never sees a frame: it applies the calls the live
+    // fold recorded for each receipt.
+    let mut follower = Fold::new();
+    follower
+        .load_default_venue_terms()
+        .expect("load venue terms for the follower");
+    let mut followed = 0usize;
+
     let mut feed_live = |rec: Record| {
         let env = writer.append(rec).expect("append");
         let out = live_fold.take(&env);
@@ -956,6 +964,14 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
             env.seq.0,
             out.decode_error
         );
+        assert_eq!(out.transition.cut, env.seq.0);
+        assert!(
+            !out.transition.ops.is_empty(),
+            "a receipt at least advances the cut"
+        );
+        assert!(out.transition.events().eq(out.events.iter()));
+        followed += out.transition.ops.len();
+        follower.view_mut().apply_transition(&out.transition);
     };
 
     // Real Kalshi balance + fills + order
@@ -1137,6 +1153,26 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
     assert_eq!(lv.open_reserves().len(), 1);
     assert_eq!(lv.listings().len(), rv.listings().len());
+
+    // The follower equals the live fold at the same cut, coordinate for coordinate.
+    let fv = follower.view();
+    assert!(followed > 0);
+    assert_eq!(fv.cut_u64(), lv.cut_u64());
+    assert_eq!(fv.accounts().len(), lv.accounts().len());
+    for (k, la) in lv.accounts() {
+        let fa = fv.accounts().get(k).expect("matching follower account");
+        assert!(la.attested_available == fa.attested_available);
+        assert!(la.attested_total_cash == fa.attested_total_cash);
+        assert!(la.attested_net_liquidation == fa.attested_net_liquidation);
+        assert_eq!(la.postings.len(), fa.postings.len());
+        assert_eq!(la.fills.len(), fa.fills.len());
+        assert_eq!(la.orders.len(), fa.orders.len());
+        assert!(la.reconcile() == fa.reconcile());
+    }
+    assert_eq!(fv.open_reserves().len(), lv.open_reserves().len());
+    assert_eq!(fv.listings().len(), lv.listings().len());
+    assert_eq!(fv.forecasts().len(), lv.forecasts().len());
+    assert!(fv.word().is_some() == lv.word().is_some());
 }
 
 /// Move 1 Commit 1 real-data acceptance test:

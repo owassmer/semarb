@@ -166,10 +166,12 @@ impl HistoryCompiler {
         }
     }
 
-    pub fn retire_superseded(&mut self, view: &mut View, cut: u64) {
-        for ((origin, account, _), version) in self.retired.drain(..) {
-            view.retire_keeper_history(&origin, &account, &version, cut);
-        }
+    /// The keeper histories superseded since the last call, for the fold to retire in the view.
+    pub fn take_superseded(&mut self) -> Vec<(String, String, SourceVersion)> {
+        self.retired
+            .drain(..)
+            .map(|((origin, account, _), version)| (origin, account, version))
+            .collect()
     }
 
     /// Requests name their actual unfiltered path and cursor. The source declaration and the
