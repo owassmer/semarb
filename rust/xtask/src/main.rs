@@ -220,8 +220,8 @@ const FORBIDDEN_STANDALONE_TOKENS: &[&str] = &[
 /// may depend on. This is the table of `2026-12-07-lcf-kernel-spec.md`, section 5, where what a
 /// crate cannot do is a fact about what it depends on: `tape` cannot read a frame's meaning,
 /// `codec` cannot append or send, `latent` (the learned state, stepped on what the kernel's view
-/// gives of each record) depends on `exact` alone and cannot send, append, make a fact or read a
-/// record the view did not give, and the proposer (the table's `search`) sees exact numbers and
+/// gives of each record, reading governing text through `reading`'s encoder in the same weights)
+/// cannot send, append, make a fact or read a record the view did not give, and the proposer (the table's `search`) sees exact numbers and
 /// nothing of custody or the wire. `exact` depends on nothing at all and is held to that apart
 /// from this list. A crate that is not a member today has no edge to check; its row is what it
 /// is held to on the day it is one.
@@ -257,6 +257,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("intake", "view"),
     ("judge", "reading"),
     ("latent", "exact"),
+    ("latent", "reading"),
     ("latent", "view"),
     ("proposer", "exact"),
     ("reading", "exact"),
