@@ -1294,7 +1294,7 @@ pub fn admit(view: &View, req: &Value, local: &Local) -> Result<Admitted, Refusa
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        if view.check_own_fills().is_err() {
+        if view.check_account_fills(origin, account).is_err() {
             return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
         }
         if !matches!(

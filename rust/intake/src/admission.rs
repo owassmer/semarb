@@ -166,7 +166,9 @@ fn current(
     if m.legs.iter().any(|leg| !word.acting.contains(&leg.origin)) {
         return Err("unauthorized roster origin".into());
     }
-    view.check_own_fills()?;
+    for leg in &m.legs {
+        view.check_account_fills(&leg.origin, &leg.account)?;
+    }
     // The roster names its own unit on every wire. `native` holds each wire to it and funds
     // every (origin, account) from that pool's venue-reported cash net of its open reserves.
     let unit = c

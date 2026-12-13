@@ -313,14 +313,42 @@ impl View {
     /// quantity and limit, a price inside the limit, and no more in total than was submitted.
     /// A fill on any other order in the account is not this desk's instruction and is not
     /// judged here: it reaches the pool's cash through the venue's own balance.
+    ///
+    /// This is the statement for every account. An order is held to its own account's
+    /// ([`View::check_account_fills`]): what one account's keeper reports says nothing of
+    /// another's.
     pub fn check_own_fills(&self) -> Result<(), String> {
-        if !self.recoveries.contradicted.is_empty() {
+        let mut accounts = BTreeSet::new();
+        for key in &self.recoveries.contradicted {
+            accounts.insert((key.0.as_str(), key.1.as_str()));
+        }
+        for ledger in self.accounts.values() {
+            accounts.insert((ledger.origin.as_str(), ledger.account.as_str()));
+        }
+        for (origin, account) in accounts {
+            self.check_account_fills(origin, account)?;
+        }
+        Ok(())
+    }
+
+    /// [`View::check_own_fills`] for the orders and fills of one account.
+    pub fn check_account_fills(&self, origin: &str, account: &str) -> Result<(), String> {
+        if self
+            .recoveries
+            .contradicted
+            .iter()
+            .any(|key| key.0 == origin && key.1 == account)
+        {
             return Err("contradictory custody evidence".into());
         }
         let held = |key: &ReserveKey| {
             self.open_reserves.contains_key(key) || self.committed_filled_loss.contains_key(key)
         };
-        for ledger in self.accounts.values() {
+        let ledgers = self
+            .accounts
+            .values()
+            .filter(|ledger| ledger.origin == origin && ledger.account == account);
+        for ledger in ledgers {
             let mut filled = BTreeMap::<ReserveKey, Vec<Q>>::new();
             for f in ledger.fills.values() {
                 let Some(client) = self.order_id_to_client.get(&(

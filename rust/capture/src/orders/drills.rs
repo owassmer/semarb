@@ -1853,3 +1853,112 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
     let _ = server.join();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A 2xx reply whose body the venue's decoder refuses is recorded like any other reply. From
+/// that receipt the world state lacks what the venue said about that order, so the origin
+/// takes no new order for the rest of the run, with the refused receipt as the stated reason.
+/// The orders admitted before it stand, and the recording supports each of them.
+#[test]
+fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = scratch("order-undecoded");
+    let (cfg, listener, server_cfg) = seed(&dir);
+    let stop_file = dir.join("stop");
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_stopped = Arc::clone(&server_stop);
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).expect("nb");
+        while !server_stopped.load(Ordering::SeqCst) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            stream.set_nonblocking(false).expect("blocking");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+            let mut tls = StreamOwned::new(conn, stream);
+            while let Some((_method, _target, body)) = read_request(&mut tls) {
+                let cid = serde_json::from_slice::<serde_json::Value>(&body).expect("json body")
+                    ["client_order_id"]
+                    .as_str()
+                    .expect("cid")
+                    .to_owned();
+                let payload = if cid == "garbled" {
+                    "{".to_owned()
+                } else {
+                    format!(
+                        r#"{{"order_id":"ex-{cid}","client_order_id":"{cid}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = tls.write_all(resp.as_bytes());
+                let _ = tls.flush();
+            }
+        }
+    });
+
+    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = await_boundary(&dir.join(SOCKET_NAME), runner);
+    let submitter = Submitter::new(&dir);
+    let send_order = |cid: &str| submitter.send(&command(cid, "3.00", 5_000_000_000));
+
+    assert_eq!(send_order("before").expect("before"), "http 201");
+    assert_eq!(send_order("garbled").expect("garbled"), "http 201");
+    let refusal = send_order("after")
+        .expect_err("the origin's state has a gap")
+        .to_string();
+    assert_eq!(
+        refusal.split(' ').take(3).collect::<Vec<_>>(),
+        ["submission", "refused:", "undecoded_receipt"],
+        "{refusal}"
+    );
+
+    fs::write(&stop_file, b"stop").expect("stop file");
+    let _ = runner.join().expect("runner join").expect("clean exit");
+    server_stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+
+    // The refused order has an outcome and no intent; the two before it are supported by the
+    // recording, the second because the gap opens only at its own reply.
+    let mut outcome = None;
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    while let Some(env) = reader.read_next().expect("read") {
+        match env.record {
+            Record::OrderIntent { client_order_id, .. } => assert_ne!(client_order_id, "after"),
+            Record::OrderOutcome { client_order_id, status, detail, .. }
+                if client_order_id == "after" =>
+            {
+                outcome = Some((status, detail));
+            }
+            Record::OrderOutcome { .. }
+            | Record::Began { .. }
+            | Record::Stopped { .. }
+            | Record::Frame { .. }
+            | Record::Word { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. } => {}
+        }
+    }
+    let (status, detail) = outcome.expect("the refusal is on the tape");
+    assert_eq!(status, DispatchStatus::PreSendRefused);
+    assert_eq!(format!("submission refused: {detail}"), refusal);
+    assert_eq!(
+        audited(&dir)
+            .into_iter()
+            .map(|f| (f.client_order_id, f.verdict))
+            .collect::<Vec<_>>(),
+        [
+            ("before".to_owned(), Verdict::Supported),
+            ("garbled".to_owned(), Verdict::Supported),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
