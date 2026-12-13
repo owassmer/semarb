@@ -30,7 +30,9 @@ CI_ROOT = Path(os.environ.get("SEMARB_CI_ROOT", "/work/ci"))
 REPO_BARE = CI_ROOT / "repo.git"
 WORK_DIR = CI_ROOT / "work"
 QUEUE_DIR = CI_ROOT / "queue"
+IN_PROGRESS_DIR = CI_ROOT / "in_progress"
 VERDICTS_DIR = CI_ROOT / "verdicts"
+BINS_DIR = CI_ROOT / "bins"
 LOGS_ROOT = Path(os.environ.get("SEMARB_CI_LOGS", "/work/data/ci"))
 FAST_ROOT = Path(os.environ.get("SEMARB_CI_FAST", "/fast"))
 SHM_ROOT = Path(os.environ.get("SEMARB_CI_SHM", "/dev/shm/ci-tmp"))
@@ -350,14 +352,66 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
             return verdict
 
+        if mode == "build-bin":
+            target_name = str(job.get("bin_name", ""))
+            target_kind = str(job.get("bin_kind", "bin"))
+            pkg = str(job.get("package", ""))
+            rel_target = FAST_ROOT / "ci-release"
+            env = base_env(
+                WORK_DIR,
+                rel_target,
+                tmp_dir,
+                rustflags,
+                use_sccache=False,
+                incremental=False,
+            )
+            cmd = ["cargo", "build", "--release", "--locked", "--offline"]
+            if pkg:
+                cmd.extend(["-p", pkg])
+            cmd.extend(["--example" if target_kind == "example" else "--bin", target_name])
+            build_step = run_step(cmd, cwd=rust_dir, env=env, log_path=log_dir / f"build_{target_name}.log")
+            artifact: dict[str, Any] = {}
+            exit_code = int(build_step["exit_code"])
+            if exit_code == 0:
+                built = rel_target / "release" / ("examples" if target_kind == "example" else "") / target_name
+                if built.is_file():
+                    dest_dir = BINS_DIR / sha[:12]
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest = dest_dir / target_name
+                    tmp_bin = dest.with_name(f".{target_name}.{os.getpid()}.tmp")
+                    shutil.copy2(built, tmp_bin)
+                    os.replace(tmp_bin, dest)
+                    import hashlib
+
+                    digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+                    (dest_dir / f"{target_name}.sha256").write_text(f"{digest}  {target_name}\n", encoding="utf-8")
+                    artifact = {"path": str(dest), "sha256": digest, "bytes": dest.stat().st_size}
+                else:
+                    exit_code = 1
+                    artifact = {"error": f"expected binary not found at {built}"}
+            verdict_key = f"build-{target_kind}-{target_name}"
+            verdict = {
+                "sha": sha,
+                "mode": verdict_key,
+                "status": "PASS" if exit_code == 0 else "FAIL",
+                "exit_code": exit_code,
+                "started_utc": started_utc,
+                "finished_utc": utc_now(),
+                "wall_ms": monotonic_ms() - t_total,
+                "linker": linker_name,
+                "artifact": artifact,
+                "build": build_step,
+                "log_dir": str(log_dir),
+            }
+            atomic_write_json(VERDICTS_DIR / verdict_key / f"{sha}.json", verdict)
+            return verdict
+
         # Per-commit modes:
         # - "fast": uses [profile.ci] if defined (else --release) with incremental=1 + mold
         # - "release": uses --release with incremental=1 + mold
         use_ci_profile = (mode == "fast") and has_profile(WORK_DIR, "ci")
-        profile_args = ["--profile", "ci"] if use_ci_profile else ["--release"]
-        # nextest reads `--profile` as one of its own profiles; the Cargo profile it builds
-        # and runs under is `--cargo-profile`.
-        nextest_profile_args = ["--cargo-profile", "ci"] if use_ci_profile else ["--release"]
+        nextest_profile_args = ["--cargo-profile", "ci"] if use_ci_profile else ["--cargo-profile", "release"]
+        cargo_profile_args = ["--profile", "ci"] if use_ci_profile else ["--release"]
         test_target = FAST_ROOT / ("ci-test" if use_ci_profile else "ci-release-test")
         clippy_target = FAST_ROOT / "ci-clippy"
         formal_target = FAST_ROOT / "ci-formal"
@@ -451,7 +505,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     "--doc",
                     "--offline",
                     "--locked",
-                    *profile_args,
+                    *cargo_profile_args,
                     "--workspace",
                     "--exclude",
                     "xtask",
@@ -468,7 +522,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     "test",
                     "--offline",
                     "--locked",
-                    *profile_args,
+                    *cargo_profile_args,
                     "-p",
                     "xtask",
                     "--",
@@ -606,17 +660,74 @@ def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     return chosen_path, chosen_data
 
 
+def maybe_refresh_runner_from_integration() -> bool:
+    """Refresh /work/ci/ci_runner.py strictly from integration/one-state in the bare mirror.
+
+    Returns True if the script on disk changed so the caller can re-exec cleanly between jobs.
+    """
+    if not REPO_BARE.is_dir():
+        return False
+    res = subprocess.run(
+        ["git", "--git-dir", str(REPO_BARE), "show", "refs/heads/integration/one-state:.agents/tools/ci_runner.py"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout:
+        return False
+    self_path = Path(__file__).resolve()
+    try:
+        current = self_path.read_bytes()
+    except OSError:
+        return False
+    if res.stdout == current:
+        return False
+    tmp = self_path.with_name(f".{self_path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(res.stdout)
+    tmp.chmod(0o755)
+    os.replace(tmp, self_path)
+    return True
+
+
+def requeue_orphaned_in_progress() -> None:
+    if not IN_PROGRESS_DIR.is_dir():
+        return
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    for p in sorted(IN_PROGRESS_DIR.glob("*.json")):
+        dest = QUEUE_DIR / p.name
+        if not dest.exists():
+            os.replace(p, dest)
+        else:
+            p.unlink(missing_ok=True)
+
+
+def verdict_mode_key(job: dict[str, Any]) -> str:
+    mode = str(job.get("mode", "fast"))
+    if mode == "build-bin":
+        kind = str(job.get("bin_kind", "bin"))
+        name = str(job.get("bin_name", ""))
+        return f"build-{kind}-{name}"
+    return mode
+
+
 def daemon_loop(idle_exit_s: int) -> int:
     CI_ROOT.mkdir(parents=True, exist_ok=True)
+    IN_PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
     lock_file = RUNNER_LOCK.open("w", encoding="utf-8")
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return 0
     RUNNER_PID.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    requeue_orphaned_in_progress()
     idle_since = time.monotonic()
     try:
         while True:
+            if maybe_refresh_runner_from_integration():
+                ACTIVE_JOB.unlink(missing_ok=True)
+                RUNNER_PID.unlink(missing_ok=True)
+                lock_file.close()
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+
             picked = pick_next_job()
             if picked is None:
                 ACTIVE_JOB.unlink(missing_ok=True)
@@ -628,11 +739,11 @@ def daemon_loop(idle_exit_s: int) -> int:
             idle_since = time.monotonic()
             job_path, job = picked
             sha = str(job["sha"])
-            mode = str(job.get("mode", "fast"))
+            mode_key = verdict_mode_key(job)
             force = bool(job.get("force", False))
-            verdict_path = VERDICTS_DIR / mode / f"{sha}.json"
+            verdict_path = VERDICTS_DIR / mode_key / f"{sha}.json"
 
-            # Collect and deduplicate any duplicate queued requests for the exact same (sha, mode)
+            # Collect and deduplicate any duplicate queued requests for the exact same (sha, mode_key)
             dup_paths = [job_path]
             for other in sorted(QUEUE_DIR.glob("*.json")):
                 if other == job_path:
@@ -641,7 +752,7 @@ def daemon_loop(idle_exit_s: int) -> int:
                     odata = json.loads(other.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
-                if odata.get("sha") == sha and odata.get("mode", "fast") == mode:
+                if odata.get("sha") == sha and verdict_mode_key(odata) == mode_key:
                     force = force or bool(odata.get("force", False))
                     dup_paths.append(other)
 
@@ -650,11 +761,18 @@ def daemon_loop(idle_exit_s: int) -> int:
                     p.unlink(missing_ok=True)
                 continue
 
-            atomic_write_json(ACTIVE_JOB, {"sha": sha, "mode": mode, "started_utc": utc_now(), "pid": os.getpid()})
-            # Remove queue files before running so a fresh --force submission during execution queues cleanly
-            for p in dup_paths:
+            # Crash-safe transition: move primary job to in_progress/ until verdict is written
+            in_prog_path = IN_PROGRESS_DIR / job_path.name
+            os.replace(job_path, in_prog_path)
+            for p in dup_paths[1:]:
                 p.unlink(missing_ok=True)
+
+            atomic_write_json(
+                ACTIVE_JOB,
+                {"sha": sha, "mode": mode_key, "started_utc": utc_now(), "pid": os.getpid()},
+            )
             run_ci_job(job)
+            in_prog_path.unlink(missing_ok=True)
             ACTIVE_JOB.unlink(missing_ok=True)
     finally:
         ACTIVE_JOB.unlink(missing_ok=True)
@@ -671,7 +789,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_enqueue = sub.add_parser("enqueue", help="Enqueue a commit SHA and print status JSON")
     p_enqueue.add_argument("sha")
-    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate"), default="fast")
+    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate", "build-bin"), default="fast")
+    p_enqueue.add_argument("--bin-name", default="")
+    p_enqueue.add_argument("--bin-kind", choices=("bin", "example"), default="bin")
+    p_enqueue.add_argument("--package", default="")
     p_enqueue.add_argument("--priority", type=int, default=1)
     p_enqueue.add_argument("--force", action="store_true")
     p_enqueue.add_argument("--ref", default="")
@@ -679,7 +800,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_status = sub.add_parser("status", help="Inspect verdict/queue state for a SHA")
     p_status.add_argument("sha")
-    p_status.add_argument("--mode", choices=("fast", "release", "release-gate"), default="fast")
+    p_status.add_argument("--mode", default="fast")
 
     p_run = sub.add_parser("run-now", help="Run one SHA directly under the runner lock")
     p_run.add_argument("sha")
@@ -698,7 +819,20 @@ def main(argv: list[str] | None = None) -> int:
             return int(verdict["exit_code"])
 
     if args.cmd == "enqueue":
-        verdict_path = VERDICTS_DIR / args.mode / f"{args.sha}.json"
+        job_payload = {
+            "sha": args.sha,
+            "mode": args.mode,
+            "bin_name": args.bin_name,
+            "bin_kind": args.bin_kind,
+            "package": args.package,
+            "priority": args.priority,
+            "force": args.force,
+            "ref": args.ref,
+            "submitted_by": args.by,
+            "submitted_utc": utc_now(),
+        }
+        mode_key = verdict_mode_key(job_payload)
+        verdict_path = VERDICTS_DIR / mode_key / f"{args.sha}.json"
         if verdict_path.is_file() and not args.force:
             verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
             print(json.dumps({"state": "cached", "verdict": verdict}))
@@ -706,21 +840,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.force and verdict_path.is_file():
             verdict_path.unlink(missing_ok=True)
         QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-        job_id = f"{args.priority}-{int(time.time() * 1000)}-{args.sha[:12]}-{args.mode}"
-        atomic_write_json(
-            QUEUE_DIR / f"{job_id}.json",
-            {
-                "job_id": job_id,
-                "sha": args.sha,
-                "mode": args.mode,
-                "priority": args.priority,
-                "force": args.force,
-                "ref": args.ref,
-                "submitted_by": args.by,
-                "submitted_utc": utc_now(),
-            },
-        )
-        print(json.dumps({"state": "queued", "job_id": job_id, "sha": args.sha, "mode": args.mode}))
+        job_id = f"{args.priority}-{int(time.time() * 1000)}-{args.sha[:12]}-{mode_key}"
+        job_payload["job_id"] = job_id
+        atomic_write_json(QUEUE_DIR / f"{job_id}.json", job_payload)
+        print(json.dumps({"state": "queued", "job_id": job_id, "sha": args.sha, "mode": mode_key}))
         return 0
 
     if args.cmd == "status":

@@ -2,13 +2,15 @@
 """Single worker command for SemArb CI on gate-1.
 
 Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed serialized runner:
-  python3 .agents/tools/ci.py                  # test current HEAD (fast per-commit CI, <60s target)
-  python3 .agents/tools/ci.py --wip            # test dirty working tree via immutable git stash tree
-  python3 .agents/tools/ci.py --release        # test current HEAD with --release incremental
-  python3 .agents/tools/ci.py --release-gate   # full xtask gate (Charon/Aeneas/Lean/bins/controls)
-  python3 .agents/tools/ci.py --detach         # push + enqueue and return immediately
-  python3 .agents/tools/ci.py --status [ref]   # read cached verdict or queue status
-  python3 .agents/tools/ci.py sync <name>      # git-sync commit to gate-1:/work/src/<name> (zero mtime wipe)
+  python3 .agents/tools/ci.py                          # test current HEAD (fast per-commit CI, <60s target)
+  python3 .agents/tools/ci.py --wip                    # test dirty working tree via immutable git commit
+  python3 .agents/tools/ci.py --release                # test current HEAD with --release incremental
+  python3 .agents/tools/ci.py --release-gate           # full xtask gate (Charon/Aeneas/Lean/bins/controls)
+  python3 .agents/tools/ci.py --detach                 # push + enqueue and return immediately
+  python3 .agents/tools/ci.py --status [ref]           # read cached verdict or queue status
+  python3 .agents/tools/ci.py build <name> [--example] [-p pkg] [ref]
+                                                       # build a cached release binary into gate-1:/work/ci/bins/<sha>/<name>
+  python3 .agents/tools/ci.py sync <name>              # git-sync commit to gate-1:/work/src/<name> (zero mtime wipe)
 """
 
 from __future__ import annotations
@@ -146,35 +148,16 @@ def remote_run(command: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def ensure_runner_deployed(repo: Path) -> None:
-    local_runner = repo / ".agents" / "tools" / "ci_runner.py"
-    if not local_runner.is_file():
-        return
-    local_bytes = local_runner.read_bytes()
-    check = remote_run(
-        f"python3 -c 'import hashlib,pathlib; p=pathlib.Path({GATE_RUNNER!r}); "
-        "print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else \"\")'"
-    )
-    import hashlib
+def ensure_runner_alive() -> None:
+    """Start the serialized daemon from gate-1's canonical /work/ci/ci_runner.py if not running.
 
-    want_sha = hashlib.sha256(local_bytes).hexdigest()
-    if check.returncode == 0 and check.stdout.strip() == want_sha:
-        # Just ensure the resident daemon is alive
-        remote_run(
-            f"if [ ! -f /work/ci/runner.pid ] || ! kill -0 $(cat /work/ci/runner.pid) 2>/dev/null; then "
-            f"nohup python3 {GATE_RUNNER} daemon </dev/null >/work/data/ci/runner.log 2>&1 & fi"
-        )
-        return
-    # Upload updated runner atomically and restart daemon cleanly if idle
-    proc = subprocess.run(
-        [*ssh_base(), GATE_HOST, f"mkdir -p /work/ci /work/data/ci && cat > {GATE_RUNNER}.tmp && chmod +x {GATE_RUNNER}.tmp && mv {GATE_RUNNER}.tmp {GATE_RUNNER}"],
-        input=local_bytes,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"failed to sync ci_runner.py: {proc.stderr.decode('utf-8', 'replace')}")
+    Never overwrites /work/ci/ci_runner.py from a caller's worktree; the runner refreshes itself
+    strictly from integration/one-state in /work/ci/repo.git between jobs.
+    """
     remote_run(
+        f"if [ ! -f {GATE_RUNNER} ]; then "
+        f"git --git-dir {GATE_REPO} show refs/heads/integration/one-state:.agents/tools/ci_runner.py > {GATE_RUNNER}.tmp "
+        f"&& chmod +x {GATE_RUNNER}.tmp && mv {GATE_RUNNER}.tmp {GATE_RUNNER}; fi; "
         f"if [ ! -f /work/ci/runner.pid ] || ! kill -0 $(cat /work/ci/runner.pid) 2>/dev/null; then "
         f"nohup python3 {GATE_RUNNER} daemon </dev/null >/work/data/ci/runner.log 2>&1 & fi"
     )
@@ -190,6 +173,9 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
     print(f"  logs: gate-1:{verdict.get('log_dir', '')}")
     if "load_start" in verdict:
         print(f"  load: start={verdict.get('load_start', '')}  end={verdict.get('load_end', '')}")
+    artifact = verdict.get("artifact")
+    if isinstance(artifact, dict) and artifact.get("path"):
+        print(f"  artifact: gate-1:{artifact['path']}  sha256={artifact.get('sha256', '')}  bytes={artifact.get('bytes', 0)}")
     lanes = verdict.get("lanes", {})
     for lane_name, lane in lanes.items():
         if not isinstance(lane, dict):
@@ -247,11 +233,14 @@ def cmd_sync(repo: Path, name: str, ref: str | None, wip: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Single command for SemArb CI on gate-1")
-    parser.add_argument("target", nargs="?", help="Git ref/SHA to verify, or 'sync'")
-    parser.add_argument("sync_name", nargs="?", help="Destination name under /work/src/<name> when target=='sync'")
-    parser.add_argument("--wip", action="store_true", help="Test uncommitted working tree via immutable git stash commit")
+    parser.add_argument("target", nargs="?", help="Git ref/SHA to verify, 'sync', or 'build'")
+    parser.add_argument("sync_name", nargs="?", help="Destination name for 'sync' or binary/example name for 'build'")
+    parser.add_argument("build_ref", nargs="?", help="Optional git ref/SHA for 'build' (default HEAD)")
+    parser.add_argument("--wip", action="store_true", help="Test uncommitted working tree via immutable git commit")
     parser.add_argument("--release", action="store_true", help="Run per-commit CI using --release incremental")
     parser.add_argument("--release-gate", action="store_true", help="Run full xtask gate + shipping binaries + Lean")
+    parser.add_argument("--example", action="store_true", help="With 'build': build an --example target instead of --bin")
+    parser.add_argument("-p", "--package", default="", help="With 'build': Cargo package name")
     parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
     parser.add_argument("--priority", type=int, default=None, help="Queue priority (0=integration, 1=branch)")
     parser.add_argument("--detach", action="store_true", help="Enqueue and return immediately without waiting")
@@ -266,10 +255,26 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return cmd_sync(repo, args.sync_name, None, args.wip)
 
-    mode = "release-gate" if args.release_gate else ("release" if args.release else "fast")
+    is_build = args.target == "build"
+    if is_build:
+        if not args.sync_name:
+            print("usage: ci.py build <bin_or_example> [ref] [--example] [-p pkg] [--detach]", file=sys.stderr)
+            return 2
+        bin_name = args.sync_name
+        bin_kind = "example" if args.example else "bin"
+        mode = "build-bin"
+        status_mode = f"build-{bin_kind}-{bin_name}"
+        ref_arg = args.build_ref
+    else:
+        bin_name = ""
+        bin_kind = "bin"
+        mode = "release-gate" if args.release_gate else ("release" if args.release else "fast")
+        status_mode = mode
+        ref_arg = args.target
+
     if args.status:
-        sha, _ = resolve_commit(repo, args.target, args.wip)
-        res = remote_run(f"python3 {GATE_RUNNER} status {sha} --mode {mode}")
+        sha, _ = resolve_commit(repo, ref_arg, args.wip)
+        res = remote_run(f"python3 {GATE_RUNNER} status {sha} --mode {status_mode}")
         if res.returncode != 0:
             print(res.stderr.strip(), file=sys.stderr)
             return res.returncode
@@ -283,17 +288,22 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(data))
         return 0
 
-    check_clean_unless_wip(repo, args.target, args.wip)
-    sha, remote_ref = resolve_commit(repo, args.target, args.wip)
+    check_clean_unless_wip(repo, ref_arg, args.wip)
+    sha, remote_ref = resolve_commit(repo, ref_arg, args.wip)
     dt_push = push_commit(repo, sha, remote_ref)
-    ensure_runner_deployed(repo)
 
     prio = args.priority
     if prio is None:
         prio = 0 if remote_ref == "refs/heads/integration/one-state" else 1
     force_flag = " --force" if args.force else ""
+    extra_build = ""
+    if is_build:
+        extra_build = f" --bin-name {bin_name} --bin-kind {bin_kind}"
+        if args.package:
+            extra_build += f" --package {args.package}"
+    # Enqueue BEFORE ensuring the daemon is alive so priority-0 jobs are never raced by priority-1 jobs.
     enq = remote_run(
-        f"python3 {GATE_RUNNER} enqueue {sha} --mode {mode} --priority {prio}{force_flag} --ref {remote_ref}"
+        f"python3 {GATE_RUNNER} enqueue {sha} --mode {mode}{extra_build} --priority {prio}{force_flag} --ref {remote_ref}"
     )
     if enq.returncode != 0:
         print(f"enqueue failed: {enq.stderr.strip()}", file=sys.stderr)
@@ -307,24 +317,26 @@ def main(argv: list[str] | None = None) -> int:
             print_verdict(verdict, cached=True)
         return int(verdict["exit_code"])
 
+    ensure_runner_alive()
+
     if args.detach:
         out = {
             "state": "queued",
             "sha": sha,
-            "mode": mode,
+            "mode": status_mode,
             "push_s": round(dt_push, 2),
-            "check_cmd": f"python3 .agents/tools/ci.py --status {sha}" + (f" --{mode}" if mode != "fast" else ""),
-            "verdict_path": f"gate-1:/work/ci/verdicts/{mode}/{sha}.json",
+            "check_cmd": f"python3 .agents/tools/ci.py --status {sha}" + (f" --{mode}" if mode not in ("fast", "build-bin") else ""),
+            "verdict_path": f"gate-1:/work/ci/verdicts/{status_mode}/{sha}.json",
         }
         print(json.dumps(out, indent=2))
         return 0
 
-    print(f"pushed {sha[:12]} in {dt_push:.2f}s -> queued on gate-1 (mode={mode}, prio={prio})", flush=True)
+    print(f"pushed {sha[:12]} in {dt_push:.2f}s -> queued on gate-1 (mode={status_mode}, prio={prio})", flush=True)
     t_wait = time.monotonic()
     last_state = ""
     while True:
         time.sleep(2.0)
-        st = remote_run(f"python3 {GATE_RUNNER} status {sha} --mode {mode}")
+        st = remote_run(f"python3 {GATE_RUNNER} status {sha} --mode {status_mode}")
         if st.returncode != 0:
             continue
         data = json.loads(st.stdout)

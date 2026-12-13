@@ -62,3 +62,22 @@ def test_queue_prioritizes_integration_before_branches(tmp_path: Path, monkeypat
     _, data = picked
     assert data["sha"] == "b" * 40
     assert data["priority"] == 0
+
+
+def test_orphaned_in_progress_jobs_requeue_on_start(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    qdir = tmp_path / "queue"
+    ipdir = tmp_path / "in_progress"
+    qdir.mkdir()
+    ipdir.mkdir()
+    monkeypatch.setattr(runner, "QUEUE_DIR", qdir)
+    monkeypatch.setattr(runner, "IN_PROGRESS_DIR", ipdir)
+    runner.atomic_write_json(
+        ipdir / "0-1000-orphan.json",
+        {"sha": "c" * 40, "mode": "fast", "priority": 0},
+    )
+    runner.requeue_orphaned_in_progress()
+    assert not (ipdir / "0-1000-orphan.json").exists()
+    assert (qdir / "0-1000-orphan.json").is_file()
+    assert runner.verdict_mode_key({"mode": "build-bin", "bin_kind": "bin", "bin_name": "corpus"}) == "build-bin-corpus"
+
