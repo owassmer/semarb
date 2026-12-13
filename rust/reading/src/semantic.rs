@@ -20,6 +20,7 @@
 pub mod egraph;
 pub mod execution;
 pub mod graph;
+pub mod index;
 pub mod intervention;
 #[cfg(feature = "encoder")]
 pub mod model;
