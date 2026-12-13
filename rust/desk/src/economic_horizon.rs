@@ -1,7 +1,8 @@
-//! A conservative spendable-wealth envelope, not a forecast of release time.
-//! Compute a common clock before optimizing; a fill or a mark never substitutes
-//! for a keeper credit. Every proper subset, open or failed wire and delayed
-//! payment lies above the gross draw with no credit, independently of K.
+//! The spendable-wealth rows of one act at a common clock. Each row is what
+//! the venue's order rule and settlement rule leave in the pools: the whole
+//! basket filled and paid at its grade, the least any smaller fill leaves,
+//! and each fill the keeper has already observed. How likely each row is
+//! comes from the laws and their restrictions, never from the rows.
 use super::*;
 use exact::conservation::sum_postings;
 use proposer::growth::outer::{frontier::Query, Restriction, Support};
@@ -18,6 +19,11 @@ pub(crate) struct Envelope {
     // Within every grade (including review): unresolved, full, and the
     // ordered, distinct keeper-recovered vectors. None is not a zero fill.
     quantities: Vec<Option<Vec<Q>>>,
+    // What one filled unit of each leg is paid at each grade, in grade then
+    // leg order, and whether the act has several legs. The inverse price
+    // question rebuilds the unfilled row from these at a changed limit.
+    units: Vec<Vec<Q>>,
+    several: bool,
     draw: [Q; 2],
     terms: u64,
     widths: [Q; 2],
@@ -38,9 +44,13 @@ pub(crate) struct Economics {
 }
 impl Economics {
     /// For terminal wealth w and a signed increase x<w in gross debit,
-    /// -x/(w-x) <= log(1-x/w) <= -x/w. Apply on every path, then take
-    /// the law minima. For a rebate the worst wealth endpoint switches.
-    /// Clip to nonnegative total cost; [0,0] allows no positive price.
+    /// -x/(w-x) <= log(1-x/w) <= -x/w on every path that carries the debit.
+    /// The paths where the act filled carry it, and they hold at least the
+    /// completion mass and at most all of it; an unfilled order was returned
+    /// its principal. So a margin moves by at most the full-mass bound and
+    /// by at least the completion-mass bound. For a rebate the worst wealth
+    /// endpoint switches. Clip to nonnegative total cost; [0,0] allows no
+    /// positive price.
     pub(crate) fn limits(
         &self,
         at: &proposer::growth::outer::frontier::At,
@@ -50,30 +60,33 @@ impl Economics {
         let b = at.relative_lower.mul(&at.elapsed);
         let low = a.min(&b);
         let high = a.min(&b.add(&self.hold_width)).add(&self.action_width);
-        let lower = if Q::one().add(&low).is_positive() {
-            let w = if low.is_negative() {
-                &self.largest
+        let divide = |n: &Q, by: &Q| proposer::qmath::q_div(n, by).map_err(|e| e.to_string());
+        let lower = if low.is_negative() {
+            // A smaller debit helps only where the act filled.
+            let room = at.mass.add(&low);
+            if room.is_positive() {
+                d.add(&divide(&low.mul(&self.largest), &room)?).max(&Q::zero())
             } else {
-                &self.smallest
-            };
-            let change = proposer::qmath::q_div(&low.mul(w), &Q::one().add(&low))
-                .map_err(|e| e.to_string())?;
-            d.add(&change).max(&Q::zero())
+                Q::zero()
+            }
         } else {
-            Q::zero()
+            d.add(&divide(&low.mul(&self.smallest), &Q::one().add(&low))?)
         };
-        let w = if high.is_negative() {
-            &self.smallest
+        let reach = if high.is_negative() {
+            high.mul(&self.smallest)
+        } else if at.mass.is_positive() {
+            // A larger debit is certain to hurt only where the act filled.
+            divide(&high.mul(&self.largest), &at.mass)?
         } else {
-            &self.largest
+            self.smallest.clone()
         };
-        let upper = d.add(&high.mul(w).min(&self.smallest)).max(&Q::zero());
+        let upper = d.add(&reach.min(&self.smallest)).max(&Q::zero());
         if lower.sub(&upper).is_positive() {
             return Err("inverted all-in debit frontier".into());
         }
         let mut result = json!({"gross_debit":qs(d),"break_even_debit":[qs(&lower),qs(&upper)],
             "net_margin_nats":[qs(&low),qs(&high)],"pools":self.pools,
-            "scope":"fixed clocks, completion law, quantities and credits; all-in debit charged on every branch, not a limit price. Each pool and changed order must be checked separately."});
+            "scope":"fixed clocks, completion law, quantities and credits; all-in debit charged where the act filled, not a limit price. Each pool and changed order must be checked separately."});
         if let Some(q) = &self.single_purchase {
             let unit = |x: &Q| {
                 proposer::qmath::q_div(x, q)
@@ -228,6 +241,78 @@ pub(crate) struct Settlement {
     pub review: Option<Value>,
 }
 
+/// The least credit one leg posts against its gross debit, at a grade paying
+/// `unit` per filled unit, over the quantities its order can fill: every
+/// quantity when `whole` (the leg is one of several, and the others may or may
+/// not have filled), every quantity short of the whole order otherwise (the
+/// whole order alone is the completed basket, which has its own row).
+///
+/// The venue returns the principal of whatever an order does not fill: at
+/// once for an immediate order, and no later than the close of its market
+/// for one that rests, because no order outlives the market it rests in and
+/// these rows credit a claim's payout only after that market has settled.
+/// Whatever does fill is paid at its grade as the venue's settlement rule
+/// states. So a fill of q credits
+/// `maximum_debit - debit(q) + returned(q) + q * unit`, and the row is the
+/// minimum of that over the fill grid:
+/// - one fillable lot: nothing filled, which returns the whole reservation,
+///   or with `whole` the smaller of that and the filled order;
+/// - several lots of a claim: `debit(n lots) <= n * debit(one lot)` for the
+///   upward-aligned charges of `exact::funding` (the bound `scalable_debit`
+///   names), and `debit` does not fall as the fill grows. If one lot repays
+///   its own debit at this grade, nothing filled is the least. Otherwise
+///   the loss is at most the whole debit and at most the shortfall of every
+///   lot that can have filled;
+/// - several lots of a physical delivery: no credit, because neither bound
+///   is stated for its settled quote return.
+///
+/// A resting order for physical delivery has no close to release it. Its
+/// reservation lasts until a cancel, which these rows do not contain, so
+/// its unfilled principal earns no credit here.
+///
+/// `limit` and `reserve` are the leg's price and the reservation that price
+/// takes, so the same rule answers at the registered limit and at any other.
+fn incomplete_credit(
+    leg: &Instruction,
+    native: &crate::economic::NativeOrder,
+    unit: &Q,
+    whole: bool,
+    (limit, reserve): (&Q, &Q),
+) -> Result<Q, String> {
+    if !LimitMode::parse(&leg.condition)?.immediate()
+        && !matches!(leg.settlement, LegSettlement::Claim(_))
+    {
+        return Ok(Q::zero());
+    }
+    let (debit, returned) = leg.partition_at(native, &leg.quantity, limit)?;
+    let debit = debit.min(reserve);
+    let least_fill = &native.terms.least_fill;
+    let lots = opt(least_fills(&leg.quantity, least_fill), "off-grid size")?;
+    if lots == Q::one() {
+        if !whole {
+            return Ok(reserve.clone());
+        }
+        let filled = checked(remaining_commitment(reserve, &debit))?
+            .add(&returned)
+            .add(&leg.quantity.mul(unit));
+        return Ok(reserve.min(&filled));
+    }
+    if !matches!(leg.settlement, LegSettlement::Claim(_)) {
+        return Ok(Q::zero());
+    }
+    let lot = least_fill.to_q();
+    let (single, _) = leg.partition_at(native, &lot, limit)?;
+    let shortfall = single.sub(&lot.mul(unit));
+    if !shortfall.is_positive() {
+        return Ok(reserve.clone());
+    }
+    let fillable = if whole { lots } else { lots.sub(&Q::one()) };
+    checked(remaining_commitment(
+        reserve,
+        &debit.min(&fillable.mul(&shortfall)),
+    ))
+}
+
 /// Use the publisher-derived hold payout for each grade, not an independently
 /// chosen market mark. Unsettled inventory cannot finance the proposed act.
 pub(crate) fn build(
@@ -344,6 +429,8 @@ pub(crate) fn build(
         }
         recoveries.push((amounts, lower, unspent));
     }
+    let several = bindings.len() > 1;
+    let mut units = Vec::new();
     let mut quantities = vec![None, Some(bindings.iter().map(|(leg, ..)| leg.quantity.clone()).collect())];
     quantities.extend(recovered.iter().map(|(amounts, _)| Some(amounts.clone())));
     let width = quantities.len();
@@ -372,15 +459,23 @@ pub(crate) fn build(
         }
         upper[0] = upper[0].add(opportunity);
         baseline.push(endpoint(&mut states, &mut book, &seconds, &empty, &upper)?);
-        // A failure may lock every debit indefinitely. The comparison values
-        // nothing still due, and never reserves a principal a second time.
-        action.push(endpoint(&mut states, &mut book, &seconds, &gross, &empty)?);
+        // The row for every outcome short of the whole basket is what each
+        // leg's order rule leaves at this grade, summed over legs: see
+        // `incomplete_credit`. A venue that breaks its own order or settlement
+        // rule is outside these rows. That exposure is limited by the funded
+        // maximum loss of the act, the same in every row.
+        let mut incomplete = empty.clone();
+        let mut paid_units = Vec::with_capacity(bindings.len());
         let mut credits = vec![empty.clone()];
         credits.extend(recoveries.iter().map(|(_, _, unspent)| unspent.clone()));
         for (j, &(leg, k, native)) in bindings.iter().enumerate() {
             let column = match &leg.settlement {
                 LegSettlement::Claim(column) => *column,
                 LegSettlement::Delivery { partition, .. } => {
+                    incomplete[k] = incomplete[k].add(&incomplete_credit(
+                        leg, native, &Q::zero(), several, (&leg.limit, &leg.maximum_debit),
+                    )?);
+                    paid_units.push(Q::zero());
                     credits[0][k] = credits[0][k].add(&partition.recovered_quote);
                     continue;
                 }
@@ -395,11 +490,17 @@ pub(crate) fn build(
             } else {
                 &checked(remaining_commitment(native.terms.binary_unit()?, value))?
             };
+            incomplete[k] = incomplete[k].add(&incomplete_credit(
+                leg, native, unit, several, (&leg.limit, &leg.maximum_debit),
+            )?);
+            paid_units.push(unit.clone());
             credits[0][k] = credits[0][k].add(&leg.quantity.mul(unit));
             for (paid, (amounts, _, _)) in credits[1..].iter_mut().zip(&recoveries) {
                 paid[k] = paid[k].add(&amounts[j].mul(unit));
             }
         }
+        units.push(paid_units);
+        action.push(endpoint(&mut states, &mut book, &seconds, &gross, &incomplete)?);
         for paid in credits {
             action.push(endpoint(&mut states, &mut book, &seconds, &gross, &paid)?);
         }
@@ -421,10 +522,17 @@ pub(crate) fn build(
         proof["hold_credit_upper"]=json!(upper.iter().map(qs).collect::<Vec<_>>());
         proof["cash_bound_grade"]=json!(baseline.len());
         baseline.push(endpoint(&mut states,&mut book,&seconds,&empty,&upper)?);
-        // Open and complete are distinct events even when they have the
-        // same lower cash bound. A recovered partial gets only unspent
-        // principal; never infer a fill, a payout or a cancellation.
-        for credit in std::iter::once(&empty).chain(std::iter::once(&empty))
+        // Under review nothing filled is credited a payout. The order rule
+        // still returns what did not fill; a recovered partial gets only its
+        // unspent principal.
+        let mut incomplete = empty.clone();
+        for &(leg, k, native) in &bindings {
+            incomplete[k] = incomplete[k].add(&incomplete_credit(
+                leg, native, &Q::zero(), several, (&leg.limit, &leg.maximum_debit),
+            )?);
+        }
+        units.push(vec![Q::zero(); bindings.len()]);
+        for credit in std::iter::once(&incomplete).chain(std::iter::once(&empty))
             .chain(recoveries.iter().map(|(_,_,unspent)|unspent)) {
             action.push(endpoint(&mut states,&mut book,&seconds,&gross,credit)?);
         }
@@ -505,6 +613,8 @@ pub(crate) fn build(
         review,
         event,
         quantities,
+        units,
+        several,
         flags,
         draw: [Q::zero(), Q::one()],
         single_purchase: match choice.instructions.as_slice() {

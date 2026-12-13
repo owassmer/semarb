@@ -418,9 +418,10 @@ pub(crate) fn check_recorded_bounds(
             assert!(rate.mul(&wealth).mul(&p.bound.elapsed) == o.worst_debit.neg());
         }
     }
-    // Price the recorded action with an unrestricted residual. A fully
-    // recovered zero-fill must return the reserved cash even on review;
-    // completing the purchase on that residual must not get free credit.
+    // Price the recorded action with an unrestricted residual. An order
+    // that did not fill is returned its reserved cash even on review,
+    // whether or not the keeper has yet reported it; completing the
+    // purchase on that residual must not get free credit.
     let valuation = d
         .intervention
         .as_ref()
@@ -460,8 +461,12 @@ pub(crate) fn check_recorded_bounds(
                 .collect::<Vec<_>>(),
         )
     };
-    assert!(cash(outcomes[0].next_state) == cash(0).sub(&o.worst_debit));
-    assert!(cash(outcomes[1].next_state) == cash(outcomes[0].next_state));
+    // Short of the whole order the venue returns what did not fill, so that
+    // row lies above the completed one and never above the opening cash.
+    let unfilled = cash(outcomes[0].next_state);
+    assert!(unfilled.sub(&cash(outcomes[1].next_state)).is_positive());
+    assert!(!unfilled.sub(&cash(0)).is_positive());
+    assert!(cash(outcomes[1].next_state) == cash(0).sub(&o.worst_debit));
     assert!(cash(outcomes[2].next_state) == cash(0));
     let frontier = crate::settlement::support::Frontier::solve(envelope)?.receipt()?;
     assert_eq!(frontier["maximum_compatible_mass"], "0");

@@ -10,6 +10,7 @@ struct Axis<'a> {
     envelope: &'a Envelope,
     leg: &'a Instruction,
     ordinal: usize,
+    order: &'a crate::economic::NativeOrder,
     terms: &'a ResolvedVenueTerms,
     pool: usize,
     gross: &'a Q,
@@ -53,10 +54,26 @@ impl Axis<'_> {
         }
     }
 
+    /// What this leg loses in a grade's unfilled row at a limit and the
+    /// reservation that limit takes: the same order rule the envelope used.
+    fn unfilled_loss(&self, grade: usize, limit: &Q, reserve: &Q) -> Result<Q, String> {
+        let unit = self
+            .envelope
+            .units
+            .get(grade)
+            .and_then(|legs| legs.get(self.ordinal))
+            .ok_or("foreign unfilled row")?;
+        let credit =
+            incomplete_credit(self.leg, self.order, unit, self.envelope.several, (limit, reserve))?;
+        Ok(reserve.sub(&credit))
+    }
+
     /// Keep the same law across grades and arms. Every recovered partial
     /// has its OWN price-dependent debit; returning a pro-rata fraction
     /// of the full debit would erase minimum charges and fee rounding.
+    /// The unfilled row moves by the change in what the order rule leaves.
     fn reprice(&self, limit: &Q, cap: &Q, gross: &Q, mass: &Q) -> Result<At, String> {
+        let width = self.envelope.quantities.len();
         let mut adjustments = Vec::new();
         for quantities in &self.envelope.quantities {
             let q = match quantities {
@@ -82,7 +99,14 @@ impl Axis<'_> {
             .fold(0, u64::max);
         for (index, outcome) in model.actions[1].outcomes.iter_mut().enumerate() {
             let old = &original[outcome.next_state].pools[k].opening_cash;
-            let cash = old.add(&adjustments[index % adjustments.len()]);
+            let adjustment = if index % width == 0 {
+                let grade = index / width;
+                self.unfilled_loss(grade, &self.leg.limit, &self.leg.maximum_debit)?
+                    .sub(&self.unfilled_loss(grade, limit, cap)?)
+            } else {
+                adjustments[index % width].clone()
+            };
+            let cash = old.add(&adjustment);
             let credit = checked(remaining_commitment(&cash, &opening.sub(gross)))?;
             let path = &mut outcome.pool_paths[k];
             path.postings.clear();
@@ -201,6 +225,7 @@ impl Envelope {
                 envelope: self,
                 leg,
                 ordinal,
+                order,
                 terms: t,
                 pool,
                 gross: &economics.prefix.reserve[pool],
