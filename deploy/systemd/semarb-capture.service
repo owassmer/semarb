@@ -1,0 +1,30 @@
+# Capture on the operating tape. Placed by the release as
+# /etc/systemd/system/semarb-capture.service.
+#
+# A stop is the stop file: capture closes its sessions, writes its Stopped record and exits on
+# its own. ExecStop makes the file and then waits for the main process to go; systemd sends
+# SIGTERM only if TimeoutStopSec passes first. ExecStartPre removes a file left by the last stop,
+# so a start is never a stop.
+[Unit]
+Description=SemArb capture on the operating tape
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+UMask=0077
+LimitNOFILE=65536
+LimitCORE=0
+MemoryMax=90%
+RuntimeDirectory=semarb
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/bin/rm -f /run/semarb/capture.stop
+ExecStart=/usr/bin/python3 -IS /data/operating/capture_only.py
+ExecStop=/bin/sh -c 'touch /run/semarb/capture.stop && exec tail --pid="$$1" -f /dev/null' stop $MAINPID
+TimeoutStopSec=1min
+Restart=on-failure
+RestartSec=10s
+StandardOutput=append:/data/operating/capture.log
+StandardError=append:/data/operating/capture.err
+
+[Install]
+WantedBy=multi-user.target

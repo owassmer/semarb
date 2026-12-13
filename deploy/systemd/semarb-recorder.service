@@ -1,0 +1,21 @@
+# The recorder: uploads the operating tape's sealed files to the bucket and leaves a receipt
+# beside each. It holds no venue key and never deletes a tape file. Placed by the release as
+# /etc/systemd/system/semarb-recorder.service; the bucket prefix is the tape's own.
+[Unit]
+Description=SemArb recorder for the operating tape
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+EnvironmentFile=/data/operating/config/recorder.env
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/recorder.py /data/operating/tape ${SEMARB_TAPE_ARCHIVE}
+Restart=on-failure
+RestartSec=10s
+StandardOutput=append:/data/operating/recorder.log
+StandardError=append:/data/operating/recorder.err
+
+[Install]
+WantedBy=multi-user.target

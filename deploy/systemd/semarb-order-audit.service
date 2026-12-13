@@ -1,0 +1,23 @@
+# The order auditor: derives every recorded order admission again from the tape, behind
+# capture, and writes capture's stop file at the first one the recording contradicts. Placed by
+# the release as /etc/systemd/system/semarb-order-audit.service. SEMARB_AUDIT_FOLLOW_MS is how
+# often it looks for new records, stated for the machine it runs on.
+[Unit]
+Description=SemArb order auditor on the operating tape
+After=semarb-capture.service
+
+[Service]
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+EnvironmentFile=/data/operating/config/order-audit.env
+ExecStart=/opt/semarb/current/order_audit /data/operating/tape --stop-file /run/semarb/capture.stop --follow ${SEMARB_AUDIT_FOLLOW_MS}
+# Exit 1 is a contradiction: the desk is stopped and stays stopped until someone has read it.
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=10s
+StandardOutput=append:/data/operating/order-audit.log
+StandardError=append:/data/operating/order-audit.err
+
+[Install]
+WantedBy=multi-user.target
