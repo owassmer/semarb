@@ -71,6 +71,7 @@ pub fn derive_supervision(
     domain: &[ValueExpr],
     fixed: &Bindings,
 ) -> Result<ExecutionSupervision, String> {
+    // classified(wire_fact): a partition requires at least two candidates
     if candidates.len() < 2 {
         return Err("execution supervision requires at least two candidate interpretations".into());
     }
@@ -117,6 +118,7 @@ pub fn derive_supervision(
         ));
     }
 
+    // classified(wire_fact): pairwise separation requires at least two surviving candidates
     let next_distinguishing_world = if compatible_indices.len() >= 2 {
         let first = &candidates[compatible_indices[0]].program;
         let mut found = None;

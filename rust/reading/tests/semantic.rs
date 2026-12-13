@@ -60,7 +60,7 @@ fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usi
         "../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
     ))
     .map_err(|e| e.to_string())?;
-    let schema_doc = b"# System One corpus shard, schema 2\n";
+    let schema_doc = b"# System One corpus shard, schema 3\n";
     std::fs::write(dir.join("SCHEMA.md"), schema_doc).map_err(|e| e.to_string())?;
 
     let mut bodies = Vec::new();
@@ -209,17 +209,20 @@ fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usi
     ];
 
     let manifest = json!({
-        "schema": 2,
+        "schema": 3,
         "tape": "pmus-fixture",
         "through": rec(20),
         "schema_doc": {"path": "SCHEMA.md", "sha256": sha(schema_doc)},
         "files": {
             "bodies": write_jsonl_receipt(dir, "bodies.jsonl", &bodies),
             "texts": write_jsonl_receipt(dir, "texts.jsonl", &[]),
+            "documents": write_jsonl_receipt(dir, "documents.jsonl", &[]),
             "occurrences": write_jsonl_receipt(dir, "occurrences.jsonl", &occurrences),
             "propositions": write_jsonl_receipt(dir, "propositions.jsonl", &propositions),
             "templates": write_jsonl_receipt(dir, "templates.jsonl", &[]),
             "choices": write_jsonl_receipt(dir, "choices.jsonl", &choices),
+            "cases": write_jsonl_receipt(dir, "cases.jsonl", &[]),
+            "revisions": write_jsonl_receipt(dir, "revisions.jsonl", &[]),
         },
     });
     std::fs::write(
@@ -437,6 +440,78 @@ fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
     });
     let held = CausalShard::load(&dir, 20, &holdout, None)?;
     assert!(held.slot_choices.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires verified GLiNER2.5 checkpoint at SEMARB_TEST_READER"]
+fn differential_lr_training_reduces_loss_and_checkpoints_round_trip_with_corruption_refusal(
+) -> Result<(), String> {
+    use reading::semantic::train::SemanticTrainer;
+
+    let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("reader path")?);
+    let dir = temp_dir("train-roundtrip");
+    let _ = build_real_pmus_shard(&dir)?;
+    let shard = CausalShard::load(&dir, 20, &FamilyPartition::default(), None)?;
+    let manifest_sha = SemanticTrainer::manifest_digest(&dir)?;
+
+    let mut trainer = SemanticTrainer::new(&checkpoint, Device::flex().autodiff(), 0.01)?;
+    let before = trainer.evaluate(&shard)?;
+    assert!(before.mean_nll.is_finite());
+
+    let step1 = trainer.step_minibatch(
+        &shard.bodies,
+        &shard.slot_choices,
+        &shard.role_contrasts,
+        &[],
+        2e-5,
+        5e-4,
+    )?;
+    assert_eq!(step1.backbone_tensors_updated, 198);
+    assert!(step1.head_tensors_updated > 0);
+
+    let step2 = trainer.step_minibatch(
+        &shard.bodies,
+        &shard.slot_choices,
+        &shard.role_contrasts,
+        &[],
+        2e-5,
+        5e-4,
+    )?;
+    let after = trainer.evaluate(&shard)?;
+    assert!(
+        after.mean_nll < before.mean_nll,
+        "expected NLL to drop after 2 differential-LR AdamW steps: before={}, after={}, step1={}, step2={}",
+        before.mean_nll,
+        after.mean_nll,
+        step1.loss,
+        step2.loss
+    );
+
+    let ckpt_path = dir.join("system-one.pack");
+    let digest = trainer.save(&ckpt_path, 20, manifest_sha, [9u8; 32])?;
+    let (restored, restored_digest) =
+        SemanticTrainer::resume(&checkpoint, Device::flex().autodiff(), &ckpt_path, 0.01)?;
+    assert_eq!(digest, restored_digest);
+    assert_eq!(restored.lineage().steps, 2);
+    let restored_eval = restored.evaluate(&shard)?;
+    assert!(
+        (restored_eval.mean_nll - after.mean_nll).abs() < 1e-5,
+        "restored checkpoint diverged: {} vs {}",
+        restored_eval.mean_nll,
+        after.mean_nll
+    );
+
+    // Adversarial control: mutating one byte in the checkpoint fails closed.
+    let mut corrupted = std::fs::read(&ckpt_path).map_err(|e| e.to_string())?;
+    let mid = corrupted.len() / 2;
+    corrupted[mid] ^= 0x01;
+    std::fs::write(&ckpt_path, corrupted).map_err(|e| e.to_string())?;
+    assert!(
+        SemanticTrainer::resume(&checkpoint, Device::flex().autodiff(), &ckpt_path, 0.01).is_err()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

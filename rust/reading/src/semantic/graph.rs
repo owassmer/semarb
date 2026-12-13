@@ -71,6 +71,7 @@ impl GraphChoice {
     /// exact same edge set (meaning the candidate structures do not actually distinguish
     /// the alternatives).
     pub fn distinguishing(&self) -> Result<Self, String> {
+        // classified(wire_fact): a partition requires at least two alternatives
         if self.alternatives.len() < 2 || self.alternatives.len() != self.compatible.len() {
             return Err(format!("malformed graph choice `{}`", self.id));
         }

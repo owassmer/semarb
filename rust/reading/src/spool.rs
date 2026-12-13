@@ -158,9 +158,21 @@ impl SpoolIndex {
 }
 
 impl SpoolWriter<'_> {
-    /// Record one projected event into the spool if it bears on listings, parent agreements,
-    /// determinations, or settlement finalizations; silently ignores unrelated event variants.
-    pub fn record(&mut self, cut: u64, stamp: Stamp, event: Event) -> Result<(), String> {
+    /// Record one projected event into the spool ONLY when the caller's canonical
+    /// public-frame classifier (`rows/public_frames.json`) classified the source frame
+    /// as public (`public_frame == true`). Never infer visibility from socket credentials
+    /// or `Frame.account.is_empty()` — authenticated sessions record public catalogs under
+    /// an account while private portfolio frames can also emit `Event::Determination`.
+    pub fn record(
+        &mut self,
+        cut: u64,
+        stamp: Stamp,
+        public_frame: bool,
+        event: Event,
+    ) -> Result<(), String> {
+        if !public_frame {
+            return Ok(());
+        }
         let key = match &event {
             Event::ListingDeclared { listing, .. }
             | Event::Determination { listing, .. }
@@ -270,7 +282,7 @@ mod tests {
                         base.apply(seq, stamp, &ev);
                     } else {
                         base.advance(seq, stamp);
-                        writer.record(seq, stamp, ev)?;
+                        writer.record(seq, stamp, true, ev)?;
                     }
                 }
                 Ok(())
@@ -317,6 +329,26 @@ mod tests {
                 "batch size {batch} diverged from full View"
             );
         }
+
+        // Adversarial control: a non-public frame (`public_frame == false`, e.g. a private
+        // portfolio settlement classified by `rows/public_frames.json`) must never enter the spool.
+        let mut private_spool = SpoolIndex::create(&scratch_path("private-gate"))?;
+        {
+            let mut w = private_spool.writer()?;
+            let listing = Agreement::of(Scoped::of(b"kalshi", b"KXTEST-PRIVATE"));
+            w.record(
+                1,
+                Stamp {
+                    monotonic_ns: 1,
+                    wall_ns: 1_797_134_400_000_000_001,
+                },
+                false,
+                Event::SettlementFinalized { listing },
+            )?;
+            w.finish()?;
+        }
+        assert_eq!(private_spool.spooled_bytes(), 0);
+        assert!(private_spool.listings()?.is_empty());
         Ok(())
     }
 }

@@ -19,6 +19,9 @@
 
 pub mod execution;
 pub mod graph;
+pub mod intervention;
 #[cfg(feature = "encoder")]
 pub mod model;
 pub mod shard;
+#[cfg(feature = "encoder")]
+pub mod train;

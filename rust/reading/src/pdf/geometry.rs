@@ -68,11 +68,13 @@ fn glyph_boxes<'a>(raw_text: &'a str, layout: &Layout) -> Vec<BoxedGlyph<'a>> {
         let scale_x = m11.hypot(m12);
         let scale_y = m21.hypot(m22);
         let area_scale = (scale_x * scale_y).sqrt();
+        // classified(wire_fact): degenerate PDF font matrix guard (ISO 32000 §9.4.4)
         let eff_scale = if area_scale > 1e-6 {
             area_scale
         } else {
             scale_x.max(scale_y)
         };
+        // classified(wire_fact): minimum 1pt PDF user-space glyph box floor
         let size = (g.font_size.abs() * eff_scale).max(1.0);
         // Exact match to pdf-extract's PlainTextOutput advance calculation (`width * transformed_font_size`).
         let width = (g.advance.abs() * size).max(size * 0.05);
@@ -123,6 +125,7 @@ fn distinct_line_count(glyphs: &[BoxedGlyph<'_>], tol: f64) -> usize {
 /// Find the widest empty vertical gutter separating left and right sub-regions when both
 /// sides hold at least two distinct text lines (multi-column layout, not single-line gaps).
 fn find_vertical_gutter(glyphs: &[BoxedGlyph<'_>], med: f64) -> Option<f64> {
+    // classified(wire_fact): two columns of at least two lines require at least four glyphs
     if glyphs.len() < 4 {
         return None;
     }
@@ -140,6 +143,7 @@ fn find_vertical_gutter(glyphs: &[BoxedGlyph<'_>], med: f64) -> Option<f64> {
             Some(_) | None => merged.push((s, e)),
         }
     }
+    // classified(wire_fact): a gutter requires at least two disjoint x-intervals
     if merged.len() < 2 {
         return None;
     }
@@ -163,7 +167,9 @@ fn find_vertical_gutter(glyphs: &[BoxedGlyph<'_>], med: f64) -> Option<f64> {
             .filter(|g| 0.5 * (g.x0 + g.x1) >= split_x)
             .cloned()
             .collect();
+        // classified(wire_fact): multi-column body requires at least two text lines on each side
         if distinct_line_count(&left, line_tol) >= 2
+            // classified(wire_fact): multi-column body requires at least two text lines on each side
             && distinct_line_count(&right, line_tol) >= 2
             && best.is_none_or(|(best_gap, _)| gap > best_gap)
         {
@@ -175,6 +181,7 @@ fn find_vertical_gutter(glyphs: &[BoxedGlyph<'_>], med: f64) -> Option<f64> {
 
 /// Find the widest full-width horizontal band gap separating upper and lower regions.
 fn find_horizontal_cut(glyphs: &[BoxedGlyph<'_>], med: f64) -> Option<f64> {
+    // classified(wire_fact): splitting into two vertical bands requires at least two glyphs
     if glyphs.len() < 2 {
         return None;
     }
@@ -193,6 +200,7 @@ fn find_horizontal_cut(glyphs: &[BoxedGlyph<'_>], med: f64) -> Option<f64> {
             Some(_) | None => merged.push((y0, y1)),
         }
     }
+    // classified(wire_fact): a band gap requires at least two disjoint y-intervals
     if merged.len() < 2 {
         return None;
     }
@@ -218,6 +226,7 @@ fn xy_cut<'a>(
     if glyphs.is_empty() {
         return;
     }
+    // classified(measured_machine): stack-safety bound on recursive XY-cut tree depth
     if depth >= 16 {
         blocks.push(glyphs);
         return;
@@ -242,6 +251,7 @@ fn xy_cut<'a>(
             .cloned()
             .partition(|g| 0.5 * (g.x0 + g.x1) < split_x);
         if !left.is_empty() && !right.is_empty() {
+            // classified(wire_fact): a vertical gutter establishes at least two columns
             *max_columns = (*max_columns).max(2);
             xy_cut(left, depth + 1, blocks, max_columns);
             xy_cut(right, depth + 1, blocks, max_columns);

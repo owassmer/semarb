@@ -22,17 +22,22 @@ use sha2::{Digest, Sha256};
 
 use crate::safetensors::hex;
 
-/// Supported corpus shard schema version.
-pub const SCHEMA_VERSION: u64 = 2;
+/// Supported corpus shard schema version (Schema 3: includes `cases.jsonl` and `revisions.jsonl`).
+// classified(wire_fact): Schema 3 corpus format in rust/reading/training/corpus/SCHEMA.md
+pub const SCHEMA_VERSION: u64 = 3;
 
-/// The six required JSONL files of a Schema-2 shard.
-pub const SHARD_KINDS: [&str; 6] = [
+/// Core required JSONL channels of a Schema-3 shard. Any additional channel recorded in
+/// `manifest.files` (such as `documents`) is verified dynamically by exact SHA-256, line
+/// count, and byte count without requiring a closed channel list.
+pub const CORE_SHARD_KINDS: [&str; 8] = [
     "bodies",
     "texts",
     "occurrences",
     "propositions",
     "templates",
     "choices",
+    "cases",
+    "revisions",
 ];
 
 /// A scoped identifier (`registry`, `code`) carried as open-vocabulary data.
@@ -241,7 +246,45 @@ impl FamilyPartition {
     }
 }
 
-/// Causal, verified, family-filtered view of a Schema-2 shard at exclusive cut `cut_seq`.
+/// An issuer's worked example: the declaration in force and its public determination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseRecord {
+    pub id: String,
+    pub listing: Name,
+    pub texts: Vec<String>,
+    pub label: String,
+    pub payout: String,
+    pub basis: Option<String>,
+    pub preliminary: bool,
+    pub stated_underlying_text: Option<String>,
+    pub stated_underlying_exact: Option<String>,
+    pub supersedes: Option<String>,
+    pub usable_from: Receipt,
+    pub families: Families,
+}
+
+/// One text parameter added, amended, or withdrawn in a declaration revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextChangeRecord {
+    pub parameter: Name,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// A declaration amendment recording changed texts and fields between two versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionRecord {
+    pub id: String,
+    pub subject: Name,
+    pub before: Receipt,
+    pub after: Receipt,
+    pub text_changes: Vec<TextChangeRecord>,
+    pub changed_field_names: Vec<Name>,
+    pub usable_from: Receipt,
+    pub families: Families,
+}
+
+/// Causal, verified, family-filtered view of a Schema-3 shard at exclusive cut `cut_seq`.
 #[derive(Clone, Debug)]
 pub struct CausalShard {
     pub manifest: VerifiedManifest,
@@ -249,6 +292,10 @@ pub struct CausalShard {
     pub bodies: BTreeMap<String, BodyRecord>,
     pub slot_choices: Vec<SlotChoiceExample>,
     pub role_contrasts: Vec<RoleContrastExample>,
+    /// Latest non-superseded public determination cases usable before `cut_seq`.
+    pub cases: Vec<CaseRecord>,
+    /// Declaration amendments usable before `cut_seq`.
+    pub revisions: Vec<RevisionRecord>,
     pub total_choices_seen: usize,
     pub deduplicated_choices: usize,
     pub filtered_out_by_family: usize,
@@ -336,6 +383,7 @@ fn parse_families(v: &Value) -> Result<Families, String> {
 fn stream_hash_and_counts(path: &Path) -> Result<(String, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
+    // classified(measured_machine): 1 MiB sequential I/O hash buffer
     let mut buf = vec![0u8; 1 << 20];
     let mut lines: u64 = 0;
     let mut bytes: u64 = 0;
@@ -425,11 +473,13 @@ impl VerifiedManifest {
         let files_obj = req(&manifest, "files")?
             .as_object()
             .ok_or("manifest.files is not an object")?;
+        for kind in CORE_SHARD_KINDS {
+            if !files_obj.contains_key(kind) {
+                return Err(format!("manifest.files missing required `{kind}`"));
+            }
+        }
         let mut files = BTreeMap::new();
-        for kind in SHARD_KINDS {
-            let entry = files_obj
-                .get(kind)
-                .ok_or_else(|| format!("manifest.files missing `{kind}`"))?;
+        for (kind, entry) in files_obj {
             let rel = req_str(entry, "path")?;
             if Path::new(rel).file_name() != Some(Path::new(rel).as_os_str()) {
                 return Err(format!(
@@ -449,7 +499,7 @@ impl VerifiedManifest {
                 ));
             }
             files.insert(
-                kind.to_owned(),
+                kind.clone(),
                 FileReceipt {
                     path: rel.to_owned(),
                     sha256: actual_sha,
@@ -835,6 +885,7 @@ impl CausalShard {
 
         let mut role_contrasts = Vec::new();
         for (template, slots) in &by_template {
+            // classified(wire_fact): within-template role contrast requires at least two distinct slots
             if slots.len() < 2 {
                 continue;
             }
@@ -843,6 +894,7 @@ impl CausalShard {
                 None => continue,
             };
             for (&slot, occs) in slots {
+                // classified(wire_fact): same-role equivalence pair requires at least two observations
                 if occs.len() < 2 {
                     continue;
                 }
@@ -875,6 +927,166 @@ impl CausalShard {
             }
         }
 
+        // 7. Load causal determination cases (`cases.jsonl`), keeping only non-superseded
+        //    latest editions usable before `cut_seq` and matching `filter`.
+        let mut raw_cases = Vec::<CaseRecord>::new();
+        let mut superseded_case_ids = BTreeSet::<String>::new();
+        read_jsonl(&dir.join(&manifest.files["cases"].path), "case", |v| {
+            let usable_from = parse_receipt(req(v, "usable_from")?)?;
+            if usable_from.tape != manifest.tape {
+                return Err("case receipt belongs to a different tape".into());
+            }
+            if usable_from.seq >= cut_seq {
+                return Ok(());
+            }
+            let families = parse_families(req(v, "families")?)?;
+            if !filter.admits(&families) {
+                return Ok(());
+            }
+            let id = req_str(v, "id")?.to_owned();
+            let listing = parse_name(req(v, "listing")?)?;
+            let texts_arr = req(v, "texts")?
+                .as_array()
+                .ok_or("case.texts is not an array")?;
+            let mut texts = Vec::with_capacity(texts_arr.len());
+            for item in texts_arr {
+                texts.push(
+                    item.as_str()
+                        .ok_or("case.texts entry is not a string")?
+                        .to_owned(),
+                );
+            }
+            let outcome = req(v, "outcome")?;
+            let label = req_str(outcome, "label")?.to_owned();
+            let payout = req_str(outcome, "payout")?.to_owned();
+            let basis = match req(outcome, "basis")? {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+                    return Err("outcome.basis must be string or null".into());
+                }
+            };
+            let preliminary = req(outcome, "preliminary")?
+                .as_bool()
+                .ok_or("outcome.preliminary is not a bool")?;
+            let (stated_underlying_text, stated_underlying_exact) =
+                match req(outcome, "stated_underlying")? {
+                    Value::Null => (None, None),
+                    obj @ Value::Object(_) => {
+                        let t = req_str(obj, "text")?.to_owned();
+                        let ex = match req(obj, "exact")? {
+                            Value::Null => None,
+                            Value::String(s) => Some(s.clone()),
+                            Value::Bool(_)
+                            | Value::Number(_)
+                            | Value::Array(_)
+                            | Value::Object(_) => {
+                                return Err("stated_underlying.exact must be string or null".into());
+                            }
+                        };
+                        (Some(t), ex)
+                    }
+                    Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+                        return Err("outcome.stated_underlying must be object or null".into());
+                    }
+                };
+            let supersedes = match req(v, "supersedes")? {
+                Value::Null => None,
+                Value::String(s) => {
+                    superseded_case_ids.insert(s.clone());
+                    Some(s.clone())
+                }
+                Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+                    return Err("case.supersedes must be string or null".into());
+                }
+            };
+            raw_cases.push(CaseRecord {
+                id,
+                listing,
+                texts,
+                label,
+                payout,
+                basis,
+                preliminary,
+                stated_underlying_text,
+                stated_underlying_exact,
+                supersedes,
+                usable_from,
+                families,
+            });
+            Ok(())
+        })?;
+        let cases: Vec<CaseRecord> = raw_cases
+            .into_iter()
+            .filter(|c| !superseded_case_ids.contains(&c.id))
+            .collect();
+
+        // 8. Load causal declaration amendments (`revisions.jsonl`).
+        let mut revisions = Vec::<RevisionRecord>::new();
+        read_jsonl(
+            &dir.join(&manifest.files["revisions"].path),
+            "revision",
+            |v| {
+                let usable_from = parse_receipt(req(v, "usable_from")?)?;
+                if usable_from.tape != manifest.tape {
+                    return Err("revision receipt belongs to a different tape".into());
+                }
+                if usable_from.seq >= cut_seq {
+                    return Ok(());
+                }
+                let families = parse_families(req(v, "families")?)?;
+                if !filter.admits(&families) {
+                    return Ok(());
+                }
+                let id = req_str(v, "id")?.to_owned();
+                let subject = parse_name(req(v, "subject")?)?;
+                let before = parse_receipt(req(v, "before")?)?;
+                let after = parse_receipt(req(v, "after")?)?;
+                let text_arr = req(v, "texts")?
+                    .as_array()
+                    .ok_or("revision.texts is not an array")?;
+                let mut text_changes = Vec::with_capacity(text_arr.len());
+                for item in text_arr {
+                    let parameter = parse_name(req(item, "parameter")?)?;
+                    let opt_str = |key: &str| -> Result<Option<String>, String> {
+                        match req(item, key)? {
+                            Value::Null => Ok(None),
+                            Value::String(s) => Ok(Some(s.clone())),
+                            Value::Bool(_)
+                            | Value::Number(_)
+                            | Value::Array(_)
+                            | Value::Object(_) => Err(format!(
+                                "revision text change `{key}` must be string or null"
+                            )),
+                        }
+                    };
+                    text_changes.push(TextChangeRecord {
+                        parameter,
+                        before: opt_str("before")?,
+                        after: opt_str("after")?,
+                    });
+                }
+                let field_arr = req(v, "fields")?
+                    .as_array()
+                    .ok_or("revision.fields is not an array")?;
+                let mut changed_field_names = Vec::with_capacity(field_arr.len());
+                for item in field_arr {
+                    changed_field_names.push(parse_name(req(item, "name")?)?);
+                }
+                revisions.push(RevisionRecord {
+                    id,
+                    subject,
+                    before,
+                    after,
+                    text_changes,
+                    changed_field_names,
+                    usable_from,
+                    families,
+                });
+                Ok(())
+            },
+        )?;
+
         let bodies = all_bodies
             .into_iter()
             .filter(|(k, _)| used_layers.contains(k))
@@ -886,6 +1098,8 @@ impl CausalShard {
             bodies,
             slot_choices,
             role_contrasts,
+            cases,
+            revisions,
             total_choices_seen,
             deduplicated_choices,
             filtered_out_by_family,
@@ -938,7 +1152,7 @@ mod tests {
     }
 
     fn build_fixture_shard(dir: &Path) {
-        let schema_doc = b"# System One corpus shard, schema 2\n";
+        let schema_doc = b"# System One corpus shard, schema 3\n";
         std::fs::write(dir.join("SCHEMA.md"), schema_doc).expect("write SCHEMA.md");
 
         let body1 = "If BTC is at or above $90000 on Dec 15, 2026, then Yes.";
@@ -1077,18 +1291,84 @@ mod tests {
             }),
         ];
 
+        let cases = vec![
+            json!({
+                "record": "case",
+                "id": "case-prelim",
+                "listing": {"registry": "kalshi", "code": "KXBTC-1"},
+                "constituting_source": source_a,
+                "parents": [],
+                "declared": rec(10),
+                "texts": ["t1"],
+                "fields": [],
+                "outcome": {
+                    "label": "yes",
+                    "payout": "1",
+                    "unit": {"numerator": {"dimension": "asset", "asset": {"registry": "currency", "code": "USD"}}, "denominator": {"dimension": "count"}, "scale": "1"},
+                    "basis": "nominal",
+                    "preliminary": true,
+                    "stated_underlying": {"text": "91000", "exact": "91000"},
+                    "received": rec(25),
+                    "frame": {"origin": "kalshi", "channel": "rest/markets"}
+                },
+                "supersedes": null,
+                "usable_from": rec(25),
+                "generator": {"name": "corpus", "binary_sha256": "00"},
+                "families": fam_a,
+            }),
+            json!({
+                "record": "case",
+                "id": "case-final",
+                "listing": {"registry": "kalshi", "code": "KXBTC-1"},
+                "constituting_source": source_a,
+                "parents": [],
+                "declared": rec(10),
+                "texts": ["t1"],
+                "fields": [],
+                "outcome": {
+                    "label": "yes",
+                    "payout": "1",
+                    "unit": {"numerator": {"dimension": "asset", "asset": {"registry": "currency", "code": "USD"}}, "denominator": {"dimension": "count"}, "scale": "1"},
+                    "basis": "nominal",
+                    "preliminary": false,
+                    "stated_underlying": {"text": "91000", "exact": "91000"},
+                    "received": rec(45),
+                    "frame": {"origin": "kalshi", "channel": "rest/markets"}
+                },
+                "supersedes": "case-prelim",
+                "usable_from": rec(45),
+                "generator": {"name": "corpus", "binary_sha256": "00"},
+                "families": fam_a,
+            }),
+        ];
+        let revisions = vec![json!({
+            "record": "revision",
+            "id": "rev-1",
+            "subject": {"registry": "kalshi", "code": "KXBTC-1"},
+            "before": rec(10),
+            "after": rec(20),
+            "texts": [{"parameter": {"registry": "field", "code": "rules"}, "before": "t1", "after": "t2"}],
+            "fields": [{"name": {"registry": "term", "code": "floor_strike"}, "before": {"kind": "number", "exact": "90000"}, "after": {"kind": "number", "exact": "95000"}}],
+            "usable_from": rec(20),
+            "generator": {"name": "corpus", "binary_sha256": "00"},
+            "families": fam_a,
+        })];
+
         let manifest = json!({
-            "schema": 2,
+            "schema": 3,
             "tape": "tape-1",
             "through": rec(50),
             "schema_doc": {"path": "SCHEMA.md", "sha256": sha(schema_doc)},
             "files": {
                 "bodies": write_file_receipt(dir, "bodies.jsonl", &bodies),
                 "texts": write_file_receipt(dir, "texts.jsonl", &[]),
+                "documents": write_file_receipt(dir, "documents.jsonl", &[]),
                 "occurrences": write_file_receipt(dir, "occurrences.jsonl", &occurrences),
                 "propositions": write_file_receipt(dir, "propositions.jsonl", &propositions),
                 "templates": write_file_receipt(dir, "templates.jsonl", &[]),
                 "choices": write_file_receipt(dir, "choices.jsonl", &choices),
+                "cases": write_file_receipt(dir, "cases.jsonl", &cases),
+                "revisions": write_file_receipt(dir, "revisions.jsonl", &revisions),
             },
         });
         std::fs::write(
@@ -1104,21 +1384,26 @@ mod tests {
         build_fixture_shard(&dir);
 
         // At cut 30: only v1 (seq 20) is visible; v2 (seq 40) is strictly excluded.
+        // Only preliminary case (seq 25) is visible before finalization at seq 45.
         let shard30 = CausalShard::load(&dir, 30, &FamilyPartition::default(), None).unwrap();
         assert_eq!(shard30.slot_choices.len(), 1);
         let c30 = &shard30.slot_choices[0];
         assert_eq!(c30.version, 1);
         assert_eq!(c30.compatible, vec![true, false, true]);
-        // Duplicate observation key "obs-1" was deduplicated to 2 distinct observations.
         assert_eq!(c30.occurrences.len(), 2);
-        // Within-template role contrast pairs formed for both slot 0 and slot 1.
         assert_eq!(shard30.role_contrasts.len(), 2);
+        assert_eq!(shard30.cases.len(), 1);
+        assert!(shard30.cases[0].preliminary);
+        assert_eq!(shard30.revisions.len(), 1);
 
-        // At cut 50: v2 supersedes v1 so the shared choice is still scored ONCE.
+        // At cut 50: v2 supersedes v1 and final case supersedes preliminary case.
         let shard50 = CausalShard::load(&dir, 50, &FamilyPartition::default(), None).unwrap();
         assert_eq!(shard50.slot_choices.len(), 1);
         assert_eq!(shard50.slot_choices[0].version, 2);
         assert_eq!(shard50.slot_choices[0].compatible, vec![true, false, false]);
+        assert_eq!(shard50.cases.len(), 1);
+        assert_eq!(shard50.cases[0].id, "case-final");
+        assert!(!shard50.cases[0].preliminary);
 
         // Family exclusion blocks the held-out source family completely.
         let mut holdout = FamilyPartition::default();
