@@ -8,7 +8,7 @@ use tape::{
     record::{Direction, Envelope, Record, Seq},
 };
 use view::{Event, LevelOp, LevelUpdate, Op, Transition};
-fn feed(
+pub(crate) fn feed(
     f: &mut intake::Fold,
     origin: String,
     channel: String,
@@ -47,8 +47,36 @@ fn feed_account(
     }
     out.transition
 }
-#[test]
-fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
+/// The recorded BTC-USD declaration, the account's fee tier and the recorded
+/// full-depth snapshot, with the transition that snapshot made.
+pub(crate) fn coinbase_book() -> (intake::Fold, Transition) {
+    coinbase_accounts(&[("account", None)])
+}
+fn rewrite(value: &mut serde_json::Value, field: &str, to: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if key == field {
+                    *item = serde_json::Value::String(to.to_owned());
+                } else {
+                    rewrite(item, field, to);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite(item, field, to);
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+}
+/// The same, with each named account holding the recorded fee tier, or that
+/// tier at another taker rate.
+fn coinbase_accounts(accounts: &[(&str, Option<&str>)]) -> (intake::Fold, Transition) {
     let mut f = intake::Fold::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
     for frame in
@@ -74,14 +102,20 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
     )
     .unwrap();
     let frame: serde_json::Value = serde_json::from_slice(&data).unwrap();
-    feed_account(
-        &mut f,
-        "coinbase".into(),
-        "rest/transaction_summary".into(),
-        "account".into(),
-        serde_json::to_vec(&frame["payload"]).unwrap(),
-        200,
-    );
+    for (account, taker) in accounts {
+        let mut payload = frame["payload"].clone();
+        if let Some(rate) = taker {
+            rewrite(&mut payload, "taker_fee_rate", rate);
+        }
+        feed_account(
+            &mut f,
+            "coinbase".into(),
+            "rest/transaction_summary".into(),
+            (*account).into(),
+            serde_json::to_vec(&payload).unwrap(),
+            200,
+        );
+    }
     let t = feed(
         &mut f,
         "coinbase".into(),
@@ -89,6 +123,11 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         std::fs::read(root.join("evidence/fixtures/coinbase/ws_l2_snapshot_spot.json")).unwrap(),
         1,
     );
+    (f, t)
+}
+#[test]
+fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
+    let (mut f, t) = coinbase_book();
     let listing = f
         .view()
         .resolved_listing_by_code("coinbase", "BTC-USD")
@@ -227,41 +266,60 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         .unwrap()
         .exchange
         .quote;
-    let decision = intake::execution::DecisionKey {
-        tape: [7; 32],
-        seq: delta.cut,
-        cut: delta.cut,
-        sha256: [9; 32],
-    };
     // One whole unit, which the venue's least fill divides.
     let lot = Q::one();
-    let issued = panel
-        .register(
-            &delta,
-            "coinbase",
-            &market,
-            "client-1",
-            Some(decision),
-            intake::admission::LimitMode::IOC,
-            Side::Sell,
-            &bid.price,
-            &lot,
-        )
-        .unwrap();
-    let Emitted::Action(own, _) = &issued else {
-        panic!("registration issues the action")
+    // The order as the write-ahead log holds it, before any venue reply.
+    let entered = |n: u64| Transition {
+        cut: delta.cut + n,
+        stamp: view::Stamp {
+            wall_ns: delta.stamp.wall_ns + n,
+            monotonic_ns: delta.stamp.monotonic_ns + n,
+        },
+        ops: vec![
+            Op::Advance,
+            Op::OrderEntered {
+                key: ("coinbase".into(), "account".into(), "client-1".into()),
+                listing: Some(market.clone()),
+                side: Side::Sell,
+                intent: view::OrderIntent::SellLong,
+                immediate: true,
+                post_only: false,
+                limit: bid.price.clone(),
+                quantity: lot.clone(),
+                decision: Some(view::DecisionRef {
+                    tape: [7; 32],
+                    seq: delta.cut,
+                    cut: delta.cut,
+                    sha256: [9; 32],
+                    leg: 0,
+                }),
+            },
+        ],
     };
-    assert!(matches!(&own.source, super::Source::Own { client, .. } if client == "client-1"));
-    assert_eq!((own.cut, own.book_seq), (delta.cut, delta.cut));
-    assert!(panel
-        .register(&delta, "coinbase", &market, "client-1", None, intake::admission::LimitMode::IOC, Side::Sell, &bid.price, &lot)
-        .is_err());
+    let first = entered(1);
+    f.view_mut().apply_transition(&first);
+    let mut issued = panel.step(f.view(), &first).unwrap();
+    let Some(Emitted::Action(own, _)) = issued.pop() else {
+        panic!("the entered order is issued as an action: {:?}", panel.refusals)
+    };
+    assert!(issued.is_empty());
+    assert!(matches!(
+        &own.source,
+        super::Source::Own { client, decision: Some(d) } if client == "client-1" && d.sha256 == [9; 32]
+    ));
+    // Issued at the cut it was written, against the book standing then.
+    assert_eq!((own.cut, own.book_seq), (first.cut, delta.cut));
+    // The same client order written again is no second action.
+    let again = entered(2);
+    f.view_mut().apply_transition(&again);
+    assert!(panel.step(f.view(), &again).unwrap().is_empty());
+    assert_eq!(panel.refusals.get("own order registered twice"), Some(&1));
     let fee = Q::from_u64(1);
     let report = Transition {
-        cut: delta.cut + 1,
+        cut: again.cut + 1,
         stamp: view::Stamp {
-            wall_ns: delta.stamp.wall_ns + 1,
-            monotonic_ns: delta.stamp.monotonic_ns + 1,
+            wall_ns: again.stamp.wall_ns + 1,
+            monotonic_ns: again.stamp.monotonic_ns + 1,
         },
         ops: [
             Event::OrderState {
@@ -336,4 +394,184 @@ fn own_units(f: &intake::Fold, market: &exact::name::Agreement) -> Q {
         .unwrap()
         .exchange
         .units
+}
+
+#[test]
+fn a_receipt_that_leaves_the_full_book_standing_does_not_end_its_paths() {
+    let (mut f, t) = coinbase_book();
+    let listing = f
+        .view()
+        .resolved_listing_by_code("coinbase", "BTC-USD")
+        .unwrap()
+        .agreement;
+    let book = f.view().book("coinbase", &listing).unwrap();
+    let ask = book.asks.first().unwrap().clone();
+    let bid = book.bids.first().unwrap().clone();
+    let mut panel = Fold::new(vec![2], Routes::default()).unwrap();
+    let issued = panel
+        .step(f.view(), &t)
+        .unwrap()
+        .iter()
+        .filter(|item| matches!(item, Emitted::Action(..)))
+        .count();
+    assert!(issued > 0, "{:?}", panel.refusals);
+    let at = |n: u64, sequenced: bool, event: Event| Transition {
+        cut: t.cut + n,
+        stamp: view::Stamp {
+            wall_ns: t.stamp.wall_ns + n,
+            monotonic_ns: t.stamp.monotonic_ns + n,
+        },
+        ops: vec![Op::Apply {
+            event,
+            sequenced,
+            sending_wall_ns: None,
+        }],
+    };
+    // The venue's top-of-book quote for the same listing arrives on its own
+    // stream. The view keeps it beside the full book and the book stands.
+    let top = at(
+        1,
+        false,
+        Event::BookSnapshot {
+            origin: "coinbase".into(),
+            stream_id: 2,
+            listing: listing.clone(),
+            extent: exact::schema::BookExtent::Top,
+            bids: vec![bid.clone()],
+            asks: vec![ask.clone()],
+            sequence: None,
+        },
+    );
+    f.view_mut().apply_transition(&top);
+    assert_eq!(f.view().book("coinbase", &listing).unwrap().cut, t.cut);
+    assert!(f.view().top_quote("coinbase", &listing).is_some());
+    assert!(panel.step(f.view(), &top).unwrap().is_empty());
+    // At the delay the same displayed depth still stands, and every path
+    // issued on it is labelled as observed, not as cut short.
+    let later = at(
+        2,
+        true,
+        Event::BookUpdates {
+            origin: "coinbase".into(),
+            stream_id: 1,
+            listing: listing.clone(),
+            updates: vec![LevelUpdate {
+                side: Side::Sell,
+                price: ask.price.clone(),
+                qty: ask.qty.clone(),
+                op: LevelOp::SetLevel,
+            }],
+            sequence: Some(25),
+        },
+    );
+    f.view_mut().apply_transition(&later);
+    // (A resting order's label is cut short here for its own reason: this
+    // fixture carries no print stream to say nothing traded through it.)
+    let mut fills = 0;
+    for item in panel.step(f.view(), &later).unwrap() {
+        if let Emitted::Label(row) = item {
+            if let Kind::Fill {
+                filled,
+                basis: Basis::DisplayedSurvived { .. },
+                ..
+            } = &row.kind
+            {
+                assert!(!row.censored);
+                fills += usize::from(filled.is_positive());
+            }
+        }
+    }
+    assert!(fills > 0);
+    // Control: the same top-of-book quote arriving as the full book's own
+    // stream is retired does end them.
+    let mut gone = Fold::new(vec![2], Routes::default()).unwrap();
+    let (mut g, t) = coinbase_book();
+    gone.step(g.view(), &t).unwrap();
+    let mut retire = top.clone();
+    retire.ops.insert(
+        0,
+        Op::RetireStreamBooks {
+            origin: "coinbase".into(),
+            stream_id: 1,
+        },
+    );
+    g.view_mut().apply_transition(&retire);
+    assert!(g.view().book("coinbase", &listing).is_none());
+    let cut_short = gone.step(g.view(), &retire).unwrap();
+    assert!(cut_short
+        .iter()
+        .any(|item| matches!(item, Emitted::Label(row) if row.censored)));
+}
+
+#[test]
+fn accounts_charged_alike_price_one_order_and_accounts_charged_differently_do_not() {
+    // One step on the recorded book, then the withdrawal of its best offer,
+    // so every path issued on it is labelled with its cash.
+    let run = |accounts: &[(&str, Option<&str>)]| {
+        let (mut f, t) = coinbase_accounts(accounts);
+        let listing = f
+            .view()
+            .resolved_listing_by_code("coinbase", "BTC-USD")
+            .unwrap()
+            .agreement;
+        let ask = f.view().book("coinbase", &listing).unwrap().asks.first().unwrap().clone();
+        let mut panel = Fold::new(vec![1], Routes::default()).unwrap();
+        let mut rows = panel.step(f.view(), &t).unwrap();
+        let delta = Transition {
+            cut: t.cut + 1,
+            stamp: view::Stamp {
+                wall_ns: t.stamp.wall_ns + 1,
+                monotonic_ns: t.stamp.monotonic_ns + 1,
+            },
+            ops: vec![Op::Apply {
+                event: Event::BookUpdates {
+                    origin: "coinbase".into(),
+                    stream_id: 1,
+                    listing,
+                    updates: vec![LevelUpdate {
+                        side: Side::Sell,
+                        price: ask.price,
+                        qty: Q::zero(),
+                        op: LevelOp::SetLevel,
+                    }],
+                    sequence: Some(25),
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        };
+        f.view_mut().apply_transition(&delta);
+        rows.extend(panel.step(f.view(), &delta).unwrap());
+        let cash = rows
+            .iter()
+            .filter_map(|item| match item {
+                Emitted::Label(row) => match &row.kind {
+                    Kind::Fill { filled, cash, .. } if filled.is_positive() => Some(cash.clone()),
+                    Kind::Fill { .. }
+                    | Kind::Markout { .. }
+                    | Kind::Settled { .. }
+                    | Kind::Retracted { .. } => None,
+                },
+                Emitted::Action(..) => None,
+            })
+            .collect::<Vec<_>>();
+        (cash, panel.unpriced)
+    };
+    let (one, unpriced) = run(&[("account", None)]);
+    assert!(!one.is_empty() && one.iter().all(Option::is_some) && unpriced.is_empty());
+    // A second account on the same tier is charged the same: the order is
+    // priced once, at the same cash, whichever of them would send it.
+    let (alike, unpriced) = run(&[("account", None), ("second", None)]);
+    assert!(alike == one && unpriced.is_empty(), "{unpriced:?}");
+    // On another taker rate the two are charged differently and neither
+    // holds a ledger that clears in production here, so the fold prices
+    // for neither and says which fact is missing.
+    let (differ, unpriced) = run(&[("account", None), ("second", Some("0.001"))]);
+    assert!(!differ.is_empty() && differ.iter().all(Option::is_none));
+    assert!(
+        unpriced.contains_key(
+            "accounts on the origin are charged differently and none holds a ledger there"
+        ),
+        "{unpriced:?}"
+    );
 }

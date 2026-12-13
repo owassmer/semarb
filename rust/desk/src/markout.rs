@@ -12,7 +12,7 @@ pub mod cash;
 pub mod latency;
 mod table;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use table::{Cell, Table};
 
@@ -30,7 +30,7 @@ use std::{
     sync::Arc,
 };
 use tape::clock::Stamp;
-use view::{scoped_key, Book, Event, Key, Op, TermRole, Transition, View};
+use view::{scoped_key, Book, Event, Key, Op, ResolvedVenueTerms, TermRole, Transition, View};
 
 /// One digest over the concatenated fields.
 struct Sha256(Vec<u8>);
@@ -539,11 +539,17 @@ impl Fold {
     pub fn routes_mut(&mut self) -> &mut Routes {
         &mut self.routes
     }
+    /// The settlement terms of listings declared before the tape began are
+    /// read from a pinned archive of what the desk held then. An offline
+    /// replay of an old tape sets it; a live fold has every term on its tape.
+    pub fn use_prior(&mut self, prior: Arc<reading::archive::Prior>) {
+        self.compiler = Compiler::historical(prior);
+    }
     /// The journal writes an order's intent before sending it. The action is
     /// issued here, against the book standing at that cut, so nothing of the
     /// venue's reply is in it; the venue's reports then label it.
     #[allow(clippy::too_many_arguments)]
-    pub fn register(
+    fn register(
         &mut self,
         t: &Transition,
         origin: &str,
@@ -735,28 +741,89 @@ impl Fold {
             out.push(Emitted::Label(Box::new(row)));
         }
     }
-    /// The one account on an origin whose terms the view holds, or none.
-    /// A venue that charges by account tier prices an order only for an
-    /// account, and the fold does not choose between several.
-    fn account(view: &View, origin: &str) -> Result<String, String> {
-        let mut accounts = view
+    /// The terms a listing trades under for an account that can act on its
+    /// origin. Terms that do not depend on the account resolve alike for
+    /// every account holding terms there, and that is the common case. Where
+    /// accounts are charged differently, the ones that act are those whose
+    /// ledger on the origin clears in production, and the order is priced
+    /// where those are charged alike. The fold never picks one account's
+    /// charges over another's.
+    fn terms(
+        view: &View,
+        origin: &str,
+        code: &str,
+        listing: &view::Listing,
+        now: &exact::instant::UtcInstant,
+    ) -> Result<ResolvedVenueTerms, String> {
+        let tags = [("order_entry".to_owned(), "api".to_owned())];
+        let resolve = |account: &str| {
+            view.resolve_venue_terms(origin, account, code, Some(listing), &tags, now)
+                .map_err(str::to_owned)
+        };
+        let holders = view
             .account_term_keys()
             .filter(|key| key.0 == origin)
             .map(|key| key.1.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter();
-        match (accounts.next(), accounts.next()) {
-            (None, _) => Ok(String::new()),
-            (Some(account), None) => Ok(account.to_owned()),
-            (Some(_), Some(_)) => Err("several accounts hold terms on the origin".into()),
+            .collect::<BTreeSet<_>>();
+        if holders.is_empty() {
+            return resolve("");
         }
+        let alike = |accounts: &mut dyn Iterator<Item = &str>| {
+            let mut found: Option<ResolvedVenueTerms> = None;
+            let mut failure = None;
+            for account in accounts {
+                match resolve(account) {
+                    Ok(terms) => match &found {
+                        Some(first) if *first != terms => return Err(None),
+                        Some(_) => {}
+                        None => found = Some(terms),
+                    },
+                    Err(reason) => failure = Some(reason),
+                }
+            }
+            found.ok_or(failure)
+        };
+        match alike(&mut holders.iter().copied()) {
+            Ok(terms) => return Ok(terms),
+            Err(Some(reason)) => return Err(reason),
+            Err(None) => {}
+        }
+        let mut acting = Vec::new();
+        let mut refusal = None;
+        for ledger in view.accounts().values() {
+            if ledger.origin != origin || !holders.contains(ledger.account.as_str()) {
+                continue;
+            }
+            match intake::clearing::domain(view, ledger) {
+                Ok(domain) if domain.environment == "production" => {
+                    if !acting.contains(&ledger.account.as_str()) {
+                        acting.push(ledger.account.as_str());
+                    }
+                }
+                Ok(_) => refusal = Some("its clearing domain is not production".to_owned()),
+                Err(reason) => refusal = Some(reason),
+            }
+        }
+        if acting.is_empty() {
+            return Err(match refusal {
+                Some(reason) => format!(
+                    "accounts on the origin are charged differently and none clears in production: {reason}"
+                ),
+                None => "accounts on the origin are charged differently and none holds a ledger there"
+                    .into(),
+            });
+        }
+        alike(&mut acting.into_iter()).map_err(|failure| match failure {
+            Some(reason) => reason,
+            None => "production accounts on the origin are charged differently".into(),
+        })
     }
     /// Resolve what the fold needs of a listing on an origin: its terms, its
     /// least fill, its price tick, its contract units and whether it admits
     /// a sale. A physical delivery declares its own grid, so its actions are
     /// issued even where its charges did not resolve; they are then unpriced.
     #[allow(clippy::type_complexity)]
-    fn venue(
+    pub(crate) fn venue(
         view: &View,
         origin: &str,
         agreement: &Agreement,
@@ -765,11 +832,7 @@ impl Fold {
         let now = view.current_utc().ok_or("no as-of clock")?;
         let code =
             std::str::from_utf8(listing.agreement.id().code()).map_err(|_| "listing encoding")?;
-        let tags = [("order_entry".to_owned(), "api".to_owned())];
-        let terms = Self::account(view, origin).and_then(|account| {
-            view.resolve_venue_terms(origin, &account, code, Some(&listing), &tags, &now)
-                .map_err(str::to_owned)
-        });
+        let terms = Self::terms(view, origin, code, &listing, &now);
         if let Some(d) = intake::forecast::delivery(view, &listing)? {
             if d.origin != origin {
                 return Err("foreign delivery".into());
@@ -1040,6 +1103,42 @@ impl Fold {
                     }
                 }
             }
+            if let Op::OrderEntered {
+                key,
+                listing,
+                side,
+                immediate,
+                post_only,
+                limit,
+                quantity,
+                decision,
+                ..
+            } = op
+            {
+                let mode = match (*immediate, *post_only) {
+                    (true, false) => Ok(LimitMode::IOC),
+                    (false, true) => Ok(LimitMode::POST_ONLY),
+                    (false, false) => Ok(LimitMode::GTC),
+                    (true, true) => Err("own order both immediate and resting only".to_owned()),
+                };
+                let decision = decision.as_ref().map(|d| DecisionKey {
+                    tape: d.tape,
+                    seq: d.seq,
+                    cut: d.cut,
+                    sha256: d.sha256,
+                });
+                let issued = match (listing, mode) {
+                    (Some(listing), Ok(mode)) => self.register(
+                        t, &key.0, listing, &key.2, decision, mode, *side, limit, quantity,
+                    ),
+                    (None, _) => Err("own order on a listing with no declaration".into()),
+                    (Some(_), Err(reason)) => Err(reason),
+                };
+                match issued {
+                    Ok(action) => out.push(action),
+                    Err(reason) => *self.refusals.entry(reason).or_default() += 1,
+                }
+            }
             if let Op::RetireSubscription {
                 origin,
                 listing,
@@ -1151,10 +1250,16 @@ impl Fold {
             self.grade(view, listing, t.cut, &mut out);
         }
         for (key, listing) in updates {
-            let Some(book) = view.book(&key.0, listing).filter(|b| b.cut == t.cut) else {
+            let Some(book) = view.book(&key.0, listing) else {
                 self.censor(&key, t.cut, &mut out);
                 continue;
             };
+            // A receipt that left the standing book as it was (a top-of-book
+            // quote, another socket's copy, a redelivered update) is no
+            // change to it: the paths standing on that book go on.
+            if book.cut != t.cut {
+                continue;
+            }
             let depth = Depth::at(book);
             if self.windows.get(&key).is_some_and(|w| {
                 w.stream != book.stream_id
