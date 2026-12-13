@@ -26,7 +26,7 @@ pub mod spool;
 pub mod tokens;
 pub mod values;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::harvest::{Declared, Item};
-use crate::record::{Page, SourceVersion, Subject, TapeSpan, Text};
+use crate::record::{Name, Page, SourceVersion, StatedBy, Subject, TapeSpan, Text};
 
 /// The schema a shard follows, written into every shard beside its manifest.
 pub const SCHEMA_DOC: &str = include_str!("../SCHEMA.md");
@@ -60,6 +60,16 @@ pub fn digest(parts: &[&str]) -> [u8; 32] {
 
 pub fn id(parts: &[&str]) -> String {
     hex(&digest(parts))
+}
+
+/// The key of a subject (a listing or an agreement), which scopes every record about it.
+pub fn subject_key(subject: &Name) -> [u8; 32] {
+    digest(&["subject", &subject.registry, &subject.code])
+}
+
+/// The key of one source's statements of one subject.
+pub fn statement_key(subject: &Name, by: &StatedBy) -> [u8; 32] {
+    digest(&["statement", &subject.registry, &subject.code, &by.origin, &by.grammar])
 }
 
 pub fn count(n: usize) -> u64 {
@@ -127,7 +137,9 @@ impl Out {
 }
 
 /// The files of one shard. A body, a text, an occurrence and a proposition are each written once
-/// under their id, however many declarations carry them.
+/// under their id, however many declarations carry them. Bodies and documents are shared by every
+/// subject; a subject's texts, occurrences and propositions are remembered only while the subject
+/// can still be stated (`retire`), so what a build holds is bounded by the subjects live at once.
 pub struct Shard {
     pub bodies: Out,
     pub texts: Out,
@@ -138,7 +150,8 @@ pub struct Shard {
     pub choices: Out,
     pub cases: Out,
     pub revisions: Out,
-    written: HashSet<[u8; 32]>,
+    shared: HashSet<[u8; 32]>,
+    scoped: HashMap<[u8; 32], HashSet<[u8; 32]>>,
 }
 
 impl Shard {
@@ -153,18 +166,29 @@ impl Shard {
             choices: Out::create(dir, "choices")?,
             cases: Out::create(dir, "cases")?,
             revisions: Out::create(dir, "revisions")?,
-            written: HashSet::new(),
+            shared: HashSet::new(),
+            scoped: HashMap::new(),
         })
     }
 
-    /// Whether the record of this kind and id is yet to be written; it is from now on.
-    fn first(&mut self, kind: &str, record_id: &str) -> bool {
-        self.written.insert(digest(&[kind, record_id]))
+    /// Whether the shared record of this kind and id is yet to be written; it is from now on.
+    fn first_shared(&mut self, kind: &str, record_id: &str) -> bool {
+        self.shared.insert(digest(&[kind, record_id]))
+    }
+
+    /// Whether the record of this kind and id about the subject `scope` is yet to be written.
+    fn first_in(&mut self, scope: &[u8; 32], kind: &str, record_id: &str) -> bool {
+        self.scoped.entry(*scope).or_default().insert(digest(&[kind, record_id]))
+    }
+
+    /// Forget what was written about a subject that no later item states.
+    pub fn retire(&mut self, scope: &[u8; 32]) {
+        self.scoped.remove(scope);
     }
 
     /// Write a page layer's body once.
     pub fn body(&mut self, layer: &str, body: &str) -> Result<(), String> {
-        if self.first("body", layer) {
+        if self.first_shared("body", layer) {
             self.bodies.put(
                 "body",
                 &record::Body { sha256: layer.to_owned(), bytes: count(body.len()), text: body.to_owned() },
@@ -173,14 +197,14 @@ impl Shard {
         Ok(())
     }
 
-    /// Write a text, and its body, once.
-    pub fn text(&mut self, text: &Text, body: &str) -> Result<(), String> {
+    /// Write a text of the subject `scope`, and its body, once.
+    pub fn text(&mut self, text: &Text, body: &str, scope: &[u8; 32]) -> Result<(), String> {
         let layer = match text.pages.first() {
             Some(page) => page.layer.clone(),
             None => return Err(format!("text {} has no page", text.id)),
         };
         self.body(&layer, body)?;
-        if self.first("text", &text.id) {
+        if self.first_in(scope, "text", &text.id) {
             self.texts.put("text", text)?;
         }
         Ok(())
@@ -188,21 +212,21 @@ impl Shard {
 
     /// Write a document once.
     pub fn document(&mut self, document: &record::Document) -> Result<(), String> {
-        if self.first("document", &document.id) {
+        if self.first_shared("document", &document.id) {
             self.documents.put("document", document)?;
         }
         Ok(())
     }
 
-    pub fn occurrence(&mut self, occurrence: &record::Occurrence) -> Result<(), String> {
-        if self.first("occurrence", &occurrence.id) {
+    pub fn occurrence(&mut self, occurrence: &record::Occurrence, scope: &[u8; 32]) -> Result<(), String> {
+        if self.first_in(scope, "occurrence", &occurrence.id) {
             self.occurrences.put("occurrence", occurrence)?;
         }
         Ok(())
     }
 
-    pub fn proposition(&mut self, proposition: &record::Proposition) -> Result<(), String> {
-        if self.first("proposition", &proposition.id) {
+    pub fn proposition(&mut self, proposition: &record::Proposition, scope: &[u8; 32]) -> Result<(), String> {
+        if self.first_in(scope, "proposition", &proposition.id) {
             self.propositions.put("proposition", proposition)?;
         }
         Ok(())
@@ -254,7 +278,7 @@ pub fn declare_texts(d: &Declared, shard: &mut Shard) -> Result<Vec<String>, Str
             received: d.received.clone(),
             usable_from: d.received.clone(),
         };
-        shard.text(&text, &t.text)?;
+        shard.text(&text, &t.text, &subject_key(&d.subject))?;
         ids.push(text_id);
     }
     Ok(ids)
@@ -318,44 +342,77 @@ pub fn build(spools: &[PathBuf], blob_root: &Path, out: &Path) -> Result<serde_j
     let generator = generator("corpus")?;
     let mut census = align::Census::default();
     let mut determined = cases::Census::default();
+    // The ordinal in the merged stream of the last item of each subject, of each source's
+    // statements of it, and of each template: the second pass drops each one's state there.
+    let mut ends: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut ordinal: u64 = 0;
     let (manifests, _) = spool::merged(spools, |item, _| {
         match &item {
-            Item::Declared(d) => census.add(d),
-            Item::Determined(e) => determined.add(e),
-            Item::Finalized(_) | Item::Served(_) | Item::Measured(_) => {}
+            Item::Declared(d) => {
+                for template in census.add(d) {
+                    ends.insert(template, ordinal);
+                }
+                ends.insert(statement_key(&d.subject, &d.frame.stated_by()), ordinal);
+                ends.insert(subject_key(&d.subject), ordinal);
+            }
+            Item::Determined(e) => {
+                determined.add(e);
+                ends.insert(subject_key(&e.listing), ordinal);
+            }
+            Item::Finalized(f) => {
+                ends.insert(subject_key(&f.listing), ordinal);
+            }
+            Item::Served(_) | Item::Measured(_) => {}
         }
+        ordinal += 1;
         Ok(())
     })?;
+    let mut ending: HashMap<u64, Vec<[u8; 32]>> = HashMap::new();
+    for (key, at) in ends {
+        ending.entry(at).or_default().push(key);
+    }
     let mut shard = Shard::create(out)?;
     let mut miner = align::Miner::new(generator.clone(), census);
     let mut book = cases::Book::new(generator.clone(), determined);
     let mut read = Read::default();
     let mut documents = documents::Stats::default();
-    let (_, merge) = spool::merged(spools, |item, lane| match item {
-        Item::Declared(d) => {
-            read.declared += 1;
-            let ids = declare_texts(&d, &mut shard)?;
-            book.declared(&d, &ids, &mut shard)?;
-            miner.add(&d, &ids, &mut shard)
+    let mut ordinal: u64 = 0;
+    let (_, merge) = spool::merged(spools, |item, lane| {
+        match item {
+            Item::Declared(d) => {
+                read.declared += 1;
+                let ids = declare_texts(&d, &mut shard)?;
+                book.declared(&d, &ids, &mut shard)?;
+                miner.add(&d, &ids, &mut shard)?;
+            }
+            Item::Determined(e) => {
+                read.determined += 1;
+                book.determined(&e, &mut shard)?;
+            }
+            Item::Finalized(f) => {
+                read.finalized += 1;
+                book.finalized(&f, &mut shard)?;
+            }
+            Item::Served(s) => {
+                read.served += 1;
+                let spool_blobs = spools.get(lane).ok_or("an item of no spool")?.join("blobs");
+                documents::read(&s, &spool_blobs, blob_root, &mut shard, &mut documents)?;
+            }
+            Item::Measured(_) => read.measured += 1,
         }
-        Item::Determined(e) => {
-            read.determined += 1;
-            book.determined(&e, &mut shard)
+        if let Some(keys) = ending.remove(&ordinal) {
+            for key in &keys {
+                book.retire(key);
+                miner.retire(key, &mut shard)?;
+                shard.retire(key);
+            }
         }
-        Item::Finalized(f) => {
-            read.finalized += 1;
-            book.finalized(&f, &mut shard)
-        }
-        Item::Served(s) => {
-            read.served += 1;
-            let spool_blobs = spools.get(lane).ok_or("an item of no spool")?.join("blobs");
-            documents::read(&s, &spool_blobs, blob_root, &mut shard, &mut documents)
-        }
-        Item::Measured(_) => {
-            read.measured += 1;
-            Ok(())
-        }
+        ordinal += 1;
+        Ok(())
     })?;
+    if !ending.is_empty() {
+        return Err(format!("{} ordinals the second pass never reached", ending.len()));
+    }
     let alignment = miner.finish(&mut shard)?;
     let outcomes = book.finish();
     let files = shard.close()?;

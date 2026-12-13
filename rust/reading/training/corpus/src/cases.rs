@@ -24,7 +24,7 @@ use crate::record::{
     Case, DeclaredField, FieldChange, Families, Generator, Name, Outcome, Receipt, Revision, StatedBy, TextChange,
     Value,
 };
-use crate::{digest, id, Shard};
+use crate::{id, statement_key, subject_key, Shard};
 
 /// The first pass: the listings with a public determination, whose declarations in force the
 /// second pass holds.
@@ -35,7 +35,7 @@ pub struct Census {
 
 impl Census {
     pub fn add(&mut self, e: &Determined) {
-        self.determined.insert(listing_key(&e.listing));
+        self.determined.insert(subject_key(&e.listing));
     }
 }
 
@@ -103,23 +103,14 @@ fn changes<V: Clone + PartialEq>(before: &BTreeMap<Name, V>, after: &BTreeMap<Na
     out
 }
 
-fn listing_key(listing: &Name) -> [u8; 32] {
-    digest(&[&listing.registry, &listing.code])
-}
-
-/// The key of one source's statements of one subject.
-fn statement_key(subject: &Name, by: &StatedBy) -> [u8; 32] {
-    digest(&[&subject.registry, &subject.code, &by.origin, &by.grammar])
-}
-
 /// The second pass: writes every case and revision.
 pub struct Book {
     generator: Generator,
     census: Census,
     /// Each determined listing's statements in force, by source.
     in_force: HashMap<[u8; 32], BTreeMap<StatedBy, InForce>>,
-    /// The last case of each source's statements of each listing.
-    cases: HashMap<[u8; 32], LastCase>,
+    /// The last case of each listing, by the source whose statement it was.
+    cases: HashMap<[u8; 32], BTreeMap<StatedBy, LastCase>>,
     /// The last version of each source's statements of each subject.
     versions: HashMap<[u8; 32], Version>,
     stats: Stats,
@@ -198,7 +189,7 @@ impl Book {
             }
         }
         self.versions.insert(key, Version { received: d.received.clone(), texts, fields });
-        let listing = listing_key(&d.subject);
+        let listing = subject_key(&d.subject);
         if self.census.determined.contains(&listing) {
             self.in_force.entry(listing).or_default().insert(
                 stated_by,
@@ -216,7 +207,7 @@ impl Book {
 
     /// The sources whose statements of a listing are in force.
     fn sources(&self, listing: &Name) -> Vec<StatedBy> {
-        match self.in_force.get(&listing_key(listing)) {
+        match self.in_force.get(&subject_key(listing)) {
             Some(statements) => statements.keys().cloned().collect(),
             None => Vec::new(),
         }
@@ -231,14 +222,14 @@ impl Book {
         outcome: &Outcome,
         shard: &mut Shard,
     ) -> Result<(), String> {
-        let Some(force) = self.in_force.get(&listing_key(listing)).and_then(|statements| statements.get(by)) else {
+        let Some(force) = self.in_force.get(&subject_key(listing)).and_then(|statements| statements.get(by)) else {
             return Err(format!(
                 "no statement of {} {} by {} {} in force",
                 listing.registry, listing.code, by.origin, by.grammar
             ));
         };
-        let key = statement_key(listing, by);
-        let previous = self.cases.get(&key);
+        let key = subject_key(listing);
+        let previous = self.cases.get(&key).and_then(|last| last.get(by));
         if previous.is_some_and(|p| p.outcome.label != outcome.label || p.outcome.payout != outcome.payout) {
             self.stats.corrections += 1;
         }
@@ -275,8 +266,16 @@ impl Book {
                 families: Self::families(&force.constituting_source, &force.parents),
             },
         )?;
-        self.cases.insert(key, LastCase { id: case_id, outcome: outcome.clone() });
+        self.cases.entry(key).or_default().insert(by.clone(), LastCase { id: case_id, outcome: outcome.clone() });
         Ok(())
+    }
+
+    /// Drop what the book holds under a key no later item names: a source's last version of a
+    /// subject, or a listing's statements in force and its last cases.
+    pub fn retire(&mut self, key: &[u8; 32]) {
+        self.versions.remove(key);
+        self.in_force.remove(key);
+        self.cases.remove(key);
     }
 
     pub fn determined(&mut self, e: &Determined, shard: &mut Shard) -> Result<(), String> {
@@ -324,7 +323,7 @@ impl Book {
         ]);
         let mut made_final = false;
         for by in &self.sources(&f.listing) {
-            let preliminary = match self.cases.get(&statement_key(&f.listing, by)) {
+            let preliminary = match self.cases.get(&subject_key(&f.listing)).and_then(|last| last.get(by)) {
                 Some(last) if last.outcome.preliminary => Some(last.outcome.clone()),
                 Some(_) | None => None,
             };

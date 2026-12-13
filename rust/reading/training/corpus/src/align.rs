@@ -38,7 +38,7 @@ use crate::record::{
 };
 use crate::tokens::{self, Token};
 use crate::values::{self, Form, Run, Written};
-use crate::{count, digest, hex, id, Shard};
+use crate::{count, digest, hex, id, subject_key, Shard};
 
 /// How an inline text's version bytes become its text layer: they are the layer, UTF-8, one page.
 pub const INLINE: &str = "inline-utf8";
@@ -211,10 +211,13 @@ pub struct Census {
 }
 
 impl Census {
-    pub fn add(&mut self, d: &Declared) {
+    /// Count a declaration's texts into their templates; the keys of those templates.
+    pub fn add(&mut self, d: &Declared) -> Vec<[u8; 32]> {
         let fields = fields_key(&d.fields);
+        let mut keys = Vec::with_capacity(d.texts.len());
         for t in &d.texts {
             let Some(r) = read(&t.parameter, &t.text, &fields) else { continue };
+            keys.push(r.template_key);
             match self.templates.entry(r.template_key) {
                 hash_map::Entry::Vacant(v) => {
                     v.insert(Tally { first: r.observation, became: None });
@@ -227,6 +230,7 @@ impl Census {
                 }
             }
         }
+        keys
     }
 
     fn became(&self, key: &[u8; 32]) -> Option<&Receipt> {
@@ -606,18 +610,20 @@ pub struct Miner {
     generator: Generator,
     census: Census,
     constructions: BTreeMap<String, Construction>,
-    /// Each text under each set of declared values, read once.
-    read: HashSet<[u8; 32]>,
+    /// Each text under each set of declared values, read once, by subject: dropped when the
+    /// subject retires.
+    read: HashMap<[u8; 32], HashSet<[u8; 32]>>,
     stats: Stats,
 }
 
 impl Miner {
     pub fn new(generator: Generator, census: Census) -> Self {
-        Miner { generator, census, constructions: BTreeMap::new(), read: HashSet::new(), stats: Stats::default() }
+        Miner { generator, census, constructions: BTreeMap::new(), read: HashMap::new(), stats: Stats::default() }
     }
 
     /// Read a declaration version whose texts the build declared under these ids, in order.
     pub fn add(&mut self, d: &Declared, text_ids: &[String], shard: &mut Shard) -> Result<(), String> {
+        let scope = subject_key(&d.subject);
         let fields = fields_key(&d.fields);
         let declared_fields = Rc::new(d.fields.clone());
         let sources: Vec<Name> = d.constituting_source.iter().cloned().collect();
@@ -626,7 +632,7 @@ impl Miner {
             None => format!("{} terms", d.subject.registry),
         };
         for (t, text_id) in d.texts.iter().zip(text_ids) {
-            if !self.read.insert(digest(&[text_id, &fields])) {
+            if !self.read.entry(scope).or_default().insert(digest(&[text_id, &fields])) {
                 continue;
             }
             self.stats.texts += 1;
@@ -689,6 +695,7 @@ impl Miner {
                         cell: None,
                         usable_from: if renders.is_empty() { selected.clone() } else { d.received.clone() },
                     },
+                    &scope,
                 )?;
                 self.stats.occurrences += 1;
                 *self.stats.by_form.entry(run.form.name()).or_default() += 1;
@@ -740,6 +747,7 @@ impl Miner {
                             generator: self.generator.clone(),
                             families: families.clone(),
                         },
+                        &scope,
                     )?;
                     rendered += 1;
                 }
@@ -767,6 +775,7 @@ impl Miner {
                             generator: self.generator.clone(),
                             families: families.clone(),
                         },
+                        &scope,
                     )?;
                     self.stats.fills += 1;
                     fillers.push(Filler {
@@ -818,68 +827,84 @@ impl Miner {
         Ok(())
     }
 
-    /// Write each choice's last version where evidence arrived after its latest one, and every
-    /// template, and return what the build found.
+    /// Write a construction's last choice versions where evidence arrived after the latest, and
+    /// its template, as of its last observation.
+    fn close(&mut self, c: &mut Construction, shard: &mut Shard) -> Result<(), String> {
+        self.stats.texts_in_templates += c.texts;
+        self.stats.slots += count(c.slots.len());
+        let families = Families {
+            sources: c.sources.iter().cloned().collect(),
+            parents: Vec::new(),
+            construction: Some(c.id.clone()),
+        };
+        let mut slots = Vec::with_capacity(c.slots.len());
+        for (k, slot) in c.slots.iter_mut().enumerate() {
+            let index = u32::try_from(k).map_err(|_| "a slot index past 32 bits")?;
+            if slot.version > 0 && slot.stale {
+                if let Some(at) = slot.last.clone() {
+                    shard.choices.put("choice", &slot.choice(&c.id, index, &at, &self.generator, &families))?;
+                    self.stats.choice_versions += 1;
+                }
+            }
+            if slot.version > 0 {
+                self.stats.choices += 1;
+                if let Some(narrowing) = &slot.was {
+                    *self
+                        .stats
+                        .choices_by_compatible_fields
+                        .entry(count(narrowing.compatible.len()))
+                        .or_default() += 1;
+                }
+            } else {
+                self.stats.slots_without_gradient += 1;
+            }
+            slots.push(TemplateSlot {
+                slot: index,
+                form: slot.form.name().to_owned(),
+                written: slot
+                    .written
+                    .iter()
+                    .map(|(written, n)| Count { written: written.clone(), observations: *n })
+                    .collect(),
+            });
+        }
+        shard.templates.put(
+            "template",
+            &record::Template {
+                id: c.id.clone(),
+                parameter: c.parameter.clone(),
+                skeleton: c.skeleton.clone(),
+                slots,
+                observations: count(c.observations.len()),
+                texts: c.texts,
+                parents: count(c.parent_sets.len()),
+                first_received: c.first.clone(),
+                usable_from: c.became.clone(),
+                counted_through: c.last.clone(),
+                generator: self.generator.clone(),
+                families,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Close the construction of a template no later item observes, and forget what was read of a
+    /// subject no later item states.
+    pub fn retire(&mut self, key: &[u8; 32], shard: &mut Shard) -> Result<(), String> {
+        if let Some(mut c) = self.constructions.remove(&hex(key)) {
+            self.close(&mut c, shard)?;
+        }
+        self.read.remove(key);
+        Ok(())
+    }
+
+    /// Close every construction still open, and return what the build found.
     pub fn finish(mut self, shard: &mut Shard) -> Result<Stats, String> {
         let (templates, multi) = self.census.counts();
         self.stats.templates = multi;
         self.stats.single_observation_templates = templates - multi;
-        for c in self.constructions.values_mut() {
-            self.stats.texts_in_templates += c.texts;
-            self.stats.slots += count(c.slots.len());
-            let families = Families {
-                sources: c.sources.iter().cloned().collect(),
-                parents: Vec::new(),
-                construction: Some(c.id.clone()),
-            };
-            let mut slots = Vec::with_capacity(c.slots.len());
-            for (k, slot) in c.slots.iter_mut().enumerate() {
-                let index = u32::try_from(k).map_err(|_| "a slot index past 32 bits")?;
-                if slot.version > 0 && slot.stale {
-                    if let Some(at) = slot.last.clone() {
-                        shard.choices.put("choice", &slot.choice(&c.id, index, &at, &self.generator, &families))?;
-                        self.stats.choice_versions += 1;
-                    }
-                }
-                if slot.version > 0 {
-                    self.stats.choices += 1;
-                    if let Some(narrowing) = &slot.was {
-                        *self
-                            .stats
-                            .choices_by_compatible_fields
-                            .entry(count(narrowing.compatible.len()))
-                            .or_default() += 1;
-                    }
-                } else {
-                    self.stats.slots_without_gradient += 1;
-                }
-                slots.push(TemplateSlot {
-                    slot: index,
-                    form: slot.form.name().to_owned(),
-                    written: slot
-                        .written
-                        .iter()
-                        .map(|(written, n)| Count { written: written.clone(), observations: *n })
-                        .collect(),
-                });
-            }
-            shard.templates.put(
-                "template",
-                &record::Template {
-                    id: c.id.clone(),
-                    parameter: c.parameter.clone(),
-                    skeleton: c.skeleton.clone(),
-                    slots,
-                    observations: count(c.observations.len()),
-                    texts: c.texts,
-                    parents: count(c.parent_sets.len()),
-                    first_received: c.first.clone(),
-                    usable_from: c.became.clone(),
-                    counted_through: c.last.clone(),
-                    generator: self.generator.clone(),
-                    families,
-                },
-            )?;
+        for mut c in std::mem::take(&mut self.constructions).into_values() {
+            self.close(&mut c, shard)?;
         }
         Ok(self.stats)
     }
