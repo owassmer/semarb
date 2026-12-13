@@ -320,9 +320,12 @@ impl FamilyPartition {
 }
 
 /// An issuer's worked example: one source's declaration in force and its public determination.
+/// Multiple sources stating one listing produce separate cases sharing the same `determination`
+/// id so each determination is scored once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaseRecord {
     pub id: String,
+    pub determination: String,
     pub listing: Name,
     pub stated_by: StatedBy,
     pub texts: Vec<String>,
@@ -1039,27 +1042,22 @@ impl CausalShard {
                     return Ok(());
                 }
                 let claim = req_str(v, "claim")?;
+                let stated_by = parse_stated_by(req(v, "stated_by")?)?;
                 if claim == "rendered_value_equals" {
-                    if let Some(sb_val) = v.get("stated_by") {
-                        if !sb_val.is_null() {
-                            let stated_by = parse_stated_by(sb_val)?;
-                            let field = parse_name(req(v, "field")?)?;
-                            if let Some(ev_arr) = v.get("evidence").and_then(Value::as_array) {
-                                for ev in ev_arr {
-                                    if ev.get("channel").and_then(Value::as_str)
-                                        == Some("structured_field")
-                                    {
-                                        if let Some(subj_val) = ev.get("subject") {
-                                            let subject = parse_name(subj_val)?;
-                                            record_declared_field(
-                                                &mut declared_fields,
-                                                subject,
-                                                stated_by.clone(),
-                                                field.clone(),
-                                                usable_from.cut_ns,
-                                            );
-                                        }
-                                    }
+                    let field = parse_name(req(v, "field")?)?;
+                    if let Some(ev_arr) = v.get("evidence").and_then(Value::as_array) {
+                        for ev in ev_arr {
+                            if ev.get("channel").and_then(Value::as_str) == Some("structured_field")
+                            {
+                                if let Some(subj_val) = ev.get("subject") {
+                                    let subject = parse_name(subj_val)?;
+                                    record_declared_field(
+                                        &mut declared_fields,
+                                        subject,
+                                        stated_by.clone(),
+                                        field.clone(),
+                                        usable_from.cut_ns,
+                                    );
                                 }
                             }
                         }
@@ -1256,6 +1254,10 @@ impl CausalShard {
                 return Ok(());
             }
             let id = req_str(v, "id")?.to_owned();
+            let determination = req_str(v, "determination")?.to_owned();
+            if determination.is_empty() {
+                return Err("empty case determination id".into());
+            }
             let listing = parse_name(req(v, "listing")?)?;
             let stated_by = parse_stated_by(req(v, "stated_by")?)?;
             let texts_arr = req(v, "texts")?
@@ -1332,6 +1334,7 @@ impl CausalShard {
             };
             raw_cases.push(CaseRecord {
                 id,
+                determination,
                 listing,
                 stated_by,
                 texts: case_texts,
@@ -1355,6 +1358,12 @@ impl CausalShard {
         for c in &cases {
             for tid in &c.texts {
                 if let Some(t) = texts.get(tid) {
+                    if t.stated_by != c.stated_by {
+                        return Err(format!(
+                            "case `{}` references cross-source text `{tid}`",
+                            c.id
+                        ));
+                    }
                     for p in &t.pages {
                         used_layers.insert(p.layer.clone());
                     }
@@ -1672,6 +1681,7 @@ mod tests {
                 "occurrence": occ_id,
                 "template": "tmpl-1",
                 "slot": slot,
+                "stated_by": stated_k,
                 "status": "affirmed",
                 "evidence": [{"channel": "typed_skeleton", "template": "tmpl-1"}],
                 "usable_from": r,
@@ -1759,6 +1769,7 @@ mod tests {
             json!({
                 "record": "case",
                 "id": "case-prelim",
+                "determination": "det-prelim",
                 "listing": listing_k,
                 "stated_by": stated_k,
                 "constituting_source": source_a,
@@ -1787,6 +1798,7 @@ mod tests {
             json!({
                 "record": "case",
                 "id": "case-final",
+                "determination": "det-final",
                 "listing": listing_k,
                 "stated_by": stated_k,
                 "constituting_source": source_a,

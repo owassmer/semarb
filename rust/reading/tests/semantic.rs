@@ -143,6 +143,7 @@ fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usi
                 "occurrence": oid,
                 "template": "pmus-price-range-template",
                 "slot": slot,
+                "stated_by": {"origin": "polymarket-us", "grammar": "rest/events"},
                 "status": "affirmed",
                 "evidence": [{"channel": "typed_skeleton", "template": "pmus-price-range-template"}],
                 "usable_from": rec(10),
