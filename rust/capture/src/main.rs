@@ -4,7 +4,7 @@
 //! capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]...
 //!         [--host ORIGIN=HOST]... [--server CHANNEL=HOST]...
 //!         [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH]
-//!         [--stop-file PATH] [--floor BYTES] [--retain-segments N] [--word PATH]
+//!         [--stop-file PATH] [--floor BYTES] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]
 //! ```
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use wire::tls::TrustStore;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
-                     [--floor BYTES] [--retain-segments N] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES]";
+                     [--floor BYTES] [--archive-dir PATH] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -38,7 +38,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut tws_params: Option<(String, u32, u32)> = None;
     let mut stop_file = None;
     let mut disk_floor_bytes = DEFAULT_FLOOR;
-    let mut retain_closed_segments = None;
     let mut archive_dir = None;
     let mut blob_dir = None;
     let mut word_path = None;
@@ -118,12 +117,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
                     .parse()
                     .map_err(|_| format!("--floor {val:?} is not a byte count"))?;
             }
-            "--retain-segments" => {
-                let n: usize = val
-                    .parse()
-                    .map_err(|_| format!("--retain-segments {val:?} is not an integer"))?;
-                retain_closed_segments = Some(n);
-            }
             "--archive-dir" => archive_dir = Some(PathBuf::from(val)),
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
             "--word" => word_path = Some(PathBuf::from(val)),
@@ -178,7 +171,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
         tws,
         stop_file,
         disk_floor_bytes,
-        retain_closed_segments,
         archive_dir,
         blob_dir,
         word_path,

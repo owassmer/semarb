@@ -1212,7 +1212,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
 /// reconciled balances (`$0.000000` residual), cumulative order/fill state, outstanding custody
 /// exposure, authorization (`Word`) usage, applicable provenance (listings/series/determinations),
 /// and pinned evidence in exact `Seq` order before and after:
-/// 1. Aggressive rolling market-data pruning (`retain_closed_segments = Some(1)`),
+/// 1. Rolling market-data pruning on archive receipts,
 /// 2. Abrupt crash + corrupt torn tails on BOTH the final permanent `ledger` and final rolling
 ///    `seg` segments,
 /// 3. Restart & post-restart appends,
@@ -1226,8 +1226,6 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
         max_segment_bytes: 32 * 1024,
         rolling_segment_bytes: None,
         compact_rolling: false,
-        retain_closed_segments: Some(1),
-        archive_dir: Some(arch.clone()),
         blob_dir: None,
     };
 
@@ -1610,7 +1608,13 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             );
         }
 
-        // Verify pruning actually fired on rolling segments while permanent ledger stayed intact!
+        // Archive the closed rolling segments and prune them on their receipts, while the
+        // permanent ledger stays intact!
+        assert!(writer.archive_closed_to(&arch).expect("archive").contains(&0));
+        assert!(writer
+            .prune_archived(writer.next_seq())
+            .expect("prune")
+            .contains(&0));
         assert!(
             !dir.join("seg_00000000.zst").exists(),
             "seg_00000000.zst should have been archived and pruned locally"

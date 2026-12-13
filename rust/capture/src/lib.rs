@@ -13,10 +13,12 @@
 //!   `--stop-file` appears, volume free space falls below `--floor`, or a tape write fails, every
 //!   active socket and poll wait aborts immediately.
 //! - Without `--word`, zero order submission socket is opened and zero mutating venue requests can
-//!   be sent. With `--word PATH`, `--retain-segments` is strictly refused so cumulative exposure
-//!   history is never discarded, and every order must pass tape-replayed exact buying-power,
-//!   worst-case loss room, endpoint allowlist, unique `client_order_id`, pre-write monotonic
-//!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
+//!   be sent. With `--word PATH`, every order must pass exact buying-power from its pool's
+//!   venue-reported cash, the endpoint allowlist, a unique `client_order_id`, the pre-write
+//!   monotonic deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before
+//!   touching the wire.
+//! - Local disk is a cache of the tape. A closed market segment is removed once the recorder's
+//!   receipt names the exact bytes this writer sealed and no local reader still needs the file.
 
 mod accounts;
 pub mod applier;
@@ -222,7 +224,7 @@ pub struct CaptureConfig {
     pub tws: Option<TwsConfig>,
     pub stop_file: Option<PathBuf>,
     pub disk_floor_bytes: u64,
-    pub retain_closed_segments: Option<usize>,
+    /// A local mirror of the archive, for a reader that needs a file the tape has pruned.
     pub archive_dir: Option<PathBuf>,
     pub blob_dir: Option<PathBuf>,
     pub word_path: Option<PathBuf>,
@@ -358,15 +360,6 @@ fn run_with_verifier(
 ) -> Result<String, String> {
     let _ = raise_nofile_limit();
 
-    // Hard custody invariant: a `--word` trading tape MUST retain every segment so cumulative
-    // worst-case loss reserves can never be pruned away across restarts.
-    if config.word_path.is_some() && config.retain_closed_segments.is_some() {
-        return Err(
-            "cannot combine --word with --retain-segments: trading tapes must retain full exposure history"
-                .to_owned(),
-        );
-    }
-
     fs::create_dir_all(&config.directory)
         .map_err(|err| format!("create tape dir {}: {err}", config.directory.display()))?;
     let free = available_bytes(&config.directory)?;
@@ -385,8 +378,6 @@ fn run_with_verifier(
             None
         },
         compact_rolling: config.enable_feeds,
-        retain_closed_segments: config.retain_closed_segments,
-        archive_dir: config.archive_dir.clone(),
         blob_dir: config.blob_dir.clone(),
     };
     let writer = Arc::new(
@@ -1334,6 +1325,19 @@ fn run_with_verifier(
         };
         if check_disk {
             last_disk_check = Some(Instant::now());
+            // A reader of this tape other than this process is the pinned verifier, which reads
+            // pruned files from the archive mirror when one is configured. With a verifier and
+            // no mirror, nothing it may still need is removed.
+            let floor = if config.word_path.is_some() && config.archive_dir.is_none() {
+                tape::record::Seq(0)
+            } else {
+                writer.next_seq()
+            };
+            if let Err(err) = writer.prune_archived(floor) {
+                eprintln!("capture: pruning archived segments: {err}");
+                stop.trigger("tape_prune_error");
+                break;
+            }
             match available_bytes(&config.directory) {
                 Ok(free) => {
                     statvfs_errors = 0;

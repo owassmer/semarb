@@ -86,8 +86,8 @@ fn streaming_tls_http_aborts_under_one_second_on_stop() {
 }
 
 #[test]
-fn word_combined_with_retain_segments_is_strictly_refused() {
-    let dir = scratch("word-retain");
+fn a_word_without_a_pinned_verifier_opens_no_submission_socket() {
+    let dir = scratch("word-unpinned");
     fs::create_dir_all(&dir).expect("mkdir");
     let word_file = dir.join("word.json");
     fs::write(
@@ -109,30 +109,7 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
         server_overrides: BTreeMap::new(),
         tws: None,
         stop_file: None,
-        disk_floor_bytes: 1_024,
-        retain_closed_segments: Some(4),
-        archive_dir: None,
-        blob_dir: None,
-        word_path: Some(word_file),
-        trust: Arc::new(TrustStore::webpki_mozilla()),
-        bus: None,
-        enable_feeds: false,
-    };
-    let err = run(cfg, StopSignal::new()).expect_err("must refuse --word + --retain-segments");
-    assert_eq!(
-        err,
-        "cannot combine --word with --retain-segments: trading tapes must retain full exposure history"
-    );
-    let cfg = CaptureConfig {
-        directory: dir.clone(),
-        public_origins: Vec::new(),
-        credentials: Arc::new(Credentials::new()),
-        host_overrides: BTreeMap::new(),
-        server_overrides: BTreeMap::new(),
-        tws: None,
-        stop_file: None,
         disk_floor_bytes: 1024,
-        retain_closed_segments: None,
         archive_dir: None,
         blob_dir: None,
         word_path: Some(dir.join("word.json")),

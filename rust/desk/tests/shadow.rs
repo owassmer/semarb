@@ -163,8 +163,7 @@ fn retention_receipts_do_not_replace_the_market_path() {
     ));
     let archive = dir.join("archive");
     fs::create_dir_all(&archive).expect("archive");
-    let mut config = TapeConfig::bounded(1);
-    config.archive_dir = Some(archive.clone());
+    let mut config = TapeConfig::unbounded();
     config.rolling_segment_bytes = Some(1);
     config.compact_rolling = false;
     let writer = TapeWriter::open(&dir, config).expect("writer");
@@ -191,12 +190,15 @@ fn retention_receipts_do_not_replace_the_market_path() {
             .expect("rolling quote");
     }
     let cut = append(&writer, "ibkr", &frames[12]) + 1;
+    // The closed market segments go to the archive and, on their receipts, off local disk.
+    assert!(!writer.archive_closed_to(&archive).expect("archive").is_empty());
+    assert!(!writer.prune_archived(writer.next_seq()).expect("prune").is_empty());
     writer.close("test").expect("close");
     drop(writer);
     let mut local = ShadowReplay::open(&dir, None, None).expect("local");
     assert_eq!(
         local.advance_to(cut).expect_err("missing market path"),
-        "expected sequence 1, received 3"
+        "expected sequence 1, received 4"
     );
     assert!(local.evaluate().is_err());
     let mut restored = ShadowReplay::open(&dir, Some(&archive), None).expect("archive");

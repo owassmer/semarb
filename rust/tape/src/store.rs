@@ -38,7 +38,8 @@ use crate::retention::{
     SealedSegmentSummary, SeqRun, SeqRuns, StorageClass, StoreKind,
 };
 use crate::segment::{
-    compact_segment_file, compact_segment_to_tmp, flush_process, recover_envelopes_tail,
+    compact_segment_file, compact_segment_to_tmp, flush_process, is_segment_columnar,
+    recover_envelopes_tail,
     recover_raw_segment_tail, sync_parent_dir, verify_closed_envelopes, SegmentReader,
     SegmentWriter, ZSTD_LEVEL_COMPACT, ZSTD_LEVEL_ROLLING,
 };
@@ -64,12 +65,6 @@ pub struct TapeConfig {
     /// When `true`, closed rolling `seg_*` segments are compacted asynchronously in the background
     /// into verified 100% bit-exact `SACOL001` columnar segments without blocking the hot path.
     pub compact_rolling: bool,
-    /// When `Some(n)`, retain at most the latest `n` closed rolling market-data segments (`seg_*`)
-    /// locally. Permanent `ledger_*` segments and `retention.zst` are NEVER pruned.
-    pub retain_closed_segments: Option<usize>,
-    /// Optional durable archive directory where closed rolling segments are atomically copied and
-    /// SHA-256 verified before local pruning.
-    pub archive_dir: Option<PathBuf>,
     /// Optional content-addressed blob directory for immutable governing documents (defaults to
     /// `<tape_dir>/blobs` when `None`).
     pub blob_dir: Option<PathBuf>,
@@ -81,26 +76,8 @@ impl TapeConfig {
             max_segment_bytes: DEFAULT_SEGMENT_BYTES,
             rolling_segment_bytes: None,
             compact_rolling: false,
-            retain_closed_segments: None,
-            archive_dir: None,
             blob_dir: None,
         }
-    }
-
-    pub fn bounded(retain_closed_segments: usize) -> Self {
-        Self {
-            max_segment_bytes: DEFAULT_SEGMENT_BYTES,
-            rolling_segment_bytes: None,
-            compact_rolling: false,
-            retain_closed_segments: Some(retain_closed_segments),
-            archive_dir: None,
-            blob_dir: None,
-        }
-    }
-
-    pub fn with_archive_dir(mut self, archive_dir: PathBuf) -> Self {
-        self.archive_dir = Some(archive_dir);
-        self
     }
 
     pub fn with_blob_dir(mut self, blob_dir: PathBuf) -> Self {
@@ -171,6 +148,93 @@ pub fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 /// Sorted list of `(segment_index, path)` for permanent ledger segments (`ledger_XXXXXXXX.zst`).
 pub fn list_ledger_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     list_prefixed_segments(dir, b"ledger_")
+}
+
+/// Directory, inside the tape directory, where the recorder leaves one receipt per archived file.
+pub const ARCHIVE_RECEIPTS: &str = "archive";
+
+/// What the recorder states about one archived tape file: where the object is, and the exact
+/// bytes it holds. The writer compares these with its own sealed receipt before it prunes.
+struct ArchiveReceipt {
+    uri: String,
+    bytes: u64,
+    sha256: [u8; 32],
+}
+
+fn malformed_receipt(file_name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("malformed archive receipt for {file_name}"),
+    )
+}
+
+/// Read `archive/<file name>.receipt`: exactly the lines `uri=`, `bytes=`, `sha256=`, `md5=` and
+/// `generation=`, in that order. No receipt is `None`; a receipt that is not this is an error.
+fn read_archive_receipt(dir: &Path, file_name: &str) -> io::Result<Option<ArchiveReceipt>> {
+    let path = dir.join(ARCHIVE_RECEIPTS).join(format!("{file_name}.receipt"));
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut lines = text.lines();
+    let mut field = |name: &str| -> io::Result<String> {
+        let line = lines.next().ok_or_else(|| malformed_receipt(file_name))?;
+        match line.split_once('=') {
+            Some((key, value)) if key == name && !value.is_empty() => Ok(value.to_owned()),
+            Some(_) | None => Err(malformed_receipt(file_name)),
+        }
+    };
+    let uri = field("uri")?;
+    let bytes = field("bytes")?
+        .parse::<u64>()
+        .map_err(|_| malformed_receipt(file_name))?;
+    let hex = field("sha256")?;
+    field("md5")?;
+    field("generation")?;
+    if lines.next().is_some() || hex.len() != 64 || !hex.is_ascii() {
+        return Err(malformed_receipt(file_name));
+    }
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut sha256 = [0u8; 32];
+    let mut digits = hex.bytes().map(digit);
+    for slot in &mut sha256 {
+        match (digits.next().flatten(), digits.next().flatten()) {
+            (Some(hi), Some(lo)) => *slot = hi * 16 + lo,
+            (None, _) | (_, None) => return Err(malformed_receipt(file_name)),
+        }
+    }
+    Ok(Some(ArchiveReceipt { uri, bytes, sha256 }))
+}
+
+/// Write `archive/<file name>.receipt` in the form [`read_archive_receipt`] reads, durably.
+fn write_archive_receipt(
+    dir: &Path,
+    file_name: &str,
+    uri: &str,
+    bytes: u64,
+    sha256: &[u8; 32],
+) -> io::Result<()> {
+    use std::io::Write as _;
+    let receipts = dir.join(ARCHIVE_RECEIPTS);
+    fs::create_dir_all(&receipts)?;
+    let hex: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
+    let staged = receipts.join(format!("{file_name}.tmp"));
+    let target = receipts.join(format!("{file_name}.receipt"));
+    {
+        let mut out = File::create(&staged)?;
+        write!(
+            out,
+            "uri={uri}\nbytes={bytes}\nsha256={hex}\nmd5=local\ngeneration=local\n"
+        )?;
+        flush_process(&out)?;
+    }
+    fs::rename(&staged, &target)?;
+    sync_parent_dir(&target)
 }
 
 fn has_byte_suffix(haystack: &[u8], suffix: &[u8]) -> bool {
@@ -795,7 +859,7 @@ struct Inner {
     closed_market_runs: BTreeMap<u64, SeqRuns>,
     retention: RetentionState,
     subscribers: Vec<mpsc::SyncSender<Envelope>>,
-    compactor_tx: Option<mpsc::SyncSender<CompactJob>>,
+    compactor_tx: Option<mpsc::Sender<CompactJob>>,
     compactor_handle: Option<thread::JoinHandle<()>>,
     compactor_stop: Arc<AtomicBool>,
     needs_recovery: bool,
@@ -921,7 +985,9 @@ impl TapeWriter {
             lock: Some(lock),
         }));
         if enable_compactor {
-            let (tx, rx) = mpsc::sync_channel::<CompactJob>(16);
+            // Every closed segment is compacted, in order. The queue holds only an index and a
+            // path per segment, so nothing is ever dropped from it.
+            let (tx, rx) = mpsc::channel::<CompactJob>();
             let weak_inner = Arc::downgrade(&inner);
             let stop_flag = Arc::clone(&compactor_stop);
             let jh = thread::Builder::new()
@@ -985,6 +1051,16 @@ impl TapeWriter {
                         }
                     }
                 })?;
+            // Segments a previous run closed and did not finish compacting are still row-form
+            // on disk. They are this run's first compaction work.
+            for (segment_index, path) in list_segments(dir)? {
+                if !is_segment_columnar(&path)? {
+                    let _ = tx.send(CompactJob {
+                        segment_index,
+                        path,
+                    });
+                }
+            }
             let mut guard = inner.lock().expect("tape mutex poisoned");
             guard.compactor_tx = Some(tx);
             guard.compactor_handle = Some(jh);
@@ -1613,29 +1689,9 @@ impl TapeWriter {
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "market index overflow"))?;
 
-        if let Some(keep) = guard.config.retain_closed_segments {
-            let segments = list_segments(&guard.dir)?;
-            // Keep any rolling segment protected by a compact `EvidenceRangePin` intact on disk
-            // in O(1) (never copying millions of frames into `retention.zst` one by one); only
-            // unpinned closed segments count toward the rolling retention window.
-            let closed: Vec<(u64, PathBuf)> = segments
-                .into_iter()
-                .filter(|(idx, _)| {
-                    !guard.retention.pruned_segments.contains(idx)
-                        && !Self::segment_intersects_range_pins(guard, *idx)
-                })
-                .collect();
-            if closed.len() > keep {
-                let drop_count = closed.len() - keep;
-                for (old_idx, old_path) in closed.into_iter().take(drop_count) {
-                    Self::archive_promote_and_prune_locked(guard, old_idx, &old_path)?;
-                }
-            }
-        }
-
         if receipt.is_some() && !guard.retention.pruned_segments.contains(&closed_idx) {
             if let Some(ref tx) = guard.compactor_tx {
-                let _ = tx.try_send(CompactJob {
+                let _ = tx.send(CompactJob {
                     segment_index: closed_idx,
                     path: closed_path,
                 });
@@ -1665,44 +1721,121 @@ impl TapeWriter {
         false
     }
 
-    fn archive_promote_and_prune_locked(
+    /// The recorder for an archive that is a local directory: copy every closed market segment
+    /// that has no receipt for its sealed bytes into `archive_dir`, check the copy, and leave
+    /// its receipt. Returns the indices archived. Copies run without the tape lock; a segment
+    /// compacted while it was being copied gets a receipt for bytes the writer no longer seals,
+    /// which frees nothing, and is archived again on the next call.
+    pub fn archive_closed_to(&self, archive_dir: &Path) -> io::Result<Vec<u64>> {
+        let (dir, candidates) = {
+            let guard = self.inner.lock().expect("tape mutex poisoned");
+            let open = guard.market_segment_index;
+            let mut candidates = Vec::new();
+            for (idx, path) in list_segments(&guard.dir)? {
+                if idx >= open || guard.retention.pruned_segments.contains(&idx) {
+                    continue;
+                }
+                let sealed = match guard.retention.sealed_markets.get(&idx) {
+                    Some((sha, bytes, _)) => Some((*sha, *bytes)),
+                    None => guard
+                        .retention
+                        .prefix_markets
+                        .get(&idx)
+                        .map(|s| (s.file_sha256, s.file_bytes)),
+                };
+                let receipted = read_archive_receipt(&guard.dir, &market_segment_name(idx))?
+                    .map(|r| (r.sha256, r.bytes));
+                if sealed.is_some() && sealed != receipted {
+                    candidates.push((idx, path));
+                }
+            }
+            (guard.dir.clone(), candidates)
+        };
+        fs::create_dir_all(archive_dir)?;
+        let mut archived = Vec::new();
+        for (idx, path) in candidates {
+            let file_name = market_segment_name(idx);
+            let staged = archive_dir.join(format!("{file_name}.archive.tmp"));
+            let dest = archive_dir.join(&file_name);
+            match fs::copy(&path, &staged) {
+                Ok(_) => {}
+                // Pruned on an earlier receipt between the listing and the copy.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+            flush_process(&File::open(&staged)?)?;
+            let (sha256, bytes) = hash_file(&staged)?;
+            fs::rename(&staged, &dest)?;
+            sync_parent_dir(&dest)?;
+            let uri = format!("file://{}", dest.display());
+            write_archive_receipt(&dir, &file_name, &uri, bytes, &sha256)?;
+            archived.push(idx);
+        }
+        Ok(archived)
+    }
+
+    /// Remove every closed market segment that the recorder has archived and no local reader
+    /// still needs, and return their indices.
+    ///
+    /// A segment goes only when all three hold: its `archive/<file>.receipt` names exactly the
+    /// bytes this writer sealed (same SHA-256, same length), every sequence number in it is
+    /// below `below` (the cut every local reader has passed), and no evidence pin covers it as a
+    /// range. Individually pinned records are first copied into `retention.zst`. The durable
+    /// `SegmentPruned` receipt, carrying the archive's address, is written before the unlink.
+    pub fn prune_archived(&self, below: Seq) -> io::Result<Vec<u64>> {
+        let mut guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.ensure_writable()?;
+        let open = guard.market_segment_index;
+        let mut pruned = Vec::new();
+        for (idx, path) in list_segments(&guard.dir)? {
+            if idx >= open || guard.retention.pruned_segments.contains(&idx) {
+                continue;
+            }
+            let sealed = match guard.retention.sealed_markets.get(&idx) {
+                Some((sha, bytes, runs)) => runs.iter().map(|r| r.end_inclusive).max().map(|max| (*sha, *bytes, max)),
+                None => guard
+                    .retention
+                    .prefix_markets
+                    .get(&idx)
+                    .map(|s| (s.file_sha256, s.file_bytes, s.max_seq)),
+            };
+            let Some((file_sha256, file_bytes, max_seq)) = sealed else {
+                continue;
+            };
+            if max_seq >= below.0 {
+                continue;
+            }
+            let Some(receipt) = read_archive_receipt(&guard.dir, &market_segment_name(idx))? else {
+                continue;
+            };
+            if receipt.sha256 != file_sha256 || receipt.bytes != file_bytes {
+                // The recorder archived other bytes under this name (the row form, before
+                // compaction). It archives the sealed bytes next; until then the file stays.
+                continue;
+            }
+            if Self::promote_and_prune_locked(
+                &mut guard,
+                idx,
+                &path,
+                (file_sha256, file_bytes),
+                receipt.uri,
+            )? {
+                pruned.push(idx);
+            }
+        }
+        Ok(pruned)
+    }
+
+    fn promote_and_prune_locked(
         guard: &mut Inner,
         seg_idx: u64,
         seg_path: &Path,
-    ) -> io::Result<()> {
+        (file_sha256, file_bytes): ([u8; 32], u64),
+        archived_uri: String,
+    ) -> io::Result<bool> {
         if Self::segment_intersects_range_pins(guard, seg_idx) {
-            return Ok(());
+            return Ok(false);
         }
-        let (file_sha256, file_bytes) = hash_file(seg_path)?;
-
-        // 1. Optional durable archival with SHA-256 verification before local pruning.
-        let archived_uri = if let Some(ref archive_dir) = guard.config.archive_dir {
-            fs::create_dir_all(archive_dir)?;
-            let file_name = market_segment_name(seg_idx);
-            let tmp_dest = archive_dir.join(format!("{file_name}.archive.tmp"));
-            let final_dest = archive_dir.join(&file_name);
-            if tmp_dest.exists() {
-                let _ = fs::remove_file(&tmp_dest);
-            }
-            fs::copy(seg_path, &tmp_dest)?;
-            {
-                let f = File::open(&tmp_dest)?;
-                flush_process(&f)?;
-            }
-            let (copied_sha, copied_bytes) = hash_file(&tmp_dest)?;
-            if copied_sha != file_sha256 || copied_bytes != file_bytes {
-                let _ = fs::remove_file(&tmp_dest);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("archival SHA-256 verification mismatch for {file_name}"),
-                ));
-            }
-            fs::rename(&tmp_dest, &final_dest)?;
-            sync_parent_dir(&final_dest)?;
-            Some(final_dest.to_string_lossy().into_owned())
-        } else {
-            None
-        };
 
         // 2. Promote any sparse individual `EvidencePin` envelopes verbatim into retention.zst
         //    before unlinking; if an uncached legacy segment turns out to intersect a compact
@@ -1737,7 +1870,7 @@ impl TapeWriter {
                     runs.insert_seq(env.seq);
                 }
                 guard.closed_market_runs.insert(seg_idx, runs);
-                return Ok(());
+                return Ok(false);
             }
             let mut unpinned = SeqRuns::new();
             for env in envs {
@@ -1771,7 +1904,7 @@ impl TapeWriter {
             segment_index: seg_idx,
             file_sha256,
             file_bytes,
-            archived_uri,
+            archived_uri: Some(archived_uri),
             seq_runs: unpinned_runs.to_vec(),
         };
         append_retention_durable(&dir, &mut guard.retention_writer, &pruned_rec)?;
@@ -1781,7 +1914,7 @@ impl TapeWriter {
         // 4. Unlink local rolling segment and sync parent directory.
         fs::remove_file(seg_path)?;
         sync_parent_dir(seg_path)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Flush buffered zstd blocks on both open stores so external readers see the latest append.
@@ -1830,12 +1963,6 @@ impl TapeWriter {
     pub fn market_segment_index(&self) -> u64 {
         let guard = self.inner.lock().expect("tape mutex poisoned");
         guard.market_segment_index
-    }
-
-    /// How many closed rolling market segments this tape keeps locally (`None` = keep all).
-    pub fn retained_closed_segments(&self) -> Option<usize> {
-        let guard = self.inner.lock().expect("tape mutex poisoned");
-        guard.config.retain_closed_segments
     }
 
     /// Append a permanent durable `Stopped` record, seal both active zstd segments cleanly, wait
@@ -3008,6 +3135,19 @@ mod tests {
     use crate::record::{Direction, DispatchStatus};
     use std::io::Write;
 
+    /// What a recorder does for one sealed file: keep its bytes elsewhere and leave the receipt.
+    fn archive_as_recorder(dir: &Path, arch: &Path, file_name: &str) {
+        fs::create_dir_all(arch).expect("archive dir");
+        fs::copy(dir.join(file_name), arch.join(file_name)).expect("store object");
+        let (sha, bytes) = hash_file(&dir.join(file_name)).expect("hash");
+        write_receipt(dir, arch, file_name, &sha, bytes);
+    }
+
+    fn write_receipt(dir: &Path, arch: &Path, file_name: &str, sha: &[u8; 32], bytes: u64) {
+        let uri = format!("file://{}", arch.join(file_name).display());
+        write_archive_receipt(dir, file_name, &uri, bytes, sha).expect("receipt");
+    }
+
     fn fresh_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "semarb-tape-{tag}-{}-{}",
@@ -3060,8 +3200,6 @@ mod tests {
             max_segment_bytes: 512 * 1024,
             rolling_segment_bytes: None,
             compact_rolling: false,
-            retain_closed_segments: None,
-            archive_dir: None,
             blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, config).expect("open tape");
@@ -3358,8 +3496,6 @@ mod tests {
             max_segment_bytes: 16 * 1024,
             rolling_segment_bytes: None,
             compact_rolling: false,
-            retain_closed_segments: Some(1),
-            archive_dir: Some(arch.clone()),
             blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, config.clone()).expect("open");
@@ -3397,13 +3533,31 @@ mod tests {
                 &[e1_pinned.seq],
             )
             .expect("intent");
-        // Seq 4 & 5: two more rolling segments forcing seg_00000000 to be archived & pruned!
+        // Seq 4 & 5: two more rolling segments, so seg_00000000 and seg_00000001 are closed.
         let _e4 = writer
             .append_with_class(rolling_frame("seg1-a", 18_000), StorageClass::Rolling)
             .expect("seg1");
         let _e5 = writer
             .append_with_class(rolling_frame("seg2-a", 18_000), StorageClass::Rolling)
             .expect("seg2");
+
+        // Nothing is pruned until the recorder has left a receipt.
+        let head = writer.next_seq();
+        assert!(writer.prune_archived(head).expect("prune").is_empty());
+        archive_as_recorder(&dir, &arch, "seg_00000000.zst");
+        // A receipt for other bytes under the same name frees nothing.
+        let (sha1, bytes1) = hash_file(&dir.join("seg_00000001.zst")).expect("hash seg1");
+        fs::copy(dir.join("seg_00000001.zst"), arch.join("seg_00000001.zst")).expect("store");
+        write_receipt(&dir, &arch, "seg_00000001.zst", &sha1, bytes1 + 1);
+        // seg_00000000 holds seqs 1 and 2: a local reader that has not passed 2 keeps it.
+        assert!(writer.prune_archived(Seq(2)).expect("prune").is_empty());
+        assert_eq!(writer.prune_archived(head).expect("prune"), vec![0]);
+        assert!(dir.join("seg_00000001.zst").exists());
+        write_receipt(&dir, &arch, "seg_00000001.zst", &sha1, bytes1);
+        assert_eq!(writer.prune_archived(head).expect("prune"), vec![1]);
+        // seg_00000002 is closed too and has no receipt, so it stays.
+        assert!(writer.prune_archived(writer.next_seq()).expect("prune").is_empty());
+        assert!(dir.join("seg_00000002.zst").exists());
         writer.close("done").expect("close");
 
         let mut live_envs = Vec::new();
@@ -3412,7 +3566,7 @@ mod tests {
         }
         assert_eq!(live_envs.len(), 7); // 0..=6 (Stopped at 6)
 
-        // seg_00000000 and seg_00000001 must have been pruned locally and archived cleanly.
+        // seg_00000000 and seg_00000001 are gone locally and whole in the archive.
         assert!(!dir.join("seg_00000000.zst").exists());
         assert!(arch.join("seg_00000000.zst").exists());
 
@@ -3754,8 +3908,6 @@ mod tests {
             max_segment_bytes: 256,
             rolling_segment_bytes: None,
             compact_rolling: false,
-            retain_closed_segments: None,
-            archive_dir: None,
             blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, cfg.clone()).expect("open");
@@ -4000,8 +4152,6 @@ mod tests {
             max_segment_bytes: 64 * 1024,
             rolling_segment_bytes: Some(24 * 1024),
             compact_rolling: true,
-            retain_closed_segments: None,
-            archive_dir: None,
             blob_dir: None,
         };
         let writer = TapeWriter::open(&dir, cfg.clone()).expect("open");
@@ -4274,8 +4424,6 @@ mod tests {
             max_segment_bytes: 64 * 1024,
             rolling_segment_bytes: Some(8 * 1024),
             compact_rolling: true,
-            retain_closed_segments: Some(1),
-            archive_dir: Some(arch.clone()),
             blob_dir: None,
         };
         let writer2 = TapeWriter::open(&dir, cfg_prune.clone()).expect("o1 reopen");
@@ -4283,7 +4431,7 @@ mod tests {
             writer2.next_seq().0,
             u64::try_from(expected.len() + 1).expect("next")
         );
-        // Append enough rolling frames to force rotation + pruning of compacted seg_00000000.zst.
+        // Append rolling frames, then prune the compacted seg_00000000.zst on its receipt.
         let mut extra = Vec::new();
         for k in 0..40u64 {
             extra.push((
@@ -4293,6 +4441,11 @@ mod tests {
             ));
         }
         writer2.append_batch_stamped(extra).expect("post-reopen batch");
+        archive_as_recorder(&dir, &arch, "seg_00000000.zst");
+        assert_eq!(
+            writer2.prune_archived(writer2.next_seq()).expect("prune"),
+            vec![0]
+        );
         writer2.close("reopen-close").expect("close2");
 
         // Replaying with archive MUST reconstruct every single record from Seq(0) bit-for-bit,
@@ -4440,10 +4593,9 @@ mod tests {
             max_segment_bytes: 64 * 1024,
             rolling_segment_bytes: Some(2048),
             compact_rolling: false,
-            retain_closed_segments: Some(1),
-            archive_dir: None,
             blob_dir: None,
         };
+        let arch = fresh_dir("prefix-pin-arch");
         let writer = TapeWriter::open(&dir, cfg).expect("open");
         assert_eq!(writer.durable_contiguous_watermark(), None);
 
@@ -4516,7 +4668,16 @@ mod tests {
                 )
                 .expect("post rolling");
         }
+        // The recorder archives every closed segment, the range-pinned first one included.
+        // Pruning removes the unpinned ones and leaves the pinned one on disk.
+        let archived = writer.archive_closed_to(&arch).expect("archive");
+        assert!(archived.contains(&0));
+        let pruned = writer.prune_archived(writer.next_seq()).expect("prune");
+        assert!(!pruned.is_empty() && !pruned.contains(&0));
+        // Everything closed is receipted, so a second pass has nothing to archive.
+        assert!(writer.archive_closed_to(&arch).expect("archive").is_empty());
         writer.close("done").expect("close");
+        let _ = fs::remove_dir_all(&arch);
 
         // Replay MUST contain EVERY single seq in [0..=7] verbatim (including intervening
         // Seq 5 and Seq 6 after cut=4 up to physical append Seq 7!) kept intact on disk via
