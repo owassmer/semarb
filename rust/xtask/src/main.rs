@@ -1614,7 +1614,7 @@ fn cmd_gate(
 }
 
 const ROADMAP_LOCK_SHA256: &str =
-    "036698ee8d9a7ffb157b59bf2b218aa1a84770cb3b28c4add386aa55358a043f";
+    "a92c61c26a62c19de3b35d6f023891a6dea092c63e261dd9c968b08f0e69a94a";
 
 const TRACK_ITEM_IDS: &[&str] = &[
     "B1", "B2", "B3", "C1", "C2", "C3", "D1", "D2", "D3", "D4", "E1", "E2", "E3", "F1", "F2",
