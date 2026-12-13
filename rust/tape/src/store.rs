@@ -2740,7 +2740,22 @@ impl TapeReader {
     /// enforces strict contiguity within the requested run from `began_seq` onward (making zero
     /// coverage assertions about runs preceding `began_seq`).
     pub fn open_at_run(dir: &Path, began_seq: Seq) -> io::Result<Self> {
-        let mut reader = Self::open_inner(dir, None, None)?;
+        Self::open_inner(dir, None, None)?.at_run(began_seq)
+    }
+
+    /// [`Self::open_at_run`], reading at most `max_rolling` rolling records. With 0 it reads the
+    /// run's permanent records alone and opens no market segment, which is all a ledger-only
+    /// copy of a tape holds; the rolling records it leaves out are gaps it expects.
+    pub fn open_at_run_with_rolling_limit(
+        dir: &Path,
+        began_seq: Seq,
+        max_rolling: u64,
+    ) -> io::Result<Self> {
+        Self::open_inner(dir, None, Some(max_rolling))?.at_run(began_seq)
+    }
+
+    fn at_run(self, began_seq: Seq) -> io::Result<Self> {
+        let mut reader = self;
         let target = began_seq.0;
 
         // 1. Seek permanent ledger cursor via VerifiedPrefix + sealed `seq_runs` receipts to the
@@ -2851,11 +2866,15 @@ impl TapeReader {
 
         // 4. Advance rolling market cursor past any records `< began_seq` and drop earlier
         //    promoted records so `read_next()` begins strictly at `began_seq`.
-        while let Some(env) = reader.market.next_envelope(
-            &reader.retention.pruned_segments,
-            &reader.retention.pruned_segment_info,
-            false,
-        )? {
+        while !reader.rolling_capped() {
+            let Some(env) = reader.market.next_envelope(
+                &reader.retention.pruned_segments,
+                &reader.retention.pruned_segment_info,
+                false,
+            )?
+            else {
+                break;
+            };
             if env.seq < began_seq {
                 continue;
             }
@@ -5014,6 +5033,32 @@ mod tests {
             saw_gap_err,
             "open_at_run MUST fail closed on an unaccounted gap inside the requested run"
         );
+
+        // That copy now holds run 1's permanent records and none of its rolling ones, with no
+        // receipts: a ledger-only copy. Capped at zero rolling records, the reader starts at the
+        // run and yields exactly what a capped read of the whole tape yields from there on.
+        let ledgers = |mut reader: TapeReader| {
+            let mut seqs = Vec::new();
+            while let Some(env) = reader.read_next().expect("capped read") {
+                seqs.push(env.seq.0);
+            }
+            seqs
+        };
+        let from_run = ledgers(
+            TapeReader::open_at_run_with_rolling_limit(&dir_noreceipt, run1_began_seq, 0)
+                .expect("open at run, capped"),
+        );
+        let whole = ledgers(TapeReader::open_with_rolling_limit(&dir_noreceipt, 0).expect("capped"));
+        assert_eq!(from_run, [5, 9, 10]);
+        assert_eq!(
+            from_run,
+            whole
+                .into_iter()
+                .filter(|seq| *seq >= run1_began_seq.0)
+                .collect::<Vec<_>>()
+        );
+        // The cap does not relax what a run is: a sequence that is not a run boundary is refused.
+        assert!(TapeReader::open_at_run_with_rolling_limit(&dir_noreceipt, Seq(9), 0).is_err());
         let _ = fs::remove_dir_all(&dir_noreceipt);
         let _ = fs::remove_dir_all(&dir);
     }
