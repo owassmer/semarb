@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Cut a release from a commit the gate has passed, and start it beside the running capture.
+
+    release.py stage  HOST SHA
+    release.py start  HOST SHA --said WORDS --at WHEN --given-in WHERE --acting ORIGIN...
+    release.py status HOST
+    release.py retire HOST --unit NAME --stop-file PATH [--confirm]
+
+HOST is a file under deploy/hosts: where the gate builds, where the desk runs, the bucket
+between them, and what a release contains. Nothing about a host is stated in this file.
+
+stage changes no running process. It requires the commit's release-gate verdict, has the
+runner build each binary once, lays the release out on the gate from the runner's own mirror
+(binaries, launcher, recorder, source declarations, units), writes the manifest every file
+is pinned by, and unpacks it on the desk under its commit, checking every file against the
+manifest there.
+
+start begins a new tape beside whatever is recording: a fresh tape directory, the mandate
+as it was given (with no tape digest, which capture accepts only on a tape that very run
+begins), the launcher's own --check, then the unit. It reads the digest of the tape's first
+envelope from capture's start line and pins the mandate to it for every later start. The
+new unit's memory ceiling is what the running capture leaves, so the recording of record
+cannot be starved by it; retire lifts that ceiling.
+
+retire stops the old capture by its own stop file, once someone has read what the new tape
+holds (status) and says so with --confirm.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def manifest(files: dict[str, bytes]) -> bytes:
+    """The release manifest: one line per file, `sha256  name`, by name."""
+    for name in files:
+        parts = Path(name).parts
+        if not parts or Path(name).is_absolute() or '..' in parts or '\n' in name:
+            raise ValueError(f'not a release name: {name!r}')
+    return ''.join(f'{hashlib.sha256(files[name]).hexdigest()}  {name}\n'
+                   for name in sorted(files)).encode()
+
+
+def run(argv, *, stdin: bytes | None = None, check: bool = True) -> str:
+    done = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, check=False)
+    if check and done.returncode != 0:
+        raise SystemExit(f'failed ({done.returncode}): {shlex.join(map(str, argv[:6]))} ...')
+    return done.stdout.decode()
+
+
+def on_gate(host, script: str, *args: str) -> str:
+    gate = host['gate']
+    return run(['ssh', '-i', os.path.expanduser(gate['key']), '-o', 'BatchMode=yes', gate['ssh'],
+                'python3', '-IS', '-', *args], stdin=script.encode())
+
+
+def on_desk(host, script: str, *args: str) -> str:
+    desk = host['desk']
+    command = shlex.join(['sudo', 'python3', '-IS', '-', *args])
+    return run(['gcloud', 'compute', 'ssh', desk['instance'], '--project', desk['project'],
+                '--zone', desk['zone'], '--command', command], stdin=script.encode())
+
+
+def ci(*args: str) -> str:
+    return run([sys.executable, str(REPO / '.agents' / 'tools' / 'ci.py'), *args])
+
+
+# Runs on the gate: lay the release out from the runner's mirror and its built binaries.
+ASSEMBLE = r'''
+import hashlib, json, os, shutil, subprocess, sys, tarfile, io
+from pathlib import Path
+host, sha = json.loads(sys.argv[1]), sys.argv[2]
+gate = host['gate']
+out = Path(gate['staging']) / sha
+shutil.rmtree(out, ignore_errors=True)
+out.mkdir(parents=True)
+def show(path):
+    return subprocess.run(['git', '--git-dir', gate['mirror'], 'show', f'{sha}:{path}'],
+                          stdout=subprocess.PIPE, check=True).stdout
+def tree(path):
+    names = subprocess.run(['git', '--git-dir', gate['mirror'], 'ls-tree', '-r', '--name-only', sha, path + '/'],
+                           stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()
+    if not names:
+        raise SystemExit(f'the commit has no {path}')
+    return names
+files = {}
+for name, path in host['files'].items():
+    files[name] = show(path)
+for name, path in host['trees'].items():
+    for source in tree(path):
+        files[name + source[len(path):]] = show(source)
+for binary in host['binaries']:
+    built = Path(gate['bins']) / sha[:12] / binary['name']
+    data = built.read_bytes()
+    stated = Path(str(built) + '.sha256').read_text().split()[0]
+    if hashlib.sha256(data).hexdigest() != stated:
+        raise SystemExit(f'{built} is not the file its receipt names')
+    files[binary['name']] = data
+lines = manifest(files)
+executable = {b['name'] for b in host['binaries']}
+for name, data in files.items():
+    path = out / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o700 if name in executable else 0o600)
+(out / 'binaries.sha256').write_bytes(lines)
+archive = Path(gate['staging']) / f'{sha}.tar'
+with tarfile.open(archive, 'w') as tar:
+    tar.add(out, arcname=sha)
+target = f"{host['bucket']['staging']}/{sha}.tar"
+subprocess.run(['gcloud', 'storage', 'cp', '--quiet', str(archive), target], check=True,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(json.dumps({'manifest': hashlib.sha256(lines).hexdigest(), 'files': len(files), 'archive': target}))
+'''
+
+# Runs on the desk as root: unpack under the commit and hold every file to the manifest.
+UNPACK = r'''
+import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile
+from pathlib import Path
+host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+os.umask(0o077)
+releases = Path(host['desk']['releases'])
+final = releases / sha
+with tempfile.TemporaryDirectory(dir=releases) as scratch:
+    archive = Path(scratch) / 'release.tar'
+    subprocess.run(['gcloud', 'storage', 'cp', '--quiet', f"{host['bucket']['staging']}/{sha}.tar", str(archive)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with tarfile.open(archive) as tar:
+        for member in tar.getmembers():
+            parts = Path(member.name).parts
+            if (not (member.isreg() or member.isdir()) or Path(member.name).is_absolute()
+                    or '..' in parts or parts[:1] != (sha,)):
+                raise SystemExit(f'not a release member: {member.name}')
+        tar.extractall(scratch)
+    root = Path(scratch) / sha
+    lines = (root / 'binaries.sha256').read_bytes()
+    if hashlib.sha256(lines).hexdigest() != digest:
+        raise SystemExit('the manifest is not the one the gate wrote')
+    named = {}
+    for line in lines.decode().splitlines():
+        want, _, name = line.partition('  ')
+        named[name] = want
+    found = {p.relative_to(root).as_posix() for p in root.rglob('*') if not p.is_dir()} - {'binaries.sha256'}
+    if found != set(named):
+        raise SystemExit(f'files and manifest differ: {sorted(found ^ set(named))}')
+    for name, want in named.items():
+        path = root / name
+        if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != want:
+            raise SystemExit(f'not the file the manifest names: {name}')
+    executable = {b['name'] for b in host['binaries']}
+    for name in named:
+        (root / name).chmod(0o700 if name in executable else 0o600)
+    if final.exists():
+        shutil.rmtree(final)
+    os.rename(root, final)
+print(json.dumps({'release': str(final), 'files': len(named)}))
+'''
+
+# Runs on the desk as root: a new tape, its configuration, the launcher's check, the units.
+START = r'''
+import hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+host, sha, digest, mandate, genesis = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5]
+os.umask(0o077)
+desk = host['desk']
+root, config = Path(desk['root']), Path(desk['root']) / 'config'
+release = Path(desk['releases']) / sha
+def sh(*argv, check=True):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def meminfo(field):
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith(field + ':'):
+            return int(line.split()[1]) * 1024
+    raise SystemExit(f'no {field}')
+if sha256(release / 'binaries.sha256') != digest:
+    raise SystemExit('the staged release is not the one named')
+if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() == 'active':
+    raise SystemExit('semarb-capture is already running; retire it or stop it first')
+tape = root / f'tape-{genesis}'
+tape.mkdir()
+# The ring is what the box spares for a reader that falls behind: the largest power of two
+# within a sixteenth of its memory.
+ring_bytes = 1 << ((meminfo('MemTotal') // 16).bit_length() - 1)
+bus = f'/dev/shm/semarb-{tape.name}.ring={ring_bytes}'
+mandate = dict(mandate, tape=str(tape))
+mandate_path = config / 'mandate.json'
+if mandate_path.exists():
+    os.replace(mandate_path, config / f'mandate.json.before-{genesis}')
+mandate_path.write_text(json.dumps(mandate, sort_keys=True))
+def environment(mandate_digest):
+    return ''.join(f'{k}={v}\n' for k, v in {
+        'SEMARB_TAPE': tape,
+        'SEMARB_RELEASE_SHA256': digest,
+        'SEMARB_SOURCES_SHA256': sha256(config / 'sources.json'),
+        'SEMARB_DISK_FLOOR_BYTES': host['disk_floor']['bytes'],
+        'SEMARB_BUS': bus,
+        'SEMARB_MANDATE_ARGS': f'--mandate {mandate_path} --mandate-sha256 {mandate_digest}',
+    }.items())
+(config / 'capture.env').write_text(environment(sha256(mandate_path)))
+(config / 'recorder.env').write_text(
+    f"SEMARB_TAPE_ARCHIVE={host['bucket']['tapes']}/{tape.name}\nSEMARB_BLOB_ARCHIVE={host['bucket']['blobs']}\n")
+current = Path(desk['current'])
+staged = current.with_name(current.name + '.next')
+if staged.is_symlink():
+    staged.unlink()
+staged.symlink_to(release)
+os.replace(staged, current)
+checked = subprocess.run(
+    ['/usr/bin/python3', '-IS', str(current / 'start_capture.py'), str(current), str(tape),
+     str(config / 'demand.json'), '--release-sha256', digest, '--sources', str(config / 'sources.json'),
+     '--sources-sha256', sha256(config / 'sources.json'), '--bindings', '/run/semarb/secrets.json',
+     '--bindings', str(config / 'broker.json'), '--stop-file', str(tape / 'stop'),
+     '--floor', str(host['disk_floor']['bytes']), '--bus', bus,
+     '--mandate', str(mandate_path), '--mandate-sha256', sha256(mandate_path), '--check'],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if checked.returncode != 0:
+    raise SystemExit(f'the launcher refuses this configuration: {checked.stderr.decode().strip()[-600:]}')
+# While another capture records on this box, the new one may use what that one leaves, with
+# room for the running one to double.
+units = Path(desk['units'])
+others = 0
+for line in sh('systemctl', 'list-units', '--type=service', '--state=active', '--no-legend', 'semarb-capture*').splitlines():
+    name = line.split()[0]
+    if name != 'semarb-capture.service':
+        others += int(Path(f'/sys/fs/cgroup/system.slice/{name}/memory.current').read_text())
+dropin = units / 'semarb-capture.service.d'
+dropin.mkdir(exist_ok=True)
+ceiling = meminfo('MemTotal') - 2 * others
+(dropin / 'beside.conf').write_text(f'[Service]\nMemoryMax={ceiling}\n' if others else '')
+for unit in sorted((release / 'systemd').glob('*.service')):
+    target = units / unit.name
+    if target.is_symlink():
+        target.unlink()
+    target.write_bytes(unit.read_bytes())
+    target.chmod(0o644)
+sh('systemctl', 'daemon-reload')
+log = root / 'capture.log'
+before = log.stat().st_size if log.exists() else 0
+sh('systemctl', 'start', 'semarb-capture')
+first = None
+deadline = time.monotonic() + 120
+while first is None and time.monotonic() < deadline:
+    time.sleep(1)
+    if log.exists():
+        with log.open('rb') as f:
+            f.seek(before)
+            found = re.search(rb'capture: tape (\S+) first envelope sha256 ([0-9a-f]{64})', f.read())
+        if found and found.group(1).decode() == str(tape):
+            first = found.group(2).decode()
+    if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() == 'failed':
+        break
+if first is None:
+    raise SystemExit('capture did not state its tape: ' + sh('tail', '-n', '20', str(root / 'capture.err'), check=False)[-900:])
+mandate_path.write_text(json.dumps(dict(mandate, tape_sha256=first), sort_keys=True))
+(config / 'capture.env').write_text(environment(sha256(mandate_path)))
+sh('systemctl', 'enable', 'semarb-capture', 'semarb-recorder', 'semarb-order-audit')
+sh('systemctl', 'start', 'semarb-recorder', 'semarb-order-audit')
+print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'memory_ceiling': ceiling if others else None,
+                  'capture': sh('systemctl', 'is-active', 'semarb-capture', check=False).strip(),
+                  'recorder': sh('systemctl', 'is-active', 'semarb-recorder', check=False).strip(),
+                  'order_audit': sh('systemctl', 'is-active', 'semarb-order-audit', check=False).strip()}))
+'''
+
+# Runs on the desk as root: what each capture is doing and what the new tape holds.
+STATUS = r'''
+import json, subprocess, sys
+from pathlib import Path
+host = json.loads(sys.argv[1])
+def sh(*argv):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False).stdout.decode().strip()
+out = {'units': {}}
+for line in sh('systemctl', 'list-units', '--type=service', '--all', '--no-legend', 'semarb-*').splitlines():
+    name = line.split()[0].lstrip('●').strip() or line.split()[1]
+    shown = sh('systemctl', 'show', name, '-p', 'ActiveState', '-p', 'NRestarts', '-p', 'MainPID', '-p', 'MemoryCurrent', '-p', 'ActiveEnterTimestamp')
+    out['units'][name] = dict(pair.split('=', 1) for pair in shown.splitlines() if '=' in pair)
+env = Path(host['desk']['root']) / 'config' / 'capture.env'
+if env.exists():
+    tape = dict(line.split('=', 1) for line in env.read_text().splitlines())['SEMARB_TAPE']
+    out['tape'] = tape
+    out['tape_bytes'] = int(sh('du', '-sb', tape).split()[0])
+    out['count'] = sh(str(Path(host['desk']['current']) / 'desk'), 'count', tape)[-1500:]
+out['cpu_pressure'] = Path('/proc/pressure/cpu').read_text().splitlines()[0]
+out['disk'] = sh('df', '-h', host['desk']['root']).splitlines()[-1]
+print(json.dumps(out, indent=1))
+'''
+
+# Runs on the desk as root: stop another capture by its own stop file and lift the ceiling.
+RETIRE = r'''
+import json, subprocess, sys, time
+from pathlib import Path
+host, unit, stop = json.loads(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+def sh(*argv):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False).stdout.decode().strip()
+if sh('systemctl', 'is-active', 'semarb-capture') != 'active':
+    raise SystemExit('the new capture is not running; the old one stays')
+stop.touch()
+deadline = time.monotonic() + 180
+while sh('systemctl', 'is-active', unit) == 'active' and time.monotonic() < deadline:
+    time.sleep(1)
+state = sh('systemctl', 'is-active', unit)
+if state == 'active':
+    raise SystemExit(f'{unit} did not stop on its stop file')
+sh('systemctl', 'disable', unit)
+ceiling = Path(host['desk']['units']) / 'semarb-capture.service.d' / 'beside.conf'
+ceiling.write_text('')
+sh('systemctl', 'daemon-reload')
+sh('systemctl', 'set-property', '--runtime', 'semarb-capture', 'MemoryMax=90%')
+print(json.dumps({'retired': unit, 'state': state, 'capture': sh('systemctl', 'is-active', 'semarb-capture')}))
+'''
+
+
+def stage(host, sha: str) -> dict:
+    verdict = json.loads(ci('--release-gate', '--status', sha, '--json'))
+    if verdict.get('state') != 'done' or verdict['verdict'].get('exit_code') != 0:
+        raise SystemExit(f'no passing release-gate verdict for {sha}')
+    for binary in host['binaries']:
+        ci('build', binary['name'], sha, '-p', binary['package'])
+    # The gate writes the manifest with this file's own definition of it.
+    assemble = inspect.getsource(manifest) + ASSEMBLE
+    assembled = json.loads(on_gate(host, assemble, json.dumps(host), sha))
+    unpacked = json.loads(on_desk(host, UNPACK, json.dumps(host), sha, assembled['manifest']))
+    return {'sha': sha, **assembled, **unpacked}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('stage', 'start', 'status', 'retire'):
+        sub = commands.add_parser(name)
+        sub.add_argument('host', type=Path)
+        if name in ('stage', 'start'):
+            sub.add_argument('sha')
+        if name == 'start':
+            sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
+            sub.add_argument('--said', required=True)
+            sub.add_argument('--at', required=True)
+            sub.add_argument('--given-in', required=True)
+            sub.add_argument('--acting', required=True, nargs='+')
+            sub.add_argument('--genesis', required=True, help='the new tape directory suffix, a UTC time')
+        if name == 'retire':
+            sub.add_argument('--unit', required=True)
+            sub.add_argument('--stop-file', required=True)
+            sub.add_argument('--confirm', action='store_true')
+    args = parser.parse_args()
+    host = json.loads(args.host.read_bytes())
+    if args.command == 'stage':
+        sha = run(['git', '-C', str(REPO), 'rev-parse', '--verify', f'{args.sha}^{{commit}}']).strip()
+        print(json.dumps(stage(host, sha), indent=1))
+    elif args.command == 'start':
+        mandate = {'said': args.said, 'at': args.at, 'given_in': args.given_in, 'acting': args.acting}
+        print(on_desk(host, START, json.dumps(host), args.sha, args.manifest, json.dumps(mandate), args.genesis).strip())
+    elif args.command == 'status':
+        print(on_desk(host, STATUS, json.dumps(host)).strip())
+    else:
+        if not args.confirm:
+            raise SystemExit('read `release.py status` for the new tape first, then pass --confirm')
+        print(on_desk(host, RETIRE, json.dumps(host), args.unit, args.stop_file).strip())
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

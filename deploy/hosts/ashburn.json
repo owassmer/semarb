@@ -1,0 +1,42 @@
+{
+  "gate": {
+    "ssh": "owenwassmer@35.196.244.215",
+    "key": "~/.ssh/google_compute_engine",
+    "mirror": "/work/ci/repo.git",
+    "bins": "/work/ci/bins",
+    "staging": "/work/data/releases"
+  },
+  "desk": {
+    "instance": "probe-2",
+    "project": "semarb-desk-1211",
+    "zone": "us-east4-a",
+    "releases": "/opt/semarb/releases",
+    "current": "/opt/semarb/current",
+    "root": "/data/operating",
+    "units": "/etc/systemd/system"
+  },
+  "bucket": {
+    "staging": "gs://semarb-desk-1211-tapes/scratch/releases",
+    "tapes": "gs://semarb-desk-1211-tapes/ashburn/tapes",
+    "blobs": "gs://semarb-desk-1211-tapes/ashburn/blobs"
+  },
+  "binaries": [
+    {"name": "capture", "package": "capture"},
+    {"name": "order_send", "package": "capture"},
+    {"name": "order_audit", "package": "capture"},
+    {"name": "desk", "package": "desk"}
+  ],
+  "files": {
+    "start_capture.py": "deploy/start_capture.py",
+    "recorder.py": ".agents/tools/recorder.py"
+  },
+  "trees": {
+    "rows/sources": "rows/sources",
+    "rows/evidence": "rows/evidence",
+    "systemd": "deploy/systemd"
+  },
+  "disk_floor": {
+    "bytes": 10737418240,
+    "states": "the free space on the tape's volume below which capture stops itself; the value this box has run with since 2026-12-12, not derived from a measured write rate"
+  }
+}
