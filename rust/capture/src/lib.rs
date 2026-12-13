@@ -533,6 +533,9 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
+    // Every capital-environment term this run declares, by origin.
+    let mut capital_laws: BTreeMap<String, Vec<(String, view::CapitalEnvironmentSpec)>> =
+        BTreeMap::new();
     let mut cycles=BTreeMap::new();
     if let Some((bundle, _)) = bundle {
         let _ = rate_governor.configure_from_term_events(&bundle.declarations);
@@ -540,6 +543,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             if let view::Event::VenueTermDeclared(term) = event {
                 if let VenueTermRule::FeedManifest(manifest) = &term.rule {
                     manifests.insert(term.origin.clone(), manifest.clone());
+                }
+                if let VenueTermRule::CapitalEnvironment(law) = &term.rule {
+                    capital_laws
+                        .entry(term.origin.clone())
+                        .or_default()
+                        .push((term.id.clone(), law.clone()));
                 }
                 if let VenueTermRule::CashHistoryStreams(history)=&term.rule {
                     if let Some(anchor)=&history.balance_stream {
@@ -695,7 +704,22 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 ))
             }
         };
-        if let Err(err) = orders::record_word(&writer, &word, run_id) {
+        // The account feeds this run reads for the origins the word acts on, each at the host
+        // its poller will use: the deployment's pinned host, else the one its manifest declares.
+        let mut acting_feeds = BTreeMap::new();
+        for origin in &word.acting {
+            let feeds_account = config.enable_feeds && config.credentials.get(origin).is_some();
+            let host = match config.host_overrides.get(origin) {
+                Some(pinned) if !pinned.is_empty() => Some(pinned.clone()),
+                Some(_) | None => manifests.get(origin).and_then(|m| m.rest_host.clone()),
+            };
+            if let (true, Some(host)) = (feeds_account, host) {
+                acting_feeds.insert(origin.clone(), host);
+            }
+        }
+        if let Err(err) = orders::check_acting_feeds(&word, &acting_feeds, &capital_laws)
+            .and_then(|()| orders::record_word(&writer, &word, run_id))
+        {
             return Err(cleanup_on_startup_error(
                 handles,
                 &stop,

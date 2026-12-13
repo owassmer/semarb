@@ -115,6 +115,52 @@ pub fn load_word(path: &Path) -> Result<WordSpec, String> {
     })
 }
 
+/// The balance that funds an order and the order itself are in one clearing environment. An
+/// order goes only to a host its venue's capital-environment term names as production
+/// ([`admit`]); this holds the other side once, where the word is accepted: for every origin
+/// the word acts on whose account feed this run reads, the feed's host is one that term names
+/// as production too. `feeds` is each acting origin's feed host in this run, and `laws` every
+/// capital-environment term the run declared, by origin. An acting origin with no feed in this
+/// run is delivered no balance and funds nothing, so nothing is asked of it.
+pub fn check_acting_feeds(
+    word: &WordSpec,
+    feeds: &BTreeMap<String, String>,
+    laws: &BTreeMap<String, Vec<(String, view::CapitalEnvironmentSpec)>>,
+) -> Result<(), String> {
+    for origin in &word.acting {
+        let Some(address) = feeds.get(origin) else {
+            continue;
+        };
+        let (host, _) = split_host_port(address, 443);
+        let declared = match laws.get(origin).map(Vec::as_slice) {
+            Some([one]) => one,
+            Some(_) | None => {
+                return Err(format!(
+                    "the word acts on {origin}, whose feed reads {host}, and no one \
+                     capital-environment term is declared for it"
+                ))
+            }
+        };
+        let (term, law) = declared;
+        match law.hosts.get(host).map(String::as_str) {
+            Some("production") => {}
+            Some(other) => {
+                return Err(format!(
+                    "the word acts on {origin}, whose feed reads {host}: {term} names that \
+                     host as {other}, not production"
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "the word acts on {origin}, whose feed reads {host}: {term} does not name \
+                     that host"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The identity of a custody tape: its first envelope, and the SHA-256 of that envelope's bytes,
 /// which is what a word names.
 pub fn tape_identity(writer: &TapeWriter) -> Result<(tape::record::Envelope, [u8; 32]), String> {
@@ -2373,6 +2419,64 @@ mod tests {
     use exact::name::{Agreement, Scoped, Source};
     use exact::schema::{Param, ParamValue};
     use view::{Event, RfqAction, RfqDetails, RfqLegSelection, Stamp};
+
+    /// A word whose acting origin is fed from a host the venue's term calls demo is refused,
+    /// with the origin, the host and the term; the same word on the production host is taken;
+    /// and an acting origin with no feed in the run is asked nothing.
+    #[test]
+    fn a_word_is_taken_only_where_each_acting_feed_reads_a_production_host() {
+        let word = WordSpec {
+            said: "trade".to_owned(),
+            at: "2026-12-13".to_owned(),
+            given_in: "test".to_owned(),
+            acting: vec!["kalshi".to_owned(), "ibkr".to_owned()],
+            tape: None,
+        };
+        let law = view::CapitalEnvironmentSpec {
+            statement_entity: None,
+            hosts: [("api.venue.example", "production"), ("demo.venue.example", "demo")]
+                .into_iter()
+                .map(|(host, environment)| (host.to_owned(), environment.to_owned()))
+                .collect(),
+            domain: "venue".to_owned(),
+        };
+        let laws: BTreeMap<_, _> =
+            [("kalshi".to_owned(), vec![("kalshi.capital_environment".to_owned(), law.clone())])]
+                .into_iter()
+                .collect();
+        let fed = |host: &str| -> BTreeMap<String, String> {
+            [("kalshi".to_owned(), host.to_owned())].into_iter().collect()
+        };
+        assert_eq!(check_acting_feeds(&word, &fed("api.venue.example"), &laws), Ok(()));
+        assert_eq!(check_acting_feeds(&word, &BTreeMap::new(), &laws), Ok(()));
+        assert_eq!(
+            check_acting_feeds(&word, &fed("demo.venue.example"), &laws),
+            Err("the word acts on kalshi, whose feed reads demo.venue.example: \
+                 kalshi.capital_environment names that host as demo, not production"
+                .to_owned())
+        );
+        assert_eq!(
+            check_acting_feeds(&word, &fed("other.example"), &laws),
+            Err("the word acts on kalshi, whose feed reads other.example: \
+                 kalshi.capital_environment does not name that host"
+                .to_owned())
+        );
+        // Two terms for one origin are no one law, and neither is none.
+        let twice: BTreeMap<_, _> = [(
+            "kalshi".to_owned(),
+            vec![("a".to_owned(), law.clone()), ("b".to_owned(), law)],
+        )]
+        .into_iter()
+        .collect();
+        for laws in [twice, BTreeMap::new()] {
+            assert_eq!(
+                check_acting_feeds(&word, &fed("api.venue.example"), &laws),
+                Err("the word acts on kalshi, whose feed reads api.venue.example, and no one \
+                     capital-environment term is declared for it"
+                    .to_owned())
+            );
+        }
+    }
 
     #[test]
     fn tws_transport_matches_only_decisive_order_frames() {
