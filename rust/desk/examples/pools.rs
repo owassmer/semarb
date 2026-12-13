@@ -1,9 +1,10 @@
-//! `pools TAPE [--max-rolling N]`: what the order gate's checks say of every pool on a recorded
-//! tape, before any particular order.
+//! `pools TAPE BLOBS [--max-rolling N]`: what the order gate's checks say of every pool on a
+//! recorded tape, before any particular order.
 //!
-//! It folds the tape's account, term and custody events (with `--max-rolling 0`, from its
-//! permanent records only, which is where they live) and leaves out listings, books, forecasts
-//! and governing documents, which no pool check reads and which are most of a fold's memory.
+//! It folds the tape whole (with `--max-rolling 0`, its permanent records, which is where
+//! accounts, terms, governing sources and custody live), reading governing bodies from the
+//! blob store BLOBS: conservation and the clearing domain both rest on retained governing
+//! sources, so a fold that leaves those out answers a different question.
 //! It prints one JSON line per pool: the conservation
 //! verdict, whether venue-reported cash net of open reserves funds a zero debit and what is
 //! left, whether the venue declares an order endpoint, the account's clearing domain and
@@ -32,18 +33,20 @@ fn decimal(q: &Q) -> String {
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let dir = args.next().ok_or("pools TAPE [--max-rolling N]")?;
+    let usage = "pools TAPE BLOBS [--max-rolling N]";
+    let dir = args.next().ok_or(usage)?;
     let dir = Path::new(&dir);
+    let blobs = args.next().ok_or(usage)?;
     let mut reader = match (args.next().as_deref(), args.next()) {
         (None, _) => TapeReader::open(dir),
         (Some("--max-rolling"), Some(n)) => TapeReader::open_with_rolling_limit(
             dir,
             n.parse().map_err(|_| format!("--max-rolling {n:?}"))?,
         ),
-        _ => return Err("pools TAPE [--max-rolling N]".into()),
+        _ => return Err(usage.into()),
     }
     .map_err(|err| err.to_string())?;
-    let mut fold = Fold::with_blob_store(BlobStore::for_tape_dir(dir));
+    let mut fold = Fold::with_blob_store(BlobStore::new(blobs.into()));
     // The first refused receipt of each origin since the last run boundary, and every refusal
     // on the tape by origin and channel.
     let mut gaps = BTreeMap::<String, (u64, String, String)>::new();
@@ -58,46 +61,7 @@ fn main() -> Result<(), String> {
         if records % 1_000_000 == 0 {
             eprintln!("pools: {records} records, seq {}", env.seq.0);
         }
-        let apart = match &env.record {
-            Record::Forecast { .. } => true,
-            Record::Frame { origin, channel, .. } => {
-                origin == "governing-document" || (origin == "issuer" && channel == "http/governing")
-            }
-            Record::Began { .. }
-            | Record::Stopped { .. }
-            | Record::OrderIntent { .. }
-            | Record::OrderOutcome { .. }
-            | Record::Word { .. }
-            | Record::EconomicDecision { .. } => false,
-        };
-        if apart {
-            let stamp = view::Stamp {
-                wall_ns: env.stamp.wall_ns,
-                monotonic_ns: env.stamp.monotonic_ns,
-            };
-            fold.view_mut().advance(env.seq.0, stamp);
-            continue;
-        }
-        let taken = fold.take_projected(&env, |event| {
-            matches!(
-                event,
-                view::Event::BalanceAttested { .. }
-                    | view::Event::PositionAttested { .. }
-                    | view::Event::CashPosting { .. }
-                    | view::Event::AccountEvidence { .. }
-                    | view::Event::PositionEvidence { .. }
-                    | view::Event::HistoryWindow { .. }
-                    | view::Event::Fill { .. }
-                    | view::Event::OrderState { .. }
-                    | view::Event::AccountTerms { .. }
-                    | view::Event::AccountLifecycle { .. }
-                    | view::Event::VenueTermDeclared(_)
-                    | view::Event::WordStated { .. }
-                    | view::Event::OrderSubmitted { .. }
-                    | view::Event::OrderDispatched { .. }
-                    | view::Event::Maintenance { .. }
-            )
-        });
+        let taken = fold.take(&env);
         if let Some(error) = taken.decode_error {
             let origin = match &env.record {
                 Record::Frame { origin, .. } => origin.clone(),
