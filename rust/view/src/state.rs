@@ -8236,4 +8236,44 @@ mod tests {
                 == ScheduledTradingClose::Conflicting(vec![t_close_1, t_close_2])
         );
     }
+
+    /// A write recorded as refused before sending and then recorded as accepted contradicts
+    /// itself. That is evidence about the account it happened in: orders of that account are
+    /// refused on it, and another account, at the same venue or another, is not.
+    #[test]
+    fn a_contradiction_in_one_accounts_custody_refuses_that_accounts_orders_only() {
+        let mut view = View::new();
+        let submitted = |account: &str, id: &str| Event::OrderSubmitted {
+            client_order_id: id.to_owned(),
+            origin: "kalshi".to_owned(),
+            account: account.to_owned(),
+            asset: usd(),
+            worst_debit: Q::from_u64(40),
+            worst_loss: Q::from_u64(40),
+            order_intent: None,
+            listing: None,
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
+        };
+        let dispatched = |account: &str, id: &str, outcome| Event::OrderDispatched {
+            client_order_id: id.to_owned(),
+            origin: "kalshi".to_owned(),
+            account: account.to_owned(),
+            outcome,
+        };
+        view.apply(0, stamp(1), &submitted("a", "c1"));
+        view.apply(1, stamp(2), &submitted("b", "c2"));
+        view.apply(2, stamp(3), &dispatched("b", "c2", DispatchOutcome::Accepted));
+        assert_eq!(view.check_own_fills(), Ok(()));
+
+        view.apply(3, stamp(4), &dispatched("a", "c1", DispatchOutcome::PreSendRefused));
+        view.apply(4, stamp(5), &dispatched("a", "c1", DispatchOutcome::Accepted));
+        let contradiction = Err("contradictory custody evidence".to_owned());
+        assert_eq!(view.check_account_fills("kalshi", "a"), contradiction);
+        assert_eq!(view.check_account_fills("kalshi", "b"), Ok(()));
+        assert_eq!(view.check_account_fills("coinbase", "a"), Ok(()));
+        // The statement over every account is refuted by the one.
+        assert_eq!(view.check_own_fills(), contradiction);
+    }
 }
