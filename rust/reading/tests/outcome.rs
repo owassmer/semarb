@@ -205,7 +205,7 @@ fn physical_principal_is_not_a_terminal_payment() -> Result<(), String> {
 fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(), String> {
     let mut view = public();
     let mut rows = vec![];
-    for line in include_str!("../../desk/src/economic/fixtures/option-series.jsonl").lines() {
+    for line in include_str!("fixtures/option-series.jsonl").lines() {
         let row: Value = serde_json::from_str(line).unwrap();
         let bytes: Vec<u8> = serde_json::from_value(row["data"].clone()).unwrap();
         append(&mut view, "ibkr", "tws/v228", &bytes);
