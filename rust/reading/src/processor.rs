@@ -138,6 +138,29 @@ impl Processor {
         Ok(ids)
     }
 
+    /// Raw token IDs plus original UTF-8 byte addresses. The tokenizer may
+    /// map several tokens to one input span; preserve all of them.
+    pub fn aligned(&self, text: &str) -> Result<Vec<(u32, Range<usize>)>, String> {
+        let encoding = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|e| e.to_string())?;
+        if encoding.get_ids().len() != encoding.get_offsets().len() {
+            return Err("unaddressed tokens".into());
+        }
+        encoding
+            .get_ids()
+            .iter()
+            .zip(encoding.get_offsets())
+            .map(|(&id, &(start, end))| {
+                let range = start..end;
+                text.get(range.clone())
+                    .ok_or("invalid token byte address")?;
+                Ok((id, range))
+            })
+            .collect()
+    }
+
     fn add(&self, ids: &mut Vec<u32>, value: &str) -> Result<(), Error> {
         let encoding = self
             .tokenizer

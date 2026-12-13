@@ -625,6 +625,17 @@ impl Encoder {
 }
 
 impl Deberta {
+    /// Reuse the pretrained directional attention maps as the open-vocabulary
+    /// binding head. A source mention queries a candidate, not conversely.
+    /// No parameter axis indexes an issuer, predicate or corpus label.
+    pub(crate) fn binding(&self, occurrence: Tensor<2>, candidate: Tensor<2>) -> Tensor<1> {
+        let layer = self.layers.last().expect("verified encoder depth");
+        let query = layer.query.forward2(occurrence);
+        let key = layer.key.forward2(candidate);
+        let width = u16::try_from(HIDDEN).expect("verified encoder width");
+        (query * key).sum().div_scalar(f32::from(width).sqrt())
+    }
+
     pub(crate) fn batch_states(
         &self,
         sequences: &[&[u32]],

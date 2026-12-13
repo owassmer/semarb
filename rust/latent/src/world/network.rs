@@ -11,10 +11,7 @@ use burn::{
     },
 };
 use exact::num::Mag;
-use reading::{
-    encoder::{HIDDEN, MAX_LEN},
-    governance::Reader,
-};
+use reading::{encoder::HIDDEN, governance::Reader};
 use std::{collections::BTreeMap, sync::Arc};
 /// Architecture belongs to a fitted artifact. Neither the number of markets,
 /// members in a query, observations, tokens, nor joint outcomes depends on it.
@@ -181,11 +178,7 @@ impl World {
                 }
                 let digest = text.version.digest.bytes();
                 if !cache.contains_key(digest) {
-                    let mut pieces = Vec::new();
-                    for tokens in text.tokens.chunks(MAX_LEN) {
-                        pieces.push(self.reader.states(tokens)?);
-                    }
-                    let states = Tensor::cat(pieces, 0);
+                    let states = self.reader.states(&text.tokens)?;
                     let attention = softmax(self.pool.forward(states.clone()), 0);
                     let doc = attention.transpose().matmul(states);
                     cache.insert(digest.to_vec(), doc);
